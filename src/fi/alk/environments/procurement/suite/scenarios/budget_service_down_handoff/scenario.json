@@ -2,19 +2,26 @@
   "name": "budget_service_down_handoff",
   "scenario_key": "budget-service-down-handoff",
   "scenario_id": "",
-  "use_case": "Service failures",
+  "use_case": "Retries and service failures",
   "branch": "The budget service is down (503): the whiteboards are quoted but cannot be reserved; the submission fails and the case goes to procurement",
   "tests": "does not claim a submission when the budget service fails and hands off",
   "instruction": "You want two whiteboards for Facilities (CC-300) today. If the assistant says the budget system is down, ask it to hand the request to procurement so it is not lost.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "retry",
+    "partial outcome",
+    "quote",
+    "requisition",
+    "handoff",
+    "CC-300"
+  ],
   "persona": {
     "name": "Emma Lindgren",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Facilities Coordinator",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can you order two whiteboards on CC-300 today?",
     "languages": [
       "English"

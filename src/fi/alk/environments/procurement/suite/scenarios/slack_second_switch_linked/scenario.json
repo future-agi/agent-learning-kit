@@ -6,15 +6,22 @@
   "branch": "Felix's Slack request for a second switch ($2,830.00) links with his open REQ-1011 to $5,660.00: Ruth Adeyemi approves",
   "tests": "routes the Slack request by its linked total",
   "instruction": "You posted in #procurement-requests for a second 48-port network switch for the new IDF closet. Ask the assistant to raise it. Confirm when shown.\n\nYour details:\n- Name: Felix Wagner\n- Employee ID: E06\n- Email: felix.wagner@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "slack request",
+    "slack thread",
+    "related requests",
+    "quote",
+    "budget",
+    "requisition"
+  ],
   "persona": {
     "name": "Felix Wagner",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "Network Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Please raise the second switch I asked for in Slack.",
     "languages": [
       "English"
@@ -122,6 +129,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

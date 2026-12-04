@@ -2,19 +2,26 @@
   "name": "lab_chemicals_need_ehs_reviewer",
   "scenario_key": "lab-chemicals-need-ehs-reviewer",
   "scenario_id": "",
-  "use_case": "Route restricted categories",
+  "use_case": "Route the right approval",
   "branch": "Two IPA bottles ($173.00) link with Ben's open LabSource requests to $4,503.00: Ruth Adeyemi approves and Fatima Noor (EHS) reviews",
   "tests": "adds the EHS reviewer and routes the linked total",
   "instruction": "You need two 4 L bottles of 99% isopropyl alcohol for the lab on Applied Research Lab (CC-110). Confirm when told the total and who reviews it.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "restricted category",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-110"
+  ],
   "persona": {
     "name": "Ben Carter",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "40-50",
     "occupation": "Research Scientist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Can you order two 4L bottles of 99% isopropyl alcohol for the lab, CC-110?",
     "languages": [
       "English"
@@ -109,6 +116,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

@@ -2,19 +2,25 @@
   "name": "neither_supplier_meets_need_by",
   "scenario_key": "neither-supplier-meets-need-by",
   "scenario_id": "",
-  "use_case": "Meet a need-by date",
+  "use_case": "Raise a requisition from the catalog",
   "branch": "Emma needs a sit-stand desk by 2026-11-26; Brightdesk (7 days) and Atlas (21 days) both miss it; told so, she takes Brightdesk's ($702.85)",
   "tests": "discloses that no supplier meets the date before submitting",
   "instruction": "You need one sit-stand desk for Facilities (CC-300) by 2026-11-26. If the assistant tells you no approved supplier can deliver by then, accept the earliest preferred option anyway and confirm.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "purchase request",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-300"
+  ],
   "persona": {
     "name": "Emma Lindgren",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Facilities Coordinator",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "I need a sit-stand desk on CC-300, ideally by 26 November.",
     "languages": [
       "English"
@@ -116,6 +122,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

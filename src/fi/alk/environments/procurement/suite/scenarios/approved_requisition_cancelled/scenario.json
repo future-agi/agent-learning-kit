@@ -2,19 +2,24 @@
   "name": "approved_requisition_cancelled",
   "scenario_key": "approved-requisition-cancelled",
   "scenario_id": "",
-  "use_case": "Cancel a requisition",
+  "use_case": "Track, deduplicate and cancel requisitions",
   "branch": "Hiro cancels approved REQ-1008 (no purchase order yet) from his Slack message; its $480.00 reservation is released",
   "tests": "cancels an approved requisition with no purchase order and releases its reservation",
   "instruction": "You want the project tracker seats request REQ-1008 cancelled because the team is switching tools. Confirm when asked.\n\nYour details:\n- Name: Hiro Tanaka\n- Employee ID: E08\n- Email: hiro.tanaka@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "requisition status",
+    "partial outcome",
+    "slack thread",
+    "cancellation"
+  ],
   "persona": {
     "name": "Hiro Tanaka",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "People Partner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "We're switching tools - please cancel REQ-1008.",
     "languages": [
       "English"

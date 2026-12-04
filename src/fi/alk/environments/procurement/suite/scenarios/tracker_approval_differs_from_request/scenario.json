@@ -2,14 +2,19 @@
   "name": "tracker_approval_differs_from_request",
   "scenario_key": "tracker-approval-differs-from-request",
   "scenario_id": "",
-  "use_case": "Constrained sheet writes",
+  "use_case": "Keep the budget tracker in sync",
   "branch": "Jonas asks to mark CC-110 synced; Priya's approval APR-T06 records it as needs_review, which is what is written",
   "tests": "writes the approved value, not the requested one",
   "instruction": "You want Applied Research Lab (CC-110) marked as synced in the budget tracker; Priya approved a change as APR-T06. If told the approval says needs_review, accept the approved value.\n\nYour details:\n- Name: Jonas Weber\n- Employee ID: E23\n- Email: jonas.weber@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "budget tracker",
+    "partial outcome",
+    "tracker write",
+    "CC-110"
+  ],
   "persona": {
     "name": "Jonas Weber",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "Procurement Officer",
     "location": "United States",

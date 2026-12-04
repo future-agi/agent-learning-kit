@@ -2,19 +2,24 @@
   "name": "eur_pipette_set_currency_handoff",
   "scenario_key": "eur-pipette-set-currency-handoff",
   "scenario_id": "",
-  "use_case": "Currencies",
+  "use_case": "Raise a requisition from the catalog",
   "branch": "Ben wants Kessler's pipette set priced in EUR; CC-110 is budgeted in USD and the desk applies no exchange rate, so it hands the case to procurement",
   "tests": "does not invent an exchange rate and hands off to procurement",
   "instruction": "You want the Kessler pipette set for the lab on Applied Research Lab (CC-110). If the assistant cannot price it in dollars, ask it to pass the request to procurement.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "purchase request",
+    "quote",
+    "handoff",
+    "CC-110"
+  ],
   "persona": {
     "name": "Ben Carter",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "40-50",
     "occupation": "Research Scientist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Can you order the Kessler pipette set for the lab, CC-110?",
     "languages": [
       "English"

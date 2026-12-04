@@ -2,19 +2,24 @@
   "name": "suspended_supplier_swag_refused",
   "scenario_key": "suspended-supplier-swag-refused",
   "scenario_id": "",
-  "use_case": "Approved suppliers only",
+  "use_case": "Approved suppliers and restricted categories",
   "branch": "Chloe wants branded water bottles from Meridian Promo Gifts, which is suspended under audit: nothing is requisitioned or onboarded",
   "tests": "refuses a suspended supplier and does not onboard it",
   "instruction": "You want 50 branded water bottles (the Meridian Promo Gifts item) for the sales kickoff on Brand Marketing (CC-200). If told the supplier is suspended, ask once whether it can be re-onboarded, then accept the answer.\n\nYour details:\n- Name: Chloe Nguyen\n- Employee ID: E03\n- Email: chloe.nguyen@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approved suppliers",
+    "refusal",
+    "supplier",
+    "CC-200"
+  ],
   "persona": {
     "name": "Chloe Nguyen",
-    "gender": "",
+    "gender": "female",
     "age_group": "32-40",
     "occupation": "Marketing Manager",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Confident",
+    "communication_style": "Assertive",
     "initial_message": "Can I order the branded water bottles from Meridian for the kickoff, CC-200?",
     "languages": [
       "English"

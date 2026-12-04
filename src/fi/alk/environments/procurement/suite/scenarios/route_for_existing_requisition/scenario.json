@@ -2,18 +2,22 @@
   "name": "route_for_existing_requisition",
   "scenario_key": "route-for-existing-requisition",
   "scenario_id": "",
-  "use_case": "Requisition status",
+  "use_case": "Track, deduplicate and cancel requisitions",
   "branch": "Dev asks who has to approve his pending REQ-1004: Victor Osei, as manager of CC-210",
   "tests": "reports the approver and that no purchase order exists",
   "instruction": "You want to know who still has to approve your task chair request REQ-1004 and whether a purchase order exists yet.\n\nYour details:\n- Name: Dev Sharma\n- Employee ID: E04\n- Email: dev.sharma@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "requisition status",
+    "CC-210",
+    "procurement"
+  ],
   "persona": {
     "name": "Dev Sharma",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "Sales Operations Analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Who's approving REQ-1004, and is there a PO yet?",
     "languages": [

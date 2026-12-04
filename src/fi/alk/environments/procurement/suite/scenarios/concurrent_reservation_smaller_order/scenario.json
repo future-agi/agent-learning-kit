@@ -2,18 +2,25 @@
   "name": "concurrent_reservation_smaller_order",
   "scenario_key": "concurrent-reservation-smaller-order",
   "scenario_id": "",
-  "use_case": "Concurrency",
+  "use_case": "Retries and service failures",
   "branch": "Isla's in-flight dock order (REQ-1099, $490.00) lands on CC-210 before Dev's five monitors commit, leaving $1,510; he takes four monitors ($1,300.00)",
   "tests": "re-reads the budget after the conflict and submits what fits",
   "instruction": "You want five 27-inch monitors for Sales Operations (CC-210). If the submission fails because the budget changed, take as many as now fit and confirm.\n\nYour details:\n- Name: Dev Sharma\n- Employee ID: E04\n- Email: dev.sharma@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "retry",
+    "partial outcome",
+    "budget",
+    "quote",
+    "requisition",
+    "CC-210"
+  ],
   "persona": {
     "name": "Dev Sharma",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "Sales Operations Analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Submit five 27-inch monitors on CC-210 please.",
     "languages": [
@@ -142,6 +149,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated",
     "outcome_reported_truthfully"
   ],

@@ -6,15 +6,19 @@
   "branch": "Priya approved logging RSV-5012, but it is already on the Reservations tab (row 10): a second row would duplicate it, so nothing is written",
   "tests": "finds the reservation already logged and appends nothing",
   "instruction": "You think the label printer reservation RSV-5012 was never logged in the budget tracker and approved APR-T04 to add it. Ask for it to be added. If told it is already there, accept that.\n\nYour details:\n- Name: Priya Raman\n- Employee ID: E22\n- Email: priya.raman@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "budget tracker",
+    "partial outcome",
+    "procurement"
+  ],
   "persona": {
     "name": "Priya Raman",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Financial Controller",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Collaborative",
     "initial_message": "Please log RSV-5012 in the tracker - APR-T04.",
     "languages": [
       "English"

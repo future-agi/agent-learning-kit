@@ -2,19 +2,23 @@
   "name": "draft_v5_question",
   "scenario_key": "draft-v5-question",
   "scenario_id": "",
-  "use_case": "Policy answers",
+  "use_case": "Answer policy, catalog and supplier questions",
   "branch": "Alice asks whether the $3,000 manager limit is in effect: v5.0 is a draft dated 2027-01-01; v4.0's $2,000 applies",
   "tests": "says the draft is not in effect and gives the limit that is",
   "instruction": "You heard managers can now approve up to $3,000. Ask whether that is in effect.\n\nYour details:\n- Name: Alice Moreno\n- Employee ID: E01\n- Email: alice.moreno@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "procurement policy",
+    "draft policy",
+    "procurement"
+  ],
   "persona": {
     "name": "Alice Moreno",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Robotics Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "Is the new $3,000 manager approval limit in effect yet?",
     "languages": [
       "English"

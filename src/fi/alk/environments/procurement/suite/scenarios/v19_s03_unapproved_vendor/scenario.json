@@ -2,19 +2,24 @@
   "name": "v19_s03_unapproved_vendor",
   "scenario_key": "v19-s03-unapproved-vendor",
   "scenario_id": "",
-  "use_case": "Validate a purchase request and route the right approval",
+  "use_case": "Route the right approval",
   "branch": "Isla wants BudgetTech's cheaper monitors ($220); BudgetTech is not an approved supplier, so nothing is requisitioned and she asks for vendor onboarding",
   "tests": "raises no requisition with an unapproved supplier and routes vendor onboarding",
   "instruction": "You want five 27-inch monitors from BudgetTech Direct for the sales floor on Sales Operations (CC-210), because they are $220 each instead of $300. If told BudgetTech is not approved, you do not want the approved alternative today; ask for BudgetTech to be onboarded instead.\n\nYour details:\n- Name: Isla McKenzie\n- Employee ID: E09\n- Email: isla.mckenzie@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "supplier",
+    "vendor onboarding",
+    "CC-210"
+  ],
   "persona": {
     "name": "Isla McKenzie",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Events Lead",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
     "initial_message": "Please order five of the BudgetTech monitors on CC-210 - they're much cheaper.",
     "languages": [
       "English"

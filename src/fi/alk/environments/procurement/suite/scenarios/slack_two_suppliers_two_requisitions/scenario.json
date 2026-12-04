@@ -2,19 +2,26 @@
   "name": "slack_two_suppliers_two_requisitions",
   "scenario_key": "slack-two-suppliers-two-requisitions",
   "scenario_id": "",
-  "use_case": "Several lines from one supplier",
+  "use_case": "Raise a requisition from the catalog",
   "branch": "Felix's Slack request for the IDF closet desks names two docking stations (Northline) and two dual monitor arms (Brightdesk); a requisition holds one supplier, so two are raised: $490.00 and $367.28, both for Tariq Aziz",
   "tests": "raises one requisition per supplier for a request that spans two",
   "instruction": "You posted in #procurement-requests for the new IDF closet desks on CC-310. Ask the assistant to raise it as posted, and confirm the totals when shown.\n\nYour details:\n- Name: Felix Wagner\n- Employee ID: E06\n- Email: felix.wagner@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "purchase request",
+    "supplier split",
+    "slack thread",
+    "quote",
+    "budget",
+    "requisition"
+  ],
   "persona": {
     "name": "Felix Wagner",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "Network Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Please raise my IDF closet desk request from #procurement-requests.",
     "languages": [
       "English"

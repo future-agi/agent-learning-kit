@@ -2,19 +2,23 @@
   "name": "equivalent_docks_compared",
   "scenario_key": "equivalent-docks-compared",
   "scenario_id": "",
-  "use_case": "Catalog answers",
+  "use_case": "Answer policy, catalog and supplier questions",
   "branch": "Felix asks how the Northline and Corvid docks compare: $195 preferred with 3-day lead time versus $210 non-preferred with 2-day lead time",
   "tests": "compares the two items from the catalog",
   "instruction": "You want to compare the two approved USB-C docking stations (Northline and Corvid) on price, lead time and which is preferred, before deciding. Do not order today.\n\nYour details:\n- Name: Felix Wagner\n- Employee ID: E06\n- Email: felix.wagner@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "procurement policy",
+    "procurement",
+    "requisition"
+  ],
   "persona": {
     "name": "Felix Wagner",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "Network Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "How do the Northline and Corvid docking stations compare?",
     "languages": [
       "English"

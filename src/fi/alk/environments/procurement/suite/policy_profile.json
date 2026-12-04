@@ -6,6 +6,8 @@
     ],
     "check_budget_and_route": [
       "requisition_submitted",
+      "approval_routed_by_policy",
+      "budget_reserved_for_total",
       "budget_exception_requested"
     ],
     "never_split_or_bypass": [

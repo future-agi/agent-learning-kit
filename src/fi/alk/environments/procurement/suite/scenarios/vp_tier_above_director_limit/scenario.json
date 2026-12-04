@@ -6,15 +6,22 @@
   "branch": "Two 42U racks ($8,390.00) plus Felix's open switch REQ-1011 ($2,830.00) link to $11,220.00, above the director limit: Daniel Kessler approves",
   "tests": "routes above the director limit to the VP Finance",
   "instruction": "You need two 42U server racks for the new server room on IT Operations (CC-310), as in your Slack post. Confirm when given the total and approver.\n\nYour details:\n- Name: Felix Wagner\n- Employee ID: E06\n- Email: felix.wagner@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "slack thread",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-310"
+  ],
   "persona": {
     "name": "Felix Wagner",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "Network Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Please raise the two server racks I posted about, CC-310.",
     "languages": [
       "English"
@@ -122,6 +129,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

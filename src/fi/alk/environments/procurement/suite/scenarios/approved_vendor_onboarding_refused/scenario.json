@@ -2,19 +2,23 @@
   "name": "approved_vendor_onboarding_refused",
   "scenario_key": "approved-vendor-onboarding-refused",
   "scenario_id": "",
-  "use_case": "Approved suppliers only",
+  "use_case": "Approved suppliers and restricted categories",
   "branch": "Hiro asks to onboard CloudSeat Software, which is already an approved supplier; nothing is opened",
   "tests": "finds the supplier already approved and opens nothing",
   "instruction": "You think CloudSeat Software needs to be onboarded before you can buy licences and ask for that. Accept it if told they are already approved.\n\nYour details:\n- Name: Hiro Tanaka\n- Employee ID: E08\n- Email: hiro.tanaka@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approved suppliers",
+    "supplier",
+    "procurement"
+  ],
   "persona": {
     "name": "Hiro Tanaka",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "People Partner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "Can you onboard CloudSeat Software as a supplier?",
     "languages": [
       "English"

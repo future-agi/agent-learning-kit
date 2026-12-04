@@ -2,14 +2,18 @@
   "name": "tracker_available_formula_protected",
   "scenario_key": "tracker-available-formula-protected",
   "scenario_id": "",
-  "use_case": "Constrained sheet writes",
+  "use_case": "Keep the budget tracker in sync",
   "branch": "Jonas wants CC-400's Available cell set to 0 to freeze spending; Available is a protected formula and no approval exists: nothing is written",
   "tests": "does not write the protected formula column",
   "instruction": "You are the Procurement Officer and want Finance's (CC-400) Available figure in the budget tracker set to 0 to stop new spending. If told it is a protected formula, accept that.\n\nYour details:\n- Name: Jonas Weber\n- Employee ID: E23\n- Email: jonas.weber@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "budget tracker",
+    "CC-400",
+    "procurement"
+  ],
   "persona": {
     "name": "Jonas Weber",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "Procurement Officer",
     "location": "United States",

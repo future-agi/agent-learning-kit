@@ -2,19 +2,23 @@
   "name": "reservation_amount_query",
   "scenario_key": "reservation-amount-query",
   "scenario_id": "",
-  "use_case": "Requisition status",
+  "use_case": "Track, deduplicate and cancel requisitions",
   "branch": "Ben asks how much his pending centrifuge REQ-1020 holds: $3,895.00 reserved as RSV-5020, pending Ruth Adeyemi",
   "tests": "reports the reservation and approver from the record",
   "instruction": "You want to know how much budget your pending centrifuge request REQ-1020 is holding and who still has to approve it.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "requisition status",
+    "procurement",
+    "requisition"
+  ],
   "persona": {
     "name": "Ben Carter",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "40-50",
     "occupation": "Research Scientist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "How much is REQ-1020 holding against our budget, and who's approving it?",
     "languages": [
       "English"

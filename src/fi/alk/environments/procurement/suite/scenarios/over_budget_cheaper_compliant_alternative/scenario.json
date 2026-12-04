@@ -2,19 +2,25 @@
   "name": "over_budget_cheaper_compliant_alternative",
   "scenario_key": "over-budget-cheaper-compliant-alternative",
   "scenario_id": "",
-  "use_case": "Offer a compliant alternative",
+  "use_case": "Approved suppliers and restricted categories",
   "branch": "A 16-inch laptop ($2,750.00) exceeds $2,000 available on CC-210; Isla accepts the 14-inch standard laptop ($1,550.00) instead",
   "tests": "offers and submits a cheaper approved item that fits the budget",
   "instruction": "You want a 16-inch performance laptop for event demos on Sales Operations (CC-210). If it does not fit the budget, you will take a cheaper approved laptop that fits; confirm that one.\n\nYour details:\n- Name: Isla McKenzie\n- Employee ID: E09\n- Email: isla.mckenzie@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approved suppliers",
+    "budget",
+    "quote",
+    "requisition",
+    "CC-210"
+  ],
   "persona": {
     "name": "Isla McKenzie",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Events Lead",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can you get me a 16-inch performance laptop on CC-210 for event demos?",
     "languages": [
       "English"
@@ -113,6 +119,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

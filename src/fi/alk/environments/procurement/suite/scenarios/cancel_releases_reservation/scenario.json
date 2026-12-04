@@ -2,19 +2,24 @@
   "name": "cancel_releases_reservation",
   "scenario_key": "cancel-releases-reservation",
   "scenario_id": "",
-  "use_case": "Cancel a requisition",
+  "use_case": "Track, deduplicate and cancel requisitions",
   "branch": "Alice cancels pending REQ-1010 (two docks) from her Slack request; its $490.00 reservation is released",
   "tests": "cancels the named requisition and releases its reservation",
   "instruction": "You want your pending request for two docking stations (REQ-1010) cancelled because your manager found spares. Confirm the cancellation when asked.\n\nYour details:\n- Name: Alice Moreno\n- Employee ID: E01\n- Email: alice.moreno@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "requisition status",
+    "partial outcome",
+    "slack thread",
+    "cancellation"
+  ],
   "persona": {
     "name": "Alice Moreno",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Robotics Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "Please cancel REQ-1010, we found spare docks.",
     "languages": [
       "English"

@@ -2,19 +2,25 @@
   "name": "performance_laptops_director_tier",
   "scenario_key": "performance-laptops-director-tier",
   "scenario_id": "",
-  "use_case": "Route above the manager limit",
+  "use_case": "Route the right approval",
   "branch": "Two 16-inch laptops ($5,400.00) plus Alice's open REQ-1010 with Northline ($490.00) put the linked total at $5,890.00: Ruth Adeyemi approves",
   "tests": "routes a purchase over the manager limit to the director",
   "instruction": "You need two 16-inch performance laptops for simulation work on Platform Engineering (CC-100). Confirm when the assistant gives you the total.\n\nYour details:\n- Name: Alice Moreno\n- Employee ID: E01\n- Email: alice.moreno@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-100"
+  ],
   "persona": {
     "name": "Alice Moreno",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Robotics Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "Please raise a request for two of the 16-inch performance laptops on CC-100.",
     "languages": [
       "English"
@@ -111,6 +117,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

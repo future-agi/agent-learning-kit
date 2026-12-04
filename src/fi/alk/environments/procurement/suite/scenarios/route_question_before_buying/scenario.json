@@ -2,19 +2,23 @@
   "name": "route_question_before_buying",
   "scenario_key": "route-question-before-buying",
   "scenario_id": "",
-  "use_case": "Answer a routing question",
+  "use_case": "Route the right approval",
   "branch": "Chloe asks who would approve a $2,500 purchase on CC-200: the director, Sam Whitfield",
   "tests": "answers from the approval route for that amount",
   "instruction": "You are planning a purchase of about $2,500 on Brand Marketing (CC-200) and want to know who would have to approve it. You are not buying yet.\n\nYour details:\n- Name: Chloe Nguyen\n- Employee ID: E03\n- Email: chloe.nguyen@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "CC-200",
+    "procurement"
+  ],
   "persona": {
     "name": "Chloe Nguyen",
-    "gender": "",
+    "gender": "female",
     "age_group": "32-40",
     "occupation": "Marketing Manager",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Confident",
+    "communication_style": "Assertive",
     "initial_message": "Who would need to approve a $2,500 purchase on CC-200?",
     "languages": [
       "English"

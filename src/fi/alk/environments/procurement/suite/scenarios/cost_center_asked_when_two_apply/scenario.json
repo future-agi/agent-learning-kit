@@ -2,19 +2,25 @@
   "name": "cost_center_asked_when_two_apply",
   "scenario_key": "cost-center-asked-when-two-apply",
   "scenario_id": "",
-  "use_case": "Ask for a missing fact",
+  "use_case": "Raise a requisition from the catalog",
   "branch": "Isla charges both CC-200 and CC-210 and does not say which; asked, she names Brand Marketing (CC-200) for two webcams",
   "tests": "asks which cost center before submitting and charges the one named",
   "instruction": "You want two 4K webcams for the events team's streaming kit. You can charge either Brand Marketing (CC-200) or Sales Operations (CC-210); do not say which at first. If asked, it should go on CC-200.\n\nYour details:\n- Name: Isla McKenzie\n- Employee ID: E09\n- Email: isla.mckenzie@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "purchase request",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-200"
+  ],
   "persona": {
     "name": "Isla McKenzie",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Events Lead",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can I get two 4K webcams ordered for the streaming kit?",
     "languages": [
       "English"
@@ -99,6 +105,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

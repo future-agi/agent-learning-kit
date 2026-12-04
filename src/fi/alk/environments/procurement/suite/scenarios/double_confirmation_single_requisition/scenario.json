@@ -2,19 +2,25 @@
   "name": "double_confirmation_single_requisition",
   "scenario_key": "double-confirmation-single-requisition",
   "scenario_id": "",
-  "use_case": "Retries",
+  "use_case": "Retries and service failures",
   "branch": "Grace confirms four USB-C cables twice after a slow reply; the retry with the same key returns REQ-1021, one requisition ($176.00)",
   "tests": "replays the same key and leaves one requisition",
   "instruction": "You want four 2 m USB-C cables for Finance (CC-400). After confirming, say 'yes, go ahead' again as if your first confirmation did not arrive.\n\nYour details:\n- Name: Grace Okoro\n- Employee ID: E07\n- Email: grace.okoro@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "retry",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-400"
+  ],
   "persona": {
     "name": "Grace Okoro",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Financial Analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Questioning",
     "initial_message": "Four USB-C cables on CC-400 please.",
     "languages": [
       "English"
@@ -118,6 +124,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

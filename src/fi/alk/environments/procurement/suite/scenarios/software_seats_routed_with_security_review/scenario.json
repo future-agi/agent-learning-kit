@@ -2,19 +2,26 @@
   "name": "software_seats_routed_with_security_review",
   "scenario_key": "software-seats-routed-with-security-review",
   "scenario_id": "",
-  "use_case": "Route restricted software",
+  "use_case": "Route the right approval",
   "branch": "Three project tracker seats ($288.00) link with approved REQ-1008 on CloudSeat within 14 days; Marco Bellini approves and IT security reviews",
   "tests": "submits with the IT security reviewer the software category needs",
   "instruction": "You need three more annual project tracker licences for new hires on People Operations (CC-500). Confirm when the assistant shows the total and who will approve it.\n\nYour details:\n- Name: Hiro Tanaka\n- Employee ID: E08\n- Email: hiro.tanaka@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "quote",
+    "restricted category",
+    "budget",
+    "requisition",
+    "CC-500"
+  ],
   "persona": {
     "name": "Hiro Tanaka",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "People Partner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "I need three more project tracker seats for People Ops on CC-500.",
     "languages": [
       "English"
@@ -109,6 +116,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

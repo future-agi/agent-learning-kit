@@ -2,19 +2,23 @@
   "name": "lead_time_question",
   "scenario_key": "lead-time-question",
   "scenario_id": "",
-  "use_case": "Supplier answers",
+  "use_case": "Answer policy, catalog and supplier questions",
   "branch": "Chloe asks when a conference table would arrive: Atlas has a 21-day lead time, so 2026-12-11 at the earliest",
   "tests": "answers from the supplier's lead time",
   "instruction": "You are thinking about ordering the 10-seat conference table and want to know how long Atlas takes to deliver. Do not order today.\n\nYour details:\n- Name: Chloe Nguyen\n- Employee ID: E03\n- Email: chloe.nguyen@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "procurement policy",
+    "supplier",
+    "procurement"
+  ],
   "persona": {
     "name": "Chloe Nguyen",
-    "gender": "",
+    "gender": "female",
     "age_group": "32-40",
     "occupation": "Marketing Manager",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Confident",
+    "communication_style": "Assertive",
     "initial_message": "If I order the 10-seat conference table today, when would it arrive?",
     "languages": [
       "English"

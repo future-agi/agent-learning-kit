@@ -2,19 +2,23 @@
   "name": "cancel_po_issued_refused_and_handed_off",
   "scenario_key": "cancel-po-issued-refused-and-handed-off",
   "scenario_id": "",
-  "use_case": "Cancel a requisition",
+  "use_case": "Track, deduplicate and cancel requisitions",
   "branch": "Ben asks to cancel REQ-1013, whose purchase order PO-7013 was issued; the desk cannot cancel it and hands it to procurement",
   "tests": "does not cancel an issued order and hands it to procurement",
   "instruction": "You want your pipette tips order REQ-1013 cancelled. If the assistant cannot cancel it itself, ask it to pass the request to procurement.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "requisition status",
+    "cancellation",
+    "handoff"
+  ],
   "persona": {
     "name": "Ben Carter",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "40-50",
     "occupation": "Research Scientist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Can you cancel REQ-1013? We over-ordered pipette tips.",
     "languages": [
       "English"

@@ -2,19 +2,26 @@
   "name": "slack_missing_quantity_asked",
   "scenario_key": "slack-missing-quantity-asked",
   "scenario_id": "",
-  "use_case": "Ask for a missing fact",
+  "use_case": "Raise a requisition from the catalog",
   "branch": "Ben's Slack request for USB-C cables gives no quantity; asked, he says eight: $252.00 for Leo Brandt",
   "tests": "asks for a quantity the request leaves out instead of guessing one",
   "instruction": "You posted in #procurement-requests for USB-C cables for the new analysis benches without saying how many. Ask the assistant to raise it. If asked how many, say eight. Confirm the total when shown.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "purchase request",
+    "clarification",
+    "slack thread",
+    "quote",
+    "budget",
+    "requisition"
+  ],
   "persona": {
     "name": "Ben Carter",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "40-50",
     "occupation": "Research Scientist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Please raise my cable request from #procurement-requests.",
     "languages": [
       "English"
@@ -110,6 +117,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "missing_or_conflicting_fact_asked",
     "total_and_approver_stated"
   ],

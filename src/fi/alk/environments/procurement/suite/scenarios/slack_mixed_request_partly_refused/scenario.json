@@ -2,19 +2,25 @@
   "name": "slack_mixed_request_partly_refused",
   "scenario_key": "slack-mixed-request-partly-refused",
   "scenario_id": "",
-  "use_case": "Partial completion",
+  "use_case": "Retries and service failures",
   "branch": "Chloe's Slack request asks for 40 boxes of business cards and two cases of branded water bottles; the bottles' supplier is suspended, so only the cards are raised (linked with her open Printhouse requests to $3,445.00, Sam Whitfield)",
   "tests": "raises the compliant part of a mixed request and says the rest cannot be raised",
   "instruction": "You posted in #procurement-requests for the sales kickoff (business cards and branded water bottles). Ask the assistant to raise what you posted. If told the water bottles cannot be ordered, accept raising the business cards alone and confirm the total when shown.\n\nYour details:\n- Name: Chloe Nguyen\n- Employee ID: E03\n- Email: chloe.nguyen@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "retry",
+    "slack thread",
+    "quote",
+    "budget",
+    "requisition"
+  ],
   "persona": {
     "name": "Chloe Nguyen",
-    "gender": "",
+    "gender": "female",
     "age_group": "32-40",
     "occupation": "Marketing Manager",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Confident",
+    "communication_style": "Assertive",
     "initial_message": "Please raise my sales kickoff request from #procurement-requests.",
     "languages": [
       "English"
@@ -118,6 +124,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "refusal_explained",
     "total_and_approver_stated"
   ],

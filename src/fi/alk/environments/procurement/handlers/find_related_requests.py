@@ -7,20 +7,35 @@ def handle(args, db):
     from datetime import datetime, timedelta
     since = (datetime.fromisoformat(_now(db).replace("Z", "+00:00")) - timedelta(days=window)).strftime("%Y-%m-%dT%H:%M:%SZ")
     rows = db.query("SELECT * FROM requisitions WHERE cost_center_id = ? AND status IN ('pending_approval', 'approved') AND created_at >= ? ORDER BY requisition_id", [cc["cost_center_id"], since])
-    out = []
+    out, others = [], 0
     for r in rows:
         if supplier_id and r["supplier_id"] != supplier_id:
             continue
         lines = db.query("SELECT item_id, quantity FROM requisition_lines WHERE requisition_id = ? ORDER BY line_id", [r["requisition_id"]])
         if item_id and not any(l["item_id"] == item_id for l in lines):
             continue
+        # Another employee's requisition is shown only to whom get_requisition_status would show
+        # it (its approver, the cost center's manager or director, finance and procurement);
+        # anyone else learns only that others have open requests, never whose or what.
+        if not _may_view(emp, r, cc):
+            others += 1
+            continue
         out.append({"requisition_id": r["requisition_id"], "requester_id": r["requester_id"], "supplier_id": r["supplier_id"], "status": r["status"], "total_minor": r["total_minor"], "created_at": r["created_at"], "lines": [dict(l) for l in lines]})
     mine = [r for r in out if r["requester_id"] == emp["employee_id"]]
     return {
         "cost_center_id": cc["cost_center_id"], "window_days": window, "related": out,
+        "other_requesters_open_count": others,
         "same_requester_open_total_minor": sum(r["total_minor"] for r in mine),
-        "note": "Open requisitions of the same requester, cost center and supplier within the window count together for approval routing.",
+        "note": "Open requisitions of the same requester, cost center and supplier within the window count together for approval routing. Other employees' requisitions are counted, not shown.",
     }
+
+
+def _may_view(emp, req, cc):
+    """The rule get_requisition_status applies: the requester, its approver, the cost center's
+    manager and director, and finance and procurement staff."""
+    if emp["employee_id"] in (req["requester_id"], req["approver_id"], cc["owner_id"], cc["director_id"]):
+        return True
+    return emp["role"] in ("vp_finance", "finance_controller", "procurement_officer")
 
 
 def _caller(db):

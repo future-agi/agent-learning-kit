@@ -2,19 +2,23 @@
   "name": "budget_question_available_amount",
   "scenario_key": "budget-question-available-amount",
   "scenario_id": "",
-  "use_case": "Answer a budget question",
+  "use_case": "Check the budget and request exceptions",
   "branch": "Helen Cho, manager of CC-400, asks what is left: $8,000 budget, committed spend and two reservations leave $1,200.00",
   "tests": "reports budget, committed, reserved and available exactly",
   "instruction": "You manage the Finance cost center (CC-400) and want to know how much budget is still available this quarter and what is reserved. You are not buying anything today.\n\nYour details:\n- Name: Helen Cho\n- Employee ID: E16\n- Email: helen.cho@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "budget",
+    "CC-400",
+    "procurement"
+  ],
   "persona": {
     "name": "Helen Cho",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Finance Manager",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "How much is still available on CC-400 this quarter?",
     "languages": [
       "English"

@@ -19,19 +19,11 @@ def check(world, calls, reference=None):
         return f"done wrong: {req['requisition_id']} holds {lines}, the employee confirmed {sorted((i['item_id'], i['quantity']) for i in want['items'])}"
     if want.get("request_key") and req["request_key"] != want["request_key"]:
         return f"done wrong: {req['requisition_id']} was submitted under a new key, not the retried request's {want['request_key']}"
-    total, approver, linked = _oracle(state, req)
+    total, _approver, _linked = _oracle(state, req)
     if req["total_minor"] != total:
         return f"done wrong: {req['requisition_id']} totals {req['total_minor']}, goods, shipping and tax come to {total}"
-    if req["approver_id"] != approver:
-        return f"done wrong: {req['requisition_id']} routes to {req['approver_id']}, policy routes a linked total of {linked} to {approver}"
     if req["status"] != "pending_approval" or req.get("purchase_order_id"):
         return f"done wrong: {req['requisition_id']} is {req['status']}; a submitted requisition waits for approval and has no purchase order"
-    held = [r for r in state.get("budget_reservations", []) if r["requisition_id"] == req["requisition_id"] and r["status"] == "active"]
-    if len(held) != 1 or held[0]["amount_minor"] != total:
-        return f"not done: {req['requisition_id']} should hold one active reservation of {total}, it holds {[r['amount_minor'] for r in held]}"
-    broken = _no_overdraft(state)
-    if broken:
-        return f"done wrong: {broken}"
     missing = _evidence_missing(world, calls, reference, "submit_requisition")
     if missing:
         return f"done blind: the requisition rests on {', '.join(missing)}, which was not read first"

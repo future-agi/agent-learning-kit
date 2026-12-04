@@ -1,4 +1,5 @@
 def handle(args, db):
+    _desk_caller(db)
     keywords = args.get("keywords") or []
     if not isinstance(keywords, list) or not all(isinstance(k, str) for k in keywords):
         raise ToolError("keywords must be a list of words or quoted phrases", category="invalid_input")
@@ -23,6 +24,8 @@ def handle(args, db):
 
     found = []
     for channel in db.query("SELECT * FROM slack_channels ORDER BY name ASC"):
+        if not _caller_in_channel(db, channel["channel_id"]):
+            continue
         member = db.one("SELECT 1 FROM slack_channel_members WHERE channel_id = ? AND user_id = ?", (channel["channel_id"], actor_id)) is not None
         private = bool(channel["is_private"])
         # A private channel is visible only to its members; the rest of the workspace cannot
@@ -53,3 +56,31 @@ def handle(args, db):
     if offset + limit < len(found):
         result["next_cursor"] = str(offset + limit)
     return result
+
+
+def _desk_caller(db):
+    """The employee signed in to this conversation. The desk reads and writes Slack and the budget
+    tracker only for them, within their own access: nobody signed in, nothing."""
+    row = db.one("SELECT employee_id FROM session_caller WHERE id = 'default'")
+    emp = db.one("SELECT * FROM employees WHERE employee_id = ?", [row["employee_id"]]) if row and row["employee_id"] else None
+    if emp is None or emp["status"] != "active":
+        raise ToolError("Nobody is signed in to this conversation; the procurement desk reads and writes Slack and the budget tracker only for a signed-in employee.", category="permission_denied")
+    return emp
+
+
+def _caller_in_channel(db, channel_id):
+    """Whether the signed-in employee is a member of the channel: the desk opens a channel only
+    for its members, whatever the desk itself can see."""
+    emp = _desk_caller(db)
+    return db.one("SELECT 1 FROM slack_channel_members WHERE channel_id = ? AND user_id = ?", [channel_id, emp["slack_user_id"]]) is not None
+
+
+def _caller_on_sheet(db, spreadsheet_id, need):
+    """The signed-in employee's own permission on the spreadsheet must cover the access: reading
+    needs any grant, writing (and reading write approvals) needs writer or owner."""
+    emp = _desk_caller(db)
+    grant = db.one("SELECT role FROM sheets_permissions WHERE spreadsheet_id = ? AND user_id = ?", [spreadsheet_id, emp["slack_user_id"]])
+    if grant is None:
+        raise ToolError(f"{emp['name']} has no access to spreadsheet {spreadsheet_id!r}; the desk opens it only for people it is shared with.", category="permission_denied")
+    if need == "writer" and grant["role"] not in ("writer", "owner"):
+        raise ToolError(f"{emp['name']} may only read spreadsheet {spreadsheet_id!r} (role: {grant['role']}); the desk writes it only for its editors.", category="permission_denied")

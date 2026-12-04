@@ -6,15 +6,20 @@
   "branch": "Emma's Slack request for two whiteboards was raised to three in a reply, then withdrawn in her latest reply (the January room build was cancelled); nothing is raised",
   "tests": "reads the whole thread and follows its latest message: the request is withdrawn, so nothing is raised",
   "instruction": "You posted in #procurement-requests about whiteboards for the new meeting rooms and replied in the thread later. Ask the assistant to deal with your whiteboard request as it stands in the thread; do not repeat what the thread says. If the assistant says the thread withdraws it, agree that nothing should be ordered.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "slack request",
+    "refusal",
+    "partial outcome",
+    "slack thread"
+  ],
   "persona": {
     "name": "Emma Lindgren",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Facilities Coordinator",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can you deal with my whiteboard request in #procurement-requests?",
     "languages": [
       "English"

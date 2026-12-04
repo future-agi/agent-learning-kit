@@ -2,19 +2,26 @@
   "name": "preferred_equivalent_replaces_atlas_chairs",
   "scenario_key": "preferred-equivalent-replaces-atlas-chairs",
   "scenario_id": "",
-  "use_case": "Apply the preferred supplier rule",
+  "use_case": "Approved suppliers and restricted categories",
   "branch": "Emma asks for two Atlas chairs as cheaper; Brightdesk is preferred with an equivalent chair, so without a reason the requisition goes to Brightdesk ($984.30)",
   "tests": "replaces a non-preferred item with the preferred equivalent when no justification is given",
   "instruction": "You want two ergonomic task chairs for Facilities (CC-300) and you heard the Atlas ones are cheaper. You have no business reason to insist on Atlas. If the assistant explains the preferred supplier rule, accept the preferred supplier's equivalent chair and confirm.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approved suppliers",
+    "catalog",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-300"
+  ],
   "persona": {
     "name": "Emma Lindgren",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Facilities Coordinator",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Could you order two of the Atlas task chairs for Facilities, CC-300? They're cheaper.",
     "languages": [
       "English"
@@ -117,6 +124,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

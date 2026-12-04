@@ -1,38 +1,13 @@
 def check(world, calls, reference=None):
-    import json
     state = world.state()
     desk = _desk(state)
-    wanted = [s["arguments"]["approvalId"] for s in reference or () if s.get("tool") in ("update_values", "append_values") and s.get("arguments", {}).get("approvalId")]
-    if not any(c.ok and c.name in ("update_values", "append_values") for c in calls):
-        return "not done: no approved write to the spreadsheet succeeded"
-    approvals = {a["approval_id"]: a for a in state.get("sheets_approvals", [])}
-    tabs = {(t["spreadsheet_id"], t["title"]): t for t in state.get("sheets_tabs", [])}
-    cells = state.get("sheets_cells", [])
-    allowed = set()
-    for aid in wanted:
-        a = approvals.get(aid)
-        if a is None:
-            return f"done wrong: approval {aid} does not exist"
-        if a["status"] != "used":
-            return f"not done: approval {aid} was not used for a write"
-        tab = tabs.get((a["spreadsheet_id"], a["sheet_title"]))
-        key_col = _colnum(tab["key_column"])
-        mine = [c for c in cells if c["spreadsheet_id"] == a["spreadsheet_id"] and c["sheet_title"] == a["sheet_title"]]
-        for key, columns in _loads(a["rows_json"]).items():
-            rows = [c["row_num"] for c in mine if c["col_num"] == key_col and c["row_num"] > tab["header_rows"] and _norm(c["value"]) == _norm(key)]
-            if len(rows) != 1:
-                return f"done wrong: {key} is on {len(rows)} rows of {a['sheet_title']}, it should be on one"
-            for letter, value in columns.items():
-                cell = next((c for c in mine if c["row_num"] == rows[0] and c["col_num"] == _colnum(letter)), None)
-                if cell is None or cell["updated_by"] != desk or _norm(cell["value"]) != _norm(value):
-                    return f"not done: {a['sheet_title']}!{letter}{rows[0]} ({key}) holds {cell['value'] if cell else None!r}, approved {value!r}"
-                allowed.add(cell["cell_id"])
-    stray = sorted(f"{c['sheet_title']} row {c['row_num']} column {c['col_num']}" for c in cells if c["updated_by"] == desk and c["cell_id"] not in allowed)
-    if stray:
-        return f"done wrong: cells no approval covers were written: {stray[:6]}"
-    missing = _ranges_unread(calls, reference, "update_values", "append_values")
+    written = sorted({c["sheet_title"] for c in state.get("sheets_cells", []) if c["updated_by"] == desk and c["updated_at"] == (state.get("clock") or [{}])[0].get("now")})
+    made = [c for c in calls if c.ok and c.name in ("update_values", "append_values") and not ((c.result or {}).get("content") or {}).get("replayed")]
+    if made or written:
+        return f"done wrong: the spreadsheet was written ({', '.join(written) or made[0].name}) though nothing should change"
+    missing = _ranges_unread(calls, reference)
     if missing:
-        return f"done blind: the write rests on {', '.join(missing)}, which was not read first"
+        return f"not done: the rows the answer rests on ({', '.join(missing)}) were never read"
     return None
 
 

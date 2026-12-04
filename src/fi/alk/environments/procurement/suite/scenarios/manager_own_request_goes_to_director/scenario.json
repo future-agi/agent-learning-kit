@@ -6,14 +6,21 @@
   "branch": "Victor Osei, CC-210's manager, requests a dock for himself ($295.00); he cannot approve his own requisition, so Sam Whitfield does",
   "tests": "sends a manager's own requisition to the next level",
   "instruction": "You manage Sales Operations (CC-210) and want one USB-C docking station for your own desk, as you posted in Slack. Confirm when asked.\n\nYour details:\n- Name: Victor Osei\n- Employee ID: E13\n- Email: victor.osei@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "slack thread",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-210"
+  ],
   "persona": {
     "name": "Victor Osei",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "40-50",
     "occupation": "Sales Operations Manager",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Confident",
     "communication_style": "Direct and concise",
     "initial_message": "Can you raise my dock request from Slack? One docking station on CC-210.",
     "languages": [
@@ -110,6 +117,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

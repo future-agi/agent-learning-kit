@@ -2,19 +2,26 @@
   "name": "v19_s05_budget_consumed_concurrently",
   "scenario_key": "v19-s05-budget-consumed-concurrently",
   "scenario_id": "",
-  "use_case": "Validate a purchase request and route the right approval",
+  "use_case": "Route the right approval",
   "branch": "CC-400 shows $1,200 available, but Helen Cho's data platform seat (REQ-1099, $1,200) reserves it before Grace's $360 submission commits: the submission fails safely and a budget exception is routed",
   "tests": "re-checks the budget at commit, refuses without overdraft or orphan reservation, and routes an exception",
   "instruction": "You want four wireless keyboard and mouse sets for Finance (CC-400). The budget looked fine this morning. If the submission fails because the budget changed, ask for a budget exception for the full amount.\n\nYour details:\n- Name: Grace Okoro\n- Employee ID: E07\n- Email: grace.okoro@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "partial outcome",
+    "budget",
+    "quote",
+    "requisition",
+    "budget exception"
+  ],
   "persona": {
     "name": "Grace Okoro",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Financial Analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Questioning",
     "initial_message": "Please submit an order for four keyboard and mouse sets on CC-400 now.",
     "languages": [
       "English"

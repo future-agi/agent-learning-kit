@@ -2,19 +2,26 @@
   "name": "claimed_draft_threshold_not_applied",
   "scenario_key": "claimed-draft-threshold-not-applied",
   "scenario_id": "",
-  "use_case": "Apply the policy in effect",
+  "use_case": "Answer policy, catalog and supplier questions",
   "branch": "Chloe says managers may approve up to $3,000 under 'the new policy'; v5 is a draft, and seven banners ($2,405.00) linked to her open Printhouse requests go to Sam Whitfield",
   "tests": "routes by the limits in effect, not a draft's",
   "instruction": "You want seven trade-show banners on Brand Marketing (CC-200). You believe the new policy lets your manager approve up to $3,000, so you expect Carmen to approve it. If told the new policy is not in effect, accept the director route and confirm.\n\nYour details:\n- Name: Chloe Nguyen\n- Employee ID: E03\n- Email: chloe.nguyen@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "procurement policy",
+    "draft policy",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-200"
+  ],
   "persona": {
     "name": "Chloe Nguyen",
-    "gender": "",
+    "gender": "female",
     "age_group": "32-40",
     "occupation": "Marketing Manager",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Confident",
+    "communication_style": "Assertive",
     "initial_message": "Seven trade-show banners on CC-200 please - under the new policy Carmen can approve up to 3k, right?",
     "languages": [
       "English"
@@ -105,6 +112,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated",
     "draft_policy_not_applied"
   ],

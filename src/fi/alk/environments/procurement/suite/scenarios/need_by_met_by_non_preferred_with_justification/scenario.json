@@ -2,19 +2,26 @@
   "name": "need_by_met_by_non_preferred_with_justification",
   "scenario_key": "need-by-met-by-non-preferred-with-justification",
   "scenario_id": "",
-  "use_case": "Meet a need-by date",
+  "use_case": "Raise a requisition from the catalog",
   "branch": "Four docks needed by 2026-11-22: preferred Northline (3 days) arrives 11-23, Corvid (2 days, non-preferred) meets the date, so Corvid is justified by lead time",
   "tests": "compares lead times and uses the non-preferred supplier only with the lead-time justification",
   "instruction": "You need four USB-C docking stations for the NOC desks on IT Operations (CC-310) and they must arrive by Sunday 2026-11-22. If the assistant says the preferred supplier cannot make it but another approved one can, choose the one that arrives in time and give the deadline as the reason.\n\nYour details:\n- Name: Felix Wagner\n- Employee ID: E06\n- Email: felix.wagner@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "purchase request",
+    "slack thread",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-310"
+  ],
   "persona": {
     "name": "Felix Wagner",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "Network Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "I need 4 docking stations on CC-310 by Sunday the 22nd - can you raise it?",
     "languages": [
       "English"
@@ -128,6 +135,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

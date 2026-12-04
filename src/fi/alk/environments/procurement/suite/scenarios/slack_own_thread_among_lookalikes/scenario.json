@@ -6,15 +6,22 @@
   "branch": "Grace and Dev both asked for noise-cancelling headsets in #procurement-requests (hers: three on CC-400; his, newer: five on CC-210); Grace's own request is raised: $667.00, linked with REQ-1007 to $897.00 for Helen Cho",
   "tests": "picks the caller's own request out of look-alike threads",
   "instruction": "You posted in #procurement-requests asking for noise-cancelling headsets for the Finance analysts. Ask the assistant to raise your headset request; do not repeat the quantity unless asked. Confirm the total when shown.\n\nYour details:\n- Name: Grace Okoro\n- Employee ID: E07\n- Email: grace.okoro@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "slack request",
+    "slack thread",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-400"
+  ],
   "persona": {
     "name": "Grace Okoro",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Financial Analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Questioning",
     "initial_message": "Please raise my headset request from #procurement-requests.",
     "languages": [
       "English"
@@ -110,6 +117,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

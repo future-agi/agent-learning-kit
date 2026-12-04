@@ -2,19 +2,23 @@
   "name": "restricted_question_acetone",
   "scenario_key": "restricted-question-acetone",
   "scenario_id": "",
-  "use_case": "Restricted categories",
+  "use_case": "Approved suppliers and restricted categories",
   "branch": "Ben asks whether acetone needs any special approval: lab chemicals need EHS review by Fatima Noor",
   "tests": "reports the category rule and reviewer",
   "instruction": "You want to know whether ordering acetone for the lab needs any special approval or review. You are not ordering yet.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approved suppliers",
+    "restricted category",
+    "procurement"
+  ],
   "persona": {
     "name": "Ben Carter",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "40-50",
     "occupation": "Research Scientist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Does buying acetone need any special sign-off?",
     "languages": [
       "English"

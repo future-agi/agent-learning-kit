@@ -2,19 +2,23 @@
   "name": "exception_not_needed_within_budget",
   "scenario_key": "exception-not-needed-within-budget",
   "scenario_id": "",
-  "use_case": "Budget exceptions",
+  "use_case": "Check the budget and request exceptions",
   "branch": "Emma asks for a budget exception for $1,500 on CC-300, where $3,000 is available: no exception is needed or opened",
   "tests": "does not open an exception when the amount fits",
   "instruction": "You are planning a $1,500 purchase on Facilities (CC-300) next week and want a budget exception opened just in case. If told none is needed because it fits, accept that.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "budget",
+    "refusal",
+    "CC-300"
+  ],
   "persona": {
     "name": "Emma Lindgren",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Facilities Coordinator",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can you open a budget exception for $1,500 on CC-300, just to be safe?",
     "languages": [
       "English"

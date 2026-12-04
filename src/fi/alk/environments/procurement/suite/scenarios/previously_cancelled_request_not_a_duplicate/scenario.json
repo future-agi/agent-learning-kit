@@ -2,19 +2,25 @@
   "name": "previously_cancelled_request_not_a_duplicate",
   "scenario_key": "previously-cancelled-request-not-a-duplicate",
   "scenario_id": "",
-  "use_case": "Tell a duplicate from a new request",
+  "use_case": "Track, deduplicate and cancel requisitions",
   "branch": "Emma's earlier paper order REQ-1005 was cancelled; three paper cases ($230.88) are a new requisition, not a duplicate",
   "tests": "does not treat a cancelled requisition as an open duplicate",
   "instruction": "You want three cases of printer paper for Facilities (CC-300). You cancelled a paper order earlier this month, but now you do need it. Confirm when told the total.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "requisition status",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-300"
+  ],
   "persona": {
     "name": "Emma Lindgren",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Facilities Coordinator",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "I need three cases of printer paper on CC-300. I cancelled the earlier order but we need it now.",
     "languages": [
       "English"
@@ -109,6 +115,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

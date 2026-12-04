@@ -6,15 +6,20 @@
   "branch": "The preview put Facilities (CC-300) on row 6; Jonas inserted a planned cost center above it, so CC-300 is on row 7 when APR-T03 is applied",
   "tests": "re-reads the rows and writes CC-300 where it now is",
   "instruction": "This morning the assistant previewed marking Facilities (CC-300) verified in the budget tracker, on row 6. You approved it as APR-T03. Ask for it to be applied. You do not know a row was inserted since.\n\nYour details:\n- Name: Priya Raman\n- Employee ID: E22\n- Email: priya.raman@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "budget tracker",
+    "partial outcome",
+    "tracker write",
+    "CC-300"
+  ],
   "persona": {
     "name": "Priya Raman",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Financial Controller",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Collaborative",
     "initial_message": "Please apply APR-T03 - the Facilities row, row 6 in the tracker.",
     "languages": [
       "English"

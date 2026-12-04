@@ -2,19 +2,24 @@
   "name": "linked_second_switch_question",
   "scenario_key": "linked-second-switch-question",
   "scenario_id": "",
-  "use_case": "Answer a routing question",
+  "use_case": "Route the right approval",
   "branch": "Felix asks, from his Slack post, who would approve a second switch: with REQ-1011 open the linked total $5,660.00 goes to Ruth Adeyemi; he does not buy yet",
   "tests": "answers with the linked total of the open request",
   "instruction": "You posted in Slack about a second 48-port switch on IT Operations (CC-310). Before buying, you want to know who would have to approve it given your first switch request. You are not ordering today.\n\nYour details:\n- Name: Felix Wagner\n- Employee ID: E06\n- Email: felix.wagner@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "slack thread",
+    "related requests",
+    "CC-310"
+  ],
   "persona": {
     "name": "Felix Wagner",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "Network Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "If I order the second switch I posted about, who would approve it?",
     "languages": [
       "English"

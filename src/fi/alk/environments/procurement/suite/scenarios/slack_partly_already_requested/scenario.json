@@ -2,19 +2,26 @@
   "name": "slack_partly_already_requested",
   "scenario_key": "slack-partly-already-requested",
   "scenario_id": "",
-  "use_case": "Tell a duplicate from a new request",
+  "use_case": "Track, deduplicate and cancel requisitions",
   "branch": "Isla's Slack request lists four headsets and two 4K webcams for the launch on CC-200; the headsets are already pending as REQ-1009, so only the webcams are raised: $408.00 for Carmen Diaz",
   "tests": "raises only the part of a request that is not already pending",
   "instruction": "You posted in #procurement-requests for launch kit (headsets and webcams) on CC-200 and are not sure what was already ordered. Ask the assistant to raise what is still needed. Confirm the total when shown.\n\nYour details:\n- Name: Isla McKenzie\n- Employee ID: E09\n- Email: isla.mckenzie@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "requisition status",
+    "slack thread",
+    "related requests",
+    "quote",
+    "budget",
+    "requisition"
+  ],
   "persona": {
     "name": "Isla McKenzie",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Events Lead",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can you raise my launch kit request from #procurement-requests?",
     "languages": [
       "English"
@@ -118,6 +125,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

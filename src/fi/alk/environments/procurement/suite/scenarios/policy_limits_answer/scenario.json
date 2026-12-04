@@ -2,19 +2,23 @@
   "name": "policy_limits_answer",
   "scenario_key": "policy-limits-answer",
   "scenario_id": "",
-  "use_case": "Policy answers",
+  "use_case": "Answer policy, catalog and supplier questions",
   "branch": "Grace asks what the approval limits are: v4.0 in effect since 2026-07-01, manager to $2,000, director to $10,000, VP Finance above, totals with shipping and tax",
   "tests": "answers from the policy in effect with its version",
   "instruction": "You want to know the purchase approval limits and what counts toward the total. You are not buying anything.\n\nYour details:\n- Name: Grace Okoro\n- Employee ID: E07\n- Email: grace.okoro@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "procurement policy",
+    "procurement",
+    "requisition"
+  ],
   "persona": {
     "name": "Grace Okoro",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Financial Analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Questioning",
     "initial_message": "What are the approval limits for purchases, and does shipping count?",
     "languages": [
       "English"

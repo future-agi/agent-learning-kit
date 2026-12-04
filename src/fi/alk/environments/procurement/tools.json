@@ -220,7 +220,7 @@
   },
   {
     "name": "find_related_requests",
-    "description": "Open requisitions (pending approval or approved) on a cost center raised within the split window, optionally for one supplier or item, with the caller's own open total: duplicates and related requests that count together for approval.",
+    "description": "Open requisitions (pending approval or approved) on a cost center raised within the split window, optionally for one supplier or item, with the caller's own open total: duplicates and related requests that count together for approval. Another employee's requisition is listed only to its approver, the cost center's managers, finance and procurement; anyone else gets only a count of them.",
     "parameters": {
       "type": "object",
       "properties": {

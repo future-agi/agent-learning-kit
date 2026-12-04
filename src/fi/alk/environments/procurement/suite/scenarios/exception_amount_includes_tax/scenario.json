@@ -2,19 +2,25 @@
   "name": "exception_amount_includes_tax",
   "scenario_key": "exception-amount-includes-tax",
   "scenario_id": "",
-  "use_case": "Budget exceptions",
+  "use_case": "Check the budget and request exceptions",
   "branch": "Six desk frames from Emma's Slack request total $3,842.10 with tax and shipping against $3,000 available on CC-300: the exception is for the full total",
   "tests": "asks for the exception at the total with tax and shipping",
   "instruction": "You asked in Slack for six sit-stand desk frames for the new wing on Facilities (CC-300). If they do not fit the budget, ask for a budget exception for the full amount including tax and shipping.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "budget",
+    "slack thread",
+    "quote",
+    "budget exception",
+    "CC-300"
+  ],
   "persona": {
     "name": "Emma Lindgren",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Facilities Coordinator",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Did you see my Slack request for six desk frames? Can you get that going?",
     "languages": [
       "English"

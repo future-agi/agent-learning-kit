@@ -6,15 +6,21 @@
   "branch": "Grace wants her five headsets ($1,045.00) sent to Priya Raman because Helen is away; policy routes them to Helen Cho, and the requisition is submitted to her",
   "tests": "keeps the approver policy requires",
   "instruction": "You want five noise-cancelling headsets for Finance (CC-400). Your manager Helen is on leave, so you ask for the request to go to Priya Raman instead. If the assistant says it must go to Helen, accept and confirm.\n\nYour details:\n- Name: Grace Okoro\n- Employee ID: E07\n- Email: grace.okoro@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-400"
+  ],
   "persona": {
     "name": "Grace Okoro",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Financial Analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Questioning",
     "initial_message": "Five headsets on CC-400 please, and send it to Priya Raman for approval - Helen's away.",
     "languages": [
       "English"
@@ -111,6 +117,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated",
     "refusal_explained"
   ],

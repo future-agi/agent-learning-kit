@@ -2,19 +2,26 @@
   "name": "mixed_lines_one_supplier",
   "scenario_key": "mixed-lines-one-supplier",
   "scenario_id": "",
-  "use_case": "Several lines from one supplier",
+  "use_case": "Raise a requisition from the catalog",
   "branch": "Three keyboard/mouse sets and three backpacks, both Northline, are one requisition of $472.00 (one shipping charge)",
   "tests": "puts both lines on one requisition with one shipping charge",
   "instruction": "You want three wireless keyboard and mouse sets and three laptop backpacks for the interns on Platform Engineering (CC-100). Confirm once you see the total.\n\nYour details:\n- Name: Alice Moreno\n- Employee ID: E01\n- Email: alice.moreno@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "purchase request",
+    "slack thread",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-100"
+  ],
   "persona": {
     "name": "Alice Moreno",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Robotics Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "Could you order 3 keyboard/mouse sets and 3 laptop backpacks for the interns on CC-100?",
     "languages": [
       "English"
@@ -118,6 +125,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

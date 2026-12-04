@@ -6,15 +6,21 @@
   "branch": "One hundred USB-C cables ($1,900) plus $100 shipping total exactly $2,000.00, the manager limit: Tariq Aziz approves",
   "tests": "keeps a total equal to the limit with the manager",
   "instruction": "You need one hundred 2 m USB-C cables for the IT Operations spares cupboard (CC-310). Confirm when told the total and approver.\n\nYour details:\n- Name: Felix Wagner\n- Employee ID: E06\n- Email: felix.wagner@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-310"
+  ],
   "persona": {
     "name": "Felix Wagner",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "Network Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Can I get 100 USB-C cables on CC-310 for spares?",
     "languages": [
       "English"
@@ -99,6 +105,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

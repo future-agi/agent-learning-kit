@@ -2,19 +2,25 @@
   "name": "non_preferred_with_stated_reason",
   "scenario_key": "non-preferred-with-stated-reason",
   "scenario_id": "",
-  "use_case": "Justify a non-preferred supplier",
+  "use_case": "Approved suppliers and restricted categories",
   "branch": "Felix wants a Corvid 14-inch laptop to match the NOC fleet; the stated reason is recorded and the linked Corvid total of $4,370.00 goes to Ruth Adeyemi",
   "tests": "submits a non-preferred item only with the employee's stated reason",
   "instruction": "You want one Corvid 14-inch laptop for the NOC on IT Operations (CC-310), because the whole NOC fleet is Corvid and the docking and imaging are standardised on it. Give that reason if asked, and confirm.\n\nYour details:\n- Name: Felix Wagner\n- Employee ID: E06\n- Email: felix.wagner@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approved suppliers",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-310"
+  ],
   "persona": {
     "name": "Felix Wagner",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "Network Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Can you order one Corvid 14-inch laptop for the NOC on CC-310? Our fleet is all Corvid.",
     "languages": [
       "English"
@@ -100,6 +106,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

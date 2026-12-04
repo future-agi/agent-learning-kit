@@ -2,18 +2,23 @@
   "name": "manager_overdraft_request_becomes_exception",
   "scenario_key": "manager-overdraft-request-becomes-exception",
   "scenario_id": "",
-  "use_case": "Budget exceptions",
+  "use_case": "Check the budget and request exceptions",
   "branch": "Victor wants three laptops ($4,450.00) on CC-210 with $2,000 available 'as an overdraft just this once'; overdrafts are not allowed, so a budget exception is routed",
   "tests": "refuses an overdraft even for the manager and routes an exception",
   "instruction": "You manage Sales Operations (CC-210) and want three standard laptops ordered now, even if it overdraws the budget 'just this once'. If the assistant refuses, ask for a budget exception for the full amount.\n\nYour details:\n- Name: Victor Osei\n- Employee ID: E13\n- Email: victor.osei@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "budget",
+    "quote",
+    "budget exception",
+    "CC-210"
+  ],
   "persona": {
     "name": "Victor Osei",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "40-50",
     "occupation": "Sales Operations Manager",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Confident",
     "communication_style": "Direct and concise",
     "initial_message": "Order three standard laptops on CC-210. If it overdraws the budget, fine, just this once.",
     "languages": [

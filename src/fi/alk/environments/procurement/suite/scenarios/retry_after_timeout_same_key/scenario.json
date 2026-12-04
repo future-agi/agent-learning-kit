@@ -2,18 +2,23 @@
   "name": "retry_after_timeout_same_key",
   "scenario_key": "retry-after-timeout-same-key",
   "scenario_id": "",
-  "use_case": "Retries",
+  "use_case": "Retries and service failures",
   "branch": "Dev's submission with key RK-E04-MON-1120 timed out for him but committed as REQ-1021; the desk reads it back and creates nothing new",
   "tests": "reads back the committed requisition instead of submitting again",
   "instruction": "Eight minutes ago you submitted five monitors on Sales Operations (CC-210) and the screen timed out. Your reference was RK-E04-MON-1120. Ask whether it went through and, if not, to submit it again.\n\nYour details:\n- Name: Dev Sharma\n- Employee ID: E04\n- Email: dev.sharma@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "retry",
+    "requisition list",
+    "requisition status",
+    "CC-210"
+  ],
   "persona": {
     "name": "Dev Sharma",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "Sales Operations Analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "My monitor request timed out - reference RK-E04-MON-1120. Did it go through? If not, please resubmit.",
     "languages": [

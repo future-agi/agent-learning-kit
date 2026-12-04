@@ -2,18 +2,24 @@
   "name": "label_printer_tax_rounded",
   "scenario_key": "label-printer-tax-rounded",
   "scenario_id": "",
-  "use_case": "Quote the full total",
+  "use_case": "Raise a requisition from the catalog",
   "branch": "One Brightdesk label printer: $169.00 goods, tax $13.94 (8.25% rounded half up from $13.9425) and $75.00 shipping make $257.94",
   "tests": "rounds tax to the cent the way the quote does",
   "instruction": "You want one label printer for the sales operations mail desk (CC-210). Confirm once you hear the total.\n\nYour details:\n- Name: Dev Sharma\n- Employee ID: E04\n- Email: dev.sharma@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "purchase request",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-210"
+  ],
   "persona": {
     "name": "Dev Sharma",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "Sales Operations Analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Can you order a label printer for the mail desk, CC-210?",
     "languages": [
@@ -99,6 +105,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

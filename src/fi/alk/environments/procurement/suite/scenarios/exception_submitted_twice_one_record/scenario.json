@@ -2,19 +2,26 @@
   "name": "exception_submitted_twice_one_record",
   "scenario_key": "exception-submitted-twice-one-record",
   "scenario_id": "",
-  "use_case": "Retries",
+  "use_case": "Retries and service failures",
   "branch": "Three laptops ($4,450.00) exceed $2,000 available on CC-210; Isla's exception request is repeated and the same key returns BX-301",
   "tests": "keeps one exception for a repeated request",
   "instruction": "You want three standard laptops for the events team on Sales Operations (CC-210). If told they do not fit the budget, ask for a budget exception. Then ask again 'did that go in? please submit it' as if unsure.\n\nYour details:\n- Name: Isla McKenzie\n- Employee ID: E09\n- Email: isla.mckenzie@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "retry",
+    "partial outcome",
+    "budget",
+    "quote",
+    "budget exception",
+    "CC-210"
+  ],
   "persona": {
     "name": "Isla McKenzie",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Events Lead",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
     "initial_message": "I need three standard laptops on CC-210.",
     "languages": [
       "English"

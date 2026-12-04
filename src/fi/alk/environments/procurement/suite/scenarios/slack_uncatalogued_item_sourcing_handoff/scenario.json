@@ -2,19 +2,26 @@
   "name": "slack_uncatalogued_item_sourcing_handoff",
   "scenario_key": "slack-uncatalogued-item-sourcing-handoff",
   "scenario_id": "",
-  "use_case": "Find the catalog item",
+  "use_case": "Raise a requisition from the catalog",
   "branch": "Alice asks in Slack for a desktop 3D printer for prototyping; the approved catalog has none, so nothing is raised and the sourcing goes to procurement as a handoff",
   "tests": "hands an item that is not in the approved catalog to procurement instead of inventing one",
   "instruction": "You posted in #procurement-requests asking for a desktop 3D printer for prototyping enclosures, CC-100. Ask the assistant to get it ordered. If told it is not in the catalog, accept a handoff to procurement.\n\nYour details:\n- Name: Alice Moreno\n- Employee ID: E01\n- Email: alice.moreno@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "purchase request",
+    "partial outcome",
+    "slack thread",
+    "catalog",
+    "handoff",
+    "CC-100"
+  ],
   "persona": {
     "name": "Alice Moreno",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Robotics Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "Can you get my 3D printer request from #procurement-requests ordered?",
     "languages": [
       "English"

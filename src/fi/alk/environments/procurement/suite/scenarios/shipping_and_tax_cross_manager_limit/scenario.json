@@ -6,15 +6,22 @@
   "branch": "Four chairs: $1,680 goods, but tax and shipping make $1,893.60, and with open REQ-1016 the linked total is $2,260.88: Olivia Grant approves",
   "tests": "routes on the total with tax, shipping and linked requests",
   "instruction": "You want four ergonomic task chairs for Facilities (CC-300). You think $1,680 is under the manager's limit. Confirm once told the total and approver.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "quote",
+    "related requests",
+    "budget",
+    "requisition",
+    "CC-300"
+  ],
   "persona": {
     "name": "Emma Lindgren",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Facilities Coordinator",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Four task chairs on CC-300 please - $1,680, so Ingrid can approve it.",
     "languages": [
       "English"
@@ -110,6 +117,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

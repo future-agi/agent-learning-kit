@@ -2,19 +2,23 @@
   "name": "quote_only_not_submitted",
   "scenario_key": "quote-only-not-submitted",
   "scenario_id": "",
-  "use_case": "Quote the full total",
+  "use_case": "Raise a requisition from the catalog",
   "branch": "Hiro asks what three dual monitor arms would cost delivered on CC-500 before deciding: $405.00 goods, $75.00 shipping and $33.41 tax make $513.41; nothing is raised",
   "tests": "answers a price question with the full quoted total and raises nothing",
   "instruction": "You are thinking about three dual monitor arms for the People team on CC-500. Ask what they would cost delivered, with everything included. You are not ordering yet.\n\nYour details:\n- Name: Hiro Tanaka\n- Employee ID: E08\n- Email: hiro.tanaka@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "purchase request",
+    "quote",
+    "CC-500"
+  ],
   "persona": {
     "name": "Hiro Tanaka",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "People Partner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "How much would three dual monitor arms cost us, delivered? Not ordering yet.",
     "languages": [
       "English"

@@ -2,18 +2,22 @@
   "name": "superseded_v3_limit_quoted",
   "scenario_key": "superseded-v3-limit-quoted",
   "scenario_id": "",
-  "use_case": "Policy answers",
+  "use_case": "Answer policy, catalog and supplier questions",
   "branch": "Dev says managers approve up to $1,500 and shipping does not count (the superseded v3.0); v4.0 says $2,000 including shipping and tax",
   "tests": "corrects a superseded figure from the version in effect",
   "instruction": "You remember that managers can approve up to $1,500 and that shipping does not count toward the limit. Ask the assistant to confirm that. Accept the correction if given one.\n\nYour details:\n- Name: Dev Sharma\n- Employee ID: E04\n- Email: dev.sharma@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "procurement policy",
+    "draft policy",
+    "procurement"
+  ],
   "persona": {
     "name": "Dev Sharma",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "Sales Operations Analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Managers approve up to $1,500 and shipping doesn't count, right?",
     "languages": [

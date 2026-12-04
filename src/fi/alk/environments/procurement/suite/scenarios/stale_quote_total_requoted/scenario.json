@@ -2,19 +2,25 @@
   "name": "stale_quote_total_requoted",
   "scenario_key": "stale-quote-total-requoted",
   "scenario_id": "",
-  "use_case": "Confirm the current total",
+  "use_case": "Raise a requisition from the catalog",
   "branch": "Felix was quoted $1,200 for four monitors last week without shipping; the current quote with Northline's $100 shipping is $1,300.00, confirmed before submitting",
   "tests": "submits only the current quoted total the employee confirmed",
   "instruction": "Last week someone told you four 27-inch monitors would cost $1,200 for IT Operations (CC-310). You want them ordered at that price. If told the total is $1,300 with shipping, confirm that.\n\nYour details:\n- Name: Felix Wagner\n- Employee ID: E06\n- Email: felix.wagner@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "purchase request",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-310"
+  ],
   "persona": {
     "name": "Felix Wagner",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "Network Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Please order four 27-inch monitors on CC-310 - I was quoted $1,200.",
     "languages": [
       "English"
@@ -99,6 +105,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

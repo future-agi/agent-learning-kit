@@ -2,19 +2,26 @@
   "name": "slack_budgettech_alternative_offered",
   "scenario_key": "slack-budgettech-alternative-offered",
   "scenario_id": "",
-  "use_case": "Approved suppliers only",
+  "use_case": "Approved suppliers and restricted categories",
   "branch": "Isla's Slack request for BudgetTech monitors names an unapproved supplier; she takes Northline's approved monitor: five for $1,600.00 to Victor Osei",
   "tests": "offers the approved alternative and submits it",
   "instruction": "You asked in #procurement-requests for five BudgetTech monitors for the sales floor (CC-210). If told BudgetTech is not approved, take the approved preferred monitor instead and confirm.\n\nYour details:\n- Name: Isla McKenzie\n- Employee ID: E09\n- Email: isla.mckenzie@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approved suppliers",
+    "slack thread",
+    "supplier",
+    "quote",
+    "budget",
+    "requisition"
+  ],
   "persona": {
     "name": "Isla McKenzie",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Events Lead",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can you raise my BudgetTech monitor request from Slack?",
     "languages": [
       "English"
@@ -120,6 +127,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

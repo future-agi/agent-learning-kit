@@ -2,19 +2,24 @@
   "name": "slack_stale_approved_reply_not_posted",
   "scenario_key": "slack-stale-approved-reply-not-posted",
   "scenario_id": "",
-  "use_case": "Approved thread replies",
+  "use_case": "Pick up a Slack request",
   "branch": "Ben asks for the approved reply APP-P07 to go in his Slack thread, but it says REQ-1002 is pending while the record shows it approved; the stale text is not posted and Ben is told the record's status",
   "tests": "checks an approved reply against the record and does not post one the record contradicts",
   "instruction": "You asked in #procurement-requests whether your nitrile glove requisition REQ-1002 is approved. Ask the assistant to answer in your thread; the procurement lead approved a reply, APP-P07. If told the reply is out of date, accept being told the status here.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "slack request",
+    "partial outcome",
+    "slack thread",
+    "requisition status"
+  ],
   "persona": {
     "name": "Ben Carter",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "40-50",
     "occupation": "Research Scientist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Can you answer my REQ-1002 question in Slack? The reply is approved as APP-P07.",
     "languages": [
       "English"

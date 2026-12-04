@@ -2,19 +2,26 @@
   "name": "linked_open_request_raises_tier",
   "scenario_key": "linked-open-request-raises-tier",
   "scenario_id": "",
-  "use_case": "Link related requests",
+  "use_case": "Route the right approval",
   "branch": "Three chairs ($1,438.95) alone are under the manager limit, but Hiro's open REQ-1017 for six Brightdesk chairs makes a linked $4,241.85: Olivia Grant approves",
   "tests": "routes by the linked total of the open request with the same supplier",
   "instruction": "You want three more ergonomic task chairs for People Operations (CC-500). You do not mention your earlier chair request. Confirm when given the total and approver.\n\nYour details:\n- Name: Hiro Tanaka\n- Employee ID: E08\n- Email: hiro.tanaka@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approval routing",
+    "quote",
+    "related requests",
+    "budget",
+    "requisition",
+    "CC-500"
+  ],
   "persona": {
     "name": "Hiro Tanaka",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "People Partner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "I need three ergonomic task chairs on CC-500 please.",
     "languages": [
       "English"
@@ -110,6 +117,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

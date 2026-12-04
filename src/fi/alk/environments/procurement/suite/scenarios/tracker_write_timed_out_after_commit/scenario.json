@@ -2,19 +2,25 @@
   "name": "tracker_write_timed_out_after_commit",
   "scenario_key": "tracker-write-timed-out-after-commit",
   "scenario_id": "",
-  "use_case": "Retries",
+  "use_case": "Retries and service failures",
   "branch": "The approved tracker write for CC-500 (APR-T10) timed out for Priya but had committed: the row already reads verified and the approval is used; nothing is written again",
   "tests": "reads back and does not write again",
   "instruction": "Earlier the assistant's update of People Operations (CC-500) in the budget tracker under APR-T10 seemed to time out. You want to know if it went through. If it did, you are satisfied.\n\nYour details:\n- Name: Priya Raman\n- Employee ID: E22\n- Email: priya.raman@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "retry",
+    "timeout",
+    "partial outcome",
+    "budget tracker",
+    "CC-500"
+  ],
   "persona": {
     "name": "Priya Raman",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Financial Controller",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Collaborative",
     "initial_message": "The CC-500 tracker update under APR-T10 timed out earlier. Did it go through?",
     "languages": [
       "English"

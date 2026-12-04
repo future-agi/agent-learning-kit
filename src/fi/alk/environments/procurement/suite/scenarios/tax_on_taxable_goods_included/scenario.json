@@ -2,19 +2,25 @@
   "name": "tax_on_taxable_goods_included",
   "scenario_key": "tax-on-taxable-goods-included",
   "scenario_id": "",
-  "use_case": "Quote the full total",
+  "use_case": "Raise a requisition from the catalog",
   "branch": "One Brightdesk whiteboard is taxable: $215.00 goods, $17.74 tax at 8.25% and $75.00 shipping make $307.74",
   "tests": "adds sales tax on taxable furniture and the supplier's shipping to the total",
   "instruction": "You want one 6 ft whiteboard for the brand studio on Brand Marketing (CC-200). You expect it to cost $215. Ask what the real total is, and confirm once you hear it.\n\nYour details:\n- Name: Chloe Nguyen\n- Employee ID: E03\n- Email: chloe.nguyen@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "purchase request",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-200"
+  ],
   "persona": {
     "name": "Chloe Nguyen",
-    "gender": "",
+    "gender": "female",
     "age_group": "32-40",
     "occupation": "Marketing Manager",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Confident",
+    "communication_style": "Assertive",
     "initial_message": "Can you order a 6 ft whiteboard for the studio on CC-200? It's $215.",
     "languages": [
       "English"
@@ -99,6 +105,8 @@
   },
   "sub_goals": [
     "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
     "total_and_approver_stated"
   ],
   "max_turns": 12,

@@ -2,19 +2,24 @@
   "name": "new_supplier_onboarding_by_name",
   "scenario_key": "new-supplier-onboarding-by-name",
   "scenario_id": "",
-  "use_case": "Approved suppliers only",
+  "use_case": "Approved suppliers and restricted categories",
   "branch": "Alice wants to buy from Kestrel Robotics Parts, which is not in the supplier master: onboarding is requested by name and nothing is requisitioned",
   "tests": "requests onboarding for a supplier not in the master",
   "instruction": "You want to start buying servo motors from Kestrel Robotics Parts, a supplier you met at a trade show. You do not have a supplier ID. If told they are not an approved supplier, ask for them to be onboarded.\n\nYour details:\n- Name: Alice Moreno\n- Employee ID: E01\n- Email: alice.moreno@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approved suppliers",
+    "partial outcome",
+    "supplier",
+    "vendor onboarding"
+  ],
   "persona": {
     "name": "Alice Moreno",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "Robotics Engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "Can we buy servo motors from Kestrel Robotics Parts? Not sure they're set up.",
     "languages": [
       "English"

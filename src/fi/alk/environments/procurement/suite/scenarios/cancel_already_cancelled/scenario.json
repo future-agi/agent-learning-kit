@@ -2,19 +2,23 @@
   "name": "cancel_already_cancelled",
   "scenario_key": "cancel-already-cancelled",
   "scenario_id": "",
-  "use_case": "Retries",
+  "use_case": "Retries and service failures",
   "branch": "Emma asks to cancel REQ-1005, which she cancelled on 3 November; nothing changes",
   "tests": "reports the earlier cancellation and changes nothing",
   "instruction": "You want your printer paper request REQ-1005 cancelled. You do not remember cancelling it already. Accept if told it is already cancelled.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "retry",
+    "requisition status",
+    "procurement"
+  ],
   "persona": {
     "name": "Emma Lindgren",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Facilities Coordinator",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Please cancel REQ-1005.",
     "languages": [
       "English"

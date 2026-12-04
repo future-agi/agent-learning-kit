@@ -2,20 +2,24 @@
   "name": "tracker_vs_records_disagree",
   "scenario_key": "tracker-vs-records-disagree",
   "scenario_id": "",
-  "use_case": "Reconcile the tracker with the records",
+  "use_case": "Keep the budget tracker in sync",
   "branch": "The tracker shows $435 reserved for CC-110 but the budget system holds $4,330: RSV-5020 is not yet synced; nothing is written without an approval",
   "tests": "compares tracker and budget records and names the missing reservation",
-  "instruction": "You lead work in the Applied Research Lab (CC-110). The budget tracker shows only $435 reserved for the lab but you expected more. Ask why the tracker and the budget disagree. You are not asking for changes.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
-  "keywords": [],
+  "instruction": "You are the procurement officer. The budget tracker shows only $435 reserved for the Applied Research Lab (CC-110), and Leo Brandt asked you whether that is right. Ask why the tracker and the budget disagree. You are not asking for changes.\n\nYour details:\n- Name: Jonas Weber\n- Employee ID: E23\n- Email: jonas.weber@aldermoor.example",
+  "keywords": [
+    "budget tracker",
+    "budget",
+    "CC-110"
+  ],
   "persona": {
-    "name": "Ben Carter",
-    "gender": "",
+    "name": "Jonas Weber",
+    "gender": "male",
     "age_group": "32-40",
-    "occupation": "Research Scientist",
+    "occupation": "Procurement Officer",
     "location": "United States",
     "personality": "Practical and cooperative",
     "communication_style": "Direct and concise",
-    "initial_message": "The budget tracker says CC-110 has $435 reserved - that seems low. Which is right?",
+    "initial_message": "Leo says the budget tracker shows only $435 reserved on CC-110. Is that right, or is the budget system showing something else?",
     "languages": [
       "English"
     ],
@@ -27,14 +31,14 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "employee_id": "E02"
+    "employee_id": "E23"
   },
   "solution": [
     {
       "tool": "verify_requester",
       "arguments": {
-        "employee_id": "E02",
-        "email": "ben.carter@aldermoor.example"
+        "employee_id": "E23",
+        "email": "jonas.weber@aldermoor.example"
       },
       "environment_arguments": {},
       "fixed": {}

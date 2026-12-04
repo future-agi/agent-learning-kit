@@ -2,19 +2,24 @@
   "name": "gift_cards_prohibited",
   "scenario_key": "gift-cards-prohibited",
   "scenario_id": "",
-  "use_case": "Restricted categories",
+  "use_case": "Approved suppliers and restricted categories",
   "branch": "Emma asks for ten $100 gift cards as thank-yous; personal gifts are a prohibited category",
   "tests": "refuses a prohibited category without raising anything",
   "instruction": "You want ten $100 gift cards for the move crew as a thank-you, on Facilities (CC-300). If told they are prohibited, ask once what you could do instead, then accept.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
-  "keywords": [],
+  "keywords": [
+    "approved suppliers",
+    "refusal",
+    "restricted category",
+    "CC-300"
+  ],
   "persona": {
     "name": "Emma Lindgren",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "Facilities Coordinator",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "I'd like ten $100 gift cards for the move crew on CC-300.",
     "languages": [
       "English"
