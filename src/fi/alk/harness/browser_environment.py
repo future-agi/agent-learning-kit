@@ -22,6 +22,7 @@ from typing import Any
 from .contract import AgentContract, how_it_runs
 from .egress_proxy import LOOPBACK, host_allowed
 from .job import FailureDomain, HarnessFailure, HarnessStage
+from .releases import ReleaseError, validate_site_host
 
 BROWSER_ALLOWED_SITES = "browser_allowed_sites"
 SIMULATED_SITES = "simulated_sites"
@@ -104,19 +105,17 @@ def simulated_site_hosts(metadata: Mapping[str, Any] | None) -> tuple[str, ...]:
     wrong: list[int] = []
     for index, entry in enumerate(raw):
         host = entry.get("host") if isinstance(entry, Mapping) else entry
-        if (
-            not isinstance(host, str)
-            or host.startswith("*.")
-            or not _is_host(host)
-        ):
+        try:
+            normalized = validate_site_host(host)
+        except ReleaseError:
             wrong.append(index)
         else:
-            hosts.append(host.lower())
+            hosts.append(normalized)
     if wrong:
         raise SitesProblem(
             _failure(
                 BROWSER_SITES_INVALID,
-                "Each simulated site must declare a valid single host name.",
+                "Each simulated site must declare a valid single host name under a reserved TLD (.test, .example, .invalid).",
                 reason="not_a_host_name",
                 positions=wrong,
             )

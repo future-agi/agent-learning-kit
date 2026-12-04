@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import httpx
 from starlette.testclient import TestClient
 
 from fi.alk.environments import designed
@@ -15,10 +16,9 @@ from fi.alk.harness import call_runner as cr
 from fi.alk.harness.bindings import BoundResult
 from fi.alk.harness.releases import TOOLS, WORLD, load_tools, world_seed_sql, PolicyProfile
 from fi.alk.harness.site_server import (
-    CACHE_CONTROL_HEADER,
-    CSP_HEADER,
     SITE_DIRECT_ACCESS,
     SITE_KEY_HEADER,
+    _resolve_static_file,
     build_app,
 )
 from fi.alk.harness.world_tools import WorldTools, load_handlers
@@ -56,8 +56,9 @@ def _site_dir(tmp_path: Path) -> Path:
 
 
 def _assert_security_headers(response) -> None:
-    assert response.headers["content-security-policy"] == CSP_HEADER
-    assert response.headers["cache-control"] == CACHE_CONTROL_HEADER
+    assert response.headers["content-security-policy"] == "default-src 'self'"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
 
 
 def test_healthz_answers_without_site_key_and_carries_security_headers(tmp_path: Path) -> None:
@@ -95,8 +96,13 @@ def test_missing_or_wrong_site_key_returns_403_and_records_direct_access(tmp_pat
             headers={SITE_KEY_HEADER: "wrong-key"},
             json={"title": "Bypass", "list": "Work"},
         )
+        r_api_non_ascii = client.post(
+            "/api/taskly_add_todo",
+            headers=httpx.Headers([(SITE_KEY_HEADER.encode("ascii"), b"bad-\xe9\xff-key")]),
+            json={"title": "Bypass", "list": "Work"},
+        )
 
-    for resp in (r_page, r_api_missing, r_api_wrong):
+    for resp in (r_page, r_api_missing, r_api_wrong, r_api_non_ascii):
         assert resp.status_code == 403
         assert resp.json()["ok"] is False
         _assert_security_headers(resp)
@@ -105,15 +111,29 @@ def test_missing_or_wrong_site_key_returns_403_and_records_direct_access(tmp_pat
         (SITE_DIRECT_ACCESS, "GET", "/"),
         ("taskly_add_todo", "POST", "/api/taskly_add_todo"),
         ("taskly_add_todo", "POST", "/api/taskly_add_todo"),
+        ("taskly_add_todo", "POST", "/api/taskly_add_todo"),
     ]
 
 
 def test_static_files_spa_fallback_and_path_traversal_refusal(tmp_path: Path) -> None:
     world = _FakeWorld()
-    (tmp_path / "outside.txt").write_text("secret", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    site = _site_dir(tmp_path)
+    (site / "sub").mkdir()
+    escape_link = site / "escape.txt"
+    escape_link.symlink_to(outside)
+
+    # Direct resolver checks: parent traversal and symlinks escaping site_root return None.
+    site_root = site.resolve()
+    assert _resolve_static_file(site_root, "../outside.txt") is None
+    assert _resolve_static_file(site_root, "/../outside.txt") is None
+    assert _resolve_static_file(site_root, "/sub/../../outside.txt") is None
+    assert _resolve_static_file(site_root, "/escape.txt") is None
+
     app = build_app(
         world,  # type: ignore[arg-type]
-        site_dir=_site_dir(tmp_path),
+        site_dir=site,
         site_key="k",
         on_direct_access=lambda *_: None,
     )
@@ -124,7 +144,10 @@ def test_static_files_spa_fallback_and_path_traversal_refusal(tmp_path: Path) ->
         r_css = client.get("/styles.css", headers=headers)
         r_js = client.get("/app.js", headers=headers)
         r_missing_asset = client.get("/missing.js", headers=headers)
-        r_escape = client.get("/../outside.txt", headers=headers)
+        r_encoded_escape = client.get("/%2e%2e/outside.txt", headers=headers)
+        r_slash_escape = client.get("/..%2Foutside.txt", headers=headers)
+        r_nested_escape = client.get("/sub/%2e%2e/%2e%2e/outside.txt", headers=headers)
+        r_symlink_escape = client.get("/escape.txt", headers=headers)
         r_api_get = client.get("/api/taskly_list_todos", headers=headers)
 
     assert r_index.status_code == 200 and "Taskly" in r_index.text
@@ -132,9 +155,22 @@ def test_static_files_spa_fallback_and_path_traversal_refusal(tmp_path: Path) ->
     assert r_css.status_code == 200 and "text/css" in r_css.headers["content-type"]
     assert r_js.status_code == 200 and "javascript" in r_js.headers["content-type"]
     assert r_missing_asset.status_code == 404
-    assert r_escape.status_code == 404
+    for resp in (r_encoded_escape, r_slash_escape, r_nested_escape, r_symlink_escape):
+        assert resp.status_code == 404
+        assert "secret" not in resp.text
     assert r_api_get.status_code == 405
-    for resp in (r_index, r_route, r_css, r_js, r_missing_asset, r_escape, r_api_get):
+    for resp in (
+        r_index,
+        r_route,
+        r_css,
+        r_js,
+        r_missing_asset,
+        r_encoded_escape,
+        r_slash_escape,
+        r_nested_escape,
+        r_symlink_escape,
+        r_api_get,
+    ):
         _assert_security_headers(resp)
 
 

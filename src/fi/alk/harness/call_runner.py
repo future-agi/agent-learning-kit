@@ -2531,17 +2531,13 @@ def world_failure_notices(log: Sequence[Mapping[str, Any]] | None) -> list[dict[
 NO_RESET_RECORD = "No reset record: whether this trial started from the site's seed could not be read."
 
 
-def is_site_bundle(
+def simulated_sites_from_bundle(
     bundle_dir: Path | str | None,
-    runtime: Any = None,
     metadata: Mapping[str, Any] | None = None,
-) -> bool:
-    """Whether this trial runs against a simulated website (`site` endpoint or `metadata.simulated_sites`)."""
-    endpoints = getattr(runtime, "endpoints", None)
-    if isinstance(endpoints, Mapping) and endpoints.get("site") is not None:
-        return True
-    if isinstance(metadata, Mapping) and metadata.get("simulated_sites"):
-        return True
+) -> list[dict[str, Any]]:
+    """Simulated site entries declared in `metadata.simulated_sites` or `bundle_dir/manifest.json`."""
+    if isinstance(metadata, Mapping) and isinstance(metadata.get("simulated_sites"), list):
+        return [dict(item) for item in metadata["simulated_sites"] if isinstance(item, Mapping)]
     if bundle_dir is not None:
         manifest_path = Path(bundle_dir) / "manifest.json"
         if manifest_path.is_file():
@@ -2551,9 +2547,27 @@ def is_site_bundle(
                 raw = None
             if isinstance(raw, Mapping):
                 bundle_meta = raw.get("metadata")
-                if isinstance(bundle_meta, Mapping) and bundle_meta.get("simulated_sites"):
-                    return True
-    return False
+                if isinstance(bundle_meta, Mapping) and isinstance(
+                    bundle_meta.get("simulated_sites"), list
+                ):
+                    return [
+                        dict(item)
+                        for item in bundle_meta["simulated_sites"]
+                        if isinstance(item, Mapping)
+                    ]
+    return []
+
+
+def is_site_bundle(
+    bundle_dir: Path | str | None,
+    runtime: Any = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether this trial runs against a simulated website (`site` endpoint or `metadata.simulated_sites`)."""
+    endpoints = getattr(runtime, "endpoints", None)
+    if isinstance(endpoints, Mapping) and endpoints.get("site") is not None:
+        return True
+    return bool(simulated_sites_from_bundle(bundle_dir, metadata=metadata))
 
 
 def missing_evidence(
@@ -5143,6 +5157,11 @@ class TrialRecords:
             self._starts[key] = (None, state)
             self._read_before_setup.add(key)
 
+    def enable_sealed_seed_requirement(self) -> None:
+        """Require a sealed seed digest (so missing seed reads `unknown`, never `first_trial`)."""
+        with self._lock:
+            self._require_sealed_seed = True
+
     def peek_start(self, key: Any) -> dict[str, Any] | None:
         """Read a trial's recorded start without consuming it."""
         with self._lock:
@@ -5184,6 +5203,29 @@ class TrialRecords:
             return {"records": {"unreadable": True}, "start": start}
         # The end state itself is kept apart (`END_STATE_KEY`): stored as its own artifact, never in the transcript.
         return {"records": diff(before, after), "start": start, END_STATE_KEY: after}
+
+
+async def record_before_setup(
+    records: TrialRecords,
+    reset_ms_by_key: dict[int, int],
+    runtime: EnvironmentRuntime,
+    *,
+    reset_ms: int | None = None,
+) -> dict[str, Any] | None:
+    """Record a trial's pre-setup start state and optional lease reset duration for a runner."""
+    if runtime.endpoints.get("site") is not None:
+        records.enable_sealed_seed_requirement()
+    world_db = runtime.endpoints.get("world_db")
+    dsn = world_db.address if world_db is not None and world_db.protocol == "postgres" else None
+    await asyncio.to_thread(records.before_setup, id(runtime), dsn)
+    if reset_ms is not None:
+        reset_ms_by_key[id(runtime)] = reset_ms
+    else:
+        reset_ms_by_key.pop(id(runtime), None)
+    state = records.peek_start(id(runtime))
+    if state is None:
+        return None
+    return {**state, **({"reset_ms": reset_ms} if reset_ms is not None else {})}
 
 
 def sealed_seed(work_directory: Path) -> Callable[[], dict[str, str] | None]:

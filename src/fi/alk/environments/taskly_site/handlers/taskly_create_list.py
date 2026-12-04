@@ -5,6 +5,8 @@ def handle(args, db):
     name = str(args.get("name") or "").strip()
     if not name:
         raise ToolError("List name must not be empty.")
+    if name.lower() in ("all", "*"):
+        raise ToolError(f"List name {name!r} is reserved.")
 
     color = str(args.get("color") or "#4f46e5").strip() or "#4f46e5"
     existing = db.query("SELECT id, name, sort_order FROM taskly_lists ORDER BY sort_order, id")

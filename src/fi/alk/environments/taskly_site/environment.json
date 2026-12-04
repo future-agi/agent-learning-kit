@@ -1,5 +1,5 @@
 {
-  "derived_from": "t47_simulated_websites:taskly_v1",
+  "derived_from": "simulated_websites:taskly_v1",
   "name": "taskly_site",
   "notes": "Taskly 1.0 simulated website (app.taskly.test): 4 lists (Home, Work, Health, Personal), 120 seeded todos in Seed A (80 open, 40 done), and 3 users. Served as static HTML/CSS/JS by site-server with 6 handlers exposed at /api/taskly_*; sessions stay strictly browser-side in sessionStorage with zero _alk_* tables in world.sql. Completed todos cannot be deleted directly (system invariant).",
   "sequences": [

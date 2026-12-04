@@ -166,6 +166,23 @@ body {
   margin-bottom: 12px;
 }
 
+.field-row-compact {
+  margin-bottom: 0;
+}
+
+.input-grow {
+  flex: 1;
+  min-width: 200px;
+}
+
+.input-flex {
+  flex: 1;
+}
+
+.btn-link {
+  text-decoration: none;
+}
+
 input[type="text"],
 input[type="search"],
 select,

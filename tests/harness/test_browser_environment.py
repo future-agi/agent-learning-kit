@@ -373,8 +373,30 @@ def test_simulated_sites_with_live_sites_still_enforces_egress_on_live_hosts():
     assert failure.details == {"sites": ["outside.example.org"]}
 
 
-@pytest.mark.parametrize("bad_entry", [{"host": "localhost"}, {"host": "*.taskly.test"}, {"host": "https://app.taskly.test"}])
+@pytest.mark.parametrize(
+    "bad_entry",
+    [
+        {"host": "localhost"},
+        {"host": "*.taskly.test"},
+        {"host": "https://app.taskly.test"},
+        {"host": "github.com"},
+        "github.com",
+        {"host": "app.taskly.dev"},
+        {"host": "127.0.0.1"},
+    ],
+)
 def test_malformed_simulated_site_host_is_refused(bad_entry):
     failure = _problem({"simulated_sites": [bad_entry]}).failure
+    assert failure.code == BROWSER_SITES_INVALID
+    assert failure.details == {"reason": "not_a_host_name", "positions": [0]}
+
+
+def test_real_domain_in_simulated_sites_cannot_bypass_egress():
+    failure = _problem(
+        {
+            "simulated_sites": ["github.com"],
+            "egress_allowed_hosts": [],
+        }
+    ).failure
     assert failure.code == BROWSER_SITES_INVALID
     assert failure.details == {"reason": "not_a_host_name", "positions": [0]}

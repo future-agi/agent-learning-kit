@@ -63,9 +63,14 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload || {}),
     });
-    const data = await response.json();
-    if (!response.ok || !data.ok) {
-      throw new Error(data.error || "Request failed");
+    let data = null;
+    try {
+      data = await response.json();
+    } catch (_err) {
+      data = null;
+    }
+    if (!response.ok || !data || !data.ok) {
+      throw new Error((data && data.error) || "Request failed");
     }
     return data.result;
   }
@@ -98,9 +103,11 @@
     return window.location.pathname || "/";
   }
 
-  function navigate(path) {
+  function navigate(path, options) {
     window.history.pushState({}, "", path);
-    showBanner("", "");
+    if (!options || !options.keepBanner) {
+      showBanner("", "");
+    }
     render();
   }
 
@@ -115,7 +122,7 @@
     });
   }
 
-  async function handleToggle(todoId, nextStatus) {
+  async function handleToggle(todoId, nextStatus, checkbox) {
     try {
       await postJson("/api/taskly_set_status", {
         todo_id: todoId,
@@ -124,6 +131,9 @@
       showBanner("Updated " + todoId + " to " + nextStatus + ".", "success");
       await render();
     } catch (err) {
+      if (checkbox) {
+        checkbox.checked = !checkbox.checked;
+      }
       showBanner(err.message, "error");
     }
   }
@@ -211,7 +221,7 @@
     container.querySelectorAll(".todo-toggle").forEach(function (box) {
       box.addEventListener("change", function () {
         const todoId = box.getAttribute("data-id");
-        handleToggle(todoId, box.checked ? "done" : "open");
+        handleToggle(todoId, box.checked ? "done" : "open", box);
       });
     });
     container.querySelectorAll(".todo-delete").forEach(function (btn) {
@@ -283,7 +293,7 @@
     root.innerHTML =
       '<section class="card">' +
       '<form id="add-todo-form" class="field-row">' +
-      '<input type="text" id="new-todo-title" placeholder="Add a todo..." required style="flex:1;min-width:200px">' +
+      '<input type="text" id="new-todo-title" class="input-grow" placeholder="Add a todo..." required>' +
       '<select id="new-todo-list" aria-label="List">' +
       listOptions +
       "</select>" +
@@ -298,7 +308,7 @@
       '<section class="card">' +
       '<div class="toolbar">' +
       tabsHtml +
-      '<div class="field-row" style="margin-bottom:0">' +
+      '<div class="field-row field-row-compact">' +
       '<input type="search" id="search-input" placeholder="Filter todos..." value="' +
       escapeHtml(state.search) +
       '">' +
@@ -361,7 +371,7 @@
     root.innerHTML =
       '<section class="card">' +
       '<div class="toolbar"><h2>Lists</h2>' +
-      '<a href="/lists/new" data-nav="/lists/new" class="btn btn-primary" style="text-decoration:none">Create list</a>' +
+      '<a href="/lists/new" data-nav="/lists/new" class="btn btn-primary btn-link">Create list</a>' +
       "</div>" +
       '<div class="list-grid">' +
       state.lists
@@ -401,7 +411,7 @@
       '<section class="card">' +
       "<h2>Create a new list</h2>" +
       '<form id="new-list-form" class="field-row">' +
-      '<input type="text" id="list-name-input" placeholder="List name (e.g. Travel)" required style="flex:1">' +
+      '<input type="text" id="list-name-input" class="input-flex" placeholder="List name (e.g. Travel)" required>' +
       '<input type="text" id="list-color-input" value="#4f46e5" aria-label="Color">' +
       '<button type="submit" class="btn btn-primary">Create list</button>' +
       "</form>" +
@@ -420,7 +430,7 @@
           });
           state.activeList = res.list.name;
           showBanner("Created list " + res.list.name + ".", "success");
-          navigate("/");
+          navigate("/", { keepBanner: true });
         } catch (err) {
           showBanner(err.message, "error");
         }
@@ -488,7 +498,7 @@
         const email = document.getElementById("login-user-select").value;
         setCurrentUserEmail(email);
         showBanner("Signed in as " + email + ".", "success");
-        navigate("/");
+        navigate("/", { keepBanner: true });
       });
   }
 

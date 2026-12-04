@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
@@ -204,16 +205,66 @@ _SITE_HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _SITE_HOST_PATTERN = re.compile(rf"^{_SITE_HOST_LABEL}(?:\.{_SITE_HOST_LABEL})+$", re.ASCII)
 # RFC 2606 non-resolving TLDs only (never .localhost, which resolves to loopback).
 _RESERVED_SITE_TLDS = frozenset({"test", "example", "invalid"})
-_SITE_EXTERNAL_SCHEME = re.compile(
-    r"\b(?:https?|wss?)://([A-Za-z0-9._:-]+)", re.IGNORECASE | re.ASCII
+_SITE_BINARY_EXTENSIONS = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".avif",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".eot",
+    }
 )
-_SITE_PROTOCOL_RELATIVE = re.compile(
-    r"""['"(]\s*//([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)""",
+_SITE_JS_EXTENSIONS = frozenset({".js", ".mjs", ".cjs"})
+_SITE_EXTERNAL_SCHEME = re.compile(
+    r"\b(?:https?|wss?)://[^\s\"'`<>()]+", re.IGNORECASE | re.ASCII
+)
+_SITE_PROTOCOL_RELATIVE_STRICT = re.compile(
+    r"""['"`(=,]\s*(?://|/\\)([^\s"'`<>()]+)""",
     re.ASCII,
 )
+_SITE_PROTOCOL_RELATIVE_MARKUP = re.compile(
+    r"""(?:^|[\s"'`(=,])(?://|/\\)([^\s"'`<>()]+)""",
+    re.ASCII,
+)
+_SITE_BACKSLASH_RELATIVE = re.compile(r"/\\([^\s\"'`<>()]+)", re.ASCII)
 _SITE_API_CALL = re.compile(r"/api/([A-Za-z_][A-Za-z0-9_-]*)")
 _SITE_SEED_PREVIEW_ROWS = 20
 _SITE_RUNTIME_TABLES = frozenset({"clock", "session_caller", "current_actor"})
+
+
+def _check_site_url_authority(raw_url: str, *, own_host: str, rel: str) -> None:
+    """Refuse any URL whose authority is not `own_host` (including userinfo, IPv6, percent-encoding)."""
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError as exc:
+        raise ReleaseError(
+            "site_external_reference",
+            f"{rel}: malformed URL {raw_url!r} is forbidden in a simulated site",
+        ) from exc
+    netloc = parsed.netloc
+    if (
+        not netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in netloc
+        or "[" in netloc
+        or "]" in netloc
+        or "%" in netloc
+        or "\\" in netloc
+        or not parsed.hostname
+        or parsed.hostname.lower() != own_host
+    ):
+        raise ReleaseError(
+            "site_external_reference",
+            f"{rel}: external URL authority {netloc!r} is forbidden in a simulated site",
+        )
 
 
 class SiteManifest(_Strict):
@@ -302,24 +353,29 @@ def _check_site(root: Path, tools: Sequence[ToolDefinition]) -> SiteManifest | N
         rel = path.relative_to(root).as_posix()
         if _is_stray(path.relative_to(root)):
             continue
+        if path.suffix.lower() in _SITE_BINARY_EXTENSIONS:
+            continue
         try:
             text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
+        except UnicodeDecodeError as exc:
+            raise ReleaseError(
+                "site_external_reference",
+                f"{rel}: non-UTF-8 text asset cannot be verified for external references",
+            ) from exc
         for match in _SITE_EXTERNAL_SCHEME.finditer(text):
-            host = match.group(1).split(":", 1)[0].lower()
-            if host != own_host:
-                raise ReleaseError(
-                    "site_external_reference",
-                    f"{rel}: external URL host {host!r} is forbidden in a simulated site",
-                )
-        for match in _SITE_PROTOCOL_RELATIVE.finditer(text):
-            host = match.group(1).lower()
-            if host != own_host:
-                raise ReleaseError(
-                    "site_external_reference",
-                    f"{rel}: external protocol-relative URL host {host!r} is forbidden",
-                )
+            _check_site_url_authority(match.group(0), own_host=own_host, rel=rel)
+        proto_pattern = (
+            _SITE_PROTOCOL_RELATIVE_STRICT
+            if path.suffix.lower() in _SITE_JS_EXTENSIONS
+            else _SITE_PROTOCOL_RELATIVE_MARKUP
+        )
+        for match in proto_pattern.finditer(text):
+            target = match.group(1)
+            if target.startswith("/"):
+                continue
+            _check_site_url_authority("http://" + target, own_host=own_host, rel=rel)
+        for match in _SITE_BACKSLASH_RELATIVE.finditer(text):
+            _check_site_url_authority("http://" + match.group(1), own_host=own_host, rel=rel)
         for match in _SITE_API_CALL.finditer(text):
             tool_name = match.group(1)
             if tool_name not in known_tools:
@@ -2345,7 +2401,15 @@ def _contract(
 def _copy_site_assets(world_root: Path, server: Path) -> None:
     """Copy a simulated site's static assets and manifest into the bundle's tool-server dir."""
     if (world_root / SITE).is_dir():
-        shutil.copytree(world_root / SITE, server / SITE)
+        def _ignore_stray(directory: str, names: list[str]) -> set[str]:
+            base = Path(directory)
+            return {
+                name
+                for name in names
+                if _is_stray((base / name).relative_to(world_root))
+            }
+
+        shutil.copytree(world_root / SITE, server / SITE, ignore=_ignore_stray)
     if (world_root / SITE_MANIFEST).is_file():
         shutil.copyfile(world_root / SITE_MANIFEST, server / SITE_MANIFEST)
 

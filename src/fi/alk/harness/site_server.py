@@ -46,6 +46,7 @@ SITE_DIRECT_ACCESS = "site_direct_access"
 DIRECT_ACCESS_MESSAGE = "Direct access to the simulated site is refused."
 CSP_HEADER = "default-src 'self'"
 CACHE_CONTROL_HEADER = "no-store"
+NOSNIFF_HEADER = "nosniff"
 
 _CONTENT_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -131,10 +132,16 @@ class _SecurityHeadersMiddleware:
                 headers = [
                     (k, v)
                     for k, v in message.get("headers", [])
-                    if k.lower() not in (b"content-security-policy", b"cache-control")
+                    if k.lower()
+                    not in (
+                        b"content-security-policy",
+                        b"cache-control",
+                        b"x-content-type-options",
+                    )
                 ]
                 headers.append((b"content-security-policy", CSP_HEADER.encode("ascii")))
                 headers.append((b"cache-control", CACHE_CONTROL_HEADER.encode("ascii")))
+                headers.append((b"x-content-type-options", NOSNIFF_HEADER.encode("ascii")))
                 message = {**message, "headers": headers}
             await send(message)
 
@@ -202,9 +209,13 @@ def build_app(
         )
     )
 
+    expected_key_bytes = site_key.encode("utf-8")
+
     async def _check_site_key(request: Request) -> JSONResponse | None:
         provided = request.headers.get(SITE_KEY_HEADER) or ""
-        if provided and hmac.compare_digest(provided, site_key):
+        if provided and hmac.compare_digest(
+            provided.encode("latin-1"), expected_key_bytes
+        ):
             return None
         action_name = _direct_access_name(request.url.path)
         await anyio.to_thread.run_sync(

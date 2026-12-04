@@ -2697,8 +2697,8 @@ def test_the_runner_waits_only_for_a_routed_agent_s_door_mark(tmp_path: Path) ->
 def test_site_world_records_start_diff_state_changes_and_reset_ms_without_door_endpoint(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """B1 + sealed_without_door fix: a simulated-site world has `site` (no `world_door`/`tool_proxy`),
-    yet still wires mirror_dsn, sets door_sees_tools=True, skips sealed_without_door, and keeps start/records/state_changes."""
+    """A simulated-site world has `site` (no `world_door`/`tool_proxy`), yet still wires mirror_dsn,
+    sets door_sees_tools=True, skips sealed_without_door, and preserves start/records/state_changes."""
     from fi.alk.harness import call_runner
     from fi.alk.harness.world.runtime import Call
     from fi.alk.harness.world_door import AGENT, MemoryLog

@@ -86,19 +86,11 @@ class IsolatedChatCallRunner:
         self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
     ) -> dict[str, Any] | None:
         """Read the trial's start on its reset world, before the scenario's setup writes."""
-        if runtime.endpoints.get("site") is not None:
-            self._records._require_sealed_seed = True
-        world_db = runtime.endpoints.get("world_db")
-        dsn = world_db.address if world_db is not None and world_db.protocol == "postgres" else None
-        await asyncio.to_thread(self._records.before_setup, id(runtime), dsn)
-        if reset_ms is not None:
-            self._reset_ms[id(runtime)] = reset_ms
-        else:
-            self._reset_ms.pop(id(runtime), None)
-        state = self._records.peek_start(id(runtime))
-        if state is None:
-            return None
-        return {**state, **({"reset_ms": reset_ms} if reset_ms is not None else {})}
+        from .call_runner import record_before_setup
+
+        return await record_before_setup(
+            self._records, self._reset_ms, runtime, reset_ms=reset_ms
+        )
 
     async def run(
         self,

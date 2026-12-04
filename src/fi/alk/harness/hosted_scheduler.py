@@ -1146,28 +1146,14 @@ class WorldPool:
     @property
     def simulated_sites(self) -> list[dict[str, Any]]:
         """Simulated sites declared on this pool's bundle (`metadata.simulated_sites`), if any."""
+        from .call_runner import simulated_sites_from_bundle
+
         metadata = getattr(self._bundle, "metadata", None)
         if metadata is None and isinstance(self._bundle, Mapping):
             metadata = self._bundle.get("metadata")
-        if isinstance(metadata, Mapping) and isinstance(metadata.get("simulated_sites"), list):
-            return [dict(item) for item in metadata["simulated_sites"] if isinstance(item, Mapping)]
-        manifest_path = Path(self._bundle_dir) / "manifest.json"
-        if manifest_path.is_file():
-            try:
-                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                raw = None
-            if isinstance(raw, Mapping):
-                bundle_meta = raw.get("metadata")
-                if isinstance(bundle_meta, Mapping) and isinstance(
-                    bundle_meta.get("simulated_sites"), list
-                ):
-                    return [
-                        dict(item)
-                        for item in bundle_meta["simulated_sites"]
-                        if isinstance(item, Mapping)
-                    ]
-        return []
+        return simulated_sites_from_bundle(
+            self._bundle_dir, metadata=metadata if isinstance(metadata, Mapping) else None
+        )
 
     @property
     def effective_size(self) -> int:
@@ -1345,7 +1331,7 @@ class WorldPool:
 
             reset_exc: Exception | None = None
             probed_runtime: EnvironmentRuntime | None = None
-            reset_started = time.monotonic()
+            reset_elapsed = 0.0
             if not skip_reset:
                 async with self._provider_lock:
                     if self._closed:
@@ -1357,12 +1343,15 @@ class WorldPool:
                     runtime = self._runtimes.get(world_index)
                     probed_runtime = runtime
                     if runtime is not None:
+                        started = time.monotonic()
                         try:
                             await self._provisioner.reset(
                                 runtime, work_directory=self._work_directory
                             )
                         except Exception as exc:  # noqa: BLE001 - B3: must never leak out of lease()
                             reset_exc = exc
+                        finally:
+                            reset_elapsed += time.monotonic() - started
 
             is_healthy = False
             if reset_exc is None:
@@ -1378,12 +1367,15 @@ class WorldPool:
                     runtime = self._runtimes.get(world_index)
                     probed_runtime = runtime
                     if runtime is not None:
+                        started = time.monotonic()
                         try:
                             is_healthy = await self._provisioner.healthy(
                                 runtime, work_directory=self._work_directory
                             )
                         except Exception as exc:  # noqa: BLE001
                             reset_exc = exc
+                        finally:
+                            reset_elapsed += time.monotonic() - started
 
             async with self._state_lock:
                 # m2/R14: re-read after the awaited provider calls — a concurrent reconcile may
@@ -1394,6 +1386,7 @@ class WorldPool:
                 # than apply a stale verdict to a new object.
                 runtime = self._runtimes.get(world_index)
                 if runtime is None or runtime is not probed_runtime:
+                    self._last_reset_ms.pop(world_index, None)
                     self._leased.discard(world_index)
                     if runtime is not None:
                         # The object was REPLACED, not removed -- put the index back where the
@@ -1405,10 +1398,11 @@ class WorldPool:
                     continue
                 if is_healthy and runtime.state is RuntimeState.READY:
                     self._last_reset_ms[world_index] = max(
-                        0, int(round((time.monotonic() - reset_started) * 1000))
+                        0, int(round(reset_elapsed * 1000))
                     )
                     self._state_lock.notify_all()
                     return world_index, runtime
+                self._last_reset_ms.pop(world_index, None)
                 cause = (
                     f"reset failed: {reset_exc}"
                     if reset_exc is not None
