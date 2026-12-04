@@ -372,6 +372,23 @@ def _setup_factory(factory: str) -> bool:
     return "await" in factory
 
 
+def _hoisted_imports(steps: str) -> tuple[str, str]:
+    """A setup factory's own top-level import statements, and the rest of its steps."""
+    try:
+        body = ast.parse(f"async def _f():\n{textwrap.indent(steps, '    ')}").body[0].body
+    except SyntaxError:
+        return "", steps  # compiled with the handler, where the error is reported
+    lines = steps.splitlines()
+    taken = {
+        number
+        for node in body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for number in range(node.lineno - 2, node.end_lineno - 1)
+    }
+    imports = "".join(line.strip() + "\n" for number, line in enumerate(lines) if number in taken)
+    return imports, "\n".join(line for number, line in enumerate(lines) if number not in taken) or "pass"
+
+
 def _binding(
     *, module: str, called: str, style: str, first_arg: str, factory: str
 ) -> str:
@@ -394,12 +411,16 @@ def _binding(
         attr = called.split(".", 1)[1] if "." in called else "__call__"
         if _setup_factory(factory):
             # Steps an agent's entrypoint takes before its session starts (start a session with its tools service,
-            # build its state), run once per episode by `agent_instance`; the body may await.
+            # build its state), run once per episode by `agent_instance`; the body may await. Its imports run when the
+            # handler is loaded, on the main thread: an awaited body runs on a worker thread, where LiveKit's plugins
+            # refuse to register as the entrypoint's module is imported.
+            imports, steps = _hoisted_imports(factory.strip())
             return (
                 f"{reach}\n"
+                f"{imports}"
                 "from fi.alk.harness.world.runtime import agent_instance, call_agent_tool, settled\n\n"
                 "async def _factory():\n"
-                f"{textwrap.indent(factory.strip(), '    ')}\n\n"
+                f"{textwrap.indent(steps, '    ')}\n\n"
                 "def handle(args, db):\n"
                 f"    instance = agent_instance({root}, _factory)\n"
                 f"    return settled(call_agent_tool(instance.{attr}, args, db, state={state}))\n"

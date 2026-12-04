@@ -1560,7 +1560,14 @@ def contract_tools(
                             "factory": {
                                 "type": "string",
                                 "description": "For construct: the expression that builds the "
-                                "object, including whatever it needs to be constructed with.",
+                                "object, including whatever it needs to be constructed with. "
+                                "When the agent builds it in its entrypoint from things it sets "
+                                "up there first (a LiveKit Agent given state, a client and context "
+                                "after a call to its tools service), write those steps instead, "
+                                "ending in `return TheClass(...)`, `await` allowed: the entrypoint's "
+                                "setup without the room, media or session. They run once per "
+                                "episode. Return `(agent, userdata)` when its tools read "
+                                "`ctx.userdata`.",
                             },
                             "first_arg": {
                                 "type": "string",
