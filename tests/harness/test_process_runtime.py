@@ -39,6 +39,7 @@ import time
 import types
 import venv
 from dataclasses import replace as dc_replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -6120,7 +6121,10 @@ def _vapi_receipt(context: dict[str, Any]) -> str:
 
 
 def _lifecycle_provider(
-    tmp_path: Path, lifecycle_run: Callable[..., subprocess.CompletedProcess], output: str
+    tmp_path: Path,
+    lifecycle_run: Callable[..., subprocess.CompletedProcess],
+    output: str,
+    **overrides: Any,
 ) -> tuple[Any, Any, Path, Path]:
     manifest = _manifest(
         lambda body: {
@@ -6144,10 +6148,13 @@ def _lifecycle_provider(
     secrets_path = tmp_path / "secrets.json"
     secrets_path.write_text(json.dumps({"VAPI_API_KEY": "test-secret"}), encoding="utf-8")
     provider = _sql_spy_provider(
-        secrets_path=secrets_path,
-        secret_purpose_map={"VAPI_API_KEY": "target_provider"},
-        sync_run=lifecycle_run,
-        public_url_resolver=lambda port, _ttl: f"https://signed.example/{port}",
+        **{
+            "secrets_path": secrets_path,
+            "secret_purpose_map": {"VAPI_API_KEY": "target_provider"},
+            "sync_run": lifecycle_run,
+            "public_url_resolver": lambda port, _ttl: f"https://signed.example/{port}",
+            **overrides,
+        }
     )
     return provider, manifest, source, bundle_dir
 
@@ -6409,7 +6416,7 @@ def test_provider_import_is_cloned_after_readiness_and_destroyed_from_receipt(
             cleanup=ProviderCleanupReceipt(idempotency_key=context.idempotency_key),
         )
 
-    def destroy(spec, *, receipt, api_key):
+    def destroy(spec, *, receipt, api_key, **_kwargs):
         assert api_key == "test-secret"
         calls.append(("destroy", receipt.target.id))
 
@@ -6468,6 +6475,7 @@ def _import_provider(
     *,
     target_id: str = "cloned-assistant",
     also_owned: tuple[str, ...] = (),
+    **overrides: Any,
 ) -> tuple[Any, Any, Path, Path]:
     """A request-bound world importing `source-assistant`. The fake clone records
     `target_id` and `also_owned` as owned; the fake cleanup records the ids it is
@@ -6488,7 +6496,7 @@ def _import_provider(
             cleanup=ProviderCleanupReceipt(idempotency_key=context.idempotency_key),
         )
 
-    def destroy(spec, *, receipt, api_key):
+    def destroy(spec, *, receipt, api_key, **_kwargs):
         calls.append(("destroy", [resource.id for resource in receipt.resources]))
 
     monkeypatch.setattr(pr, "clone_provider_target", clone)
@@ -6513,9 +6521,12 @@ def _import_provider(
         json.dumps({"VAPI_API_KEY": "test-secret"}), encoding="utf-8"
     )
     provider = _sql_spy_provider(
-        secrets_path=secrets_path,
-        secret_purpose_map={"VAPI_API_KEY": "target_provider"},
-        public_url_resolver=lambda port, _ttl: f"https://signed.example/{port}",
+        **{
+            "secrets_path": secrets_path,
+            "secret_purpose_map": {"VAPI_API_KEY": "target_provider"},
+            "public_url_resolver": lambda port, _ttl: f"https://signed.example/{port}",
+            **overrides,
+        }
     )
     return provider, manifest, source, bundle_dir
 
@@ -6725,6 +6736,392 @@ def test_cleanup_of_a_receipt_from_another_world_deletes_nothing(
     assert calls == [("clone", "source-assistant")]
     assert "records no clone made by this run" in caplog.text
     asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_what_a_clone_cleanup_leaves_is_tried_again_and_never_reused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("cloned-tool",)
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    attempts: list[list[str]] = []
+
+    def destroy(spec, *, receipt, api_key, **_kwargs):
+        assert api_key == "test-secret"
+        attempts.append([resource.id for resource in receipt.resources])
+        if len(attempts) == 1:
+            # The error also names the source agent: cleanup must never keep that one.
+            left = [
+                *(r for r in receipt.resources if r.id == "cloned-assistant"),
+                ProviderResource(kind="assistant", id="source-assistant", owned=True),
+            ]
+            raise pr.ProviderCleanupIncomplete(
+                "provider_cleanup_incomplete: assistant cloned-assistant (HTTP 500)", left
+            )
+
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+
+    provider._teardown_world(0)
+
+    assert attempts == [["cloned-assistant", "cloned-tool"]]
+    # Not put back as the world's clone: a rebuilt world never calls a half-deleted one.
+    assert provider._provider_receipts == {}
+    assert "provider import cleanup failed for world 0" in caplog.text
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert attempts == [["cloned-assistant", "cloned-tool"], ["cloned-assistant"]]
+
+
+def test_close_names_the_clone_resources_it_could_not_delete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("cloned-tool",)
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    def destroy(spec, *, receipt, api_key, **_kwargs):
+        left = [r for r in receipt.resources if r.id == "cloned-tool"]
+        raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
+
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+
+    left = asyncio.run(provider.destroy_provider_targets())
+
+    assert left == ["w0 assistant cloned-tool"]
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert "w0 assistant cloned-tool" in caplog.text
+    assert "provider_cleanup_incomplete" in caplog.text
+
+
+def _another_clone(receipt: ProviderProvisionReceipt, clone_id: str) -> ProviderProvisionReceipt:
+    return receipt.model_copy(
+        update={
+            "target": ProviderTarget(kind="assistant", id=clone_id),
+            "resources": [ProviderResource(kind="assistant", id=clone_id, owned=True)],
+        }
+    )
+
+
+def test_a_dropped_connection_during_cleanup_never_loses_a_clone_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("cloned-tool",)
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    receipt, context = provider._provider_receipts[0], provider._provider_contexts[0]
+    attempts: list[list[str]] = []
+
+    def destroy(spec, *, receipt, api_key, **_kwargs):
+        attempts.append([resource.id for resource in receipt.resources])
+        if len(attempts) == 1:
+            left = [r for r in receipt.resources if r.id == "cloned-tool"]
+            raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
+        raise ConnectionResetError(54, "Connection reset by peer")
+
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+    assert asyncio.run(provider.destroy_provider_targets()) == ["w0 assistant cloned-tool"]
+    # The world is rebuilt with a clone of its own, then the connection drops on every delete.
+    provider._provider_receipts[0] = _another_clone(receipt, "second-clone")
+    provider._provider_contexts[0] = context
+
+    left = asyncio.run(provider.destroy_provider_targets())
+
+    # The new clone and what the earlier pass left are both still owed a delete.
+    assert attempts[1:] == [["second-clone"], ["cloned-tool"]]
+    assert left == ["w0 assistant second-clone", "w0 assistant cloned-tool"]
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert attempts[3:] == [["second-clone"], ["cloned-tool"]]
+    assert provider._runtimes == {}
+
+
+def test_leftovers_are_deleted_with_the_import_spec_that_made_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("cloned-tool",)
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    seen: list[tuple[str, list[str]]] = []
+
+    def destroy(spec, *, receipt, api_key, **_kwargs):
+        seen.append((spec.type.value, [resource.id for resource in receipt.resources]))
+        left = [r for r in receipt.resources if r.id == "cloned-tool"]
+        raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
+
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+    asyncio.run(provider.destroy_provider_targets())
+    # A later bundle names another provider: the Vapi leftovers still go to Vapi.
+    provider._manifest.metadata["provider_import"] = {
+        "type": "retell",
+        "source_target_id": "source-agent",
+        "public_capability": "tools",
+    }
+
+    asyncio.run(provider.destroy_provider_targets())
+
+    assert seen == [
+        ("vapi", ["cloned-assistant", "cloned-tool"]),
+        ("vapi", ["cloned-tool"]),
+    ]
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_close_forgets_what_it_could_not_delete_once_it_has_named_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("cloned-tool",)
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    attempts: list[list[str]] = []
+
+    def destroy(spec, *, receipt, api_key, **_kwargs):
+        attempts.append([resource.id for resource in receipt.resources])
+        left = [r for r in receipt.resources if r.id == "cloned-tool"]
+        raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
+
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert "w0 assistant cloned-tool" in caplog.text
+    caplog.clear()
+
+    # A second close, or the same provider reused for a new job, never retries or names them.
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert attempts == [["cloned-assistant", "cloned-tool"]]
+    assert "cloned-tool" not in caplog.text
+
+
+def test_a_cleanup_pass_hands_one_deadline_to_every_delete_and_retries_leftovers_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("cloned-tool",)
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    handed: list[tuple[float, bool]] = []
+
+    def destroy(spec, *, receipt, api_key, deadline, retry=True, **_kwargs):
+        handed.append((deadline - time.monotonic(), retry))
+        left = [r for r in receipt.resources if r.id == "cloned-tool"]
+        raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
+
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+    asyncio.run(provider.destroy_provider_targets())
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    ((first_left, first_retry), (second_left, second_retry)) = handed
+    assert 0 < first_left <= pr._PROVIDER_CLEANUP_PASS_SECONDS
+    assert 0 < second_left <= pr._PROVIDER_CLEANUP_RETRY_SECONDS
+    # The world's clone gets the retries; what is left was already retried, so is tried once.
+    assert (first_retry, second_retry) == (True, False)
+
+
+def test_close_still_stops_the_worlds_when_provider_cleanup_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    def fail() -> list[str]:
+        raise RuntimeError("cleanup broke")
+
+    monkeypatch.setattr(provider, "_destroy_provider_targets_sync", fail)
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert provider._runtimes == {}
+    assert provider._world_handles == {}
+    assert provider._manifest is None
+    assert "provider target cleanup failed; continuing" in caplog.text
+
+
+def test_a_lifecycle_target_its_destroy_command_failed_to_delete_is_named(
+    tmp_path: Path,
+) -> None:
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if argv[-1] == "destroy":
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        return _nested_receipt_run(argv, **kwargs)
+
+    provider, manifest, source, bundle_dir = _lifecycle_provider(
+        tmp_path, lifecycle_run, "provider-target.json"
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    left = asyncio.run(provider.destroy_provider_targets())
+
+    assert left == ["w0 assistant asst-test"]
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_imported_clone_urls_are_asked_to_last_the_rest_of_the_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=5)
+    requested: list[tuple[int, float]] = []
+
+    def resolver(port: int, ttl: int) -> str:
+        requested.append((ttl, time.time()))
+        return f"https://signed.example/{port}"
+
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path,
+        monkeypatch,
+        calls,
+        public_url_resolver=resolver,
+        provider_expires_at=expires_at,
+    )
+
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    ((ttl, asked_at),) = requested
+    # The clone keeps this URL for the whole run: a fixed 2 h would end mid-attempt.
+    assert ttl != 7200
+    assert ttl >= expires_at.timestamp() - asked_at
+    assert ttl <= 5 * 3600 + 1
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_lifecycle_urls_last_the_attempt_up_to_a_day(tmp_path: Path) -> None:
+    requested: list[int] = []
+
+    def resolver(port: int, ttl: int) -> str:
+        requested.append(ttl)
+        return f"https://signed.example/{port}"
+
+    provider, manifest, source, bundle_dir = _lifecycle_provider(
+        tmp_path,
+        _nested_receipt_run,
+        "provider-target.json",
+        public_url_resolver=resolver,
+        provider_expires_at=datetime.now(timezone.utc) + timedelta(hours=30),
+    )
+
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    assert requested == [86400]
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_urls_keep_the_two_hour_lifetime_when_the_attempt_end_is_unknown(
+    tmp_path: Path,
+) -> None:
+    requested: list[int] = []
+
+    def resolver(port: int, ttl: int) -> str:
+        requested.append(ttl)
+        return f"https://signed.example/{port}"
+
+    provider, manifest, source, bundle_dir = _lifecycle_provider(
+        tmp_path, _nested_receipt_run, "provider-target.json", public_url_resolver=resolver
+    )
+
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    assert requested == [7200]
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+@pytest.mark.parametrize(
+    "from_now",
+    [timedelta(hours=-1), timedelta(minutes=30), timedelta(hours=2) - timedelta(seconds=1)],
+    ids=["already-past", "half-an-hour-left", "just-under-two-hours-left"],
+)
+def test_urls_are_never_asked_for_less_than_two_hours(from_now: timedelta) -> None:
+    provider = _sql_spy_provider(provider_expires_at=datetime.now(timezone.utc) + from_now)
+
+    assert provider._public_url_ttl_seconds() == 7200
+
+
+def _counting_lifecycle_run(
+    destroys: list[list[str]], *, exit_code: int = 0
+) -> Callable[..., subprocess.CompletedProcess]:
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if argv[-1] == "destroy":
+            destroys.append(list(argv))
+            return subprocess.CompletedProcess(argv, exit_code, stdout="", stderr="")
+        return _nested_receipt_run(argv, **kwargs)
+
+    return lifecycle_run
+
+
+def test_a_lifecycle_destroy_is_not_started_past_the_pass_deadline_and_kept_for_the_next(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    destroys: list[list[str]] = []
+    provider, manifest, source, bundle_dir = _lifecycle_provider(
+        tmp_path, _counting_lifecycle_run(destroys), "provider-target.json"
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    pass_seconds = pr._PROVIDER_CLEANUP_PASS_SECONDS
+    # A pass whose deadline has already passed when it reaches the world.
+    monkeypatch.setattr(pr, "_PROVIDER_CLEANUP_PASS_SECONDS", -1.0)
+
+    left = asyncio.run(provider.destroy_provider_targets())
+
+    # The repository's destroy command runs to its own timeout once started, so it is not.
+    assert destroys == []
+    assert left == ["w0 assistant asst-test"]
+    assert 0 in provider._provider_receipts
+
+    monkeypatch.setattr(pr, "_PROVIDER_CLEANUP_PASS_SECONDS", pass_seconds)
+    caplog.clear()
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    # The next pass destroys it, once, and it is no longer named as left over.
+    assert len(destroys) == 1
+    assert "provider_cleanup_incomplete" not in caplog.text
+
+
+def test_a_lifecycle_target_a_world_rebuild_failed_to_destroy_is_named_by_the_next_pass(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    destroys: list[list[str]] = []
+    provider, manifest, source, bundle_dir = _lifecycle_provider(
+        tmp_path, _counting_lifecycle_run(destroys, exit_code=1), "provider-target.json"
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    provider._teardown_world(0)  # as a mid-run rebuild of the world does
+
+    assert len(destroys) == 1
+    assert provider._provider_receipts == {}
+    # Named, not destroyed again: a rebuilt world's provision reuses the folder its destroy reads.
+    assert asyncio.run(provider.destroy_provider_targets()) == ["w0 assistant asst-test"]
+    assert len(destroys) == 1
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert len(destroys) == 1
+    assert "w0 assistant asst-test" in caplog.text
+    assert "provider_cleanup_incomplete" in caplog.text
 
 
 def test_provision_fixed_port_at_w1_records_no_degrade(tmp_path: Path) -> None:
