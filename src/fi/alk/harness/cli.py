@@ -31,6 +31,7 @@ from .container_image import (
     ContainerImageError,
     ContainerRuntime,
     inspect_container_image,
+    prepare_container_image_workspace,
     prove_container_world,
     seal_container_world,
 )
@@ -1578,7 +1579,7 @@ async def _chat(args: argparse.Namespace) -> int:
 
 
 async def _inspect_image(args: argparse.Namespace) -> int:
-    """Inspect a pinned container image, optionally prove reset+grading, and seal a release."""
+    """Inspect a pinned container image, prepare a design workspace, or prove/seal an authored world."""
     try:
         using_local_fixtures = bool(
             args.sqlite or args.ddl or args.openapi or args.mcp_tools
@@ -1588,13 +1589,18 @@ async def _inspect_image(args: argparse.Namespace) -> int:
                 "fixture_seal_refused",
                 "--seal requires real Docker container image inspection and cannot be used with local fixture flags (--sqlite/--ddl/--openapi/--mcp-tools)",
             )
-        if args.seal:
+        if args.seal or args.prepare_workspace:
             if not args.name:
                 raise ContainerImageError(
                     "container_name_required",
-                    "--name is required when --seal is provided",
+                    "--name is required when --seal or --prepare-workspace is provided",
                 )
             validate_release_name(args.name)
+        if (args.prove or args.seal) and not args.world_dir:
+            raise ContainerImageError(
+                "authored_world_missing",
+                "--world-dir pointing to a harness-authored world snapshot is required with --prove or --seal",
+            )
 
         runner = None
         if using_local_fixtures:
@@ -1625,14 +1631,28 @@ async def _inspect_image(args: argparse.Namespace) -> int:
             ddl_path=args.ddl_path,
             openapi_path=args.openapi_path,
             mcp_tools_path=args.mcp_tools_path,
+            timeout_seconds=args.timeout_seconds,
+            memory_mb=args.memory_mb,
+            cpus=args.cpus,
+            pids_limit=args.pids_limit,
         )
         payload: dict[str, Any] = {"inspection": inspection.model_dump(mode="json")}
+
+        if args.prepare_workspace:
+            prepared = await asyncio.to_thread(
+                prepare_container_image_workspace,
+                inspection,
+                Path(args.prepare_workspace),
+                name=args.name,
+            )
+            payload["workspace"] = str(prepared)
 
         proof_passed: bool | None = None
         if args.seal:
             sealed = await asyncio.to_thread(
                 seal_container_world,
                 inspection,
+                Path(args.world_dir),
                 Path(args.seal),
                 name=args.name,
             )
@@ -1640,7 +1660,11 @@ async def _inspect_image(args: argparse.Namespace) -> int:
             payload["release"] = sealed
             proof_passed = bool(sealed["proof"].get("all_passed"))
         elif args.prove:
-            proof = await asyncio.to_thread(prove_container_world, inspection)
+            proof = await asyncio.to_thread(
+                prove_container_world,
+                inspection,
+                Path(args.world_dir),
+            )
             payload["proof"] = proof.model_dump(mode="json")
             proof_passed = proof.all_passed
     except ContainerImageError as exc:
@@ -1873,9 +1897,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="supported container world runtime",
     )
     inspect_image.add_argument(
+        "--prepare-workspace",
+        default=None,
+        help="directory to initialize an ALK harness design workspace from the image's SourceModel",
+    )
+    inspect_image.add_argument(
+        "--world-dir",
+        default=None,
+        help="harness-authored world snapshot or workspace directory (required with --prove or --seal)",
+    )
+    inspect_image.add_argument(
         "--prove",
         action="store_true",
-        help="run the 4-check reset-and-grade proof against a synthetic world snapshot",
+        help="run the 4-check reset-and-grade proof against the harness-authored world snapshot",
     )
     inspect_image.add_argument(
         "--seal",
@@ -1885,7 +1919,31 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_image.add_argument(
         "--name",
         default=None,
-        help="environment release slug name (required with --seal)",
+        help="environment release slug name (required with --seal or --prepare-workspace)",
+    )
+    inspect_image.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=None,
+        help="override host-derived container inspection timeout in seconds",
+    )
+    inspect_image.add_argument(
+        "--memory-mb",
+        type=int,
+        default=None,
+        help="override host-derived container memory limit in MiB",
+    )
+    inspect_image.add_argument(
+        "--cpus",
+        type=float,
+        default=None,
+        help="override host-derived container CPU limit",
+    )
+    inspect_image.add_argument(
+        "--pids-limit",
+        type=int,
+        default=None,
+        help="override host-derived container PIDs limit",
     )
     inspect_image.add_argument(
         "--db-path",

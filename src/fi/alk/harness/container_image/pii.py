@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
-from .models import PersonalDataColumn, TableInfo
+from ..source_model import SourceTable
+from .models import PersonalDataColumn
 
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 
@@ -95,7 +96,7 @@ def _normalize_identifier(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", snaked.lower()).strip("_")
 
 
-def detect_personal_data(tables: Sequence[TableInfo]) -> list[PersonalDataColumn]:
+def detect_personal_data(tables: Sequence[SourceTable]) -> list[PersonalDataColumn]:
     """Deterministically classify PII columns from schema metadata alone."""
     findings: list[PersonalDataColumn] = []
     for table in tables:

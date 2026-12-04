@@ -698,7 +698,9 @@ def render_sqlite_schema_sql(
                 parts.append("NOT NULL")
             allowed = enums.get((table_name, c_name))
             if allowed:
-                escaped = ", ".join("'" + str(v).replace("'", "''") + "'" for v in allowed)
+                escaped = ", ".join(
+                    "'" + str(v).replace("'", "''") + "'" for v in allowed
+                )
                 parts.append(f"CHECK ({quote_sql_identifier(c_name)} IN ({escaped}))")
             col_lines.append("    " + " ".join(parts))
 
@@ -736,7 +738,7 @@ def introspect_ddl_sql(
 ) -> dict[str, Any]:
     """Parse Postgres/MySQL DDL & migrations into metadata + canonical SQLite ``schema_sql``.
 
-    Never extracts, stores, or returns any raw row values — only counts ``INSERT`` / ``COPY``
+    Never extracts, stores, or returns any raw row values: only counts ``INSERT`` / ``COPY``
     tuples for scale metadata.
     """
     if not isinstance(sql_text, str):
@@ -917,8 +919,7 @@ def introspect_ddl_sql(
                     if parsed_col is not None:
                         col_info, inline_fks, col_checks = parsed_col
                         existing_names = {
-                            col["name"]
-                            for col in tables_by_name[table_name]["columns"]
+                            col["name"] for col in tables_by_name[table_name]["columns"]
                         }
                         if col_info["name"] not in existing_names:
                             tables_by_name[table_name]["columns"].append(col_info)
@@ -959,6 +960,22 @@ def introspect_ddl_sql(
     )
     for name, table in tables_by_name.items():
         table["row_count"] = int(row_counts.get(name, 0))
+        table_checks: list[dict[str, str]] = []
+        for col in table["columns"]:
+            col_enums = check_enums.get((name, col["name"]))
+            if col_enums:
+                col["enum_values"] = list(col_enums)
+                escaped = ", ".join(
+                    "'" + str(v).replace("'", "''") + "'" for v in col_enums
+                )
+                table_checks.append(
+                    {
+                        "name": f"ck_{name}_{col['name']}_in",
+                        "expression": f"{quote_sql_identifier(col['name'])} IN ({escaped})",
+                    }
+                )
+        table_checks.sort(key=lambda item: item["name"])
+        table["check_constraints"] = table_checks
 
     tables = [tables_by_name[name] for name in sorted(tables_by_name)]
     schema_sql = render_sqlite_schema_sql(tables, dedup_rels, check_enums)
@@ -967,6 +984,33 @@ def introspect_ddl_sql(
         "relationships": dedup_rels,
         "schema_sql": schema_sql,
     }
+
+
+def extract_check_enums_from_create_sql(
+    table_name: str, create_sql: str
+) -> tuple[dict[str, list[str]], list[dict[str, str]]]:
+    """Extract CHECK (... IN (...)) enums and CheckConstraint dicts from a CREATE TABLE statement."""
+    col_enums: dict[str, list[str]] = {}
+    checks: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+    for match in _CHECK_IN_CLAUSE_RE.finditer(create_sql or ""):
+        col_name = match.group(1)
+        literals = re.findall(r"'([^']*)'", match.group(2))
+        if not literals:
+            continue
+        col_enums[col_name] = literals
+        ck_name = f"ck_{table_name}_{col_name}_in"
+        if ck_name not in seen_names:
+            seen_names.add(ck_name)
+            escaped = ", ".join("'" + str(v).replace("'", "''") + "'" for v in literals)
+            checks.append(
+                {
+                    "name": ck_name,
+                    "expression": f"{quote_sql_identifier(col_name)} IN ({escaped})",
+                }
+            )
+    checks.sort(key=lambda item: item["name"])
+    return col_enums, checks
 
 
 def discover_ddl_files(roots: Iterable[Path]) -> list[Path]:

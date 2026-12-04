@@ -1,132 +1,50 @@
-"""Synthetic non-PII world materialization and deterministic handler synthesis."""
+"""Schema preparation and harness-authored workspace bridging for container image worlds.
+
+Instead of synthesizing CRUD handlers or seed rows from tool/column name word lists,
+container image worlds feed the inspected canonical ``SourceModel`` and ``ToolDefinition``
+schemas into ALK's existing harness authoring pipeline (``fi.alk.harness.design``), where
+the harness authors synthetic non-PII seed data, tool handlers (validated by
+``design.handlers``), scenarios, and coded sub-goals.
+"""
 
 from __future__ import annotations
 
-import re
+import json
 import sqlite3
-from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Literal
 
-from ..releases import POLICY_TABLE
+from ..design.contract import write_contract
+from ..design.handlers import source_problems
+from ..design.proof import ViewProof
+from ..design.session import open_for_designing, unfinished
+from ..design.workspace import (
+    Design,
+    Proposal,
+    load_design,
+    save_design,
+)
+from ..releases import POLICY, POLICY_TABLE, TOOLS
+from ..source_model import (
+    LogicalType,
+    SourceModel,
+    SourceTable,
+)
 from ..world.runtime import GeneratedWorld
-from ..world.snapshot import world_state_digest
+from ..world.snapshot import (
+    HANDLERS,
+    MANIFEST,
+    restore as restore_world_snapshot,
+    saved as world_saved,
+    world_state_digest,
+)
 from .ddl_introspect import render_sqlite_schema_sql
-from .models import (
-    ColumnInfo,
-    ContainerImageError,
-    ContainerImageInspection,
-    DiscoveredTool,
-    TableInfo,
-)
-from .sqlite_introspect import (
-    quote_sql_identifier,
-    require_sql_identifier,
-    topological_table_order,
-)
+from .models import ContainerImageError, ContainerImageInspection, validate_release_name
+from .sqlite_introspect import quote_sql_identifier, require_sql_identifier
 
-_CHECK_IN_RE = re.compile(
-    r"CHECK\s*\(\s*[\"`']?([A-Za-z_][A-Za-z0-9_]*)[\"`']?\s+IN\s*\(([^)]+)\)\s*\)",
-    re.IGNORECASE,
-)
-
-# Static handler bodies — identifiers are NEVER pasted into source or f-string templates.
-# Only repr-encoded module constants (_TABLE, _PK, etc.) are prepended at generation time.
-
-_READ_HANDLER_BODY = """
-def handle(args, db):
-    target = None
-    for key in _ID_KEYS:
-        if args.get(key) is not None:
-            target = args[key]
-            break
-    table_q = '"' + _TABLE + '"'
-    pk_q = '"' + _PK + '"'
-    if target is not None:
-        row = db.one(f"SELECT * FROM {table_q} WHERE {pk_q} = ?", (target,))
-        if not row:
-            raise ToolError(f"No {_TABLE} record for {target!r}", category="not_found")
-        return dict(row)
-    rows = db.query(f"SELECT * FROM {table_q} ORDER BY {pk_q} LIMIT 50")
-    return {"items": [dict(row) for row in rows], "count": len(rows)}
-""".lstrip()
-
-_DELETE_HANDLER_BODY = """
-def handle(args, db):
-    target = None
-    for key in _ID_KEYS:
-        if args.get(key) is not None:
-            target = args[key]
-            break
-    if target is None:
-        raise ToolError(f"Missing record identifier for {_TOOL_NAME}", category="invalid_input")
-    table_q = '"' + _TABLE + '"'
-    pk_q = '"' + _PK + '"'
-    row = db.one(f"SELECT * FROM {table_q} WHERE {pk_q} = ?", (target,))
-    if not row:
-        raise ToolError(f"No {_TABLE} record for {target!r}", category="not_found")
-    db.execute(f"DELETE FROM {table_q} WHERE {pk_q} = ?", (target,))
-    return {"deleted": True, _PK: target}
-""".lstrip()
-
-_UPDATE_HANDLER_BODY = """
-def handle(args, db):
-    target = None
-    for key in _ID_KEYS:
-        if args.get(key) is not None:
-            target = args[key]
-            break
-    if target is None:
-        raise ToolError(f"Missing record identifier for {_TOOL_NAME}", category="invalid_input")
-    table_q = '"' + _TABLE + '"'
-    pk_q = '"' + _PK + '"'
-    row = db.one(f"SELECT * FROM {table_q} WHERE {pk_q} = ?", (target,))
-    if not row:
-        raise ToolError(f"No {_TABLE} record for {target!r}", category="not_found")
-    updates = {col: args[col] for col in _UPDATABLE if col in args and args[col] is not None}
-    if not updates and _FALLBACK_COL:
-        updates[_FALLBACK_COL] = (
-            _FALLBACK_ALT if row.get(_FALLBACK_COL) == _FALLBACK_VAL else _FALLBACK_VAL
-        )
-    if updates:
-        clauses = ", ".join('"' + col + '" = ?' for col in updates)
-        db.execute(
-            f"UPDATE {table_q} SET {clauses} WHERE {pk_q} = ?",
-            (*updates.values(), target),
-        )
-    updated = db.one(f"SELECT * FROM {table_q} WHERE {pk_q} = ?", (target,))
-    return dict(updated) if updated else dict(row)
-""".lstrip()
-
-_CREATE_HANDLER_BODY = """
-def handle(args, db):
-    record = {}
-    table_q = '"' + _TABLE + '"'
-    pk_q = '"' + _PK + '"'
-    existing = db.query(f"SELECT {pk_q} FROM {table_q}")
-    next_idx = len(existing) + 100
-    for col in _COLUMNS:
-        if col in args and args[col] is not None:
-            record[col] = args[col]
-        elif col == _PK:
-            record[col] = next_idx if _PK_IS_INT else f"{_DEFAULTS[col]}_{next_idx}"
-        elif col in _FK_LOOKUP:
-            parent_table, parent_col = _FK_LOOKUP[col]
-            parent_tq = '"' + parent_table + '"'
-            parent_cq = '"' + parent_col + '"'
-            parent = db.one(f"SELECT {parent_cq} FROM {parent_tq} LIMIT 1")
-            record[col] = parent[parent_col] if parent else _DEFAULTS[col]
-        else:
-            record[col] = _DEFAULTS[col]
-    cols_sql = ", ".join('"' + col + '"' for col in _COLUMNS)
-    marks = ", ".join("?" for _ in _COLUMNS)
-    db.execute(
-        f"INSERT INTO {table_q} ({cols_sql}) VALUES ({marks})",
-        [record[col] for col in _COLUMNS],
-    )
-    created = db.one(f"SELECT * FROM {table_q} WHERE {pk_q} = ?", (record[_PK],))
-    return dict(created) if created else record
-""".lstrip()
+SOURCE_MODEL_FILE = "source_model.json"
+IMAGE_INSPECTION_FILE = "image_inspection.json"
 
 
 class _ReadOnlyStateView:
@@ -144,137 +62,6 @@ def compute_world_state_digest(world: GeneratedWorld) -> str:
     return world_state_digest(_ReadOnlyStateView(world))
 
 
-def _is_int_type(sql_type: str) -> bool:
-    return "INT" in (sql_type or "").upper()
-
-
-def _is_real_type(sql_type: str) -> bool:
-    upper = (sql_type or "").upper()
-    return any(tok in upper for tok in ("REAL", "FLOA", "DOUB", "NUM", "DEC"))
-
-
-def _is_bool_type(sql_type: str) -> bool:
-    return "BOOL" in (sql_type or "").upper()
-
-
-def _is_blob_type(sql_type: str) -> bool:
-    return "BLOB" in (sql_type or "").upper()
-
-
-def _parse_check_enums(schema_sql: str) -> dict[str, list[str]]:
-    enums: dict[str, list[str]] = {}
-    for match in _CHECK_IN_RE.finditer(schema_sql or ""):
-        col = match.group(1)
-        literals = re.findall(r"'([^']*)'", match.group(2))
-        if literals:
-            enums[col.lower()] = literals
-    return enums
-
-
-def _synthetic_pii_value(kind: str, col: ColumnInfo, idx: int) -> Any:
-    if _is_int_type(col.type):
-        return 1000 + idx
-    if kind == "email":
-        return f"synthetic.user.{idx}@example.test"
-    if kind == "phone":
-        return f"+1-555-010-{idx:04d}"
-    if kind == "postal_address":
-        return f"{100 + idx} Synthetic Ave, Example City, EX 0000{idx}"
-    if kind == "payment_card":
-        return f"0000-0000-0000-{idx:04d}"
-    if kind == "ssn":
-        return f"000-00-{idx:04d}"
-    if kind == "date_of_birth":
-        return f"1990-01-{idx:02d}"
-    if kind == "person_name":
-        return f"Synthetic Person {idx}"
-    if kind == "ip_address":
-        return f"192.0.2.{idx}"
-    if kind == "government_id":
-        return f"SYNTH-ID-{idx:04d}"
-    return f"synthetic_{col.name}_{idx}"
-
-
-def _synthetic_column_value(
-    table: TableInfo,
-    col: ColumnInfo,
-    idx: int,
-    *,
-    pii_kind: str | None,
-    check_enums: Mapping[str, list[str]],
-) -> Any:
-    if pii_kind is not None:
-        return _synthetic_pii_value(pii_kind, col, idx)
-    enum_values = check_enums.get(col.name.lower())
-    if enum_values:
-        return enum_values[(idx - 1) % len(enum_values)]
-    if _is_int_type(col.type):
-        return idx if col.primary_key else 100 * idx
-    if _is_real_type(col.type):
-        return round(10.0 * idx, 2)
-    if _is_bool_type(col.type):
-        return idx % 2
-    if _is_blob_type(col.type):
-        return f"synthetic_blob_{idx}".encode()
-    lower = col.name.lower()
-    if col.primary_key or lower == "id" or lower.endswith("_id"):
-        return f"{table.name}_{idx}"
-    if "status" in lower or "state" in lower:
-        return "open" if idx % 2 == 1 else "completed"
-    if any(tok in lower for tok in ("created", "updated", "timestamp", "_at", "date")):
-        return f"2026-01-{idx:02d}T00:00:00Z"
-    return f"synthetic_{table.name}_{col.name}_{idx}"
-
-
-def primary_key_column(table: TableInfo) -> ColumnInfo:
-    for col in table.columns:
-        if col.primary_key:
-            return col
-    return table.columns[0]
-
-
-def match_tool_table(
-    tool: DiscoveredTool, tables: Sequence[TableInfo]
-) -> TableInfo | None:
-    if not tables:
-        return None
-    haystack = f"{tool.name} {tool.label}".lower()
-    tokens = set(re.findall(r"[a-z0-9]+", haystack))
-    best: tuple[int, TableInfo] | None = None
-    for table in tables:
-        t_low = table.name.lower()
-        singular = t_low[:-1] if t_low.endswith("s") and len(t_low) > 2 else t_low
-        score = 0
-        if t_low in tokens:
-            score = 3
-        elif singular in tokens:
-            score = 2
-        elif t_low in haystack or singular in haystack:
-            score = 1
-        if score and (best is None or score > best[0]):
-            best = (score, table)
-    return best[1] if best is not None else tables[0]
-
-
-def tool_action_kind(
-    tool: DiscoveredTool,
-) -> Literal["read", "create", "update", "delete"]:
-    if not tool.mutates_state:
-        return "read"
-    combined = f"{tool.name} {tool.label}".lower()
-    if combined.startswith(("delete", "remove")) or "delete " in combined:
-        return "delete"
-    if (
-        combined.startswith(
-            ("patch", "put", "update", "cancel", "refund", "set", "close")
-        )
-        or "patch " in combined
-        or "put " in combined
-    ):
-        return "update"
-    return "create"
-
-
 def _safe_ident(name: str, *, label: str) -> str:
     try:
         return require_sql_identifier(name, label=label)
@@ -282,118 +69,13 @@ def _safe_ident(name: str, *, label: str) -> str:
         raise ContainerImageError("image_schema_invalid", str(exc)) from exc
 
 
-def build_handler_source(
-    tool: DiscoveredTool,
-    table: TableInfo | None,
-    *,
-    fk_parents: Mapping[tuple[str, str], tuple[str, str]],
-    pii_map: Mapping[tuple[str, str], str],
-    check_enums: Mapping[str, list[str]],
-) -> str:
-    """Emit a deterministic stdlib-only handler with repr-only constant bindings."""
-    if table is None or not table.columns:
-        return (
-            f"_TOOL_NAME = {tool.name!r}\n\n"
-            "def handle(args, db):\n"
-            "    return {'ok': True, 'tool': _TOOL_NAME, 'args': dict(args)}\n"
-        )
-
-    table_name = _safe_ident(table.name, label="table name")
-    col_names = [_safe_ident(col.name, label="column name") for col in table.columns]
-    pk = primary_key_column(table)
-    pk_name = _safe_ident(pk.name, label="primary key column")
-    action = tool_action_kind(tool)
-
-    id_arg_candidates = [pk_name, "id", f"{table_name.rstrip('s')}_id"]
-    for param_name in tool.parameters.get("properties") or {}:
-        if (
-            param_name == "id" or param_name.endswith("_id")
-        ) and param_name not in id_arg_candidates:
-            id_arg_candidates.append(param_name)
-
-    if action == "read":
-        header = (
-            f"_TABLE = {table_name!r}\n"
-            f"_PK = {pk_name!r}\n"
-            f"_ID_KEYS = {id_arg_candidates!r}\n\n"
-        )
-        return header + _READ_HANDLER_BODY
-
-    if action == "delete":
-        header = (
-            f"_TOOL_NAME = {tool.name!r}\n"
-            f"_TABLE = {table_name!r}\n"
-            f"_PK = {pk_name!r}\n"
-            f"_ID_KEYS = {id_arg_candidates!r}\n\n"
-        )
-        return header + _DELETE_HANDLER_BODY
-
-    if action == "update":
-        non_pk_cols = [col for col in table.columns if col.name != pk_name]
-        non_fk_cols = [
-            col for col in non_pk_cols if (table_name, col.name) not in fk_parents
-        ]
-        candidate_cols = non_fk_cols or non_pk_cols
-        fallback_col = next(
-            (col.name for col in candidate_cols if "status" in col.name.lower()),
-            candidate_cols[0].name if candidate_cols else "",
-        )
-        fallback_val: Any = "updated"
-        fallback_alt: Any = "updated_alt"
-        if fallback_col:
-            fb_info = next(c for c in candidate_cols if c.name == fallback_col)
-            fallback_val = _synthetic_column_value(
-                table,
-                fb_info,
-                2,
-                pii_kind=pii_map.get((table_name, fallback_col)),
-                check_enums=check_enums,
-            )
-            fallback_alt = _synthetic_column_value(
-                table,
-                fb_info,
-                3,
-                pii_kind=pii_map.get((table_name, fallback_col)),
-                check_enums=check_enums,
-            )
-        header = (
-            f"_TOOL_NAME = {tool.name!r}\n"
-            f"_TABLE = {table_name!r}\n"
-            f"_PK = {pk_name!r}\n"
-            f"_ID_KEYS = {id_arg_candidates!r}\n"
-            f"_UPDATABLE = {[c.name for c in non_pk_cols]!r}\n"
-            f"_FALLBACK_COL = {fallback_col!r}\n"
-            f"_FALLBACK_VAL = {fallback_val!r}\n"
-            f"_FALLBACK_ALT = {fallback_alt!r}\n\n"
-        )
-        return header + _UPDATE_HANDLER_BODY
-
-    # action == "create"
-    defaults: dict[str, Any] = {}
-    fk_lookup: dict[str, tuple[str, str]] = {}
-    for col in table.columns:
-        fk = fk_parents.get((table_name, col.name))
-        if fk is not None:
-            fk_lookup[col.name] = (
-                _safe_ident(fk[0], label="referenced table"),
-                _safe_ident(fk[1], label="referenced column"),
-            )
-        defaults[col.name] = _synthetic_column_value(
-            table,
-            col,
-            100,
-            pii_kind=pii_map.get((table_name, col.name)),
-            check_enums=check_enums,
-        )
-    header = (
-        f"_TABLE = {table_name!r}\n"
-        f"_PK = {pk_name!r}\n"
-        f"_PK_IS_INT = {_is_int_type(pk.type)!r}\n"
-        f"_COLUMNS = {col_names!r}\n"
-        f"_DEFAULTS = {defaults!r}\n"
-        f"_FK_LOOKUP = {fk_lookup!r}\n\n"
-    )
-    return header + _CREATE_HANDLER_BODY
+def primary_key_columns(table: SourceTable) -> tuple[str, ...]:
+    """Return declared primary key columns, falling back to the first column if none declared."""
+    if table.primary_key:
+        return table.primary_key
+    if table.columns:
+        return (table.columns[0].name,)
+    return ()
 
 
 def _verify_world_schema_clean(
@@ -441,210 +123,501 @@ def _verify_world_schema_clean(
             )
 
 
-def effective_tables_and_schema(
+def _source_model_to_sqlite_ddl(source_model: SourceModel) -> str:
+    """Render canonical SQLite DDL from a ``SourceModel`` without re-regexing SQL."""
+    raw_tables: list[dict[str, Any]] = []
+    raw_rels: list[dict[str, str]] = []
+    check_enums: dict[tuple[str, str], list[str]] = {}
+    for table in source_model.tables:
+        pk_set = set(table.primary_key)
+        cols: list[dict[str, Any]] = []
+        for col in table.columns:
+            sql_type = col.native_type.strip() if col.native_type.strip() else "TEXT"
+            cols.append(
+                {
+                    "name": col.name,
+                    "type": sql_type,
+                    "nullable": col.nullable,
+                    "primary_key": col.name in pk_set,
+                    "default": col.default_expression,
+                }
+            )
+            if col.logical_type is LogicalType.ENUM and col.enum_values:
+                check_enums[(table.name, col.name)] = list(col.enum_values)
+        raw_tables.append({"name": table.name, "columns": cols})
+        for fk in table.foreign_keys:
+            for from_col, to_col in zip(fk.columns, fk.referenced_columns, strict=True):
+                raw_rels.append(
+                    {
+                        "from_table": table.name,
+                        "from_column": from_col,
+                        "to_table": fk.referenced_table,
+                        "to_column": to_col,
+                    }
+                )
+    return render_sqlite_schema_sql(raw_tables, raw_rels, check_enums)
+
+
+def effective_source_model_and_schema(
     inspection: ContainerImageInspection,
-) -> tuple[list[TableInfo], str]:
-    """Apply ``drop_column`` PII choices, refusing to drop structural PK/FK columns."""
+) -> tuple[SourceModel, str]:
+    """Apply ``drop_column`` PII choices on ``SourceModel``, refusing PK/FK drops.
+
+    Primary key checks run before foreign key checks so a primary key that is also
+    referenced by a child table reports ``cannot drop primary key column``.
+    """
     dropped: set[tuple[str, str]] = {
         (item.table, item.column)
         for item in inspection.personal_data
         if item.action == "drop_column"
     }
     if not dropped:
-        return list(inspection.tables), inspection.schema_sql
+        return inspection.source_model, inspection.schema_sql
 
-    tables_by_name = {table.name: table for table in inspection.tables}
+    tables_by_name = {table.name: table for table in inspection.source_model.tables}
     fk_columns: set[tuple[str, str]] = set()
-    for rel in inspection.relationships:
-        fk_columns.add((rel.from_table, rel.from_column))
-        fk_columns.add((rel.to_table, rel.to_column))
+    for table in inspection.source_model.tables:
+        for fk in table.foreign_keys:
+            for col in fk.columns:
+                fk_columns.add((table.name, col))
+            for ref_col in fk.referenced_columns:
+                fk_columns.add((fk.referenced_table, ref_col))
 
     for table_name, col_name in sorted(dropped):
+        table = tables_by_name.get(table_name)
+        if table is not None and table.columns:
+            col_obj = next((c for c in table.columns if c.name == col_name), None)
+            if col_obj is not None:
+                pk_cols = set(primary_key_columns(table))
+                if col_name in pk_cols or len(table.columns) <= 1:
+                    raise ContainerImageError(
+                        "image_schema_invalid",
+                        f"cannot drop primary key column {table_name}.{col_name}",
+                    )
         if (table_name, col_name) in fk_columns:
             raise ContainerImageError(
                 "image_schema_invalid",
                 f"cannot drop foreign key column {table_name}.{col_name}",
             )
-        table = tables_by_name.get(table_name)
-        if table is None or not table.columns:
-            continue
-        col_obj = next((c for c in table.columns if c.name == col_name), None)
-        if col_obj is None:
-            continue
-        pk_col = primary_key_column(table)
-        if col_obj.primary_key or col_obj.name == pk_col.name or len(table.columns) <= 1:
-            raise ContainerImageError(
-                "image_schema_invalid",
-                f"cannot drop primary key column {table_name}.{col_name}",
-            )
 
-    effective_tables = [
-        TableInfo(
-            name=table.name,
-            columns=[
-                col
-                for col in table.columns
-                if (table.name, col.name) not in dropped
-            ],
-            row_count=table.row_count,
+    rebuilt_tables: list[SourceTable] = []
+    for table in inspection.source_model.tables:
+        kept_columns = tuple(
+            col for col in table.columns if (table.name, col.name) not in dropped
         )
-        for table in inspection.tables
-    ]
+        kept_names = {col.name for col in kept_columns}
+        kept_unique = tuple(
+            key for key in table.unique_keys if all(c in kept_names for c in key)
+        )
+        kept_fks = tuple(
+            fk for fk in table.foreign_keys if all(c in kept_names for c in fk.columns)
+        )
+        kept_checks = tuple(
+            ck
+            for ck in table.check_constraints
+            if not any(
+                f'"{col}"' in ck.expression or ck.name == f"ck_{table.name}_{col}_in"
+                for tbl, col in dropped
+                if tbl == table.name
+            )
+        )
+        rebuilt_tables.append(
+            SourceTable(
+                name=table.name,
+                columns=kept_columns,
+                primary_key=tuple(c for c in table.primary_key if c in kept_names),
+                unique_keys=kept_unique,
+                foreign_keys=kept_fks,
+                check_constraints=kept_checks,
+            )
+        )
 
-    parsed_enums = _parse_check_enums(inspection.schema_sql)
-    check_enums_by_col: dict[tuple[str, str], list[str]] = {}
-    for table in effective_tables:
-        for col in table.columns:
-            if col.name.lower() in parsed_enums:
-                check_enums_by_col[(table.name, col.name)] = parsed_enums[
-                    col.name.lower()
-                ]
-
-    rebuilt_sql = render_sqlite_schema_sql(
-        [table.model_dump() for table in effective_tables],
-        [rel.model_dump() for rel in inspection.relationships],
-        check_enums_by_col,
+    effective_model = SourceModel.create(
+        source_digest=inspection.source_model.source_digest,
+        engine=inspection.source_model.engine,
+        engine_version=inspection.source_model.engine_version,
+        tables=tuple(rebuilt_tables),
+        processes=inspection.source_model.processes,
+        interfaces=inspection.source_model.interfaces,
+        actions=inspection.source_model.actions,
+        configuration_names=inspection.source_model.configuration_names,
+        migrations=inspection.source_model.migrations,
+        seeds=inspection.source_model.seeds,
+        evidence=inspection.source_model.evidence,
+        unsupported=inspection.source_model.unsupported,
     )
-    return effective_tables, rebuilt_sql
+    rebuilt_sql = _source_model_to_sqlite_ddl(effective_model)
+    return effective_model, rebuilt_sql
 
 
-def materialize_synthetic_world(
+def validate_inspection_schema(
     inspection: ContainerImageInspection,
-    *,
-    world_name: str,
-    seed_rows_per_table: int = 2,
-) -> GeneratedWorld:
-    """Build a fresh in-memory ``GeneratedWorld`` with synthetic non-PII rows & handlers."""
-    effective_tables, effective_schema_sql = effective_tables_and_schema(inspection)
-    has_dropped_columns = effective_schema_sql != inspection.schema_sql
-    expected_tables = {table.name for table in effective_tables}
+) -> tuple[SourceModel, str]:
+    """Validate raw and effective ``schema_sql`` under the SQLite store authorizer."""
+    effective_model, effective_schema_sql = effective_source_model_and_schema(
+        inspection
+    )
+    expected_tables = {table.name for table in effective_model.tables}
 
-    # Always validate raw inspection.schema_sql first even when drop_column rebuilds DDL.
-    if has_dropped_columns and inspection.schema_sql.strip():
+    schemas_to_check: list[str] = []
+    if inspection.schema_sql.strip():
+        schemas_to_check.append(inspection.schema_sql.strip())
+    if (
+        effective_schema_sql.strip()
+        and effective_schema_sql.strip() != inspection.schema_sql.strip()
+    ):
+        schemas_to_check.append(effective_schema_sql.strip())
+
+    for sql in schemas_to_check:
         check_world = GeneratedWorld(":memory:", kind="sqlite")
         try:
             check_world.store.apply(
-                inspection.schema_sql.strip()
-                + "\n\n"
-                + f'CREATE TABLE IF NOT EXISTS "{POLICY_TABLE}" '
+                sql + "\n\n" + f'CREATE TABLE IF NOT EXISTS "{POLICY_TABLE}" '
                 "(name TEXT PRIMARY KEY, value TEXT NOT NULL);"
             )
             _verify_world_schema_clean(check_world, expected_tables)
         except sqlite3.Error as exc:
             raise ContainerImageError(
                 "container_world_unmaterializable",
-                f"failed to materialize SQLite synthetic world: {exc}",
+                f"failed to validate SQLite schema from container image: {exc}",
             ) from exc
         finally:
             check_world.close()
 
-    world = GeneratedWorld(":memory:", kind="sqlite")
-    world.name = world_name
-    try:
-        schema_parts: list[str] = []
-        if effective_schema_sql.strip():
-            schema_parts.append(effective_schema_sql.strip())
-        schema_parts.append(
-            f'CREATE TABLE IF NOT EXISTS "{POLICY_TABLE}" '
-            "(name TEXT PRIMARY KEY, value TEXT NOT NULL);"
+    return effective_model, effective_schema_sql
+
+
+def build_authoring_brief(
+    inspection: ContainerImageInspection,
+    effective_model: SourceModel,
+    *,
+    effective_schema_sql: str,
+) -> str:
+    """Build a structured harness authoring brief from the canonical ``SourceModel``."""
+    lines: list[str] = [
+        f"Container image world derived from pinned image {inspection.image_ref} "
+        f"(runtime: {inspection.runtime.value}, engine: {effective_model.engine}).",
+        "",
+        "Author synthetic non-PII seed data, truthful tool handlers (via define_tool), "
+        "a simulator prompt, coded sub-goals, and grounded starter scenarios from the "
+        "discovered schema and tools below. Do not copy or assume raw production data.",
+        "",
+        "Tables:",
+    ]
+    for table in effective_model.tables:
+        col_desc = ", ".join(
+            f"{col.name}:{col.logical_type.value}"
+            + (f" enum={list(col.enum_values)}" if col.enum_values else "")
+            + (" PK" if col.name in table.primary_key else "")
+            + (" NOT NULL" if not col.nullable else "")
+            for col in table.columns
         )
-        world.store.apply("\n\n".join(schema_parts))
-        _verify_world_schema_clean(world, expected_tables)
+        scale = inspection.table_row_counts.get(table.name, 0)
+        lines.append(f"- {table.name} (source rows: {scale}): {col_desc}")
+        for fk in table.foreign_keys:
+            lines.append(
+                f"  FK ({', '.join(fk.columns)}) -> "
+                f"{fk.referenced_table}({', '.join(fk.referenced_columns)})"
+            )
+        for ck in table.check_constraints:
+            lines.append(f"  CHECK {ck.name}: {ck.expression}")
 
-        pii_map = {
-            (item.table, item.column): item.kind
-            for item in inspection.personal_data
-            if item.action == "replace_with_generated_data"
-        }
-        check_enums = _parse_check_enums(effective_schema_sql)
-        fk_parents: dict[tuple[str, str], tuple[str, str]] = {
-            (rel.from_table, rel.from_column): (rel.to_table, rel.to_column)
-            for rel in inspection.relationships
-        }
-        tables_by_name = {table.name: table for table in effective_tables}
-        ordered_tables = topological_table_order(
-            list(tables_by_name.keys()),
-            [
-                {"from_table": rel.from_table, "to_table": rel.to_table}
-                for rel in inspection.relationships
-            ],
+    lines.append("")
+    lines.append("Tools:")
+    actions_by_name = {action.name: action for action in effective_model.actions}
+    for tool in inspection.tool_definitions:
+        action = actions_by_name.get(tool.name)
+        ref = (
+            f" [{action.implementation_kind}: {action.implementation_ref}]"
+            if action
+            else ""
         )
+        mode = "mutating" if tool.mutates_state else "read_only"
+        lines.append(f"- {tool.name}{ref} ({mode}): {tool.description}")
 
-        seeded_values: dict[tuple[str, str], list[Any]] = defaultdict(list)
+    if inspection.personal_data:
+        lines.append("")
+        lines.append("Personal data handling:")
+        for pii in inspection.personal_data:
+            lines.append(f"- {pii.table}.{pii.column} ({pii.kind}): {pii.action}")
 
-        for table_name in ordered_tables:
-            table = tables_by_name[table_name]
-            if not table.columns:
-                continue
-            quoted_table = quote_sql_identifier(
-                _safe_ident(table_name, label="table name")
+    if effective_schema_sql.strip():
+        lines.append("")
+        lines.append("Reference SQLite DDL:")
+        lines.append(effective_schema_sql.strip())
+
+    return "\n".join(lines)
+
+
+def prepare_container_image_workspace(
+    inspection: ContainerImageInspection,
+    workspace: Path,
+    *,
+    name: str,
+    modality: Literal["chat", "voice"] = "chat",
+    scenario_count: int = 4,
+) -> Path:
+    """Prepare a standard ALK design workspace from a container image's ``SourceModel``.
+
+    Writes ``source_model.json``, ``image_inspection.json``, ``tools.json``, ``policy.json``,
+    ``design.json`` (pre-approved in ``stage="world"``), and ``contract.json`` so ALK's
+    harness sub-agents can author the world handlers, synthetic seed data, and starter suite.
+    """
+    validated_name = validate_release_name(name)
+    if not inspection.source_model.tables or not inspection.tool_definitions:
+        missing = [
+            label
+            for label, items in (
+                ("tables", inspection.source_model.tables),
+                ("tools", inspection.tool_definitions),
             )
-            cols_sql = ", ".join(
-                quote_sql_identifier(_safe_ident(col.name, label="column name"))
-                for col in table.columns
-            )
-            marks = ", ".join("?" for _ in table.columns)
-            for idx in range(1, seed_rows_per_table + 1):
-                row_vals: list[Any] = []
-                for col in table.columns:
-                    fk = fk_parents.get((table_name, col.name))
-                    if fk is not None:
-                        ref_table, ref_col = fk
-                        if ref_table == table_name:
-                            val = (
-                                None
-                                if col.nullable
-                                else seeded_values.get((ref_table, ref_col), [idx])[0]
-                            )
-                        else:
-                            parent_vals = seeded_values.get((ref_table, ref_col))
-                            if parent_vals:
-                                val = parent_vals[(idx - 1) % len(parent_vals)]
-                            else:
-                                val = _synthetic_column_value(
-                                    table,
-                                    col,
-                                    idx,
-                                    pii_kind=pii_map.get((table_name, col.name)),
-                                    check_enums=check_enums,
-                                )
-                    else:
-                        val = _synthetic_column_value(
-                            table,
-                            col,
-                            idx,
-                            pii_kind=pii_map.get((table_name, col.name)),
-                            check_enums=check_enums,
-                        )
-                    row_vals.append(val)
-                world.store.execute(
-                    f"INSERT INTO {quoted_table} ({cols_sql}) VALUES ({marks})",
-                    row_vals,
-                )
-                for col, val in zip(table.columns, row_vals, strict=True):
-                    seeded_values[(table_name, col.name)].append(val)
-
-        world.tools = [
-            tool.to_tool_definition().model_dump(mode="json", exclude_none=True)
-            for tool in inspection.tools
+            if not items
         ]
-        world.handlers = {
-            tool.name: build_handler_source(
-                tool,
-                match_tool_table(tool, effective_tables),
-                fk_parents=fk_parents,
-                pii_map=pii_map,
-                check_enums=check_enums,
-            )
-            for tool in inspection.tools
-        }
-        return world
-    except ContainerImageError:
-        world.close()
-        raise
-    except sqlite3.Error as exc:
-        world.close()
         raise ContainerImageError(
-            "container_world_unmaterializable",
-            f"failed to materialize SQLite synthetic world: {exc}",
-        ) from exc
+            "container_world_empty",
+            f"cannot prepare empty container world workspace (missing {' and '.join(missing)})",
+        )
+
+    effective_model, effective_schema_sql = validate_inspection_schema(inspection)
+    root = Path(workspace)
+    root.mkdir(parents=True, exist_ok=True)
+
+    (root / SOURCE_MODEL_FILE).write_text(
+        effective_model.model_dump_json(indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (root / IMAGE_INSPECTION_FILE).write_text(
+        json.dumps(
+            {
+                "image_ref": inspection.image_ref,
+                "resolved_image_digest": inspection.resolved_image_digest,
+                "runtime": inspection.runtime.value,
+                "probe_source": inspection.probe_source,
+                "inspected_at": inspection.inspected_at,
+                "table_row_counts": dict(inspection.table_row_counts),
+                "personal_data": [
+                    item.model_dump(mode="json") for item in inspection.personal_data
+                ],
+                "not_read": [
+                    item.model_dump(mode="json") for item in inspection.not_read
+                ],
+                "schema_sql": effective_schema_sql,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (root / TOOLS).write_text(
+        json.dumps(
+            [
+                tool.model_dump(mode="json", exclude_none=True)
+                for tool in inspection.tool_definitions
+            ],
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (root / POLICY).write_text(
+        json.dumps({"rules": []}, indent=2) + "\n", encoding="utf-8"
+    )
+
+    requirements = build_authoring_brief(
+        inspection, effective_model, effective_schema_sql=effective_schema_sql
+    )
+    use_cases = [
+        f"Exercise {tool.name}: {tool.description}"[:120]
+        for tool in inspection.tool_definitions[:6]
+    ]
+    proposal = Proposal(
+        one_liner=(
+            f"Test environment authored from container image {inspection.image_ref} "
+            f"({len(effective_model.tables)} tables, {len(inspection.tool_definitions)} tools)."
+        ),
+        summary=requirements,
+        records=[
+            f"{table.name} ({len(table.columns)} columns)"
+            for table in effective_model.tables
+        ],
+        tools=[
+            f"{tool.name}: {tool.description}" for tool in inspection.tool_definitions
+        ],
+        rules=[
+            f"Personal data {item.table}.{item.column} ({item.kind}): {item.action}"
+            for item in inspection.personal_data
+        ],
+        use_cases=use_cases,
+    )
+    design = Design(
+        name=validated_name,
+        requirements=requirements,
+        modality=modality,
+        proposal=proposal,
+        stage="world",
+        scenario_count=max(1, scenario_count),
+    )
+    save_design(root, design)
+    write_contract(root, design)
+    return root
+
+
+async def author_container_image_workspace(
+    inspection: ContainerImageInspection,
+    workspace: Path,
+    output: Path,
+    *,
+    name: str,
+    postgres_dsn: Callable[[], str],
+    modality: Literal["chat", "voice"] = "chat",
+    scenario_count: int = 4,
+    max_reopens: int = 4,
+) -> Path:
+    """Author a container image world and starter suite using ALK's design harness sub-agents."""
+    root = prepare_container_image_workspace(
+        inspection,
+        workspace,
+        name=name,
+        modality=modality,
+        scenario_count=scenario_count,
+    )
+    out = Path(output)
+    out.mkdir(parents=True, exist_ok=True)
+
+    async def _auto_approve(_question: str, _options: list[dict[str, str]]) -> str:
+        return "approve"
+
+    view_proof = ViewProof(root, postgres_dsn)
+    try:
+        prompt = (
+            "The container image schema and tool inventory are already inspected and approved in "
+            f"{SOURCE_MODEL_FILE} and {TOOLS}. Build the world now: create the schema, seed "
+            "varied realistic non-PII baseline data honoring every personal_data action, author "
+            "each tool handler with define_tool so it implements the tool's actual contract, "
+            "write the simulator prompt and sub-goals, run save_world, then author and prove the "
+            "starter scenarios and call finish_design."
+        )
+        for _ in range(max_reopens):
+            stage, tools = open_for_designing(
+                root,
+                approve=_auto_approve,
+                postgres_dsn=postgres_dsn,
+                output=out,
+                view_proof=view_proof,
+            )
+            try:
+                await stage.say(prompt)
+                if tools.finished:
+                    return root
+                if tools.reopen:
+                    prompt = unfinished(load_design(root).stage)
+                    continue
+                prompt = unfinished(load_design(root).stage)
+            finally:
+                await stage.close()
+    finally:
+        view_proof.close()
+
+    raise ContainerImageError(
+        "container_authoring_incomplete",
+        "harness authoring session ended before finishing world and starter suite",
+    )
+
+
+def validate_authored_world_snapshot(
+    inspection: ContainerImageInspection,
+    world_dir: Path,
+) -> tuple[SourceModel, list[str]]:
+    """Validate an authored world snapshot against the image's effective ``SourceModel``.
+
+    Verifies that:
+    - the snapshot exists and restores cleanly;
+    - all expected tables exist and dropped PII columns are absent;
+    - every discovered tool has a handler on disk; and
+    - every handler passes ``fi.alk.harness.design.handlers.source_problems`` AST checks.
+    """
+    effective_model, _ = effective_source_model_and_schema(inspection)
+    root = Path(world_dir)
+    if not world_saved(root) or not (root / MANIFEST).is_file():
+        raise ContainerImageError(
+            "authored_world_missing",
+            f"no authored world snapshot found at {root}; author the world with the harness first",
+        )
+
+    dropped_by_table: dict[str, set[str]] = {}
+    for item in inspection.personal_data:
+        if item.action == "drop_column":
+            dropped_by_table.setdefault(item.table, set()).add(item.column)
+
+    world = restore_world_snapshot(root)
+    try:
+        state = world.state()
+        missing_tables = sorted(
+            table.name for table in effective_model.tables if table.name not in state
+        )
+        if missing_tables:
+            raise ContainerImageError(
+                "authored_world_invalid",
+                f"authored world is missing expected tables: {', '.join(missing_tables)}",
+            )
+
+        for table in effective_model.tables:
+            dropped_cols = dropped_by_table.get(table.name)
+            if not dropped_cols:
+                continue
+            quoted = quote_sql_identifier(_safe_ident(table.name, label="table name"))
+            actual_cols = {
+                str(row["name"])
+                for row in world.store.query(f"PRAGMA table_info({quoted})")
+            }
+            leaked = sorted(actual_cols & dropped_cols)
+            if leaked:
+                raise ContainerImageError(
+                    "authored_world_invalid",
+                    f"authored world table {table.name!r} still contains dropped personal data columns: {', '.join(leaked)}",
+                )
+
+        expected_tools = {tool.name for tool in inspection.tool_definitions}
+        missing_handlers = sorted(expected_tools - set(world.handlers))
+        if missing_handlers:
+            raise ContainerImageError(
+                "authored_world_invalid",
+                f"authored world is missing handlers for tools: {', '.join(missing_handlers)}",
+            )
+
+        handler_issues: list[str] = []
+        for tool_name in sorted(expected_tools):
+            handler_path = root / HANDLERS / f"{tool_name}.py"
+            source = (
+                handler_path.read_text(encoding="utf-8")
+                if handler_path.is_file()
+                else world.handlers.get(tool_name, "")
+            )
+            problems = source_problems(source)
+            if problems:
+                handler_issues.append(f"{tool_name}: {'; '.join(problems)}")
+        if handler_issues:
+            raise ContainerImageError(
+                "authored_world_invalid",
+                "authored handlers failed safety/contract checks: "
+                + "; ".join(handler_issues),
+            )
+
+        return effective_model, sorted(expected_tools)
+    finally:
+        world.close()
+
+
+__all__ = [
+    "IMAGE_INSPECTION_FILE",
+    "SOURCE_MODEL_FILE",
+    "author_container_image_workspace",
+    "build_authoring_brief",
+    "compute_world_state_digest",
+    "effective_source_model_and_schema",
+    "prepare_container_image_workspace",
+    "primary_key_columns",
+    "validate_authored_world_snapshot",
+    "validate_inspection_schema",
+]

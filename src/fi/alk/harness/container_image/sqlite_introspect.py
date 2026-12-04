@@ -106,6 +106,30 @@ if "topological_table_order" not in globals():
             return ordered
 
 
+def _get_check_extractor() -> Any:
+    fn = globals().get("extract_check_enums_from_create_sql")
+    if callable(fn):
+        return fn
+    try:
+        from .ddl_introspect import extract_check_enums_from_create_sql as pkg_fn
+
+        return pkg_fn
+    except ImportError:
+        return None
+
+
+def _add_error(
+    errors: list[str],
+    error_items: list[dict[str, str]],
+    *,
+    code: str,
+    detail: str,
+    stage: str = "inspect_schema",
+) -> None:
+    errors.append(detail)
+    error_items.append({"code": code, "stage": stage, "detail": detail})
+
+
 def _is_virtual_shadow(table_name: str, virtual_tables: set[str]) -> bool:
     return any(
         table_name == f"{vt}{suffix}"
@@ -154,18 +178,44 @@ def introspect_sqlite_file(db_path: Path) -> dict[str, Any]:
             require_sql_identifier(table_name, label="table name")
             quoted = quote_sql_identifier(table_name)
             col_rows = conn.execute(f"PRAGMA table_info({quoted})").fetchall()
+            check_extractor = _get_check_extractor()
+            col_enums: dict[str, list[str]] = {}
+            table_checks: list[dict[str, str]] = []
+            if check_extractor is not None:
+                col_enums, table_checks = check_extractor(table_name, str(create_sql))
             columns: list[dict[str, Any]] = []
             for col in col_rows:
                 col_name = require_sql_identifier(str(col[1]), label="column name")
-                columns.append(
-                    {
-                        "name": col_name,
-                        "type": str(col[2] or "TEXT"),
-                        "nullable": not bool(col[3]),
-                        "primary_key": bool(col[5]),
-                        "default": str(col[4]) if col[4] is not None else None,
-                    }
-                )
+                col_entry: dict[str, Any] = {
+                    "name": col_name,
+                    "type": str(col[2] or ""),
+                    "nullable": not bool(col[3]) and not bool(col[5]),
+                    "primary_key": bool(col[5]),
+                    "pk_order": int(col[5]),
+                    "default": str(col[4]) if col[4] is not None else None,
+                }
+                if col_name in col_enums:
+                    col_entry["enum_values"] = list(col_enums[col_name])
+                columns.append(col_entry)
+
+            unique_keys: list[list[str]] = []
+            for idx_row in conn.execute(f"PRAGMA index_list({quoted})").fetchall():
+                if not bool(idx_row[2]) or str(idx_row[3] or "") == "pk":
+                    continue
+                if len(idx_row) > 4 and bool(idx_row[4]):
+                    continue
+                idx_name = str(idx_row[1])
+                idx_quoted = '"' + idx_name.replace('"', '""') + '"'
+                idx_cols = conn.execute(f"PRAGMA index_info({idx_quoted})").fetchall()
+                if any(c[2] is None for c in idx_cols):
+                    continue
+                key = [
+                    require_sql_identifier(str(c[2]), label="unique key column")
+                    for c in sorted(idx_cols, key=lambda item: int(item[0]))
+                ]
+                if key and key not in unique_keys:
+                    unique_keys.append(key)
+            unique_keys.sort()
 
             count_row = conn.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()
             row_count = int(count_row[0]) if count_row else 0
@@ -173,6 +223,8 @@ def introspect_sqlite_file(db_path: Path) -> dict[str, Any]:
                 "name": table_name,
                 "columns": columns,
                 "row_count": row_count,
+                "unique_keys": unique_keys,
+                "check_constraints": table_checks,
             }
             ddl_by_name[table_name] = str(create_sql).strip().rstrip(";") + ";"
 
@@ -242,6 +294,7 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
     raw_roots = config.get("search_roots") or list(default_roots)
     roots = [Path(r) for r in raw_roots]
     errors: list[str] = []
+    error_items: list[dict[str, str]] = []
     tables: list[dict[str, Any]] = []
     relationships: list[dict[str, str]] = []
     schema_sql = ""
@@ -258,13 +311,24 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
             ):
                 declared_runtime = marker_payload["runtime"].strip() or None
         except (OSError, ValueError) as exc:
-            errors.append(f"failed to parse runtime marker {marker_file}: {exc}")
+            _add_error(
+                errors,
+                error_items,
+                code="runtime_marker_invalid",
+                stage="detect_runtime",
+                detail=f"failed to parse runtime marker {marker_file}: {exc}",
+            )
 
     explicit_ddl = config.get("ddl_path")
     if is_ddl_runtime or explicit_ddl:
         helpers = _get_ddl_helpers()
         if helpers is None:
-            errors.append("DDL introspector module unavailable for SQL DDL inspection")
+            _add_error(
+                errors,
+                error_items,
+                code="ddl_introspect_failed",
+                detail="DDL introspector module unavailable for SQL DDL inspection",
+            )
         else:
             discover_fn, introspect_fn = helpers
             ddl_targets: list[Path] = []
@@ -275,8 +339,11 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
                     ddl_targets = [Path(explicit_ddl)]
                 missing_ddl = [str(p) for p in ddl_targets if not p.exists()]
                 if missing_ddl:
-                    errors.append(
-                        f"explicit ddl_path not found: {', '.join(missing_ddl)}"
+                    _add_error(
+                        errors,
+                        error_items,
+                        code="ddl_path_not_found",
+                        detail=f"explicit ddl_path not found: {', '.join(missing_ddl)}",
                     )
                     ddl_targets = []
             else:
@@ -288,7 +355,12 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
                     relationships = extracted["relationships"]
                     schema_sql = extracted["schema_sql"]
                 except (OSError, ValueError) as exc:
-                    errors.append(f"SQL DDL introspection failed: {exc}")
+                    _add_error(
+                        errors,
+                        error_items,
+                        code="ddl_introspect_failed",
+                        detail=f"SQL DDL introspection failed: {exc}",
+                    )
     else:
         explicit_db = config.get("db_path")
         db_file = (
@@ -297,7 +369,12 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
             else _find_first(roots, ("*.sqlite", "*.sqlite3", "*.db"))
         )
         if explicit_db and (db_file is None or not db_file.is_file()):
-            errors.append(f"explicit db_path not found: {explicit_db}")
+            _add_error(
+                errors,
+                error_items,
+                code="db_path_not_found",
+                detail=f"explicit db_path not found: {explicit_db}",
+            )
         elif db_file is not None:
             try:
                 extracted = introspect_sqlite_file(db_file)
@@ -305,7 +382,12 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
                 relationships = extracted["relationships"]
                 schema_sql = extracted["schema_sql"]
             except (OSError, ValueError, sqlite3.Error) as exc:
-                errors.append(f"sqlite introspection failed for {db_file}: {exc}")
+                _add_error(
+                    errors,
+                    error_items,
+                    code="sqlite_introspect_failed",
+                    detail=f"sqlite introspection failed for {db_file}: {exc}",
+                )
 
     explicit_openapi = config.get("openapi_path")
     openapi_file = (
@@ -314,23 +396,43 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
         else _find_first(roots, ("openapi.json", "swagger.json"))
     )
     if explicit_openapi and (openapi_file is None or not openapi_file.is_file()):
-        errors.append(f"explicit openapi_path not found: {explicit_openapi}")
+        _add_error(
+            errors,
+            error_items,
+            code="openapi_path_not_found",
+            detail=f"explicit openapi_path not found: {explicit_openapi}",
+        )
     elif openapi_file is not None:
         try:
             parsed = json.loads(openapi_file.read_text(encoding="utf-8"))
             if not isinstance(parsed, dict):
-                errors.append(f"openapi spec must be a JSON object: {openapi_file}")
+                _add_error(
+                    errors,
+                    error_items,
+                    code="openapi_parse_failed",
+                    detail=f"openapi spec must be a JSON object: {openapi_file}",
+                )
             else:
                 openapi_spec = parsed
         except (OSError, ValueError) as exc:
-            errors.append(f"failed to parse OpenAPI spec {openapi_file}: {exc}")
+            _add_error(
+                errors,
+                error_items,
+                code="openapi_parse_failed",
+                detail=f"failed to parse OpenAPI spec {openapi_file}: {exc}",
+            )
 
     explicit_mcp = config.get("mcp_tools_path")
     mcp_file = (
         Path(explicit_mcp) if explicit_mcp else _find_first(roots, ("mcp_tools.json",))
     )
     if explicit_mcp and (mcp_file is None or not mcp_file.is_file()):
-        errors.append(f"explicit mcp_tools_path not found: {explicit_mcp}")
+        _add_error(
+            errors,
+            error_items,
+            code="mcp_tools_path_not_found",
+            detail=f"explicit mcp_tools_path not found: {explicit_mcp}",
+        )
     elif mcp_file is not None:
         try:
             parsed_mcp = json.loads(mcp_file.read_text(encoding="utf-8"))
@@ -341,11 +443,19 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
             ):
                 mcp_tools = parsed_mcp["tools"]
             else:
-                errors.append(
-                    f"MCP tools file must be a JSON list or object with 'tools' list: {mcp_file}"
+                _add_error(
+                    errors,
+                    error_items,
+                    code="mcp_tools_parse_failed",
+                    detail=f"MCP tools file must be a JSON list or object with 'tools' list: {mcp_file}",
                 )
         except (OSError, ValueError) as exc:
-            errors.append(f"failed to parse MCP tools file {mcp_file}: {exc}")
+            _add_error(
+                errors,
+                error_items,
+                code="mcp_tools_parse_failed",
+                detail=f"failed to parse MCP tools file {mcp_file}: {exc}",
+            )
 
     return {
         "tables": tables,
@@ -355,6 +465,7 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
         "mcp_tools": mcp_tools,
         "declared_runtime": declared_runtime,
         "errors": errors,
+        "error_items": error_items,
     }
 
 
@@ -366,14 +477,38 @@ def _main(argv: list[str]) -> int:
             if isinstance(loaded, dict):
                 config = loaded
             else:
+                detail = "probe config must be a JSON object"
                 print(
-                    json.dumps({"errors": ["probe config must be a JSON object"]}),
+                    json.dumps(
+                        {
+                            "errors": [detail],
+                            "error_items": [
+                                {
+                                    "code": "probe_config_invalid",
+                                    "stage": "inspect_schema",
+                                    "detail": detail,
+                                }
+                            ],
+                        }
+                    ),
                     flush=True,
                 )
                 return 1
         except ValueError as exc:
+            detail = f"invalid probe config JSON: {exc}"
             print(
-                json.dumps({"errors": [f"invalid probe config JSON: {exc}"]}),
+                json.dumps(
+                    {
+                        "errors": [detail],
+                        "error_items": [
+                            {
+                                "code": "probe_config_invalid",
+                                "stage": "inspect_schema",
+                                "detail": detail,
+                            }
+                        ],
+                    }
+                ),
                 flush=True,
             )
             return 1

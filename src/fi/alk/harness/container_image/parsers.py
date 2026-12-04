@@ -8,7 +8,9 @@ from typing import Any
 
 from pydantic import JsonValue
 
-from .models import DiscoveredTool
+from ..releases import ToolDefinition
+from ..source_model import SourceAction
+from .models import strip_example_values
 
 _OPENAPI_METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE")
 _VALID_JSON_SCHEMA_TYPES = frozenset(
@@ -238,13 +240,16 @@ def _sanitize_json_schema(
     return out
 
 
-def parse_openapi_tools(spec: Mapping[str, Any]) -> list[DiscoveredTool]:
-    """Extract canonical REST tool definitions from an OpenAPI/Swagger specification."""
+def parse_openapi_tools(
+    spec: Mapping[str, Any],
+) -> tuple[list[ToolDefinition], list[SourceAction]]:
+    """Extract canonical ``ToolDefinition`` and ``SourceAction`` lists from OpenAPI/Swagger."""
     paths = spec.get("paths")
     if not isinstance(paths, Mapping):
-        return []
+        return [], []
 
-    tools: list[DiscoveredTool] = []
+    tools: list[ToolDefinition] = []
+    actions: list[SourceAction] = []
     used_names: set[str] = set()
 
     for path in sorted(paths):
@@ -361,22 +366,33 @@ def parse_openapi_tools(spec: Mapping[str, Any]) -> list[DiscoveredTool]:
             if required:
                 parameters["required"] = required
 
-            tools.append(
-                DiscoveredTool(
-                    name=name,
-                    label=label,
-                    description=description,
-                    parameters=parameters,
-                    mutates_state=method != "GET",
-                    source="openapi",
+            cleaned_parameters = strip_example_values(parameters)
+            mutates = method != "GET"
+            tool_def = ToolDefinition(
+                name=name,
+                description=description,
+                parameters=cleaned_parameters,
+                mutates_state=mutates,
+            )
+            tools.append(tool_def)
+            actions.append(
+                SourceAction(
+                    name=tool_def.name,
+                    input_schema=dict(tool_def.parameters),
+                    implementation_kind="openapi",
+                    implementation_ref=label,
+                    effect="mutating" if mutates else "read_only",
                 )
             )
-    return tools
+    return tools, actions
 
 
-def parse_mcp_tools(tools_payload: Sequence[Mapping[str, Any]]) -> list[DiscoveredTool]:
-    """Extract canonical tool definitions from an MCP ``tools/list`` payload."""
-    tools: list[DiscoveredTool] = []
+def parse_mcp_tools(
+    tools_payload: Sequence[Mapping[str, Any]],
+) -> tuple[list[ToolDefinition], list[SourceAction]]:
+    """Extract canonical ``ToolDefinition`` and ``SourceAction`` lists from MCP ``tools/list``."""
+    tools: list[ToolDefinition] = []
+    actions: list[SourceAction] = []
     used_names: set[str] = set()
     for entry in tools_payload:
         if not isinstance(entry, Mapping):
@@ -405,33 +421,71 @@ def parse_mcp_tools(tools_payload: Sequence[Mapping[str, Any]]) -> list[Discover
             and annotations.get("readOnlyHint") is not None
             else False
         )
-        tools.append(
-            DiscoveredTool(
-                name=name,
-                label=raw_name,
-                description=description,
-                parameters=parameters,
-                mutates_state=not read_only,
-                source="mcp",
+        cleaned_parameters = strip_example_values(parameters)
+        mutates = not read_only
+        tool_def = ToolDefinition(
+            name=name,
+            description=description,
+            parameters=cleaned_parameters,
+            mutates_state=mutates,
+        )
+        tools.append(tool_def)
+        actions.append(
+            SourceAction(
+                name=tool_def.name,
+                input_schema=dict(tool_def.parameters),
+                implementation_kind="mcp",
+                implementation_ref=raw_name,
+                effect="mutating" if mutates else "read_only",
             )
         )
-    return tools
+    return tools, actions
 
 
 def merge_discovered_tools(
-    *groups: Sequence[DiscoveredTool],
-) -> list[DiscoveredTool]:
-    """Combine tools across sources, deterministically namespacing collisions."""
-    merged: list[DiscoveredTool] = []
+    *groups: tuple[Sequence[ToolDefinition], Sequence[SourceAction]],
+) -> tuple[list[ToolDefinition], list[SourceAction]]:
+    """Combine tools and actions across sources, deterministically namespacing collisions."""
+    merged_tools: list[ToolDefinition] = []
+    merged_actions: list[SourceAction] = []
     used: set[str] = set()
-    for group in groups:
-        for tool in group:
+    for tool_group, action_group in groups:
+        actions_by_name = {action.name: action for action in action_group}
+        for tool in tool_group:
+            action = actions_by_name.get(tool.name)
+            source_kind = (
+                action.implementation_kind if action is not None else "discovered"
+            )
             if tool.name not in used:
                 used.add(tool.name)
-                merged.append(tool)
+                merged_tools.append(tool)
+                if action is not None:
+                    merged_actions.append(action)
+                else:
+                    merged_actions.append(
+                        SourceAction(
+                            name=tool.name,
+                            input_schema=dict(tool.parameters),
+                            implementation_kind=source_kind,
+                            implementation_ref=tool.name,
+                            effect="mutating" if tool.mutates_state else "read_only",
+                        )
+                    )
                 continue
             namespaced = _canonical_tool_name(
-                f"{tool.source}_{tool.name}", used, allow_hyphen=True
+                f"{source_kind}_{tool.name}", used, allow_hyphen=True
             )
-            merged.append(tool.model_copy(update={"name": namespaced}))
-    return merged
+            merged_tools.append(tool.model_copy(update={"name": namespaced}))
+            if action is not None:
+                merged_actions.append(action.model_copy(update={"name": namespaced}))
+            else:
+                merged_actions.append(
+                    SourceAction(
+                        name=namespaced,
+                        input_schema=dict(tool.parameters),
+                        implementation_kind=source_kind,
+                        implementation_ref=tool.name,
+                        effect="mutating" if tool.mutates_state else "read_only",
+                    )
+                )
+    return merged_tools, merged_actions

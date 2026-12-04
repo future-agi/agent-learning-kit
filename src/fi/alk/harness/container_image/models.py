@@ -9,13 +9,27 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal, get_args
 
-from pydantic import Field, JsonValue, field_serializer, field_validator, model_validator
+from pydantic import (
+    Field,
+    PrivateAttr,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from ..releases import (
     ToolDefinition,
     _SLUG_PATTERN,
     _Strict,
-    _TOOL_NAME_PATTERN,
+)
+from ..source_model import (
+    CheckConstraint,
+    ForeignKey,
+    LogicalType,
+    SourceAction,
+    SourceColumn,
+    SourceModel,
+    SourceTable,
 )
 
 # --- stages, not-read guarantees & errors --------------------------------------------------------
@@ -47,6 +61,23 @@ class NotReadItem(_Strict):
     id: str = Field(min_length=1)
     label: str = Field(min_length=1)
     detail: str = Field(min_length=1)
+
+
+class ProbeErrorItem(_Strict):
+    """Structured error returned from the in-container introspection script."""
+
+    code: str = Field(min_length=1)
+    stage: InspectionStageId = "inspect_schema"
+    detail: str = Field(min_length=1)
+
+
+class ContainerResourceLimits(_Strict):
+    """Resource and timeout limits for an isolated container inspection run."""
+
+    memory_mb: int = Field(ge=64)
+    cpus: float = Field(gt=0)
+    pids_limit: int = Field(ge=32)
+    timeout_seconds: float = Field(gt=0)
 
 
 def _utc_now_iso() -> str:
@@ -173,6 +204,14 @@ class ContainerRuntime(str, Enum):
     MYSQL_REST = "mysql_rest"
     SQLITE_MCP = "sqlite_mcp"
 
+    @property
+    def source_engine(self) -> str:
+        if self is ContainerRuntime.POSTGRES_REST:
+            return "postgres"
+        if self is ContainerRuntime.MYSQL_REST:
+            return "mysql"
+        return "sqlite"
+
 
 SUPPORTED_RUNTIMES_TEXT = ", ".join(r.value for r in ContainerRuntime)
 
@@ -201,7 +240,9 @@ class RegistryAuth(_Strict):
     @classmethod
     def _reject_control_chars(cls, value: str) -> str:
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-            raise ValueError("registry credential contains disallowed control characters")
+            raise ValueError(
+                "registry credential contains disallowed control characters"
+            )
         return value
 
     @field_serializer("token")
@@ -222,9 +263,6 @@ class RegistryAuth(_Strict):
 # --- validation patterns -------------------------------------------------------------------------
 
 SQL_IDENT_PATTERN = r"^[A-Za-z_][A-Za-z0-9_]*$"
-_SQL_TYPE_RE = re.compile(
-    r"^[A-Za-z][A-Za-z0-9_ ]*(?:\(\s*\d+(?:\s*,\s*\d+)?\s*\))?$"
-)
 _SHELL_META_RE = re.compile(r"[;&|`$()<>\"'\\!*?\[\]{}~#\s\x00-\x1f\x7f]")
 _PINNED_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _OCI_NAME_RE = re.compile(
@@ -241,7 +279,9 @@ def validate_runtime(runtime: str | ContainerRuntime) -> ContainerRuntime:
     if isinstance(runtime, ContainerRuntime):
         return runtime
     if not isinstance(runtime, str):
-        detail = f"unsupported runtime {runtime!r}; supported: {SUPPORTED_RUNTIMES_TEXT}"
+        detail = (
+            f"unsupported runtime {runtime!r}; supported: {SUPPORTED_RUNTIMES_TEXT}"
+        )
         raise ContainerImageError(
             "runtime_unsupported",
             detail,
@@ -251,7 +291,9 @@ def validate_runtime(runtime: str | ContainerRuntime) -> ContainerRuntime:
     try:
         return ContainerRuntime(runtime.strip())
     except ValueError:
-        detail = f"unsupported runtime {runtime!r}; supported: {SUPPORTED_RUNTIMES_TEXT}"
+        detail = (
+            f"unsupported runtime {runtime!r}; supported: {SUPPORTED_RUNTIMES_TEXT}"
+        )
         raise ContainerImageError(
             "runtime_unsupported",
             detail,
@@ -335,7 +377,9 @@ def validate_pinned_image_ref(image_ref: str) -> str:
             stages=build_failed_stages("resolve_digest", detail),
         )
     if not _PINNED_DIGEST_RE.fullmatch(digest_part):
-        detail = f"image digest must match sha256:<64 lowercase hex chars>: {digest_part!r}"
+        detail = (
+            f"image digest must match sha256:<64 lowercase hex chars>: {digest_part!r}"
+        )
         raise ContainerImageError(
             "image_ref_invalid",
             detail,
@@ -358,71 +402,7 @@ def strip_example_values(value: Any) -> Any:
     return value
 
 
-# --- strict models -------------------------------------------------------------------------------
-
-
-class ColumnInfo(_Strict):
-    name: str = Field(pattern=SQL_IDENT_PATTERN)
-    type: str = "TEXT"
-    nullable: bool = True
-    primary_key: bool = False
-    default: str | None = None
-
-    @field_validator("type")
-    @classmethod
-    def _validate_sql_type(cls, value: str) -> str:
-        cleaned = " ".join(value.strip().split())
-        if not cleaned:
-            return "TEXT"
-        if not _SQL_TYPE_RE.fullmatch(cleaned):
-            raise ValueError(f"invalid SQL column type: {value!r}")
-        return cleaned
-
-
-class TableInfo(_Strict):
-    name: str = Field(pattern=SQL_IDENT_PATTERN)
-    columns: list[ColumnInfo] = Field(default_factory=list)
-    row_count: int = Field(default=0, ge=0)
-
-    @property
-    def column_count(self) -> int:
-        return len(self.columns)
-
-
-class RelationshipInfo(_Strict):
-    from_table: str = Field(pattern=SQL_IDENT_PATTERN)
-    from_column: str = Field(pattern=SQL_IDENT_PATTERN)
-    to_table: str = Field(pattern=SQL_IDENT_PATTERN)
-    to_column: str = Field(pattern=SQL_IDENT_PATTERN)
-
-
-class DiscoveredTool(_Strict):
-    name: str = Field(pattern=_TOOL_NAME_PATTERN)
-    label: str = Field(min_length=1)
-    description: str = Field(min_length=1)
-    parameters: dict[str, JsonValue]
-    mutates_state: bool
-    source: Literal["openapi", "mcp", "inferred"] = "openapi"
-
-    @field_validator("parameters")
-    @classmethod
-    def _validate_parameters(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        cleaned = strip_example_values(value)
-        validated = ToolDefinition(
-            name="probe",
-            description="probe",
-            parameters=cleaned,
-            mutates_state=False,
-        )
-        return validated.parameters
-
-    def to_tool_definition(self) -> ToolDefinition:
-        return ToolDefinition(
-            name=self.name,
-            description=self.description,
-            parameters=self.parameters,
-            mutates_state=self.mutates_state,
-        )
+# --- strict inspection & proof models ------------------------------------------------------------
 
 
 class PersonalDataColumn(_Strict):
@@ -435,41 +415,77 @@ class PersonalDataColumn(_Strict):
 class ImageProbeOutput(_Strict):
     """Metadata returned by an isolated container probe. Never carries raw row values."""
 
-    tables: list[TableInfo] = Field(default_factory=list)
-    relationships: list[RelationshipInfo] = Field(default_factory=list)
+    tables: list[SourceTable] = Field(default_factory=list)
+    table_row_counts: dict[str, int] = Field(default_factory=dict)
     schema_sql: str = ""
-    tools: list[DiscoveredTool] = Field(default_factory=list)
+    tools: list[ToolDefinition] = Field(default_factory=list)
+    actions: list[SourceAction] = Field(default_factory=list)
     openapi_spec: dict[str, Any] | None = None
     mcp_tools: list[dict[str, Any]] | None = None
     declared_runtime: str | None = None
     probe_source: ProbeSource = "fixture"
     resolved_image_digest: str | None = None
     errors: list[str] = Field(default_factory=list)
+    error_items: list[ProbeErrorItem] = Field(default_factory=list)
 
     @field_validator("openapi_spec", "mcp_tools")
     @classmethod
     def _strip_spec_examples(cls, value: Any) -> Any:
         return None if value is None else strip_example_values(value)
 
+    @field_validator("table_row_counts")
+    @classmethod
+    def _non_negative_counts(cls, value: dict[str, int]) -> dict[str, int]:
+        for tbl, count in value.items():
+            if count < 0:
+                raise ValueError(f"negative row count for table {tbl!r}")
+        return value
+
 
 class ContainerImageInspection(_Strict):
+    """Canonical container image inspection backed by ``SourceModel`` and ``ToolDefinition``."""
+
     image_ref: str
     runtime: ContainerRuntime
     probe_source: ProbeSource = "fixture"
     resolved_image_digest: str | None = None
-    tables: list[TableInfo] = Field(default_factory=list)
-    tools: list[DiscoveredTool] = Field(default_factory=list)
+    source_model: SourceModel
+    table_row_counts: dict[str, int] = Field(default_factory=dict)
+    tool_definitions: list[ToolDefinition] = Field(default_factory=list)
     personal_data: list[PersonalDataColumn] = Field(default_factory=list)
-    relationships: list[RelationshipInfo] = Field(default_factory=list)
     schema_sql: str = ""
     stages: list[InspectionStage] = Field(default_factory=build_completed_stages)
     not_read: list[NotReadItem] = Field(default_factory=default_not_read_items)
     inspected_at: str = Field(default_factory=_utc_now_iso)
 
+    # Non-serializable in-process attestation set only by ``inspect_container_image``
+    # after a real Docker probe succeeds. Deserialized JSON payloads leave this None so
+    # callers cannot spoof ``probe_source="docker"`` without live digest re-verification.
+    _verified_docker_digest: str | None = PrivateAttr(default=None)
+
     @field_validator("image_ref")
     @classmethod
     def _check_pinned_ref(cls, value: str) -> str:
         return validate_pinned_image_ref(value)
+
+    @field_validator("table_row_counts")
+    @classmethod
+    def _non_negative_counts(cls, value: dict[str, int]) -> dict[str, int]:
+        for tbl, count in value.items():
+            if count < 0:
+                raise ValueError(f"negative row count for table {tbl!r}")
+        return value
+
+    def mark_docker_verified(self, resolved_digest: str) -> None:
+        self._verified_docker_digest = resolved_digest
+
+    @property
+    def is_docker_verified_in_process(self) -> bool:
+        return (
+            self.probe_source == "docker"
+            and bool(self.resolved_image_digest)
+            and self._verified_docker_digest == self.resolved_image_digest
+        )
 
 
 class ProofCheck(_Strict):
@@ -504,3 +520,43 @@ class ContainerProofReport(_Strict):
             raise ValueError("all_passed does not match proof checks")
         object.__setattr__(self, "all_passed", computed)
         return self
+
+
+__all__ = [
+    "CheckConstraint",
+    "ContainerImageError",
+    "ContainerImageInspection",
+    "ContainerProofReport",
+    "ContainerResourceLimits",
+    "ContainerRuntime",
+    "ForeignKey",
+    "ImageProbeOutput",
+    "INSPECTION_STAGE_DEFS",
+    "InspectionStage",
+    "InspectionStageId",
+    "InspectionStageStatus",
+    "LogicalType",
+    "NotReadItem",
+    "PersonalDataAction",
+    "PersonalDataColumn",
+    "ProbeErrorItem",
+    "ProbeSource",
+    "ProofCheck",
+    "ProofCheckName",
+    "REQUIRED_PROOF_CHECKS",
+    "RegistryAuth",
+    "SQL_IDENT_PATTERN",
+    "SUPPORTED_RUNTIMES_TEXT",
+    "SourceAction",
+    "SourceColumn",
+    "SourceModel",
+    "SourceTable",
+    "ToolDefinition",
+    "build_completed_stages",
+    "build_failed_stages",
+    "default_not_read_items",
+    "strip_example_values",
+    "validate_pinned_image_ref",
+    "validate_release_name",
+    "validate_runtime",
+]
