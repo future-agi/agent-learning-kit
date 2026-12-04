@@ -745,6 +745,8 @@ class _TestRunnerAgent(Agent):
         gate = self._prompt_opening
         if gate is not None and not gate.accepts(new_message.text_content):
             logger.info("prompt opening gate: waiting after non-interactive disclosure")
+            if self._on_suppressed_user_turn is not None:
+                self._on_suppressed_user_turn(new_message, False)
             raise StopResponse()
         if self._call_actor_turn is not None and await self._call_actor_turn(
             new_message.text_content or ""
@@ -1666,9 +1668,6 @@ async def _settle_announcement(task: asyncio.Task[None], timeout: float) -> None
         task.add_done_callback(_consume_background_task_result)
 
 _TURN_QUEUE_MAXSIZE = 256
-_PARTICIPANT_MAX_CHARS = 120
-_TOOL_ID_MAX_CHARS = 128
-_TOOL_NAME_MAX_CHARS = 255
 _VALID_TOOL_STATUSES = frozenset({"pending", "ok", "error"})
 
 
@@ -1740,8 +1739,8 @@ class _VoiceTurnEmitter:
         queue_maxsize: int = _TURN_QUEUE_MAXSIZE,
     ) -> None:
         self._on_scenario_turn = on_scenario_turn
-        self._caller_participant = (caller_participant.strip() or "caller")[:_PARTICIPANT_MAX_CHARS]
-        self._agent_participant = (agent_participant.strip() or "agent")[:_PARTICIPANT_MAX_CHARS]
+        self._caller_participant = caller_participant.strip() or "caller"
+        self._agent_participant = agent_participant.strip() or "agent"
         self._call_started_mono = call_started_mono
         self._call_started_epoch = call_started_epoch
         self._mono_clock = mono_clock
@@ -1764,7 +1763,7 @@ class _VoiceTurnEmitter:
     def set_agent_participant(self, participant: str) -> None:
         cleaned = participant.strip()
         if cleaned:
-            self._agent_participant = cleaned[:_PARTICIPANT_MAX_CHARS]
+            self._agent_participant = cleaned
 
     def _now_ms(self) -> int:
         return max(0, int(round((self._mono_clock() - self._call_started_mono) * 1000)))
@@ -1790,8 +1789,8 @@ class _VoiceTurnEmitter:
         destination = to_participant.strip()
         if source and destination:
             self._pending_handoff = {
-                "from": source[:_PARTICIPANT_MAX_CHARS],
-                "to": destination[:_PARTICIPANT_MAX_CHARS],
+                "from": source,
+                "to": destination,
             }
 
     def record_tool_call(self, raw_event: Mapping[str, Any]) -> None:
@@ -1801,7 +1800,7 @@ class _VoiceTurnEmitter:
         if not raw_id:
             self._generated_tool_sequence += 1
             raw_id = f"tool-{self._generated_tool_sequence}"
-        tool_id = raw_id[:_TOOL_ID_MAX_CHARS]
+        tool_id = raw_id
         raw_status = str(raw_event.get("status") or "ok").strip().lower()
         status = raw_status if raw_status in _VALID_TOOL_STATUSES else "ok"
         raw_name = str(raw_event.get("name") or raw_event.get("tool_name") or "").strip()
@@ -1839,7 +1838,7 @@ class _VoiceTurnEmitter:
         result_preview = _serialize_tool_preview(result_source) if has_result else ""
 
         prior_name, prior_args = self._tool_meta_by_id.get(tool_id, ("", ""))
-        resolved_name = (raw_name or prior_name or "unknown_tool")[:_TOOL_NAME_MAX_CHARS]
+        resolved_name = raw_name or prior_name or "unknown_tool"
         resolved_args = args_preview if (has_args and args_preview) else prior_args
         self._tool_meta_by_id[tool_id] = (resolved_name, resolved_args)
 
@@ -1903,7 +1902,7 @@ class _VoiceTurnEmitter:
         payload: dict[str, Any] = {
             "turn": turn_index,
             "role": role,
-            "participant": participant[:_PARTICIPANT_MAX_CHARS],
+            "participant": participant,
             "start_ms": safe_start_ms,
             "end_ms": safe_end_ms,
             "text": text,
@@ -2062,7 +2061,7 @@ class _VoiceTurnEmitter:
         cleaned = text.strip()
         if not cleaned:
             return
-        worker_name = (participant.strip() or "worker")[:_PARTICIPANT_MAX_CHARS]
+        worker_name = participant.strip() or "worker"
         start_ms = self._mono_to_ms(started_mono)
         end_ms = max(start_ms, self._mono_to_ms(stopped_mono))
         handoff = (
@@ -4371,13 +4370,29 @@ async def _forward_target_transcription(
                     "stopped_speaking_at": stopped_at,
                 }
             )
+        turn_emitted = False
+
+        def emit_turn_once(*, interrupted: bool = False) -> None:
+            nonlocal turn_emitted
+            if turn_emitted or on_target_turn is None:
+                return
+            turn_emitted = True
+            on_target_turn(
+                transcript,
+                started_mono=started_mono,
+                stopped_mono=stopped_mono,
+                interrupted=interrupted,
+            )
+
         if prompt_opening is not None and not prompt_opening.accepts(transcript):
+            emit_turn_once(interrupted=False)
             return
         if opening_turn and prompt_opening is None:
             if _is_opening_preamble(transcript):
                 logger.info(
                     "opening legal/recording disclosure suppressed: %r", transcript
                 )
+                emit_turn_once(interrupted=False)
                 if opening_preamble_detected is not None:
                     opening_preamble_detected.set()
                 if opening_preamble_audio_finished is not None:
@@ -4405,6 +4420,7 @@ async def _forward_target_transcription(
                     "opening legal/recording disclosure continuation suppressed: %r",
                     transcript,
                 )
+                emit_turn_once(interrupted=False)
                 return
         if opening_followup_started is not None:
             opening_followup_started.set()
@@ -4415,13 +4431,7 @@ async def _forward_target_transcription(
             was_interrupted = bool(
                 getattr(caller_barge_in, "interjected_current_turn", False)
             )
-        if on_target_turn is not None:
-            on_target_turn(
-                transcript,
-                started_mono=started_mono,
-                stopped_mono=stopped_mono,
-                interrupted=was_interrupted,
-            )
+        emit_turn_once(interrupted=was_interrupted)
         if was_interrupted:
             # The direct interjection was the response to this turn.
             message = session.history.add_message(role="user", content=transcript)
