@@ -14,6 +14,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   exiting 1 after writing `score: 1` passed. A `score` outside 0 to 1 (including NaN or infinity) is now ignored
   and the exit-code score (1 or 0) is used instead, so `mean_score` stays between 0 and 1. `pass_fail` always
   keeps a `grader` entry for the exit code alongside the grader's own checks.
+- In a composition chat, a trajectory written with `write_trajectory` for a scenario that was not edited is now a
+  change: `save_changes` seals a child suite of the unchanged scenarios, proves the binding again with the new
+  trajectory and publishes both, instead of reporting the suite unchanged and dropping the trajectory.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`

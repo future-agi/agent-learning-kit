@@ -198,6 +198,108 @@ def test_a_change_to_the_cast_alone_is_saved(tmp_path, monkeypatch):
     assert len(client.published) == 1
 
 
+def _routed_composition(root: Path):
+    """Two of the clinic's scenarios as a tool_routed composition's suite, with its working copy."""
+    import shutil
+    from types import SimpleNamespace
+
+    from fi.alk.environments import clinic_scheduling
+    from fi.alk.harness.composition_edit import Composition
+    from fi.alk.harness.folder import read_folder
+    from fi.alk.harness.releases import BindingMode, SuiteScenario
+
+    source = Path(clinic_scheduling.__file__).parent / "suite"
+    suite_root, workspace = root / "suite", root / "workspace"
+    folders = sorted(path.name for path in (source / "scenarios").iterdir() if path.is_dir())[:2]
+    for target in (suite_root, workspace):
+        for name in folders:
+            shutil.copytree(source / "scenarios" / name, target / "scenarios" / name)
+        for name in ("sub_goals.json", "simulator_prompt.md"):
+            shutil.copyfile(source / name, target / name)
+    (workspace / "trajectories.json").write_text("{}\n", encoding="utf-8")
+    entries = [
+        SuiteScenario(key=read_folder(suite_root, name).scenario_key, path=f"scenarios/{name}", origin="base")
+        for name in folders
+    ]
+    return Composition(
+        workspace=workspace,
+        document={},
+        environments=[],
+        environment_root=Path(),
+        suite_root=suite_root,
+        suite=SimpleNamespace(scenarios=entries),
+        binding=SimpleNamespace(mode=BindingMode.TOOL_ROUTED, agent_tools=[SimpleNamespace(name="book_visit")]),
+        policy=None,
+    )
+
+
+def test_a_trajectory_written_for_an_unedited_scenario_is_a_change_to_save(tmp_path):
+    from fi.alk.harness.composition_edit import plan_change
+    from fi.alk.harness.releases import ScenarioOrigin
+
+    composition = _routed_composition(tmp_path)
+    assert plan_change(composition) is None
+    key = composition.suite.scenarios[0].key
+
+    ok, said = composition.write_trajectory(key, [{"tool": "book_visit", "arguments": {"slot": "09:00"}}])
+
+    assert ok, said
+    plan = plan_change(composition)
+    # No scenario changed: the child suite carries them all, and the binding is proved again.
+    assert plan is not None
+    assert (plan.added, plan.changed, plan.removed) == ([], [], [])
+    assert all(entry.origin is ScenarioOrigin.BASE for entry in plan.entries)
+
+
+def test_a_replaced_trajectory_is_a_change_and_the_same_one_is_not(tmp_path):
+    from fi.alk.harness.composition_edit import plan_change
+
+    published = [{"tool": "book_visit", "arguments": {"slot": "09:00", "confirmed": True}}]
+    composition = _routed_composition(tmp_path)
+    key = composition.suite.scenarios[0].key
+    # The platform delivered a proved trajectory for the scenario.
+    (composition.workspace / "trajectories.json").write_text(json.dumps({key: published}), encoding="utf-8")
+
+    assert composition.write_trajectory(key, published)[0]
+    assert plan_change(composition) is None
+
+    # The agent's argument format changed: 1 is not true.
+    assert composition.write_trajectory(key, [{"tool": "book_visit", "arguments": {"slot": "09:00", "confirmed": 1}}])[0]
+    assert plan_change(composition) is not None
+
+    assert composition.write_trajectory(key, [{"tool": "book_visit", "arguments": {"slot": "10:30"}}])[0]
+    assert plan_change(composition) is not None
+
+
+def test_a_composition_save_with_only_a_new_trajectory_is_sealed_not_unchanged(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    client = BuilderClient()
+    runtime = _runtime(tmp_path / "chat", client, monkeypatch)
+    composition = _routed_composition(tmp_path / "composition")
+    runtime.composition = composition
+    assert composition.write_trajectory(
+        composition.suite.scenarios[0].key, [{"tool": "book_visit", "arguments": {"slot": "09:00"}}]
+    )[0]
+    sealed: list = []
+
+    @contextmanager
+    def cluster():
+        yield "postgresql://scratch"
+
+    monkeypatch.setattr("fi.alk.harness.adaptation.scratch_postgres.scratch_cluster", cluster)
+    monkeypatch.setattr(
+        "fi.alk.harness.composition_edit.seal_change",
+        lambda plan, *, postgres_dsn: sealed.append(plan) or {"suite": "sha256:child"},
+    )
+
+    result = asyncio.run(runtime._seal_composition())
+
+    # None: the change is ready to publish. Before, it reported the suite unchanged and sealed nothing.
+    assert result is None
+    assert len(sealed) == 1
+
+
 def test_the_closing_status_line_says_what_is_saved_and_never_guesses(tmp_path, monkeypatch):
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
