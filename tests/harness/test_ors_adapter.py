@@ -402,12 +402,48 @@ def test_provider_formats_give_names_the_provider_accepts_and_a_call_back_resolv
     assert [call.action for call in door.calls] == ["orders.refund"]
 
 
+class _ClashingCatalogue(_Catalogue):
+    """Two tools whose names meet once a provider's rules rewrite the dot."""
+
+    def published(self):
+        return [
+            PublicTool("crm.update", "Update the CRM record", ("order_id",)),
+            PublicTool("crm_update", "Update the CRM cache", ("order_id",)),
+        ]
+
+    def world_action(self, tool: str) -> str:
+        return tool
+
+
+def test_each_listed_provider_name_runs_the_tool_it_was_listed_for() -> None:
+    def episode(door):
+        return Episode(episode_id="ep-1", prompt="x", door=door, catalogue=_ClashingCatalogue())  # type: ignore[arg-type]
+
+    listing = tools_response(episode(_Door()).observe().tools, "openai")
+    listed = {tool["function"]["description"]: tool["function"]["name"] for tool in listing["tools"]}
+    for description, real in (("Update the CRM record", "crm.update"), ("Update the CRM cache", "crm_update")):
+        door = _Door()
+        session = _new(SessionStore())
+        create_episode(session, episode(door))
+        body = _result(_call(session, name=listed[description], arguments={"order_id": "o1"}))
+        assert body["ok"] is True, body
+        assert [call.action for call in door.calls] == [real]
+
+
 def test_provider_names_that_clash_stay_distinct_and_map_back() -> None:
     from fi.alk.harness.ors_adapter import provider_tool_names
 
     mapping = provider_tool_names(["a.b", "a_b", "x" * 80])
     assert set(mapping.values()) == {"a.b", "a_b", "x" * 80}
     assert len(mapping) == 3 and all(len(alias) <= 64 for alias in mapping)
+
+
+def test_a_valid_name_keeps_itself_and_a_rewritten_one_never_takes_it() -> None:
+    from fi.alk.harness.ors_adapter import provider_tool_names
+
+    mapping = provider_tool_names(["crm.update", "crm_update", "finish"])
+
+    assert mapping == {"crm_update": "crm_update", "crm_update_2": "crm.update", "finish": "finish"}
 
 
 def test_a_missing_required_argument_is_named_and_nothing_runs() -> None:

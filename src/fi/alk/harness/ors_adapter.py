@@ -254,9 +254,20 @@ _PROVIDER_NAME_MAX = 64
 def provider_tool_names(names: Iterable[str]) -> dict[str, str]:
     """Each tool's name as OpenAI and Anthropic accept it (letters, digits, `_` and `-`, at most 64
     characters), mapped to the tool's own name. Deterministic, so the sandbox resolves a provider
-    name a model sends back to the tool it stands for; a clash gets a numbered suffix."""
-    mapping: dict[str, str] = {}
-    for name in sorted(names):
+    name a model sends back to the tool it stands for.
+
+    One to one: a name the providers already accept is its own provider name, and every other
+    name is rewritten into one no tool holds, with a numbered suffix on a clash. So a provider
+    name never names a different tool than the one the listing showed under it."""
+    unique = sorted(set(names))
+    mapping: dict[str, str] = {
+        name: name
+        for name in unique
+        if len(name) <= _PROVIDER_NAME_MAX and not _PROVIDER_NAME.search(name)
+    }
+    for name in unique:
+        if mapping.get(name) == name:
+            continue
         base = _PROVIDER_NAME.sub("_", name)[:_PROVIDER_NAME_MAX] or "tool"
         candidate, n = base, 1
         while candidate in mapping:
@@ -656,9 +667,9 @@ def _run_tool(
         return run_tool_error("the episode is finished", "episode_finished")
     published = {tool.name for tool in episode.observe().tools}
     terminal = terminal_tool_name(published)
-    if name not in published and name != terminal:
-        # A model fed the OpenAI or Anthropic listing calls back with the provider name.
-        name = provider_tool_names([*published, terminal]).get(name, name)
+    # A model fed the OpenAI or Anthropic listing calls back with the provider name; the map the
+    # listing used resolves it, and a name the providers accept is its own.
+    name = provider_tool_names([*published, terminal]).get(name, name)
 
     if name == terminal:
         return _finish(session, episode, grade)
