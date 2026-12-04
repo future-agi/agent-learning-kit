@@ -4399,6 +4399,193 @@ def test_a_world_check_that_cannot_fail_is_named(tmp_path):
     assert blind(survived) == ["hollow"]
 
 
+_MUTATION_CHECKS = {
+    "real": "def check(world):\n    return None if world.state()['items'] else 'no items'\n",
+    "hollow": "def check(world):\n    return None\n",
+}
+
+
+def _mutation_world(tmp_path, **saved):
+    """A small synthetic world, saved where the mutation test restores its damaged copies."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld(":memory:")
+    world.connection.executescript(
+        "CREATE TABLE items (id TEXT); INSERT INTO items VALUES ('a');"
+    )
+    world.connection.commit()
+    world.handlers["add"] = (
+        "def handle(args, db):\n"
+        "    db.execute('INSERT INTO items (id) VALUES (?)', [args['id']])\n"
+        "    return 'added'\n"
+    )
+    save(world, tmp_path, sequences=[{"name": "x", "calls": []}], **saved)
+    world.close()
+    return tmp_path
+
+
+def _child_verdict(source, world):
+    """What the two mutation checks would say, without running their code: `real` reads the
+    items, `hollow` reads nothing."""
+    from fi.alk.harness.world.handler_child import AuthoredOutcome
+
+    return AuthoredOutcome("no items" not in source or bool(world.state().get("items")))
+
+
+def test_damaged_copies_of_an_isolated_world_run_their_checks_in_the_child(
+    tmp_path, monkeypatch
+):
+    """A designed world's checks are model-written and run in the isolated child. The copies the
+    mutation test damages are restored from a snapshot whose manifest may not say so; they must
+    still run every check there, never in this process."""
+    from fi.alk.harness import checks
+    from fi.alk.harness.world import handler_host
+    from fi.alk.harness.world import tools as world_tools
+    from fi.alk.harness.world.mutate import EMPTIED, SILENCED
+    from fi.alk.harness.world.snapshot import read_manifest
+
+    root = _mutation_world(tmp_path)
+    # Saved as the mutation copy used to be: nothing in the manifest says it is isolated.
+    assert read_manifest(root)["tool_implementation"] == "synthetic"
+
+    in_child = []
+
+    def child(source, world, *, kind, name, mode, **_rest):
+        in_child.append((kind, mode, world.isolated))
+        return _child_verdict(source, world)
+
+    def in_process(*_args, **_kwargs):
+        raise AssertionError("a check of an isolated world ran in process")
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setattr(handler_host, "run_authored", child)
+    monkeypatch.setattr(checks, "evaluate_authored", in_process)
+
+    blinded, survived = world_tools._blind_checks(
+        root, dict(_MUTATION_CHECKS), isolated=True
+    )
+
+    assert blinded == ["hollow"]
+    assert set(survived) == {EMPTIED, SILENCED}
+    # Both checks on each of the two damaged copies, every one in the child on an isolated copy.
+    assert in_child == [("world-check", "process", True)] * 4
+
+
+def test_damaged_copies_of_a_world_bound_to_agent_code_still_run_in_process(
+    tmp_path, monkeypatch
+):
+    """A synthetic or source-bound world is not isolated, and its damaged copies are not made
+    so: they run the checks in process as before."""
+    from fi.alk.harness import checks
+    from fi.alk.harness.world import handler_host
+    from fi.alk.harness.world import tools as world_tools
+
+    root = _mutation_world(tmp_path)
+    in_process = []
+    evaluate = checks.evaluate_authored
+
+    def spy(source, world, **kwargs):
+        in_process.append(world.isolated)
+        return evaluate(source, world, **kwargs)
+
+    def child(*_args, **_kwargs):
+        raise AssertionError("a check of a non-isolated world ran in the child")
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setattr(handler_host, "run_authored", child)
+    monkeypatch.setattr(checks, "evaluate_authored", spy)
+
+    blinded, _survived = world_tools._blind_checks(
+        root, dict(_MUTATION_CHECKS), isolated=False
+    )
+
+    assert blinded == ["hollow"]
+    assert in_process == [False] * 4
+
+
+@pytest.mark.parametrize(
+    ("implementation", "isolated"), [("environment", True), (None, False)]
+)
+def test_a_world_saved_as_an_environment_restores_isolated(
+    tmp_path, implementation, isolated
+):
+    """Restore reads isolation from `tool_implementation`, so a save that drops it hands back a
+    world that runs its model-written code in process."""
+    from fi.alk.harness.world.snapshot import restore
+
+    again = restore(_mutation_world(tmp_path, implementation=implementation))
+    try:
+        assert again.isolated is isolated
+    finally:
+        again.close()
+
+
+@pytest.mark.parametrize(
+    ("saved_with", "opened_with", "isolated"),
+    [
+        # A hosted design session: the world is designed, its snapshot not yet saved as one.
+        (None, "environment", True),
+        # A designed world reopened without the implementation: isolated from its manifest,
+        # while the mutation copy records none, so only the caller's flag keeps it isolated.
+        ("environment", None, True),
+        # A world bound to agent code: nothing isolated, as before.
+        (None, None, False),
+    ],
+)
+def test_a_designed_worlds_mutation_copy_is_saved_and_checked_isolated(
+    tmp_path, monkeypatch, saved_with, opened_with, isolated
+):
+    """`check_world` on a designed environment's world: the snapshot its mutation test restores
+    from records the session's implementation, and every damaged copy a world check is handed
+    is as isolated as the world being built."""
+    import asyncio
+
+    from fi.alk.harness.world import tools as world_tools
+    from fi.alk.harness.world.snapshot import save
+
+    # The child is never started here: the probe would send the real handlers to it.
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    world, contract = _cart_world()
+    menu = "def check(world):\n    return None if world.state()['menu'] else 'no menu'\n"
+    save(
+        world,
+        tmp_path,
+        sequences=_SEQUENCE,
+        world_checks={"menu": menu},
+        implementation=saved_with,
+    )
+
+    saved_as = []
+    real_save = world_tools.save
+
+    def save_spy(*args, **kwargs):
+        saved_as.append((kwargs.get("notes"), kwargs.get("implementation")))
+        return real_save(*args, **kwargs)
+
+    handed = []
+    real_check = world_tools.run_world_check
+
+    def check_spy(source, checked, **kwargs):
+        handed.append(checked)
+        return real_check(source, checked, **kwargs)
+
+    monkeypatch.setattr(world_tools, "save", save_spy)
+    monkeypatch.setattr(world_tools, "run_world_check", check_spy)
+
+    server, built = world_tools.world_tools(
+        contract, tmp_path, implementation=opened_with
+    )
+    assert built.isolated is isolated
+    tools = {one.name: one.handler for one in server.tools}
+    said = asyncio.run(tools["check_world"]({}))["content"][0]["text"]
+
+    assert ("mutation", opened_with) in saved_as, said
+    copies = [one for one in handed if one is not built]
+    assert copies, said
+    assert all(one.isolated is isolated for one in copies)
+
+
 def test_live_world_checks_are_mutated_in_place_and_fully_restored():
     """A provisioned store already knows how to checkpoint itself; mutation testing must not
     turn it into a generic temporary database that needs a second schema or container."""

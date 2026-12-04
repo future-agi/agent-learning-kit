@@ -952,15 +952,29 @@ def _digest(value: Any) -> str:
 
 
 def _blind_checks(
-    root: Path, world_checks: dict[str, str]
+    root: Path, world_checks: dict[str, str], *, isolated: bool
 ) -> tuple[list[str], dict[str, list[str]]]:
     """Which of these checks cannot fail on the world saved at `root`, and what each kind of
-    damage left green."""
+    damage left green.
+
+    ``isolated`` is whether the world the copy was taken from runs its model-written code in
+    the isolated child. Every damaged copy keeps that, whatever the copy's manifest says: a
+    restored copy takes it from ``tool_implementation``, and a copy saved without it would
+    otherwise run the checks and handlers in this process.
+    """
+
+    def _copy(path: Path) -> GeneratedWorld:
+        broken = restore(path)
+        if isolated:
+            # Only ever raised: a copy whose manifest already says isolated stays isolated.
+            broken.isolated = True
+        return broken
+
     survived = unnoticed(
         root,
         sorted(world_checks.items()),
         run=lambda source, broken: run_world_check(source, broken, name="check"),
-        restore=restore,
+        restore=_copy,
     )
     return blind(survived), survived
 
@@ -978,7 +992,10 @@ def template_gaps(contract: AgentContract, root: Path) -> dict[str, Any]:
         handlers, state = _digest(world.handlers), _digest(world.state())
     finally:
         world.close()
-    blinded, _survived = _blind_checks(root, world_checks) if world_checks else ([], {})
+    # A template's world is probed isolated above, so its damaged copies are too.
+    blinded, _survived = (
+        _blind_checks(root, world_checks, isolated=True) if world_checks else ([], {})
+    )
     return {
         "probes": sorted(f"{one.name}: {one.detail}" for one in report.failures),
         "world_checks": {name: world_checks[name] for name in blinded},
@@ -1202,10 +1219,20 @@ def world_tools(
             )
         else:
             # Snapshotted first so each mutation gets its own copy and none inherits another's
-            # damage. The world being built is never touched.
+            # damage. The world being built is never touched. Saved as the main save records
+            # it, and the copies kept isolated whatever that records: a designed world's checks
+            # and handlers are model-written, and a damaged copy must not run them in process.
             held = Path(tempfile.mkdtemp())
-            save(world, held, notes="mutation", sequences=sequences)
-            _blinded, survived = _blind_checks(held, world_checks)
+            save(
+                world,
+                held,
+                notes="mutation",
+                sequences=sequences,
+                implementation=implementation,
+            )
+            _blinded, survived = _blind_checks(
+                held, world_checks, isolated=bool(getattr(world, "isolated", False))
+            )
         inherited = gaps.get("world_checks") or {}
         cannot_fail = [
             name
