@@ -1424,6 +1424,19 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("fi.alk.harness.releases", "compose_bundle", "_code_agent_process"): (
         1, "plans a code agent's own process from its source; writes nothing, the contract.json it "
         "gets is the composed one written above"),
+    ("fi.alk.harness.releases", "compose_bundle", "_compose_benchmark_bundle"): (
+        1, "delegates sealed public benchmark release composition to _compose_benchmark_bundle"),
+    ("fi.alk.harness.releases", "_compose_benchmark_bundle", "shutil.copytree"): (
+        3, "copies the sealed benchmark world, suite scenarios and restricted verifier/simulator dirs"),
+    ("fi.alk.harness.releases", "_compose_benchmark_bundle", "shutil.copyfile"): (
+        4, "copies release.json, world_init.json, benchmark env metadata docs and suite proofs/provision"),
+    ("fi.alk.harness.releases", "_compose_benchmark_bundle", "write_text"): (
+        2, "writes the generated contract.json and the bundle manifest"),
+    ("fi.alk.harness.releases", "_compose_benchmark_bundle", "Path.rename"): (
+        1, "moves the finished staging directory into place"),
+    ("fi.alk.harness.releases", "_compose_benchmark_bundle", "_code_agent_process"): (
+        1, "plans a code agent's own process from its source; writes nothing, the contract.json it "
+        "gets is the composed one written above"),
     ("fi.alk.harness.authoring_entrypoint", "_prepare_source_data_invariants",
      "prune_invariant_scopes"): (1, _READS + " (the invariants file)"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair",
