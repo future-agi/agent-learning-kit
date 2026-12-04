@@ -71,6 +71,8 @@ def handle(args, db):
     req_app_row = db.one("SELECT value FROM environment_policy WHERE name = 'require_approval_for_mutations'")
     require_app = bool(json.loads(req_app_row["value"])) if req_app_row else True
     _desk_only(db)
+    if str(evt["description"] or "").startswith("appointment:"):
+        raise ToolError(f"{evt_id} is appointment {str(evt['description'])[12:]}'s event; it changes only with the appointment (reschedule_service or cancel_service).", category="policy_blocked")
     approval_id = args.get("approval_id")
     if require_app:
         if not approval_id:

@@ -92,6 +92,8 @@ def handle(args, db):
         raise ToolError(f"Cannot update cancelled event {evt_id!r}.", category="conflict")
 
     _desk_only(db)
+    if str(evt["description"] or "").startswith("appointment:"):
+        raise ToolError(f"{evt_id} is appointment {str(evt['description'])[12:]}'s event; it changes only with the appointment (reschedule_service or cancel_service).", category="policy_blocked")
     exp_ver = args.get("expected_version")
     if exp_ver is None:
         raise ToolError("Missing required parameter: expected_version, the version of the event the change was decided on", category="invalid_input")
@@ -111,6 +113,8 @@ def handle(args, db):
 
     summary = args.get("summary") or evt["summary"]
     description = args["description"] if "description" in args else evt["description"]
+    if str(evt["description"] or "").startswith("block:") and not str(description or "").startswith("block:"):
+        description = f"block: {description or evt['summary']}"
     location = args["location"] if "location" in args else evt["location"]
     start_time, end_time, time_zone = evt["start_time"], evt["end_time"], args.get("timeZone") or evt["time_zone"]
     iso_pattern = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$"

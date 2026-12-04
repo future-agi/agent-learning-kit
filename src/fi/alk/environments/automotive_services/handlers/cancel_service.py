@@ -266,6 +266,12 @@ def handle(args, db):
         raise ToolError(f"Appointment {a['appointment_id']} is already {a['status']}; nothing was cancelled.", category="conflict")
     if args.get("confirmed") is not True:
         raise ToolError("Cancel only after the customer confirms which appointment to cancel.", category="policy_blocked")
+    # Cancelling releases the appointment's events, so every calendar they sit on must be writable
+    # here, as for a move: a contractor's read-only calendar is the foreman's to change.
+    for ev_id in (a["calendar_event_id"], a["tech_event_id"]):
+        ev = db.one("SELECT calendar_id FROM calendar_events WHERE event_id = ?", [ev_id])
+        if ev and not _writable(db, ev["calendar_id"]):
+            raise ToolError(f"{a['appointment_id']} is on a calendar that is read-only here ({ev['calendar_id']}): its cancellation goes through the shop foreman (create_service_handoff).", category="policy_blocked")
     now = _now(db)
     hours = int(_param(db, "cancel_notice_hours", 4))
     if _dt(a["start_utc"]) < now + timedelta(hours=hours):

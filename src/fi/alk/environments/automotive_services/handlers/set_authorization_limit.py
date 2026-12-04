@@ -273,6 +273,8 @@ def handle(args, db):
         raise ToolError("Read the limit back and set it only after the customer confirms.", category="policy_blocked")
     if w["status"] in ("completed", "cancelled"):
         raise ToolError(f"Work order {w['work_order_id']} is {w['status']}.", category="conflict")
+    if limit < w["authorized_cents"]:
+        raise ToolError(f"{_money(w['authorized_cents'], w['currency'])} is already authorized on {w['work_order_id']}; the limit cannot be set below what is authorized. Repairs already approved stay approved.", category="conflict")
     now = _now(db)
     db.execute("UPDATE work_orders SET authorization_limit_cents = ?, updated_at = ? WHERE work_order_id = ?", [limit, _iso(now), w["work_order_id"]])
     return {"work_order_id": w["work_order_id"], "authorization_limit_cents": limit, "currency": w["currency"],

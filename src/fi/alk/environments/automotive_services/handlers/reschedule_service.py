@@ -268,22 +268,35 @@ def handle(args, db):
     utc = _to_utc(args.get("new_start_time"))
     done = db.one("SELECT * FROM appointments WHERE request_key = ?", [key])
     if done:
-        if done["rescheduled_from"] != a["appointment_id"] or done["start_utc"] != _iso(utc):
-            raise ToolError(f"request_key {key!r} was already used for a different request.", category="conflict")
-        return {"rescheduled": True, "appointment": _appt_view(done), "original_appointment_id": a["appointment_id"], "idempotent": True}
+        # A replay is the same move in every respect: the appointment, the new time and the bay and
+        # technician asked for (each defaulting to the original's, as on the first call).
+        asked = (a["appointment_id"], _iso(utc), args.get("bay_id") or a["bay_id"], args.get("technician_id") or a["technician_id"])
+        if (done["rescheduled_from"], done["start_utc"], done["bay_id"], done["technician_id"]) != asked:
+            raise ToolError(f"request_key {key!r} was already used for a different request; use a new key for this move.", category="conflict")
+        out = {"rescheduled": done["status"] == "booked", "status": done["status"], "appointment": _appt_view(done), "original_appointment_id": a["appointment_id"], "idempotent": True}
+        if done["status"] != "booked":
+            out["note"] = f"This move created {done['appointment_id']}, which is now {done['status']}; nothing was moved again."
+        return out
     if a["status"] != "booked":
         raise ToolError(f"Appointment {a['appointment_id']} is {a['status']}, not booked; there is nothing to move.", category="conflict")
     if args.get("confirmed") is not True:
         raise ToolError("Read back the new time, bay and technician, and move it only after the customer confirms.", category="policy_blocked")
+    now = _now(db)
+    hours = int(_param(db, "cancel_notice_hours", 4))
+    if _dt(a["start_utc"]) < now + timedelta(hours=hours):
+        raise ToolError(f"The appointment starts within {hours} hours; the bay and technician are already committed, so moving it releases them as a late cancellation would: a service advisor must do it (create_service_handoff). The original {a['appointment_id']} is still booked.", category="policy_blocked")
     service = _service(db, a["service_id"])
     bay = _bay(db, args.get("bay_id") or a["bay_id"])
     tech = _tech(db, args.get("technician_id") or a["technician_id"])
+    for cal in (a["calendar_event_id"], a["tech_event_id"]):
+        ev = db.one("SELECT calendar_id FROM calendar_events WHERE event_id = ?", [cal])
+        if ev and not _writable(db, ev["calendar_id"]):
+            raise ToolError(f"{a['appointment_id']} is on a calendar that is read-only here ({ev['calendar_id']}): moves of it go through the shop foreman (create_service_handoff).", category="policy_blocked")
     if not _writable(db, tech["calendar_id"]):
         raise ToolError(f"{tech['name']}'s calendar is read-only here: moves with them go through the shop foreman (create_service_handoff).", category="policy_blocked")
     why = _bookable(db, service, bay, tech, utc, ignore=(a["calendar_event_id"], a["tech_event_id"]))
     if why:
         raise ToolError(f"Cannot move: {why}. The original appointment {a['appointment_id']} is still booked.", category="conflict")
-    now = _now(db)
     cust = _customer(db, a["customer_id"])
     vehicle = db.one("SELECT * FROM vehicles WHERE vehicle_id = ?", [a["vehicle_id"]])
     new_id = _next_id(db, "appointments", "appointment_id", "A", 600)

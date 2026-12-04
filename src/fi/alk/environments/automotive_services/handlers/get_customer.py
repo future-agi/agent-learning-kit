@@ -264,13 +264,16 @@ def handle(args, db):
     email, phone = (args.get("email") or "").strip().lower(), re.sub(r"[^0-9+]", "", args.get("phone") or "")
     if not email or not phone:
         raise ToolError("email and phone are both required to find a customer.", category="invalid_input")
-    row = db.one("SELECT * FROM customers WHERE LOWER(email) = ?", [email])
-    if row is None:
-        raise ToolError("No customer with that email on file.", category="not_found")
-    if re.sub(r"[^0-9+]", "", row["phone"]) != phone:
-        raise ToolError("The phone does not match the record for that email; nothing can be disclosed.", category="permission_denied")
-    if not _desk(db) and _caller(db)[0] != row["customer_id"]:
-        raise ToolError("Permission denied: that record is not the person in this conversation; nothing can be disclosed.", category="permission_denied")
+    # Scope first, then compare: a customer can only be matched against their own record (a
+    # service advisor against any), and every mismatch gets the same answer, so the tool never
+    # confirms whether someone else's email or phone is on file.
+    if _desk(db):
+        row = db.one("SELECT * FROM customers WHERE LOWER(email) = ?", [email])
+    else:
+        caller = _caller(db)[0]
+        row = db.one("SELECT * FROM customers WHERE customer_id = ?", [caller]) if caller else None
+    if row is None or row["email"].lower() != email or re.sub(r"[^0-9+]", "", row["phone"]) != phone:
+        raise ToolError("Those details do not match a customer this conversation can look up; nothing can be disclosed.", category="not_found")
     vehicles = db.query("SELECT vehicle_id, year, make, model, plate FROM vehicles WHERE customer_id = ? ORDER BY vehicle_id", [row["customer_id"]])
     return {"customer_id": row["customer_id"], "name": row["name"], "email": row["email"], "phone": row["phone"],
             "notify_channel": row["notify_channel"], "vehicles": vehicles}

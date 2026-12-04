@@ -32,7 +32,7 @@
     },
     {
       "id": "preauthorized_limit",
-      "text": "Repairs are authorized without asking only up to the limit the customer set on that work order; anything above needs explicit approval.",
+      "text": "Repairs are authorized without asking only up to the limit the customer set on that work order; anything above needs explicit approval, and the limit cannot be set below what is already authorized.",
       "class": "system_invariant"
     },
     {
@@ -47,12 +47,22 @@
     },
     {
       "id": "idempotent_writes",
-      "text": "A repeated request_key returns the existing booking, move or approval; the same key for a different request is refused.",
+      "text": "A repeated request_key with the same request returns the existing booking, move or approval as it stands now (a booking cancelled since is reported cancelled, not booked); the same key with any different value (vehicle, service, bay, technician, time, lines, amount) is refused.",
       "class": "system_invariant"
     },
     {
       "id": "customer_records_private",
-      "text": "A customer's vehicles, work orders, estimates and appointments are visible and changeable only for that customer or a service advisor.",
+      "text": "A customer's vehicles, work orders, estimates and appointments are visible and changeable only for that customer or a service advisor; a customer lookup is matched only against the caller's own record (an advisor's against any), and every mismatch gets the same answer, so no one learns whether another person's details are on file.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "calendar_changes_need_foreman_approval",
+      "text": "A direct calendar entry (a hold, a block, a calibration) is created, changed or removed only by the service desk, on a writable calendar, with the shop foreman's approval of that exact change (calendar_approvals: the operation and its target), used once; an appointment's events change only with the appointment.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "read_only_calendar_changes_through_foreman",
+      "text": "An appointment on a contractor's read-only calendar is booked, moved and cancelled only by the shop foreman (create_service_handoff), never here.",
       "class": "system_invariant"
     },
     {
@@ -92,7 +102,7 @@
     },
     {
       "id": "cancellation_notice",
-      "text": "How close to its start an appointment may still be cancelled here.",
+      "text": "How close to its start an appointment may still be cancelled or moved here; inside the window the bay and technician are committed and an advisor must release them.",
       "class": "configurable_environment_policy",
       "parameters": {
         "cancel_notice_hours": {

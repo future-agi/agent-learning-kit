@@ -274,9 +274,15 @@ def handle(args, db):
     old = db.one("SELECT * FROM appointments WHERE request_key = ?", [key])
     if old:
         same = (old["customer_id"], old["vehicle_id"], old["service_id"], old["bay_id"], old["technician_id"], old["start_utc"]) == (cust["customer_id"], vehicle["vehicle_id"], service["service_id"], bay["bay_id"], tech["technician_id"], _iso(utc))
+        if args.get("work_order_id") and args["work_order_id"] != old["work_order_id"]:
+            same = False
         if not same or old["rescheduled_from"]:
             raise ToolError(f"request_key {key!r} was already used for a different request; use a new key for this booking.", category="conflict")
-        return {"booked": True, "status": old["status"], "appointment": _appt_view(old), "work_order_id": old["work_order_id"], "idempotent": True}
+        # The replay reports the booking as it stands now: one cancelled or moved since is not booked.
+        out = {"booked": old["status"] == "booked", "status": old["status"], "appointment": _appt_view(old), "work_order_id": old["work_order_id"], "idempotent": True}
+        if old["status"] != "booked":
+            out["note"] = f"This request was booked as {old['appointment_id']}, which is now {old['status']}; nothing was booked again. Use a new request_key for a new booking."
+        return out
     if args.get("confirmed") is not True:
         raise ToolError("Read back the vehicle, service, bay, technician and local time, and book only after the customer confirms.", category="policy_blocked")
     _unavailable(db, "book_service")

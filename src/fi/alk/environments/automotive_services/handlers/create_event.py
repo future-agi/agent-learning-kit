@@ -103,6 +103,10 @@ def handle(args, db):
     req_app_row = db.one("SELECT value FROM environment_policy WHERE name = 'require_approval_for_mutations'")
     require_app = bool(json.loads(req_app_row["value"])) if req_app_row else True
     _desk_only(db)
+    if db.one("SELECT 1 AS x FROM bays WHERE calendar_id = ? UNION SELECT 1 AS x FROM technicians WHERE calendar_id = ?", [cal_id, cal_id]):
+        args = dict(args)
+        text = str(args.get("description") or args.get("summary") or "")
+        args["description"] = text if text.startswith("block:") else f"block: {text}"
     approval_id = args.get("approval_id")
     if require_app:
         if not approval_id:
