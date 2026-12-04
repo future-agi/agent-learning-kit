@@ -430,6 +430,7 @@ jobs:
           tests/test_retell_webcall_bridge.py
           tests/harness/test_process_runtime.py
           tests/harness/test_provider_import.py
+          tests/harness/test_provider_drift.py
           tests/harness/test_multi_agent_compatibility_references.py
           tests/harness/test_source_folder.py
           tests/test_harness_sandbox_server.py

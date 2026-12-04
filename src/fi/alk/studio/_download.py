@@ -86,16 +86,22 @@ def _config(config: Optional[Any]) -> Any:
 
 
 def _headers(config: Any) -> Dict[str, str]:
+    from fi.alk._user_agent import with_alk_user_agent
+
     # byte-matching the vendored client precedent (fi/api/auth.py:133-134)
-    return {
-        "X-Api-Key": str(config.api_key),
-        "X-Secret-Key": str(config.secret_key or config.api_key),
-        "Accept": "application/json",
-    }
+    return with_alk_user_agent(
+        {
+            "X-Api-Key": str(config.api_key),
+            "X-Secret-Key": str(config.secret_key or config.api_key),
+            "Accept": "application/json",
+        }
+    )
 
 
 def _get_json(url: str, headers: Mapping[str, str], *, timeout: float = 30.0) -> Any:
-    request = urllib.request.Request(url, headers=dict(headers), method="GET")
+    from fi.alk._user_agent import with_alk_user_agent
+
+    request = urllib.request.Request(url, headers=with_alk_user_agent(headers), method="GET")
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 — https/account URL from config
         return json.loads(response.read().decode("utf-8"))
 
