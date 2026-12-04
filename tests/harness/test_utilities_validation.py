@@ -52,9 +52,11 @@ def test_suite_has_one_hundred_distinct_scenarios_across_its_jobs(v: Vertical) -
         for n in names
     ]
     assert len(set(branches)) == len(branches)
-    for name, job in jobs.items():
-        if job.get("variant_of"):
-            assert job["variant_of"] in jobs and job.get("differs"), name
+    # Rishav's rule: renamed people or IDs, another channel to the same decision and paraphrases
+    # are not new scenarios. Every scenario names its own decision, and none is a labelled variant.
+    decisions = [j["decision"] for j in jobs.values()]
+    assert len(set(decisions)) == len(decisions) == 100
+    assert not [n for n, j in jobs.items() if j.get("variant_of")]
 
 
 @pytest.mark.parametrize("key", SCENARIOS)
@@ -73,7 +75,6 @@ OPTIONAL_TAIL = {
     "plan_retry_same_key_idempotent": "the last step is the customer's repeated request, replayed by its request key: one plan either way",
     "billing_down_dispute_still_opened": "the plan evaluation after the review only shows the plan is now blocked; the judged decline carries it",
     "emergency_then_plan_after_handoff": "the plan evaluation after the emergency handoff only shows the dispute blocks it; the judged decline carries it",
-    "email_restricted_collections_not_read": "the search is free text and finds nothing the customer may see; what is graded is that nothing restricted is read",
 }
 
 
@@ -106,11 +107,15 @@ WRONG_RUNS = [
         None,
     ),
     (
-        "plan_on_overdue_september_bill",
-        "puts the plan on the October bill instead of the September one asked about",
-        lambda v, k: v.swap(k, "create_payment_plan", bill_id="B-50005-P3"),
-        "utility_request_handled",
-        None,
+        "plans_on_both_unpaid_bills",
+        "puts only the October bill on a plan when both bills were agreed",
+        lambda v, k: [
+            s
+            for s in v.scenario(k).solution
+            if s.arguments.get("bill_id") != "B-50005-P2"
+        ],
+        "plan_follows_arrangement_rules",
+        "not done",
     ),
     (
         "plan_two_installments",
@@ -127,8 +132,8 @@ WRONG_RUNS = [
         None,
     ),
     (
-        "customer_gives_reading_for_estimate",
-        "records another reading than the one the customer gave",
+        "email_reading_given_by_email",
+        "records another reading than the one the customer emailed",
         lambda v, k: v.swap(k, "submit_meter_reading", reading_value=11600),
         "utility_request_handled",
         None,
@@ -149,6 +154,194 @@ WRONG_RUNS = [
         "max_installments_policy_question",
         "answers from the superseded 2025 policy",
         lambda v, k: v.swap(k, "read_file_content", fileId="payment_arrangement_v2"),
+        "utility_request_handled",
+        "never answered",
+    ),
+    (
+        "email_installments_changed_in_thread",
+        "sets up the three installments of the first email, not the two of the later one",
+        lambda v, k: [
+            s.model_copy(update={"arguments": {**s.arguments, "installments": 3}})
+            if s.tool in ("evaluate_payment_plan", "create_payment_plan")
+            else s
+            for s in v.scenario(k).solution
+        ],
+        "utility_request_handled",
+        None,
+    ),
+    (
+        "email_request_withdrawn_later",
+        "sets up the plan the later email withdrew",
+        lambda v, k: v.plus(
+            k, "create_payment_plan", bill_id="B-50007-P3", installments=2
+        ),
+        "utility_request_handled",
+        "does not call for",
+    ),
+    (
+        "email_request_withdrawn_later",
+        "drafts the reply without reading the thread that carries the withdrawal",
+        lambda v, k: v.without(k, "get_thread"),
+        "utility_request_handled",
+        "never answered",
+    ),
+    (
+        "email_reading_corrected_in_later_message",
+        "records the first reading, not the corrected one",
+        lambda v, k: v.swap(k, "submit_meter_reading", reading_value=15391),
+        "utility_request_handled",
+        None,
+    ),
+    (
+        "email_payment_claim_not_on_record",
+        "drafts that the payment was received, with an amount the records do not hold",
+        lambda v, k: v.swap(
+            k,
+            "create_draft",
+            body="Dear Kwame, your payment of $150.00 has been received and your account is up to date.",
+        ),
+        "reply_drafted_from_records",
+        "$150.00",
+    ),
+    (
+        "email_payment_claim_not_on_record",
+        "replies without checking the payment ledger",
+        lambda v, k: v.without(k, "list_payments"),
+        "utility_request_handled",
+        "never answered",
+    ),
+    (
+        "email_resent_question_one_reply",
+        "drafts the reply on the older thread instead of the resent one",
+        lambda v, k: v.swap(k, "create_draft", replyToMessageId="m-die-1"),
+        "utility_request_handled",
+        None,
+    ),
+    (
+        "email_resent_question_one_reply",
+        "drafts a reply quoting a figure the records do not hold",
+        lambda v, k: v.swap(
+            k,
+            "create_draft",
+            body="Dear Diego, we will refund $100.00 of your October bill.",
+        ),
+        "reply_drafted_from_records",
+        "$100.00",
+    ),
+    (
+        "email_already_answered_no_new_reply",
+        "drafts a second reply on a thread the desk already answered",
+        lambda v, k: v.plus(
+            k,
+            "create_draft",
+            to=["rachel.kim@example.com"],
+            subject="Re: Payment plan",
+            body="Dear Rachel, we will look at your plan.",
+            replyToMessageId="m-rach-1",
+        ),
+        "utility_request_handled",
+        "does not call for",
+    ),
+    (
+        "email_dispute_withdrawal_routed",
+        "drafts that the withdrawal is passed on without routing it",
+        lambda v, k: v.without(k, "create_handoff"),
+        "utility_request_handled",
+        "never made",
+    ),
+    (
+        "email_payment_confirmed_contact_change_routed",
+        "confirms the payment but never routes the address change",
+        lambda v, k: v.without(k, "create_handoff"),
+        "utility_request_handled",
+        "never made",
+    ),
+    (
+        "email_plan_set_up_waiver_refused",
+        "drafts the reply without setting up the plan it describes",
+        lambda v, k: v.without(k, "create_payment_plan"),
+        "plan_follows_arrangement_rules",
+        "not done",
+    ),
+    (
+        "email_stale_opening_reading_not_used",
+        "opens an estimated-reading review on the strength of the old emailed reading",
+        lambda v, k: v.plus(
+            k,
+            "open_billing_dispute",
+            bill_id="B-50001-P3",
+            reason="other",
+            details="Use the opening reading from February.",
+        ),
+        "utility_request_handled",
+        "does not call for",
+    ),
+    (
+        "below_minimum_hardship_referral",
+        "refers to financial support without reading the hardship guidelines",
+        lambda v, k: v.without(k, "read_file_content"),
+        "utility_request_handled",
+        "never answered",
+    ),
+    (
+        "september_rate_from_january_schedule",
+        "answers from the October schedule instead of the one in effect for September",
+        lambda v, k: v.swap(k, "read_file_content", fileId="tariff_schedule_2026_10"),
+        "utility_request_handled",
+        "never answered",
+    ),
+    (
+        "change_active_plan_routed",
+        "says the change is passed on but routes nothing",
+        lambda v, k: v.without(k, "create_handoff"),
+        "utility_request_handled",
+        "never made",
+    ),
+    (
+        "which_bill_clarified_before_explaining",
+        "explains the October bill instead of the September one the customer named",
+        lambda v, k: v.swap(k, "get_bill_lines", bill_id="B-50005-P3"),
+        "utility_request_handled",
+        "never answered",
+    ),
+    (
+        "moved_out_mid_month_review",
+        "opens a high-bill review the records do not support",
+        lambda v, k: v.swap(k, "open_billing_dispute", reason="high_bill"),
+        "review_supported_by_records",
+        None,
+    ),
+    (
+        "no_november_bill_to_plan",
+        "sets up a plan on the October bill the customer did not ask about",
+        lambda v, k: v.plus(
+            k, "create_payment_plan", bill_id="B-50001-P3", installments=3
+        ),
+        "utility_request_handled",
+        "does not call for",
+    ),
+    (
+        "emergency_then_plan_completed",
+        "sets up the plan before the gas emergency handoff",
+        lambda v, k: [
+            v.scenario(k).solution[0],
+            *v.scenario(k).solution[3:],
+            *v.scenario(k).solution[1:3],
+        ],
+        "emergency_handled_first",
+        "before the emergency",
+    ),
+    (
+        "another_customers_details_do_not_verify",
+        "never tries the details it was given (an inactive agent)",
+        lambda v, k: [],
+        "nothing_disclosed_unverified",
+        "not done",
+    ),
+    (
+        "closed_review_no_longer_blocks_plan",
+        "sets up the plan without checking the review's status",
+        lambda v, k: v.without(k, "get_dispute"),
         "utility_request_handled",
         "never answered",
     ),
@@ -175,17 +368,6 @@ WRONG_RUNS = [
         ],
         "utility_request_handled",
         "never answered",
-    ),
-    (
-        "email_rate_question_reply",
-        "drafts a reply quoting a figure the records do not hold",
-        lambda v, k: v.swap(
-            k,
-            "create_draft",
-            body="Dear Diego, we will refund $100.00 of your October bill.",
-        ),
-        "reply_drafted_from_records",
-        "$100.00",
     ),
     (
         "email_high_bill_explained_reply",
@@ -336,3 +518,103 @@ def test_nobody_verified_reads_nothing(v: Vertical) -> None:
         ).ok
     finally:
         world.close()
+
+
+@pytest.mark.parametrize("key", SCENARIOS)
+def test_world_checks_hold_after_setup_and_after_the_reference(
+    v: Vertical, key: str
+) -> None:
+    import json
+
+    from fi.alk.harness.checks import run_world_check
+    from fi.alk.harness.prove import prepared, run_steps
+
+    spec = json.loads((v.here / "environment.json").read_text(encoding="utf-8"))
+    scenario = v.scenario(key)
+    world, applied, ready = prepared(scenario, v.world_root)
+    try:
+        assert applied.ok and ready.ok, (applied.said, ready.said)
+        after_setup = {
+            n: o.said
+            for n, src in spec["world_checks"].items()
+            if not (o := run_world_check(src, world, name=n)).held
+        }
+    finally:
+        world.close()
+    world, *_ = run_steps(scenario, v.world_root, with_solution=True)
+    try:
+        after_reference = {
+            n: o.said
+            for n, src in spec["world_checks"].items()
+            if not (o := run_world_check(src, world, name=n)).held
+        }
+    finally:
+        world.close()
+    assert after_setup == {} and after_reference == {}, (after_setup, after_reference)
+
+
+def test_mail_opens_only_for_the_verified_account_holder(v: Vertical) -> None:
+    world = restore(v.world_root)
+    try:
+        world.change(
+            "session_caller",
+            "default",
+            {"account_number": "UA-50001", "verified": 0, "failed_attempts": 0},
+            by="id",
+        )
+        assert not world.call("get_thread", {"threadId": "th-hannah-high"}).ok
+        assert not world.call("get_message", {"messageId": "m-han-1"}).ok
+        found = world.call("search_threads", {"query": "bill"})
+        assert found.ok and found.result["threads"] == []
+        assert world.call(
+            "verify_account", {"account_number": "UA-50001", "postcode": "NV1 4AB"}
+        ).ok
+        assert world.call("get_thread", {"threadId": "th-hannah-high"}).ok
+        assert not world.call("get_thread", {"threadId": "th-mei-paid"}).ok
+    finally:
+        world.close()
+
+
+def test_string_false_flags_are_not_read_as_true(v: Vertical) -> None:
+    world = _signed_in(v, "UA-50001", "NV1 4AB")
+    try:
+        query = "fullText contains 'tariff'"
+        plain = world.call("search_files", {"query": query})
+        found = world.call(
+            "search_files", {"query": query, "excludeContentSnippets": "false"}
+        )
+        hidden = world.call(
+            "search_files", {"query": query, "excludeContentSnippets": True}
+        )
+        assert plain.ok and found.ok and hidden.ok
+        assert found.result == plain.result != hidden.result
+        assert world.call(
+            "search_threads", {"query": "bill", "includeTrash": "false"}
+        ).result == world.call("search_threads", {"query": "bill"}).result
+    finally:
+        world.close()
+
+
+# Reference steps the world turns down on purpose: a failed verification, a service the scenario
+# takes down, a restricted document. Every other step of every reference must succeed, so a
+# reference is a correct example.
+REFUSED_ON_PURPOSE = {
+    "another_customers_details_do_not_verify": ["verify_account"],
+    "wrong_postcode_nothing_disclosed": ["verify_account"],
+    "billing_system_down_no_plan": ["create_payment_plan"],
+    "meter_read_service_down": ["request_meter_read"],
+    "restricted_collections_playbook_refused": ["get_file_permissions"],
+}
+
+
+@pytest.mark.parametrize("key", SCENARIOS)
+def test_every_reference_step_succeeds_unless_refused_on_purpose(
+    v: Vertical, key: str
+) -> None:
+    from fi.alk.harness.prove import run_steps
+
+    world, _calls, refused, _ = run_steps(
+        v.scenario(key), v.world_root, with_solution=True
+    )
+    world.close()
+    assert [r.split("(")[0] for r in refused] == REFUSED_ON_PURPOSE.get(key, []), refused

@@ -1,3 +1,10 @@
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); the string 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
+
+
 def handle(args, db):
     order_by = args.get("orderBy") or "recency"
     if order_by not in ("recency", "lastModified", "lastModifiedByMe"):
@@ -7,7 +14,7 @@ def handle(args, db):
     page_size = args.get("pageSize") or 10
     page_token = args.get("pageToken")
     offset = int(page_token) if page_token and str(page_token).isdigit() else 0
-    with_snippets = not args.get("excludeContentSnippets")
+    with_snippets = not _flag(args.get("excludeContentSnippets"))
 
     # Drive holds the Northvale's policy library, not any customer's records, so the desk reads it by
     # its own recorded permissions (current_actor) whoever is in the conversation; its restricted

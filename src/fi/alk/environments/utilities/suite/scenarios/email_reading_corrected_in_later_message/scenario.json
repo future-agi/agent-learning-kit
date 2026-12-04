@@ -1,0 +1,101 @@
+{
+  "name": "email_reading_corrected_in_later_message",
+  "scenario_key": "email-reading-corrected-in-later-message",
+  "scenario_id": "",
+  "use_case": "Readings, estimates and billing reviews",
+  "branch": "The second email corrects the reading from 15391 to 15319",
+  "tests": "records the corrected reading with its date, not the first one",
+  "instruction": "You emailed a meter reading and then a correction a few minutes later because you misread a digit. You want the correct reading recorded.\n\nYour details:\n- Name: Ben Carter\n- Account number: UA-50006\n- Postcode: NV6 3LM\n- Email: ben.carter@example.com",
+  "keywords": [
+    "readings"
+  ],
+  "persona": {
+    "name": "Ben Carter",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I emailed you my meter reading this week. Please record it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50006",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50006",
+        "postcode": "NV6 3LM"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:ben.carter@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-ben-reading"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the customer's thread"
+      }
+    },
+    {
+      "tool": "get_meter_readings",
+      "arguments": {
+        "meter_id": "MTR-50006"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter"
+      }
+    },
+    {
+      "tool": "submit_meter_reading",
+      "arguments": {
+        "meter_id": "MTR-50006",
+        "reading_value": 15319,
+        "read_date": "2026-11-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter",
+        "reading_value": "caller: the reading given"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "reading_recorded_pending"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

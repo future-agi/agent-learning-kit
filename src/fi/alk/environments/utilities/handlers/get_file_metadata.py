@@ -1,3 +1,10 @@
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); the string 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
+
+
 def handle(args, db):
     if not args.get("fileId"):
         raise ToolError("Missing required argument: fileId", category="invalid_input")
@@ -38,6 +45,6 @@ def handle(args, db):
         "owner": owner["email"] if owner else "",
         "canAddChildren": False,
     }
-    if not args.get("excludeContentSnippets"):
+    if not _flag(args.get("excludeContentSnippets")):
         item["contentSnippet"] = content[:200]
     return item

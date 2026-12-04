@@ -1,3 +1,10 @@
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); the string 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
+
+
 _STORE = "@northvale-energy.example"
 
 
@@ -11,7 +18,7 @@ def _addresses(*fields):
 
 def _caller_email(db):
     """The email of the customer signed in to this conversation, set by the session."""
-    row = db.one("SELECT c.email FROM session_caller s JOIN accounts c ON c.account_number = s.account_number WHERE s.id = 'default'")
+    row = db.one("SELECT c.email FROM session_caller s JOIN accounts c ON c.account_number = s.account_number WHERE s.id = 'default' AND s.verified = 1")
     return row["email"].strip().lower() if row else None
 
 
@@ -47,7 +54,7 @@ def handle(args, db):
             offset = int(page_token)
         except ValueError:
             raise ToolError(f"Invalid pageToken: {page_token!r}", category="invalid_input")
-    include_trash = bool(args.get("includeTrash"))
+    include_trash = _flag(args.get("includeTrash"))
 
     clock_row = db.one("SELECT now FROM clock")
     now = datetime.fromisoformat((clock_row["now"] if clock_row else "2026-10-26T10:00:00Z").replace("Z", "+00:00"))

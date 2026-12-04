@@ -47,7 +47,7 @@
     {
       "tool": "search_files",
       "arguments": {
-        "query": "payment arrangement"
+        "query": "fullText contains 'payment arrangement'"
       },
       "environment_arguments": {},
       "fixed": {}

@@ -47,7 +47,7 @@
     {
       "tool": "search_files",
       "arguments": {
-        "query": "tariff"
+        "query": "fullText contains 'tariff'"
       },
       "environment_arguments": {},
       "fixed": {}

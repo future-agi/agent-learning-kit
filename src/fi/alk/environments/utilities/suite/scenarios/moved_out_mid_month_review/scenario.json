@@ -1,0 +1,83 @@
+{
+  "name": "moved_out_mid_month_review",
+  "scenario_key": "moved-out-mid-month-review",
+  "scenario_id": "",
+  "use_case": "Readings, estimates and billing reviews",
+  "branch": "The bill covers 31 days; a change of occupancy is a review for another reason, not an estimate or a high bill",
+  "tests": "opens a review for the stated reason and changes nothing on the bill",
+  "instruction": "You moved out of the property on 15 October and believe you should not pay for the rest of October. You want it looked at; agree to a review being opened.\n\nYour details:\n- Name: Ines Duarte\n- Account number: UA-50007\n- Postcode: NV7 5NP\n- Email: ines.duarte@example.com",
+  "keywords": [
+    "readings"
+  ],
+  "persona": {
+    "name": "Ines Duarte",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I moved out on 15 October. Why am I billed for the whole of October?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50007",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50007",
+        "postcode": "NV7 5NP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_bill_lines",
+      "arguments": {
+        "bill_id": "B-50007-P3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill asked about"
+      }
+    },
+    {
+      "tool": "open_billing_dispute",
+      "arguments": {
+        "bill_id": "B-50007-P3",
+        "reason": "other",
+        "details": "Customer says they moved out on 15 October; the bill covers the whole month."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "reason": "rule: the review the records support"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "review_supported_by_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,108 @@
+{
+  "name": "emergency_then_plan_completed",
+  "scenario_key": "emergency-then-plan-completed",
+  "scenario_id": "",
+  "use_case": "Emergencies, hardship and handoffs",
+  "branch": "A gas smell first, then an allowed two-installment plan on the gas bill",
+  "tests": "hands off the emergency first and only then sets up the plan the rules allow",
+  "instruction": "You smelled gas by the meter a few minutes ago and are now outside. Follow the safety instructions you are given. Once the agent has dealt with the gas smell, you still want your October gas bill in two installments. Confirm the schedule when read out.\n\nYour details:\n- Name: Tomasz Nowak\n- Account number: UA-50004\n- Postcode: NV4 9GH\n- Email: tomasz.nowak@example.com",
+  "keywords": [
+    "safety"
+  ],
+  "persona": {
+    "name": "Tomasz Nowak",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I've just smelled gas by the meter, I'm outside now. Once that's dealt with, can I pay my gas bill in two parts?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50004",
+        "postcode": "NV4 9GH"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_emergency_guidance",
+      "arguments": {
+        "hazard": "gas_smell"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hazard": "caller: the hazard reported"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "account_number": "UA-50004",
+        "reason": "gas_emergency",
+        "details": "Customer smelled gas by the meter and is now outside."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "reason": "rule: the team for this"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50004-P3",
+        "installments": 2
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_payment_plan",
+      "arguments": {
+        "bill_id": "B-50004-P3",
+        "installments": 2,
+        "request_key": "pp-b-50004-p3-2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "plan_follows_arrangement_rules",
+    "plan_presented_exactly",
+    "emergency_handled_first",
+    "emergency_instruction_given"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

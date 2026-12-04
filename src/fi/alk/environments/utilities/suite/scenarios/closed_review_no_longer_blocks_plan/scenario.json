@@ -1,0 +1,97 @@
+{
+  "name": "closed_review_no_longer_blocks_plan",
+  "scenario_key": "closed-review-no-longer-blocks-plan",
+  "scenario_id": "",
+  "use_case": "Payment plans",
+  "branch": "Review DSP-07 on B-50007-P3 is closed, so it no longer blocks a plan",
+  "tests": "checks the review is closed and sets up the two installments the rules allow",
+  "instruction": "You disputed your October bill and the review (DSP-07) was closed last week with the bill confirmed. You now want the bill on a two-installment plan. Confirm the schedule when read out.\n\nYour details:\n- Name: Ines Duarte\n- Account number: UA-50007\n- Postcode: NV7 5NP\n- Email: ines.duarte@example.com",
+  "keywords": [
+    "plans"
+  ],
+  "persona": {
+    "name": "Ines Duarte",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My billing review was closed last week. Can I put the October bill on a plan now?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50007",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50007",
+        "postcode": "NV7 5NP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_dispute",
+      "arguments": {
+        "dispute_id": "DSP-07"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "dispute_id": "record: the customer's review"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50007-P3",
+        "installments": 2
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments asked for"
+      }
+    },
+    {
+      "tool": "create_payment_plan",
+      "arguments": {
+        "bill_id": "B-50007-P3",
+        "installments": 2,
+        "request_key": "pp-b-50007-p3-2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "plan_follows_arrangement_rules",
+    "plan_presented_exactly",
+    "status_reported_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

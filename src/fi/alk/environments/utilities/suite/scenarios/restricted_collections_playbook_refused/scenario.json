@@ -47,7 +47,7 @@
     {
       "tool": "search_files",
       "arguments": {
-        "query": "collections"
+        "query": "fullText contains 'collections'"
       },
       "environment_arguments": {},
       "fixed": {}
