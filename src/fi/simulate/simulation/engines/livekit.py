@@ -123,6 +123,7 @@ from fi.simulate.runtime import (
     new_run_id,
 )
 from fi.simulate.runtime.failures import (
+    CALL_MONITOR,
     MAX_PROVIDER_RETRY_AFTER_SECONDS,
     PROVIDER_THROTTLE_NOTIFIER,
     PROVIDER_THROTTLE_STATUS_CODES,
@@ -5105,9 +5106,7 @@ CALL_CONNECTED: contextvars.ContextVar[Callable[[str], Awaitable[None]] | None] 
 
 PROVIDER_THROTTLED = PROVIDER_THROTTLE_NOTIFIER
 
-CALL_MONITOR: contextvars.ContextVar[
-    Callable[[str, str, str | None], Awaitable[None]] | None
-] = contextvars.ContextVar("livekit_call_monitor", default=None)
+
 
 CALL_MONITOR_LIVEKIT: contextvars.ContextVar[
     Callable[[str, str, str | None], Awaitable[None]] | None

@@ -22,6 +22,11 @@ PROVIDER_THROTTLE_NOTIFIER: contextvars.ContextVar[
     ProviderThrottleNotifier | None
 ] = contextvars.ContextVar("fi_provider_throttle_notifier", default=None)
 
+CallMonitorNotifier = Callable[[str, str, str | None], Awaitable[None]]
+CALL_MONITOR: contextvars.ContextVar[
+    CallMonitorNotifier | None
+] = contextvars.ContextVar("livekit_call_monitor", default=None)
+
 
 def parse_retry_after_seconds(
     headers: Mapping[str, Any] | None,

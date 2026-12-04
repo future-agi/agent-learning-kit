@@ -648,7 +648,7 @@ def test_livekit_call_monitor_best_effort_drop_on_older_platform_400_and_422(
                         status_code=reject_status,
                         headers={},
                         body={
-                            "error": "invalid_event_payload",
+                            "error": "event_type_unknown",
                             "message": "unsupported call_monitor provider: livekit",
                         },
                     )
@@ -1259,11 +1259,15 @@ def test_livekit_call_monitor_clears_per_scenario_on_trial_end_without_touching_
             )
         )
         pending_after_trial_1 = [
-            record.decode()["payload"] for record in spool.pending_since_watermark()
+            record.decode() for record in spool.pending_since_watermark()
         ]
-        assert len(pending_after_trial_1) == 1
-        assert pending_after_trial_1[0]["scenario_key"] == "trial-2"
-        assert pending_after_trial_1[0]["room_name"] == "room-trial-2"
+        assert [(rec["sequence"], rec["type"]) for rec in pending_after_trial_1] == [
+            (2, "heartbeat"),
+            (3, "call_monitor"),
+        ]
+        assert pending_after_trial_1[0]["payload"] == {"active": [], "queued": 0}
+        assert pending_after_trial_1[1]["payload"]["scenario_key"] == "trial-2"
+        assert pending_after_trial_1[1]["payload"]["room_name"] == "room-trial-2"
 
         # Network recovers: only trial-2 monitor and terminal flush.
         transport.fail_events = False
@@ -1340,12 +1344,14 @@ def test_livekit_call_monitor_clears_on_scenario_grading_and_fence(
         )
         assert len(spool.pending_since_watermark()) == 1
 
-        # Entering grading means the call already ended: clear trial-grade monitor.
+        # Entering grading means the call already ended: clear trial-grade monitor,
+        # delivering its URL-free heartbeat placeholder at seq 1 so no hole is left.
         transport.fail_network = False
         await adapter.scenario_grading(scenario_key="trial-grade")
-        assert [event["type"] for event in transport.delivered_events] == [
-            "scenario_grading"
-        ]
+        assert [
+            (event["sequence"], event["type"]) for event in transport.delivered_events
+        ] == [(1, "heartbeat"), (2, "scenario_grading")]
+        assert transport.delivered_events[0]["payload"] == {"active": [], "queued": 0}
 
         # Fencing clears any remaining in-memory ephemeral LiveKit monitor immediately.
         transport.fence_now = True
@@ -1360,6 +1366,9 @@ def test_livekit_call_monitor_clears_on_scenario_grading_and_fence(
     asyncio.run(run())
 
     assert adapter.is_fenced is True
-    assert spool.pending_since_watermark() == []
+    assert spool._ephemeral_records == {}
+    remaining = [record.decode() for record in spool.pending_since_watermark()]
+    assert [record["type"] for record in remaining] == ["heartbeat"]
+    assert remaining[0]["payload"] == {"active": [], "queued": 0}
     _assert_absent_from_disk(tmp_path / "spool", "room-grade-1", "room-fence-1")
     spool.close()

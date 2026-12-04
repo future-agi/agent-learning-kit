@@ -11,6 +11,7 @@ import aiohttp
 
 from fi.simulate.agent.definition import VapiTargetConfig
 from fi.simulate.runtime.failures import (
+    CALL_MONITOR,
     notify_provider_throttle,
     parse_retry_after_seconds,
     resolve_provider_retry_after_seconds,
@@ -136,16 +137,17 @@ class VapiWebSocketConnector(ProviderConnector):
                     },
                 },
             }
-            overrides: dict[str, object] = {
-                "monitorPlan": {"listenEnabled": True},
-            }
+            overrides: dict[str, object] = {}
+            if CALL_MONITOR.get() is not None:
+                overrides["monitorPlan"] = {"listenEnabled": True}
             if self._config.first_message_mode:
                 overrides["firstMessageMode"] = self._config.first_message_mode
             if self._config.call_metadata:
                 overrides["metadata"] = dict(self._config.call_metadata)
             if self._config.call_variables:
                 overrides["variableValues"] = dict(self._config.call_variables)
-            payload["assistantOverrides"] = overrides
+            if overrides:
+                payload["assistantOverrides"] = overrides
             async with self._session.post(
                 self._config.api_url,
                 headers={"Authorization": f"Bearer {self._config.api_key}"},

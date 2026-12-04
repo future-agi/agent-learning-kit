@@ -229,11 +229,18 @@ def test_vapi_connector_requests_listen_enabled_and_extracts_listen_url_without_
         )
     )
 
-    with caplog.at_level(logging.DEBUG):
-        asyncio.run(connector.connect())
-        assert connector.call_id == "vapi_call_1"
-        assert connector.listen_url == SECRET_LISTEN_URL
-        asyncio.run(connector.disconnect())
+    async def _noop_monitor(_provider: str, _url: str, _expires: str | None) -> None:
+        return None
+
+    token = CALL_MONITOR.set(_noop_monitor)
+    try:
+        with caplog.at_level(logging.DEBUG):
+            asyncio.run(connector.connect())
+            assert connector.call_id == "vapi_call_1"
+            assert connector.listen_url == SECRET_LISTEN_URL
+            asyncio.run(connector.disconnect())
+    finally:
+        CALL_MONITOR.reset(token)
 
     assert session.request["json"]["assistantOverrides"] == {
         "monitorPlan": {"listenEnabled": True},
@@ -854,19 +861,9 @@ def test_rejected_call_monitor_is_best_effort_and_never_leaks_url_to_logs_or_art
     assert SECRET_LISTEN_URL not in log_events[0]["payload"]["message"]
     assert "cap_topsecret_xyz" not in log_events[0]["payload"]["message"]
 
-    # Uploaded LOG artifact for the rejected record must have listen_url removed & redacted=True.
-    assert len(transport.artifact_uploads) == 1
-    kind, artifact_bytes = transport.artifact_uploads[0]
-    assert kind == "log"
-    assert SECRET_LISTEN_URL.encode("utf-8") not in artifact_bytes
-    assert b"cap_topsecret_xyz" not in artifact_bytes
-    uploaded_doc = json.loads(artifact_bytes.decode("utf-8"))
-    assert uploaded_doc["payload"] == {
-        "scenario_key": "s1",
-        "provider": "vapi",
-        "expires_at": None,
-        "redacted": True,
-    }
+    # Best-effort event_type_unknown skips LOG artifact upload and suppresses further call_monitor emission.
+    assert transport.artifact_uploads == []
+    assert OutboundEventType.CALL_MONITOR.value in adapter._suppressed_v14_event_types
 
     # No file anywhere under tmp_path (spool or local artifact cache) may contain listen_url.
     for file_path in tmp_path.rglob("*"):
@@ -970,11 +967,8 @@ def test_http_422_batch_rejection_of_call_monitor_never_strands_terminal_or_leak
     ]
     assert "call_connected" in delivered_types
     assert "terminal" in delivered_types
-    assert len(transport.artifact_uploads) == 1
-    kind, artifact_bytes = transport.artifact_uploads[0]
-    assert kind == "log"
-    assert SECRET_LISTEN_URL.encode("utf-8") not in artifact_bytes
-    assert b"cap_topsecret_xyz" not in artifact_bytes
+    assert transport.artifact_uploads == []
+    assert OutboundEventType.CALL_MONITOR.value in adapter._suppressed_v14_event_types
     for file_path in tmp_path.rglob("*"):
         if file_path.is_file():
             raw = file_path.read_bytes()
@@ -1249,7 +1243,10 @@ def test_call_monitor_never_touches_disk_and_clears_memory_on_fence(
         asyncio.run(run())
 
     assert adapter.is_fenced is True
-    assert spool.pending_since_watermark() == []
+    assert spool._ephemeral_records == {}
+    remaining_records = [record.decode() for record in spool.pending_since_watermark()]
+    assert [record["type"] for record in remaining_records] == ["heartbeat"]
+    assert remaining_records[0]["payload"] == {"active": [], "queued": 0}
     _assert_secret_absent_from_disk(tmp_path, SECRET_LISTEN_URL, "cap_topsecret_xyz")
     assert SECRET_LISTEN_URL not in caplog.text
     assert "cap_topsecret_xyz" not in caplog.text
@@ -1513,6 +1510,7 @@ def test_vapi_originator_requests_listen_enabled_and_engine_emits_call_monitor(
     monkeypatch, caplog
 ) -> None:
     import httpx
+
     from fi.simulate.endpoints.vapi import VapiCallOriginator
 
     captured_post: dict[str, object] = {}
@@ -1708,3 +1706,240 @@ def test_vapi_originator_malformed_bracketed_monitor_url_still_connects_and_emit
     assert events == [("call_connected", "vapi_orig_bad_1")]
     assert bad_url not in caplog.text
     assert "broken_originator_secret" not in caplog.text
+
+
+def test_cleared_unacked_call_monitor_with_150_subsequent_events_advances_watermark_and_finalizes(
+    tmp_path: Path, caplog
+) -> None:
+    """BLOCKER regression: clearing an un-acked call_monitor on scenario_grading/receipt
+    must never leave a sequence hole even with >100 subsequent events behind it."""
+    from fi.alk.harness.outbound import (
+        ArtifactsClient,
+        ChannelState,
+        ResultsClient,
+        RetryPolicy,
+    )
+
+    class _StrictGapHoldingTransport:
+        def __init__(self) -> None:
+            self.fail_events = False
+            self.received_by_seq: dict[int, dict] = {}
+            self.watermark = 0
+
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict,
+            data: bytes | None = None,
+            **_kwargs,
+        ):
+            del headers
+            if method == "POST" and url.endswith("/events/"):
+                if self.fail_events:
+                    return TransportResponse(
+                        status_code=503,
+                        headers={},
+                        body={"error": "service_unavailable", "message": "busy", "retryable": True},
+                    )
+                events = json.loads((data or b"{}").decode("utf-8")).get("events", [])
+                for event in events:
+                    seq = event["sequence"]
+                    self.received_by_seq.setdefault(seq, event)
+                while (self.watermark + 1) in self.received_by_seq:
+                    self.watermark += 1
+                return TransportResponse(
+                    status_code=200,
+                    headers={},
+                    body={"acked_through_sequence": self.watermark, "rejected": []},
+                )
+            return TransportResponse(status_code=200, headers={}, body={})
+
+    transport = _StrictGapHoldingTransport()
+    capabilities = _capabilities()
+    channel_state = ChannelState()
+    spool = OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+    retry = RetryPolicy(initial_backoff_seconds=0.0, max_backoff_seconds=0.0, max_attempts=1)
+    events_client = EventsClient(
+        capabilities,
+        spool,
+        transport=transport,
+        retry_policy=retry,
+        sleep=lambda _s: None,
+        channel_state=channel_state,
+    )
+    adapter = he.OutboundAdapter(
+        capabilities=capabilities,
+        events_spool=spool,
+        events_client=events_client,
+        results_client=ResultsClient(capabilities, transport=transport, channel_state=channel_state),
+        artifacts_client=ArtifactsClient(capabilities, transport=transport, channel_state=channel_state),
+        channel_state=channel_state,
+    )
+
+    async def run() -> None:
+        await adapter.call_connected(scenario_key="s1", provider_call_id="vapi-gap-1")
+        # Platform outage spans call_monitor emission and trial end.
+        transport.fail_events = True
+        await adapter.call_monitor(
+            scenario_key="s1",
+            provider="vapi",
+            listen_url=SECRET_LISTEN_URL,
+            expires_at=None,
+        )
+        # Clearing on scenario_grading purges raw URL from memory while retaining seq 2 placeholder.
+        await adapter.scenario_grading(scenario_key="s1")
+        assert spool._ephemeral_records == {}
+
+        # Emit 150 subsequent events (>100 max batch size!) plus terminal.
+        for _ in range(150):
+            await adapter._aemit_event(
+                stage=HarnessStage.RUNNING,
+                type_=OutboundEventType.HEARTBEAT,
+                payload={"active": [], "queued": 0},
+            )
+        await adapter.emit_terminal(stage=HarnessStage.COMPLETED)
+
+        # Platform recovers: drain must advance past seq 2 and deliver terminal (seq 154).
+        transport.fail_events = False
+        await adapter.drain(complete=True)
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(run())
+
+    assert not adapter.terminal_undelivered
+    assert spool.pending_since_watermark() == []
+    assert transport.watermark == 154
+    assert sorted(transport.received_by_seq) == list(range(1, 155))
+    assert transport.received_by_seq[2]["type"] == "heartbeat"
+    assert transport.received_by_seq[2]["payload"] == {"active": [], "queued": 0}
+    assert transport.received_by_seq[154]["type"] == "terminal"
+    _assert_secret_absent_from_disk(tmp_path, SECRET_LISTEN_URL, "cap_topsecret_xyz")
+    assert SECRET_LISTEN_URL not in caplog.text
+    spool.close()
+
+
+def test_offline_spool_replay_after_call_monitor_has_zero_secrets_and_zero_sequence_holes(
+    tmp_path: Path,
+) -> None:
+    """MAJOR 1 regression: raw events.spool.jsonl stays 100% contiguous with valid digests
+    and zero capability URLs/room names for Daytona offline delivery replay."""
+    from fi.alk.harness.outbound import whole_object_digest
+
+    transport = _RecordingTransport()
+    adapter, spool = _make_adapter(tmp_path, transport)
+
+    async def run() -> None:
+        await adapter._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=OutboundEventType.CALL_CONNECTED,
+            payload={"scenario_key": "s1", "provider_call_id": "vapi-off-1"},
+        )
+        await adapter._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=OutboundEventType.CALL_MONITOR,
+            payload={
+                "scenario_key": "s1",
+                "provider": "vapi",
+                "listen_url": SECRET_LISTEN_URL,
+                "expires_at": None,
+            },
+        )
+        await adapter._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=OutboundEventType.CALL_MONITOR,
+            payload={
+                "scenario_key": "s1",
+                "provider": "livekit",
+                "room_name": "secret-lk-room-99",
+                "livekit_url": "wss://secret.livekit.example",
+                "expires_at": None,
+            },
+        )
+        await adapter._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=OutboundEventType.SCENARIO_GRADING,
+            payload={"scenario_key": "s1"},
+        )
+        await adapter.emit_terminal(stage=HarnessStage.COMPLETED)
+
+    asyncio.run(run())
+
+    spool_file = tmp_path / "spool" / "events.spool.jsonl"
+    raw_text = spool_file.read_text(encoding="utf-8")
+    assert SECRET_LISTEN_URL not in raw_text
+    assert "cap_topsecret_xyz" not in raw_text
+    assert "secret-lk-room-99" not in raw_text
+    assert "secret.livekit.example" not in raw_text
+
+    records = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+    assert [record["sequence"] for record in records] == [1, 2, 3, 4, 5]
+    assert [record["type"] for record in records] == [
+        "call_connected",
+        "heartbeat",
+        "heartbeat",
+        "scenario_grading",
+        "terminal",
+    ]
+    for record in records:
+        assert record["digest"] == whole_object_digest(record["payload"])
+    spool.close()
+
+
+def test_vapi_connector_and_originator_omit_listen_enabled_when_call_monitor_unset(
+    monkeypatch,
+) -> None:
+    """Minor 3 regression: local/CLI Vapi runs (CALL_MONITOR unset) do not inject
+    monitorPlan.listenEnabled."""
+    import httpx
+
+    from fi.simulate.endpoints.vapi import VapiCallOriginator
+
+    session = _VapiSession(
+        {
+            "id": "vapi_local_1",
+            "transport": {"websocketCallUrl": "wss://vapi.example/ws/local-1"},
+        }
+    )
+    monkeypatch.setattr(vapi.aiohttp, "ClientSession", lambda: session)
+    connector = VapiWebSocketConnector(
+        ConnectorConfig(
+            api_key="vapi-key",
+            assistant_id="asst_local",
+            api_url="https://api.vapi.ai/call",
+        )
+    )
+    assert CALL_MONITOR.get() is None
+    asyncio.run(connector.connect())
+    asyncio.run(connector.disconnect())
+    assert "assistantOverrides" not in session.request["json"]
+
+    captured_post: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/assistant/"):
+            return httpx.Response(200, json={"monitorPlan": {}})
+        if request.url.path.startswith("/phone-number/"):
+            return httpx.Response(200, json={})
+        if request.method == "POST" and request.url.path == "/call":
+            captured_post["body"] = json.loads(request.content)
+            return httpx.Response(201, json={"id": "call_local_phone"})
+        return httpx.Response(200, json={"id": "call_local_phone", "status": "ended"})
+
+    async def run_originator() -> None:
+        async with httpx.AsyncClient(
+            base_url="https://api.vapi.ai",
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            originator = VapiCallOriginator(
+                api_key="vapi-key",
+                assistant_id="asst_local",
+                phone_number_id="pn_local",
+                destination="+15551234567",
+                client=client,
+            )
+            await originator.start()
+
+    asyncio.run(run_originator())
+    assert "listenEnabled" not in captured_post["body"]["assistantOverrides"]["monitorPlan"]

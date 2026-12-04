@@ -1351,6 +1351,10 @@ class OutboundAdapter:
         self._pending_rejected_artifacts: list[bytes] = []
         self._diagnostic_upload_task: asyncio.Task[None] | None = None
         self._diagnostic_cancel_event = ThreadEvent()
+        self._in_flight_flush_task: asyncio.Task[None] | None = None
+        self._flush_again_after_in_flight = False
+        self._suppressed_v14_event_types: set[str] = set()
+        self._logged_unknown_v14_types: set[str] = set()
         self._active_scenarios: set[str] = set()
         self._completed_scenarios: set[str] = set()
         self._seen_started_scenarios: set[str] = set()
@@ -1753,6 +1757,10 @@ class OutboundAdapter:
     async def stop_background_loops(self, *, grace_seconds: float = 2.0) -> None:
         tasks = list(self._background_tasks)
         self._background_tasks.clear()
+        in_flight_flush = self._in_flight_flush_task
+        self._in_flight_flush_task = None
+        if in_flight_flush is not None:
+            tasks.append(in_flight_flush)
         diagnostic_task = self._diagnostic_upload_task
         self._diagnostic_upload_task = None
         if diagnostic_task is not None:
@@ -1792,7 +1800,18 @@ class OutboundAdapter:
             and self._flush_interval_seconds > 0
             else ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS
         )
-        return self._tick_deadline(budget)
+        return self._tick_deadline(
+            max(budget, ob.LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS)
+        )
+
+    def _live_request_timeout_floor(self) -> float | None:
+        if self._terminal_emitted:
+            return None
+        flush_window_deadline = self.deadline()
+        if flush_window_deadline is not None:
+            remaining = flush_window_deadline - self._monotonic_clock()
+            return max(0.001, min(ob.LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS, remaining))
+        return ob.LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS
 
     def _resolve_flush_deadline(self, deadline: float | None) -> float | None:
         if deadline is not None:
@@ -1868,17 +1887,53 @@ class OutboundAdapter:
                     next_tick += interval
             if not woke_by_request and not due_by_timer:
                 continue
-            try:
-                await self._flush_pending_once(deadline=self._tick_deadline(interval))
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.warning("outbound periodic flush tick failed", exc_info=True)
+            if (
+                self._in_flight_flush_task is not None
+                and not self._in_flight_flush_task.done()
+            ) or self._flush_lock.locked():
+                self._flush_again_after_in_flight = True
+                continue
+            if self._spool.next_sequence - 1 <= self._spool.watermark():
+                continue
+            self._flush_again_after_in_flight = False
+            self._in_flight_flush_task = asyncio.create_task(
+                self._run_periodic_flush_once(),
+                name="alk-outbound-periodic-flush-inflight",
+            )
+
+    async def _run_periodic_flush_once(self) -> None:
+        try:
+            await self._flush_pending_once(
+                deadline=self._live_flush_deadline(),
+                request_timeout_floor=self._live_request_timeout_floor(),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("outbound periodic flush tick failed", exc_info=True)
+        finally:
+            if (
+                not self._should_stop_loops()
+                and self._flush_requested is not None
+                and self._flush_again_after_in_flight
+                and self._spool.next_sequence - 1 > self._spool.watermark()
+            ):
+                self._flush_again_after_in_flight = False
+                self._flush_requested.set()
 
     async def _flush_through_sequence(
-        self, target_sequence: int, *, deadline: float | None = None
+        self,
+        target_sequence: int,
+        *,
+        deadline: float | None = None,
+        request_timeout_floor: float | None = None,
     ) -> None:
         effective_deadline = self._resolve_flush_deadline(deadline)
+        effective_floor = (
+            request_timeout_floor
+            if request_timeout_floor is not None
+            else (self._live_request_timeout_floor() if deadline is None else None)
+        )
         while not self.is_fenced and self._channel_failed_error is None:
             before = self._spool.watermark()
             if before >= target_sequence or not self._spool.pending_since_watermark():
@@ -1888,18 +1943,30 @@ class OutboundAdapter:
                 and self._monotonic_clock() >= effective_deadline
             ):
                 break
-            await self.aflush_events(deadline=effective_deadline)
+            await self.aflush_events(
+                deadline=effective_deadline,
+                request_timeout_floor=effective_floor,
+            )
             if self.is_fenced or self._channel_failed_error is not None:
                 break
             if self._spool.watermark() == before:
                 break
 
-    async def _flush_pending_once(self, *, deadline: float | None = None) -> None:
+    async def _flush_pending_once(
+        self,
+        *,
+        deadline: float | None = None,
+        request_timeout_floor: float | None = None,
+    ) -> None:
         target_sequence = self._spool.next_sequence - 1
         effective_deadline = self.deadline() if deadline is None else deadline
         if target_sequence <= self._spool.watermark():
             return
-        await self._flush_through_sequence(target_sequence, deadline=effective_deadline)
+        await self._flush_through_sequence(
+            target_sequence,
+            deadline=effective_deadline,
+            request_timeout_floor=request_timeout_floor,
+        )
 
     def _emit_event(
         self,
@@ -1911,6 +1978,8 @@ class OutboundAdapter:
         with self._emit_lock:
             if self.is_fenced:
                 return None  # "stop emitting" -- no event of any type once fenced.
+            if type_.value in self._suppressed_v14_event_types:
+                return None
             resolved_stage = self._current_stage if stage is None else stage
             if self._terminal_emitted:
                 # `_bounded_close()` runs after the terminal is spooled -- an in-flight reconcile
@@ -2015,9 +2084,17 @@ class OutboundAdapter:
         )
 
     def flush_events(
-        self, *, deadline: float | None = None
+        self,
+        *,
+        deadline: float | None = None,
+        request_timeout_floor: float | None = None,
     ) -> ob.EventsFlushResult | None:
         effective_deadline = self._resolve_flush_deadline(deadline)
+        effective_floor = (
+            request_timeout_floor
+            if request_timeout_floor is not None
+            else (self._live_request_timeout_floor() if deadline is None else None)
+        )
         if effective_deadline is None:
             acquired = self._sync_flush_lock.acquire()
         else:
@@ -2034,21 +2111,44 @@ class OutboundAdapter:
             ):
                 return None
             return self._guarded(
-                lambda: self._events.flush(deadline=effective_deadline)
+                lambda: self._events.flush(
+                    deadline=effective_deadline,
+                    request_timeout_floor=effective_floor,
+                )
             )
         finally:
             self._sync_flush_lock.release()
 
-    async def aflush_events(self, *, deadline: float | None = None) -> None:
+    async def aflush_events(
+        self,
+        *,
+        deadline: float | None = None,
+        request_timeout_floor: float | None = None,
+    ) -> None:
         effective_deadline = self._resolve_flush_deadline(deadline)
+        effective_floor = (
+            request_timeout_floor
+            if request_timeout_floor is not None
+            else (self._live_request_timeout_floor() if deadline is None else None)
+        )
         if not await self._acquire_flush_lock(effective_deadline):
             return
         try:
             result = await asyncio.to_thread(
-                self.flush_events, deadline=effective_deadline
+                self.flush_events,
+                deadline=effective_deadline,
+                request_timeout_floor=effective_floor,
             )
         finally:
             self._flush_lock.release()
+        if (
+            self._flush_again_after_in_flight
+            and not self._should_stop_loops()
+            and self._flush_requested is not None
+            and self._spool.next_sequence - 1 > self._spool.watermark()
+        ):
+            self._flush_again_after_in_flight = False
+            self._flush_requested.set()
         if self._should_stop_loops() and self._stop_event is not None:
             self._stop_event.set()
         # a rejected event's own payload never reaches the platform any other way -- surface
@@ -2088,13 +2188,39 @@ class OutboundAdapter:
             record = dropped_by_sequence.get(sequence)
             sanitized_body: bytes | None = None
             redacted_secrets: tuple[str, ...] = ()
+            record_type: str | None = None
             if record is not None:
+                try:
+                    decoded_record = record.decode()
+                    if isinstance(decoded_record, dict) and isinstance(
+                        decoded_record.get("type"), str
+                    ):
+                        record_type = decoded_record["type"]
+                except ValueError:
+                    pass
                 sanitized_body, redacted_secrets = ob.sanitize_rejected_event_record(
                     record.body
                 )
+            rejection_code = str(entry.get("code") or "unknown")
+            rejection_message_raw = str(entry.get("message") or "")
+            is_unknown_v14 = (
+                record_type in ob._BEST_EFFORT_V14_TYPE_VALUES
+                and (
+                    rejection_code.strip().lower() == "event_type_unknown"
+                    or rejection_code.strip().lower().startswith(
+                        ("event_type_unknown:", "event_type_unknown ", "event_type_unknown(")
+                    )
+                    or "event_type_unknown" in rejection_message_raw.lower()
+                )
+            )
+            if is_unknown_v14 and record_type is not None:
+                self._suppressed_v14_event_types.add(record_type)
+                if record_type in self._logged_unknown_v14_types:
+                    continue
+                self._logged_unknown_v14_types.add(record_type)
             rejection_message = (
                 f"event sequence={sequence} rejected by the platform: "
-                f"{entry.get('code', 'unknown')}: {entry.get('message', '')}"
+                f"{rejection_code}: {rejection_message_raw}"
             )
             all_redacted = redacted_secrets + tuple(self._redacted_capability_urls)
             for secret in all_redacted:
@@ -2106,6 +2232,8 @@ class OutboundAdapter:
                 level="error",
                 message=rejection_message,
             )
+            if is_unknown_v14:
+                continue
             if sanitized_body is not None:
                 if self._background_tasks:
                     # Keep diagnostic artifact uploads off the periodic event-delivery

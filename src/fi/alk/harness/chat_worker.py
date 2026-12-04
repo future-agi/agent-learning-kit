@@ -99,15 +99,31 @@ _CHAT_ENV = frozenset(
 )
 
 
-_PROVIDER_THROTTLED_SEND_SECONDS = 10.0
-
-
 def _provider_throttle_server(
     on_throttled: ProviderThrottleCallback | None,
     loop: asyncio.AbstractEventLoop,
 ) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
     if on_throttled is None:
         return None
+
+    pending_tasks: set[asyncio.Task[None]] = set()
+
+    async def _deliver(provider_name: str, status_code: int, retry_after_s: int) -> None:
+        try:
+            await on_throttled(provider_name, status_code, retry_after_s)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - pause stays armed on parent loop
+            logger.warning(
+                "provider_throttled_not_sent provider=%s: %s",
+                provider_name,
+                type(exc).__name__,
+            )
+
+    def _schedule(provider_name: str, status_code: int, retry_after_s: int) -> None:
+        task = loop.create_task(_deliver(provider_name, status_code, retry_after_s))
+        pending_tasks.add(task)
+        task.add_done_callback(pending_tasks.discard)
 
     def serve(request: dict[str, Any]) -> dict[str, Any]:
         if request.get("op") != "provider_throttled":
@@ -124,18 +140,15 @@ def _provider_throttle_server(
             or not isinstance(retry_after_s, int)
         ):
             return {}
-        sent = asyncio.run_coroutine_threadsafe(
-            on_throttled(provider.strip().lower(), status_code, retry_after_s),
-            loop,
-        )
         try:
-            sent.result(timeout=_PROVIDER_THROTTLED_SEND_SECONDS)
-        except Exception as exc:  # noqa: BLE001 - pause stays armed on parent loop
-            logger.warning(
-                "provider_throttled_not_sent provider=%s: %s",
-                provider,
-                type(exc).__name__,
+            loop.call_soon_threadsafe(
+                _schedule,
+                provider.strip().lower(),
+                status_code,
+                retry_after_s,
             )
+        except RuntimeError:
+            pass
         return {}
 
     return serve

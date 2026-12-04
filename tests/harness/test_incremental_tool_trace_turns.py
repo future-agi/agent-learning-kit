@@ -2822,3 +2822,222 @@ def test_db_tailer_sql_compacts_over_32_gaps_and_never_starves_forward_rows() ->
     assert tailer.poll() == []
     assert len(executed_queries) == 1
     assert executed_queries[0][1][0] == 288
+
+
+def test_composite_tailer_close_does_not_block_event_loop_prevents_reconnect_and_sets_keepalives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MAJOR 3 regression: close() never blocks the event loop while a DB poll holds _db_lock,
+    triggers cancel(), prevents queued polls from reconnecting, closes connections on exit, and
+    passes TCP keepalive options to psycopg.connect."""
+    import sys
+    import threading
+    import time
+    import types
+
+    poll_started = threading.Event()
+    release_poll = threading.Event()
+    connect_kwargs: list[dict[str, Any]] = []
+    created_connections: list[Any] = []
+
+    class _SlowFakeConnection:
+        def __init__(self) -> None:
+            self.cancelled = False
+            self.closed = False
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+        def execute(self, _sql: str, _params: tuple[Any, ...]) -> Any:
+            poll_started.set()
+            release_poll.wait(timeout=2.0)
+
+            class _EmptyCursor:
+                description = [("id",)]
+
+                def fetchall(self) -> list[Any]:
+                    return []
+
+            return _EmptyCursor()
+
+        def close(self) -> None:
+            self.closed = True
+
+    def fake_connect(_dsn: str, **kwargs: Any) -> _SlowFakeConnection:
+        connect_kwargs.append(dict(kwargs))
+        conn = _SlowFakeConnection()
+        created_connections.append(conn)
+        return conn
+
+    fake_psycopg = types.SimpleNamespace(connect=fake_connect)
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+
+    db_tailer = DbToolTraceTailer("postgresql://user:pw@127.0.0.1:5432/world")
+    composite = CompositeToolTraceTailer(db_tailer=db_tailer)
+
+    async def exercise() -> float:
+        poll_task_1 = asyncio.create_task(asyncio.to_thread(composite.poll))
+        await asyncio.to_thread(poll_started.wait, 2.0)
+        # Queue a second poll behind _db_lock before closing.
+        poll_task_2 = asyncio.create_task(asyncio.to_thread(composite.poll))
+        await asyncio.sleep(0.02)
+
+        t0 = time.monotonic()
+        await composite.aclose()
+        close_elapsed = time.monotonic() - t0
+
+        release_poll.set()
+        await asyncio.gather(poll_task_1, poll_task_2)
+        return close_elapsed
+
+    close_elapsed = asyncio.run(exercise())
+    assert close_elapsed < 0.25
+    assert len(created_connections) == 1
+    assert created_connections[0].cancelled is True
+    assert created_connections[0].closed is True
+    assert connect_kwargs[0]["keepalives"] == 1
+    assert connect_kwargs[0]["keepalives_idle"] == 15
+    assert connect_kwargs[0]["keepalives_interval"] == 5
+    assert connect_kwargs[0]["keepalives_count"] == 3
+    # Post-close polls never reconnect.
+    assert composite.poll() == []
+    assert len(created_connections) == 1
+
+
+def test_chat_emitter_deduplicates_same_tool_call_across_trace_poll_and_world_calls(
+    tmp_path: Path,
+) -> None:
+    """MAJOR 4 regression: when the same coordinator tool call appears in both tool trace
+    (synthetic trace-1 / db-1) and world_calls (call-2-0), live chat emits it exactly once."""
+    trace = tmp_path / "chat-dup.jsonl"
+    clock = _StepClock(10.0)
+    emitted: list[dict[str, Any]] = []
+
+    async def capture(payload: Mapping[str, Any]) -> None:
+        emitted.append(dict(payload))
+
+    world_calls: list[Any] = []
+    tailer = CompositeToolTraceTailer(
+        file_tailer=FileToolTraceTailer(trace, agent_name="Support Agent")
+    )
+
+    async def _run() -> None:
+        emitter = ChatTurnEmitter(
+            scenario_key="chat-dup",
+            emit=capture,
+            agent_name="Support Agent",
+            world_calls=world_calls,
+            monotonic_clock=clock,
+            trace_tailer=tailer,
+            poll_interval_seconds=None,
+        )
+        # Case 1: trace-1 (synthetic ID) polled BEFORE on_exchange with world_calls (synthetic call-2-0).
+        _append_jsonl(
+            trace,
+            {
+                "name": "lookup",
+                "arguments": {"id": 1},
+                "output": "found",
+                "is_error": False,
+                "at": 10.1,
+            },
+        )
+        await emitter.poll_trace_once()
+        await emitter._queue.join()
+        # Deferred until on_exchange merges against world_calls (no separate tool-only turn).
+        assert emitted == []
+
+        world_calls.append(
+            SimpleNamespace(
+                name="lookup",
+                arguments={"id": 1},
+                result="found",
+                ok=True,
+                error="",
+                at=10.1,
+                ended_at=10.2,
+                runtime_ids={},
+            )
+        )
+        clock.advance(0.2)
+        emitter.on_exchange(Exchange("agent", "found it"))
+        await emitter._queue.join()
+
+        # Case 2: trace-only coordinator call (absent from world_calls) still attaches to reply.
+        _append_jsonl(
+            trace,
+            {
+                "name": "audit_note",
+                "arguments": {"note": "checked"},
+                "output": "saved",
+                "is_error": False,
+                "at": 10.4,
+            },
+        )
+        await emitter.poll_trace_once()
+        clock.advance(0.2)
+        emitter.on_exchange(Exchange("agent", "logged note"))
+        await emitter.drain()
+
+    asyncio.run(_run())
+
+    assert len(emitted) == 2
+    assert emitted[0]["text"] == "found it"
+    assert [tc["name"] for tc in emitted[0]["tool_calls"]] == ["lookup"]
+    assert emitted[1]["text"] == "logged note"
+    assert [tc["name"] for tc in emitted[1]["tool_calls"]] == ["audit_note"]
+
+
+def test_db_tailer_caps_pending_gaps_and_seen_row_ids_and_logs_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Minor 5 regression: rolled-back inserts cannot grow _pending_ranges or _seen_row_ids
+    without bound, and cap enforcement logs a warning once per tailer."""
+    from fi.alk.harness.tool_trace_stream import _MAX_PENDING_DB_GAPS, _MAX_SEEN_DB_ROW_IDS
+
+    visible_rows: dict[int, dict[str, Any]] = {}
+
+    def reader(after_id: int) -> list[dict[str, Any]]:
+        return [visible_rows[rid] for rid in sorted(visible_rows) if rid > after_id]
+
+    tailer = DbToolTraceTailer(row_reader=reader, agent_name="Coordinator")
+    # Create 350 permanent gaps (even IDs 2, 4, ..., 700 -> > _MAX_PENDING_DB_GAPS=256).
+    for rid in range(2, 702, 2):
+        visible_rows[rid] = {
+            "id": rid,
+            "name": "ping",
+            "arguments": {"rid": rid},
+            "result": {"ok": True},
+            "ok": True,
+            "error": "",
+            "at": 100.0 + rid,
+            "actor_id": "agent",
+            "outcome": "committed",
+            "tool_call_id": f"cap-tc-{rid}",
+        }
+
+    with caplog.at_level(logging.WARNING, logger="fi.alk.harness.tool_trace_stream"):
+        events = tailer.poll()
+        # Add 100 more gaps to confirm warning logs only once.
+        for rid in range(702, 902, 2):
+            visible_rows[rid] = {
+                "id": rid,
+                "name": "ping",
+                "arguments": {"rid": rid},
+                "result": {"ok": True},
+                "ok": True,
+                "error": "",
+                "at": 100.0 + rid,
+                "actor_id": "agent",
+                "outcome": "committed",
+                "tool_call_id": f"cap-tc-{rid}",
+            }
+        tailer.poll()
+
+    assert len(events) == 350
+    assert len(tailer._pending_ranges) <= _MAX_PENDING_DB_GAPS
+    assert len(tailer._seen_row_ids) <= _MAX_SEEN_DB_ROW_IDS
+    cap_warnings = [
+        rec for rec in caplog.records if "db_tool_trace_gap_cap_reached" in rec.getMessage()
+    ]
+    assert len(cap_warnings) == 1

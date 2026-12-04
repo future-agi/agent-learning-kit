@@ -154,6 +154,7 @@ class RecordingTransport:
         self.recorded_artifact_timeouts: list[float] = []
         self.artifacts: dict[str, bytes] = {}
         self.reject_event_types: set[str] = set()
+        self.reject_code: str = "event_type_unknown"
         self.reject_message_builder: Callable[[dict[str, Any]], str] | None = None
         self.queued_event_responses: list[ob.TransportResponse] = []
         self.on_event_request: Callable[[list[dict[str, Any]], float], None] | None = None
@@ -216,7 +217,7 @@ class RecordingTransport:
                                 {
                                     "event_id": record["event_id"],
                                     "sequence": record["sequence"],
-                                    "code": "event_type_unknown",
+                                    "code": self.reject_code,
                                     "message": message,
                                 }
                             )
@@ -567,7 +568,7 @@ def test_periodic_flush_delivers_turns_within_2s_under_idle_and_1s_contended_flu
     assert delivered_at - appended_at <= 2.0
     assert [r["payload"]["turn"] for r in transport.event_records] == [0, 1]
     assert all(
-        timeout <= ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS
+        timeout == pytest.approx(ob.LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS)
         for timeout in transport.recorded_timeouts
     )
 
@@ -692,6 +693,7 @@ def test_rejected_call_monitor_redacts_listen_url_from_artifacts_offline_mirror_
     secret_listen_url = "wss://monitor.vapi.ai/listen/secret-capability-token-999"
     transport = RecordingTransport()
     transport.reject_event_types = {"call_monitor"}
+    transport.reject_code = "event_payload_invalid"
     transport.reject_message_builder = (
         lambda record: f"unsupported call_monitor url {record['payload']['listen_url']}"
     )
@@ -709,8 +711,15 @@ def test_rejected_call_monitor_redacts_listen_url_from_artifacts_offline_mirror_
             "listen_url": secret_listen_url,
             "expires_at": "2026-12-04T12:30:00.000Z",
         }
-        # 1. Batch-level HTTP 422 echoing the capability URL: dropped cleanly with redacted
-        #    artifact + sanitized error log, without stranding later events.
+        # 1. Per-event rejection (HTTP 200 rejected[] with event_payload_invalid) echoing the
+        #    capability URL: uploads redacted LOG artifact + sanitized error log.
+        await adapter.emit_event(
+            type_=ob.OutboundEventType.CALL_MONITOR,
+            stage=HarnessStage.RUNNING,
+            payload=call_monitor_payload,
+        )
+        # 2. Batch-level HTTP 422 (event_type_unknown) echoing the capability URL: dropped cleanly
+        #    with sanitized error log and suppresses further call_monitor emission.
         transport.queued_event_responses.append(
             ob.TransportResponse(
                 422,
@@ -722,12 +731,6 @@ def test_rejected_call_monitor_redacts_listen_url_from_artifacts_offline_mirror_
                 {},
             )
         )
-        await adapter.emit_event(
-            type_=ob.OutboundEventType.CALL_MONITOR,
-            stage=HarnessStage.RUNNING,
-            payload=call_monitor_payload,
-        )
-        # 2. Per-event rejection (HTTP 200 rejected[]) echoing the capability URL.
         await adapter.emit_event(
             type_=ob.OutboundEventType.CALL_MONITOR,
             stage=HarnessStage.RUNNING,
@@ -1054,12 +1057,12 @@ def test_slow_foreground_flush_is_bounded_and_does_not_starve_periodic_turn_flus
         nonlocal event_calls
         event_calls += 1
         if event_calls == 1:
-            # Foreground scenario_started flush runs with a bounded timeout (<= 1.5 s, not 30 s).
-            assert timeout <= ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS
+            # Foreground scenario_started flush uses the 10 s live floor (bounded, not 30 s).
+            assert timeout == pytest.approx(ob.LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS)
             clock.advance(0.1)
             foreground_entered.set()
             assert allow_foreground_timeout.wait(timeout=2.0)
-            # Simulate the foreground HTTP request timing out right at its bounded deadline (t=1.7).
+            # Simulate the foreground HTTP request failing after the 1.5 s periodic tick (t=1.7).
             clock.advance(max(0.0, 1.7 - clock.monotonic()))
             raise ob.TransportError("foreground flush timed out at bounded deadline")
 
@@ -1098,12 +1101,11 @@ def test_slow_foreground_flush_is_bounded_and_does_not_starve_periodic_turn_flus
             payload=_sample_turn_payload("s1", turn=0),
         )
 
-        # Periodic flush tick fires at t=1.5 while foreground still holds _flush_lock,
-        # then foreground times out at its bounded 1.5 s deadline (t=1.7), releasing locks
-        # without retrying past the deadline and retaining scenario_started in the spool.
+        # Periodic flush tick fires at t=1.5 while foreground still holds _flush_lock;
+        # the tick skips cleanly (recording _flush_again_after_in_flight) instead of piling up,
+        # then foreground fails at t=1.7 and immediately wakes the periodic flusher.
         await clock.step_to_next_deadline()
         assert clock.monotonic() == pytest.approx(1.5)
-        await clock.wait_until_waiter_count(1)
 
         allow_foreground_timeout.set()
         await asyncio.wait_for(foreground_task, timeout=2.0)
@@ -1131,7 +1133,7 @@ def test_slow_foreground_flush_is_bounded_and_does_not_starve_periodic_turn_flus
     ]
     assert delivered_at - appended_at <= 2.0
     assert all(
-        timeout <= ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS
+        timeout == pytest.approx(ob.LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS)
         for timeout in transport.recorded_timeouts
     )
 
@@ -1142,6 +1144,7 @@ def test_slow_diagnostic_artifact_upload_never_blocks_subsequent_event_flushes(
     clock = VirtualClock()
     transport = RecordingTransport(clock=clock)
     transport.reject_event_types = {"heartbeat"}
+    transport.reject_code = "event_payload_invalid"
     artifact_upload_started = threading.Event()
     allow_artifact_upload_finish = threading.Event()
 
@@ -1218,6 +1221,7 @@ def test_stop_background_loops_cancels_blocked_diagnostic_upload_without_lingeri
     clock = VirtualClock()
     transport = RecordingTransport(clock=clock)
     transport.reject_event_types = {"heartbeat"}
+    transport.reject_code = "event_payload_invalid"
     artifact_upload_entered = threading.Event()
     allow_artifact_return = threading.Event()
     active_artifact_workers = 0
@@ -1290,4 +1294,90 @@ def test_stop_background_loops_cancels_blocked_diagnostic_upload_without_lingeri
 
     leaked = asyncio.run(exercise())
     assert leaked == []
-    assert transport.recorded_artifact_timeouts[0] <= ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS
+    assert transport.recorded_artifact_timeouts[0] <= ob.LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS
+
+
+def test_slow_2_5s_ingest_completes_without_1_5s_timeout_retry_storm_and_skips_in_flight_tick(
+    tmp_path: Path,
+) -> None:
+    """MAJOR 2 regression: a 2.5 s slow platform ingest of 100 events gets a >=10 s HTTP
+    timeout floor, skips the 1.5 s tick while in flight, completes on attempt 1 with zero
+    retry storm, and advances the watermark cleanly."""
+    clock = VirtualClock()
+    transport = RecordingTransport(clock=clock)
+    first_request_entered = threading.Event()
+    release_first_request = threading.Event()
+    request_batches: list[list[int]] = []
+
+    def on_request(events: list[dict[str, Any]], timeout: float) -> None:
+        request_batches.append([event["sequence"] for event in events])
+        if len(request_batches) == 1:
+            assert timeout >= ob.LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS
+            first_request_entered.set()
+            assert release_first_request.wait(timeout=3.0)
+            clock.advance(max(0.0, 2.5 - clock.monotonic()))
+
+    transport.on_event_request = on_request
+    adapter = _build_adapter(
+        tmp_path,
+        transport,
+        clock=clock,
+        heartbeat_interval_seconds=None,
+        flush_interval_seconds=ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS,
+    )
+
+    async def exercise() -> list[asyncio.Task[Any]]:
+        loop = asyncio.get_running_loop()
+        clock.bind(loop)
+        notify = asyncio.Event()
+        transport.bind_notify(loop, notify)
+        adapter.start_background_loops()
+        await clock.wait_until_waiter_count(1)
+
+        # Spool 100 turns before the first periodic tick.
+        for idx in range(100):
+            await adapter.emit_event(
+                type_=ob.OutboundEventType.SCENARIO_TURN,
+                stage=HarnessStage.RUNNING,
+                payload=_sample_turn_payload("s1", turn=idx),
+                flush=False,
+            )
+
+        # First periodic tick at t=1.5 starts the 100-event HTTP POST.
+        await clock.step_to_next_deadline()
+        assert clock.monotonic() == pytest.approx(1.5)
+        await asyncio.to_thread(first_request_entered.wait, 2.0)
+
+        # Enqueue turn 100 while request #1 is in flight and advance past next 1.5 s tick (t=3.0).
+        await adapter.emit_event(
+            type_=ob.OutboundEventType.SCENARIO_TURN,
+            stage=HarnessStage.RUNNING,
+            payload=_sample_turn_payload("s1", turn=100),
+            flush=False,
+        )
+        await clock.step_to_next_deadline()
+        assert clock.monotonic() == pytest.approx(3.0)
+        # In-flight request was NOT abandoned or duplicated!
+        assert len(request_batches) == 1
+
+        # Complete request #1 cleanly -> watermark advances to 100, and skipped-tick wake
+        # immediately delivers turn 100 in request #2.
+        release_first_request.set()
+        await _wait_for_condition(lambda: len(transport.event_records) == 101, notify)
+        await adapter.stop_background_loops()
+        return [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith("alk-outbound-") and not task.done()
+        ]
+
+    leaked = asyncio.run(exercise())
+    assert leaked == []
+    assert len(request_batches) == 2
+    assert len(request_batches[0]) == 100
+    assert request_batches[1] == [101]
+    assert adapter._spool.watermark() == 101
+    assert all(
+        timeout >= ob.LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS
+        for timeout in transport.recorded_timeouts
+    )

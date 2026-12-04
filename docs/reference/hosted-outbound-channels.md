@@ -56,7 +56,7 @@ run visibility only.
 | `scenario_grading` | `{scenario_key}` | When a trial call ends and grading begins across voice, chat, and MCP paths | Immediate |
 | `provider_paused` | `{provider: str <= 64, status_code: 429\|503, retry_after_s: int 0..3600, queued: int >= 0}` | When Vapi or Retell returns a retryable `429`/`503` that pauses new call dispatch | Immediate |
 | `provider_resumed` | `{provider: str <= 64}` | When the provider cooldown expires and call dispatch resumes | Immediate |
-| `call_monitor` | `{scenario_key, provider: "vapi", listen_url: wss?://..., expires_at: RFC3339\|null}` | Right after `call_connected` when Vapi returns a live `listenUrl` (`monitorPlan.listenEnabled`) | Immediate |
+| `call_monitor` | Vapi: `{scenario_key, provider: "vapi", listen_url: wss?://..., expires_at: RFC3339\|null}`<br>LiveKit: `{scenario_key, provider: "livekit", room_name: str, livekit_url: wss?://..., expires_at: RFC3339\|null}` | Right after `call_connected` when Vapi returns a live `listenUrl` (hosted `CALL_MONITOR` active) or when a LiveKit voice simulation room is connected (universal live listen-in across voice providers) | Immediate |
 
 Secret redaction (`redact_outbound_text`) runs on `scenario_turn` free-text fields
 (`text`, `participant`, `tool_calls[].{id,name,args_preview,result_preview}`, and
@@ -94,11 +94,14 @@ stall, or block the run:
    accepts v1.3 events in a batch and lists unknown v1.4 events in `rejected[]` (e.g.,
    `code: "event_type_unknown"`), `EventsClient.flush()` removes the rejected sequences
    from the spool (`drop_many`) and advances the spool watermark through
-   `acked_through_sequence`. `OutboundAdapter` logs the rejection (`log` event + `log`-kind
-   diagnostic artifact) and continues the run without failing trials.
-2. **Whole-batch HTTP `400` or `422` rejection:** When an older platform or validator
-   rejects an entire batch with HTTP `400` or `422` because it contains one or more v1.4
-   events:
+   `acked_through_sequence`. For best-effort v1.4 types rejected as `event_type_unknown`,
+   `OutboundAdapter` logs once per unknown event type, skips uploading a `log`-kind
+   diagnostic artifact, and suppresses further emission of that type for the remainder of
+   the attempt so long runs stay quiet and bounded.
+2. **Whole-batch HTTP `400` or `422` rejection with explicit `event_type_unknown`:** When
+   an older platform or validator rejects an entire batch with HTTP `400` or `422`
+   carrying an explicit `event_type_unknown` error code or message (generic proxy
+   `400`/`422` errors never drop records):
    - `EventsClient.flush()` partitions the batch into `BEST_EFFORT_V14_EVENT_TYPES` and
      remaining (v1.3) records, physically removes only the v1.4 records from the spool,
      and immediately retries the remaining v1.3 records in the same flush call.
@@ -117,18 +120,29 @@ stall, or block the run:
    v1.3 events and receives HTTP `400`/`422`, those v1.3 records are preserved and the
    error is returned normally.
 
-## `call_monitor.listen_url` non-logging and ephemeral spool contract
+## `call_monitor` non-logging, LiveKit variant, and ephemeral spool contract
 
-`call_monitor.listen_url` is a live bearer capability WebSocket URL (`ws://` or `wss://`)
-for Vapi audio monitoring. ALK enforces the following handling rules inside the guest
-sandbox:
+`call_monitor` supports two provider shapes:
 
-- **Ephemeral in-memory spool only:** `OutboundSpool.append()` automatically routes
-  `call_monitor` records to `append_ephemeral()`, keeping the raw `listen_url` strictly in
-  process memory while allocating the next monotonic sequence number. The raw URL is never
-  written to `events.spool.jsonl` or any other file on disk. Ephemeral records are cleared
-  immediately upon watermark advance, `drop_many`, fencing (`clear_ephemeral`), or spool
-  `close()`.
+- **Vapi (`provider: "vapi"`):** carries `listen_url` (a live bearer capability
+  WebSocket URL `ws://` or `wss://`) and `expires_at` (`RFC3339|null`). `monitorPlan.listenEnabled`
+  is injected on Vapi calls only when the hosted `CALL_MONITOR` callback is active so
+  local/CLI runs do not alter assistant `monitorPlan` configuration.
+- **LiveKit (`provider: "livekit"`):** carries `room_name`, `livekit_url` (`ws://` or
+  `wss://`), and `expires_at` (`RFC3339|null`) for universal live listen-in across voice
+  providers hosted in a LiveKit room.
+
+ALK enforces the following handling rules inside the guest sandbox:
+
+- **Ephemeral in-memory payload with durable URL-free placeholder on disk:**
+  `OutboundSpool.append()` automatically routes `call_monitor` records to
+  `append_ephemeral()`, keeping the live `call_monitor` payload (`listen_url` /
+  `room_name` / `livekit_url`) strictly in process memory while writing a URL-free
+  durable `heartbeat` (`{active: [], queued: 0}`) placeholder at the same `(sequence,
+  event_id)` to `events.spool.jsonl`. Neither raw URLs nor room names ever touch disk,
+  yet the on-disk spool stays contiguous for offline replay, crash recovery, and trial
+  completion (`clear_ephemeral_for_scenario()` purges only the in-memory record so the
+  durable placeholder fills the sequence without leaving a hole).
 - **Validation and representation hygiene:** `CallMonitorPayload` declares
   `listen_url` with `repr=False` and `hide_input_in_errors=True`, and `HostedEventDraft`
   uses `_redact_validation_error` for `call_monitor` validation failures so malformed

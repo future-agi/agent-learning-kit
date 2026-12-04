@@ -2777,3 +2777,47 @@ def test_retell_connector_notifies_throttle_before_disconnect_and_deduplicates(
             PROVIDER_THROTTLED.reset(token)
 
     asyncio.run(check_retell_early_notify())
+
+
+def test_chat_worker_provider_throttle_server_hands_off_non_blocking() -> None:
+    """Minor 4 regression: _provider_throttle_server returns immediately without blocking an
+    executor thread while awaiting on_throttled."""
+    import time
+
+    from fi.alk.harness.chat_worker import _provider_throttle_server
+
+    async def exercise() -> tuple[float, list[tuple[str, int, int]]]:
+        loop = asyncio.get_running_loop()
+        gate = asyncio.Event()
+        delivered = asyncio.Event()
+        seen: list[tuple[str, int, int]] = []
+
+        async def slow_on_throttled(provider: str, status_code: int, retry_after_s: int) -> None:
+            await gate.wait()
+            seen.append((provider, status_code, retry_after_s))
+            delivered.set()
+
+        serve = _provider_throttle_server(slow_on_throttled, loop)
+        assert serve is not None
+
+        t0 = time.monotonic()
+        reply = await asyncio.to_thread(
+            serve,
+            {
+                "op": "provider_throttled",
+                "provider": "Retell",
+                "status_code": 429,
+                "retry_after_s": 12,
+            },
+        )
+        elapsed = time.monotonic() - t0
+        assert reply == {}
+        assert seen == []
+
+        gate.set()
+        await asyncio.wait_for(delivered.wait(), timeout=2.0)
+        return elapsed, seen
+
+    elapsed, seen = asyncio.run(exercise())
+    assert elapsed < 0.25
+    assert seen == [("retell", 429, 12)]

@@ -54,6 +54,11 @@ _MAX_DB_ROWS_PER_POLL = 200
 _MAX_SEEN_IDS = 4096
 _MAX_CONSECUTIVE_DB_ERRORS = 3
 _MAX_EXPLICIT_GAP_CLAUSES = 32
+_MAX_PENDING_DB_GAPS = 256
+_MAX_SEEN_DB_ROW_IDS = 4096
+_DB_KEEPALIVES_IDLE_SECONDS = 15
+_DB_KEEPALIVES_INTERVAL_SECONDS = 5
+_DB_KEEPALIVES_COUNT = 3
 _SYNTHETIC_CALL_ID_RE = re.compile(r"^(?:call-\d+-\d+|tool-\d+|trace-\d+|db-seq-\d+)$")
 _DB_CONNECT_TIMEOUT_SECONDS = 1
 _DB_STATEMENT_TIMEOUT_MS = 500
@@ -558,12 +563,14 @@ class DbToolTraceTailer:
         self._last_id = max(0, int(start_after_id))
         self._min_at = _finite_float(min_at)
         self._connection: Any = None
+        self._closed = False
         self._consecutive_errors = 0
         self._disabled = False
         self._seq = 0
         self._seen_status: dict[str, ScenarioTurnToolCallStatus] = {}
         self._pending_ranges: list[tuple[int, int]] = []
         self._seen_row_ids: set[int] = set()
+        self._gap_cap_logged = False
 
     @property
     def configured(self) -> bool:
@@ -579,6 +586,30 @@ class DbToolTraceTailer:
                 row_id for row_id in self._seen_row_ids if row_id > active_floor
             }
 
+    def _enforce_gap_caps(self) -> None:
+        capped = False
+        if len(self._pending_ranges) > _MAX_PENDING_DB_GAPS:
+            self._pending_ranges = self._pending_ranges[-_MAX_PENDING_DB_GAPS:]
+            self._prune_seen_row_ids()
+            capped = True
+        if len(self._seen_row_ids) > _MAX_SEEN_DB_ROW_IDS:
+            capped = True
+            while len(self._seen_row_ids) > _MAX_SEEN_DB_ROW_IDS and self._pending_ranges:
+                self._pending_ranges.pop(0)
+                self._prune_seen_row_ids()
+            if len(self._seen_row_ids) > _MAX_SEEN_DB_ROW_IDS:
+                self._pending_ranges.clear()
+                self._seen_row_ids.clear()
+        if capped and not self._gap_cap_logged:
+            self._gap_cap_logged = True
+            logger.warning(
+                "db_tool_trace_gap_cap_reached max_gaps=%d max_seen_ids=%d pending_gaps=%d seen_ids=%d",
+                _MAX_PENDING_DB_GAPS,
+                _MAX_SEEN_DB_ROW_IDS,
+                len(self._pending_ranges),
+                len(self._seen_row_ids),
+            )
+
     def _record_observed_row_id(self, row_id: int) -> bool:
         """Mark `row_id` as observed, updating sorted open gap intervals. Returns False if already seen."""
         if row_id in self._seen_row_ids:
@@ -589,6 +620,7 @@ class DbToolTraceTailer:
             self._last_id = row_id
             if self._pending_ranges:
                 self._seen_row_ids.add(row_id)
+                self._enforce_gap_caps()
             return True
 
         # Row ID is <= high-water mark: accept only if it fills an open gap interval.
@@ -608,9 +640,14 @@ class DbToolTraceTailer:
         self._pending_ranges = updated_ranges
         if self._pending_ranges:
             self._seen_row_ids.add(row_id)
+            self._enforce_gap_caps()
+        else:
+            self._seen_row_ids.clear()
         return True
 
     def _connect(self) -> Any:
+        if self._closed:
+            return None
         if self._connection is not None:
             return self._connection
         import psycopg
@@ -618,16 +655,29 @@ class DbToolTraceTailer:
         options = (
             f"-c default_transaction_read_only=on -c statement_timeout={_DB_STATEMENT_TIMEOUT_MS}"
         )
-        self._connection = psycopg.connect(
+        connection = psycopg.connect(
             self._dsn,
             autocommit=True,
             connect_timeout=_DB_CONNECT_TIMEOUT_SECONDS,
+            keepalives=1,
+            keepalives_idle=_DB_KEEPALIVES_IDLE_SECONDS,
+            keepalives_interval=_DB_KEEPALIVES_INTERVAL_SECONDS,
+            keepalives_count=_DB_KEEPALIVES_COUNT,
             options=pinned_options(options),
         )
+        if self._closed:
+            with contextlib.suppress(Exception):
+                connection.close()
+            return None
+        self._connection = connection
         return self._connection
 
     def _fetch_rows_from_db(self) -> list[dict[str, Any]]:
+        if self._closed:
+            return []
         connection = self._connect()
+        if connection is None:
+            return []
         fetched: list[dict[str, Any]] = []
         if self._pending_ranges:
             if len(self._pending_ranges) <= _MAX_EXPLICIT_GAP_CLAUSES:
@@ -699,11 +749,25 @@ class DbToolTraceTailer:
             fetched.extend(self._row_reader(self._last_id))
         return fetched
 
-    def close(self) -> None:
-        if self._connection is not None:
+    def mark_closed(self) -> None:
+        self._closed = True
+        connection = self._connection
+        if connection is not None:
+            cancel = getattr(connection, "cancel", None)
+            if callable(cancel):
+                with contextlib.suppress(Exception):
+                    cancel()
+
+    def _close_connection(self) -> None:
+        connection = self._connection
+        self._connection = None
+        if connection is not None:
             with contextlib.suppress(Exception):
-                self._connection.close()
-            self._connection = None
+                connection.close()
+
+    def close(self) -> None:
+        self._closed = True
+        self._close_connection()
 
     def _convert_row(self, row: Mapping[str, Any]) -> LiveTraceEvent | None:
         if (row.get("actor_id") or AGENT) != AGENT or not is_attempt(row):
@@ -792,7 +856,7 @@ class DbToolTraceTailer:
         )
 
     def poll(self) -> list[LiveTraceEvent]:
-        if self._disabled or not self.configured:
+        if self._closed or self._disabled or not self.configured:
             return []
         try:
             rows = (
@@ -802,7 +866,7 @@ class DbToolTraceTailer:
             )
             self._consecutive_errors = 0
         except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never log DSN
-            self.close()
+            self._close_connection()
             self._consecutive_errors += 1
             if self._consecutive_errors >= _MAX_CONSECUTIVE_DB_ERRORS:
                 self._disabled = True
@@ -851,6 +915,7 @@ class CompositeToolTraceTailer:
         self._file_lock = threading.Lock()
         self._db_lock = threading.Lock()
         self._dedup_lock = threading.Lock()
+        self._closed = False
         self._seen_explicit_status: dict[str, ScenarioTurnToolCallStatus] = {}
         self._seen_explicit_sources: dict[str, set[TraceSource]] = {}
         self._unmatched_unidentified: dict[
@@ -915,33 +980,58 @@ class CompositeToolTraceTailer:
         return self._db_tailer is not None and self._db_tailer.configured
 
     def poll_file(self) -> list[LiveTraceEvent]:
-        if self._file_tailer is None:
+        if self._closed or self._file_tailer is None:
             return []
         with self._file_lock:
+            if self._closed:
+                return []
             raw_events = self._file_tailer.poll()
         with self._dedup_lock:
             return self._deduplicate(raw_events)
 
     def poll_db(self) -> list[LiveTraceEvent]:
-        if self._db_tailer is None:
+        if self._closed or self._db_tailer is None:
             return []
         with self._db_lock:
-            raw_events = self._db_tailer.poll()
+            if self._closed:
+                self._db_tailer.close()
+                return []
+            try:
+                raw_events = self._db_tailer.poll()
+            finally:
+                if self._closed:
+                    self._db_tailer.close()
+            if self._closed:
+                return []
         with self._dedup_lock:
             return self._deduplicate(raw_events)
 
     def poll(self) -> list[LiveTraceEvent]:
+        if self._closed:
+            return []
         combined: list[LiveTraceEvent] = []
         if self._file_tailer is not None:
             with self._file_lock:
-                file_events = self._file_tailer.poll()
-            with self._dedup_lock:
-                combined.extend(self._deduplicate(file_events))
-        if self._db_tailer is not None:
+                file_events = [] if self._closed else self._file_tailer.poll()
+            if file_events:
+                with self._dedup_lock:
+                    combined.extend(self._deduplicate(file_events))
+        if not self._closed and self._db_tailer is not None:
             with self._db_lock:
-                db_events = self._db_tailer.poll()
-            with self._dedup_lock:
-                combined.extend(self._deduplicate(db_events))
+                if self._closed:
+                    self._db_tailer.close()
+                    db_events = []
+                else:
+                    try:
+                        db_events = self._db_tailer.poll()
+                    finally:
+                        if self._closed:
+                            self._db_tailer.close()
+                    if self._closed:
+                        db_events = []
+            if db_events:
+                with self._dedup_lock:
+                    combined.extend(self._deduplicate(db_events))
         return combined
 
     def _consume_cross_source_unidentified(
@@ -1122,9 +1212,18 @@ class CompositeToolTraceTailer:
         return accepted
 
     def close(self) -> None:
-        if self._db_tailer is not None:
-            with self._db_lock:
+        self._closed = True
+        if self._db_tailer is None:
+            return
+        self._db_tailer.mark_closed()
+        if self._db_lock.acquire(blocking=False):
+            try:
                 self._db_tailer.close()
+            finally:
+                self._db_lock.release()
+
+    async def aclose(self) -> None:
+        self.close()
 
 
 def group_trace_events_for_turns(

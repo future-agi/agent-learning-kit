@@ -559,17 +559,10 @@ def test_per_event_200_rejection_of_all_six_v14_types_advances_watermark_and_san
         )
         assert not any(event_type in V14_TYPE_VALUES for event_type in accepted_types)
 
-        assert len(uploaded_artifacts) == len(ALL_V14_EVENT_TYPES)
-        monitor_artifacts = [
-            json.loads(body.decode("utf-8"))
-            for kind, body in uploaded_artifacts
-            if kind == ob.ArtifactKind.LOG.value
-            and json.loads(body.decode("utf-8")).get("type")
-            == ob.OutboundEventType.CALL_MONITOR.value
-        ]
-        assert len(monitor_artifacts) == 1
-        assert monitor_artifacts[0]["payload"]["redacted"] is True
-        assert "listen_url" not in monitor_artifacts[0]["payload"]
+        # Best-effort v1.4 event_type_unknown logs once per type, skips LOG artifacts,
+        # and suppresses further emission of each rejected v1.4 type for the attempt.
+        assert uploaded_artifacts == []
+        assert adapter._suppressed_v14_event_types == V14_TYPE_VALUES
 
         _assert_listen_url_absent_from_text(
             json.dumps(accepted_events), "accepted_events"
@@ -1070,23 +1063,10 @@ def test_run_job_end_to_end_succeeds_when_older_platform_rejects_all_six_v14_eve
         assert harness.transport.receipts[("job-1", "s2")]["status"] == "passed"
         assert len(harness.transport.manifests) >= 1
 
-        redacted_monitor_artifacts = []
         for artifact_bytes in harness.transport.artifacts.values():
             _assert_listen_url_absent_from_text(
                 artifact_bytes.decode("utf-8", errors="replace"), "uploaded_artifact"
             )
-            try:
-                decoded = json.loads(artifact_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                continue
-            if (
-                isinstance(decoded, dict)
-                and decoded.get("type") == ob.OutboundEventType.CALL_MONITOR.value
-            ):
-                redacted_monitor_artifacts.append(decoded)
-        assert len(redacted_monitor_artifacts) == 1
-        assert redacted_monitor_artifacts[0]["payload"]["redacted"] is True
-        assert "listen_url" not in redacted_monitor_artifacts[0]["payload"]
 
         _assert_listen_url_absent_from_text(
             json.dumps(harness.transport.event_records), "delivered_events"
@@ -1519,7 +1499,9 @@ def test_events_client_scrubs_listen_url_from_fenced_and_channel_failed_exceptio
         _assert_listen_url_absent_from_disk(tmp_path)
 
         if expected_exception_type is ob.HostedFencedError:
-            assert spool.pending_since_watermark() == []
+            assert spool._ephemeral_records == {}
+            remaining = [rec.decode() for rec in spool.pending_since_watermark()]
+            assert [rec["type"] for rec in remaining] == ["heartbeat"]
 
         with pytest.raises(expected_exception_type) as latched_info:
             client.flush()
@@ -1625,7 +1607,9 @@ def test_outbound_adapter_scrubs_listen_url_from_latched_fenced_and_channel_fail
         if expect_fenced:
             latched_exc = adapter._fenced_error
             assert isinstance(latched_exc, ob.HostedFencedError)
-            assert spool.pending_since_watermark() == []
+            assert spool._ephemeral_records == {}
+            remaining = [rec.decode() for rec in spool.pending_since_watermark()]
+            assert [rec["type"] for rec in remaining] == ["heartbeat"]
         else:
             latched_exc = adapter._channel_failed_error
             assert isinstance(latched_exc, ob.HostedChannelFailedError)
@@ -1638,5 +1622,179 @@ def test_outbound_adapter_scrubs_listen_url_from_latched_fenced_and_channel_fail
         _assert_listen_url_absent_from_text(str(latched_exc), "str(latched_exc)")
         _assert_listen_url_absent_from_text(caplog.text, "caplog")
         _assert_listen_url_absent_from_disk(tmp_path)
+    finally:
+        spool.close()
+
+
+def test_pre_g2_event_type_unknown_logs_once_per_type_skips_log_artifact_and_suppresses_type(
+    tmp_path: Path,
+) -> None:
+    """Minor 1 regression: against a pre-G2 platform returning event_type_unknown on best-effort
+    v1.4 types, OutboundAdapter logs once per type, uploads 0 LOG artifacts, and suppresses
+    subsequent emissions of those types for the attempt."""
+    accepted: list[dict[str, Any]] = []
+    uploaded_artifacts: list[tuple[str, bytes]] = []
+    seen_event_types_sent: list[str] = []
+
+    class _PreG2Transport:
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json_body: dict[str, Any] | None = None,
+            data: bytes | Any | None = None,
+            timeout: float = 30.0,
+        ) -> ob.TransportResponse:
+            del json_body, timeout
+            if method == "POST" and url.endswith("/events/"):
+                events = _decode_event_batch(data)
+                rejected: list[dict[str, Any]] = []
+                for event in events:
+                    seen_event_types_sent.append(event["type"])
+                    if event["type"] in V14_TYPE_VALUES:
+                        rejected.append(
+                            {
+                                "event_id": event["event_id"],
+                                "sequence": event["sequence"],
+                                "code": "event_type_unknown",
+                                "message": f"unknown event type: {event['type']}",
+                            }
+                        )
+                    else:
+                        accepted.append(event)
+                max_seq = max((event["sequence"] for event in events), default=0)
+                return ob.TransportResponse(
+                    200,
+                    {"acked_through_sequence": max_seq, "rejected": rejected},
+                    {},
+                )
+            if method == "PUT" and "/artifacts/" in url:
+                uploaded_artifacts.append((headers.get("X-Artifact-Kind", ""), bytes(data or b"")))
+                return ob.TransportResponse(201, {}, {})
+            return ob.TransportResponse(200, {}, {})
+
+    capabilities = entrypoint_tests._capabilities()
+    spool = ob.OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+    transport = _PreG2Transport()
+    channel_state = ob.ChannelState()
+    adapter = he.OutboundAdapter(
+        capabilities=capabilities,
+        events_spool=spool,
+        events_client=ob.EventsClient(
+            capabilities, spool, transport, retry_policy=ob.RetryPolicy(max_attempts=1), sleep=lambda _: None, channel_state=channel_state
+        ),
+        results_client=ob.ResultsClient(
+            capabilities, transport, retry_policy=ob.RetryPolicy(max_attempts=1), sleep=lambda _: None, channel_state=channel_state
+        ),
+        artifacts_client=ob.ArtifactsClient(
+            capabilities, transport, retry_policy=ob.RetryPolicy(max_attempts=1), sleep=lambda _: None, channel_state=channel_state
+        ),
+        channel_state=channel_state,
+        clock=lambda: FIXED_EMITTED_AT,
+    )
+
+    async def exercise() -> None:
+        # First batch: 3 heartbeats + 3 scenario_turns rejected as event_type_unknown.
+        for idx in range(3):
+            await adapter.emit_event(
+                type_=ob.OutboundEventType.HEARTBEAT,
+                stage=HarnessStage.RUNNING,
+                payload={"active": [], "queued": idx},
+                flush=False,
+            )
+            await adapter.emit_event(
+                type_=ob.OutboundEventType.SCENARIO_TURN,
+                stage=HarnessStage.RUNNING,
+                payload=_v14_payload_for(ob.OutboundEventType.SCENARIO_TURN),
+                flush=False,
+            )
+        await adapter.aflush_events()
+        # Subsequent emissions of heartbeat & scenario_turn are suppressed without allocating sequences.
+        seq_before = spool.next_sequence
+        for idx in range(5):
+            assert (
+                await adapter._aemit_event(
+                    stage=HarnessStage.RUNNING,
+                    type_=ob.OutboundEventType.HEARTBEAT,
+                    payload={"active": [], "queued": idx},
+                )
+                is None
+            )
+            assert (
+                await adapter._aemit_event(
+                    stage=HarnessStage.RUNNING,
+                    type_=ob.OutboundEventType.SCENARIO_TURN,
+                    payload=_v14_payload_for(ob.OutboundEventType.SCENARIO_TURN),
+                )
+                is None
+            )
+        assert spool.next_sequence == seq_before
+        await adapter.aflush_events()
+
+    try:
+        asyncio.run(exercise())
+        assert uploaded_artifacts == []
+        log_events = [e for e in accepted if e["type"] == "log"]
+        # Exactly 1 log per unknown type (1 for heartbeat, 1 for scenario_turn).
+        assert len(log_events) == 2
+        assert ob.OutboundEventType.HEARTBEAT.value in adapter._suppressed_v14_event_types
+        assert ob.OutboundEventType.SCENARIO_TURN.value in adapter._suppressed_v14_event_types
+    finally:
+        spool.close()
+
+
+@pytest.mark.parametrize("status_code", [400, 422])
+def test_proxy_generic_400_or_422_never_drops_v14_events(
+    tmp_path: Path, status_code: int
+) -> None:
+    """Minor 2 regression: a generic proxy HTTP 400/422 (without explicit event_type_unknown)
+    must NEVER silently drop v1.4 records or create sequence holes."""
+
+    class _Proxy4xxTransport:
+        def request(self, *args: Any, **kwargs: Any) -> ob.TransportResponse:
+            del args, kwargs
+            return ob.TransportResponse(
+                status_code,
+                {"error": "bad_request", "message": "upstream proxy rejected body", "retryable": False},
+                {},
+            )
+
+    capabilities = entrypoint_tests._capabilities()
+    builder = capabilities.event_builder()
+    spool = ob.OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+    try:
+        spool.append(
+            builder(
+                event_id="ev_proxy_1",
+                emitted_at=FIXED_EMITTED_AT,
+                stage=HarnessStage.RUNNING,
+                type=ob.OutboundEventType.HEARTBEAT,
+                payload={"active": [], "queued": 0},
+            )
+        )
+        spool.append(
+            builder(
+                event_id="ev_proxy_2",
+                emitted_at=FIXED_EMITTED_AT,
+                stage=HarnessStage.RUNNING,
+                type=ob.OutboundEventType.SCENARIO_TURN,
+                payload=_v14_payload_for(ob.OutboundEventType.SCENARIO_TURN),
+            )
+        )
+        client = ob.EventsClient(
+            capabilities,
+            spool,
+            _Proxy4xxTransport(),
+            retry_policy=ob.RetryPolicy(max_attempts=1),
+            sleep=lambda _: None,
+        )
+        result = client.flush()
+        assert result.error is not None
+        assert result.error.status_code == status_code
+        assert result.dropped_records == []
+        assert [rec.sequence for rec in spool.pending_since_watermark()] == [1, 2]
+        assert spool.watermark() == 0
     finally:
         spool.close()

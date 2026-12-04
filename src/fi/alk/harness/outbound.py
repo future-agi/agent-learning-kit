@@ -92,6 +92,7 @@ EVENTS_MAX_BATCH = 100
 EVENT_PAYLOAD_MAX_BYTES = 32 * 1024
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 5.0
 DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS = 1.5
+LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS = 10.0
 HEARTBEAT_MAX_ACTIVE_ITEMS = 5000
 SCENARIO_TURN_TEXT_MAX_CHARS = 4000
 SCENARIO_TURN_PARTICIPANT_MAX_CHARS = 120
@@ -2049,12 +2050,19 @@ class OutboundSpool:
             )
 
     def clear_ephemeral(self) -> None:
-        """Drop all in-memory-only ephemeral records (e.g. on fencing)."""
+        """Purge all in-memory capability-bearing records (e.g. on fencing).
+
+        Durable URL-free placeholders on disk remain contiguous so sequence numbers are never lost.
+        """
         with self._lock:
             self._ephemeral_records.clear()
 
     def clear_ephemeral_for_scenario(self, scenario_key: str) -> int:
-        """Drop any still-buffered ephemeral records belonging to one completed trial."""
+        """Purge buffered capability-bearing ephemeral records for one completed trial.
+
+        The durable URL-free `heartbeat` placeholder already written at each allocated sequence
+        remains on disk so `acked_through_sequence` never stalls on a sequence hole.
+        """
         if not scenario_key:
             return 0
         with self._lock:
@@ -2074,12 +2082,37 @@ class OutboundSpool:
                 del self._ephemeral_records[sequence]
             return len(matching_sequences)
 
-    def append_ephemeral(self, record: dict[str, Any]) -> SpooledRecord:
-        """Assign the next monotonic sequence and queue the record strictly in memory.
+    @staticmethod
+    def _build_ephemeral_placeholder(
+        record: Mapping[str, Any], sequence: int
+    ) -> dict[str, Any]:
+        placeholder_payload: dict[str, Any] = {"active": [], "queued": 0}
+        placeholder: dict[str, Any] = {}
+        for key in (
+            "schema_version",
+            "job_id",
+            "attempt_id",
+            "attempt_number",
+            "event_id",
+            "emitted_at",
+            "stage",
+        ):
+            if key in record:
+                placeholder[key] = record[key]
+        placeholder["type"] = OutboundEventType.HEARTBEAT.value
+        placeholder["payload"] = placeholder_payload
+        placeholder["digest"] = whole_object_digest(placeholder_payload)
+        placeholder["sequence"] = sequence
+        return placeholder
 
-        Used for capability-bearing events (such as `call_monitor`) whose raw URL must
-        never touch the durable on-disk spool, while preserving contiguous wire ordering
-        relative to durable events.
+    def append_ephemeral(self, record: dict[str, Any]) -> SpooledRecord:
+        """Assign the next monotonic sequence, keep the live capability record strictly in memory,
+        and write a URL-free durable `heartbeat` placeholder at the same sequence on disk.
+
+        Because the on-disk spool stays 100% contiguous without ever persisting `listen_url`,
+        `room_name`, or `livekit_url`, clearing an un-acked ephemeral record on trial completion,
+        crash-restarting, or replaying `events.spool.jsonl` in offline delivery never leaves a
+        sequence hole.
         """
         if not self._sequenced:
             raise OutboundSpoolError("outbound_spool_unsequenced", self._name)
@@ -2094,6 +2127,28 @@ class OutboundSpool:
                     "outbound_spool_record_unframable",
                     f"{self._name}: record contains a raw newline",
                 )
+            placeholder = self._build_ephemeral_placeholder(record, assigned)
+            placeholder_body = canonical_bytes(placeholder)
+            if b"\n" in placeholder_body:
+                raise OutboundSpoolError(
+                    "outbound_spool_record_unframable",
+                    f"{self._name}: placeholder record contains a raw newline",
+                )
+            existed_before = self._path.exists()
+            size_before = self._path.stat().st_size if existed_before else 0
+            try:
+                with self._path.open("ab") as stream:
+                    stream.write(placeholder_body)
+                    stream.write(b"\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if not existed_before or not self._dir_synced:
+                    self._fsync_dir()
+                    self._dir_synced = True
+            except BaseException:
+                self._rollback_partial_append(size_before)
+                raise
+            self._offset_by_sequence[assigned] = size_before
             spooled = SpooledRecord(sequence=assigned, body=body)
             self._ephemeral_records[assigned] = spooled
             self._next_sequence = assigned + 1
@@ -2311,7 +2366,24 @@ class OutboundSpool:
                         ]
         if not ephemeral:
             return disk_records
-        merged = [*disk_records, *ephemeral]
+        ephemeral_by_seq = {
+            record.sequence: record
+            for record in ephemeral
+            if record.sequence is not None
+        }
+        merged: list[SpooledRecord] = []
+        seen_sequences: set[int] = set()
+        for record in disk_records:
+            if record.sequence is not None and record.sequence in ephemeral_by_seq:
+                merged.append(ephemeral_by_seq[record.sequence])
+                seen_sequences.add(record.sequence)
+            else:
+                merged.append(record)
+                if record.sequence is not None:
+                    seen_sequences.add(record.sequence)
+        for record in ephemeral:
+            if record.sequence is None or record.sequence not in seen_sequences:
+                merged.append(record)
         merged.sort(key=lambda record: record.sequence or 0)
         return merged
 
@@ -2436,19 +2508,13 @@ class OutboundSpool:
             return
         with self._lock:
             self._require_writable()
-            removed_ephemeral = {
-                seq
-                for seq in sequence_set
-                if self._ephemeral_records.pop(seq, None) is not None
-            }
-            disk_sequences = sequence_set - removed_ephemeral
-            if not disk_sequences:
-                return
+            for seq in sequence_set:
+                self._ephemeral_records.pop(seq, None)
         self._rewrite_retaining(
             lambda decoded: (
                 not (
                     isinstance(decoded, dict)
-                    and decoded.get("sequence") in disk_sequences
+                    and decoded.get("sequence") in sequence_set
                 )
             )
         )
@@ -3138,7 +3204,22 @@ class EventsClient:
             total_bytes += len(record.body)
         return limited
 
-    def flush(self, *, deadline: float | None = None) -> EventsFlushResult:
+    @staticmethod
+    def _is_event_type_unknown_error(error: ChannelError) -> bool:
+        code = (error.code or "").strip().lower()
+        message = (error.message or "").strip().lower()
+        return (
+            code == "event_type_unknown"
+            or code.startswith(("event_type_unknown:", "event_type_unknown ", "event_type_unknown("))
+            or "event_type_unknown" in message
+        )
+
+    def flush(
+        self,
+        *,
+        deadline: float | None = None,
+        request_timeout_floor: float | None = None,
+    ) -> EventsFlushResult:
         self._channel_state.check()
         batch = self._cap_batch(self._spool.pending_since_watermark())
         if not batch:
@@ -3168,7 +3249,10 @@ class EventsClient:
                 }
                 if deadline is not None:
                     remaining = deadline - self._now()
-                    request_kwargs["timeout"] = min(30.0, max(0.001, remaining))
+                    timeout = max(0.001, remaining)
+                    if request_timeout_floor is not None:
+                        timeout = max(timeout, request_timeout_floor)
+                    request_kwargs["timeout"] = min(30.0, timeout)
                 return self._transport.request(
                     "POST",
                     self._capabilities.endpoints.events,
@@ -3216,6 +3300,7 @@ class EventsClient:
                 error is not None
                 and error.outcome is ChannelOutcome.PERMANENT_ITEM
                 and error.status_code in (400, 422)
+                and self._is_event_type_unknown_error(error)
             ):
                 v14_records: list[SpooledRecord] = []
                 remaining_records: list[SpooledRecord] = []
@@ -4335,6 +4420,7 @@ __all__ = [
     "CAPABILITIES_PATH",
     "CAPABILITIES_SCHEMA_VERSION",
     "DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS",
+    "LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS",
     "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
     "EVENTS_MAX_BATCH",
     "EVENTS_MAX_BATCH_BYTES",

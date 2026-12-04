@@ -26,6 +26,7 @@ from fi.simulate.realtime.events import RealtimeEvent
 from fi.simulate.realtime.media import AudioFrame
 from fi.simulate.runtime.capabilities import EndpointCapabilities
 from fi.simulate.runtime.failures import (
+    CALL_MONITOR,
     notify_provider_throttle,
     parse_retry_after_seconds,
     resolve_provider_retry_after_seconds,
@@ -191,6 +192,12 @@ class VapiCallOriginator:
         )
         await _raise_vapi_status(phone_response)
         self._creation_attempted = True
+        monitor_plan: dict[str, Any] = {
+            "controlEnabled": True,
+            "controlAuthenticationEnabled": bool(self._public_api_key),
+        }
+        if CALL_MONITOR.get() is not None:
+            monitor_plan["listenEnabled"] = True
         response = await self._client.post(
             "/call",
             headers=self._headers,
@@ -200,11 +207,7 @@ class VapiCallOriginator:
                 "customer": {"number": self._destination},
                 "name": self._call_marker,
                 "assistantOverrides": {
-                    "monitorPlan": {
-                        "listenEnabled": True,
-                        "controlEnabled": True,
-                        "controlAuthenticationEnabled": bool(self._public_api_key),
-                    }
+                    "monitorPlan": monitor_plan,
                 },
             },
             follow_redirects=False,

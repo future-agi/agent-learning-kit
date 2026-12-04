@@ -1241,7 +1241,7 @@ def test_batch_4xx_on_scenario_grading_preserves_grading_receipt_and_terminal_de
         and "event_type_unknown" in record["payload"]["message"]
         for record in transport.event_records
     )
-    assert any(
+    assert not any(
         b'"type":"scenario_grading"' in payload
         for payload in transport.artifacts.values()
     )
@@ -1432,11 +1432,12 @@ def test_batch_422_with_unrelated_failing_event_preserves_other_event_and_return
 
     result = client.flush()
 
-    assert requests_seen == [[1, 2], [1]]
+    # Non-event_type_unknown 422 (e.g. validation_error / proxy 422) must NOT drop v1.4 records.
+    assert requests_seen == [[1, 2]]
     assert result.error is not None
     assert result.error.status_code == 422
-    assert [record.sequence for record in result.dropped_records] == [2]
-    assert [record.sequence for record in spool.pending_since_watermark()] == [1]
+    assert result.dropped_records == []
+    assert [record.sequence for record in spool.pending_since_watermark()] == [1, 2]
     assert spool.watermark() == 0
 
 

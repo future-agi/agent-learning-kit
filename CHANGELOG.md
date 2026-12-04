@@ -6,14 +6,19 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 - Hosted outbound event reporting now implements vocabulary v1.4 (up from v1.3), adding six best-effort live-view
   event types (`heartbeat`, `scenario_turn`, `scenario_grading`, `provider_paused`, `provider_resumed`, and
-  `call_monitor`), decoupled 5 s heartbeats and <= 2 s periodic event flushes, and `call_connected` emission across
-  `phone` and `livekit` call paths in addition to Vapi and Retell web calls. Provider `429`/`503` throttling now
-  honours `Retry-After` by pausing queued calls and records unrecoverable throttling under the new unbilled
-  `provider_rate_limited` failure code (`connectivity` domain). Against older (v1.3 / pre-G2) platforms that reject
-  unknown v1.4 events via HTTP `400`/`422` or per-event HTTP `200` rejections, `EventsClient` drops only the
-  unsupported v1.4 records and advances spool watermarks cleanly so v1.3 events, terminal delivery, and result
-  receipts complete normally. `call_monitor.listen_url` capability URLs stay strictly in the in-memory ephemeral
-  spool (never written to disk) and are stripped from logs and rejected-event diagnostic artifacts (see
+  `call_monitor`), decoupled 5 s heartbeats and <= 2 s periodic event flushes (with a 10 s live HTTP request
+  timeout floor and single-in-flight tick skipping), and `call_connected` emission across `phone` and `livekit`
+  call paths in addition to Vapi and Retell web calls. `call_monitor` supports both Vapi (`provider="vapi"`,
+  `listen_url`, injecting `monitorPlan.listenEnabled` only when the hosted `CALL_MONITOR` callback is active) and
+  universal LiveKit room listen-in (`provider="livekit"`, `room_name`, `livekit_url`). Provider `429`/`503`
+  throttling now honours `Retry-After` by pausing queued calls and records unrecoverable throttling under the new
+  unbilled `provider_rate_limited` failure code (`connectivity` domain). Against older (v1.3 / pre-G2) platforms
+  that reject unknown v1.4 events via explicit `event_type_unknown` responses, `EventsClient` drops only the
+  unsupported v1.4 records, `OutboundAdapter` logs once per unknown type without uploading `log` artifacts and
+  suppresses further emission of that type for the attempt, and v1.3 events, terminal delivery, and result receipts
+  complete normally. Live `call_monitor` payloads stay strictly in memory while writing URL-free durable
+  `heartbeat` placeholders to `events.spool.jsonl` so offline replay and trial completion never create sequence
+  holes, and capability URLs are stripped from logs and rejected-event diagnostic artifacts (see
   `docs/reference/hosted-outbound-channels.md`).
 - RL training sessions: each published tool's listing carries its arguments' schema (types,
   descriptions, which are required, and the fields of an object argument); a call with a missing or
