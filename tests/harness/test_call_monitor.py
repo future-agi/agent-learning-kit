@@ -907,3 +907,145 @@ def test_call_monitor_flushes_immediately_behind_over_100_event_backlog(
     assert SECRET_LISTEN_URL not in spool_file.read_text(encoding="utf-8")
     assert SECRET_LISTEN_URL not in caplog.text
     spool.close()
+
+
+def test_http_422_batch_rejection_of_call_monitor_never_strands_terminal_or_leaks_url(
+    tmp_path: Path, caplog
+) -> None:
+    class _Legacy422Transport:
+        def __init__(self) -> None:
+            self.event_batches: list[list[dict]] = []
+            self.artifact_uploads: list[tuple[str, bytes]] = []
+
+        def request(self, method: str, url: str, *, headers: dict, data: bytes | None = None, **_kwargs):
+            if method == "POST" and url.endswith("/events/"):
+                parsed = json.loads((data or b"{}").decode("utf-8"))
+                events = parsed.get("events", [])
+                self.event_batches.append(events)
+                if any(event["type"] == "call_monitor" for event in events):
+                    return TransportResponse(
+                        status_code=422,
+                        headers={},
+                        body={
+                            "error": "event_type_unknown",
+                            "message": f"unsupported call_monitor for {SECRET_LISTEN_URL}",
+                            "retryable": False,
+                        },
+                    )
+                max_seq = max(event["sequence"] for event in events)
+                return TransportResponse(
+                    status_code=200,
+                    headers={},
+                    body={"acked_through_sequence": max_seq, "rejected": []},
+                )
+            if method == "PUT" and "/artifacts/" in url:
+                self.artifact_uploads.append((headers.get("X-Artifact-Kind", ""), data or b""))
+                return TransportResponse(status_code=201, headers={}, body={})
+            return TransportResponse(status_code=200, headers={}, body={})
+
+    transport = _Legacy422Transport()
+    adapter, spool = _make_adapter(tmp_path, transport)
+
+    async def run() -> None:
+        await adapter.call_connected(scenario_key="s1", provider_call_id="vapi-call-1")
+        await adapter.call_monitor(
+            scenario_key="s1",
+            provider="vapi",
+            listen_url=SECRET_LISTEN_URL,
+            expires_at=None,
+        )
+        await adapter.emit_terminal(stage=HarnessStage.COMPLETED)
+        await adapter.aflush_events()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(run())
+
+    assert not adapter.terminal_undelivered
+    assert spool.pending_since_watermark() == []
+    delivered_types = [
+        event["type"]
+        for batch in transport.event_batches
+        if not any(item["type"] == "call_monitor" for item in batch)
+        for event in batch
+    ]
+    assert "call_connected" in delivered_types
+    assert "terminal" in delivered_types
+    assert len(transport.artifact_uploads) == 1
+    kind, artifact_bytes = transport.artifact_uploads[0]
+    assert kind == "log"
+    assert SECRET_LISTEN_URL.encode("utf-8") not in artifact_bytes
+    assert b"cap_topsecret_xyz" not in artifact_bytes
+    for file_path in tmp_path.rglob("*"):
+        if file_path.is_file():
+            raw = file_path.read_bytes()
+            assert SECRET_LISTEN_URL.encode("utf-8") not in raw, f"leaked in {file_path}"
+            assert b"cap_topsecret_xyz" not in raw, f"leaked in {file_path}"
+    assert SECRET_LISTEN_URL not in caplog.text
+    assert "cap_topsecret_xyz" not in caplog.text
+    spool.close()
+
+
+def test_http_422_mixed_batch_drops_call_monitor_and_delivers_remaining_events(
+    tmp_path: Path,
+) -> None:
+    class _Mixed422Transport:
+        def __init__(self) -> None:
+            self.batches: list[list[dict]] = []
+
+        def request(self, method: str, url: str, *, headers: dict, data: bytes | None = None, **_kwargs):
+            parsed = json.loads((data or b"{}").decode("utf-8"))
+            events = parsed.get("events", [])
+            self.batches.append(events)
+            if any(event["type"] == "call_monitor" for event in events):
+                return TransportResponse(
+                    status_code=422,
+                    headers={},
+                    body={"error": "event_type_unknown", "message": "unsupported", "retryable": False},
+                )
+            max_seq = max(event["sequence"] for event in events)
+            return TransportResponse(
+                status_code=200,
+                headers={},
+                body={"acked_through_sequence": max_seq, "rejected": []},
+            )
+
+    transport = _Mixed422Transport()
+    capabilities = _capabilities()
+    spool = OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+    builder = capabilities.event_builder()
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    spool.append(
+        builder(
+            event_id="e1",
+            emitted_at=now,
+            stage=HarnessStage.RUNNING,
+            type=OutboundEventType.CALL_CONNECTED,
+            payload={"scenario_key": "s1", "provider_call_id": "vapi-call-1"},
+        )
+    )
+    spool.append(
+        builder(
+            event_id="e2",
+            emitted_at=now,
+            stage=HarnessStage.RUNNING,
+            type=OutboundEventType.CALL_MONITOR,
+            payload={
+                "scenario_key": "s1",
+                "provider": "vapi",
+                "listen_url": SECRET_LISTEN_URL,
+                "expires_at": None,
+            },
+        )
+    )
+    client = EventsClient(capabilities, spool, transport=transport)
+    result = client.flush()
+    assert result.error is None
+    assert result.delivered_count == 1
+    assert result.acked_through_sequence == 2
+    assert spool.watermark() == 2
+    assert spool.pending_since_watermark() == []
+    assert [e["type"] for e in transport.batches[0]] == ["call_connected", "call_monitor"]
+    assert [e["type"] for e in transport.batches[1]] == ["call_connected"]
+    spool_text = (tmp_path / "spool" / "events.spool.jsonl").read_text(encoding="utf-8")
+    assert SECRET_LISTEN_URL not in spool_text
+    spool.close()

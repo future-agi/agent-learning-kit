@@ -2379,6 +2379,8 @@ class EventsClient:
 
         response: TransportResponse | None = None
         error: ChannelError | None = None
+        dropped_permanent_monitors: list[SpooledRecord] = []
+        rejected_permanent_monitors: list[dict[str, Any]] = []
         while True:
             body_bytes = _encode_events_batch(batch)
             headers = {
@@ -2417,11 +2419,54 @@ class EventsClient:
                 )
                 batch = batch[: len(batch) // 2]
                 continue
+            # Older platforms that reject v1.4 call_monitor with batch-level 4xx must never strand
+            # subsequent events (including terminal) or retain the capability listen_url on disk.
+            if error is not None and error.outcome is ChannelOutcome.PERMANENT_ITEM:
+                monitor_records = [
+                    record for record in batch if _is_call_monitor_record(record)
+                ]
+                if monitor_records:
+                    monitor_sequences = {
+                        record.sequence
+                        for record in monitor_records
+                        if record.sequence is not None
+                    }
+                    if monitor_sequences and not self._spool.is_corrupt:
+                        self._spool.drop_many(monitor_sequences)
+                    dropped_permanent_monitors.extend(monitor_records)
+                    rejected_permanent_monitors.extend(
+                        {
+                            "sequence": record.sequence,
+                            "code": error.code,
+                            "message": error.message,
+                        }
+                        for record in monitor_records
+                        if record.sequence is not None
+                    )
+                    batch = [record for record in batch if record not in monitor_records]
+                    if batch:
+                        continue
+                    contiguous = self._spool.watermark()
+                    while contiguous + 1 in monitor_sequences:
+                        contiguous += 1
+                    if contiguous > self._spool.watermark():
+                        self._spool.advance_watermark(contiguous)
+                    return EventsFlushResult(
+                        delivered_count=0,
+                        acked_through_sequence=self._spool.watermark(),
+                        rejected=rejected_permanent_monitors,
+                        error=None,
+                        dropped_records=dropped_permanent_monitors,
+                    )
             break
 
         if error is not None or response is None:
             return EventsFlushResult(
-                delivered_count=0, acked_through_sequence=None, rejected=[], error=error
+                delivered_count=0,
+                acked_through_sequence=None,
+                rejected=rejected_permanent_monitors,
+                error=error,
+                dropped_records=dropped_permanent_monitors,
             )
 
         # N2/N3: the ack body is untrusted platform input, defensively parsed -- a wrong type or a
@@ -2536,6 +2581,18 @@ class EventsClient:
         if acked_sensitive_sequences and not self._spool.is_corrupt:
             self._spool.drop_many(acked_sensitive_sequences)
 
+        dropped_monitor_sequences = {
+            record.sequence
+            for record in dropped_permanent_monitors
+            if record.sequence is not None
+        }
+        if dropped_monitor_sequences:
+            contiguous = self._spool.watermark()
+            while contiguous + 1 in dropped_monitor_sequences:
+                contiguous += 1
+            if contiguous > self._spool.watermark():
+                self._spool.advance_watermark(contiguous)
+
         delivered_count = sum(
             1
             for record in batch
@@ -2545,10 +2602,10 @@ class EventsClient:
         )
         return EventsFlushResult(
             delivered_count=delivered_count,
-            acked_through_sequence=acked_through,
-            rejected=valid_rejected,
+            acked_through_sequence=self._spool.watermark(),
+            rejected=[*rejected_permanent_monitors, *valid_rejected],
             error=None,
-            dropped_records=dropped_records,
+            dropped_records=[*dropped_permanent_monitors, *dropped_records],
         )
 
 
