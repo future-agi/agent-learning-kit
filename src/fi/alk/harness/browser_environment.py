@@ -7,9 +7,9 @@ sites is refused here, before anything is installed: refusing it at the reading 
 reading knows no job.
 
 The list is read strictly. Absent means the environment has no browser. Present, it must be a
-non-empty list of host names, each one the run's egress allows where the job also controls
-egress: a list that is wrong is the platform's fault, shown at once rather than as pages that never
-load.
+non-empty list of host names or `*.` wildcards, each one the run's egress covers where the job also
+controls egress: a list that is wrong is the platform's fault, shown at once rather than as pages
+that never load.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .contract import AgentContract, how_it_runs
-from .egress_proxy import LOOPBACK, host_allowed
+from .egress_proxy import LOOPBACK, entry_admits
 from .job import FailureDomain, HarnessFailure, HarnessStage
 from .releases import ReleaseError, validate_site_host
 
@@ -123,6 +123,23 @@ def simulated_site_hosts(metadata: Mapping[str, Any] | None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(hosts))
 
 
+def _egress_covers(egress: list[str], site: str) -> bool:
+    """Whether the egress admits every host the site names, each entry read as the sandbox firewall reads it.
+
+    Cover, not presence: the platform drops a host from the egress list when a wildcard there covers it.
+    A wildcard site needs a wildcard at or above it; a name alone never covers the hosts under it.
+    """
+    if site.startswith("*."):
+        name = site[2:]
+        return any(
+            entry.strip().lower().rstrip(".") == site.rstrip(".")
+            or entry_admits(entry, name)
+            for entry in egress
+            if entry.strip().lower().startswith("*.")
+        )
+    return any(entry_admits(entry, site) for entry in egress)
+
+
 def allowed_sites(metadata: Mapping[str, Any] | None) -> tuple[str, ...] | None:
     """The sites the job's browser may open, or None when the job gives it no browser.
 
@@ -163,7 +180,7 @@ def allowed_sites(metadata: Mapping[str, Any] | None) -> tuple[str, ...] | None:
         outside = [
             site
             for site in sites
-            if site not in sim_set and not host_allowed(site.removeprefix("*."), egress)
+            if site not in sim_set and not _egress_covers(egress, site)
         ]
         if outside:
             raise SitesProblem(
