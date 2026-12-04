@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import html
 import json
 import os
 import re
@@ -222,18 +223,18 @@ _SITE_BINARY_EXTENSIONS = frozenset(
     }
 )
 _SITE_JS_EXTENSIONS = frozenset({".js", ".mjs", ".cjs"})
+_SITE_MARKUP_EXTENSIONS = frozenset({".html", ".htm", ".svg", ".xml", ".xhtml"})
 _SITE_EXTERNAL_SCHEME = re.compile(
-    r"\b(?:https?|wss?)://[^\s\"'`<>()]+", re.IGNORECASE | re.ASCII
+    r"\b(https?|wss?):[/\\]{2,}([^\s\"'`<>()]+)", re.IGNORECASE | re.ASCII
 )
-_SITE_PROTOCOL_RELATIVE_STRICT = re.compile(
-    r"""['"`(=,]\s*(?://|/\\)([^\s"'`<>()]+)""",
+_SITE_PROTOCOL_RELATIVE_JS = re.compile(
+    r"""['"`]\s*(?:/[/\\]+|\\/)([^\s"'`<>()]+)""",
     re.ASCII,
 )
 _SITE_PROTOCOL_RELATIVE_MARKUP = re.compile(
-    r"""(?:^|[\s"'`(=,])(?://|/\\)([^\s"'`<>()]+)""",
+    r"""(?:^|[\s"'`(=,])(?:/[/\\]+|\\/)([^\s"'`<>()]+)""",
     re.ASCII,
 )
-_SITE_BACKSLASH_RELATIVE = re.compile(r"/\\([^\s\"'`<>()]+)", re.ASCII)
 _SITE_API_CALL = re.compile(r"/api/([A-Za-z_][A-Za-z0-9_-]*)")
 _SITE_SEED_PREVIEW_ROWS = 20
 _SITE_RUNTIME_TABLES = frozenset({"clock", "session_caller", "current_actor"})
@@ -341,6 +342,7 @@ def load_site_manifest(root: Path) -> SiteManifest | None:
 
 
 def _check_site(root: Path, tools: Sequence[ToolDefinition]) -> SiteManifest | None:
+    """Validate `site.json` and scan static site assets (defense-in-depth alongside runtime CSP and egress)."""
     site = load_site_manifest(root)
     if site is None:
         return None
@@ -348,12 +350,18 @@ def _check_site(root: Path, tools: Sequence[ToolDefinition]) -> SiteManifest | N
     known_tools = {tool.name for tool in tools}
     site_dir = Path(root) / SITE
     for path in sorted(site_dir.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            raise ReleaseError(
+                "environment_site_invalid",
+                f"{rel}: symlinks are forbidden inside {SITE}/",
+            )
         if not path.is_file():
             continue
-        rel = path.relative_to(root).as_posix()
         if _is_stray(path.relative_to(root)):
             continue
-        if path.suffix.lower() in _SITE_BINARY_EXTENSIONS:
+        suffix = path.suffix.lower()
+        if suffix in _SITE_BINARY_EXTENSIONS:
             continue
         try:
             text = path.read_text(encoding="utf-8")
@@ -362,20 +370,31 @@ def _check_site(root: Path, tools: Sequence[ToolDefinition]) -> SiteManifest | N
                 "site_external_reference",
                 f"{rel}: non-UTF-8 text asset cannot be verified for external references",
             ) from exc
-        for match in _SITE_EXTERNAL_SCHEME.finditer(text):
-            _check_site_url_authority(match.group(0), own_host=own_host, rel=rel)
+        views = [text]
+        if suffix in _SITE_MARKUP_EXTENSIONS:
+            unescaped = html.unescape(text)
+            if unescaped != text:
+                views.append(unescaped)
         proto_pattern = (
-            _SITE_PROTOCOL_RELATIVE_STRICT
-            if path.suffix.lower() in _SITE_JS_EXTENSIONS
+            _SITE_PROTOCOL_RELATIVE_JS
+            if suffix in _SITE_JS_EXTENSIONS
             else _SITE_PROTOCOL_RELATIVE_MARKUP
         )
-        for match in proto_pattern.finditer(text):
-            target = match.group(1)
-            if target.startswith("/"):
-                continue
-            _check_site_url_authority("http://" + target, own_host=own_host, rel=rel)
-        for match in _SITE_BACKSLASH_RELATIVE.finditer(text):
-            _check_site_url_authority("http://" + match.group(1), own_host=own_host, rel=rel)
+        for content in views:
+            for match in _SITE_EXTERNAL_SCHEME.finditer(content):
+                scheme = match.group(1).lower()
+                rest = match.group(2).lstrip("/\\")
+                if not rest:
+                    raise ReleaseError(
+                        "site_external_reference",
+                        f"{rel}: malformed external URL {match.group(0)!r} is forbidden in a simulated site",
+                    )
+                _check_site_url_authority(f"{scheme}://{rest}", own_host=own_host, rel=rel)
+            for match in proto_pattern.finditer(content):
+                target = match.group(1).lstrip("/\\")
+                if not target:
+                    continue
+                _check_site_url_authority("http://" + target, own_host=own_host, rel=rel)
         for match in _SITE_API_CALL.finditer(text):
             tool_name = match.group(1)
             if tool_name not in known_tools:

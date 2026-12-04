@@ -1193,7 +1193,7 @@ class HostedChatCallRunner:
             self._context.bundle_dir, runtime, getattr(self._context.job, "metadata", None)
         )
         if site_world:
-            self._records._require_sealed_seed = True
+            self._records.enable_sealed_seed_requirement()
         limited_workers = (Path(self._context.bundle_dir) / "generated" / "tool-proxy" / "permissions.json").is_file()
         # The scenario's faults are a rule of its graded trials; a readiness probe checks the tools' binding without them.
         from .call_runner import _bundle_contract

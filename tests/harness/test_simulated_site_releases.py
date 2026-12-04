@@ -97,6 +97,11 @@ def test_sealer_refuses_invalid_site_host(tmp_path: Path, bad_host: str) -> None
         ("app.js", "const u = `//evil.com/x.js`;"),
         ("index.html", '<img srcset="a.png 1x, //evil.com/b.png 2x">'),
         ("index.html", '<a href="/\\evil.com/x">x</a>'),
+        ("index.html", '<a href="///evil.com/x">x</a>'),
+        ("index.html", '<a href="&#47;&#47;evil.com/x">x</a>'),
+        ("index.html", '<a href="https&colon;//evil.com/x">x</a>'),
+        ("app.js", 'fetch("http:\\\\evil.com/x");'),
+        ("app.js", 'fetch("https:\\/evil.com/x");'),
     ],
 )
 def test_sealer_refuses_external_reference_in_site_pages(
@@ -109,6 +114,18 @@ def test_sealer_refuses_external_reference_in_site_pages(
     with pytest.raises(ReleaseError) as exc:
         _reseal_site_with(tmp_path, mutate=mutate)
     assert exc.value.code == "site_external_reference"
+
+
+def test_sealer_allows_js_regex_literals_in_site_scripts(tmp_path: Path) -> None:
+    def add_regex_js(env_dir: Path) -> None:
+        path = env_dir / "site" / "app.js"
+        path.write_text(
+            path.read_text(encoding="utf-8")
+            + '\nfunction norm(x) { return x.replace(/\\s+/g, " ").replace(/\\d+/g, ""); }\n',
+            encoding="utf-8",
+        )
+
+    _reseal_site_with(tmp_path, mutate=add_regex_js)
 
 
 def test_sealer_refuses_invalid_utf8_in_site_html_and_omits_stray_files(tmp_path: Path) -> None:

@@ -186,7 +186,7 @@ def test_api_tool_routes_reads_writes_refusals_and_bad_json(tmp_path: Path) -> N
     with TestClient(app) as client:
         r_read = client.post("/api/taskly_list_todos", headers=headers, json={})
         r_write = client.post(
-            "/api/taskly_add_todo", headers=headers, json={"title": "Ship S1", "list": "Work"}
+            "/api/taskly_add_todo", headers=headers, json={"title": "Review release notes", "list": "Work"}
         )
         r_refuse = client.post(
             "/api/taskly_delete_todo", headers=headers, json={"todo_id": "t-003"}

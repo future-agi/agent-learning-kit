@@ -10,7 +10,10 @@ def handle(args, db):
 
     color = str(args.get("color") or "#4f46e5").strip() or "#4f46e5"
     existing = db.query("SELECT id, name, sort_order FROM taskly_lists ORDER BY sort_order, id")
-    if any(row["name"].lower() == name.lower() for row in existing):
+    if any(
+        row["name"].lower() == name.lower() or row["id"].lower() == name.lower()
+        for row in existing
+    ):
         raise ToolError(f"List {name!r} already exists.")
 
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "custom"

@@ -184,6 +184,9 @@ def test_taskly_handlers_filter_and_reserved_list_name(built: Path) -> None:
 
         reserved = world.call("taskly_create_list", {"name": "All"})
         assert not reserved.ok
+
+        id_collision = world.call("taskly_create_list", {"name": "list-work"})
+        assert not id_collision.ok
     finally:
         world.close()
 
