@@ -49,6 +49,16 @@ class AssertionReport:
         return self.warnings > 0
 
 
+# Count metrics already treat a row with no result as a failure.
+_COUNT_METRICS = {
+    MetricType.PASS_RATE,
+    MetricType.TOTAL_PASS_RATE,
+    MetricType.PASSED_COUNT,
+    MetricType.FAILED_COUNT,
+    MetricType.TOTAL_COUNT,
+}
+
+
 class AssertionEvaluator:
     """Evaluate assertions against evaluation results."""
 
@@ -73,13 +83,7 @@ class AssertionEvaluator:
         Returns:
             Dictionary mapping MetricType to computed values.
         """
-        if template:
-            eval_results = [
-                r for r in self.results.get('eval_results', [])
-                if r.get('name') == template
-            ]
-        else:
-            eval_results = self.results.get('eval_results', [])
+        eval_results = self._select(template)
 
         if not eval_results:
             return {}
@@ -127,6 +131,13 @@ class AssertionEvaluator:
             metrics[MetricType.RUNTIME_P95] = self._percentile(sorted(runtimes), 95)
 
         return metrics
+
+    def _select(self, template: Optional[str]) -> List[Dict[str, Any]]:
+        """Return the result rows for a template, or every row when template is None."""
+        eval_results = self.results.get('eval_results', [])
+        if template:
+            return [r for r in eval_results if r.get('name') == template]
+        return eval_results
 
     def _percentile(self, sorted_data: List[float], p: float) -> float:
         """Calculate percentile from sorted data.
@@ -184,6 +195,33 @@ class AssertionEvaluator:
             )
 
         metrics = self.compute_metrics(template)
+
+        # An evaluation that produced no result fails the assertion instead of being
+        # left out of the scores (or skipping the assertion when nothing ran).
+        rows = self._select(template)
+        errored = sum(1 for r in rows if r.get('output') is None)
+        if not rows or (errored and condition.metric not in _COUNT_METRICS):
+            if not rows:
+                message = f"No results for template '{template or 'global'}'"
+            else:
+                message = (
+                    f"{errored} of {len(rows)} evaluation(s) for template "
+                    f"'{template or 'global'}' produced no result"
+                )
+            if on_fail == "warn":
+                result = AssertionResult.WARNING
+            elif on_fail == "skip":
+                result = AssertionResult.SKIPPED
+            else:
+                result = AssertionResult.FAILED
+            return AssertionOutcome(
+                template=template,
+                condition=condition_str,
+                expected=f"{condition.metric.value} {condition.operator.value} {condition.value}",
+                actual=0,
+                result=result,
+                message=message
+            )
 
         if condition.metric not in metrics:
             return AssertionOutcome(

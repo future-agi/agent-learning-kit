@@ -489,6 +489,20 @@ class HybridEvaluator:
                     )
 
                     runtime = int((time.time() - start_time) * 1000)
+                    if judge_result.get("error"):
+                        # The judge caught its own failure: its 0.0 is not a score.
+                        reason = judge_result.get("reason", "")
+                        result.errors[metric_name] = reason
+                        result.results.eval_results.append(
+                            EvalResult(
+                                name=metric_name,
+                                output=None,
+                                reason=f"Local LLM error: {reason}",
+                                runtime=runtime,
+                            )
+                        )
+                        continue
+
                     result.results.eval_results.append(
                         EvalResult(
                             name=metric_name,
@@ -506,10 +520,11 @@ class HybridEvaluator:
                 except Exception as e:
                     runtime = int((time.time() - start_time) * 1000)
                     result.errors[metric_name] = str(e)
+                    # No score: an error is not a 0.0 result.
                     result.results.eval_results.append(
                         EvalResult(
                             name=metric_name,
-                            output=0.0,
+                            output=None,
                             reason=f"Local LLM error: {str(e)}",
                             runtime=runtime,
                         )

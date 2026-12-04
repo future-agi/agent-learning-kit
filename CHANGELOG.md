@@ -63,6 +63,15 @@ All notable release changes for Agent Learning Kit are tracked here.
 - `StreamingEvaluator.for_safety(toxicity_threshold=..., safety_threshold=...)` now stops the stream at
   the thresholds passed in. Before, it always stopped at 0.5 for both, whatever was passed. The
   defaults (0.5 and 0.5) and the quality stop (below 0.4 for 2 consecutive chunks) are unchanged.
+- `fi run` now treats an evaluation with no result (cloud unavailable, timed out, refused, returned no rows,
+  raised, a local LLM judge error, or an input the metric rejected) as a failure: it exits 1 even without
+  assertions (assertion failures still exit 2), a score or runtime assertion on such rows fails instead of
+  being skipped or averaging the rest, any assertion on a template with no rows fails, and run history and
+  the JUnit export count those rows (`<error>`). `on_fail: warn` or `skip` downgrades only the assertion;
+  the run still exits 1. A cloud-only template in `--mode local` or keyless `--mode hybrid` now exits 1.
+  A local LLM judge error (`HybridEvaluator`) and an input a metric rejects now give no score (`output`
+  `None`, the reason kept) instead of 0.0; for a rejected input this also holds for direct callers of a
+  metric's `evaluate()` and of `fi.evals.evaluate()` (`score` and `passed` are `None`).
 - Text fetched from Vapi and Retell (prompts, state prompts, messages, tool descriptions and parameter
   schemas) now cleans every string containing `://`, stripping URL userinfo, query strings and
   fragments wherever a link appears in the text. Before, an inline link with a short plain query or

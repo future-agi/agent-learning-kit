@@ -272,12 +272,26 @@ def run(
     local_metrics_run = 0
     cloud_metrics_run = 0
 
+    def record_error(eval_def: Dict[str, Any], error: Exception) -> None:
+        # A row per input, so the failed evaluation reaches assertions, history and exports.
+        from fi.evals.types import EvalResult
+        for _ in eval_def["data"] or [None]:
+            all_results.append(
+                EvalResult(
+                    name=eval_def["template"],
+                    output=None,
+                    reason=f"Evaluation error: {error}",
+                    runtime=0,
+                )
+            )
+
     # Helper function to run single evaluation
     def run_evaluation(eval_def: Dict[str, Any]) -> None:
         nonlocal local_metrics_run, cloud_metrics_run
 
         template = eval_def["template"]
         data = eval_def["data"]
+        rows_before = len(all_results)
 
         if effective_mode == ExecutionModeOption.cloud:
             # Pure cloud mode
@@ -336,6 +350,10 @@ def run(
                         )
                     )
 
+        # An evaluation that returned nothing for its inputs still counts as one with no result.
+        if data and len(all_results) == rows_before:
+            record_error(eval_def, RuntimeError("no results returned"))
+
     # Run evaluations
     if not quiet:
         with Progress(
@@ -353,6 +371,7 @@ def run(
                     run_evaluation(eval_def)
                     progress.update(task, description=f"[green]✓[/green] {eval_def['template']}")
                 except Exception as e:
+                    record_error(eval_def, e)
                     progress.update(task, description=f"[red]✗[/red] {eval_def['template']}: {e}")
                     if not quiet:
                         console.print(f"[red]Error running {eval_def['template']}: {e}[/red]")
@@ -363,7 +382,8 @@ def run(
             try:
                 run_evaluation(eval_def)
             except Exception as e:
-                console.print(f"[red]Error: {e}[/red]", file=sys.stderr)
+                record_error(eval_def, e)
+                print(f"Error running {eval_def['template']}: {e}", file=sys.stderr)
 
     # Show execution summary in hybrid mode
     if not quiet and effective_mode == ExecutionModeOption.hybrid:
@@ -444,6 +464,16 @@ def run(
                 raise typer.Exit(ExitCode.ASSERTION_FAILED)
             elif report.warnings > 0 and strict:
                 raise typer.Exit(ExitCode.ASSERTION_WARNING)
+
+    # An evaluation that produced no result fails the run, with or without assertions.
+    errored = sum(1 for r in all_results if r is None or r.output is None)
+    if errored:
+        message = f"{errored} of {len(all_results)} evaluation(s) produced no result"
+        if quiet:
+            print(message, file=sys.stderr)
+        else:
+            print_error(message)
+        raise typer.Exit(ExitCode.EVALUATION_ERROR)
 
 
 def _build_assertion_config(
