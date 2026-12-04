@@ -53,7 +53,13 @@ from pydantic import ValidationError
 from fi.alk.harness.job import FailureDomain, HarnessStage
 from fi.alk.harness.outbound import (
     CAPABILITIES_SCHEMA_VERSION,
+    DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS,
+    DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     EVENT_PAYLOAD_MAX_BYTES,
+    IMMEDIATE_FLUSH_EVENT_TYPES,
+    SCENARIO_TURN_MAX_TOOL_CALLS,
+    SCENARIO_TURN_TEXT_MAX_CHARS,
+    SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS,
     ArtifactBudgetTracker,
     ArtifactKind,
     ArtifactManifestDraft,
@@ -79,6 +85,7 @@ from fi.alk.harness.outbound import (
     ResultsClient,
     RetryPolicy,
     ScenarioStatus,
+    ScenarioTurnHandoff,
     StageChangedPayload,
     TransportError,
     TransportResponse,
@@ -96,8 +103,12 @@ from fi.alk.harness.outbound import (
     load_capabilities,
     priority_class,
     redact_outbound_text,
+    sanitize_rejected_event_record,
     sha256_digest,
+    enforce_event_payload_cap,
+    truncate_heartbeat_payload,
     truncate_log_message,
+    truncate_scenario_turn_payload,
     whole_object_digest,
 )
 
@@ -636,6 +647,62 @@ def test_hosted_event_requires_sequence_but_draft_does_not() -> None:
             OutboundEventType.CALL_CONNECTED,
             HarnessStage.RUNNING,
             {"scenario_key": "k", "provider_call_id": "call-1"},
+        ),
+        (
+            OutboundEventType.HEARTBEAT,
+            HarnessStage.RUNNING,
+            {"active": ["s1", "s2"], "queued": 3},
+        ),
+        (
+            OutboundEventType.SCENARIO_TURN,
+            HarnessStage.RUNNING,
+            {
+                "scenario_key": "s1",
+                "turn": 0,
+                "role": "agent",
+                "participant": "support-agent",
+                "start_ms": 100,
+                "end_ms": 950,
+                "text": "How can I help?",
+                "truncated": False,
+                "interrupted": False,
+                "tool_calls": [
+                    {
+                        "id": "tc-1",
+                        "name": "lookup_order",
+                        "status": "ok",
+                        "latency_ms": 42,
+                        "args_preview": '{"order_id": "123"}',
+                        "result_preview": '{"status": "shipped"}',
+                    }
+                ],
+                "handoff": {"from": "triage", "to": "billing"},
+            },
+        ),
+        (
+            OutboundEventType.SCENARIO_GRADING,
+            HarnessStage.RUNNING,
+            {"scenario_key": "s1"},
+        ),
+        (
+            OutboundEventType.PROVIDER_PAUSED,
+            HarnessStage.RUNNING,
+            {"provider": "vapi", "status_code": 429, "retry_after_s": 12, "queued": 4},
+        ),
+        (
+            OutboundEventType.PROVIDER_RESUMED,
+            HarnessStage.RUNNING,
+            {"provider": "vapi"},
+        ),
+        (
+            OutboundEventType.CALL_MONITOR,
+            HarnessStage.RUNNING,
+            {
+                "scenario_key": "s1",
+                "provider": "vapi",
+                "listen_url": "wss://monitor.vapi.ai/listen/token",
+                "expires_at": "2026-08-25T11:14:03.412Z",
+            },
         ),
         (
             OutboundEventType.LOG,
@@ -3940,3 +4007,362 @@ def test_a_worker_s_sub_goal_names_its_subject_and_a_task_sub_goal_is_unchanged(
     assert receipt["sub_goals"][0]["subject"] == "worker:refund"
     assert "subject" not in receipt["sub_goals"][1] and "subject" not in plain["sub_goals"][0]
     ResultReceiptDraft.model_validate(receipt)
+
+
+# --- Outbound vocabulary v1.4 (live view) ------------------------------------------------------
+
+
+def test_v14_cadence_and_immediate_flush_event_types() -> None:
+    assert DEFAULT_HEARTBEAT_INTERVAL_SECONDS == 5.0
+    assert 0.0 < DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS <= 2.0
+    assert {
+        OutboundEventType.SCENARIO_STARTED,
+        OutboundEventType.CALL_CONNECTED,
+        OutboundEventType.HEARTBEAT,
+        OutboundEventType.SCENARIO_GRADING,
+        OutboundEventType.PROVIDER_PAUSED,
+        OutboundEventType.PROVIDER_RESUMED,
+        OutboundEventType.CALL_MONITOR,
+    } <= IMMEDIATE_FLUSH_EVENT_TYPES
+    assert OutboundEventType.SCENARIO_TURN not in IMMEDIATE_FLUSH_EVENT_TYPES
+    assert OutboundEventType.LOG not in IMMEDIATE_FLUSH_EVENT_TYPES
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"active": ["s1", "s1"], "queued": 0},
+        {"active": [""], "queued": 0},
+        {"active": ["   "], "queued": 0},
+        {"active": ["k" * 256], "queued": 0},
+        {"active": [], "queued": -1},
+        {"active": [], "queued": True},
+        {"active": [], "queued": 0, "extra": "nope"},
+        {"active": []},
+    ],
+)
+def test_heartbeat_payload_rejects_invalid_shapes(payload: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        _event(OutboundEventType.HEARTBEAT, HarnessStage.RUNNING, payload)
+
+
+def _sample_scenario_turn(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "scenario_key": "s1",
+        "turn": 0,
+        "role": "caller",
+        "participant": "caller",
+        "start_ms": 0,
+        "end_ms": None,
+        "text": "hello",
+        "truncated": False,
+        "interrupted": False,
+        "tool_calls": [],
+        "handoff": None,
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"scenario_key": ""},
+        {"turn": -1},
+        {"turn": True},
+        {"role": "assistant"},
+        {"start_ms": -5},
+        {"end_ms": -1},
+        {"truncated": "false"},
+        {"interrupted": 0},
+        {"handoff": {"from_participant": "a", "to": "b"}},
+        {"handoff": {"from": "", "to": "b"}},
+        {
+            "tool_calls": [
+                {
+                    "id": "tc-1",
+                    "name": "lookup",
+                    "status": "unknown",
+                    "latency_ms": None,
+                    "args_preview": "",
+                    "result_preview": "",
+                }
+            ]
+        },
+        {"unexpected": 1},
+    ],
+)
+def test_scenario_turn_payload_rejects_invalid_shapes(
+    overrides: dict[str, Any],
+) -> None:
+    with pytest.raises(ValidationError):
+        _event(
+            OutboundEventType.SCENARIO_TURN,
+            HarnessStage.RUNNING,
+            _sample_scenario_turn(**overrides),
+        )
+
+
+def test_scenario_turn_handoff_rejects_python_attribute_name_instead_of_alias() -> None:
+    with pytest.raises(ValidationError):
+        ScenarioTurnHandoff.model_validate({"from_participant": "a", "to": "b"})
+
+
+@pytest.mark.parametrize(
+    ("event_type", "payload"),
+    [
+        (OutboundEventType.SCENARIO_GRADING, {"scenario_key": ""}),
+        (OutboundEventType.SCENARIO_GRADING, {"scenario_key": "   "}),
+        (OutboundEventType.SCENARIO_GRADING, {"scenario_key": "k" * 256}),
+        (
+            OutboundEventType.PROVIDER_PAUSED,
+            {"provider": "vapi", "status_code": 500, "retry_after_s": 5, "queued": 1},
+        ),
+        (
+            OutboundEventType.PROVIDER_PAUSED,
+            {"provider": "vapi", "status_code": 429, "retry_after_s": 3601, "queued": 1},
+        ),
+        (
+            OutboundEventType.PROVIDER_PAUSED,
+            {"provider": "vapi", "status_code": 429, "retry_after_s": -1, "queued": 1},
+        ),
+        (
+            OutboundEventType.PROVIDER_PAUSED,
+            {"provider": "", "status_code": 429, "retry_after_s": 5, "queued": 1},
+        ),
+        (OutboundEventType.PROVIDER_RESUMED, {"provider": "  "}),
+        (
+            OutboundEventType.CALL_MONITOR,
+            {
+                "scenario_key": "s1",
+                "provider": "retell",
+                "listen_url": "wss://example.com/listen",
+                "expires_at": None,
+            },
+        ),
+        (
+            OutboundEventType.CALL_MONITOR,
+            {
+                "scenario_key": "s1",
+                "provider": "vapi",
+                "listen_url": "https://example.com/listen",
+                "expires_at": None,
+            },
+        ),
+        (
+            OutboundEventType.CALL_MONITOR,
+            {
+                "scenario_key": "s1",
+                "provider": "vapi",
+                "listen_url": "wss://example.com/listen",
+                "expires_at": "2026-08-25T10:14:03",
+            },
+        ),
+    ],
+)
+def test_v14_event_payloads_reject_invalid_shapes(
+    event_type: OutboundEventType, payload: dict[str, Any]
+) -> None:
+    with pytest.raises(ValidationError):
+        _event(event_type, HarnessStage.RUNNING, payload)
+
+
+def test_scenario_turn_truncates_oversized_text_and_previews_and_sets_truncated_flag() -> None:
+    record = _event(
+        OutboundEventType.SCENARIO_TURN,
+        HarnessStage.RUNNING,
+        _sample_scenario_turn(
+            text="a" * (SCENARIO_TURN_TEXT_MAX_CHARS + 500),
+            tool_calls=[
+                {
+                    "id": "tc-1",
+                    "name": "search",
+                    "status": "ok",
+                    "latency_ms": 15,
+                    "args_preview": "q" * (SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS + 200),
+                    "result_preview": "r" * (SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS + 200),
+                }
+            ],
+        ),
+    )
+    payload = record["payload"]
+    assert payload["truncated"] is True
+    assert len(payload["text"]) <= SCENARIO_TURN_TEXT_MAX_CHARS
+    assert payload["text"].endswith("…[truncated]")
+    assert len(payload["tool_calls"][0]["args_preview"]) <= SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS
+    assert len(payload["tool_calls"][0]["result_preview"]) <= SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS
+    assert len(canonical_bytes(payload)) <= EVENT_PAYLOAD_MAX_BYTES
+    assert record["digest"] == event_payload_digest(payload)
+    HostedEvent.model_validate({**record, "sequence": 1})
+
+
+def test_scenario_turn_enforces_32kb_cap_across_many_tool_calls() -> None:
+    many_calls = [
+        {
+            "id": f"tc-{index:03d}",
+            "name": "lookup_customer_account",
+            "status": "ok",
+            "latency_ms": index,
+            "args_preview": "x" * SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS,
+            "result_preview": "y" * SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS,
+        }
+        for index in range(SCENARIO_TURN_MAX_TOOL_CALLS + 10)
+    ]
+    raw_payload = _sample_scenario_turn(text="checking account", tool_calls=many_calls)
+    assert len(canonical_bytes(raw_payload)) > EVENT_PAYLOAD_MAX_BYTES
+
+    record = _event(OutboundEventType.SCENARIO_TURN, HarnessStage.RUNNING, raw_payload)
+    payload = record["payload"]
+    assert payload["truncated"] is True
+    assert len(payload["tool_calls"]) <= SCENARIO_TURN_MAX_TOOL_CALLS
+    assert len(canonical_bytes(payload)) <= EVENT_PAYLOAD_MAX_BYTES
+    assert record["digest"] == event_payload_digest(payload)
+    HostedEvent.model_validate({**record, "sequence": 1})
+
+
+def test_scenario_turn_trims_tool_calls_and_multibyte_text_under_tight_byte_budget() -> None:
+    raw_payload = _sample_scenario_turn(
+        text="😀" * 500,
+        tool_calls=[
+            {
+                "id": f"tc-{index:03d}",
+                "name": "tool_" + ("n" * 100),
+                "status": "error",
+                "latency_ms": 5,
+                "args_preview": "a" * 100,
+                "result_preview": "b" * 100,
+            }
+            for index in range(10)
+        ],
+    )
+    bounded = truncate_scenario_turn_payload(raw_payload, max_payload_bytes=512)
+    assert bounded["truncated"] is True
+    assert len(canonical_bytes(bounded)) <= 512
+    assert not bounded["text"].endswith("…[truncated]…[truncated]")
+
+
+def test_scenario_turn_redacts_secrets_before_truncation_and_digest() -> None:
+    secret = "super-secret-token-value-987654321"
+    record = build_event_record(
+        event_id="event_turn_secret",
+        job_id="job-1",
+        attempt_id="attempt-1",
+        attempt_number=1,
+        emitted_at=NOW,
+        stage=HarnessStage.RUNNING,
+        type=OutboundEventType.SCENARIO_TURN,
+        payload=_sample_scenario_turn(
+            participant=f"worker-{secret}",
+            text=f"auth https://user:{secret}@db.example/prod and {secret}",
+            tool_calls=[
+                {
+                    "id": "tc-1",
+                    "name": "query",
+                    "status": "ok",
+                    "latency_ms": 10,
+                    "args_preview": f"token={secret}",
+                    "result_preview": f"url=https://admin:{secret}@internal.local",
+                }
+            ],
+        ),
+        extra_secret_values=(secret,),
+    )
+    serialized = canonical_bytes(record["payload"]).decode("utf-8")
+    assert secret not in serialized
+    assert record["digest"] == event_payload_digest(record["payload"])
+
+
+def test_heartbeat_payload_caps_oversized_active_list_to_32kb() -> None:
+    huge_active = [f"scenario-key-{index:04d}-" + ("k" * 80) for index in range(600)]
+    raw_payload = {"active": huge_active, "queued": 12}
+    assert len(canonical_bytes(raw_payload)) > EVENT_PAYLOAD_MAX_BYTES
+
+    bounded = truncate_heartbeat_payload(raw_payload)
+    assert len(canonical_bytes(bounded)) <= EVENT_PAYLOAD_MAX_BYTES
+    assert 0 < len(bounded["active"]) < len(huge_active)
+    assert bounded["queued"] == 12
+
+    record = _event(OutboundEventType.HEARTBEAT, HarnessStage.RUNNING, raw_payload)
+    assert len(canonical_bytes(record["payload"])) <= EVENT_PAYLOAD_MAX_BYTES
+    assert record["digest"] == event_payload_digest(record["payload"])
+    HostedEvent.model_validate({**record, "sequence": 1})
+
+
+def test_enforce_event_payload_cap_preserves_hard_rejection_for_unbounded_types() -> None:
+    oversized = {
+        "inputs_digest": "sha256:" + "1" * 64,
+        "baseline_ref": "x" * (EVENT_PAYLOAD_MAX_BYTES + 100),
+    }
+    unchanged = enforce_event_payload_cap(OutboundEventType.BASELINE_FROZEN, oversized)
+    assert unchanged == oversized
+
+
+def test_sanitize_rejected_event_record_redacts_call_monitor_listen_url() -> None:
+    listen_url = "wss://monitor.vapi.ai/listen/secret-bearer-token"
+    record = _event(
+        OutboundEventType.CALL_MONITOR,
+        HarnessStage.RUNNING,
+        {
+            "scenario_key": "s1",
+            "provider": "vapi",
+            "listen_url": listen_url,
+            "expires_at": "2026-08-25T11:14:03.412Z",
+        },
+    )
+    raw_bytes = canonical_bytes({**record, "sequence": 1})
+    sanitized_bytes, extracted_secrets = sanitize_rejected_event_record(raw_bytes)
+    assert extracted_secrets == (listen_url,)
+    assert listen_url.encode("utf-8") not in sanitized_bytes
+    decoded = json.loads(sanitized_bytes.decode("utf-8"))
+    assert decoded["payload"] == {
+        "scenario_key": "s1",
+        "provider": "vapi",
+        "expires_at": "2026-08-25T11:14:03.412Z",
+        "redacted": True,
+    }
+
+
+def test_sanitize_rejected_event_record_leaves_non_call_monitor_events_unchanged() -> None:
+    record = _event(
+        OutboundEventType.HEARTBEAT,
+        HarnessStage.RUNNING,
+        {"active": ["s1"], "queued": 2},
+    )
+    raw_bytes = canonical_bytes({**record, "sequence": 1})
+    sanitized_bytes, extracted_secrets = sanitize_rejected_event_record(raw_bytes)
+    assert sanitized_bytes == raw_bytes
+    assert extracted_secrets == ()
+
+
+def test_events_client_flush_bounds_transport_timeout_by_deadline(tmp_path: Path) -> None:
+    spool = OutboundSpool(tmp_path, "events", sequenced=True)
+    _spooled_log_event(spool, "event_timeout")
+    recorded_timeouts: list[float] = []
+    platform = _platform()
+    original_request = platform.request
+
+    def recording_request(
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+        data: Any = None,
+        timeout: float = 30.0,
+    ) -> TransportResponse:
+        recorded_timeouts.append(timeout)
+        return original_request(
+            method, url, headers=headers, json_body=json_body, data=data, timeout=timeout
+        )
+
+    platform.request = recording_request  # type: ignore[method-assign]
+    client = EventsClient(
+        _capabilities(),
+        spool,
+        platform,
+        sleep=lambda _seconds: None,
+        now=lambda: 100.0,
+    )
+    result = client.flush(deadline=101.75)
+    assert result.error is None
+    assert recorded_timeouts == [pytest.approx(1.75)]
