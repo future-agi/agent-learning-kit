@@ -1721,6 +1721,86 @@ def _lose_then_replay(
     return [event for event in client.events if event["kind"] == "turn_completed"]
 
 
+@pytest.mark.parametrize(
+    ("kind", "outcome", "local_marker", "legacy", "terminal"),
+    [
+        ("user_message", "failed", "completed", True, "completed"),
+        ("nudge", "interrupted", "ended", False, "ended"),
+        ("user_message", "interrupted", "retried", False, "completed"),
+        ("nudge", "failed", "retried", True, "ended"),
+        ("nudge", "success", "retried", False, "completed"),
+    ],
+)
+def test_restart_pairs_local_undelivered_ending_with_terminal_marker(
+    tmp_path, monkeypatch, kind, outcome, local_marker, legacy, terminal
+):
+    client = LosingClient(control_only=True)
+    client.lost = True  # Redelivery succeeds.
+    journal, aggregate = ".futureagi-conversation.json", ".futureagi-turn-endings.json"
+    entries = client.sessions["futureagi-coordinator-state"] = [
+        {"files": {journal: {"turn": "retried", "remote": "completed"}}}
+    ]
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    monkeypatch.setattr(runtime, "_turn_usage", lambda: {"usage": {"tokens_in": 13}})
+    ending = runtime._end_turn("turn", outcome)
+    if legacy:
+        next(tmp_path.glob(".futureagi-turn-ending-*.json")).unlink()
+        (tmp_path / aggregate).write_text(json.dumps({"turn": ending}))
+    runtime._write_journal({"turn": local_marker, "unrelated": "completed"})
+
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    if local_marker in {"completed", "ended"}:
+        assert restarted._read_journal()["turn"] == local_marker
+
+    emit = client.emit
+
+    async def check_before_ack(kind, **kwargs):
+        if kind == "turn_completed":
+            assert entries[-1]["files"].get(aggregate) == {"turn": ending}
+            assert entries[-1]["files"][journal]["turn"] == terminal
+        return await emit(kind, **kwargs)
+
+    monkeypatch.setattr(client, "emit", check_before_ack)
+    asyncio.run(
+        restarted._handle(
+            {"sequence": 1, "message_id": "turn", "kind": kind, "payload": {}}
+        )
+    )
+    assert restarted._read_journal() == {"turn": terminal, "remote": "completed"}
+    expected = {**ending, "replayed": True} if terminal == "completed" else ending
+    assert client.events[-1]["payload"] == expected
+    assert not any(e["kind"] == "turn_interrupted" for e in client.events)
+    assert any(e["kind"] == "checkpoint_committed" for e in client.events) == (
+        kind == "nudge" and terminal == "completed"
+    )
+    assert len(entries) == 2
+    if kind == "user_message":
+        asyncio.run(
+            restarted._handle(
+                {"sequence": 1, "message_id": "turn", "kind": kind, "payload": {}}
+            )
+        )
+        assert len(entries) == 2  # Already stored: no second append.
+
+
+def test_workspace_replays_control_shard_without_terminal_marker(tmp_path, monkeypatch):
+    control = _runtime(tmp_path, LosingClient(control_only=True), monkeypatch)
+    control._write_journal({"turn": "retried"})
+    monkeypatch.setattr(control, "_turn_usage", lambda: {"usage": {"tokens_in": 13}})
+    ending = control._end_turn("turn", "success")
+
+    client = BuilderClient()
+    workspace = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(
+        workspace._handle(
+            {"sequence": 1, "message_id": "turn", "kind": "user_message", "payload": {}}
+        )
+    )
+    assert client.events[-1]["payload"] == {**ending, "replayed": True}
+    assert workspace._read_journal()["turn"] == "completed"
+
+
 def test_a_turn_whose_ending_was_lost_replays_its_usage_after_a_restart(
     tmp_path, monkeypatch
 ):
@@ -1798,6 +1878,78 @@ def test_a_lost_failed_or_interrupted_ending_comes_back_in_a_fresh_sandbox(
     assert payload["outcome"] == outcome
     assert payload["usage"]["tokens_in"] == 40
     assert payload["usage"]["usd"] == 0.02
+
+
+@pytest.mark.parametrize("operation", ["replay", "checkpoint", "save", "rerun"])
+def test_workspace_mode_restores_control_shards_before_archiving(
+    tmp_path, monkeypatch, operation
+):
+    name = ".futureagi-turn-endings.json"
+    old = {"command_message_id": "old", "outcome": "success"}
+    (tmp_path / name).write_text(
+        json.dumps({"old": old, "retry": {**old, "command_message_id": "retry"}})
+    )
+    control = _runtime(tmp_path, LosingClient(control_only=True), monkeypatch)
+    ending = control._end_turn("retry", "interrupted")
+    expected = {"old": old, "retry": ending}
+
+    client = BuilderClient()
+    workspace = _runtime(tmp_path, client, monkeypatch)
+    if operation == "replay":
+        assert workspace._turn_ending("retry") == ending
+        return
+
+    async def archive(root):
+        assert sorted(p.name for p in root.glob(".futureagi-turn-ending*.json")) == [
+            name
+        ]
+        assert json.loads((root / name).read_text()) == expected
+        return {"digest": "synthetic", "state": "running", "stage": "builder"}
+
+    monkeypatch.setattr(client, "checkpoint", archive)
+    if operation == "checkpoint":
+        asyncio.run(workspace._checkpoint())
+    elif operation == "save":
+        monkeypatch.setattr(
+            "fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None
+        )
+        assert asyncio.run(workspace._save_changes(force=True))["applied"]
+    else:
+        monkeypatch.setattr(client, "rerun", archive, raising=False)
+        asyncio.run(workspace._run_platform_simulation({}))
+
+
+def test_workspace_checkpoint_retries_unread_ending_shard(tmp_path, monkeypatch):
+    control = _runtime(tmp_path, LosingClient(control_only=True), monkeypatch)
+    ending = control._end_turn("retry", "interrupted")
+    (shard,) = tmp_path.glob(".futureagi-turn-ending-*.json")
+    original = shard.read_bytes()
+    client = BuilderClient()
+    workspace = _runtime(tmp_path, client, monkeypatch)
+    read_text = Path.read_text
+
+    def fail_shard_read(path, *args, **kwargs):
+        if path == shard:
+            raise OSError("transient shard read failure")
+        return read_text(path, *args, **kwargs)
+
+    archived = []
+
+    async def archive(root):
+        archived.append(json.loads((root / ".futureagi-turn-endings.json").read_text()))
+        return {}
+
+    monkeypatch.setattr(client, "checkpoint", archive)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", fail_shard_read)
+        with pytest.raises(OSError, match="transient shard read failure"):
+            asyncio.run(workspace._checkpoint())
+    assert shard.read_bytes() == original
+    assert not archived
+
+    asyncio.run(workspace._checkpoint())
+    assert archived == [{"retry": ending}]
+    assert not shard.exists()
 
 
 def test_workspace_checkpoint_archives_one_ending_file_and_replays_turns(tmp_path, monkeypatch):
@@ -1965,6 +2117,145 @@ def test_checkpoint_retries_only_a_locally_persisted_ending(tmp_path, monkeypatc
     assert entries[-1]["files"][name] == {"new": ending}
     asyncio.run(runtime._checkpoint())
     assert name not in entries[-1]["files"]
+
+
+def test_reused_workspace_reuploads_only_shards_without_coordinator_endings(
+    tmp_path, monkeypatch
+):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    stale = runtime._end_turn("recorded", "failed")
+    pending = runtime._end_turn("pending", "interrupted")
+    authoritative = {**stale, "outcome": "success", "usage": {"tokens_in": 23}}
+    name = ".futureagi-turn-endings.json"
+    entries = client.sessions["futureagi-coordinator-state"] = [
+        {"files": {name: {"recorded": stale}}},
+        {"files": {name: {"recorded": authoritative}}},
+    ]
+
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    assert restarted._turn_ending("recorded") == authoritative
+    assert restarted._turn_ending("pending") == pending
+    asyncio.run(restarted._checkpoint())
+    assert entries[-1]["files"][name] == {"pending": pending}
+    asyncio.run(restarted._checkpoint())
+    assert name not in entries[-1]["files"]
+
+
+def test_control_only_compacts_acknowledged_endings_in_batches(tmp_path, monkeypatch):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    aggregate = ".futureagi-turn-endings.json"
+    loose = ".futureagi-turn-ending-*.json"
+    snapshot_sizes = []
+    write = runtime._write_dotfile
+
+    def record_write(name, body):
+        if name == aggregate:
+            snapshot_sizes.append(len(body))
+        write(name, body)
+
+    monkeypatch.setattr(runtime, "_write_dotfile", record_write)
+    expected = {}
+    tokens = iter(range(1024))
+    monkeypatch.setattr(
+        runtime, "_turn_usage", lambda: {"usage": {"tokens_in": next(tokens)}}
+    )
+    for i in range(1024):
+        key = f"turn/{i}"
+        expected[key] = runtime._end_turn(
+            key, ("failed", "success", "interrupted")[i % 3]
+        )
+        asyncio.run(runtime._checkpoint())
+
+    assert len(list(tmp_path.glob(loose))) < len(expected) // 4
+    # Count records encoded, not just snapshot writes: fixed-size intervals would
+    # still serialize a quadratically growing number of historical records.
+    assert 0 < sum(snapshot_sizes) < 12 * len(expected)
+    for _ in range(2):
+        restarted = _runtime(tmp_path, client, monkeypatch)
+        assert restarted._read_turn_endings() == expected
+
+
+def test_control_only_compaction_preserves_inflight_replacement(tmp_path, monkeypatch):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    for i in range(64):
+        runtime._end_turn(str(i), "success")
+    runtime._end_turn("inflight", "failed")
+    append = client.append_session
+
+    async def interrupted_append(*args):
+        await append(*args)
+        runtime._end_turn("inflight", "interrupted")
+        runtime._end_turn("new", "success")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "append_session", interrupted_append)
+        asyncio.run(runtime._checkpoint())
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    assert restarted._turn_ending("inflight")["outcome"] == "interrupted"
+    asyncio.run(restarted._checkpoint())
+    added = client.sessions["futureagi-coordinator-state"][-1]["files"][
+        ".futureagi-turn-endings.json"
+    ]
+    assert restarted._turn_ending("new")["outcome"] == "success"
+    assert added == {key: restarted._turn_ending(key) for key in ("inflight", "new")}
+    assert len(list(tmp_path.glob(".futureagi-turn-ending-*.json"))) < 64
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_interrupted_restore_workspace_replay_keeps_remote_ending(
+    tmp_path, monkeypatch, legacy
+):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    first = runtime._end_turn("retry", "failed")
+    asyncio.run(runtime._checkpoint())
+    stale = runtime._end_turn("retry", "interrupted")
+    if legacy:
+        (shard,) = tmp_path.glob(".futureagi-turn-ending-*.json")
+        shard.write_text(json.dumps({"retry": stale}))
+    remote = {**first, "outcome": "success", "usage": {"tokens_in": 23}}
+    name = ".futureagi-turn-endings.json"
+    client.sessions["futureagi-coordinator-state"].append(
+        {
+            "files": {
+                name: {"retry": remote},
+                ".futureagi-conversation.json": {"retry": "completed"},
+            }
+        }
+    )
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    write = restarted._write_dotfile
+
+    def stop_after_replace(filename, body):
+        write(filename, body)
+        if filename == name:
+            raise OSError("stopped after replace")
+
+    monkeypatch.setattr(restarted, "_write_dotfile", stop_after_replace)
+    with pytest.raises(OSError, match="stopped after replace"):
+        asyncio.run(restarted._restore_coordinator_state())
+    replay = BuilderClient()
+    workspace = _runtime(tmp_path, replay, monkeypatch)
+    asyncio.run(
+        workspace._handle(
+            {
+                "sequence": 1,
+                "message_id": "retry",
+                "kind": "user_message",
+                "payload": {"content": "hello"},
+            }
+        )
+    )
+    assert [
+        event["payload"] for event in replay.events if event["kind"] == "turn_completed"
+    ] == [
+        {**remote, "replayed": True},
+    ]
 
 
 def test_an_endings_file_that_is_not_an_object_is_ignored(tmp_path, monkeypatch):

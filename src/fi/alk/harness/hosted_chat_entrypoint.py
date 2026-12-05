@@ -934,6 +934,7 @@ class HostedChatRuntime:
         # adds only new or changed endings, not the whole history of them.
         self._endings: dict[str, dict[str, Any]] | None = None
         self._pending_endings: dict[str, dict[str, Any]] = {}
+        self._loose_ending_paths: set[Path] = set()
         self._skipped_endings: set[str] = set()
         # The rebuild command this sandbox runs.
         self._nudge: dict[str, Any] | None = None
@@ -2128,6 +2129,7 @@ class HostedChatRuntime:
         for _attempt in range(3):
             try:
                 async with self._checkpoint_lock:
+                    self._consolidate_ending_shards()
                     stored = await self.client.checkpoint(self.workspace)
                     digest = str(stored.get("digest") or "")
                     result = (
@@ -2717,10 +2719,31 @@ class HostedChatRuntime:
         if self._control_only():
             # A command id is an opaque wire value, not a workspace path.
             digest = hashlib.sha256(message_id.encode()).hexdigest()
-            self._write_dotfile(f"{_ENDING_PREFIX}{digest}.json", {message_id: ending})
+            name = f"{_ENDING_PREFIX}{digest}.json"
+            predecessors = []
+            previous = endings.get(message_id)
+            if previous is not None:
+                path = self.workspace / name
+                if path in self._loose_ending_paths:
+                    loose, lineage = self._read_ending_shard(path)
+                    if loose.get(message_id) == previous and lineage:
+                        predecessors.extend(lineage)
+                version = self._ending_version(previous)
+                if version not in predecessors:
+                    predecessors.append(version)
+            self._write_dotfile(
+                name,
+                {
+                    "version": 1,
+                    "predecessors": predecessors,
+                    "endings": {message_id: ending},
+                },
+            )
+            self._loose_ending_paths.add(self.workspace / name)
             self._pending_endings[message_id] = ending
         else:
-            # A workspace checkpoint packs every file. Keep a single archive member.
+            # A stale shard must not shadow this update on the next restart.
+            self._consolidate_ending_shards()
             self._write_dotfile(_TURN_ENDINGS, {**endings, message_id: ending})
         endings[message_id] = ending
         return ending
@@ -2735,19 +2758,77 @@ class HostedChatRuntime:
 
     def _read_turn_endings(self) -> dict[str, dict[str, Any]]:
         if self._endings is None:
-            endings = self._read_ending_file(self.workspace / _TURN_ENDINGS)
+            endings, _ = self._load_turn_endings({})
             if self._control_only():
-                for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
-                    endings.update(self._read_ending_file(path))
                 self._pending_endings.update(endings)
             self._endings = endings
         return self._endings
 
-    def _read_ending_file(self, path: Path) -> dict[str, dict[str, Any]]:
+    @staticmethod
+    def _ending_version(ending: dict[str, Any]) -> str:
+        encoded = json.dumps(ending, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    def _read_ending_shard(
+        self, path: Path
+    ) -> tuple[dict[str, dict[str, Any]], list[str] | None]:
+        body = self._read_ending_file(path)
+        if isinstance(body, dict) and body.get("version") == 1:
+            lineage = body.get("predecessors")
+            return self._valid_endings(body.get("endings")), lineage if isinstance(
+                lineage, list
+            ) else []
+        return self._valid_endings(body), None
+
+    def _load_turn_endings(
+        self,
+        remote: dict[str, dict[str, Any]],
+    ) -> tuple[dict[str, dict[str, Any]], list[Path]]:
+        endings = self._valid_endings(
+            self._read_ending_file(self.workspace / _TURN_ENDINGS)
+        )
+        endings.update(remote)
+        superseded = []
+        for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
+            loose, lineage = self._read_ending_shard(path)
+            if loose:
+                self._loose_ending_paths.add(path)
+            legacy_conflict = False
+            for key, value in loose.items():
+                previous = endings.get(key)
+                if previous is None or value == previous:
+                    endings[key] = value
+                elif lineage is None:
+                    if key in remote:
+                        legacy_conflict = True
+                    else:
+                        endings[key] = value  # legacy workspace: aggregate, then shards
+                elif self._ending_version(previous) in lineage:
+                    endings[key] = value
+            if legacy_conflict:
+                # Old shards have no compare condition. Resolve the conflict on disk
+                # before installing the aggregate: cleanup can be interrupted.
+                self._write_dotfile(path.name, {key: endings[key] for key in loose})
+            if all(key in remote and endings[key] == remote[key] for key in loose):
+                superseded.append(path)
+        return endings, superseded
+
+    def _consolidate_ending_shards(self) -> None:
+        shards = list(self.workspace.glob(f"{_ENDING_PREFIX}*.json"))
+        if shards:
+            # Install the complete history atomically before removing any shard.
+            self._write_dotfile(_TURN_ENDINGS, self._read_turn_endings())
+            for path in shards:
+                path.unlink(missing_ok=True)
+            self._loose_ending_paths.clear()
+
+    def _read_ending_file(self, path: Path) -> Any:
         try:
-            body = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
             return {}
+
+    def _valid_endings(self, body: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(body, dict):
             return {}
         endings: dict[str, dict[str, Any]] = {}
@@ -2857,27 +2938,38 @@ class HostedChatRuntime:
 
         journal = self._read_journal()
         state = str(journal.get(message_id) or "")
-        if state == "completed":
-            if self._nudge is not None:
+        repair_marker = False
+        if state not in {"completed", "ended"}:
+            # Older writers could stop after persisting the ending but before its
+            # journal write. Redelivery tells us whether a failed turn was a rebuild.
+            ending = self._read_turn_endings().get(message_id)
+            if ending is not None:
+                if ending["outcome"] == "success":
+                    journal[message_id] = "completed"
+                    self._write_journal(journal)
+                else:
+                    self._journal_unsuccessful(journal, message_id)
+                state = journal[message_id]
+                repair_marker = True
+        if state in {"completed", "ended"}:
+            if state == "completed":
+                replay = {**self._turn_ending(message_id), "replayed": True}
+            else:
+                replay = self._turn_ending(message_id, outcome="failed")
+            if state == "completed" and self._nudge is not None:
                 # The turn's final workspace, holding its result, is what lands.
                 await self.client.emit(
                     "checkpoint_committed",
                     stage=self.conversation.stage_name,
                     payload=await self._checkpoint(),
                 )
+            elif repair_marker or message_id in self._pending_endings:
+                # Store the recovered pair before acknowledging, without promoting a rebuild.
+                await self._checkpoint()
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
-                payload={**self._turn_ending(message_id), "replayed": True},
-                acknowledge_through=sequence,
-            )
-            return
-        if state == "ended":
-            # A rebuild turn that did not succeed fails again; nothing of it lands.
-            await self.client.emit(
-                "turn_completed",
-                stage=self.conversation.stage_name,
-                payload=self._turn_ending(message_id, outcome="failed"),
+                payload=replay,
                 acknowledge_through=sequence,
             )
             return
@@ -3379,7 +3471,9 @@ class HostedChatRuntime:
                 queue.task_done()
 
     async def _run_platform_simulation(self, _args: dict[str, Any]) -> dict[str, Any]:
-        status = await self.client.rerun(self.workspace)
+        async with self._checkpoint_lock:
+            self._consolidate_ending_shards()
+            status = await self.client.rerun(self.workspace)
         return {
             "content": [
                 {
@@ -3703,9 +3797,25 @@ class HostedChatRuntime:
                 for key, ending in new_endings.items():
                     if self._pending_endings.get(key) is ending:
                         del self._pending_endings[key]
+                self._compact_turn_endings()
                 return {"control_only": True, "stored": True}
         async with self._checkpoint_lock:
+            self._consolidate_ending_shards()
             return await self.client.checkpoint(self.workspace)
+
+    def _compact_turn_endings(self) -> None:
+        # A concurrent ending may have been recorded while the append was in flight.
+        # Keep its loose file until the coordinator acknowledges it.
+        if self._pending_endings:
+            return
+        endings = self._read_turn_endings()
+        # Pay for rewriting the snapshot only after a proportional batch of new files.
+        if len(self._loose_ending_paths) < max(32, len(endings) // 8):
+            return
+        self._write_dotfile(_TURN_ENDINGS, endings)
+        for path in self._loose_ending_paths:
+            path.unlink(missing_ok=True)
+        self._loose_ending_paths.clear()
 
     def _coordinator_state_key(self) -> dict[str, str]:
         return {
@@ -3719,7 +3829,28 @@ class HostedChatRuntime:
         entries = body.get("entries") or []
         if not entries:
             return
-        files = entries[-1]["files"]
+        # Each entry holds only the endings added since the one before it.
+        endings: dict[str, Any] = {}
+        for entry in entries:
+            added = (entry.get("files") or {}).get(_TURN_ENDINGS)
+            if isinstance(added, dict):
+                endings.update(added)
+        files = dict(entries[-1]["files"])
+        # A missing ending or a proven local replacement can bring its marker along.
+        remote = self._valid_endings(endings)
+        reconciled, superseded = self._load_turn_endings(remote)
+        local_only = {
+            key: value for key, value in reconciled.items() if value != remote.get(key)
+        }
+        if local_only:
+            journal = self._read_journal()
+            terminal = {
+                key: journal[key]
+                for key in local_only
+                if journal.get(key) in {"completed", "ended"}
+            }
+            if terminal:
+                files[_JOURNAL] = {**files.get(_JOURNAL, {}), **terminal}
         for name in (_JOURNAL, _PENDING_QUESTION):
             path = self.workspace / name
             if name in files:
@@ -3728,25 +3859,17 @@ class HostedChatRuntime:
                 temporary.replace(path)
             else:
                 path.unlink(missing_ok=True)
-        # Each entry holds only the endings added since the one before it.
-        endings: dict[str, Any] = {}
-        for entry in entries:
-            added = (entry.get("files") or {}).get(_TURN_ENDINGS)
-            if isinstance(added, dict):
-                endings.update(added)
         path = self.workspace / _TURN_ENDINGS
-        if endings:
-            temporary = path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(endings), encoding="utf-8")
-            temporary.replace(path)
+        # Install the reconciled snapshot before discarding superseded local shards.
+        self._endings = reconciled
+        self._pending_endings = local_only
+        if self._endings:
+            self._write_dotfile(_TURN_ENDINGS, self._endings)
         else:
             path.unlink(missing_ok=True)
-        # Local records can include an ending whose coordinator append failed.
-        self._endings = None
-        self._pending_endings.clear()
-        for key, value in self._read_turn_endings().items():
-            if endings.get(key) == value:
-                self._pending_endings.pop(key, None)
+        for shard in superseded:
+            shard.unlink(missing_ok=True)
+            self._loose_ending_paths.discard(shard)
         self.conversation = self._conversation()
 
     def _provider_sessions(self) -> dict[str, str]:
