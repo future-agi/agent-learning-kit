@@ -9,7 +9,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from fi.cli.utils.console import terminal_safe
+from fi.cli.utils.console import html_safe, terminal_safe
 
 
 def format_results(
@@ -44,7 +44,7 @@ def format_results(
         text = _to_json(results)
 
     if output_path:
-        with open(output_path, "w") as f:
+        with open(output_path, "w", encoding="utf-8") as f:
             f.write(text)
 
     return text
@@ -105,11 +105,11 @@ def _to_html(results) -> str:
     rows_html = ""
     for r in results:
         rows_html += (
-            f"<tr><td>{r.name}</td><td>{r.output}</td>"
-            f"<td>{r.reason or ''}</td><td>{r.runtime}</td></tr>\n"
+            f"<tr><td>{html_safe(r.name)}</td><td>{html_safe(r.output)}</td>"
+            f"<td>{html_safe(r.reason or '')}</td><td>{html_safe(r.runtime)}</td></tr>\n"
         )
     return f"""<!DOCTYPE html>
-<html><head><title>Evaluation Results</title>
+<html><head><meta charset="utf-8"><title>Evaluation Results</title>
 <style>
   body {{ font-family: sans-serif; margin: 2rem; }}
   table {{ border-collapse: collapse; width: 100%; }}

@@ -1,5 +1,7 @@
 """Console utilities for CLI output."""
 
+import html
+
 from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
@@ -27,6 +29,15 @@ def terminal_safe(value: object, *, multiline: bool = True) -> str:
         else ch
         for ch in text
     )
+
+
+def html_safe(value: object) -> str:
+    """Return ``value`` as text escaped for HTML element content and quoted attributes.
+
+    Every report field written into an HTML document goes through this helper, so
+    ``<``, ``>``, ``&``, ``"`` and ``'`` always render as text.
+    """
+    return html.escape(str(value), quote=True)
 
 
 def print_error(message: str, title: str = "Error", *, console: Console = console) -> None:

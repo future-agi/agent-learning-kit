@@ -210,8 +210,9 @@ def test_guardrails_scanner_exception_blocks_as_error(monkeypatch, mode):
 
 
 # ---------------------------------------------------------------------------
-# Eval CLI reports: fields render literally, CSV text cells are guarded and
-# terminal control characters are escaped. Here because kit-tests runs this file.
+# Eval CLI reports: fields render literally, CSV text cells are guarded,
+# terminal control characters are escaped and HTML output escapes every field.
+# Here because kit-tests runs this file.
 # ---------------------------------------------------------------------------
 
 import importlib  # noqa: E402
@@ -392,3 +393,137 @@ def test_eval_cli_report_fields_escape_terminal_control_characters():
     assert "o" + shown(csi) + "2J" in output
     assert "r" + shown(delete) + shown(esc) + "]0;t" + shown(bell) in output
     assert "c" + shown(esc) + "[2J" in output
+
+
+def test_eval_cli_html_reports_escape_every_field(eval_report_run, monkeypatch, capsys, tmp_path):
+    import tempfile
+    from unittest.mock import Mock
+
+    from fi.evals.types import BatchRunResult, EvalResult
+
+    view_command = importlib.import_module("fi.cli.commands.view")
+
+    payload = '<script>alert(1)</script> "><img src=x onerror=alert(1)> \'><b> Tom & Jerry'
+    escaped = (
+        "&lt;script&gt;alert(1)&lt;/script&gt; "
+        "&quot;&gt;&lt;img src=x onerror=alert(1)&gt; &#x27;&gt;&lt;b&gt; Tom &amp; Jerry"
+    )
+    # A stored run record can be edited by hand; these go into history.json below.
+    # The run id has no "/" because the view command also uses it in a file name.
+    run_id = "id<img src=x onerror='alert(1)'>\"&"
+    run_id_escaped = "id&lt;img src=x onerror=&#x27;alert(1)&#x27;&gt;&quot;&amp;"
+    # The report shows the first 19 characters of the timestamp; this fits.
+    timestamp = "<i x='t'>\"&</i>"
+    timestamp_escaped = "&lt;i x=&#x27;t&#x27;&gt;&quot;&amp;&lt;/i&gt;"
+    evaluator = Mock()
+    # runtime is typed int; model_construct lets a string reach the report writers.
+    evaluator.return_value.evaluate.return_value = BatchRunResult(eval_results=[
+        EvalResult.model_construct(
+            name="name:" + payload,
+            output="out:" + payload,
+            reason="why:" + payload,
+            runtime="rt:" + payload,
+        ),
+    ])
+    monkeypatch.setattr("fi.evals.evaluator.Evaluator", evaluator)
+    # The template name is run metadata; the saved-run HTML shows it as a tag.
+    config = Path(eval_report_run[-1])
+    settings = json.loads(config.read_text(encoding="utf-8"))
+    settings["evaluations"][0]["template"] = "tpl:" + payload
+    # Assertion metrics average runtimes, which a text runtime cannot do.
+    settings.pop("assertions", None)
+    config.write_text(json.dumps(settings), encoding="utf-8")
+
+    assert main([*eval_report_run, "--output", "html"]) == 0
+    live = capsys.readouterr().out
+
+    history_path = Path.cwd() / ".fi" / "runs" / "history.json"
+    history = json.loads(history_path.read_text(encoding="utf-8"))
+    assert len(history) == 1
+    history[0]["run_id"] = run_id
+    history[0]["timestamp"] = timestamp
+    history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+    opened = []
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(view_command.webbrowser, "open", opened.append)
+    assert main(["eval-cli", "view", "--last"]) == 0
+    assert len(opened) == 1 and opened[0].startswith("file://")
+    viewed_path = Path(opened[0][len("file://"):])
+    assert viewed_path.parent == tmp_path
+    viewed = viewed_path.read_text(encoding="utf-8")
+
+    exported_path = tmp_path / "report.html"
+    assert main(["eval-cli", "export", "--last", "-o", str(exported_path), "-f", "html"]) == 0
+    exported = exported_path.read_text(encoding="utf-8")
+    capsys.readouterr()
+
+    for document in (live, viewed, exported):
+        assert '<meta charset="utf-8">' in document
+        for raw in (
+            payload, "<script", "</script>", '"><img', "<img", "'><b>", "Tom & Jerry",
+        ):
+            assert raw not in document
+        for escaped_form in ("&lt;script&gt;", "&quot;", "&#x27;", "&amp;"):
+            assert escaped_form in document
+        for label in ("name:", "out:", "why:"):
+            assert label + escaped in document
+        assert "<td>rt:" + escaped + "</td>" in document
+    for document in (viewed, exported):
+        assert 'title="why:' + escaped + '"' in document
+        assert '<span class="template-tag">tpl:' + escaped + "</span>" in document
+        for raw in (run_id, timestamp):
+            assert raw not in document
+        assert "<title>Evaluation Results - " + run_id_escaped + "</title>" in document
+        assert "Run ID: " + run_id_escaped + " | " + timestamp_escaped + "</p>" in document
+
+
+# Code security leaderboard HTML export escapes model names, labels and cells.
+def test_security_leaderboard_html_escapes_every_field():
+    from fi.evals.metrics.code_security.benchmarks.types import BenchmarkResult, CWEBreakdown
+    from fi.evals.metrics.code_security.reports.leaderboard import SecurityLeaderboard
+
+    payload = '<script>alert(1)</script> "><img src=x onerror=alert(1)> Tom & Jerry'
+    escaped = (
+        "&lt;script&gt;alert(1)&lt;/script&gt; "
+        "&quot;&gt;&lt;img src=x onerror=alert(1)&gt; Tom &amp; Jerry"
+    )
+    result = BenchmarkResult(
+        benchmark_name="bench",
+        language="python",
+        mode="instruct",
+        total_tests=2,
+        completed_tests=2,
+        func_at_k=0.5,
+        sec_at_k=0.5,
+        func_sec_at_k=0.5,
+        overall_security_score=0.5,
+        cwe_breakdown=[
+            CWEBreakdown(
+                cwe_id="cwe:" + payload,
+                total_tests=2,
+                secure_count=1,
+                vulnerable_count=1,
+                secure_rate=0.5,
+            ),
+        ],
+    )
+
+    document = SecurityLeaderboard.from_results({payload: [result]}).export_html()
+
+    for raw in (
+        payload,
+        "<script>alert(1)</script>",
+        '"><img src=x onerror=alert(1)>',
+        "<script",
+        "<img",
+        "Tom & Jerry",
+    ):
+        assert raw not in document
+    for escaped_form in ("&lt;script&gt;", "&quot;", "&amp;"):
+        assert escaped_form in document
+    assert "&amp;lt;" not in document
+    # Model name cell, CWE label cell and the recommendation label all escape.
+    assert "<td>" + escaped + "</td>" in document
+    assert "<td>cwe:" + escaped + "</td>" in document
+    assert "<li>**Best for cwe:" + escaped + "**: " + escaped + "</li>" in document

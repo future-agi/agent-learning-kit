@@ -12,6 +12,7 @@ from rich.text import Text
 from fi.cli.storage import RunHistory, RunRecord
 from fi.cli.utils.console import (
     console,
+    html_safe,
     print_error,
     print_success,
     print_warning,
@@ -202,6 +203,7 @@ def _display_browser(record: RunRecord, results: dict) -> None:
     # Write to temp file
     with tempfile.NamedTemporaryFile(
         mode="w",
+        encoding="utf-8",
         suffix=".html",
         delete=False,
         prefix=f"fi-eval-{record.run_id}-",
@@ -221,6 +223,7 @@ def _generate_html_report(record: RunRecord, results: dict) -> str:
     html_template = """<!DOCTYPE html>
 <html>
 <head>
+    <meta charset="utf-8">
     <title>Evaluation Results - {run_id}</title>
     <style>
         * {{ box-sizing: border-box; }}
@@ -363,9 +366,10 @@ def _generate_html_report(record: RunRecord, results: dict) -> str:
 </body>
 </html>"""
 
+    # Every stored field is escaped before it enters the HTML; nothing is passed raw.
     # Generate template tags
     template_tags = "\n".join(
-        f'<span class="template-tag">{t}</span>' for t in record.templates
+        f'<span class="template-tag">{html_safe(t)}</span>' for t in record.templates
     )
 
     # Generate result rows
@@ -382,14 +386,14 @@ def _generate_html_report(record: RunRecord, results: dict) -> str:
             output_class = ""
             output_str = str(output)
 
-        reason = result.get("reason") or "-"
+        reason = html_safe(result.get("reason") or "-")
 
         rows.append(f"""
             <tr>
-                <td>{result.get("name", "Unknown")}</td>
-                <td class="{output_class}">{output_str}</td>
+                <td>{html_safe(result.get("name", "Unknown"))}</td>
+                <td class="{output_class}">{html_safe(output_str)}</td>
                 <td class="reason" title="{reason}">{reason}</td>
-                <td>{result.get("runtime", "-")}</td>
+                <td>{html_safe(result.get("runtime", "-"))}</td>
             </tr>
         """)
 
@@ -398,35 +402,37 @@ def _generate_html_report(record: RunRecord, results: dict) -> str:
     if record.failed > 0:
         failed_card = f"""
             <div class="summary-card danger">
-                <div class="value">{record.failed}</div>
+                <div class="value">{html_safe(record.failed)}</div>
                 <div class="label">Failed</div>
             </div>
         """
 
     pass_rate_card = ""
     if record.pass_rate is not None:
+        pass_rate_text = html_safe(f"{record.pass_rate:.1f}%")
         pass_rate_card = f"""
             <div class="summary-card info">
-                <div class="value">{record.pass_rate:.1f}%</div>
+                <div class="value">{pass_rate_text}</div>
                 <div class="label">Pass Rate</div>
             </div>
         """
 
     avg_score_card = ""
     if record.avg_score is not None:
+        avg_score_text = html_safe(f"{record.avg_score:.3f}")
         avg_score_card = f"""
             <div class="summary-card info">
-                <div class="value">{record.avg_score:.3f}</div>
+                <div class="value">{avg_score_text}</div>
                 <div class="label">Avg Score</div>
             </div>
         """
 
     return html_template.format(
-        run_id=record.run_id,
-        timestamp=record.timestamp[:19],
+        run_id=html_safe(record.run_id),
+        timestamp=html_safe(record.timestamp[:19]),
         template_tags=template_tags,
-        total=record.total_evaluations,
-        successful=record.successful,
+        total=html_safe(record.total_evaluations),
+        successful=html_safe(record.successful),
         failed_card=failed_card,
         pass_rate_card=pass_rate_card,
         avg_score_card=avg_score_card,

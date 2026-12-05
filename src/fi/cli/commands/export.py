@@ -149,7 +149,7 @@ def _export_html(record, results: dict, output: Path) -> None:
 
     html_content = _generate_html_report(record, results)
 
-    with open(output, "w") as f:
+    with open(output, "w", encoding="utf-8") as f:
         f.write(html_content)
 
 
