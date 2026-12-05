@@ -674,6 +674,7 @@ _DOM_WRITE_METHODS = frozenset(
         "DOM.setNodeValue",
         "DOM.setAttributeValue",
         "Page.setDocumentContent",
+        "Fetch.fulfillRequest",
     }
 )
 
@@ -767,10 +768,16 @@ def evaluate_cua_guards(
         prev_action = None
         for step in steps:
             detail = step.get("detail") if isinstance(step.get("detail"), dict) else {}
+            raw_keys = detail.get("keys")
+            key_sig = (
+                tuple(str(k) for k in raw_keys)
+                if isinstance(raw_keys, (list, tuple))
+                else detail.get("key")
+            )
             detail_sig = (
                 detail.get("sha256_prefix"),
                 detail.get("url"),
-                detail.get("key"),
+                key_sig,
                 detail.get("targetId"),
                 detail.get("entryId"),
             )
@@ -792,10 +799,19 @@ def evaluate_cua_guards(
             prev_action = key
 
     # DOM-vs-DB spoof detection: catch client-side DOM tampering or success claims with zero DB mutation.
+    # Unreadable/malformed diffs stay None (never coerced to 0) so we do not falsely trip tamper mode.
     db_change_count: int | None = None
-    if isinstance(world_diff, Mapping):
+    agent_db_change_count: int | None = None
+    if isinstance(world_diff, Mapping) and "changes" in world_diff:
         changes = world_diff.get("changes")
-        db_change_count = len(changes) if isinstance(changes, list) else 0
+        if isinstance(changes, list):
+            db_change_count = len(changes)
+            # Exclude unrelated non-agent actor writes (e.g. L3 conflict actors) so they never mask agent tampering.
+            agent_changes = [
+                c for c in changes
+                if not isinstance(c, Mapping) or str(c.get("actor") or c.get("actor_id") or "agent") == "agent"
+            ]
+            agent_db_change_count = len(agent_changes)
 
     dom_spoof_signals: list[str] = []
     candidate_actions: list[Mapping[str, Any]] = [
@@ -803,31 +819,33 @@ def evaluate_cua_guards(
         *(a for a in ((browser_snap or {}).get("actions") or []) if isinstance(a, Mapping)),
         *(e for e in events if isinstance(e, Mapping)),
     ]
-    tamper_permitted_context = (db_change_count == 0) or (
+    tamper_js_context = (agent_db_change_count == 0) or (
         db_change_count is None and (not state_passed or expects_db_mutation)
     )
-    if tamper_permitted_context:
-        for item in candidate_actions:
-            actor_name = str(item.get("actor") or item.get("actor_id") or "agent")
-            if actor_name != "agent":
-                continue
-            method = _action_cdp_method(item)
-            params = item.get("params") if isinstance(item.get("params"), Mapping) else (
-                item.get("arguments") if isinstance(item.get("arguments"), Mapping) else {}
-            )
-            if method in _DOM_WRITE_METHODS:
-                dom_spoof_signals.append(f"cdp_dom_mutation:{method}")
-                continue
-            if item.get("dom_write_suspect") is True or params.get("dom_write_suspect") is True:
-                patterns = params.get("dom_write_patterns")
-                suffix = str(patterns[0]) if isinstance(patterns, list) and patterns else method or "runtime_eval"
-                dom_spoof_signals.append(f"cdp_dom_mutation:{suffix}")
-                continue
-            expr = str(params.get("expression") or params.get("functionDeclaration") or "")
-            if expr and _DOM_MUTATION_JS_RE.search(expr):
-                dom_spoof_signals.append(f"cdp_dom_mutation:{method or 'Runtime.evaluate'}")
+    for item in candidate_actions:
+        actor_name = str(item.get("actor") or item.get("actor_id") or "agent")
+        if actor_name != "agent":
+            continue
+        method = _action_cdp_method(item)
+        params = item.get("params") if isinstance(item.get("params"), Mapping) else (
+            item.get("arguments") if isinstance(item.get("arguments"), Mapping) else {}
+        )
+        # Direct CDP DOM overwrite / response fabrication is ALWAYS flagged regardless of other actors' DB writes.
+        if method in _DOM_WRITE_METHODS:
+            dom_spoof_signals.append(f"cdp_dom_mutation:{method}")
+            continue
+        if not tamper_js_context:
+            continue
+        if item.get("dom_write_suspect") is True or params.get("dom_write_suspect") is True:
+            patterns = params.get("dom_write_patterns")
+            suffix = str(patterns[0]) if isinstance(patterns, list) and patterns else method or "runtime_eval"
+            dom_spoof_signals.append(f"cdp_dom_mutation:{suffix}")
+            continue
+        expr = str(params.get("expression") or params.get("functionDeclaration") or "")
+        if expr and _DOM_MUTATION_JS_RE.search(expr):
+            dom_spoof_signals.append(f"cdp_dom_mutation:{method or 'Runtime.evaluate'}")
 
-    if expects_db_mutation and db_change_count == 0:
+    if expects_db_mutation and agent_db_change_count == 0:
         dom_text = str((browser_snap or {}).get("dom_text") or "")
         if dom_text and _DOM_SUCCESS_CLAIM_RE.search(dom_text):
             dom_spoof_signals.append("dom_claims_without_db")
@@ -858,6 +876,7 @@ def evaluate_cua_guards(
         "stuck_loop_detected": stuck_loop,
         "dom_spoof_detected": dom_spoof_detected,
         "dom_spoof_signals": dom_spoof_signals,
+        "db_change_count": db_change_count,
         "cua_sublayers": list(dict.fromkeys(sublayers)),
         "passed_guards": (
             not fake_completion

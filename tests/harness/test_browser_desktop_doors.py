@@ -150,9 +150,11 @@ def test_browser_session_live_cdp_proxy_perturbations_reset_and_visuals(tmp_path
     try:
         browser.start()
         env = browser.environment()
-        assert env["ALK_CDP_URL"].startswith("http://127.0.0.1:")
-        assert "/t/" in env["ALK_CDP_URL"]
-        assert Path(env["PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"]).is_file()
+        assert env["ALK_BROWSER_CDP_URL"].startswith("http://127.0.0.1:")
+        assert "/t/" in env["ALK_BROWSER_CDP_URL"]
+        assert "ALK_CDP_URL" not in env
+        assert "ALK_CDP_WS_URL" not in env
+        assert "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH" not in env
 
         # Navigate via host-mapped domain -> hits local loopback shop cleanly!
         browser.navigate("http://shop.customer.test/")
@@ -216,7 +218,7 @@ def test_desktop_session_live_xvfb_actions_browser_and_video(tmp_path: Path):
         assert env["XAUTHORITY"] and Path(env["XAUTHORITY"]).is_file()
         assert env["ALK_DESKTOP_URL"].startswith("http://127.0.0.1:")
         assert env["ALK_DESKTOP_TOKEN"]
-        assert env["ALK_CDP_URL"].startswith("http://127.0.0.1:")
+        assert env["ALK_BROWSER_CDP_URL"].startswith("http://127.0.0.1:")
 
         auth_headers = {"Authorization": f"Bearer {desktop.token}"}
 

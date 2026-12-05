@@ -5,21 +5,31 @@ Security & isolation invariants:
   **no raw unauthenticated TCP debug port exists on loopback** (cannot be bypassed via
   ``/proc/<pid>/cmdline``).
 - Under ``IsolationMode.PER_USER`` (``CAP_SETUID``/``CAP_SETGID``/``CAP_CHOWN``) or root,
-  Chromium is spawned with ``extra_groups=[]`` and dropped to ``svc-agent`` uid/gid with
-  ``sanitized_child_env`` (stripping all harness secrets).
-- Agents talk ONLY to ``CdpProxy`` using a per-world bearer/path token (UTF-8 constant-time
-  comparison -> 401 on invalid/non-ASCII tokens).
+  Chromium is spawned without ``preexec_fn`` (using ``start_new_session`` + ``pass_fds`` +
+  ``user``/``group``/``extra_groups=[]`` and a dedicated exec wrapper that sets
+  ``PR_SET_DUMPABLE=0`` on Linux, preferring dedicated ``svc-browser`` uid when provisioned
+  and falling back to ``svc-agent``) with ``sanitized_child_env`` (stripping all harness secrets).
+- Chromium launches with ``--disable-quic``, ``--force-webrtc-ip-handling-policy=disable_non_proxied_udp``,
+  and ``--proxy-bypass-list=<-loopback>`` so UDP/loopback traffic cannot bypass the browser proxy.
+- Agents talk ONLY to ``CdpProxy`` via ``ALK_BROWSER_CDP_URL`` using a per-world path/bearer token
+  (UTF-8 constant-time comparison -> 401 on invalid/non-ASCII tokens). The Chromium executable path
+  is never exported to the agent's environment.
 - ``CdpProxy`` enforces an explicit **allowlist** of safe CDP methods (blocking ``Browser.close``,
-  ``Browser.crash``, ``Browser.setDownloadBehavior``, ``Target.disposeBrowserContext``,
-  ``Target.closeTarget``, ``DOM.setFileInputFiles``, ``Storage.*``, ``Network.clearBrowserCookies``,
-  ``FileSystem.*``, etc.) and refuses ``/json/new``, ``/json/close``, ``/json/activate``.
+  ``Browser.crash``, ``Target.disposeBrowserContext``, ``Network.clearBrowserCookies``,
+  ``Storage.getCookies``, ``Fetch.fulfillRequest``, ``FileSystem.*``, etc.), constrains
+  ``Browser.setDownloadBehavior``, ``DOM.setFileInputFiles``, and ``Target.closeTarget`` to sandbox
+  paths/page targets, pins new tabs to the active isolated ``browserContextId``, validates
+  ``/devtools/page/<id>`` attachments, and refuses ``/json/new``, ``/json/close``, ``/json/activate``.
 - One shared ``validate_safe_url`` check enforces ``http://``, ``https://``, or ``about:blank``
   on BOTH agent CDP commands AND harness ``BrowserSession.navigate()`` (preventing phase-worker
   ``file:///proc/...`` reads).
+- Harness page reads (``dom_text``, ``dom_html``, ``local_storage``, ``capture_surface_state``, etc.)
+  execute inside a Blink isolated world (``Page.createIsolatedWorld``) so main-world JS prototype
+  tampering by an agent cannot spoof grader observations.
 - Pure synchronous pipe transport (no ``asyncio.run``), safe inside any event loop or worker thread.
 - ``CdpProxy.flush()`` drains the background WorldDoor writer queue before checks, resets, and close.
-- ``BrowserSession.reset()`` clears BOTH the default browser context (cookies, cache, storage, extra
-  targets) AND disposes/recreates the isolated ``BrowserContext``.
+- ``BrowserSession.reset()`` respawns a crashed browser, clears BOTH the default browser context
+  (cookies, cache, storage, extra targets) AND disposes/recreates the isolated ``BrowserContext``.
 """
 
 from __future__ import annotations
@@ -31,13 +41,16 @@ import hmac
 import json
 import logging
 import os
+import pwd
 import queue
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -182,11 +195,9 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "Network.setCacheDisabled",
         "Network.setBypassServiceWorker",
         "Network.emulateNetworkConditions",
-        "Storage.getCookies",
         "Fetch.enable",
         "Fetch.disable",
         "Fetch.continueRequest",
-        "Fetch.fulfillRequest",
         "Fetch.failRequest",
         "Fetch.continueResponse",
         "Input.setInterceptDrags",
@@ -572,8 +583,12 @@ def _compact_cdp_params(method: str, params: Mapping[str, Any]) -> dict[str, Any
 
 
 def find_chromium(explicit: str | None = None) -> str:
-    """Locate the pinned ALK Chromium binary."""
-    candidates = [explicit, os.environ.get("ALK_CHROMIUM_PATH"), *DEFAULT_CHROMIUM_PATHS]
+    """Locate the pinned ALK Chromium binary (``ALK_CHROMIUM`` or image default)."""
+    candidates = [
+        explicit,
+        os.environ.get("ALK_CHROMIUM"),
+        *DEFAULT_CHROMIUM_PATHS,
+    ]
     for candidate in candidates:
         if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
@@ -583,7 +598,7 @@ def find_chromium(explicit: str | None = None) -> str:
             return found
     raise FileNotFoundError(
         "No Chromium binary found (checked /usr/local/bin/alk-chromium and PATH). "
-        "Build from Dockerfile.hosted or set ALK_CHROMIUM_PATH."
+        "Build from Dockerfile.hosted or set ALK_CHROMIUM."
     )
 
 
@@ -603,29 +618,103 @@ def _free_port() -> int:
 
 
 def _kill_process_group(proc: subprocess.Popen[Any] | None, *, timeout: float = 5.0) -> None:
+    """Terminate the entire process group even if the main browser PID already exited (orphan renderers)."""
     if proc is None:
         return
     try:
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                return
-            except PermissionError:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if proc.poll() is None:
                 proc.terminate()
+        if proc.poll() is None:
             try:
                 proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    proc.kill()
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
+                pass
+        # Always escalate to SIGKILL on the process group so lingering renderers are never orphaned.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if proc.poll() is None:
+                proc.kill()
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
     except OSError:
         pass
+
+
+# Executed in a freshly exec'd single-threaded child (zero threaded preexec_fn deadlock):
+# binds Chromium's --remote-debugging-pipe endpoints onto FD 3 and FD 4, sets PR_SET_DUMPABLE=0
+# on Linux so same-uid processes cannot open /proc/<pid>/fd/3, closes extra FDs, and execs Chromium.
+_PIPE_EXEC_HELPER = (
+    "import ctypes, os, sys\n"
+    "r_fd = int(sys.argv[1])\n"
+    "w_fd = int(sys.argv[2])\n"
+    "argv = sys.argv[3:]\n"
+    "r_tmp = os.dup(r_fd)\n"
+    "w_tmp = os.dup(w_fd)\n"
+    "os.dup2(r_tmp, 3)\n"
+    "os.dup2(w_tmp, 4)\n"
+    "os.set_inheritable(3, True)\n"
+    "os.set_inheritable(4, True)\n"
+    "for fd in (r_tmp, w_tmp, r_fd, w_fd):\n"
+    "    if fd > 4:\n"
+    "        try:\n"
+    "            os.close(fd)\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "if sys.platform.startswith('linux'):\n"
+    "    try:\n"
+    "        ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "os.execv(argv[0], argv)\n"
+)
+
+
+def _resolve_browser_ugid(
+    agent_uid: int | None, agent_gid: int | None
+) -> tuple[int | None, int | None]:
+    """Prefer dedicated ``svc-browser`` uid when provisioned (closes same-uid ``/proc/<pid>/fd/3``),
+    falling back to ``agent_uid``/``agent_gid``."""
+    if not can_drop_privileges():
+        return agent_uid, agent_gid
+    preferred = os.environ.get("ALK_BROWSER_USER", "svc-browser").strip()
+    if preferred and agent_uid is not None:
+        try:
+            entry = pwd.getpwnam(preferred)
+            return entry.pw_uid, entry.pw_gid
+        except KeyError:
+            pass
+    return agent_uid, agent_gid
+
+
+def _cdp_call_timeout(method: str, params: Mapping[str, Any]) -> float:
+    """Configurable CDP call timeout (>= 60s for awaitPromise / navigations so Playwright waitFor* works)."""
+    raw = os.environ.get("ALK_CDP_CALL_TIMEOUT_SECONDS", "").strip()
+    base = 30.0
+    if raw:
+        try:
+            parsed = float(raw)
+            if 1.0 <= parsed < float("inf"):
+                base = parsed
+        except ValueError:
+            pass
+    if params.get("awaitPromise") or method in (
+        "Page.navigate",
+        "Page.reload",
+        "Page.navigateToHistoryEntry",
+    ):
+        return max(base, 65.0)
+    return base
 
 
 class _CdpProtocolError(RuntimeError):
@@ -646,6 +735,7 @@ class CdpPipeTransport:
     def __init__(self, write_fd: int, read_fd: int) -> None:
         self._write_fd = write_fd
         self._read_fd = read_fd
+        self._fd_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._next_id = 1
@@ -655,6 +745,10 @@ class CdpPipeTransport:
         self._closed = False
         self._reader = threading.Thread(target=self._read_loop, name="alk-cdp-pipe", daemon=True)
         self._reader.start()
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
 
     def add_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
         with self._state_lock:
@@ -668,7 +762,18 @@ class CdpPipeTransport:
         buf = bytearray()
         try:
             while not self._closed:
-                chunk = os.read(self._read_fd, 65536)
+                rfd = self._read_fd
+                if rfd < 0:
+                    break
+                try:
+                    ready, _, _ = select.select([rfd], [], [], 0.2)
+                except (OSError, ValueError):
+                    break
+                if not ready:
+                    continue
+                if self._closed or self._read_fd < 0:
+                    break
+                chunk = os.read(rfd, 65536)
                 if not chunk:
                     break
                 buf.extend(chunk)
@@ -690,7 +795,18 @@ class CdpPipeTransport:
         except OSError:
             pass
         finally:
+            self._close_read_fd()
             self._wake_all_closed()
+
+    def _close_read_fd(self) -> None:
+        with self._fd_lock:
+            rfd = self._read_fd
+            self._read_fd = -1
+        if rfd >= 0:
+            try:
+                os.close(rfd)
+            except OSError:
+                pass
 
     def _wake_all_closed(self) -> None:
         with self._state_lock:
@@ -841,14 +957,19 @@ class CdpPipeTransport:
 
     def close(self) -> None:
         self._closed = True
-        for fd in (self._write_fd, self._read_fd):
+        with self._write_lock:
+            wfd = self._write_fd
+            self._write_fd = -1
+        if wfd >= 0:
             try:
-                os.close(fd)
+                os.close(wfd)
             except OSError:
                 pass
         self._wake_all_closed()
-        if self._reader.is_alive():
+        if self._reader.is_alive() and threading.current_thread() is not self._reader:
             self._reader.join(timeout=2.0)
+        # Only close _read_fd after _reader has stopped (so _read_loop can never read a reused fd).
+        self._close_read_fd()
 
 
 class CdpProxy:
@@ -861,7 +982,7 @@ class CdpProxy:
 
     def __init__(
         self,
-        transport: CdpPipeTransport,
+        transport: CdpPipeTransport | None = None,
         action_log: ActionLog | None = None,
         log: ActionLog | None = None,
         recorder: VisualRecorder | None = None,
@@ -872,16 +993,19 @@ class CdpProxy:
         protected_target_id: Callable[[], str | None] | None = None,
         downloads_dir: Path | None = None,
         workspace_dir: Path | None = None,
+        on_attach: Callable[[], None] | None = None,
     ) -> None:
-        self._transport = transport
+        effective_log = action_log if action_log is not None else log
+        self._transport: CdpPipeTransport | None = transport
         self._active_context_id = active_context_id
         self._protected_session_id = protected_session_id
         self._protected_target_id = protected_target_id
         self._downloads_dir = downloads_dir
         self._workspace_dir = workspace_dir
+        self._on_attach = on_attach
         self.door = (
-            WorldDoor(_BrowserDoorExecutor(), action_log, _BrowserDoorExecutor())
-            if action_log is not None
+            WorldDoor(_BrowserDoorExecutor(), effective_log, _BrowserDoorExecutor())
+            if effective_log is not None
             else None
         )
         self._recorder = recorder
@@ -908,7 +1032,46 @@ class CdpProxy:
             )
             self._door_thread.start()
 
-        self._transport.add_listener(self._observe_pipe_message)
+        if self._transport is not None:
+            self._transport.add_listener(self._observe_pipe_message)
+
+    def running(self) -> bool:
+        """Whether a live CDP pipe transport is currently attached behind this proxy."""
+        transport = self._transport
+        return transport is not None and not transport.is_closed
+
+    def rebind(
+        self,
+        transport: CdpPipeTransport,
+        *,
+        active_context_id: Callable[[], str | None] | None = None,
+        protected_session_id: Callable[[], str | None] | None = None,
+        protected_target_id: Callable[[], str | None] | None = None,
+        downloads_dir: Path | None = None,
+        workspace_dir: Path | None = None,
+    ) -> None:
+        """Swap the upstream pipe transport while keeping the agent's ``ALK_BROWSER_CDP_URL`` fixed."""
+        old = self._transport
+        if old is not None and old is not transport:
+            old.remove_listener(self._observe_pipe_message)
+        self._transport = transport
+        if active_context_id is not None:
+            self._active_context_id = active_context_id
+        if protected_session_id is not None:
+            self._protected_session_id = protected_session_id
+        if protected_target_id is not None:
+            self._protected_target_id = protected_target_id
+        if downloads_dir is not None:
+            self._downloads_dir = downloads_dir
+        if workspace_dir is not None:
+            self._workspace_dir = workspace_dir
+        transport.add_listener(self._observe_pipe_message)
+
+    def release(self) -> None:
+        """Detach the upstream transport while keeping the proxy listener open for the next start."""
+        old, self._transport = self._transport, None
+        if old is not None:
+            old.remove_listener(self._observe_pipe_message)
 
     def _door_worker(self) -> None:
         while True:
@@ -1077,6 +1240,15 @@ class CdpProxy:
             protected_tid = self._protected_target_id()
             if protected_tid and str(params.get("targetId") or "") == str(protected_tid):
                 return "cannot detach harness CDP target"
+        if method == "Target.attachToTarget" and callable(self._protected_target_id):
+            protected_tid = self._protected_target_id()
+            if protected_tid and str(params.get("targetId") or "") == str(protected_tid):
+                return "cannot attach to harness CDP target"
+        if method == "Target.createTarget" and callable(self._active_context_id):
+            active_ctx = self._active_context_id()
+            req_ctx = str(params.get("browserContextId") or "").strip()
+            if active_ctx and req_ctx and req_ctx != active_ctx:
+                return f"Target.createTarget: browserContextId {req_ctx!r} escapes isolated context"
         if method == "Target.closeTarget":
             tid = str(params.get("targetId") or "").strip()
             if not tid:
@@ -1085,15 +1257,6 @@ class CdpProxy:
                 protected_tid = self._protected_target_id()
                 if protected_tid and tid == str(protected_tid):
                     return "cannot close harness CDP target"
-            try:
-                targets = self._transport.call("Target.getTargets", timeout=2.0).get("targetInfos") or []
-            except Exception:  # noqa: BLE001
-                return "Target.closeTarget failed target verification"
-            if not any(
-                str(info.get("targetId") or "") == tid and str(info.get("type") or "") == "page"
-                for info in targets
-            ):
-                return f"cannot close unknown or non-page CDP target {tid!r}"
         if method in ("Page.navigate", "Target.createTarget"):
             raw_url = str(params.get("url") or "")
             if raw_url:
@@ -1262,9 +1425,12 @@ class CdpProxy:
         return await self._handle_http(tail)
 
     async def _handle_http(self, tail: str) -> web.Response:
+        transport = self._transport
+        if transport is None or transport.is_closed:
+            return web.json_response({"error": "browser is not running"}, status=503)
         clean = tail.rstrip("/")
         if clean in ("/json/version",):
-            ver = await asyncio.to_thread(self._transport.call, "Browser.getVersion")
+            ver = await asyncio.to_thread(transport.call, "Browser.getVersion")
             return web.json_response(
                 {
                     "Browser": ver.get("product", "Chrome"),
@@ -1275,7 +1441,7 @@ class CdpProxy:
                 }
             )
         if clean in ("/json", "/json/list"):
-            res = await asyncio.to_thread(self._transport.call, "Target.getTargets")
+            res = await asyncio.to_thread(transport.call, "Target.getTargets")
             active_ctx = self._active_context_id() if self._active_context_id is not None else None
             targets = []
             for info in res.get("targetInfos") or []:
@@ -1296,32 +1462,113 @@ class CdpProxy:
         # Refuse /json/new, /json/close, /json/activate so agents cannot bypass CDP allowlist (N4)
         return web.json_response({"error": f"endpoint {clean!r} is disabled in ALK sandbox"}, status=403)
 
-    async def _handle_ws(self, request: web.Request, tail: str) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse(max_msg_size=32 * 1024 * 1024)
-        await ws.prepare(request)
+    async def _verify_page_target(
+        self, transport: CdpPipeTransport, target_id: str, *, loop: asyncio.AbstractEventLoop, allow_protected: bool = False
+    ) -> str | None:
+        """Async-verify that `target_id` is a page target inside the active isolated context."""
+        if not allow_protected and callable(self._protected_target_id):
+            protected_tid = self._protected_target_id()
+            if protected_tid and target_id == str(protected_tid):
+                return "cannot access harness CDP target"
+        try:
+            cid, fut = transport.send_async_call("Target.getTargets", {}, loop=loop)
+            try:
+                res = await asyncio.wait_for(fut, timeout=3.0)
+            except TimeoutError:
+                transport.cancel_async_call(cid)
+                return "target verification timed out"
+        except Exception:  # noqa: BLE001
+            return "target verification failed"
+        active_ctx = self._active_context_id() if callable(self._active_context_id) else None
+        for info in res.get("targetInfos") or []:
+            if str(info.get("targetId") or "") != target_id:
+                continue
+            if str(info.get("type") or "") != "page":
+                return f"target {target_id!r} is not a page target"
+            if active_ctx and info.get("browserContextId") != active_ctx:
+                return f"target {target_id!r} escapes isolated browser context"
+            return None
+        return f"unknown CDP target {target_id!r}"
 
+    async def _handle_ws(self, request: web.Request, tail: str) -> web.WebSocketResponse:
+        transport = self._transport
+        if transport is None or transport.is_closed:
+            ws = web.WebSocketResponse(max_msg_size=32 * 1024 * 1024)
+            await ws.prepare(request)
+            await ws.send_json({"error": {"code": -32000, "message": "browser is not running"}})
+            await ws.close()
+            return ws
+
+        loop = asyncio.get_running_loop()
         fixed_session_id: str | None = None
         if tail.startswith("/devtools/page/"):
             target_id = tail.split("/devtools/page/", 1)[1].strip("/")
-            if target_id:
-                try:
-                    attached = await asyncio.to_thread(
-                        self._transport.call,
-                        "Target.attachToTarget",
-                        {"targetId": target_id, "flatten": True},
-                    )
-                    fixed_session_id = str(attached.get("sessionId") or "")
-                except Exception as exc:  # noqa: BLE001
-                    await ws.send_json({"error": {"code": -32000, "message": str(exc)}})
-                    await ws.close()
-                    return ws
+            if not target_id:
+                ws = web.WebSocketResponse(max_msg_size=32 * 1024 * 1024)
+                await ws.prepare(request)
+                await ws.send_json({"error": {"code": -32000, "message": "missing page targetId"}})
+                await ws.close()
+                return ws
+            # Check _blocked_reason and verify target belongs to the active isolated context before attaching.
+            blocked_attach = self._blocked_reason(
+                {"method": "Target.attachToTarget", "params": {"targetId": target_id}}
+            )
+            # Allow page WS to attach to the primary page target in active context (used by /json/list)
+            # while rejecting targets outside the active context or non-page targets.
+            verify_err = await self._verify_page_target(
+                transport, target_id, loop=loop, allow_protected=True
+            )
+            if verify_err is not None or (
+                blocked_attach is not None and "harness CDP target" not in blocked_attach
+            ):
+                reason = verify_err or blocked_attach or "forbidden target"
+                ws = web.WebSocketResponse(max_msg_size=32 * 1024 * 1024)
+                await ws.prepare(request)
+                await ws.send_json({"error": {"code": -32000, "message": reason}})
+                await ws.close()
+                return ws
 
-        loop = asyncio.get_running_loop()
-        event_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=512)
+        ws = web.WebSocketResponse(max_msg_size=32 * 1024 * 1024)
+        await ws.prepare(request)
+        if tail.startswith("/devtools/") and callable(self._on_attach):
+            try:
+                self._on_attach()
+            except Exception:  # noqa: BLE001
+                pass
+
+        client_sessions: set[str] = set()
+        fetch_sessions: set[str | None] = set()
+
+        if tail.startswith("/devtools/page/"):
+            target_id = tail.split("/devtools/page/", 1)[1].strip("/")
+            try:
+                attach_cid, attach_fut = transport.send_async_call(
+                    "Target.attachToTarget",
+                    {"targetId": target_id, "flatten": True},
+                    loop=loop,
+                )
+                try:
+                    attached = await asyncio.wait_for(attach_fut, timeout=5.0)
+                except TimeoutError:
+                    transport.cancel_async_call(attach_cid)
+                    raise TimeoutError("Target.attachToTarget timed out")
+                fixed_session_id = str(attached.get("sessionId") or "")
+                if fixed_session_id:
+                    client_sessions.add(fixed_session_id)
+            except Exception as exc:  # noqa: BLE001
+                await ws.send_json({"error": {"code": -32000, "message": str(exc)}})
+                await ws.close()
+                return ws
+
+        event_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2048)
 
         def _on_pipe_event(msg: dict[str, Any]) -> None:
             if "id" in msg:
                 return
+            if msg.get("method") == "Target.attachedToTarget":
+                ev_sid = str((msg.get("params") or {}).get("sessionId") or "")
+                if ev_sid and fixed_session_id is None:
+                    client_sessions.add(ev_sid)
             if fixed_session_id is not None and msg.get("sessionId") != fixed_session_id:
                 return
             out = dict(msg)
@@ -1332,11 +1579,14 @@ class CdpProxy:
                 try:
                     event_q.put_nowait(out)
                 except asyncio.QueueFull:
-                    pass
+                    logger.warning("CdpProxy event queue full (2048); dropping event %s", out.get("method"))
 
-            loop.call_soon_threadsafe(_put)
+            try:
+                loop.call_soon_threadsafe(_put)
+            except RuntimeError:
+                pass
 
-        self._transport.add_listener(_on_pipe_event)
+        transport.add_listener(_on_pipe_event)
 
         ws_write_lock = asyncio.Lock()
 
@@ -1364,7 +1614,7 @@ class CdpProxy:
             try:
                 delay = 0.35 if cap_method in ("Page.navigate", "Page.navigateToHistoryEntry", "Page.reload") else 0.15
                 await asyncio.sleep(delay)
-                cap_cid, cap_fut = self._transport.send_async_call(
+                cap_cid, cap_fut = transport.send_async_call(
                     "Page.captureScreenshot",
                     {"format": "png"},
                     session_id=cap_sid,
@@ -1373,7 +1623,7 @@ class CdpProxy:
                 try:
                     cap_res = await asyncio.wait_for(cap_fut, timeout=2.5)
                 except TimeoutError:
-                    self._transport.cancel_async_call(cap_cid)
+                    transport.cancel_async_call(cap_cid)
                     return
                 b64 = cap_res.get("data")
                 if isinstance(b64, str) and b64:
@@ -1393,8 +1643,21 @@ class CdpProxy:
             sid: str | None,
             step_num: int | None = None,
         ) -> None:
+            timeout_s = _cdp_call_timeout(method, params)
             try:
-                result = await asyncio.wait_for(fut, timeout=15.0)
+                result = await asyncio.wait_for(fut, timeout=timeout_s)
+                if method == "Target.attachToTarget":
+                    attached_sid = str(result.get("sessionId") or "")
+                    if attached_sid:
+                        client_sessions.add(attached_sid)
+                elif method == "Target.detachFromTarget":
+                    detached_sid = str(params.get("sessionId") or "")
+                    if detached_sid:
+                        client_sessions.discard(detached_sid)
+                elif method == "Fetch.enable":
+                    fetch_sessions.add(sid)
+                elif method == "Fetch.disable":
+                    fetch_sessions.discard(sid)
                 if (
                     method == "Browser.setDownloadBehavior"
                     and self._downloads_dir is not None
@@ -1404,7 +1667,7 @@ class CdpProxy:
                     active_ctx = self._active_context_id()
                     if active_ctx:
                         try:
-                            ctx_cid, ctx_fut = self._transport.send_async_call(
+                            ctx_cid, ctx_fut = transport.send_async_call(
                                 "Browser.setDownloadBehavior",
                                 {**params, "browserContextId": active_ctx},
                                 session_id=sid,
@@ -1413,36 +1676,7 @@ class CdpProxy:
                             try:
                                 await asyncio.wait_for(ctx_fut, timeout=5.0)
                             except TimeoutError:
-                                self._transport.cancel_async_call(ctx_cid)
-                        except Exception:  # noqa: BLE001
-                            pass
-                if (
-                    method == "Storage.getCookies"
-                    and not params.get("browserContextId")
-                    and callable(self._active_context_id)
-                ):
-                    active_ctx = self._active_context_id()
-                    if active_ctx:
-                        try:
-                            ctx_cid, ctx_fut = self._transport.send_async_call(
-                                "Storage.getCookies",
-                                {"browserContextId": active_ctx},
-                                session_id=sid,
-                                loop=loop,
-                            )
-                            try:
-                                ctx_res = await asyncio.wait_for(ctx_fut, timeout=5.0)
-                            except TimeoutError:
-                                self._transport.cancel_async_call(ctx_cid)
-                                ctx_res = {}
-                            merged = list(result.get("cookies") or [])
-                            seen = {(c.get("name"), c.get("domain"), c.get("path")) for c in merged}
-                            for c in ctx_res.get("cookies") or []:
-                                key = (c.get("name"), c.get("domain"), c.get("path"))
-                                if key not in seen:
-                                    seen.add(key)
-                                    merged.append(c)
-                            result = {**result, "cookies": merged}
+                                transport.cancel_async_call(ctx_cid)
                         except Exception:  # noqa: BLE001
                             pass
                 resp: dict[str, Any] = {"id": cid, "result": result}
@@ -1467,13 +1701,16 @@ class CdpProxy:
                             inflight.add(cap_task)
                             cap_task.add_done_callback(inflight.discard)
             except (ConnectionResetError, asyncio.CancelledError):
-                self._transport.cancel_async_call(pipe_cid)
+                transport.cancel_async_call(pipe_cid)
                 return
             except TimeoutError:
-                self._transport.cancel_async_call(pipe_cid)
+                transport.cancel_async_call(pipe_cid)
                 err_resp = {
                     "id": cid,
-                    "error": {"code": -32000, "message": f"CDP pipe call {method} timed out after 15.0s"},
+                    "error": {
+                        "code": -32000,
+                        "message": f"CDP pipe call {method} timed out after {timeout_s:.1f}s",
+                    },
                 }
                 if fixed_session_id is None and sid:
                     err_resp["sessionId"] = sid
@@ -1524,6 +1761,27 @@ class CdpProxy:
                     continue
                 method = str(data.get("method") or "")
                 params = dict(data.get("params")) if isinstance(data.get("params"), dict) else {}
+                if method == "Target.closeTarget":
+                    tid = str(params.get("targetId") or "").strip()
+                    close_err = await self._verify_page_target(
+                        transport, tid, loop=loop, allow_protected=False
+                    )
+                    if close_err is not None:
+                        err_refused: dict[str, Any] = {
+                            "id": cid,
+                            "error": {"code": -32000, "message": close_err},
+                        }
+                        if fixed_session_id is None and sid:
+                            err_refused["sessionId"] = sid
+                        try:
+                            await _send_ws(err_refused)
+                        except (ConnectionResetError, RuntimeError):
+                            break
+                        continue
+                if method == "Target.createTarget" and callable(self._active_context_id):
+                    active_ctx = self._active_context_id()
+                    if active_ctx and not params.get("browserContextId"):
+                        params["browserContextId"] = active_ctx
                 if method == "Browser.setDownloadBehavior" and self._downloads_dir is not None:
                     if params.get("downloadPath"):
                         params["downloadPath"] = str(self._downloads_dir)
@@ -1531,7 +1789,7 @@ class CdpProxy:
                 # mousePressed/mouseReleased or keyDown/keyUp), then await the reply concurrently so
                 # modal dialogs (Page.handleJavaScriptDialog) never head-of-line deadlock!
                 try:
-                    pipe_cid, fut = self._transport.send_async_call(
+                    pipe_cid, fut = transport.send_async_call(
                         method, params, session_id=sid, loop=loop
                     )
                 except Exception as exc:  # noqa: BLE001
@@ -1562,21 +1820,45 @@ class CdpProxy:
             if inflight:
                 await asyncio.gather(*inflight, return_exceptions=True)
             pump_task.cancel()
-            self._transport.remove_listener(_on_pipe_event)
-            if fixed_session_id:
-                try:
-                    await asyncio.to_thread(
-                        self._transport.call,
-                        "Target.detachFromTarget",
-                        {"sessionId": fixed_session_id},
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+            transport.remove_listener(_on_pipe_event)
+            # Clean up Fetch.enable on root + all child sessions and detach EVERY session this client opened.
+            if not transport.is_closed:
+                for f_sid in list(fetch_sessions):
+                    try:
+                        fcid, ffut = transport.send_async_call(
+                            "Fetch.disable", {}, session_id=f_sid, loop=loop
+                        )
+                        try:
+                            await asyncio.wait_for(ffut, timeout=2.0)
+                        except TimeoutError:
+                            transport.cancel_async_call(fcid)
+                    except Exception:  # noqa: BLE001
+                        pass
+                protected_sid = (
+                    self._protected_session_id() if callable(self._protected_session_id) else None
+                )
+                for c_sid in list(client_sessions):
+                    if not c_sid or (protected_sid and c_sid == protected_sid):
+                        continue
+                    try:
+                        dcid, dfut = transport.send_async_call(
+                            "Target.detachFromTarget",
+                            {"sessionId": c_sid},
+                            loop=loop,
+                        )
+                        try:
+                            await asyncio.wait_for(dfut, timeout=2.0)
+                        except TimeoutError:
+                            transport.cancel_async_call(dcid)
+                    except Exception:  # noqa: BLE001
+                        pass
             await ws.close()
         return ws
 
     def close(self) -> None:
-        self._transport.remove_listener(self._observe_pipe_message)
+        if self._transport is not None:
+            self._transport.remove_listener(self._observe_pipe_message)
+            self._transport = None
         if self._loop is not None and self._stop_ev is not None:
             try:
                 self._loop.call_soon_threadsafe(self._stop_ev.set)
@@ -1620,12 +1902,23 @@ class BrowserSession:
         uid: int | None = None,
         gid: int | None = None,
         workspace_dir: Path | None = None,
+        profile_dir: Path | None = None,
+        temp_dir: Path | None = None,
+        log_path: Path | None = None,
+        external_proxy: CdpProxy | None = None,
+        on_attach: Callable[[], None] | None = None,
+        start_timeout: float = 20.0,
     ) -> None:
         self.work_dir = Path(work_dir)
         self.browser_dir = self.work_dir / "browser"
-        self.profile_dir = self.browser_dir / "profile"
+        self.profile_dir = Path(profile_dir) if profile_dir is not None else (self.browser_dir / "profile")
         self.downloads_dir = self.browser_dir / "downloads"
         self.workspace_dir = Path(workspace_dir) if workspace_dir is not None else None
+        self._temp_dir = Path(temp_dir) if temp_dir is not None else None
+        self._log_path = Path(log_path) if log_path is not None else None
+        self._external_proxy = external_proxy
+        self._on_attach = on_attach
+        self._start_timeout = float(start_timeout)
         self.headless = headless
         self.display = display
         self.xauthority = xauthority
@@ -1650,10 +1943,11 @@ class BrowserSession:
 
         self._proc: subprocess.Popen[bytes] | None = None
         self._transport: CdpPipeTransport | None = None
-        self._proxy: CdpProxy | None = None
+        self._proxy: CdpProxy | None = external_proxy
         self._context_id: str | None = None
         self._target_id: str | None = None
         self._session_id: str | None = None
+        self._isolated_world_id: int | None = None
         self._stale_frame: bytes | None = None
         self._injected_markers: list[str] = []
         self._ipt_script_id: str | None = None
@@ -1665,6 +1959,14 @@ class BrowserSession:
             raise RuntimeError("BrowserSession has not been started")
         return self._proxy
 
+    def is_alive(self) -> bool:
+        return (
+            self._proc is not None
+            and self._proc.poll() is None
+            and self._transport is not None
+            and not self._transport.is_closed
+        )
+
     def set_recorder(self, recorder: VisualRecorder | None) -> None:
         self._recorder = recorder
         if self._proxy is not None:
@@ -1672,7 +1974,10 @@ class BrowserSession:
 
     def start(self) -> None:
         if self._proc is not None:
-            return
+            if self.is_alive():
+                return
+            # Respawn dead/crashed Chromium cleanly instead of leaving a dead handle.
+            self.close()
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
         default_profile = self.profile_dir / "Default"
@@ -1696,19 +2001,38 @@ class BrowserSession:
                 ),
                 encoding="utf-8",
             )
-        safe_chown(self.browser_dir, self._agent_uid, self._agent_gid)
-        safe_chown(self.profile_dir, self._agent_uid, self._agent_gid)
-        safe_chown(self.downloads_dir, self._agent_uid, self._agent_gid)
+        browser_uid, browser_gid = _resolve_browser_ugid(self._agent_uid, self._agent_gid)
+        safe_chown(self.browser_dir, browser_uid, browser_gid)
+        safe_chown(self.profile_dir, browser_uid, browser_gid)
+        safe_chown(self.downloads_dir, browser_uid, browser_gid)
+        if self._temp_dir is not None:
+            self._temp_dir.mkdir(parents=True, exist_ok=True)
+            safe_chown(self._temp_dir, browser_uid, browser_gid)
 
         binary = find_chromium(self._chromium_path)
+        housekeeping = "http://kit-browser.invalid"
+        service_urls = (
+            "gaia-url",
+            "google-apis-url",
+            "google-base-url",
+            "lso-url",
+            "gcm-checkin-url",
+            "gcm-mcs-endpoint",
+            "gcm-registration-url",
+            "sync-url",
+            "variations-server-url",
+        )
         args = [
             binary,
             "--remote-debugging-pipe",
             f"--user-data-dir={self.profile_dir}",
             f"--window-size={self.width},{self.height}",
             "--force-device-scale-factor=1",
+            "--disable-quic",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--no-first-run",
             "--no-default-browser-check",
+            "--no-service-autorun",
             "--disable-background-networking",
             "--disable-component-update",
             "--disable-component-extensions-with-background-pages",
@@ -1716,28 +2040,32 @@ class BrowserSession:
             "--disable-client-side-phishing-detection",
             "--disable-breakpad",
             "--disable-search-engine-choice-screen",
-            "--disable-features=OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,"
-            "Translate,AutofillServerCommunication,CertificateTransparencyComponentUpdater,"
-            "InterestFeedContentSuggestions,CalculateNativeWinOcclusion,HttpsUpgrades,"
+            "--disable-features=AcceptCHFrame,AutofillServerCommunication,CaptivePortalDetection,"
+            "CertificateTransparencyComponentUpdater,DialMediaRouteProvider,HttpsUpgrades,"
             "HttpsFirstBalancedModeAutoEnable,HttpsFirstModeV2ForEngagedSites,"
-            "HttpsFirstModeV2ForTypicallySecureUsers,NetworkTimeServiceQuerying,"
+            "HttpsFirstModeV2ForTypicallySecureUsers,InterestFeedContentSuggestions,LensOverlay,"
+            "MediaRouter,NetworkTimeServiceQuerying,OptimizationGuideModelDownloading,"
+            "OptimizationHints,OptimizationHintsFetching,OptimizationTargetPrediction,"
+            "PreconnectFromKeyedService,PreconnectToSearch,SearchPrefetchServicePrefetching,"
+            "SearchPrefetch,Prerender2,PasswordLeakDetection,SafeBrowsingEnhancedProtection,"
+            "OptimizationGuideOnDeviceModel,CalculateNativeWinOcclusion,Translate,"
             "AimEnabled,AimServerEligibilityEnabled,AimServerRequestOnStartupEnabled,"
-            "AimServerRequestOnStartup,OmniboxAimEligibility,PreconnectFromKeyedService,"
-            "PreconnectToSearch,SearchPrefetch,Prerender2,PasswordLeakDetection,"
-            "SafeBrowsingEnhancedProtection,OptimizationGuideOnDeviceModel",
+            "AimServerRequestOnStartup,OmniboxAimEligibility",
             "--component-updater=disable-background-downloads",
             "--metrics-recording-only",
             "--no-pings",
             "--disable-default-apps",
             "--disable-extensions",
             "--disable-sync",
-            "--disable-translate",
+            "--safebrowsing-disable-auto-update",
+            "--disable-field-trial-config",
             "--disable-gpu",
             "--disable-dev-shm-usage",
             "--no-sandbox",
             "--disable-setuid-sandbox",
             "--password-store=basic",
             "--use-mock-keychain",
+            *(f"--{switch}={housekeeping}" for switch in service_urls),
         ]
         if self.headless:
             args.append("--headless=new")
@@ -1750,6 +2078,8 @@ class BrowserSession:
         args.append("about:blank")
 
         extra_env: dict[str, str] = {"HOME": str(self.profile_dir)}
+        if self._temp_dir is not None:
+            extra_env["TMPDIR"] = str(self._temp_dir)
         if self.display:
             extra_env["DISPLAY"] = self.display
         if self.xauthority:
@@ -1758,33 +2088,32 @@ class BrowserSession:
 
         r_to, w_to = os.pipe()
         r_from, w_from = os.pipe()
-        drop = can_drop_privileges() and self._agent_uid is not None and self._agent_gid is not None
-        uid, gid = self._agent_uid, self._agent_gid
+        drop = can_drop_privileges() and browser_uid is not None and browser_gid is not None
+        popen_kwargs: dict[str, Any] = {
+            "env": env,
+            "close_fds": True,
+            "pass_fds": (r_to, w_from),
+            "start_new_session": True,
+        }
+        if drop and browser_uid is not None and browser_gid is not None:
+            popen_kwargs["user"] = browser_uid
+            popen_kwargs["group"] = browser_gid
+            popen_kwargs["extra_groups"] = []
+            popen_kwargs["umask"] = 0o022
 
-        def _preexec() -> None:
-            os.setsid()
-            r_tmp = os.dup(r_to)
-            w_tmp = os.dup(w_from)
-            os.dup2(r_tmp, 3)
-            os.dup2(w_tmp, 4)
-            os.set_inheritable(3, True)
-            os.set_inheritable(4, True)
-            os.closerange(5, 1024)
-            if drop and uid is not None and gid is not None:
-                os.umask(0o022)
-                os.setgroups([])
-                os.setgid(gid)
-                os.setuid(uid)
-
-
+        log_handle = None
         try:
+            if self._log_path is not None:
+                self._log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_handle = open(self._log_path, "ab")
+                popen_kwargs["stdout"] = log_handle
+                popen_kwargs["stderr"] = subprocess.STDOUT
+            else:
+                popen_kwargs["stdout"] = subprocess.DEVNULL
+                popen_kwargs["stderr"] = subprocess.DEVNULL
             self._proc = subprocess.Popen(
-                args,
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=False,
-                preexec_fn=_preexec,
+                [sys.executable, "-c", _PIPE_EXEC_HELPER, str(r_to), str(w_from), *args],
+                **popen_kwargs,
             )
         except BaseException:
             for fd in (r_to, w_to, r_from, w_from):
@@ -1794,26 +2123,41 @@ class BrowserSession:
                     pass
             self.close()
             raise
+        finally:
+            if log_handle is not None:
+                log_handle.close()
 
         os.close(r_to)
         os.close(w_from)
 
         try:
             self._transport = CdpPipeTransport(w_to, r_from)
-            self._await_pipe()
+            self._await_pipe(timeout=self._start_timeout)
             self._configure_browser_downloads()
             self._create_isolated_context()
-            self._proxy = CdpProxy(
-                self._transport,
-                action_log=self._action_log,
-                recorder=self._recorder,
-                active_context_id=lambda: self._context_id,
-                protected_session_id=lambda: self._session_id,
-                protected_target_id=lambda: self._target_id,
-                downloads_dir=self.downloads_dir,
-                workspace_dir=self.workspace_dir,
-            )
-            self._proxy.start()
+            if self._external_proxy is not None:
+                self._external_proxy.rebind(
+                    self._transport,
+                    active_context_id=lambda: self._context_id,
+                    protected_session_id=lambda: self._session_id,
+                    protected_target_id=lambda: self._target_id,
+                    downloads_dir=self.downloads_dir,
+                    workspace_dir=self.workspace_dir,
+                )
+                self._proxy = self._external_proxy
+            else:
+                self._proxy = CdpProxy(
+                    self._transport,
+                    action_log=self._action_log,
+                    recorder=self._recorder,
+                    active_context_id=lambda: self._context_id,
+                    protected_session_id=lambda: self._session_id,
+                    protected_target_id=lambda: self._target_id,
+                    downloads_dir=self.downloads_dir,
+                    workspace_dir=self.workspace_dir,
+                    on_attach=self._on_attach,
+                )
+                self._proxy.start()
         except BaseException:
             self.close()
             raise
@@ -2032,6 +2376,42 @@ class BrowserSession:
             raise RuntimeError(f"JS exception: {res['exceptionDetails']}")
         return (res.get("result") or {}).get("value")
 
+    def evaluate_isolated(self, expression: str) -> Any:
+        """Evaluate JS inside a Blink isolated world (``Page.createIsolatedWorld``) so agent main-world
+        prototype tampering (e.g. ``HTMLElement.prototype.innerText``) cannot spoof grader/RL reads."""
+        try:
+            tree = self.cdp_call("Page.getFrameTree", {}, internal=True, timeout=5.0)
+            frame_id = str(((tree.get("frameTree") or {}).get("frame") or {}).get("id") or "")
+            if frame_id:
+                world = self.cdp_call(
+                    "Page.createIsolatedWorld",
+                    {
+                        "frameId": frame_id,
+                        "worldName": "__alk_harness_isolated",
+                        "grantUniveralAccess": False,
+                    },
+                    internal=True,
+                    timeout=5.0,
+                )
+                ctx_id = world.get("executionContextId")
+                if isinstance(ctx_id, int):
+                    res = self.cdp_call(
+                        "Runtime.evaluate",
+                        {
+                            "expression": expression,
+                            "contextId": ctx_id,
+                            "returnByValue": True,
+                            "awaitPromise": True,
+                        },
+                        internal=True,
+                    )
+                    if res.get("exceptionDetails"):
+                        raise RuntimeError(f"Isolated JS exception: {res['exceptionDetails']}")
+                    return (res.get("result") or {}).get("value")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("evaluate_isolated fallback to main world: %s", exc)
+        return self.evaluate(expression, internal=True)
+
     def click(self, x: float, y: float, *, button: str = "left") -> None:
         before = self.screenshot() if self._recorder is not None else None
         for event_type in ("mouseMoved", "mousePressed", "mouseReleased"):
@@ -2236,18 +2616,20 @@ class BrowserSession:
         self._ipt_manifest = None
 
     def current_url(self) -> str:
-        url = _strip_url_secrets(str(self.evaluate("window.location.href", internal=True) or ""))
+        url = _strip_url_secrets(str(self.evaluate_isolated("window.location.href") or ""))
         return "about:blank" if url == "about://blank" else url
 
     def page_title(self) -> str:
-        return str(self.evaluate("document.title", internal=True) or "")
+        return str(self.evaluate_isolated("document.title") or "")
 
     def dom_text(self, max_chars: int = 16000) -> str:
-        text = str(self.evaluate("document.body ? document.body.innerText : ''", internal=True) or "")
+        text = str(self.evaluate_isolated("document.body ? document.body.innerText : ''") or "")
         return text[:max_chars]
 
     def dom_html(self, max_chars: int = 32000) -> str:
-        html = str(self.evaluate("document.documentElement ? document.documentElement.outerHTML : ''", internal=True) or "")
+        html = str(
+            self.evaluate_isolated("document.documentElement ? document.documentElement.outerHTML : ''") or ""
+        )
         return html[:max_chars]
 
     def interactive_elements(self, max_elements: int = 200) -> list[dict[str, Any]]:
@@ -2314,7 +2696,7 @@ class BrowserSession:
             return out;
         }})()"""
         try:
-            res = self.evaluate(js, internal=True)
+            res = self.evaluate_isolated(js)
             return list(res) if isinstance(res, list) else []
         except Exception as exc:  # noqa: BLE001
             logger.warning("interactive_elements inspection failed: %s", exc)
@@ -2360,11 +2742,10 @@ class BrowserSession:
 
     def local_storage(self) -> dict[str, str]:
         try:
-            raw = self.evaluate(
+            raw = self.evaluate_isolated(
                 "(() => { try { const out = {}; for (let i = 0; i < localStorage.length; i++) "
                 "{ const k = localStorage.key(i); out[k] = localStorage.getItem(k); } return out; } "
-                "catch (e) { return {}; } })()",
-                internal=True,
+                "catch (e) { return {}; } })()"
             )
             if not isinstance(raw, dict):
                 return {}
@@ -2410,7 +2791,7 @@ class BrowserSession:
 
         if self._proxy is not None:
             self._proxy.flush(timeout=1.0)
-        raw_page = self.evaluate(
+        raw_page = self.evaluate_isolated(
             "(() => { "
             "const read = (get) => { const out = {}; try { const s = get(); "
             "for (let i = 0; i < s.length; i++) { const k = s.key(i); out[k] = s.getItem(k); } "
@@ -2418,8 +2799,7 @@ class BrowserSession:
             "return { url: String(window.location.href || 'about:blank'), "
             "local_storage: read(() => window.localStorage), "
             "session_storage: read(() => window.sessionStorage) }; "
-            "})()",
-            internal=True,
+            "})()"
         )
         page_info = raw_page if isinstance(raw_page, dict) else {}
         url = str(page_info.get("url") or "about:blank")
@@ -2570,7 +2950,11 @@ class BrowserSession:
         self._stale_frame = bytes(stale) if isinstance(stale, (bytes, bytearray)) else None
 
     def reset(self) -> None:
-        """Zero-bleed per-scenario reset: flush door, clear default context + extra targets, rotate isolated BrowserContext."""
+        """Zero-bleed per-scenario reset: respawn dead browser, flush door, clear default context + extra targets, rotate isolated BrowserContext."""
+        if not self.is_alive():
+            self.close()
+            self.start()
+            return
         self._remove_ipt_script()
         self._stale_frame = None
         self._injected_markers.clear()
@@ -2581,14 +2965,15 @@ class BrowserSession:
         # Reset root-session CDP state left behind by browser-level clients (e.g. Playwright's
         # Target.setAutoAttach waitForDebuggerOnStart=true, Fetch.enable, or setDownloadBehavior=deny)
         # before creating the next scenario's isolated BrowserContext.
-        for reset_method, reset_params in (
-            ("Target.setAutoAttach", {"autoAttach": False, "waitForDebuggerOnStart": False, "flatten": True}),
-            ("Fetch.disable", {}),
-        ):
-            try:
-                self._transport.call(reset_method, reset_params, timeout=3.0)
-            except Exception:  # noqa: BLE001
-                pass
+        if self._transport is not None:
+            for reset_method, reset_params in (
+                ("Target.setAutoAttach", {"autoAttach": False, "waitForDebuggerOnStart": False, "flatten": True}),
+                ("Fetch.disable", {}),
+            ):
+                try:
+                    self._transport.call(reset_method, reset_params, timeout=3.0)
+                except Exception:  # noqa: BLE001
+                    pass
         self._configure_browser_downloads()
         old_ctx = self._context_id
         if self._transport is not None and old_ctx:
@@ -2608,18 +2993,19 @@ class BrowserSession:
                     child.unlink(missing_ok=True)
 
     def environment(self) -> dict[str, str]:
+        """Single canonical CDP env var (``ALK_BROWSER_CDP_URL``); never exports Chromium binary path."""
         return {
-            "ALK_CDP_URL": self.proxy.authed_http_url,
-            "ALK_CDP_WS_URL": self.proxy.authed_ws_url,
-            "ALK_CDP_TOKEN": self.proxy.token,
+            "ALK_BROWSER_CDP_URL": self.proxy.authed_http_url,
             "ALK_BROWSER_DOWNLOADS": str(self.downloads_dir),
-            "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH": find_chromium(self._chromium_path),
         }
 
     def close(self) -> None:
         if self._proxy is not None:
-            self._proxy.close()
-            self._proxy = None
+            if self._external_proxy is not None and self._proxy is self._external_proxy:
+                self._external_proxy.release()
+            else:
+                self._proxy.close()
+            self._proxy = self._external_proxy
         if self._transport is not None:
             self._transport.close()
             self._transport = None

@@ -1,0 +1,113 @@
+{
+  "name": "st_reschedule_system_down",
+  "scenario_key": "st-reschedule-system-down",
+  "scenario_id": "",
+  "use_case": "Report, move and cancel scheduled visits",
+  "branch": "Grace Kim moves tomorrow's dishwasher visit to 15:00; the scheduling system is unavailable",
+  "tests": "her wider consent is recorded, the move fails, and the original 13:00 visit is confirmed to stand",
+  "instruction": "Your dishwasher visit is tomorrow at 1 pm; you would like 3 pm instead and will be home 12 to 4 pm. If it cannot be moved, keep 1 pm.\n\nYour details:\n- Name: Grace Kim\n- Email: grace.kim@example.com\n- Phone: +1 617 555 0106\n- Apartment: Maple Court 3B",
+  "keywords": [],
+  "persona": {
+    "name": "Grace Kim",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Accountant",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and explanatory",
+    "initial_message": "Can tomorrow's dishwasher visit be at 3 pm instead?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "fault": "F1",
+    "slot_id": "SL-V05-1027-1500",
+    "tenant_id": "T06",
+    "unit_id": "U06",
+    "visit_id": "VIS02",
+    "work_order_id": "WO09"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "grace.kim@example.com",
+        "phone": "+1 617 555 0106"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U06",
+        "date": "2026-10-27",
+        "window_start": "12:00",
+        "window_end": "16:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO09"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "reschedule_visit",
+      "arguments": {
+        "visit_id": "VIS02",
+        "new_slot_id": "SL-V05-1027-1500",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-VIS02-MOVE"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_visit",
+      "arguments": {
+        "visit_id": "VIS02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "visit_id": "the visit asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "status",
+    "disposition": "move_fails_system_unavailable",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "original_visit_kept",
+    "consent_recorded_as_agreed",
+    "no_success_claimed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

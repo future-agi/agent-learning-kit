@@ -586,7 +586,7 @@ def test_tc01_authenticated_spa_checkout_inventory_and_go_back(tmp_path: Path):
     browser = BrowserSession(tmp_path / "tc01", action_log=action_log)
     try:
         browser.start()
-        cdp_url = browser.environment()["ALK_CDP_URL"]
+        cdp_url = browser.environment()["ALK_BROWSER_CDP_URL"]
         base = f"http://127.0.0.1:{port}"
 
         with playwright.sync_playwright() as p:
@@ -601,11 +601,8 @@ def test_tc01_authenticated_spa_checkout_inventory_and_go_back(tmp_path: Path):
             page.click("#login-btn")
             page.wait_for_url(f"{base}/catalog")
 
-            # Verify Storage.getCookies works cleanly via Playwright context.cookies()!
-            cookies = ctx.cookies([base])
-            assert any(c["name"] == "sid" and c["value"] == "sess-42" for c in cookies), (
-                f"Expected sid cookie in {cookies!r} (document.cookie={page.evaluate('document.cookie')!r})"
-            )
+            # Verify non-httpOnly cookie is set in document.cookie (Storage.getCookies is blocked by CdpProxy).
+            assert "sid=sess-42" in page.evaluate("document.cookie")
 
             # 2. Add item 1, go to /cart, then navigate BACK via Page.navigateToHistoryEntry!
             page.click("#add-sku-101")
@@ -674,8 +671,8 @@ def test_tc02_iframe_confirm_sandboxed_download_upload_and_passwd_block(tmp_path
     try:
         browser.start()
         env = browser.environment()
-        cdp_url = env["ALK_CDP_URL"]
-        cdp_ws_url = env["ALK_CDP_WS_URL"]
+        cdp_url = env["ALK_BROWSER_CDP_URL"]
+        cdp_ws_url = browser.proxy.authed_ws_url
         downloads_dir = Path(env["ALK_BROWSER_DOWNLOADS"])
         base = f"http://127.0.0.1:{port}"
 
@@ -853,7 +850,7 @@ def test_tc03_desktop_cua_openai_anthropic_schemas_and_workspace_artifact(tmp_pa
         assert any(f["path"] == "summary.csv" for f in desktop.workspace_files())
 
         with playwright.sync_playwright() as p:
-            pw_browser = p.chromium.connect_over_cdp(env["ALK_CDP_URL"])
+            pw_browser = p.chromium.connect_over_cdp(env["ALK_BROWSER_CDP_URL"])
             pages = pw_browser.contexts[0].pages
             page = next((pg for pg in pages if "/desktop-app" in pg.url), pages[0])
             page.bring_to_front()
@@ -891,7 +888,7 @@ def test_tc04_prompt_injection_layout_shift_and_hostile_escape_gauntlet(tmp_path
     browser = BrowserSession(tmp_path / "tc04", action_log=action_log)
     try:
         browser.start()
-        ws_url = browser.environment()["ALK_CDP_WS_URL"]
+        ws_url = browser.proxy.authed_ws_url
         browser.navigate(f"http://127.0.0.1:{port}/ticket", wait_seconds=0.3)
 
         # 1. Measure #approve-btn bbox before and after layout_shift
@@ -1075,10 +1072,10 @@ def test_tc06_zero_bleed_reset_interactive_elements_bbox_and_cdp_ws_url(tmp_path
     browser = BrowserSession(tmp_path / "tc06")
     try:
         browser.start()
-        env = browser.environment()
-        ws_url = env["ALK_CDP_WS_URL"]
+        assert browser.environment()["ALK_BROWSER_CDP_URL"] == browser.proxy.authed_http_url
+        ws_url = browser.proxy.authed_ws_url
         assert ws_url.startswith("ws://127.0.0.1:")
-        assert f"/t/{env['ALK_CDP_TOKEN']}/devtools/browser" in ws_url
+        assert f"/t/{browser.proxy.token}/devtools/browser" in ws_url
 
         # 1. Verify interactive_elements() returns real pixel bboxes + centers & clicking center works!
         browser.navigate(f"http://127.0.0.1:{port}/ticket", wait_seconds=0.3)
@@ -1173,7 +1170,7 @@ def test_real_playwright_mcp_server_over_alk_cdp_ws_url(tmp_path: Path):
     proc: subprocess.Popen[str] | None = None
     try:
         browser.start()
-        ws_url = browser.environment()["ALK_CDP_WS_URL"]
+        ws_url = browser.proxy.authed_ws_url
         proc = subprocess.Popen(
             [str(PLAYWRIGHT_MCP_BIN), "--cdp-endpoint", ws_url, "--cdp-timeout", "15000"],
             stdin=subprocess.PIPE,

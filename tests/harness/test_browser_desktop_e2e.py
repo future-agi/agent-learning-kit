@@ -245,13 +245,13 @@ def test_real_subprocess_browser_agent_e2e_checks_proof_and_sealed_artifacts(tmp
         recorder.reset()
         setup(world)
 
-        # Write a real standalone customer browser agent script that uses ONLY ALK_CDP_URL (token embedded)
+        # Write a real standalone customer browser agent script that uses ONLY ALK_BROWSER_CDP_URL (token embedded)
         agent_script = tmp_path / "customer_browser_agent.py"
         agent_script.write_text(
             """
 import asyncio, json, os, urllib.request, aiohttp
 
-cdp = os.environ["ALK_CDP_URL"]
+cdp = os.environ["ALK_BROWSER_CDP_URL"]
 with urllib.request.urlopen(f"{cdp}/json/list", timeout=5) as r:
     pages = [t for t in json.loads(r.read()) if t.get("type") == "page"]
 ws_url = pages[0]["webSocketDebuggerUrl"]

@@ -6,8 +6,15 @@ and a computer-use agent as a chat agent with ``environment_needs=["desktop"]`` 
 A browser agent may run against:
   1. Allowlisted external/staging sites (``metadata.browser_allowed_sites``), strictly validated
      against ``egress_allowed_hosts`` when the job controls egress;
-  2. A local sandbox web app/world (``metadata.browser_local_world: true``); or
-  3. Both (local app + allowlisted sites) or inside a desktop environment (``metadata.desktop_environment``).
+  2. World-hosted simulated sites (``metadata.simulated_sites``);
+  3. A local sandbox web app/world (``metadata.browser_local_world: true``); or
+  4. A desktop environment (``metadata.desktop_environment``).
+
+Site lists are read strictly. Absent means no external/simulated sites are declared. Present,
+``browser_allowed_sites`` must be a non-empty list of host names or ``*.`` wildcards (unless
+``simulated_sites`` supplies the hosts), each one the run's egress covers where the job also
+controls egress: a list that is wrong is the platform's fault, shown at once rather than as pages
+that never load.
 
 A desktop (computer-use) agent requires ``metadata.desktop_environment`` (``true`` or a mapping with
 optional ``width``, ``height``, ``record_video``, ``local_world``). Absent on a desktop contract, the
@@ -26,10 +33,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .contract import AgentContract, how_it_runs
-from .egress_proxy import LOOPBACK, host_allowed
+from .egress_proxy import LOOPBACK, entry_admits
 from .job import FailureDomain, HarnessFailure, HarnessStage
+from .releases import ReleaseError, validate_site_host
 
 BROWSER_ALLOWED_SITES = "browser_allowed_sites"
+SIMULATED_SITES = "simulated_sites"
 BROWSER_LOCAL_WORLD = "browser_local_world"
 BROWSER_HOST_OVERRIDES = "browser_host_overrides"
 BROWSER_READ_ONLY_WRITES = "browser_read_only_writes"
@@ -38,7 +47,6 @@ BROWSER_VIEWPORT = "browser_viewport"
 BROWSER_FIRST_PAGE = "browser_first_page"
 SURFACE_WORKS_BY = "surface_works_by"
 DESKTOP_ENVIRONMENT = "desktop_environment"
-
 BROWSER_ENVIRONMENT_REQUIRED = "browser_environment_required"
 DESKTOP_ENVIRONMENT_REQUIRED = "desktop_environment_required"
 BROWSER_SITES_INVALID = "browser_allowed_sites_invalid"
@@ -180,15 +188,78 @@ def _some(sites: list[str]) -> str:
     return f"{named}, and {rest} more" if rest > 0 else named
 
 
+def simulated_site_hosts(metadata: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Host names of simulated sites hosted inside the world (`metadata.simulated_sites`).
+
+    Simulated hosts are routed to the world's site server by the browser proxy and never join
+    external egress. Raises ``SitesProblem`` when present and malformed.
+    """
+    if not isinstance(metadata, Mapping) or SIMULATED_SITES not in metadata:
+        return ()
+    raw = metadata[SIMULATED_SITES]
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise SitesProblem(
+            _failure(
+                BROWSER_SITES_INVALID,
+                "The job's simulated sites must be a list.",
+                reason="not_a_list",
+            )
+        )
+    hosts: list[str] = []
+    wrong: list[int] = []
+    for index, entry in enumerate(raw):
+        host = entry.get("host") if isinstance(entry, Mapping) else entry
+        try:
+            normalized = validate_site_host(host)
+        except ReleaseError:
+            wrong.append(index)
+        else:
+            hosts.append(normalized)
+    if wrong:
+        raise SitesProblem(
+            _failure(
+                BROWSER_SITES_INVALID,
+                "Each simulated site must declare a valid single host name under a reserved TLD (.test, .example, .invalid).",
+                reason="not_a_host_name",
+                positions=wrong,
+            )
+        )
+    return tuple(dict.fromkeys(hosts))
+
+
+def _egress_covers(egress: list[str], site: str) -> bool:
+    """Whether the egress admits every host the site names, each entry read as the sandbox firewall reads it.
+
+    Cover, not presence: the platform drops a host from the egress list when a wildcard there covers it.
+    A wildcard site needs a wildcard at or above it; a name alone never covers the hosts under it.
+    """
+    if site.startswith("*."):
+        name = site[2:]
+        return any(
+            entry.strip().lower().rstrip(".") == site.rstrip(".")
+            or entry_admits(entry, name)
+            for entry in egress
+            if entry.strip().lower().startswith("*.")
+        )
+    return any(entry_admits(entry, site) for entry in egress)
+
+
 def allowed_sites(metadata: Mapping[str, Any] | None) -> tuple[str, ...] | None:
     """The sites the job's browser may open, or None when the job names no external sites.
 
-    Raises ``SitesProblem`` for a list that is present and wrong.
+    Simulated hosts (`metadata.simulated_sites`) are exempt from `egress_allowed_hosts`, and a
+    job with simulated sites and no live `browser_allowed_sites` is valid (its browser list is
+    the simulated hosts alone). Raises ``SitesProblem`` for a list that is present and wrong.
     """
-    if not isinstance(metadata, Mapping) or BROWSER_ALLOWED_SITES not in metadata:
+    if not isinstance(metadata, Mapping):
         return None
+    sim_hosts = simulated_site_hosts(metadata)
+    if BROWSER_ALLOWED_SITES not in metadata:
+        return sim_hosts or None
     raw = metadata[BROWSER_ALLOWED_SITES]
-    if not isinstance(raw, list) or not raw:
+    if not isinstance(raw, list) or (not raw and not sim_hosts):
         raise SitesProblem(
             _failure(
                 BROWSER_SITES_INVALID,
@@ -209,9 +280,14 @@ def allowed_sites(metadata: Mapping[str, Any] | None) -> tuple[str, ...] | None:
             )
         )
     sites = tuple(dict.fromkeys(site.lower() for site in raw))
+    sim_set = set(sim_hosts)
     egress = metadata.get("egress_allowed_hosts")
     if isinstance(egress, list) and all(isinstance(one, str) for one in egress):
-        outside = [site for site in sites if not host_allowed(site.removeprefix("*."), egress)]
+        outside = [
+            site
+            for site in sites
+            if site not in sim_set and not _egress_covers(egress, site)
+        ]
         if outside:
             raise SitesProblem(
                 _failure(
@@ -220,7 +296,7 @@ def allowed_sites(metadata: Mapping[str, Any] | None) -> tuple[str, ...] | None:
                     sites=outside,
                 )
             )
-    return sites
+    return tuple(dict.fromkeys((*sites, *sim_hosts)))
 
 
 def host_overrides(metadata: Mapping[str, Any] | None) -> tuple[tuple[str, str], ...]:

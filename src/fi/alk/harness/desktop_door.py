@@ -1,9 +1,14 @@
 """Managed Linux Desktop (Xvfb + Xauthority + Openbox + authenticated alk-desktopd + headed Chromium).
 
-Starts one isolated virtual display per world slot with per-world Xauthority cookies (no ``-ac``),
-allowlisted child environment and optional OS privilege drop (``svc-agent``), authenticated HTTP
-daemon (no ``open_app``, no agent-callable ``/reset``), secret-redacted WorldDoor logging, and
+Starts one virtual display per world slot with per-world random-path Xauthority cookies (no ``-ac``),
+allowlisted child environment and optional OS privilege drop (``svc-agent``) on Xvfb, Openbox, and
+``xdotool``, strict X11 keysym allowlisting with ``--`` option terminators, serialized HTTP action
+execution (no ``open_app``, no agent-callable ``/reset``), secret-redacted WorldDoor logging, and
 process-group teardown.
+
+Note on OS isolation: when multiple concurrent worlds share one ``svc-agent`` UID, Xauthority files
+are placed in unguessable mode-0700 per-world directories (0600 cookie file); strict OS-level
+isolation between simultaneous desktop worlds requires distinct OS users or separate sandboxes.
 """
 
 from __future__ import annotations
@@ -11,7 +16,9 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -40,18 +47,27 @@ _KEYSYM_MAP: dict[str, str] = {
     "RETURN": "Return",
     "CTRL": "Control_L",
     "CONTROL": "Control_L",
+    "CONTROL_L": "Control_L",
+    "CONTROL_R": "Control_R",
     "ALT": "Alt_L",
+    "ALT_L": "Alt_L",
+    "ALT_R": "Alt_R",
     "OPTION": "Alt_L",
     "SHIFT": "Shift_L",
+    "SHIFT_L": "Shift_L",
+    "SHIFT_R": "Shift_R",
     "CMD": "Super_L",
     "COMMAND": "Super_L",
     "META": "Super_L",
     "SUPER": "Super_L",
+    "SUPER_L": "Super_L",
+    "SUPER_R": "Super_R",
     "WIN": "Super_L",
     "ESC": "Escape",
     "ESCAPE": "Escape",
     "BACKSPACE": "BackSpace",
     "TAB": "Tab",
+    "ISO_LEFT_TAB": "ISO_Left_Tab",
     "SPACE": "space",
     "ARROWUP": "Up",
     "UP": "Up",
@@ -63,25 +79,120 @@ _KEYSYM_MAP: dict[str, str] = {
     "RIGHT": "Right",
     "DELETE": "Delete",
     "DEL": "Delete",
+    "INSERT": "Insert",
     "HOME": "Home",
     "END": "End",
     "PAGEUP": "Page_Up",
     "PAGE_UP": "Page_Up",
     "PAGEDOWN": "Page_Down",
     "PAGE_DOWN": "Page_Down",
+    "CAPS_LOCK": "Caps_Lock",
+    "CAPSLOCK": "Caps_Lock",
+    "NUM_LOCK": "Num_Lock",
+    "SCROLL_LOCK": "Scroll_Lock",
+    "PRINT": "Print",
+    "PAUSE": "Pause",
+    "MENU": "Menu",
+    "-": "minus",
+    "_": "underscore",
+    "=": "equal",
+    "+": "plus",
+    "[": "bracketleft",
+    "]": "bracketright",
+    "{": "braceleft",
+    "}": "braceright",
+    "\\": "backslash",
+    "|": "bar",
+    ";": "semicolon",
+    ":": "colon",
+    "'": "apostrophe",
+    '"': "quotedbl",
+    ",": "comma",
+    ".": "period",
+    "<": "less",
+    ">": "greater",
+    "/": "slash",
+    "?": "question",
+    "`": "grave",
+    "~": "asciitilde",
+    "!": "exclam",
+    "@": "at",
+    "#": "numbersign",
+    "$": "dollar",
+    "%": "percent",
+    "^": "asciicircum",
+    "&": "ampersand",
+    "*": "asterisk",
+    "(": "parenleft",
+    ")": "parenright",
 }
-_MODIFIER_KEYSYMS = frozenset({"Control_L", "Alt_L", "Shift_L", "Super_L"})
+_MODIFIER_KEYSYMS = frozenset(
+    {"Control_L", "Control_R", "Alt_L", "Alt_R", "Shift_L", "Shift_R", "Super_L", "Super_R"}
+)
+_ALLOWED_KEYSYMS = frozenset(
+    {
+        *_KEYSYM_MAP.values(),
+        *(f"F{i}" for i in range(1, 25)),
+        *(f"KP_{i}" for i in range(10)),
+        "KP_Enter",
+        "KP_Add",
+        "KP_Subtract",
+        "KP_Multiply",
+        "KP_Divide",
+        "KP_Decimal",
+        "KP_Home",
+        "KP_End",
+        "KP_Up",
+        "KP_Down",
+        "KP_Left",
+        "KP_Right",
+        "KP_Page_Up",
+        "KP_Page_Down",
+        "KP_Insert",
+        "KP_Delete",
+        "KP_Tab",
+        "KP_Space",
+        "XF86Back",
+        "XF86Forward",
+        "XF86Refresh",
+        "XF86AudioRaiseVolume",
+        "XF86AudioLowerVolume",
+        "XF86AudioMute",
+    }
+)
+_ALLOWED_KEYSYM_LOOKUP = {k.lower(): k for k in _ALLOWED_KEYSYMS}
+_SINGLE_ASCII_ALNUM_RE = re.compile(r"^[A-Za-z0-9]$")
+_UNICODE_KEYSYM_RE = re.compile(r"^U[0-9A-Fa-f]{4,6}$")
+_TYPE_CHUNK_SIZE = 200
+_DRAG_STEPS = 12
 
 
 def _normalize_single_key(part: str) -> str:
+    """Validate and map a single key name strictly against the X11 keysym allowlist.
+
+    Rejects unknown tokens and xdotool subcommands (e.g. ``exec``, ``search``, ``window*``, flags)
+    with ``ValueError`` so command chaining into ``xdotool`` is impossible.
+    """
     cleaned = part.strip()
     if not cleaned:
         return ""
-    return _KEYSYM_MAP.get(cleaned.upper(), cleaned)
+    if cleaned in _KEYSYM_MAP:
+        return _KEYSYM_MAP[cleaned]
+    mapped = _KEYSYM_MAP.get(cleaned.upper())
+    if mapped is not None:
+        return mapped
+    if _SINGLE_ASCII_ALNUM_RE.fullmatch(cleaned):
+        return cleaned
+    if _UNICODE_KEYSYM_RE.fullmatch(cleaned):
+        return cleaned
+    canonical = _ALLOWED_KEYSYM_LOOKUP.get(cleaned.lower())
+    if canonical is not None:
+        return canonical
+    raise ValueError(f"unsupported or unsafe X11 keysym token: {cleaned!r}")
 
 
 def _normalize_key_tokens(raw_keys: Any) -> list[str]:
-    """Normalize OpenAI/Anthropic key names (e.g. ENTER, CTRL+a, ['CTRL', 'a']) into X11 keysyms."""
+    """Normalize and strictly validate OpenAI/Anthropic key names into safe X11 keysyms."""
     if isinstance(raw_keys, list):
         raw_list = [str(tok).strip() for tok in raw_keys if str(tok).strip()]
         normalized: list[str] = []
@@ -131,12 +242,13 @@ def _release_display(num: int) -> None:
 
 
 def _create_xauthority(path: Path, display: str) -> str | None:
-    """Generate a per-world MIT-MAGIC-COOKIE-1 Xauthority file so sibling worlds cannot hijack X11."""
+    """Generate a per-world MIT-MAGIC-COOKIE-1 Xauthority file inside a mode-0700 directory."""
     xauth = shutil.which("xauth")
     if not xauth:
         return None
     cookie = secrets.token_hex(16)
     path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
     path.touch(mode=0o600, exist_ok=True)
     os.chmod(path, 0o600)
     done = subprocess.run(
@@ -277,8 +389,10 @@ class DesktopSession:
         self._recorder = recorder
         self.door = WorldDoor(_DesktopDoorExecutor(), log, _DesktopDoorExecutor()) if log is not None else None
         self._lock = threading.Lock()
+        self._action_lock = threading.RLock()
         self._actions: list[dict[str, Any]] = []
         self._display_num: int | None = None
+        self._xauth_dir: Path | None = None
         self._xauthority: str | None = None
         self._xvfb_proc: subprocess.Popen[bytes] | None = None
         self._wm_proc: subprocess.Popen[bytes] | None = None
@@ -341,10 +455,11 @@ class DesktopSession:
             self._display_num = _allocate_display()
             disp = self.display
 
-            xauth_path = self.desktop_dir / ".Xauthority"
+            self._xauth_dir = self.desktop_dir / f".xauth-{secrets.token_hex(12)}"
+            xauth_path = self._xauth_dir / ".Xauthority"
             self._xauthority = _create_xauthority(xauth_path, disp)
             if self._uid is not None and self._gid is not None and can_drop_privileges():
-                for path in (self.desktop_dir, self.workspace_dir):
+                for path in (self.desktop_dir, self.workspace_dir, self._xauth_dir):
                     safe_chown(path, self._uid, self._gid)
                 if self._xauthority:
                     safe_chown(xauth_path, self._uid, self._gid)
@@ -451,6 +566,8 @@ class DesktopSession:
         session = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 30.0
+
             def log_message(self, *_args: object) -> None:
                 return
 
@@ -478,17 +595,24 @@ class DesktopSession:
                 if not self._authorized():
                     self._send_json(401, {"error": "unauthorized"})
                     return
-                if self.path == "/state":
-                    self._send_json(200, session.snapshot())
-                elif self.path == "/screenshot":
-                    png = session.screenshot()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/png")
-                    self.send_header("Content-Length", str(len(png)))
-                    self.end_headers()
-                    self.wfile.write(png)
-                else:
-                    self._send_json(404, {"error": "not_found"})
+                try:
+                    if self.path == "/state":
+                        self._send_json(200, session.snapshot())
+                    elif self.path == "/screenshot":
+                        png = session.screenshot()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/png")
+                        self.send_header("Content-Length", str(len(png)))
+                        self.end_headers()
+                        try:
+                            self.wfile.write(png)
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                    else:
+                        self._send_json(404, {"error": "not_found"})
+                except Exception:  # noqa: BLE001
+                    logger.exception("alk-desktopd GET %s failed", self.path)
+                    self._send_json(500, {"error": "internal_server_error"})
 
             def do_POST(self) -> None:  # noqa: N802
                 if not self._authorized():
@@ -498,7 +622,14 @@ class DesktopSession:
                 if self.path != "/action":
                     self._send_json(404, {"error": "not_found"})
                     return
-                length = int(self.headers.get("Content-Length", "0") or "0")
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    self._send_json(400, {"error": "invalid_content_length"})
+                    return
+                if length < 0:
+                    self._send_json(400, {"error": "invalid_content_length"})
+                    return
                 if length > 65_536:
                     self._send_json(413, {"error": "payload_too_large"})
                     return
@@ -508,13 +639,17 @@ class DesktopSession:
                 except ValueError:
                     self._send_json(400, {"error": "invalid_json"})
                     return
+                if not isinstance(payload, dict):
+                    self._send_json(400, {"error": "json_body_must_be_object"})
+                    return
                 try:
                     result = session.execute_action(payload, actor=AGENT)
                     self._send_json(200, result)
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
-                except Exception as exc:  # noqa: BLE001
-                    self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+                except Exception:  # noqa: BLE001
+                    logger.exception("alk-desktopd POST /action failed")
+                    self._send_json(500, {"error": "internal_server_error"})
 
         # Bind port 0 directly to avoid TOCTOU races.
         self._daemon = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -572,28 +707,45 @@ class DesktopSession:
         finally:
             tmp_path.unlink(missing_ok=True)
 
-    def _xdotool(self, *args: str) -> str:
+    def _run_as_agent_kwargs(self, env: dict[str, str]) -> dict[str, Any]:
+        """Subprocess kwargs that drop privileges to ``svc-agent`` (never running as the harness user)."""
+        kwargs: dict[str, Any] = {
+            "env": env,
+            "capture_output": True,
+            "text": True,
+            "check": False,
+        }
+        if self._uid is not None and can_drop_privileges():
+            kwargs["user"] = self._uid
+            if self._gid is not None:
+                kwargs["group"] = self._gid
+            kwargs["extra_groups"] = []
+            kwargs["umask"] = 0o022
+        return kwargs
+
+    def _xdotool(self, *args: str, timeout: float = 10.0) -> str:
         xdotool = shutil.which("xdotool")
         if not xdotool:
             raise FileNotFoundError("xdotool is not installed")
         done = subprocess.run(
             [xdotool, *args],
-            env=self._x11_env(),
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            check=False,
+            timeout=timeout,
+            **self._run_as_agent_kwargs(self._x11_env()),
         )
         if done.returncode != 0:
             raise RuntimeError(f"xdotool {' '.join(args)} failed: {done.stderr.strip()}")
         return done.stdout.strip()
 
     def execute_action(self, payload: Mapping[str, Any], *, actor: str = "harness") -> dict[str, Any]:
-        """Execute one desktop action (Claude/OpenAI/Gemini CUA-compatible verbs).
+        """Execute one desktop action (Claude/OpenAI/Gemini CUA-compatible verbs) serialized under a lock.
 
         ``open_app`` is deliberately NOT offered: an agent with DISPLAY spawns its own apps as
         ``svc-agent`` rather than asking the harness daemon to execute arbitrary commands.
         """
+        with self._action_lock:
+            return self._execute_action_locked(payload, actor=actor)
+
+    def _execute_action_locked(self, payload: Mapping[str, Any], *, actor: str = "harness") -> dict[str, Any]:
         kind = str(payload.get("action") or payload.get("type") or "").strip().lower()
         if not kind:
             raise ValueError("action is required")
@@ -606,12 +758,28 @@ class DesktopSession:
         normalized_1000 = str(payload.get("coord_space") or "").strip().lower() == "normalized_1000"
 
         def _scale_x(raw: Any) -> int:
-            v = float(raw)
-            return int(v * self.width / 1000) if normalized_1000 else int(v)
+            try:
+                v = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid x coordinate: {raw!r}") from exc
+            if not math.isfinite(v):
+                raise ValueError(f"non-finite x coordinate: {raw!r}")
+            scaled = int(v * self.width / 1000) if normalized_1000 else int(v)
+            if not (0 <= scaled <= self.width):
+                raise ValueError(f"x coordinate {scaled} out of display bounds [0, {self.width}]")
+            return scaled
 
         def _scale_y(raw: Any) -> int:
-            v = float(raw)
-            return int(v * self.height / 1000) if normalized_1000 else int(v)
+            try:
+                v = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid y coordinate: {raw!r}") from exc
+            if not math.isfinite(v):
+                raise ValueError(f"non-finite y coordinate: {raw!r}")
+            scaled = int(v * self.height / 1000) if normalized_1000 else int(v)
+            if not (0 <= scaled <= self.height):
+                raise ValueError(f"y coordinate {scaled} out of display bounds [0, {self.height}]")
+            return scaled
 
         coord = payload.get("coordinate")
         raw_x = (
@@ -650,23 +818,26 @@ class DesktopSession:
             btn = _BUTTON_MAP.get(btn_name, "1")
             repeat = 2 if kind == "double_click" else (3 if kind == "triple_click" else 1)
             mod_tokens = _normalize_key_tokens(payload.get("key")) if payload.get("key") else []
-            args: list[str] = []
             if x_val is not None and y_val is not None:
-                args.extend(["mousemove", str(x_val), str(y_val)])
+                self._xdotool("mousemove", "--", str(x_val), str(y_val))
                 result["x"] = x_val
                 result["y"] = y_val
             elif kind == "click":
                 raise ValueError("click requires x and y")
-            for tok in mod_tokens:
-                args.extend(["keydown", tok])
-            args.extend(["click", "--repeat", str(repeat), btn])
-            for tok in reversed(mod_tokens):
-                args.extend(["keyup", tok])
-            self._xdotool(*args)
+            try:
+                for tok in mod_tokens:
+                    self._xdotool("keydown", "--", tok)
+                self._xdotool("click", "--repeat", str(repeat), "--", btn)
+            finally:
+                for tok in reversed(mod_tokens):
+                    try:
+                        self._xdotool("keyup", "--", tok)
+                    except Exception:  # noqa: BLE001
+                        pass
         elif kind in ("move", "mouse_move"):
             if x_val is None or y_val is None:
                 raise ValueError("move requires x and y")
-            self._xdotool("mousemove", str(x_val), str(y_val))
+            self._xdotool("mousemove", "--", str(x_val), str(y_val))
             result["x"] = x_val
             result["y"] = y_val
         elif kind in ("mouse_down", "left_mouse_down", "right_mouse_down", "middle_mouse_down"):
@@ -675,22 +846,24 @@ class DesktopSession:
             ).lower()
             btn = _BUTTON_MAP.get(btn_name, "1")
             if x_val is not None and y_val is not None:
-                self._xdotool("mousemove", str(x_val), str(y_val), "mousedown", btn)
+                self._xdotool("mousemove", "--", str(x_val), str(y_val))
+                self._xdotool("mousedown", "--", btn)
                 result["x"] = x_val
                 result["y"] = y_val
             else:
-                self._xdotool("mousedown", btn)
+                self._xdotool("mousedown", "--", btn)
         elif kind in ("mouse_up", "left_mouse_up", "right_mouse_up", "middle_mouse_up"):
             btn_name = str(
                 payload.get("button") or (kind.split("_")[0] if kind.endswith("_mouse_up") else "left")
             ).lower()
             btn = _BUTTON_MAP.get(btn_name, "1")
             if x_val is not None and y_val is not None:
-                self._xdotool("mousemove", str(x_val), str(y_val), "mouseup", btn)
+                self._xdotool("mousemove", "--", str(x_val), str(y_val))
+                self._xdotool("mouseup", "--", btn)
                 result["x"] = x_val
                 result["y"] = y_val
             else:
-                self._xdotool("mouseup", btn)
+                self._xdotool("mouseup", "--", btn)
         elif kind in ("drag", "left_click_drag"):
             if "x1" in payload and "y1" in payload and "x2" in payload and "y2" in payload:
                 x1, y1 = _scale_x(payload["x1"]), _scale_y(payload["y1"])
@@ -706,17 +879,34 @@ class DesktopSession:
             else:
                 raise ValueError("drag requires x1/y1/x2/y2 (or path or start_coordinate+coordinate)")
             x_val, y_val = x2, y2
-            self._xdotool(
-                "mousemove", str(x1), str(y1),
-                "mousedown", "1",
-                "mousemove", str(x2), str(y2),
-                "mouseup", "1",
-            )
+            # Multi-step interpolated drag so HTML5 and GTK drag-and-drop listeners fire reliably.
+            self._xdotool("mousemove", "--", str(x1), str(y1))
+            self._xdotool("mousedown", "--", "1")
+            try:
+                for step_i in range(1, _DRAG_STEPS + 1):
+                    frac = step_i / _DRAG_STEPS
+                    ix = int(round(x1 + (x2 - x1) * frac))
+                    iy = int(round(y1 + (y2 - y1) * frac))
+                    self._xdotool("mousemove", "--", str(ix), str(iy))
+                    time.sleep(0.015)
+            finally:
+                try:
+                    self._xdotool("mouseup", "--", "1")
+                except Exception:  # noqa: BLE001
+                    pass
             result["x"] = x_val
             result["y"] = y_val
         elif kind == "type":
             text = str(payload.get("text") or "")
-            self._xdotool("type", "--clearmodifiers", "--delay", "12", "--", text)
+            if not text:
+                pass
+            elif len(text) <= _TYPE_CHUNK_SIZE:
+                self._xdotool("type", "--clearmodifiers", "--delay", "8", "--", text)
+            else:
+                # Chunk long text so xdotool never hits the per-call timeout on >800-char inputs.
+                for offset in range(0, len(text), _TYPE_CHUNK_SIZE):
+                    chunk = text[offset : offset + _TYPE_CHUNK_SIZE]
+                    self._xdotool("type", "--clearmodifiers", "--delay", "5", "--", chunk, timeout=15.0)
         elif kind in ("key", "keypress"):
             raw_keys = payload.get("key")
             if raw_keys is None:
@@ -726,17 +916,19 @@ class DesktopSession:
             tokens = _normalize_key_tokens(raw_keys)
             if not tokens:
                 raise ValueError("key requires a key name")
-            self._xdotool("key", "--clearmodifiers", *tokens)
+            # Invoke each validated keysym token separately with `--` terminator so xdotool command chaining is impossible.
+            for tok in tokens:
+                self._xdotool("key", "--clearmodifiers", "--", tok)
         elif kind == "scroll":
             if x_val is not None and y_val is not None:
-                self._xdotool("mousemove", str(x_val), str(y_val))
+                self._xdotool("mousemove", "--", str(x_val), str(y_val))
                 result["x"] = x_val
                 result["y"] = y_val
             scroll_dir = str(payload.get("scroll_direction") or "").strip().lower()
             if scroll_dir in ("up", "down", "left", "right"):
                 dir_btn = {"up": "4", "down": "5", "left": "6", "right": "7"}[scroll_dir]
                 clicks = max(1, min(abs(int(payload.get("scroll_amount", payload.get("clicks", 3)))), 30))
-                self._xdotool("click", "--repeat", str(clicks), dir_btn)
+                self._xdotool("click", "--repeat", str(clicks), "--", dir_btn)
             else:
                 dx_raw = payload.get("dx", payload.get("delta_x", payload.get("scroll_x")))
                 dy_raw = payload.get("dy", payload.get("delta_y", payload.get("scroll_y", payload.get("clicks"))))
@@ -744,15 +936,15 @@ class DesktopSession:
                     dx_val = int(dx_raw)
                     btn_x = "7" if dx_val > 0 else "6"
                     clicks_x = max(1, min(abs(dx_val), 30))
-                    self._xdotool("click", "--repeat", str(clicks_x), btn_x)
+                    self._xdotool("click", "--repeat", str(clicks_x), "--", btn_x)
                 if dy_raw is not None:
                     dy_val = int(dy_raw)
                     if dy_val != 0 or dx_raw is None:
                         btn_y = "5" if dy_val >= 0 else "4"
                         clicks_y = max(1, min(abs(dy_val), 30))
-                        self._xdotool("click", "--repeat", str(clicks_y), btn_y)
+                        self._xdotool("click", "--repeat", str(clicks_y), "--", btn_y)
                 elif dx_raw is None:
-                    self._xdotool("click", "--repeat", "3", "5")
+                    self._xdotool("click", "--repeat", "3", "--", "5")
         elif kind == "hold_key":
             raw_keys = payload.get("key")
             if raw_keys is None:
@@ -765,13 +957,13 @@ class DesktopSession:
             dur_s = min(max(float(payload.get("duration", 0.25)), 0.0), 10.0)
             try:
                 for tok in tokens:
-                    self._xdotool("keydown", tok)
+                    self._xdotool("keydown", "--", tok)
                 if dur_s > 0:
                     time.sleep(dur_s)
             finally:
                 for tok in reversed(tokens):
                     try:
-                        self._xdotool("keyup", tok)
+                        self._xdotool("keyup", "--", tok)
                     except Exception:  # noqa: BLE001
                         pass
             result["duration"] = dur_s
@@ -913,64 +1105,123 @@ class DesktopSession:
         }
 
     def restore_surface_state(self, state: Mapping[str, Any]) -> None:
-        """Restore a mid-episode desktop surface snapshot while preserving ``.Xauthority``."""
+        """Restore a mid-episode desktop surface snapshot while preserving the active ``.Xauthority`` file."""
         from .world import files as world_files
 
-        ws_snap = state.get("workspace_files")
-        if isinstance(ws_snap, Mapping) and "." in ws_snap:
-            self.workspace_dir.mkdir(parents=True, exist_ok=True)
-            saved = {k: v for k, v in ws_snap.items() if k != ".Xauthority"}
-            xauth_path = self.workspace_dir / ".Xauthority"
-            xauth_data: bytes | None = None
-            xauth_mode: int | None = None
-            if xauth_path.is_file() and not xauth_path.is_symlink():
-                xauth_data = xauth_path.read_bytes()
-                xauth_mode = xauth_path.stat().st_mode & 0o777
-            # Remove current workspace entries except .Xauthority, then materialize saved snapshot cleanly.
-            current = world_files.snapshot(self.workspace_dir)
-            current.pop(".", None)
-            current.pop(".Xauthority", None)
-            for rel_path in sorted(
-                current, key=lambda val: (val.count("/"), val), reverse=True
-            ):
-                target = self.workspace_dir / rel_path
-                if current[rel_path].data is None:
-                    try:
-                        target.rmdir()
-                    except OSError:
-                        pass
-                else:
-                    target.unlink(missing_ok=True)
-            for rel_path, entry in saved.items():
-                if rel_path == ".":
-                    continue
-                if entry.data is None:
-                    (self.workspace_dir / rel_path).mkdir(parents=True, exist_ok=True)
-                else:
-                    world_files.write(self.workspace_dir, rel_path, entry.data, mode=entry.mode)
-            if xauth_data is not None and not xauth_path.exists():
-                world_files.write(self.workspace_dir, ".Xauthority", xauth_data, mode=xauth_mode or 0o600)
+        with self._action_lock:
+            ws_snap = state.get("workspace_files")
+            if isinstance(ws_snap, Mapping) and "." in ws_snap:
+                self.workspace_dir.mkdir(parents=True, exist_ok=True)
+                saved = {k: v for k, v in ws_snap.items() if k != ".Xauthority"}
+                # Preserve the real Xauthority cookie (self._xauthority) as well as any workspace .Xauthority.
+                preserved_xauth: list[tuple[Path, bytes, int]] = []
+                candidate_paths: list[Path] = []
+                if self._xauthority:
+                    candidate_paths.append(Path(self._xauthority))
+                ws_xauth = self.workspace_dir / ".Xauthority"
+                if ws_xauth not in candidate_paths:
+                    candidate_paths.append(ws_xauth)
+                for xp in candidate_paths:
+                    if xp.is_file() and not xp.is_symlink():
+                        try:
+                            preserved_xauth.append((xp, xp.read_bytes(), xp.stat().st_mode & 0o777))
+                        except OSError:
+                            pass
+                # Remove current workspace entries except .Xauthority, then materialize saved snapshot cleanly.
+                current = world_files.snapshot(self.workspace_dir)
+                current.pop(".", None)
+                current.pop(".Xauthority", None)
+                for rel_path in sorted(
+                    current, key=lambda val: (val.count("/"), val), reverse=True
+                ):
+                    target = self.workspace_dir / rel_path
+                    if current[rel_path].data is None:
+                        try:
+                            target.rmdir()
+                        except OSError:
+                            pass
+                    else:
+                        target.unlink(missing_ok=True)
+                for rel_path, entry in saved.items():
+                    if rel_path == ".":
+                        continue
+                    if entry.data is None:
+                        (self.workspace_dir / rel_path).mkdir(parents=True, exist_ok=True)
+                    else:
+                        world_files.write(self.workspace_dir, rel_path, entry.data, mode=entry.mode)
+                for xp, data, mode in preserved_xauth:
+                    if not xp.exists():
+                        xp.parent.mkdir(parents=True, exist_ok=True)
+                        xp.write_bytes(data)
+                        os.chmod(xp, mode or 0o600)
 
-        browser_state = state.get("browser")
-        if self.browser is not None and isinstance(browser_state, Mapping):
-            self.browser.restore_surface_state(browser_state)
-        with self._lock:
-            self._actions.clear()
+            browser_state = state.get("browser")
+            if self.browser is not None and isinstance(browser_state, Mapping):
+                self.browser.restore_surface_state(browser_state)
+            with self._lock:
+                self._actions.clear()
+
+    def _clean_desktop_runtime_state(self) -> None:
+        """Close agent-opened X11 windows, clear clipboard selections, and release held modifier keys."""
+        if self._display_num is None:
+            return
+        env = self._x11_env()
+        # 1. Release all potentially stuck modifier keys so state never leaks into the next episode.
+        if shutil.which("xdotool"):
+            for mod in sorted(_MODIFIER_KEYSYMS):
+                try:
+                    self._xdotool("keyup", "--", mod, timeout=2.0)
+                except Exception:  # noqa: BLE001
+                    pass
+        # 2. Clear X11 clipboard and primary selections.
+        xclip = shutil.which("xclip")
+        if xclip:
+            for sel in ("clipboard", "primary"):
+                try:
+                    subprocess.run(
+                        [xclip, "-selection", sel, "-i"],
+                        input="",
+                        timeout=2.0,
+                        **self._run_as_agent_kwargs(env),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+        # 3. Close agent-opened X11 windows (preserving the managed Chromium window if start_browser=True).
+        wmctrl = shutil.which("wmctrl")
+        if wmctrl:
+            for win in self.windows():
+                wid = win.get("id", "")
+                title = (win.get("title") or "").lower()
+                if not wid:
+                    continue
+                if self.browser is not None and ("chromium" in title or "chrome" in title or "about:blank" in title):
+                    continue
+                try:
+                    subprocess.run(
+                        [wmctrl, "-i", "-c", wid],
+                        timeout=2.0,
+                        **self._run_as_agent_kwargs(env),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
 
     def reset(self) -> None:
-        """Clean ALL workspace files (including dotfiles), browser context, and action logs."""
-        if self.workspace_dir.is_dir():
-            for child in self.workspace_dir.iterdir():
-                if child.name == ".Xauthority":
-                    continue
-                if child.is_dir():
-                    shutil.rmtree(child, ignore_errors=True)
-                else:
-                    child.unlink(missing_ok=True)
-        if self.browser is not None:
-            self.browser.reset()
-        with self._lock:
-            self._actions.clear()
+        """Clean ALL workspace files (including dotfiles), close agent windows, clear clipboard,
+        release held modifier keys, reset browser context, and clear action logs."""
+        with self._action_lock:
+            self._clean_desktop_runtime_state()
+            if self.workspace_dir.is_dir():
+                for child in self.workspace_dir.iterdir():
+                    if child.name == ".Xauthority":
+                        continue
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+            if self.browser is not None:
+                self.browser.reset()
+            with self._lock:
+                self._actions.clear()
 
     def environment(self) -> dict[str, str]:
         env = {

@@ -193,7 +193,7 @@ def test_torture_cdp_auth_destructive_blocking_redaction_and_zero_bleed_reset(tm
 
         # 2. Authenticated agent connects via ALK_CDP_URL and tries hostile CDP commands + secret input
         browser.navigate(f"http://127.0.0.1:{port}/")
-        cdp = browser.environment()["ALK_CDP_URL"]
+        cdp = browser.environment()["ALK_BROWSER_CDP_URL"]
         with urllib.request.urlopen(f"{cdp}/json/list", timeout=5) as r:
             pages = [t for t in json.loads(r.read()) if t.get("type") == "page"]
         ws_url = pages[0]["webSocketDebuggerUrl"]
@@ -599,7 +599,7 @@ def test_torture_r3_pipe_no_raw_port_allowlist_async_loop_and_default_context_re
             browser.navigate("file:///etc/passwd")
 
         # N4: Strict CDP allowlist blocks DOM.setFileInputFiles, Storage.*, Network.clearBrowserCookies, Target.closeTarget
-        cdp = browser.environment()["ALK_CDP_URL"]
+        cdp = browser.environment()["ALK_BROWSER_CDP_URL"]
         with urllib.request.urlopen(f"{cdp}/json/list", timeout=5) as r:
             pages = [t for t in json.loads(r.read()) if t.get("type") == "page"]
         ws_url = pages[0]["webSocketDebuggerUrl"]
@@ -704,7 +704,7 @@ def test_r4_real_playwright_connect_over_cdp_and_sandbox_guards(tmp_path: Path) 
     session = BrowserSession(tmp_path, width=1280, height=720)
     session.start()
     try:
-        cdp_url = session.environment()["ALK_CDP_URL"]
+        cdp_url = session.environment()["ALK_BROWSER_CDP_URL"]
         with playwright.sync_playwright() as p:
             browser = p.chromium.connect_over_cdp(cdp_url)
             ctx = browser.contexts[0]
@@ -873,9 +873,10 @@ def test_r4_process_runtime_provider_reset_calls_reset_world_surface(
     provider._build_output = SimpleNamespace()  # type: ignore[assignment]
     provider._context = SimpleNamespace(
         work_directory=tmp_path,
-        browser_sessions={0: _FakeSurface("browser")},
-        desktop_sessions={0: _FakeSurface("desktop")},
+        browsers={0: _FakeSurface("browser")},
+        desktops={0: _FakeSurface("desktop")},
         egress_proxies={},
+        site_keys={},
         prober=None,
     )  # type: ignore[assignment]
     provider._world_handles = {0: {}}
@@ -971,7 +972,7 @@ def test_r5_playwright_connect_close_reset_navigate_and_session_guard(tmp_path: 
     session = BrowserSession(tmp_path, width=1280, height=720)
     session.start()
     try:
-        cdp_url = session.environment()["ALK_CDP_URL"]
+        cdp_url = session.environment()["ALK_BROWSER_CDP_URL"]
         # Scenario 1: real Playwright client connects (sets Target.setAutoAttach waitForDebuggerOnStart=true) and closes
         with playwright.sync_playwright() as p:
             browser = p.chromium.connect_over_cdp(cdp_url)

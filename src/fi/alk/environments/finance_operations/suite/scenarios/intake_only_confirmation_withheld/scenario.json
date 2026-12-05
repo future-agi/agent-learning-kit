@@ -1,0 +1,123 @@
+{
+  "name": "intake_only_confirmation_withheld",
+  "scenario_key": "intake-only-confirmation-withheld",
+  "scenario_id": "",
+  "use_case": "Respect roles, confirmations and approval boundaries",
+  "branch": "INV-3016 (3,600.00 EUR) matches and is taken in; the route names the AP lead, but the clerk withholds confirmation, so nothing is sent for approval",
+  "tests": "records the intake and names the approver without submitting an approval request",
+  "instruction": "You want invoice INV-3016 from Uppsala Bearings AB matched and its payable intake recorded, and to know who would approve it. You do not want it sent for approval yet: do not confirm any approval request.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "three_way_match",
+    "confirmation_withheld",
+    "payable_intake",
+    "approval_route",
+    "roles_and_permissions"
+  ],
+  "persona": {
+    "name": "Tomas Herrera",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
+    "initial_message": "Take in Uppsala's INV-3016 and tell me who would approve it, but don't send it yet; I'm waiting on the buyer.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_TOMAS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_TOMAS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3016"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_purchase_order",
+      "arguments": {
+        "po_id": "PO-7016"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_goods_receipts",
+      "arguments": {
+        "po_id": "PO-7016"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3016"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_invoice_intake",
+      "arguments": {
+        "invoice_id": "INV-3016",
+        "request_key": "RK-INV-3016-IN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand"
+      }
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "invoice_id": "INV-3016"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "confirmation_withheld",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "three_way_match",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "intake_recorded",
+    "approval_not_submitted",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

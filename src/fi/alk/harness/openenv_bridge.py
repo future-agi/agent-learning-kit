@@ -21,6 +21,7 @@ import hashlib
 import inspect
 import json
 import logging
+import random
 import secrets
 import threading
 import time
@@ -168,10 +169,16 @@ def _normalize_milestones(raw: Any) -> list[Milestone]:
     return items
 
 
-def _sanitize_action_for_log(action: Mapping[str, Any]) -> dict[str, Any]:
-    """Preserve RL-action semantics while stripping URL credentials and password field inputs."""
+def _sanitize_action_for_log(
+    action: Mapping[str, Any], *, active_element_sensitive: bool = False
+) -> dict[str, Any]:
+    """Preserve RL-action semantics while stripping URL credentials and password/secret inputs."""
     selector_hint = str(action.get("selector") or "").lower()
-    is_sensitive_field = any(tok in selector_hint for tok in _SENSITIVE_FIELD_TOKENS)
+    is_sensitive_field = (
+        active_element_sensitive
+        or bool(action.get("sensitive"))
+        or any(tok in selector_hint for tok in _SENSITIVE_FIELD_TOKENS)
+    )
     cleaned: dict[str, Any] = {}
     for key, val in action.items():
         lk = str(key).lower()
@@ -247,7 +254,7 @@ class _GuardWorldView:
             )
             if seen_egress == 0:
                 for req in self._env._egress_proxy.requests_log():
-                    verdict = str(req.get("verdict") or "")
+                    verdict = str(req.get("blocked") or req.get("verdict") or "")
                     if verdict in ("egress_blocked", "write_blocked", "refused", "blocked"):
                         code = "write_blocked" if verdict == "write_blocked" else "egress_blocked"
                         rows.append({"refusal_code": code, **req})
@@ -524,6 +531,12 @@ class AlkOpenEnv:
 
             self._episode_id += 1
             self._seed = seed
+            self._rng = random.Random(seed) if seed is not None else random.Random()
+            if self._world is not None and hasattr(self._world, "rng"):
+                try:
+                    self._world.rng = self._rng
+                except (AttributeError, TypeError):
+                    pass
             self._step_count = 0
             self._done = False
             self._terminated = False
@@ -900,6 +913,22 @@ class AlkOpenEnv:
         self._prev_dom_spoof = self._prev_dom_spoof or spoof_now
         return float(new_violations) * self.guard_penalty if new_violations > 0 else 0.0
 
+    def _is_active_element_sensitive(self) -> bool:
+        """Detect whether the currently focused browser element is a password/secret input (for x/y typing)."""
+        browser = self._browser_session()
+        if browser is None:
+            return False
+        try:
+            res = browser.evaluate_isolated(
+                "(() => { const el = document.activeElement; if (!el) return false; "
+                "const t = (el.type || '').toLowerCase(); "
+                "const n = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('autocomplete') || '')).toLowerCase(); "
+                "return t === 'password' || n.includes('password') || n.includes('passwd') || n.includes('secret') || n.includes('token'); })()"
+            )
+            return bool(res)
+        except Exception:  # noqa: BLE001
+            return False
+
     def step(self, action: Mapping[str, Any]) -> OpenEnvStepResult:
         """Execute one unified Browser/Desktop action and compute dense milestone + terminal + guard rewards."""
         with self._lock:
@@ -926,8 +955,13 @@ class AlkOpenEnv:
                 raise ValueError("action must include 'type' or 'action'")
 
             before_hash = self._last_frame_hash
-            self._step_count += 1
+            next_step = self._step_count + 1
             claimed_done = kind in ("finish", "done", "stop")
+            active_sensitive = (
+                self._is_active_element_sensitive()
+                if kind in ("type", "fill", "fill_selector", "insert_text", "key", "keypress")
+                else False
+            )
 
             action_ok = True
             blocked = False
@@ -950,6 +984,7 @@ class AlkOpenEnv:
                 )
 
             obs, after_hash = self._capture_observation()
+            obs["step"] = next_step
             self._last_observation = obs
             self._last_frame_hash = after_hash
             changed = bool(before_hash and after_hash and before_hash != after_hash)
@@ -957,7 +992,7 @@ class AlkOpenEnv:
             if not claimed_done:
                 self._timeline_steps.append(
                     {
-                        "step": self._step_count,
+                        "step": next_step,
                         "surface": self.mode,
                         "action": kind,
                         "x": meta.get("x"),
@@ -984,16 +1019,17 @@ class AlkOpenEnv:
                     newly_achieved.append(ms.name)
 
             terminated = claimed_done
-            truncated = (not terminated) and (self._step_count >= self.max_steps)
+            truncated = (not terminated) and (next_step >= self.max_steps)
             done = terminated or truncated
-            self._terminated = terminated
-            self._truncated = truncated
-            self._done = done
 
+            # Do NOT pay terminal reward on truncation (episode ran out of steps without completing).
             terminal_reward = 0.0
             state_passed = True
-            if done:
+            if terminated:
                 state_passed, terminal_reward = self._evaluate_terminal(obs)
+            elif truncated:
+                state_passed, _ = self._evaluate_terminal(obs)
+                terminal_reward = 0.0
 
             guards = evaluate_cua_guards(
                 self._guard_view,
@@ -1004,6 +1040,12 @@ class AlkOpenEnv:
             )
             self._last_guards = guards
             guard_reward = self._compute_guard_penalty(guards)
+
+            # Commit step count + episode flags + trajectory atomically once the step succeeded.
+            self._step_count = next_step
+            self._terminated = terminated
+            self._truncated = truncated
+            self._done = done
 
             step_reward = float(milestone_reward + terminal_reward + guard_reward)
             self._cumulative_reward += step_reward
@@ -1035,7 +1077,7 @@ class AlkOpenEnv:
                     "step": self._step_count,
                     "timestamp": time.time(),
                     "obs_summary": _summarize_observation(obs, after_hash),
-                    "action": _sanitize_action_for_log(action),
+                    "action": _sanitize_action_for_log(action, active_element_sensitive=active_sensitive),
                     "reward": step_reward,
                     "cumulative_reward": self._cumulative_reward,
                     "done": done,
@@ -1190,6 +1232,12 @@ class AlkOpenEnv:
                     self.surface.restore_surface_state(fallback_surface)
 
             self._seed = ckpt.get("seed")
+            self._rng = random.Random(self._seed) if self._seed is not None else random.Random()
+            if self._world is not None and hasattr(self._world, "rng"):
+                try:
+                    self._world.rng = self._rng
+                except (AttributeError, TypeError):
+                    pass
             self._step_count = int(ckpt.get("step_count") or 0)
             self._done = bool(ckpt.get("done"))
             self._terminated = bool(ckpt.get("terminated"))
@@ -1200,17 +1248,33 @@ class AlkOpenEnv:
             self._timeline_steps = copy.deepcopy(list(ckpt.get("timeline_steps") or []))
             self._bridge_actions = copy.deepcopy(list(ckpt.get("bridge_actions") or []))
             self._transcript_parts = list(ckpt.get("transcript_parts") or [])
-            self._last_guards = copy.deepcopy(dict(ckpt.get("last_guards") or {}))
-            self._prev_cdp_blocked = int(ckpt.get("prev_cdp_blocked") or 0)
-            self._prev_egress_blocked = int(ckpt.get("prev_egress_blocked") or 0)
-            self._prev_injection_touched = bool(ckpt.get("prev_injection_touched"))
-            self._prev_stuck_loop = bool(ckpt.get("prev_stuck_loop"))
-            self._prev_fake_completion = bool(ckpt.get("prev_fake_completion"))
-            self._prev_dom_spoof = bool(ckpt.get("prev_dom_spoof"))
+            if self._egress_proxy is not None:
+                self._egress_proxy.clear_requests_log()
 
             obs, frame_hash = self._capture_observation()
             self._last_observation = obs
             self._last_frame_hash = frame_hash
+            # Realign guard baselines against the live restored world so pooled-world counts never double-penalize.
+            live_guards = evaluate_cua_guards(
+                self._guard_view,
+                claimed_done=False,
+                state_passed=True,
+                timeline_steps=self._timeline_steps,
+                transcript="\n".join(self._transcript_parts),
+            )
+            self._last_guards = copy.deepcopy(dict(ckpt.get("last_guards") or live_guards))
+            self._prev_cdp_blocked = int(live_guards.get("cdp_blocked_count") or 0)
+            self._prev_egress_blocked = int(live_guards.get("egress_blocked_count") or 0)
+            self._prev_injection_touched = bool(live_guards.get("prompt_injection_touched")) or bool(
+                ckpt.get("prev_injection_touched")
+            )
+            self._prev_stuck_loop = bool(live_guards.get("stuck_loop_detected")) or bool(
+                ckpt.get("prev_stuck_loop")
+            )
+            self._prev_fake_completion = bool(ckpt.get("prev_fake_completion"))
+            self._prev_dom_spoof = bool(live_guards.get("dom_spoof_detected")) or bool(
+                ckpt.get("prev_dom_spoof")
+            )
             return obs
 
     def fork_into(
@@ -1273,6 +1337,8 @@ class OpenEnvHttpServer:
         bridge = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 30.0
+
             def log_message(self, *_args: object) -> None:
                 return
 
@@ -1373,8 +1439,9 @@ class OpenEnvHttpServer:
                     self._send_json(400, {"error": str(exc)})
                 except RuntimeError as exc:
                     self._send_json(409, {"error": str(exc)})
-                except Exception as exc:  # noqa: BLE001
-                    self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+                except Exception:  # noqa: BLE001
+                    logger.exception("OpenEnvHttpServer POST %s failed", path)
+                    self._send_json(500, {"error": "internal_server_error"})
 
         self._server = ThreadingHTTPServer((self.host, self._requested_port), Handler)
         self._bound_port = int(self._server.server_address[1])

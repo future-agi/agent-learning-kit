@@ -10,8 +10,8 @@ nothing, custom scenarios included.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Mapping, Sequence
 
 from fi.alk.splits import RULE, TEST, TRAIN, Task, category, plan
 
@@ -42,6 +42,14 @@ def read_splits(root: Path) -> tuple[str, dict[str, str]] | None:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ReleaseError("suite_splits_invalid", f"{SPLITS}: {exc}") from exc
+    if isinstance(raw, dict) and "schema_version" in raw:
+        from fi.alk.environments.splits import assignments
+
+        try:
+            assignments(raw, raw.get("suite"))
+        except (ValueError, TypeError) as exc:
+            raise ReleaseError("suite_splits_invalid", f"{SPLITS}: {exc}") from exc
+        return raw["rule"], raw["splits"]
     if (
         not isinstance(raw, dict)
         or set(raw) != {"rule", "splits"}
@@ -49,7 +57,8 @@ def read_splits(root: Path) -> tuple[str, dict[str, str]] | None:
         or not isinstance(raw["splits"], dict)
     ):
         raise ReleaseError(
-            "suite_splits_invalid", f'{SPLITS} must be {{"rule": ..., "splits": {{...}}}}'
+            "suite_splits_invalid",
+            f'{SPLITS} must be {{"rule": ..., "splits": {{...}}}}',
         )
     splits = raw["splits"]
     if bad := sorted(key for key, value in splits.items() if value not in (TRAIN, TEST)):
@@ -102,6 +111,20 @@ def sealed_splits(
             )
         return carried
     rule, assigned = read_splits(root) or (RULE, {})
+    if (root / SPLITS).is_file():
+        raw = json.loads((root / SPLITS).read_text())
+        if "schema_version" in raw:
+            if raw["suite"] == name:
+                from fi.alk.environments.splits import prepare
+
+                try:
+                    document = prepare(root, name, raw)
+                except (ValueError, TypeError) as exc:
+                    raise ReleaseError("suite_splits_invalid", str(exc)) from exc
+                return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
+            # A renamed private root keeps the source assignments, but has no
+            # authority to publish a canonical ledger for the original ready suite.
+            assigned = raw["assignments"]
     if rule != RULE:
         raise ReleaseError(
             "suite_splits_rule",

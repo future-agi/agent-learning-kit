@@ -39,7 +39,9 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -49,7 +51,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 from urllib.parse import quote as urlquote, urlsplit
 
 from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
@@ -94,9 +96,10 @@ from .world_roles import (
     world_role_name,
 )
 from .browser_door import BrowserSession
-from .browser_environment import SurfaceConfig, surface_config as parse_surface_config
+from .browser_environment import SurfaceConfig
 from .desktop_door import DesktopSession
 from .egress_proxy import EgressProxy
+from .policy_relay import PolicyRelay
 from .world_door import (
     HARNESS_TABLES_COMPLETE,
     HARNESS_TABLES_DDL,
@@ -105,11 +108,24 @@ from .world_door import (
     SEED_SENTINEL_QUERY,
     PostgresLog,
 )
+from .browser_runtime import (
+    browser_metadata,
+    browser_started,
+    close_browsers,
+    contract_needs_browser,
+    read_browser_allowed_sites,
+    read_simulated_sites,
+    read_surface_config,
+    reset_world_surface,
+    stop_browser,
+    world_browser_environment,
+)
 from .bundle_sql import BundleSqlRefused, run_bundle_sql
 from .job import FailureCause, FailureDomain
 from .job import HarnessJobMetadata
 from .job import HarnessStage
 from .mcp_servers import READER_ROLE
+from .mcp_stdio_plan import STDIO_PLAN_ENV, WORLD_MCP_URL_ENV, rewrite_config
 from .livekit_source import infer_livekit_agent_name_from_source
 from . import request_binding
 from . import containment, user_files
@@ -244,6 +260,7 @@ class EnvironmentRuntime(BaseModel):
     there for logging only, not carried onto each world's own record."""
 
     _local_auth_values: dict[str, str] = PrivateAttr(default_factory=dict)
+    _site_key: str | None = PrivateAttr(default=None)
 
     runtime_id: str
     world_index: int = Field(ge=0)
@@ -1102,6 +1119,7 @@ def render_template(
     world_dir: Path,
     port_plan: PortPlan,
     configuration_addresses: dict[str, str],
+    site_key: str | None = None,
 ) -> str:
     """§2b's closed placeholder vocabulary. `preflight_bundle` has already validated every token
     in `value` against this exact vocabulary before this ever runs, so a token this function
@@ -1119,6 +1137,15 @@ def render_template(
             return str(world_dir)
         if token == "DB_NAME":
             return f"w{world_index}"
+        if token == "SITE_KEY":
+            if site_key is None:
+                raise ProcessRuntimeError(
+                    "render",
+                    "internal_unknown_placeholder",
+                    "{{SITE_KEY}} is only available to svc-tools processes",
+                    process=process_name,
+                )
+            return site_key
         channel = WORKER_CHANNEL_PLACEHOLDER.match(token)
         if channel:
             return _worker_channel(world_dir, channel.group(1))
@@ -1156,6 +1183,7 @@ def render_environment(
     world_dir: Path,
     port_plan: PortPlan,
     configuration_addresses: dict[str, str],
+    site_key: str | None = None,
 ) -> dict[str, str]:
     """`build_environment` is deliberately excluded — §2b: it "takes NO placeholders at all," so
     it is merged raw by the env builders below, never passed through this renderer."""
@@ -1165,6 +1193,7 @@ def render_environment(
             for name, address in configuration_addresses.items()
             if name != WORLD_DOOR_DATABASE_URL
         }
+    effective_site_key = site_key if process.user is ProcessUser.SVC_TOOLS else None
     return {
         key: render_template(
             value,
@@ -1174,6 +1203,7 @@ def render_environment(
             world_dir=world_dir,
             port_plan=port_plan,
             configuration_addresses=configuration_addresses,
+            site_key=effective_site_key,
         )
         for key, value in process.environment.items()
     }
@@ -1210,6 +1240,7 @@ def select_process_secrets(
             SecretPurpose.SOURCE_CHECKOUT,
             SecretPurpose.SIMULATOR_PROVIDER,
             SecretPurpose.OBSERVABILITY_EXPORT,
+            SecretPurpose.POLICY_ENDPOINT,
         }
     }
     if include_observability_export:
@@ -1567,6 +1598,76 @@ def _reject_escaping_symlinks(
                     process=process_name,
                     domain=FailureDomain.ENVIRONMENT,
                 )
+
+
+STDIO_STAND_IN = "world_mcp_stdio.py"
+
+
+def _rewrite_stdio_servers(
+    process: Any,
+    plan_text: str,
+    *,
+    runtime_dir: Path,
+    world_dir: Path,
+    world_url: str,
+    search_path: str,
+    resolved_user: Any,
+    chown: Any,
+) -> None:
+    """Point each stdio server in this world's private copy of the agent's `.mcp.json` at the world's stand-in
+    (`world_mcp_stdio.py`), with this world's endpoint. The agent's own servers are never started; when the file
+    can't be rewritten the agent is not started either, since it would start them."""
+
+    def refuse(why: str, domain: FailureDomain = FailureDomain.INFRASTRUCTURE) -> ProcessRuntimeError:
+        # The harness's own fault unless the customer's file is what can't be read.
+        return ProcessRuntimeError(
+            "spawn",
+            "spawn_failed",
+            f"{process.name}: the agent's tool servers can't be pointed at the world: {why}",
+            process=process.name,
+            domain=domain,
+        )
+
+    try:
+        plan = json.loads(plan_text)
+        config = Path(str(plan["config"]))
+        servers = dict(plan["servers"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise refuse(f"the plan is not readable ({exc})") from exc
+    if not world_url:
+        raise refuse("the world's endpoint has no address")
+    if config.is_absolute() or ".." in config.parts or runtime_dir == world_dir:
+        raise refuse(f"{config} is outside this world's copy")
+    target = runtime_dir / config
+    if not target.resolve().is_relative_to(runtime_dir.resolve()):
+        raise refuse(f"{config} links outside the agent's folder", FailureDomain.AGENT)
+    stand_in = world_dir / STDIO_STAND_IN
+    interpreter = shutil.which("python3", path=search_path) or sys.executable
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        rewritten = rewrite_config(
+            data,
+            servers,
+            interpreter=str(Path(interpreter).absolute()),
+            stand_in=str(stand_in),
+            world_url=world_url,
+        )
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise refuse(f"{config} is not a valid MCP server file ({exc})", FailureDomain.AGENT) from exc
+    except OSError as exc:
+        raise refuse(str(exc)) from exc
+    try:
+        if not stand_in.exists():
+            stand_in.write_bytes(Path(__file__).with_name(STDIO_STAND_IN).read_bytes())
+            stand_in.chmod(0o444)
+        # The copy may be a link into the shared build tree; replace it rather than write through it.
+        target.unlink()
+        target.write_text(json.dumps(rewritten, indent=2) + "\n", encoding="utf-8")
+        target.chmod(0o600)
+        if resolved_user is not None:
+            chown(target, resolved_user.pw_uid, resolved_user.pw_gid)
+    except OSError as exc:
+        raise refuse(str(exc)) from exc
 
 
 def _copytree_preserving_symlinks(src: Path, dst: Path) -> None:
@@ -2128,6 +2229,504 @@ def _copy_redacted_output(source, destination, values: dict[str, str]) -> None:
         logger.warning("process log filtering failed")
 
 
+_PORT_RELEASE_WAIT_SECONDS = 10.0
+
+
+def _port_listening(port: int) -> bool:
+    """True when something accepts connections on `port` on loopback or on every address, the
+    addresses a world process binds. A listener on one other address (a bridge on a link-local
+    address) does not stop a loopback bind and is left alone. A server that sets SO_REUSEADDR
+    (Python's http.server, uvicorn, node) binds past a TIME_WAIT socket, so the probe sets it too:
+    only a live listener counts as taken."""
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return False
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", port))
+    except OSError:
+        return True
+    finally:
+        probe.close()
+    return False
+
+
+# /proc/net/tcp{,6} local addresses that stop a loopback bind: every address, or loopback itself.
+_BLOCKING_ADDRESSES = frozenset(
+    {
+        "00000000",  # 0.0.0.0
+        "0100007F",  # 127.0.0.1
+        "00000000000000000000000000000000",  # ::
+        "00000000000000000000000001000000",  # ::1
+        "0000000000000000FFFF00000100007F",  # ::ffff:127.0.0.1
+    }
+)
+
+
+def _port_holders(port: int) -> list[int]:
+    """Pids listening on `port` on loopback or every address: from /proc on Linux, from `lsof`
+    elsewhere; empty when neither can tell (the caller then names the port without a holder)."""
+    inodes: set[str] = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = Path(table).read_text(encoding="utf-8").splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            fields = row.split()
+            if len(fields) > 9 and fields[3] == "0A":
+                address, _, hex_port = fields[1].rpartition(":")
+                try:
+                    if int(hex_port, 16) == port and address.upper() in _BLOCKING_ADDRESSES:
+                        inodes.add(fields[9])
+                except ValueError:
+                    continue
+    if inodes:
+        holders = []
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                for fd in (proc / "fd").iterdir():
+                    link = os.readlink(fd)
+                    if link.startswith("socket:[") and link[8:-1] in inodes:
+                        holders.append(int(proc.name))
+                        break
+            except OSError:
+                continue
+        return sorted(holders)
+    if Path("/proc/net/tcp").exists():
+        return []
+    try:
+        out = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({int(line) for line in out.split() if line.isdigit()})
+
+
+def _process_cwd(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return next((line[1:] for line in out.splitlines() if line.startswith("n")), "")
+
+
+def _process_command(pid: int) -> str:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return " ".join(raw.replace(b"\0", b" ").decode(errors="replace").split())[:200]
+    except OSError:
+        pass
+    try:
+        return " ".join(
+            subprocess.run(
+                ["ps", "-o", "command=", "-p", str(pid)],
+                capture_output=True, text=True, timeout=10, check=False,
+            ).stdout.split()
+        )[:200]
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _left_by_a_world(pid: int) -> bool:
+    """A world process that outlived its own teardown: it runs from a harness world directory
+    (`.../worlds/w<N>/...`, often already deleted). At the moment a world process is about to be
+    started on its planned port, no live world process can legitimately hold that port (each
+    process of each world has its own), so such a holder is a leftover and may be stopped.
+    Anything else holding the port is reported, never killed."""
+    cwd = _process_cwd(pid).removesuffix(" (deleted)")
+    return bool(re.search(r"/worlds/w\d+(/|$)", cwd))
+
+
+# Which contained execution (cgroup leaf) each world port was last started in, one file per port, shared by
+# every harness process in this sandbox. Under per-user isolation a world process runs as its declared user,
+# whose `/proc/<pid>/fd` and cwd the harness cannot read, so a leftover is invisible to `_port_holders`; the
+# leaf it was started in is the harness's own and says it is ours.
+#
+# The registry decides what gets killed, so nothing a world runs may write it: it lives in the harness's own
+# 0700 runtime directory (made by the sandbox bootstrap, owned by the harness user), never in a shared place
+# such as /tmp. Without that directory (a local run outside the hosted image) nothing is recorded, and a held
+# port is only ever freed from a holder this sandbox can see.
+_PORT_LEAF_REGISTRY_PARENT = Path("/run/futureagi")
+_PORT_LEAF_REGISTRY_NAME = "world-port-leaves"
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+@dataclass
+class _StartedHere:
+    """A world process this harness process started on a port, kept in memory: whether it still runs is
+    asked of its handle, never of the shared registry."""
+
+    leaf: str | None
+    handle: Any
+
+
+# Port -> the last world process this harness process started on it. A record in the shared registry owned by
+# this process is a leftover only once that process has stopped; one still running belongs to a world of this
+# pass (any provider in this process) and is never killed.
+_STARTED_HERE: dict[int, _StartedHere] = {}
+_STARTED_HERE_LOCK = threading.Lock()
+
+
+def _owned_private_dir(path: Path) -> bool:
+    """`path` is a real directory (not a symlink) owned by this user and closed to everyone else."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0
+
+
+def _port_leaf_registry() -> Path | None:
+    """The registry directory, made 0700 inside the harness's private runtime directory; None when that directory
+    is missing or not private to this user."""
+    parent = _PORT_LEAF_REGISTRY_PARENT
+    if not _owned_private_dir(parent):
+        return None
+    registry = parent / _PORT_LEAF_REGISTRY_NAME
+    try:
+        registry.mkdir(mode=0o700, exist_ok=True)
+    except OSError as exc:
+        logger.warning("port registry: could not make %s: %s", registry, exc)
+        return None
+    if not _owned_private_dir(registry):
+        logger.warning("port registry: %s is not a private directory of the harness user; not used", registry)
+        return None
+    return registry
+
+
+def _registry_entry(port: int) -> dict[str, Any] | None:
+    registry = _port_leaf_registry()
+    if registry is None:
+        return None
+    path = registry / str(port)
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.warning("port registry: could not read the entry for port %s: %s", port, exc)
+        return None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            entry = json.loads(handle.read())
+    except (OSError, ValueError) as exc:
+        logger.warning("port registry: the entry for port %s is unreadable: %s", port, exc)
+        return None
+    if (
+        not isinstance(entry, dict)
+        or not (entry.get("leaf") is None or isinstance(entry.get("leaf"), str))
+        or not isinstance(entry.get("owner"), int)
+    ):
+        logger.warning("port registry: the entry for port %s has an unexpected shape; ignored", port)
+        return None
+    return entry
+
+
+def _write_registry_entry(port: int, entry: dict[str, Any]) -> None:
+    """Replace the entry for `port` atomically. The new content goes to a fresh file opened O_EXCL|O_NOFOLLOW and
+    is renamed over the old name, so a link planted at either name is replaced, never followed."""
+    registry = _port_leaf_registry()
+    if registry is None:
+        return
+    staging = registry / f".{port}.{os.getpid()}.{threading.get_ident()}"
+    try:
+        staging.unlink(missing_ok=True)
+        fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+        try:
+            os.write(fd, json.dumps(entry).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(staging, registry / str(port))
+    except OSError as exc:
+        logger.warning("port registry: could not write the entry for port %s: %s", port, exc)
+
+
+def record_port_leaf(port: int, leaf_path: Path | None, handle: Any = None) -> None:
+    """Remember which harness process started a world process on `port`, the leaf it runs in (None without
+    containment) and, in memory, its handle. Never fails a start."""
+    leaf = str(leaf_path) if leaf_path is not None else None
+    with _STARTED_HERE_LOCK:
+        _STARTED_HERE[port] = _StartedHere(leaf=leaf, handle=handle)
+    owner = os.getpid()
+    _write_registry_entry(
+        port, {"leaf": leaf, "owner": owner, "owner_start": _process_start(owner), "released": False}
+    )
+
+
+def release_port_leaf(port: int, leaf_path: Path | None, handle: Any = None) -> None:
+    """Mark the world process on `port` (started in `leaf_path`, or as `handle`) as torn down: whatever still
+    holds the port afterwards outlived its teardown. An entry since rewritten by another start is left alone.
+
+    A stopped process's handle has dropped its leaf (`wait` closes it), so a start is matched by its handle when
+    one is given, and the leaf it was recorded with is used."""
+    leaf = str(leaf_path) if leaf_path is not None else None
+    with _STARTED_HERE_LOCK:
+        started = _STARTED_HERE.get(port)
+        # A handle names its start exactly; the leaf is compared only when there is no handle. Without
+        # containment every leaf is None, so a stale handle compared by leaf would release a newer start.
+        matched = started is not None and (
+            started.handle is handle if handle is not None else started.leaf == leaf
+        )
+        if started is not None and matched:
+            leaf = started.leaf
+            del _STARTED_HERE[port]
+    if handle is not None and not matched:
+        return
+    entry = _registry_entry(port)
+    if entry is None or entry.get("leaf") != leaf or entry.get("owner") != os.getpid():
+        return
+    _write_registry_entry(port, {**entry, "released": True})
+
+
+def _process_start(pid: int) -> str | None:
+    """When `pid` started, in clock ticks since boot (field 22 of /proc/<pid>/stat), or None when it cannot be
+    read. A pid and its start time name one process: a later process given the same pid starts later."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    fields = stat.rpartition(")")[2].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def _owner_pid_reused(entry: dict[str, Any]) -> bool:
+    """Whether the record's pid now names a different process than the one that wrote it: both start times are
+    known and differ. When either cannot be read, nothing is concluded and the record is judged as before."""
+    recorded = entry.get("owner_start")
+    if not isinstance(recorded, str):
+        return False
+    current = _process_start(entry["owner"])
+    return current is not None and current != recorded
+
+
+def _process_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _handle_running(handle: Any, *, unknown: bool = False) -> bool:
+    """Whether `handle`'s process still runs; `unknown` when the handle cannot answer."""
+    is_running = getattr(handle, "is_running", None)
+    if not callable(is_running):
+        return unknown
+    try:
+        return bool(is_running())
+    except Exception:  # noqa: BLE001 - a handle that cannot answer is taken as `unknown`
+        return unknown
+
+
+def _harness_leaf(recorded: str, owner: int) -> containment.Leaf | None:
+    """The recorded path as a leaf, only if it is exactly one the harness made for `owner`:
+    ``<harness cgroup>/alk-<owner>/<n>``, with no symlink anywhere on the way. Anything else is never killed."""
+    harness_cgroup = containment.harness_cgroup()
+    if harness_cgroup is None:
+        return None
+    leaf = Path(recorded)
+    if (
+        not leaf.is_absolute()
+        or not leaf.name.isdigit()
+        or leaf.parent.name != f"alk-{owner}"
+        or leaf.parent.parent != harness_cgroup
+        or os.path.realpath(leaf) != str(leaf)
+    ):
+        logger.warning("port registry: recorded leaf %s is not one this harness made for pid %s; not used", leaf, owner)
+        return None
+    return containment.Leaf(leaf)
+
+
+def _recorded_holder(port: int) -> tuple[str, containment.Leaf | None]:
+    """What the registry says about `port`'s holder.
+
+    ``("leftover", leaf)``: a world process the harness started outlived its world: its pass let the world go
+    (released), or has exited, or is this very process and the world process it started there has stopped (a
+    re-spawn of the same world after a reset replaces it).
+    A record whose pid now names a different process (both start times known, and they differ) is a leftover whose
+    leaf is never used: that path may hold the leaves of the process that reuses the pid.
+    ``("live", None)``: a running world, of another still running pass or of this one: it is never stopped.
+    ``("unknown", None)``: no usable record.
+    The leaf is None when the record names none, or names a path that is not a populated leaf the harness made.
+
+    A world this process started and has not stopped is ``live`` before the registry is read: with no private
+    runtime directory (a local run) nothing is recorded, and that world must still never be stopped. A handle
+    that cannot say whether its process runs counts as running.
+    """
+    with _STARTED_HERE_LOCK:
+        started_here = _STARTED_HERE.get(port)
+    if started_here is not None and _handle_running(started_here.handle, unknown=True):
+        return "live", None
+    entry = _registry_entry(port)
+    if entry is None:
+        return "unknown", None
+    owner = entry["owner"]
+    if _process_alive(owner) and _owner_pid_reused(entry):
+        # The pass that wrote the record has exited and its pid now belongs to another process, whose own leaves
+        # would sit at the same `alk-<pid>` path. Its world is a leftover, but the path is no longer its own.
+        return "leftover", None
+    if owner == os.getpid():
+        with _STARTED_HERE_LOCK:
+            started = _STARTED_HERE.get(port)
+        leftover = entry.get("released") is True or started is None or not _handle_running(started.handle)
+    else:
+        leftover = entry.get("released") is True or not _process_alive(owner)
+    if not leftover:
+        return "live", None
+    recorded = entry.get("leaf")
+    if recorded is None:
+        return "leftover", None
+    leaf = _harness_leaf(recorded, owner)
+    if leaf is None or not leaf.populated():
+        return "leftover", None
+    return "leftover", leaf
+
+
+def _kill_leaf(leaf: containment.Leaf) -> bool:
+    try:
+        leaf.kill()
+    except OSError as exc:
+        logger.warning("port registry: could not stop leaf %s: %s", leaf.path, exc)
+        return False
+    return True
+
+
+def claim_world_port(
+    port: int,
+    *,
+    process_name: str,
+    world_index: int | None,
+    wait_seconds: float = _PORT_RELEASE_WAIT_SECONDS,
+) -> None:
+    """Make sure `port` is free before a world process is started on it.
+
+    Ports are fixed by the plan (`PortPlan.port_for`), so a world process that outlived its
+    teardown (an earlier validation attempt, a live-proof pass, a server that escaped its process
+    group) keeps the next start from binding: it exits at once with "Address already in use" and
+    the world never answers. A holder left by a world the port's record says was let go is stopped (its
+    whole process group) and the port waited for; any other holder, including one with no record, is named in
+    a clear error instead of an opaque bind failure.
+    """
+    if not _port_listening(port):
+        # One line per start, so a run's log shows every world process got its port.
+        logger.info("port claim: %s in world %s on port %s: free", process_name, world_index, port)
+        return
+
+    def _freed() -> bool:
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            if not _port_listening(port):
+                return True
+            time.sleep(0.1)
+        return not _port_listening(port)
+
+    verdict, leaf = _recorded_holder(port)
+    holders = _port_holders(port)
+    foreign = [pid for pid in holders if not _left_by_a_world(pid)]
+    described = ""
+    if verdict == "live":
+        # A running world in this sandbox (of another pass, or one this pass has not stopped) holds it: never
+        # stopped, whatever it looks like.
+        raise ProcessRuntimeError(
+            "spawn",
+            "spawn_failed",
+            f"{process_name} in world {world_index} needs port {port}, but a running world in this sandbox "
+            "holds it",
+            process=process_name,
+            domain=FailureDomain.INFRASTRUCTURE,
+        )
+    if holders and not foreign and verdict == "leftover":
+        # The record says the world on this port was let go, and every holder this sandbox can see runs from a
+        # world directory: a leftover. Its group is stopped. With no record ("unknown": a local run, or another
+        # harness process of the same user) a world-directory holder may be a running world; it is named below.
+        for pid in holders:
+            logger.warning(
+                "port %s for %s in world %s is held by pid %s left by a world (%s); stopping it",
+                port, process_name, world_index, pid, _process_command(pid),
+            )
+            try:
+                group = os.getpgid(pid)
+                if group == os.getpgrp():
+                    # Never the harness's own process group.
+                    os.kill(pid, signal.SIGKILL)
+                else:
+                    os.killpg(group, signal.SIGKILL)
+            except OSError:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        if leaf is not None:
+            _kill_leaf(leaf)
+        if _freed():
+            return
+    elif not foreign and leaf is not None and _kill_leaf(leaf):
+        # No holder is visible (it runs as its declared user, whose /proc this harness cannot read), and
+        # the leaf an earlier start of this port used still holds processes the harness started and let go.
+        logger.warning(
+            "port %s for %s in world %s is held by a leftover in the leaf an earlier start used (%s); stopped it",
+            port, process_name, world_index, leaf.path,
+        )
+        if _freed():
+            return
+        described = f"a leftover that stayed on it after its leaf ({leaf.path}) was stopped"
+    described = described or ", ".join(
+        f"pid {pid} ({_process_command(pid) or 'unknown command'})" for pid in holders
+    )
+    # `spawn_failed` is §2f's closed code for a process that could not be started; the message
+    # carries which port and which holder.
+    raise ProcessRuntimeError(
+        "spawn",
+        "spawn_failed",
+        f"{process_name} in world {world_index} needs port {port}, but it is held by "
+        f"{described or 'a process this sandbox cannot identify (not started by this harness)'}",
+        process=process_name,
+        domain=FailureDomain.INFRASTRUCTURE,
+    )
+
+
+def _release_world_ports(handles: dict[str, "SpawnedWorldProcess"]) -> None:
+    """After a world's processes are stopped, wait for their ports to be free, stopping what a
+    world left listening on them (a server that escaped its process group). Teardown never fails
+    on this: a port still held by something else is logged, and the next start names it."""
+    for name, spawned in handles.items():
+        port = getattr(spawned, "port", None)
+        world_index = getattr(spawned, "world_index", None)
+        if not isinstance(port, int) or world_index is None:
+            continue
+        # This pass let the world go: whatever still holds its port from here on is a leftover.
+        leaf = getattr(getattr(spawned, "handle", None), "leaf", None)
+        release_port_leaf(
+            port,
+            leaf.path if leaf is not None else None,
+            getattr(spawned, "handle", None),
+        )
+        try:
+            claim_world_port(port, process_name=name, world_index=world_index)
+        except ProcessRuntimeError as exc:
+            logger.warning("teardown: %s", exc)
+
+
 def default_process_runner(
     argv: Sequence[str],
     *,
@@ -2196,6 +2795,19 @@ class SpawnedWorldProcess:
     # surface it on the world's runtime metadata without re-rendering templates.
     dispatch_agent_name: str | None = None
     local_auth_values: dict[str, str] = field(default_factory=dict, repr=False)
+    # How a source process was started (its environment, secrets included, and directory), for code that must run as it
+    # does: the agent's sealed handlers (`ProcessRuntimeProvider.agent_process`). Empty for a managed engine.
+    environment: dict[str, str] = field(default_factory=dict, repr=False)
+    cwd: Path | None = None
+
+
+@dataclass(frozen=True)
+class AgentProcess:
+    """How a world's agent process was started: the environment it got (its venv first on `PATH`, its injected secrets)
+    and the directory it runs in."""
+
+    environment: Mapping[str, str] = field(repr=False)
+    cwd: Path
 
 
 def _agent_name_source_default(source_root: Path) -> str:
@@ -2604,6 +3216,7 @@ def spawn_source_process(
     chown: user_files.Chown = user_files.chown_no_follow,
     customer_code_environment: dict[str, str] | None = None,
     egress_environment: dict[str, str] | None = None,
+    site_key: str | None = None,
 ) -> SpawnedWorldProcess:
     """§2b: `run_command` "exec'd once per world with cwd `/work/build/<name>/`" — the build tree
     is read-only by convention at run time; `world_dir` (`{{WORLD_DIR}}`) is this process's own
@@ -2729,6 +3342,7 @@ def spawn_source_process(
         world_dir=world_dir,
         port_plan=port_plan,
         configuration_addresses=configuration_addresses,
+        site_key=site_key,
     )
     injected = select_process_secrets(
         process,
@@ -2760,6 +3374,10 @@ def spawn_source_process(
         name: rendered[name]
         for name, value in process.environment.items()
         if not configuration_addresses.keys().isdisjoint(_PLACEHOLDER.findall(value))
+        or (
+            process.user is ProcessUser.SVC_TOOLS
+            and "SITE_KEY" in _PLACEHOLDER.findall(value)
+        )
     }
     # C2 §4a spawn-time override warning: if an injected secret OVERRIDES a guarded knob/name
     # (injected value present AND a rendered value present AND the two differ), surface a warning
@@ -2779,12 +3397,18 @@ def spawn_source_process(
                 process.name,
             )
     runtime_dir = build_dir
-    if (
+    # A code agent whose `.mcp.json` starts stdio tool servers gets that file rewritten for this
+    # world (`_rewrite_stdio_servers`), so it always runs from a private copy: the shared build
+    # tree, and the customer's file in it, are never changed.
+    stdio_plan = process.environment.get(STDIO_PLAN_ENV)
+    private_tree = bool(
         port_plan.effective_instances > 1
         or process.workspaces
         or process.config_files
         or process.directories
-    ):
+        or stdio_plan
+    )
+    if private_tree:
         runtime_dir = world_dir / "runtime"
         try:
             # Stop/reap precedes every spawn/reset. Never reuse another world's
@@ -2815,6 +3439,17 @@ def spawn_source_process(
                 "could not isolate runtime files",
                 process=process.name,
             ) from exc
+    if stdio_plan:
+        _rewrite_stdio_servers(
+            process,
+            stdio_plan,
+            runtime_dir=runtime_dir,
+            world_dir=world_dir,
+            world_url=rendered.get(WORLD_MCP_URL_ENV, ""),
+            search_path=rendered.get("PATH") or os.environ.get("PATH", ""),
+            resolved_user=resolved_user,
+            chown=chown,
+        )
     from .runtime_files import prepare_runtime_environment
 
     try:
@@ -2909,12 +3544,10 @@ def spawn_source_process(
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
     command = list(process.run_command)
-    if (
-        port_plan.effective_instances > 1
-        or process.workspaces
-        or process.config_files
-        or process.directories
-    ):
+    # The plan and the world's address went into the rewritten file; the agent itself needs neither.
+    env.pop(STDIO_PLAN_ENV, None)
+    env.pop(WORLD_MCP_URL_ENV, None)
+    if private_tree:
         for name, directory in (
             ("TMPDIR", "tmp"),
             ("PYTHONPYCACHEPREFIX", "pycache"),
@@ -2950,6 +3583,16 @@ def spawn_source_process(
             Path(env["ALK_WORLD_DOOR_MARK"]).unlink(missing_ok=True)
         except OSError:
             pass
+    output_redactions: dict[str, str] = {}
+    if process.local_auth and local_auth_values:
+        output_redactions.update(local_auth_values)
+    if site_key and process.user is ProcessUser.SVC_TOOLS:
+        output_redactions["SITE_KEY"] = site_key
+    port = port_plan.port_for(process.name, world_index)
+    if runner is default_process_runner:
+        # A real process binds this port: a holder another pass left behind would make it exit
+        # with "Address already in use" before it ever answers.
+        claim_world_port(port, process_name=process.name, world_index=world_index)
     try:
         handle = runner(
             command,
@@ -2958,7 +3601,7 @@ def spawn_source_process(
             log_path=world_dir / "process.log",
             user=resolved_user.pw_uid if resolved_user is not None else None,
             group=resolved_user.pw_gid if resolved_user is not None else None,
-            **({"output_redactions": local_auth_values} if process.local_auth else {}),
+            **({"output_redactions": output_redactions} if output_redactions else {}),
         )
     except FileNotFoundError as exc:
         raise ProcessRuntimeError(
@@ -2968,7 +3611,9 @@ def spawn_source_process(
             process=process.name,
             domain=FailureDomain.AGENT,
         ) from exc
-    port = port_plan.port_for(process.name, world_index)
+    if runner is default_process_runner:
+        leaf = getattr(handle, "leaf", None)
+        record_port_leaf(port, leaf.path if leaf is not None else None, handle)
     return SpawnedWorldProcess(
         process_name=process.name,
         handle=handle,
@@ -2981,6 +3626,8 @@ def spawn_source_process(
         # ``rendered`` here sent the simulator to one name while the worker registered another.
         dispatch_agent_name=env.get("LIVEKIT_AGENT_NAME") or None,
         local_auth_values=dict(local_auth_values or {}) if process.local_auth else {},
+        environment=env,
+        cwd=runtime_dir,
     )
 
 
@@ -4878,9 +5525,22 @@ class SpawnContext:
     # The hosts a controlled run allows (job.json `metadata`); None when egress is not controlled.
     egress_allowed_hosts: tuple[str, ...] | None = None
     egress_proxies: dict[int, EgressProxy] = field(default_factory=dict, repr=False)
+    # RL path B: the outside trainer's (base URL, key) the agent's model calls go to; None on every other run.
+    policy_endpoint: tuple[str, str] | None = field(default=None, repr=False)
+    policy_relays: dict[int, PolicyRelay] = field(default_factory=dict, repr=False)
+    # The sites the environment's browser may open (job.json `metadata.browser_allowed_sites` and/or
+    # bundle `metadata.simulated_sites`); None when the environment has no browser. A browser is started
+    # only where the agent also needs one (`needs_browser`), unless local_world/desktop is configured.
+    browser_allowed_sites: tuple[str, ...] | None = None
+    # Validated `(host, capability)` simulated sites from bundle `metadata.simulated_sites`, routed through
+    # the world's browser proxy with the per-lease `SITE_KEY`.
+    simulated_sites: tuple[tuple[str, str], ...] = ()
     surface_config: SurfaceConfig | None = None
-    browser_sessions: dict[int, BrowserSession] = field(default_factory=dict, repr=False)
-    desktop_sessions: dict[int, DesktopSession] = field(default_factory=dict, repr=False)
+    needs_browser: bool = False
+    # Single lifecycle owner for each world's browser (`kit_browser.KitBrowser`) and optional desktop (`DesktopSession`).
+    browsers: dict[int, Any] = field(default_factory=dict, repr=False)
+    desktops: dict[int, Any] = field(default_factory=dict, repr=False)
+    browser_factory: Callable[[int, Any], Any] | None = field(default=None, repr=False)
     runner: ProcessRunner = default_process_runner
     # Shared by `build_process_trees`' `build_commands` steps and `spawn_managed_process`'s
     # postgres `initdb` bootstrap — both are "run one synchronous step, check its exit code."
@@ -4914,6 +5574,7 @@ class SpawnContext:
         default_factory=dict, repr=False
     )
     local_auth_redactions: dict[str, str] = field(default_factory=dict, repr=False)
+    site_keys: dict[int, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -4949,6 +5610,20 @@ def spawn_world(
                 context.local_auth_redactions[
                     str(len(context.local_auth_redactions))
                 ] = local_auth_values[name]
+    needs_site_key = bool(manifest.metadata.get("simulated_sites")) or any(
+        isinstance(process, SourceProcess)
+        and process.user is ProcessUser.SVC_TOOLS
+        and any("SITE_KEY" in _PLACEHOLDER.findall(v) for v in process.environment.values())
+        for process in manifest.processes
+    )
+    world_site_key: str | None = None
+    if needs_site_key:
+        # Fresh per-world, per-lease site key: rotated on every spawn/reset and never given to svc-agent.
+        world_site_key = secrets.token_hex(32)
+        context.site_keys[world_index] = world_site_key
+        context.local_auth_redactions[
+            f"site_key_{world_index}_{len(context.local_auth_redactions)}"
+        ] = world_site_key
     endpoints = build_endpoints(
         manifest,
         world_index=world_index,
@@ -4959,6 +5634,7 @@ def spawn_world(
     configuration_addresses = configuration_addresses_from_endpoints(endpoints)
     processes_by_name = {process.name: process for process in manifest.processes}
     handles: dict[str, SpawnedWorldProcess] = dict(shared_handles or {})
+    browser_environment: dict[str, str] | None = None
 
     try:
         for name in _topological_order(manifest):
@@ -4995,6 +5671,24 @@ def spawn_world(
                     chown=context.chown,
                 )
             else:
+                agent_environment = None
+                if process.user == ProcessUser.SVC_AGENT:
+                    if browser_environment is None:
+                        browser_environment = world_browser_environment(
+                            context, world_index, endpoints
+                        )
+                    agent_environment = {
+                        **(
+                            _egress_environment(
+                                context, world_index, endpoints, configuration_addresses
+                            )
+                            or {}
+                        ),
+                        **browser_environment,
+                        # Applied last, over the agent's own settings: on a path-B run, its model
+                        # endpoint is its world's relay to the trainer.
+                        **_policy_environment(context, world_index),
+                    }
                 handle = spawn_source_process(
                     process,
                     build_dir=build_tree_dir(context.work_directory, name),
@@ -5013,11 +5707,8 @@ def spawn_world(
                     require_declared_user=context.require_declared_user,
                     chown=context.chown,
                     customer_code_environment=context.customer_code_environment,
-                    egress_environment=_agent_surface_environment(
-                        context, world_index, endpoints, configuration_addresses
-                    )
-                    if process.user == ProcessUser.SVC_AGENT
-                    else None,
+                    egress_environment=agent_environment or None,
+                    site_key=world_site_key if process.user is ProcessUser.SVC_TOOLS else None,
                 )
             handles[name] = handle
             if isinstance(process, SourceProcess) and process.started_check is not None:
@@ -5218,8 +5909,8 @@ def _datadir_copy_baseline_path(work_directory: Path, process_name: str) -> Path
 
 def sealed_seed_digest(*, host: str, port: int, credentials: EngineCredentials, dbname: str) -> dict[str, str]:
     """The seed's records as one hash per table, read before its template is sealed; empty when they cannot be read,
-    and then trials are compared with the first trial's start instead. An install without the database driver
-    cannot read them either."""
+    in which case non-site trials compare against the first trial's start while simulated-site trials read `unknown`
+    (never `first_trial`). An install without the database driver cannot read them either."""
     try:
         from psycopg.conninfo import make_conninfo
 
@@ -7245,6 +7936,8 @@ def _clone_or_reset_world(
     # IS reverse-topological order without recomputing it.
     in_place = (
         keep_processes
+        # A new browser for each trial means a new agent process, never one holding the last browser.
+        and not browser_started(context)
         and bool(existing_handles)
         # A process the harness stopped mid-trial (a worker past its deadline) comes back with a full respawn.
         and all(
@@ -7253,10 +7946,14 @@ def _clone_or_reset_world(
             if name not in job_shared_handles
         )
         and _stores_reset_in_place(manifest)
+        and not manifest.metadata.get("simulated_sites")
         and not any(
             isinstance(p, SourceProcess) and p.workspaces for p in manifest.processes
         )
     )
+    # The last trial's browser goes before the world's records are sealed again, so a page still open in it never
+    # reaches the next trial's world.
+    stop_browser(context, world_index)
     for name, handle in reversed(list(existing_handles.items())):
         if not in_place and name not in job_shared_handles:
             # M7, p6-review-r1: waits for real exit before `_seal_world_store` below `rmtree`s
@@ -7759,16 +8456,26 @@ def _read_customer_code_environment(work_directory: Path) -> dict[str, str]:
     return dict(typed.customer_code_environment)
 
 
+def read_job_json(
+    work_directory: Path, unknown: Callable[[str], ProcessRuntimeError]
+) -> Any | None:
+    """`/work/job.json` as JSON, or None when there is none (a local run). One that cannot be read fails the spawn,
+    with ``unknown`` saying which setting could not be told."""
+    try:
+        return json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise unknown(f"job.json cannot be read as JSON ({exc})") from exc
+
+
 def _read_egress_allowed_hosts(work_directory: Path) -> tuple[str, ...] | None:
     """The hosts a controlled run allows the agent, from `/work/job.json` `metadata.egress_allowed_hosts`; None when
     the platform sent none (egress not controlled, or a local run). A `job.json` that cannot say, or a value that is
     not a list of host names, fails the spawn: a controlled run never starts with its egress uncontrolled."""
-    try:
-        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
+    raw = read_job_json(work_directory, _egress_unknown)
+    if raw is None:
         return None
-    except (OSError, ValueError) as exc:
-        raise _egress_unknown(f"job.json cannot be read as JSON ({exc})") from exc
     metadata = raw.get("metadata", {}) if isinstance(raw, dict) else None
     if not isinstance(metadata, dict):
         raise _egress_unknown(f"job.json {'metadata' if isinstance(raw, dict) else 'top level'} is not an object")
@@ -7841,162 +8548,56 @@ def _egress_environment(
     return proxy.environment(sorted(hosts))
 
 
-def _read_surface_config(work_directory: Path, bundle_dir: Path | None) -> SurfaceConfig | None:
-    """Load browser/desktop surface settings when the job or saved contract requests one."""
-    metadata: dict[str, Any] = {}
+def _read_policy_endpoint(
+    work_directory: Path, secret_values: dict[str, str], secret_purposes: dict[str, str]
+) -> tuple[str, str] | None:
+    """RL path B: the trainer's base URL (`job.json` `metadata.policy_endpoint`) and its key, the one secret with the
+    `policy_endpoint` purpose; None on every other run. A run that names an endpoint the spawn cannot use fails it:
+    the agent never falls back to its own model while a trainer waits on its calls."""
     try:
         raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
-        if isinstance(raw, dict) and isinstance(raw.get("metadata"), dict):
-            metadata = raw["metadata"]
-    except (OSError, ValueError):
-        pass
-    cfg = parse_surface_config(metadata)
-    if cfg.has_browser or cfg.has_desktop:
-        return cfg
-    # Check saved contract environment_needs for local-only runs without job.json metadata.
-    if bundle_dir is not None:
-        try:
-            contract = json.loads((Path(bundle_dir) / "contract.json").read_text(encoding="utf-8"))
-            needs = set(contract.get("environment_needs") or []) if isinstance(contract, dict) else set()
-            if "desktop" in needs:
-                from .browser_environment import DesktopConfig
-
-                return SurfaceConfig(local_world=True, desktop=DesktopConfig(enabled=True))
-            if "browser" in needs:
-                return SurfaceConfig(local_world=True)
-        except (OSError, ValueError):
-            pass
-    return None
-
-
-_SURFACE_REGISTRY_LOCK = threading.Lock()
-_WORLD_SURFACES: dict[tuple[str, int], tuple[BrowserSession | None, DesktopSession | None]] = {}
-
-
-def world_surface(work_directory: Path, world_index: int) -> tuple[BrowserSession | None, DesktopSession | None]:
-    """Look up live (BrowserSession, DesktopSession) registered for a world slot."""
-    with _SURFACE_REGISTRY_LOCK:
-        return _WORLD_SURFACES.get((str(Path(work_directory).resolve()), world_index), (None, None))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise _policy_unusable(f"job.json cannot be read as JSON ({exc})") from exc
+    metadata = raw.get("metadata") if isinstance(raw, dict) else None
+    if not isinstance(metadata, dict) or metadata.get("policy_endpoint") is None:
+        return None
+    try:
+        endpoint = HarnessJobMetadata.model_validate(
+            {"policy_endpoint": metadata["policy_endpoint"]}
+        ).policy_endpoint
+    except ValidationError as exc:
+        raise _policy_unusable("job.json metadata.policy_endpoint is not {base_url}") from exc
+    keys = [
+        value
+        for alias, value in secret_values.items()
+        if secret_purposes.get(alias) == SecretPurpose.POLICY_ENDPOINT.value
+    ]
+    if endpoint is None or len(keys) != 1:
+        raise _policy_unusable("a policy endpoint needs exactly one policy_endpoint secret")
+    if isolation_mode() is not IsolationMode.PER_USER:
+        # The trainer's agent runs here, beside the suite's hidden checks and reference answers; only its own OS
+        # user keeps them out of reach, so a sandbox that runs every process as one user does not run path B.
+        raise _policy_unusable("a policy endpoint needs per-user process isolation, which this sandbox does not grant")
+    return endpoint.base_url, keys[0]
 
 
-def _register_world_surface(
-    work_directory: Path,
-    world_index: int,
-    *,
-    browser: BrowserSession | None = None,
-    desktop: DesktopSession | None = None,
-) -> None:
-    with _SURFACE_REGISTRY_LOCK:
-        _WORLD_SURFACES[(str(Path(work_directory).resolve()), world_index)] = (browser, desktop)
+def _policy_unusable(reason: str) -> ProcessRuntimeError:
+    return ProcessRuntimeError("spawn", "spawn_failed", reason, domain=FailureDomain.INFRASTRUCTURE)
 
 
-def _unregister_world_surface(work_directory: Path, world_index: int) -> None:
-    with _SURFACE_REGISTRY_LOCK:
-        _WORLD_SURFACES.pop((str(Path(work_directory).resolve()), world_index), None)
-
-
-def _resolve_agent_ugid(context: SpawnContext) -> tuple[int | None, int | None]:
-    pw = context.user_resolver(ProcessUser.SVC_AGENT.value)
-    if pw is None:
-        if context.require_declared_user:
-            raise ProcessRuntimeError(
-                "spawn",
-                "declared_user_missing",
-                f"required user {ProcessUser.SVC_AGENT.value!r} not found for browser/desktop isolation",
-                domain=FailureDomain.INFRASTRUCTURE,
-            )
-        return None, None
-    return pw.pw_uid, pw.pw_gid
-
-
-def _agent_surface_environment(
-    context: SpawnContext,
-    world_index: int,
-    endpoints: dict[str, RuntimeEndpoint],
-    configuration_addresses: dict[str, str],
-) -> dict[str, str] | None:
-    """Merged egress + browser/desktop environment variables injected into svc-agent."""
-    egress_env = _egress_environment(context, world_index, endpoints, configuration_addresses)
-    cfg = getattr(context, "surface_config", None)
-    if cfg is None or (not cfg.has_browser and not cfg.has_desktop):
-        return egress_env
-    merged = dict(egress_env or {})
-    proxy = context.egress_proxies.get(world_index)
-    proxy_url = proxy.url if proxy is not None else None
-    database = next((one for one in endpoints.values() if one.protocol == "postgres"), None)
-    action_log = PostgresLog(database.address) if database is not None else None
-    world_dir = context.work_directory / "worlds" / f"w{world_index}"
-    uid, gid = _resolve_agent_ugid(context)
-
-    if cfg.has_desktop:
-        desktop = context.desktop_sessions.get(world_index)
-        if desktop is None:
-            desktop = DesktopSession(
-                world_dir,
-                width=cfg.desktop.width,
-                height=cfg.desktop.height,
-                proxy_url=proxy_url,
-                host_overrides=dict(cfg.host_overrides),
-                storage_state_path=cfg.storage_state,
-                enable_vnc=cfg.desktop.enable_vnc,
-                start_browser=True,
-                uid=uid,
-                gid=gid,
-                log=action_log,
-            )
-            context.desktop_sessions[world_index] = desktop
-            try:
-                desktop.start()
-            except BaseException:
-                context.desktop_sessions.pop(world_index, None)
-                desktop.close()
-                raise
-            if desktop.browser is not None:
-                context.browser_sessions[world_index] = desktop.browser
-            _register_world_surface(
-                context.work_directory, world_index, browser=desktop.browser, desktop=desktop
-            )
-        merged.update(desktop.environment())
-    elif cfg.has_browser:
-        browser = context.browser_sessions.get(world_index)
-        if browser is None:
-            browser = BrowserSession(
-                world_dir,
-                width=cfg.viewport_width,
-                height=cfg.viewport_height,
-                proxy_url=proxy_url,
-                host_overrides=dict(cfg.host_overrides),
-                storage_state_path=cfg.storage_state,
-                uid=uid,
-                gid=gid,
-                log=action_log,
-            )
-            context.browser_sessions[world_index] = browser
-            try:
-                browser.start()
-            except BaseException:
-                context.browser_sessions.pop(world_index, None)
-                browser.close()
-                raise
-            _register_world_surface(context.work_directory, world_index, browser=browser, desktop=None)
-        merged.update(browser.environment())
-    if cfg.first_page:
-        merged["BROWSER_FIRST_PAGE"] = cfg.first_page
-    return merged or None
-
-
-def reset_world_surface(context: SpawnContext, world_index: int) -> None:
-    """Reset per-world browser/desktop session and proxy logs between scenarios (P0-3)."""
-    desktop = context.desktop_sessions.get(world_index)
-    if desktop is not None:
-        desktop.reset()
-    else:
-        browser = context.browser_sessions.get(world_index)
-        if browser is not None:
-            browser.reset()
-    proxy = context.egress_proxies.get(world_index)
-    if proxy is not None:
-        proxy.clear_requests_log()
+def _policy_environment(context: SpawnContext, world_index: int) -> dict[str, str]:
+    """The agent's model settings on a path-B run: this world's relay to the trainer, started once per world; none on
+    every other run."""
+    if context.policy_endpoint is None:
+        return {}
+    relay = context.policy_relays.get(world_index)
+    if relay is None:
+        base_url, key = context.policy_endpoint
+        relay = PolicyRelay(base_url, key, simulation_call_file(context.work_directory, world_index))
+        context.policy_relays[world_index] = relay
+    return relay.environment()
 
 
 def _read_job_secret_purposes(work_directory: Path) -> dict[str, str]:
@@ -8228,6 +8829,7 @@ class ProcessRuntimeProvider:
         secret_purpose_map: dict[str, str] | None = None,
         require_declared_user: bool = True,
         public_url_resolver: Callable[[int, int], str] | None = None,
+        provider_targets: bool = True,
         provider_attempt_id: str | None = None,
         provider_expires_at: datetime | None = None,
         cpu_observer: Callable[[], float | None] = _cgroup_cpu_quota,
@@ -8266,6 +8868,9 @@ class ProcessRuntimeProvider:
         # impossible there.
         self._require_declared_user = require_declared_user
         self._public_url_resolver = public_url_resolver
+        # False where nothing calls the provider's agent (RL path A, whose trainer is the agent): its world starts with no
+        # provider target, so no provider lifecycle runs and no public URL is asked for.
+        self._provider_targets = provider_targets
         self._provider_attempt_id = provider_attempt_id
         self._provider_expires_at = provider_expires_at
         self._generic_artifact_root = generic_artifact_root
@@ -8776,6 +9381,13 @@ class ProcessRuntimeProvider:
             )
             self._diagnostic_work_directory = work_directory
             job_id = _read_job_id(work_directory)
+            simulated_sites = read_simulated_sites(bundle.metadata)
+            browser_sites = read_browser_allowed_sites(
+                work_directory, bundle_metadata=bundle.metadata
+            )
+            surface_cfg = read_surface_config(
+                work_directory, bundle_metadata=bundle.metadata
+            )
             context = SpawnContext(
                 work_directory=work_directory,
                 port_plan=port_plan,
@@ -8788,7 +9400,20 @@ class ProcessRuntimeProvider:
                     work_directory
                 ),
                 egress_allowed_hosts=_read_egress_allowed_hosts(work_directory),
-                surface_config=_read_surface_config(work_directory, bundle_dir),
+                policy_endpoint=_read_policy_endpoint(
+                    work_directory, self._secret_values, self._secret_purposes
+                ),
+                browser_allowed_sites=browser_sites,
+                simulated_sites=simulated_sites,
+                surface_config=surface_cfg,
+                # Read only where the job or bundle has sites/surface: a job with no browser never parses the contract for one.
+                needs_browser=contract_needs_browser(bundle_dir)
+                if (
+                    browser_sites is not None
+                    or simulated_sites
+                    or (surface_cfg is not None and surface_cfg.has_browser)
+                )
+                else False,
                 runner=self._runner,
                 sync_run=self._sync_run,
                 prober=self._prober,
@@ -9036,6 +9661,8 @@ class ProcessRuntimeProvider:
     def _ensure_provider_target(
         self, world_index: int, runtime: EnvironmentRuntime
     ) -> None:
+        if not self._provider_targets:
+            return
         spec = self._provider_spec()
         import_spec = self._provider_import_spec()
         if spec is None and import_spec is None:
@@ -9619,6 +10246,7 @@ class ProcessRuntimeProvider:
         metadata = {
             **self._control_metadata(world_index),
             **_dispatch_metadata(result.handles),
+            **browser_metadata(self._context, world_index),
         }
         if existing is not None:
             existing.runtime_id = new_runtime_id(self._bundle_digest, world_index)
@@ -9639,6 +10267,7 @@ class ProcessRuntimeProvider:
         self._runtimes[world_index]._local_auth_values = dict(
             self._context.local_auth_values.get(world_index, {})
         )
+        self._runtimes[world_index]._site_key = self._context.site_keys.get(world_index)
 
     def _control_metadata(self, world_index: int) -> dict[str, Any]:
         """Per-world facts the CallRunner needs, surfaced on `EnvironmentRuntime.metadata`:
@@ -9817,6 +10446,9 @@ class ProcessRuntimeProvider:
     def _teardown_world(self, world_index: int) -> None:
         # What it does not delete is kept for the next cleanup pass to retry or name.
         self._destroy_provider_target(world_index)
+        if self._context is not None:
+            close_browsers(self._context, world_index)
+            self._context.site_keys.pop(world_index, None)
         handles = self._world_handles.pop(world_index, {})
         # N12, p6-review-r2 (MINOR): reversed — `handles`' insertion order is `spawn_world`'s own
         # `_topological_order` (dependencies first), so terminating it forward sends SIGTERM to a
@@ -9829,19 +10461,26 @@ class ProcessRuntimeProvider:
                     self._manifest, name
                 )
                 _terminate_and_wait(handle.handle, prefer_interrupt=prefer_interrupt)
+        _release_world_ports(
+            {name: handle for name, handle in handles.items() if name not in self._job_shared_handles}
+        )
         self._drop_world_shared_databases(world_index)  # m4
         runtime = self._runtimes.pop(world_index, None)
         if runtime is not None:
             runtime.state = RuntimeState.STOPPED
         if self._context is not None:
-            _unregister_world_surface(self._context.work_directory, world_index)
-            desktop = self._context.desktop_sessions.pop(world_index, None)
-            if desktop is not None:
-                desktop.close()
-                self._context.browser_sessions.pop(world_index, None)
-            browser = self._context.browser_sessions.pop(world_index, None)
-            if browser is not None:
-                browser.close()
+            proxy = self._context.egress_proxies.pop(world_index, None)
+            if proxy is not None:
+                try:
+                    proxy.close()
+                except Exception:  # noqa: BLE001
+                    logger.warning("teardown: egress proxy for world %s failed to close", world_index, exc_info=True)
+            relay = self._context.policy_relays.pop(world_index, None)
+            if relay is not None:
+                try:
+                    relay.close()
+                except Exception:  # noqa: BLE001
+                    logger.warning("teardown: policy relay for world %s failed to close", world_index, exc_info=True)
             # m4, p6-review-r1: the per-world scratch tree (`/work/worlds/w<N>/`) covers every
             # process under this world, managed and source alike — left behind otherwise, the
             # other space-leak half of the same finding.
@@ -9869,6 +10508,15 @@ class ProcessRuntimeProvider:
 
         return await asyncio.to_thread(self._stop_process_sync, runtime, process_name)
 
+    def agent_process(self, runtime: EnvironmentRuntime) -> AgentProcess | None:
+        """How this world's agent process (the bundle's `control_service`) was last started, or None when the world has
+        no such process of its own."""
+        control = self._manifest.runtime.control_service if self._manifest is not None else None
+        handle = (self._world_handles.get(runtime.world_index) or {}).get(control or "")
+        if handle is None or handle.cwd is None:
+            return None
+        return AgentProcess(dict(handle.environment), handle.cwd)
+
     def _stop_process_sync(self, runtime: EnvironmentRuntime, process_name: str) -> bool:
         handle = (self._world_handles.get(runtime.world_index) or {}).get(process_name)
         if handle is None or process_name in self._job_shared_handles:
@@ -9881,13 +10529,15 @@ class ProcessRuntimeProvider:
         return self._work_directory
 
     def world_surface(self, world_index: int) -> tuple[BrowserSession | None, DesktopSession | None]:
-        """Single source of truth for this world slot's live BrowserSession / DesktopSession (N8)."""
+        """Single source of truth for this world slot's live BrowserSession / DesktopSession."""
         if self._context is None:
             return None, None
-        return (
-            self._context.browser_sessions.get(world_index),
-            self._context.desktop_sessions.get(world_index),
-        )
+        desktop = self._context.desktops.get(world_index)
+        raw_browser = self._context.browsers.get(world_index)
+        browser = getattr(raw_browser, "browser_session", raw_browser) if raw_browser is not None else None
+        if browser is None and desktop is not None:
+            browser = getattr(desktop, "browser", None)
+        return browser, desktop
 
     def _reset_sync(
         self, runtime: EnvironmentRuntime, keep_processes: bool = False
@@ -9950,6 +10600,7 @@ class ProcessRuntimeProvider:
         if current is None:
             current = runtime
             self._runtimes[world_index] = current
+        current._site_key = self._context.site_keys.get(world_index)
         if not sentinel_ok:
             current.state = RuntimeState.UNHEALTHY
             return
@@ -10065,6 +10716,13 @@ class ProcessRuntimeProvider:
             }
         )
 
+    def policy_calls(self, episode: str) -> int | None:
+        """RL path B: the model calls this run's relays forwarded for `episode`; None on a run without a policy
+        endpoint, so every other run's receipts stay as they were."""
+        if self._context is None or self._context.policy_endpoint is None:
+            return None
+        return sum(relay.calls(episode) for relay in self._context.policy_relays.values())
+
     async def close(self, *, work_directory: Path) -> None:
         import asyncio
 
@@ -10093,6 +10751,9 @@ class ProcessRuntimeProvider:
                 "are still in the provider account: %s",
                 ", ".join(left),
             )
+        if self._context is not None:
+            # Before the worlds' folders go: each browser's profile is in its world's scratch.
+            close_browsers(self._context)
 
         # N12, p6-review-r2 (MINOR): reversed per world (dependents before the engine they depend
         # on — see `_teardown_world`'s own note) and bounded by `self._close_wait_timeout_seconds`
@@ -10110,6 +10771,9 @@ class ProcessRuntimeProvider:
                         timeout=self._close_wait_timeout_seconds,
                         prefer_interrupt=prefer_interrupt,
                     )
+            _release_world_ports(
+                {name: handle for name, handle in handles.items() if name not in self._job_shared_handles}
+            )
         for name, handle in reversed(list(self._job_shared_handles.items())):
             prefer_interrupt = self._manifest is not None and _prefers_interrupt(
                 self._manifest, name
@@ -10136,19 +10800,22 @@ class ProcessRuntimeProvider:
         if self._context:
             self._context.local_auth_values.clear()
             self._context.local_auth_redactions.clear()
-            for wi in set(self._context.desktop_sessions) | set(self._context.browser_sessions):
-                _unregister_world_surface(self._context.work_directory, wi)
-            for desktop in self._context.desktop_sessions.values():
-                desktop.close()
-            self._context.desktop_sessions.clear()
-            for browser in self._context.browser_sessions.values():
-                browser.close()
-            self._context.browser_sessions.clear()
-            for proxy in self._context.egress_proxies.values():
-                proxy.close()
+            self._context.site_keys.clear()
+            for proxy in list(self._context.egress_proxies.values()):
+                try:
+                    proxy.close()
+                except Exception:  # noqa: BLE001 - teardown reaches the end whatever one proxy does
+                    logger.warning("teardown: egress proxy failed to close; continuing", exc_info=True)
             self._context.egress_proxies.clear()
+            for relay in list(self._context.policy_relays.values()):
+                try:
+                    relay.close()
+                except Exception:  # noqa: BLE001
+                    logger.warning("teardown: policy relay failed to close; continuing", exc_info=True)
+            self._context.policy_relays.clear()
         for runtime in self._runtimes.values():
             runtime._local_auth_values.clear()
+            runtime._site_key = None
         self._job_shared_handles = {}
         self._world_handles = {}
         self._runtimes = {}

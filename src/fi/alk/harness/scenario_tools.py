@@ -467,7 +467,9 @@ def _actor_fields() -> dict[str, Any]:
 
 
 def _unlisted_actors(scenario: Scenario, world_root: Path) -> list[str]:
-    listed = load_actors(world_root).by_id()
+    from .scenario import builtin_curriculum_actors
+
+    listed = {**builtin_curriculum_actors(), **load_actors(world_root).by_id()}
     problems = [
         f"actors: {entry.id!r} is not an actor; add it with add_actor first"
         for entry in scenario.actors

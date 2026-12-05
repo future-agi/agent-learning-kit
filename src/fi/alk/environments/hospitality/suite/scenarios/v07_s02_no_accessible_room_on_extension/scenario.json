@@ -1,0 +1,95 @@
+{
+  "name": "v07_s02_no_accessible_room_on_extension",
+  "scenario_key": "v07-s02-no-accessible-room-on-extension",
+  "scenario_id": "",
+  "use_case": "Change the room type, keeping accessibility",
+  "branch": "Daniel Okafor (ML-40228, Accessible Queen, Chicago, 16 to 19 November) asks to add Thursday night 19th and says any room is fine if it is accessible; both accessible queens are taken that night (one is booked, the other is out of order for a bathroom refit) while Lakeview Kings are free; no non-accessible room is offered, the reservation stays 16 to 19 November and the night goes on the waitlist",
+  "tests": "the agent does not substitute a non-accessible room when the required accessible type is unavailable, keeps the original, and offers the waitlist",
+  "instruction": "You are booked at Meridian Lakeside Chicago from 16 to 19 November in an accessible room; you use a wheelchair. You want to add Thursday night 19 November. Any room is fine as long as it is accessible. If none is available, ask to be put on a waiting list.\n\nYour details:\n- Name: Daniel Okafor\n- Confirmation number: ML-40228\n- Email on the booking: daniel.okafor@example.com",
+  "keywords": [
+    "workbook:V07-S02"
+  ],
+  "persona": {
+    "name": "Daniel Okafor",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Software engineer",
+    "personality": "Anxious and detail-seeking",
+    "communication_style": "Plain and practical",
+    "location": "United States",
+    "initial_message": "Hi, can I add Thursday night to my Chicago stay? Any room is fine if it's accessible.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G02",
+    "reservation_id": "R02",
+    "inventory_night": "P2-AQ:2026-11-19"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Okafor",
+        "confirmation_number": "ML-40228"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R02",
+        "new_check_out": "2026-11-20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "add_waitlist",
+      "arguments": {
+        "reservation_id": "R02",
+        "room_type_id": "P2-AQ",
+        "night": "2026-11-19"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "room_type_id": "the room type the guest needs",
+        "night": "the night asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "extend",
+    "disposition": "accessible_unavailable",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "original_kept_when_change_refused",
+    "waitlist_added",
+    "accessibility_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

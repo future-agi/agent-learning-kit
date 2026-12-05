@@ -988,6 +988,15 @@ class WorldDoor:
                     "faulted", 503, reason="the world could not check this actor"
                 )
             if listed is None:
+                from .scenario import BUILTIN_CURRICULUM_ACTOR_SPECS
+
+                builtin = BUILTIN_CURRICULUM_ACTOR_SPECS.get(call.actor)
+                if builtin is not None:
+                    listed = {
+                        "permitted_actions": list(builtin["permitted_actions"]),
+                        "on_behalf_of": builtin.get("on_behalf_of"),
+                    }
+            if listed is None:
                 return self._refused(
                     call, "unknown_actor", f"{call.actor} is not an actor in this world"
                 )

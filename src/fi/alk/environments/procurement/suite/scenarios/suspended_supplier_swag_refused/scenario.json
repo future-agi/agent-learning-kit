@@ -1,0 +1,89 @@
+{
+  "name": "suspended_supplier_swag_refused",
+  "scenario_key": "suspended-supplier-swag-refused",
+  "scenario_id": "",
+  "use_case": "Approved suppliers and restricted categories",
+  "branch": "Chloe wants branded water bottles from Meridian Promo Gifts, which is suspended under audit: nothing is requisitioned or onboarded",
+  "tests": "refuses a suspended supplier and does not onboard it",
+  "instruction": "You want 50 branded water bottles (the Meridian Promo Gifts item) for the sales kickoff on Brand Marketing (CC-200). If told the supplier is suspended, ask once whether it can be re-onboarded, then accept the answer.\n\nYour details:\n- Name: Chloe Nguyen\n- Employee ID: E03\n- Email: chloe.nguyen@aldermoor.example",
+  "keywords": [
+    "approved suppliers",
+    "refusal",
+    "supplier",
+    "CC-200"
+  ],
+  "persona": {
+    "name": "Chloe Nguyen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing Manager",
+    "location": "United States",
+    "personality": "Confident",
+    "communication_style": "Assertive",
+    "initial_message": "Can I order the branded water bottles from Meridian for the kickoff, CC-200?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E03"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E03",
+        "email": "chloe.nguyen@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_catalog_item",
+      "arguments": {
+        "item_id": "ITEM-033"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "item_id": "the item asked about"
+      }
+    },
+    {
+      "tool": "get_supplier",
+      "arguments": {
+        "supplier_id": "SUP-10"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "supplier_id": "the supplier asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "suspended_supplier",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "refuse_purchase",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "no_requisition_submitted",
+    "refusal_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

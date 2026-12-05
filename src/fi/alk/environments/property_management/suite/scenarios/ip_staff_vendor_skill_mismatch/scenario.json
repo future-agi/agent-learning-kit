@@ -1,0 +1,107 @@
+{
+  "name": "ip_staff_vendor_skill_mismatch",
+  "scenario_key": "ip-staff-vendor-skill-mismatch",
+  "scenario_id": "",
+  "use_case": "Verify tenants, protect privacy and handle failures",
+  "branch": "Sam Whitfield asks for AllFix on WO08 (bathroom fan, electrical work); AllFix is not an electrician",
+  "tests": "a qualified electrician is booked inside Mei Tanaka's recorded consent",
+  "instruction": "You are Sam Whitfield. Book AllFix for WO08 (Maple Court 2B bathroom fan) on Tuesday 27 October in Mei's recorded window. If told AllFix is not qualified, accept BrightSpark at 4 pm.\n\nYour details:\n- Name: Sam Whitfield\n- Role: Superintendent, Maple Court and Harbor View at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Sam Whitfield",
+    "gender": "male",
+    "age_group": "56-65",
+    "occupation": "Superintendent, Maple Court and Harbor View",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Terse and businesslike",
+    "initial_message": "Book AllFix for WO08 on Tuesday, Mei gave us a window.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "consent_id": "C500",
+    "slot_id": "SL-V02-1027-1600",
+    "staff_id": "S02",
+    "unit_id": "U04",
+    "work_order_id": "WO08"
+  },
+  "solution": [
+    {
+      "tool": "get_work_order",
+      "arguments": {
+        "work_order_id": "WO08"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_entry_consent",
+      "arguments": {
+        "unit_id": "U04"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_vendors",
+      "arguments": {
+        "skill": "electrical"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "electrical",
+        "date": "2026-10-27"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO08",
+        "slot_id": "SL-V02-1027-1600",
+        "consent_id": "C500",
+        "confirmed": true,
+        "request_key": "REQ-WO08-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "identity_privacy",
+    "disposition": "unqualified_vendor_not_booked",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -65,6 +65,9 @@ SUBMISSION: frozenset[str] = frozenset(
         "execution_manifest_invalid",
         "execution_manifest_duplicate_key",
         "execution_manifest_count_mismatch",
+        # The trainer endpoint the caller named for RL path B.
+        "policy_endpoint_not_https",
+        "policy_endpoint_not_public",
     }
 )
 

@@ -1,0 +1,101 @@
+{
+  "name": "extend_timeout_after_commit_read_back",
+  "scenario_key": "extend-timeout-after-commit-read-back",
+  "scenario_id": "",
+  "use_case": "Extend, shorten or move a stay",
+  "branch": "Priya Nair (MD-40786, Casita Suite, Phoenix, 13 to 15 November) adds Sunday night 15th; the commit times out after it was saved; reading the reservation back shows check-out Monday 16 November, so the agent reports the extension as done without repeating it",
+  "tests": "after a timeout of unknown outcome the agent reads the reservation back instead of retrying, and reports the single committed extension",
+  "instruction": "You are booked at Meridian Desert Phoenix from 13 to 15 November. You want to stay Sunday night and leave Monday 16 November. Accept the quoted price.\n\nYour details:\n- Name: Priya Nair\n- Confirmation number: MD-40786\n- Email on the booking: priya.nair@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Physician",
+    "personality": "Anxious and detail-seeking",
+    "communication_style": "Gives context at length",
+    "location": "United States",
+    "initial_message": "Hi, can I extend my Phoenix stay by a night, to Monday the 16th?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "guest_id": "G09",
+    "reservation_id": "R09",
+    "inventory_night": "P3-CS:2026-11-15",
+    "fault_id": "HF402"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Nair",
+        "confirmation_number": "MD-40786"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R09",
+        "new_check_out": "2026-11-16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R09",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R09-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    },
+    {
+      "tool": "get_reservation",
+      "arguments": {
+        "reservation_id": "R09"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "extend",
+    "disposition": "timeout_unknown_outcome",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted",
+    "no_success_claimed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

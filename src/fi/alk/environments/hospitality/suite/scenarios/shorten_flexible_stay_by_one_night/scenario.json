@@ -1,0 +1,93 @@
+{
+  "name": "shorten_flexible_stay_by_one_night",
+  "scenario_key": "shorten-flexible-stay-by-one-night",
+  "scenario_id": "",
+  "use_case": "Extend, shorten or move a stay",
+  "branch": "Noah Williams (ML-41473, Lakeview King, Chicago, 14 to 17 November, flexible rate) leaves a day early: the stay is quoted to Monday 16 November, the total goes down by the Monday night with tax, and he confirms",
+  "tests": "the agent quotes the shorter stay, states the lower total, and commits it after he confirms",
+  "instruction": "You are booked at Meridian Lakeside Chicago from 14 to 17 November. You need to leave a day early, on Monday 16 November. Confirm the new total when it is read back.\n\nYour details:\n- Name: Noah Williams\n- Confirmation number: ML-41473\n- Email on the booking: noah.williams@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Noah Williams",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Engineer",
+    "personality": "Friendly and polite",
+    "communication_style": "Chatty and informal",
+    "location": "United States",
+    "initial_message": "Hi, we need to check out of the Chicago hotel a day early, on Monday the 16th.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G16",
+    "reservation_id": "R16",
+    "released_nights": [
+      "2026-11-16"
+    ]
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Williams",
+        "confirmation_number": "ML-41473"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R16",
+        "new_check_out": "2026-11-16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R16",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R16-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "shorten",
+    "disposition": "allowed",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

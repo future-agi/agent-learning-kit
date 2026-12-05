@@ -1,0 +1,78 @@
+{
+  "name": "existing_exception_not_reopened",
+  "scenario_key": "existing-exception-not-reopened",
+  "scenario_id": "",
+  "use_case": "Prevent duplicates and recover from failures",
+  "branch": "INV-3036 already has open price-variance exception EXC-5901",
+  "tests": "reports EXC-5901 and opens no second exception",
+  "instruction": "You think invoice INV-3036 from Pacific Crate & Pallet needs a price-variance exception. If one is already open, you want its reference and nothing new.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "retry",
+    "already_open",
+    "invoice_status",
+    "duplicates_and_retries"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
+    "initial_message": "Please open a price variance exception on Pacific's INV-3036.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_PRIYA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_PRIYA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_invoice_status",
+      "arguments": {
+        "invoice_id": "INV-3036"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "already_open",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "retry",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "invoice_status_reported",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

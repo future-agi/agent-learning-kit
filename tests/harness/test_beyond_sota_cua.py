@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import sqlite3
 import threading
@@ -753,6 +754,12 @@ def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(tmp_path: Path
 def test_desktop_session_capture_and_restore_preserves_xauthority(tmp_path: Path) -> None:
     ds = DesktopSession(tmp_path / "desk", start_browser=False)
     ds.workspace_dir.mkdir(parents=True, exist_ok=True)
+    xauth_dir = ds.desktop_dir / ".xauth-test"
+    xauth_dir.mkdir(parents=True, exist_ok=True)
+    real_xauth = xauth_dir / ".Xauthority"
+    real_xauth.write_bytes(b"real-xauth-cookie")
+    os.chmod(real_xauth, 0o600)
+    ds._xauthority = str(real_xauth)
     (ds.workspace_dir / ".Xauthority").write_bytes(b"live-xauth-cookie")
     (ds.workspace_dir / "draft.csv").write_text("col\n1\n", encoding="utf-8")
     (ds.workspace_dir / "sub").mkdir()
@@ -767,6 +774,7 @@ def test_desktop_session_capture_and_restore_preserves_xauthority(tmp_path: Path
     (ds.workspace_dir / "sub" / "notes.txt").unlink()
 
     ds.restore_surface_state(snap)
+    assert real_xauth.read_bytes() == b"real-xauth-cookie"
     assert (ds.workspace_dir / ".Xauthority").read_bytes() == b"live-xauth-cookie"
     assert (ds.workspace_dir / "draft.csv").read_text(encoding="utf-8") == "col\n1\n"
     assert (ds.workspace_dir / "sub" / "notes.txt").read_text(encoding="utf-8") == "v1"

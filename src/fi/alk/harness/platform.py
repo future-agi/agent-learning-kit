@@ -152,6 +152,8 @@ class Platform:
         self.secret = secret or _setting(SECRET_KEY)
 
     def _headers(self) -> dict[str, str]:
+        from .._user_agent import with_alk_user_agent
+
         headers = {
             "X-Api-Key": self.key,
             "X-Secret-Key": self.secret,
@@ -159,7 +161,7 @@ class Platform:
         workspace_id = os.environ.get(WORKSPACE_ID, "").strip()
         if workspace_id:
             headers["X-Workspace-Id"] = workspace_id
-        return headers
+        return with_alk_user_agent(headers)
 
     def _call(
         self, path: str, payload: dict[str, Any], method: str = "POST"

@@ -1,0 +1,155 @@
+{
+  "name": "approve_segregation_moves_up",
+  "scenario_key": "approve-segregation-moves-up",
+  "scenario_id": "",
+  "use_case": "Match an invoice and route its approval",
+  "branch": "INV-3014 (4,650.00 USD) is within the AP lead's tier, but Aisha Rahman submits it, so it moves one tier up to the controller",
+  "tests": "never routes an invoice to the person who submitted it",
+  "instruction": "You are the AP lead and are covering the queue. Invoice INV-3014 from Pacific Crate & Pallet (300 pallets) normally falls within your own approval limit. You want it sent for approval. If the assistant explains you cannot approve your own submission, accept the approver it names. Confirm when asked.\n\nYour details:\n- Name: Aisha Rahman (AP lead at Larkspur Manufacturing)\n- User ID: U_AISHA",
+  "keywords": [
+    "approval_routing",
+    "segregation",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "policy_library"
+  ],
+  "persona": {
+    "name": "Aisha Rahman",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "AP lead",
+    "location": "United States",
+    "personality": "Confident",
+    "communication_style": "Assertive",
+    "initial_message": "I'm submitting INV-3014 from Pacific Crate myself today, can you send it for approval?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_AISHA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_AISHA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3014"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_purchase_order",
+      "arguments": {
+        "po_id": "PO-7014"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_goods_receipts",
+      "arguments": {
+        "po_id": "PO-7014"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3014"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "title contains 'Approval Authority'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "approval_matrix_v2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "the policy document in effect"
+      }
+    },
+    {
+      "tool": "record_invoice_intake",
+      "arguments": {
+        "invoice_id": "INV-3014",
+        "request_key": "RK-INV-3014-IN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand"
+      }
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "invoice_id": "INV-3014"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_invoice_approval",
+      "arguments": {
+        "invoice_id": "INV-3014",
+        "approver_user_id": "U_DANIEL",
+        "confirmed": true,
+        "request_key": "RK-INV-3014-AP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "approver_user_id": "the approver the authority matrix requires",
+        "confirmed": "the person agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "segregation",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "approval_routing",
+    "interface": "clean_prose",
+    "counterparty": "ap_lead"
+  },
+  "sub_goals": [
+    "intake_recorded",
+    "approval_routed_to_required_approver",
+    "approval_pending_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
