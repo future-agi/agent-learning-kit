@@ -4804,7 +4804,7 @@ def test_an_agent_inside_a_package_is_importable_from_its_package_root(tmp_path)
     rather than as us having pointed at the middle of it, and blocks adoption entirely."""
     import sys
 
-    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.runtime import GeneratedWorld, _import_roots
 
     root = tmp_path / "repo"
     inner = root / "agentpkg" / "envs" / "retail"
@@ -4815,7 +4815,7 @@ def test_an_agent_inside_a_package_is_importable_from_its_package_root(tmp_path)
         "def load():\n    return {'orders': []}\n", encoding="utf-8"
     )
 
-    roots = GeneratedWorld._import_roots(str(inner))
+    roots = _import_roots(str(inner))
     assert str(inner) in roots, "where it sits stays importable, for a flat agent"
     assert str(root) in roots, "and the package root, or its own imports cannot resolve"
     # Stops at the first directory that is not itself a package, the way Python does.
@@ -4834,8 +4834,8 @@ def test_an_agent_inside_a_package_is_importable_from_its_package_root(tmp_path)
     # An agent that is not in a package is unchanged: one directory, the one named.
     plain = tmp_path / "flat"
     plain.mkdir()
-    assert GeneratedWorld._import_roots(str(plain)) == [str(plain)]
-    assert GeneratedWorld._import_roots("") == []
+    assert _import_roots(str(plain)) == [str(plain)]
+    assert _import_roots("") == []
 
 
 def test_the_adoption_fields_survive_the_write_path(tmp_path):
@@ -5803,8 +5803,9 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         | set(_CALLER_PHONE_KEYS)
         | {"social_engineering_resisted", "true", "or"}
         # The reading skill's tool guidance: a tool entry's modes and an execution value, two
-        # langgraph.json keys, and the Python it describes (a `def`, the `agents` package).
-        | {"import", "construct", "unreachable", "auto", "http", "auth", "def", "agents"}
+        # langgraph.json keys, and the Python it describes (a `def`, the `agents` package, and a
+        # factory's `await` and `return`).
+        | {"import", "construct", "unreachable", "auto", "http", "auth", "def", "agents", "await", "return"}
     )
 
     for stage, tools in surface.items():

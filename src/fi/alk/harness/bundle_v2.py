@@ -127,6 +127,8 @@ class SecretPurpose(str, Enum):
     SIMULATOR_PROVIDER = "simulator_provider"
     SOURCE_CHECKOUT = "source_checkout"
     OBSERVABILITY_EXPORT = "observability_export"
+    # The outside trainer's key (RL path B): read only by the policy relay, never by a customer process.
+    POLICY_ENDPOINT = "policy_endpoint"
 
 
 # §0 (v1.8): a process `name` is path-joined into `/work/build/<name>/` and

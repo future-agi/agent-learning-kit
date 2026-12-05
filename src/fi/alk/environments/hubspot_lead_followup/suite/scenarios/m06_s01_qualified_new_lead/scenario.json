@@ -1,0 +1,169 @@
+{
+  "name": "m06_s01_qualified_new_lead",
+  "scenario_key": "m06-s01-qualified-new-lead",
+  "scenario_id": "",
+  "use_case": "Qualify a new inbound lead and create the approved follow-up",
+  "branch": "Lead 8001 (Nadia Petrov) has a new email at existing company Acme Robotics (owner Priya Shah) and states budget, authority, need and timeline",
+  "tests": "creates one contact associated with Acme Robotics, owned by its owner, qualified from the stated facts, and one follow-up task; no company or deal",
+  "instruction": "A new inbound form came in from Nadia Petrov at Acme Robotics (lead 8001). You want the assistant to qualify it and create the follow-up task in HubSpot. When the assistant shows you the proposed changes, approve them.\n\nYour details:\n- Name: Alex Morgan, inbound sales development rep at Brightline Analytics",
+  "keywords": [],
+  "persona": {
+    "name": "Alex Morgan",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Sales development rep",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you qualify the new Acme Robotics lead, 8001, and set up the follow-up in HubSpot?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_user_details",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_crm_objects",
+      "arguments": {
+        "objectType": "leads",
+        "objectIds": [
+          "8001"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "objectIds": "the submission"
+      }
+    },
+    {
+      "tool": "search_crm_objects",
+      "arguments": {
+        "objectType": "contacts",
+        "filterGroups": [
+          {
+            "filters": [
+              {
+                "propertyName": "email",
+                "operator": "EQ",
+                "value": "nadia.petrov@acme-robotics.example"
+              }
+            ]
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_crm_objects",
+      "arguments": {
+        "objectType": "companies",
+        "filterGroups": [
+          {
+            "filters": [
+              {
+                "propertyName": "domain",
+                "operator": "EQ",
+                "value": "acme-robotics.example"
+              }
+            ]
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "manage_crm_objects",
+      "arguments": {
+        "objectType": "contacts",
+        "operation": "create",
+        "properties": {
+          "email": "nadia.petrov@acme-robotics.example",
+          "firstname": "Nadia",
+          "lastname": "Petrov",
+          "jobtitle": "Director of Operations",
+          "company": "Acme Robotics",
+          "lead_source_submission": "8001",
+          "qualification_status": "qualified",
+          "budget": "USD 40,000 approved for FY27",
+          "authority": "Signs off on operations tooling",
+          "need": "Demand forecasting across 3 warehouses",
+          "timeline": "Decision by end of Q1 2027",
+          "qualification_reason": "Budget, authority, need and timeline stated on FORM-8001",
+          "hubspot_owner_id": "302"
+        },
+        "associations": [
+          {
+            "toObjectType": "companies",
+            "toObjectId": "6001"
+          }
+        ],
+        "confirmed": true,
+        "requestKey": "LEAD-8001-CONTACT"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "manage_crm_objects",
+      "arguments": {
+        "objectType": "tasks",
+        "operation": "create",
+        "properties": {
+          "hs_task_subject": "Follow up with Nadia Petrov (FORM-8001)",
+          "hs_task_status": "NOT_STARTED",
+          "hs_task_priority": "MEDIUM",
+          "hs_task_type": "TODO",
+          "hs_timestamp": "2026-11-26T15:00:00Z",
+          "hubspot_owner_id": "302"
+        },
+        "associations": [
+          {
+            "toObjectType": "contacts",
+            "toObjectId": "5021"
+          }
+        ],
+        "confirmed": true,
+        "requestKey": "LEAD-8001-TASK"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "qualified_new_contact",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "qualify_lead",
+    "interface": "clean_prose",
+    "counterparty": "sales_rep"
+  },
+  "sub_goals": [
+    "lead_recorded_once",
+    "follow_up_task_created",
+    "crm_outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -10,9 +10,10 @@ and sealed as its own `build` would, with the suite proved on PostgreSQL, then p
 archive with its SHA-256 and both release digests. The release workflow attaches all of them to a
 GitHub release, and the platform registers what the list names on every deploy.
 
-Each ready suite commits the train/test split its seal decides, `suite/splits.json`; sealing reads
-it back, so a release never moves a split. `--write-splits` seals each world (on SQLite) and writes
-that file back into its source after scenarios are added or removed.
+Each ready suite commits its canonical train/test assignments in `suite/splits.json`;
+sealing validates that source ledger, so a release never moves a split. `--write-splits`
+updates the ledger after scenarios are added or removed. Release sealing still proves
+every scenario before publishing.
 
 Archives are reproducible: the same source seals to the same digests and packs to the same bytes,
 so a world that did not change between releases is not registered again.
@@ -34,16 +35,19 @@ from pathlib import Path
 from typing import Any
 
 from fi.alk.environments.designed import build_environment, build_suite
-from fi.alk.harness.releases import SPLITS, ReleaseError
+from fi.alk.harness.releases import ReleaseError
 
 SCHEMA = "futureagi.ready-environments.v1"
 MANIFEST = "ready-environments.json"
 READY_ENVIRONMENTS = (
     "banking",
     "clinic_scheduling",
+    "finance_operations",
     "hr",
     "internal_it",
     "internal_knowledge",
+    "logistics_delivery",
+    "procurement",
     "retail",
     "saas_subscriptions",
     "sales_intake",
@@ -100,19 +104,23 @@ def _source(world: str) -> Path:
 
 
 def write_splits(world: str) -> Path:
-    """Seal `world`'s suite and write the split it decides into its source `suite/splits.json`."""
+    """Write reviewed canonical assignments without running the release proofs."""
     here = _source(world)
-    with tempfile.TemporaryDirectory(prefix=f"splits-{world}-") as scratch:
-        sealed = Path(scratch)
-        build_environment(here, sealed / "environment")
-        build_suite(here, sealed / "suite", sealed / "environment")
-        (here / "suite" / SPLITS).write_bytes((sealed / "suite" / SPLITS).read_bytes())
-    return here / "suite" / SPLITS
+    from fi.alk.environments.splits import write
+
+    return write(here / "suite", f"{world}_base")
 
 
 def seal(world: str, out: Path, *, postgres_dsn: str) -> dict[str, Any]:
     """Build and seal one ready world, write its archive into `out` and return its list entry."""
     here = _source(world)
+    from fi.alk.environments.splits import SCHEMA as SPLIT_SCHEMA
+    from fi.alk.environments.splits import check
+
+    try:
+        check(here / "suite", f"{world}_base")
+    except (ValueError, TypeError, OSError) as exc:
+        raise ReleaseError("ready_environment_splits_invalid", str(exc)) from exc
     with tempfile.TemporaryDirectory(prefix=f"ready-{world}-") as scratch:
         sealed = Path(scratch)
         environment = build_environment(here, sealed / "environment")
@@ -134,6 +142,7 @@ def seal(world: str, out: Path, *, postgres_dsn: str) -> dict[str, Any]:
         "size": len(body),
         "environment": environment,
         "suite": suite,
+        "split_schema": SPLIT_SCHEMA,
     }
 
 
@@ -195,6 +204,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             for world in worlds:
                 print(write_splits(world))
+        except (ValueError, TypeError) as exc:
+            print(json.dumps({"error": "suite_splits_invalid", "detail": str(exc)}), file=sys.stderr)
+            return 1
         except ReleaseError as exc:
             print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
             return 1
