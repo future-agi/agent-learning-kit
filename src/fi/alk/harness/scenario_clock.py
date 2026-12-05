@@ -182,9 +182,10 @@ def checks_fix_dates(scenario: Any) -> bool:
     return bool(_ISO_DATE.search(_sealed(scenario)))
 
 
-def sends_dates(scenario: Any) -> bool:
-    """Whether what the run sends as written (`starts_with`, `pre_run` threads, the voice
-    fixture: `sent_as_written`) names a date or `{date:...}`, which cannot move."""
+def sends_dates(scenario: Any, *, sends_fixture: bool = True) -> bool:
+    """Whether a date or `{date:...}` occurs in fields this runner sends unmoved."""
+    if sends_fixture and _names_date(getattr(scenario, "voice_fixture", None)):
+        return True
     return _names_date(getattr(scenario, "sent_as_written", None))
 
 

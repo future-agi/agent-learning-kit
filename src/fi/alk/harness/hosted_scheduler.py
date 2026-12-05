@@ -3662,7 +3662,9 @@ class HostedScheduler:
             return rendered, []
         if checks_fix_dates(scenario):
             return rendered, [*passed, CHECKS_HELD]
-        if sends_dates(scenario):
+        if sends_dates(
+            scenario, sends_fixture=getattr(self._call_runner, "sends_fixture", True)
+        ):
             # It would tell the agent its old dates in a moved world: held as before.
             return rendered, passed
         days = run_offset(anchor, self._run_day, pinned=False)

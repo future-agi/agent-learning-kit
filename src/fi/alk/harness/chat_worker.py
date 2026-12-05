@@ -65,6 +65,7 @@ _CHAT_ENV = frozenset(
 
 
 class IsolatedChatCallRunner:
+    sends_fixture = False
     # A stop reaches the worker, which seals the call it cut; the scheduler gives it the seal bound to do so.
     stops_at_turn_boundary = True
 
