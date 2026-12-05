@@ -476,32 +476,44 @@ class HostedWorld(HttpObservationHandle):
         instead of special-casing hosted agents in the validator.
         """
 
-        if self._workspace_channel is not None:
-            workspaces = self._workspace_channel.request("checkpoint")["digest"]
-            return (self._store.freeze(), workspaces)
-        if not self._workspace_roots:
-            return self._store.freeze()
-        workspaces = self._workspace_snapshot()
-        return (self._store.freeze(), workspaces)
+        return self._paired_checkpoint(self._workspace_checkpoint())
 
-    def revert(self, checkpoint: Any) -> None:
+    def _workspace_checkpoint(self):
+        if self._workspace_channel is not None:
+            return self._workspace_channel.request("checkpoint")["digest"]
+        return self._workspace_snapshot() if self._workspace_roots else None
+
+    def _paired_checkpoint(self, workspaces):
+        database = self._store.freeze()
+        return database if workspaces is None else (database, workspaces)
+
+    def revert(self, checkpoint: Any, *, expected_workspace=None) -> None:
         """Restore a checkpoint captured before a probe or smoke action."""
 
         if self._workspace_channel is not None:
             database, digest = checkpoint
-            self._workspace_channel.request("revert", digest=digest)
+            fields = {} if expected_workspace is None else {"expected": expected_workspace}
+            self._workspace_channel.request("revert", digest=digest, **fields)
             self._store.restore(database)
             return
         if not self._workspace_roots:
             self._store.restore(checkpoint)
             return
         database, workspaces = checkpoint
-        self._workspace_restore(workspaces)
+        self._workspace_restore(workspaces, expected=expected_workspace)
         self._store.restore(database)
 
-    def _workspace_restore(self, workspaces) -> None:
+    def _workspace_restore(self, workspaces, *, expected=None) -> None:
+        # Resolve and check every root before touching the first one. A later
+        # root can refuse its snapshot (e.g. on size) just as the first can.
+        current = self._workspace_snapshot()
+        if current.keys() != workspaces.keys():
+            raise WorldUsageError("checkpoint does not cover this world's workspaces")
+        if expected is not None and current != expected:
+            raise WorldReadOnly("workspace changed after the observation")
         for name, saved in workspaces.items():
-            files.restore(self._workspace(name), saved)
+            if saved != current[name]:
+                files.restore(self._workspace(name), saved, current=current[name])
 
     # -- internal -----------------------------------------------------------------------------
 
@@ -624,9 +636,16 @@ class ReadOnlyWorld(HttpObservationHandle):
         try:
             result = self._http_client.observe(name, parameters)
         finally:
-            changed = self.__world.checkpoint() != checkpoint
+            # Keep the observed workspace even if the database is too large to freeze.
+            # If the workspace itself cannot be captured, neither side may be restored.
+            observed = self.__world._workspace_checkpoint()
+            try:
+                changed = self.__world._paired_checkpoint(observed) != checkpoint
+            except WorldStateTooLarge:
+                self.__world.revert(checkpoint, expected_workspace=observed)
+                raise
             if changed:
-                self.__world.revert(checkpoint)
+                self.__world.revert(checkpoint, expected_workspace=observed)
         if changed:
             raise WorldReadOnly("observation changed the world")
         return result
