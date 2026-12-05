@@ -41,6 +41,7 @@ import socket
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -50,7 +51,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 from urllib.parse import quote as urlquote, urlsplit
 
 from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
@@ -95,6 +96,7 @@ from .world_roles import (
     world_role_name,
 )
 from .egress_proxy import EgressProxy
+from .policy_relay import PolicyRelay
 from .world_door import (
     HARNESS_TABLES_COMPLETE,
     HARNESS_TABLES_DDL,
@@ -109,6 +111,7 @@ from .browser_runtime import (
     close_browsers,
     contract_needs_browser,
     read_browser_allowed_sites,
+    read_simulated_sites,
     stop_browser,
     world_browser_environment,
 )
@@ -117,6 +120,7 @@ from .job import FailureCause, FailureDomain
 from .job import HarnessJobMetadata
 from .job import HarnessStage
 from .mcp_servers import READER_ROLE
+from .mcp_stdio_plan import STDIO_PLAN_ENV, WORLD_MCP_URL_ENV, rewrite_config
 from .livekit_source import infer_livekit_agent_name_from_source
 from . import request_binding
 from . import containment, user_files
@@ -251,6 +255,7 @@ class EnvironmentRuntime(BaseModel):
     there for logging only, not carried onto each world's own record."""
 
     _local_auth_values: dict[str, str] = PrivateAttr(default_factory=dict)
+    _site_key: str | None = PrivateAttr(default=None)
 
     runtime_id: str
     world_index: int = Field(ge=0)
@@ -1109,6 +1114,7 @@ def render_template(
     world_dir: Path,
     port_plan: PortPlan,
     configuration_addresses: dict[str, str],
+    site_key: str | None = None,
 ) -> str:
     """§2b's closed placeholder vocabulary. `preflight_bundle` has already validated every token
     in `value` against this exact vocabulary before this ever runs, so a token this function
@@ -1126,6 +1132,15 @@ def render_template(
             return str(world_dir)
         if token == "DB_NAME":
             return f"w{world_index}"
+        if token == "SITE_KEY":
+            if site_key is None:
+                raise ProcessRuntimeError(
+                    "render",
+                    "internal_unknown_placeholder",
+                    "{{SITE_KEY}} is only available to svc-tools processes",
+                    process=process_name,
+                )
+            return site_key
         channel = WORKER_CHANNEL_PLACEHOLDER.match(token)
         if channel:
             return _worker_channel(world_dir, channel.group(1))
@@ -1163,6 +1178,7 @@ def render_environment(
     world_dir: Path,
     port_plan: PortPlan,
     configuration_addresses: dict[str, str],
+    site_key: str | None = None,
 ) -> dict[str, str]:
     """`build_environment` is deliberately excluded — §2b: it "takes NO placeholders at all," so
     it is merged raw by the env builders below, never passed through this renderer."""
@@ -1172,6 +1188,7 @@ def render_environment(
             for name, address in configuration_addresses.items()
             if name != WORLD_DOOR_DATABASE_URL
         }
+    effective_site_key = site_key if process.user is ProcessUser.SVC_TOOLS else None
     return {
         key: render_template(
             value,
@@ -1181,6 +1198,7 @@ def render_environment(
             world_dir=world_dir,
             port_plan=port_plan,
             configuration_addresses=configuration_addresses,
+            site_key=effective_site_key,
         )
         for key, value in process.environment.items()
     }
@@ -1217,6 +1235,7 @@ def select_process_secrets(
             SecretPurpose.SOURCE_CHECKOUT,
             SecretPurpose.SIMULATOR_PROVIDER,
             SecretPurpose.OBSERVABILITY_EXPORT,
+            SecretPurpose.POLICY_ENDPOINT,
         }
     }
     if include_observability_export:
@@ -1574,6 +1593,76 @@ def _reject_escaping_symlinks(
                     process=process_name,
                     domain=FailureDomain.ENVIRONMENT,
                 )
+
+
+STDIO_STAND_IN = "world_mcp_stdio.py"
+
+
+def _rewrite_stdio_servers(
+    process: Any,
+    plan_text: str,
+    *,
+    runtime_dir: Path,
+    world_dir: Path,
+    world_url: str,
+    search_path: str,
+    resolved_user: Any,
+    chown: Any,
+) -> None:
+    """Point each stdio server in this world's private copy of the agent's `.mcp.json` at the world's stand-in
+    (`world_mcp_stdio.py`), with this world's endpoint. The agent's own servers are never started; when the file
+    can't be rewritten the agent is not started either, since it would start them."""
+
+    def refuse(why: str, domain: FailureDomain = FailureDomain.INFRASTRUCTURE) -> ProcessRuntimeError:
+        # The harness's own fault unless the customer's file is what can't be read.
+        return ProcessRuntimeError(
+            "spawn",
+            "spawn_failed",
+            f"{process.name}: the agent's tool servers can't be pointed at the world: {why}",
+            process=process.name,
+            domain=domain,
+        )
+
+    try:
+        plan = json.loads(plan_text)
+        config = Path(str(plan["config"]))
+        servers = dict(plan["servers"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise refuse(f"the plan is not readable ({exc})") from exc
+    if not world_url:
+        raise refuse("the world's endpoint has no address")
+    if config.is_absolute() or ".." in config.parts or runtime_dir == world_dir:
+        raise refuse(f"{config} is outside this world's copy")
+    target = runtime_dir / config
+    if not target.resolve().is_relative_to(runtime_dir.resolve()):
+        raise refuse(f"{config} links outside the agent's folder", FailureDomain.AGENT)
+    stand_in = world_dir / STDIO_STAND_IN
+    interpreter = shutil.which("python3", path=search_path) or sys.executable
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        rewritten = rewrite_config(
+            data,
+            servers,
+            interpreter=str(Path(interpreter).absolute()),
+            stand_in=str(stand_in),
+            world_url=world_url,
+        )
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise refuse(f"{config} is not a valid MCP server file ({exc})", FailureDomain.AGENT) from exc
+    except OSError as exc:
+        raise refuse(str(exc)) from exc
+    try:
+        if not stand_in.exists():
+            stand_in.write_bytes(Path(__file__).with_name(STDIO_STAND_IN).read_bytes())
+            stand_in.chmod(0o444)
+        # The copy may be a link into the shared build tree; replace it rather than write through it.
+        target.unlink()
+        target.write_text(json.dumps(rewritten, indent=2) + "\n", encoding="utf-8")
+        target.chmod(0o600)
+        if resolved_user is not None:
+            chown(target, resolved_user.pw_uid, resolved_user.pw_gid)
+    except OSError as exc:
+        raise refuse(str(exc)) from exc
 
 
 def _copytree_preserving_symlinks(src: Path, dst: Path) -> None:
@@ -2701,6 +2790,19 @@ class SpawnedWorldProcess:
     # surface it on the world's runtime metadata without re-rendering templates.
     dispatch_agent_name: str | None = None
     local_auth_values: dict[str, str] = field(default_factory=dict, repr=False)
+    # How a source process was started (its environment, secrets included, and directory), for code that must run as it
+    # does: the agent's sealed handlers (`ProcessRuntimeProvider.agent_process`). Empty for a managed engine.
+    environment: dict[str, str] = field(default_factory=dict, repr=False)
+    cwd: Path | None = None
+
+
+@dataclass(frozen=True)
+class AgentProcess:
+    """How a world's agent process was started: the environment it got (its venv first on `PATH`, its injected secrets)
+    and the directory it runs in."""
+
+    environment: Mapping[str, str] = field(repr=False)
+    cwd: Path
 
 
 def _agent_name_source_default(source_root: Path) -> str:
@@ -3109,6 +3211,7 @@ def spawn_source_process(
     chown: user_files.Chown = user_files.chown_no_follow,
     customer_code_environment: dict[str, str] | None = None,
     egress_environment: dict[str, str] | None = None,
+    site_key: str | None = None,
 ) -> SpawnedWorldProcess:
     """§2b: `run_command` "exec'd once per world with cwd `/work/build/<name>/`" — the build tree
     is read-only by convention at run time; `world_dir` (`{{WORLD_DIR}}`) is this process's own
@@ -3234,6 +3337,7 @@ def spawn_source_process(
         world_dir=world_dir,
         port_plan=port_plan,
         configuration_addresses=configuration_addresses,
+        site_key=site_key,
     )
     injected = select_process_secrets(
         process,
@@ -3265,6 +3369,10 @@ def spawn_source_process(
         name: rendered[name]
         for name, value in process.environment.items()
         if not configuration_addresses.keys().isdisjoint(_PLACEHOLDER.findall(value))
+        or (
+            process.user is ProcessUser.SVC_TOOLS
+            and "SITE_KEY" in _PLACEHOLDER.findall(value)
+        )
     }
     # C2 §4a spawn-time override warning: if an injected secret OVERRIDES a guarded knob/name
     # (injected value present AND a rendered value present AND the two differ), surface a warning
@@ -3284,12 +3392,18 @@ def spawn_source_process(
                 process.name,
             )
     runtime_dir = build_dir
-    if (
+    # A code agent whose `.mcp.json` starts stdio tool servers gets that file rewritten for this
+    # world (`_rewrite_stdio_servers`), so it always runs from a private copy: the shared build
+    # tree, and the customer's file in it, are never changed.
+    stdio_plan = process.environment.get(STDIO_PLAN_ENV)
+    private_tree = bool(
         port_plan.effective_instances > 1
         or process.workspaces
         or process.config_files
         or process.directories
-    ):
+        or stdio_plan
+    )
+    if private_tree:
         runtime_dir = world_dir / "runtime"
         try:
             # Stop/reap precedes every spawn/reset. Never reuse another world's
@@ -3320,6 +3434,17 @@ def spawn_source_process(
                 "could not isolate runtime files",
                 process=process.name,
             ) from exc
+    if stdio_plan:
+        _rewrite_stdio_servers(
+            process,
+            stdio_plan,
+            runtime_dir=runtime_dir,
+            world_dir=world_dir,
+            world_url=rendered.get(WORLD_MCP_URL_ENV, ""),
+            search_path=rendered.get("PATH") or os.environ.get("PATH", ""),
+            resolved_user=resolved_user,
+            chown=chown,
+        )
     from .runtime_files import prepare_runtime_environment
 
     try:
@@ -3414,12 +3539,10 @@ def spawn_source_process(
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
     command = list(process.run_command)
-    if (
-        port_plan.effective_instances > 1
-        or process.workspaces
-        or process.config_files
-        or process.directories
-    ):
+    # The plan and the world's address went into the rewritten file; the agent itself needs neither.
+    env.pop(STDIO_PLAN_ENV, None)
+    env.pop(WORLD_MCP_URL_ENV, None)
+    if private_tree:
         for name, directory in (
             ("TMPDIR", "tmp"),
             ("PYTHONPYCACHEPREFIX", "pycache"),
@@ -3455,6 +3578,11 @@ def spawn_source_process(
             Path(env["ALK_WORLD_DOOR_MARK"]).unlink(missing_ok=True)
         except OSError:
             pass
+    output_redactions: dict[str, str] = {}
+    if process.local_auth and local_auth_values:
+        output_redactions.update(local_auth_values)
+    if site_key and process.user is ProcessUser.SVC_TOOLS:
+        output_redactions["SITE_KEY"] = site_key
     port = port_plan.port_for(process.name, world_index)
     if runner is default_process_runner:
         # A real process binds this port: a holder another pass left behind would make it exit
@@ -3468,7 +3596,7 @@ def spawn_source_process(
             log_path=world_dir / "process.log",
             user=resolved_user.pw_uid if resolved_user is not None else None,
             group=resolved_user.pw_gid if resolved_user is not None else None,
-            **({"output_redactions": local_auth_values} if process.local_auth else {}),
+            **({"output_redactions": output_redactions} if output_redactions else {}),
         )
     except FileNotFoundError as exc:
         raise ProcessRuntimeError(
@@ -3493,6 +3621,8 @@ def spawn_source_process(
         # ``rendered`` here sent the simulator to one name while the worker registered another.
         dispatch_agent_name=env.get("LIVEKIT_AGENT_NAME") or None,
         local_auth_values=dict(local_auth_values or {}) if process.local_auth else {},
+        environment=env,
+        cwd=runtime_dir,
     )
 
 
@@ -5390,9 +5520,16 @@ class SpawnContext:
     # The hosts a controlled run allows (job.json `metadata`); None when egress is not controlled.
     egress_allowed_hosts: tuple[str, ...] | None = None
     egress_proxies: dict[int, EgressProxy] = field(default_factory=dict, repr=False)
-    # The sites the environment's browser may open (job.json `metadata.browser_allowed_sites`); None when the
-    # environment has no browser. A browser is started only where the agent also needs one (`needs_browser`).
+    # RL path B: the outside trainer's (base URL, key) the agent's model calls go to; None on every other run.
+    policy_endpoint: tuple[str, str] | None = field(default=None, repr=False)
+    policy_relays: dict[int, PolicyRelay] = field(default_factory=dict, repr=False)
+    # The sites the environment's browser may open (job.json `metadata.browser_allowed_sites` and/or
+    # bundle `metadata.simulated_sites`); None when the environment has no browser. A browser is started
+    # only where the agent also needs one (`needs_browser`).
     browser_allowed_sites: tuple[str, ...] | None = None
+    # Validated `(host, capability)` simulated sites from bundle `metadata.simulated_sites`, routed through
+    # the world's browser proxy with the per-lease `SITE_KEY`.
+    simulated_sites: tuple[tuple[str, str], ...] = ()
     needs_browser: bool = False
     # Each world's browser (`kit_browser.KitBrowser`), and how one is made: by world index and its action log.
     browsers: dict[int, Any] = field(default_factory=dict, repr=False)
@@ -5430,6 +5567,7 @@ class SpawnContext:
         default_factory=dict, repr=False
     )
     local_auth_redactions: dict[str, str] = field(default_factory=dict, repr=False)
+    site_keys: dict[int, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -5465,6 +5603,20 @@ def spawn_world(
                 context.local_auth_redactions[
                     str(len(context.local_auth_redactions))
                 ] = local_auth_values[name]
+    needs_site_key = bool(manifest.metadata.get("simulated_sites")) or any(
+        isinstance(process, SourceProcess)
+        and process.user is ProcessUser.SVC_TOOLS
+        and any("SITE_KEY" in _PLACEHOLDER.findall(v) for v in process.environment.values())
+        for process in manifest.processes
+    )
+    world_site_key: str | None = None
+    if needs_site_key:
+        # Fresh per-world, per-lease site key: rotated on every spawn/reset and never given to svc-agent.
+        world_site_key = secrets.token_hex(32)
+        context.site_keys[world_index] = world_site_key
+        context.local_auth_redactions[
+            f"site_key_{world_index}_{len(context.local_auth_redactions)}"
+        ] = world_site_key
     endpoints = build_endpoints(
         manifest,
         world_index=world_index,
@@ -5526,6 +5678,9 @@ def spawn_world(
                             or {}
                         ),
                         **browser_environment,
+                        # Applied last, over the agent's own settings: on a path-B run, its model
+                        # endpoint is its world's relay to the trainer.
+                        **_policy_environment(context, world_index),
                     }
                 handle = spawn_source_process(
                     process,
@@ -5546,6 +5701,7 @@ def spawn_world(
                     chown=context.chown,
                     customer_code_environment=context.customer_code_environment,
                     egress_environment=agent_environment or None,
+                    site_key=world_site_key if process.user is ProcessUser.SVC_TOOLS else None,
                 )
             handles[name] = handle
             if isinstance(process, SourceProcess) and process.started_check is not None:
@@ -5746,8 +5902,8 @@ def _datadir_copy_baseline_path(work_directory: Path, process_name: str) -> Path
 
 def sealed_seed_digest(*, host: str, port: int, credentials: EngineCredentials, dbname: str) -> dict[str, str]:
     """The seed's records as one hash per table, read before its template is sealed; empty when they cannot be read,
-    and then trials are compared with the first trial's start instead. An install without the database driver
-    cannot read them either."""
+    in which case non-site trials compare against the first trial's start while simulated-site trials read `unknown`
+    (never `first_trial`). An install without the database driver cannot read them either."""
     try:
         from psycopg.conninfo import make_conninfo
 
@@ -7783,6 +7939,7 @@ def _clone_or_reset_world(
             if name not in job_shared_handles
         )
         and _stores_reset_in_place(manifest)
+        and not manifest.metadata.get("simulated_sites")
         and not any(
             isinstance(p, SourceProcess) and p.workspaces for p in manifest.processes
         )
@@ -8377,6 +8534,58 @@ def _egress_environment(
     return proxy.environment(sorted(hosts))
 
 
+def _read_policy_endpoint(
+    work_directory: Path, secret_values: dict[str, str], secret_purposes: dict[str, str]
+) -> tuple[str, str] | None:
+    """RL path B: the trainer's base URL (`job.json` `metadata.policy_endpoint`) and its key, the one secret with the
+    `policy_endpoint` purpose; None on every other run. A run that names an endpoint the spawn cannot use fails it:
+    the agent never falls back to its own model while a trainer waits on its calls."""
+    try:
+        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise _policy_unusable(f"job.json cannot be read as JSON ({exc})") from exc
+    metadata = raw.get("metadata") if isinstance(raw, dict) else None
+    if not isinstance(metadata, dict) or metadata.get("policy_endpoint") is None:
+        return None
+    try:
+        endpoint = HarnessJobMetadata.model_validate(
+            {"policy_endpoint": metadata["policy_endpoint"]}
+        ).policy_endpoint
+    except ValidationError as exc:
+        raise _policy_unusable("job.json metadata.policy_endpoint is not {base_url}") from exc
+    keys = [
+        value
+        for alias, value in secret_values.items()
+        if secret_purposes.get(alias) == SecretPurpose.POLICY_ENDPOINT.value
+    ]
+    if endpoint is None or len(keys) != 1:
+        raise _policy_unusable("a policy endpoint needs exactly one policy_endpoint secret")
+    if isolation_mode() is not IsolationMode.PER_USER:
+        # The trainer's agent runs here, beside the suite's hidden checks and reference answers; only its own OS
+        # user keeps them out of reach, so a sandbox that runs every process as one user does not run path B.
+        raise _policy_unusable("a policy endpoint needs per-user process isolation, which this sandbox does not grant")
+    return endpoint.base_url, keys[0]
+
+
+def _policy_unusable(reason: str) -> ProcessRuntimeError:
+    return ProcessRuntimeError("spawn", "spawn_failed", reason, domain=FailureDomain.INFRASTRUCTURE)
+
+
+def _policy_environment(context: SpawnContext, world_index: int) -> dict[str, str]:
+    """The agent's model settings on a path-B run: this world's relay to the trainer, started once per world; none on
+    every other run."""
+    if context.policy_endpoint is None:
+        return {}
+    relay = context.policy_relays.get(world_index)
+    if relay is None:
+        base_url, key = context.policy_endpoint
+        relay = PolicyRelay(base_url, key, simulation_call_file(context.work_directory, world_index))
+        context.policy_relays[world_index] = relay
+    return relay.environment()
+
+
 def _read_job_secret_purposes(work_directory: Path) -> dict[str, str]:
     """§0.2/§4.1: `/work/job.json` is the provisioner's own configuration source — `agent.
     secret_refs` (§1: `{alias: {manager, key, version, purpose}}`) is where each alias's REAL
@@ -8606,6 +8815,7 @@ class ProcessRuntimeProvider:
         secret_purpose_map: dict[str, str] | None = None,
         require_declared_user: bool = True,
         public_url_resolver: Callable[[int, int], str] | None = None,
+        provider_targets: bool = True,
         provider_attempt_id: str | None = None,
         provider_expires_at: datetime | None = None,
         cpu_observer: Callable[[], float | None] = _cgroup_cpu_quota,
@@ -8644,6 +8854,9 @@ class ProcessRuntimeProvider:
         # impossible there.
         self._require_declared_user = require_declared_user
         self._public_url_resolver = public_url_resolver
+        # False where nothing calls the provider's agent (RL path A, whose trainer is the agent): its world starts with no
+        # provider target, so no provider lifecycle runs and no public URL is asked for.
+        self._provider_targets = provider_targets
         self._provider_attempt_id = provider_attempt_id
         self._provider_expires_at = provider_expires_at
         self._generic_artifact_root = generic_artifact_root
@@ -9154,7 +9367,10 @@ class ProcessRuntimeProvider:
             )
             self._diagnostic_work_directory = work_directory
             job_id = _read_job_id(work_directory)
-            browser_sites = read_browser_allowed_sites(work_directory)
+            simulated_sites = read_simulated_sites(bundle.metadata)
+            browser_sites = read_browser_allowed_sites(
+                work_directory, bundle_metadata=bundle.metadata
+            )
             context = SpawnContext(
                 work_directory=work_directory,
                 port_plan=port_plan,
@@ -9167,10 +9383,14 @@ class ProcessRuntimeProvider:
                     work_directory
                 ),
                 egress_allowed_hosts=_read_egress_allowed_hosts(work_directory),
+                policy_endpoint=_read_policy_endpoint(
+                    work_directory, self._secret_values, self._secret_purposes
+                ),
                 browser_allowed_sites=browser_sites,
-                # Read only where the job has sites: a job with no browser never parses the contract for one.
+                simulated_sites=simulated_sites,
+                # Read only where the job or bundle has sites: a job with no browser never parses the contract for one.
                 needs_browser=contract_needs_browser(bundle_dir)
-                if browser_sites is not None
+                if (browser_sites is not None or simulated_sites)
                 else False,
                 runner=self._runner,
                 sync_run=self._sync_run,
@@ -9419,6 +9639,8 @@ class ProcessRuntimeProvider:
     def _ensure_provider_target(
         self, world_index: int, runtime: EnvironmentRuntime
     ) -> None:
+        if not self._provider_targets:
+            return
         spec = self._provider_spec()
         import_spec = self._provider_import_spec()
         if spec is None and import_spec is None:
@@ -10023,6 +10245,7 @@ class ProcessRuntimeProvider:
         self._runtimes[world_index]._local_auth_values = dict(
             self._context.local_auth_values.get(world_index, {})
         )
+        self._runtimes[world_index]._site_key = self._context.site_keys.get(world_index)
 
     def _control_metadata(self, world_index: int) -> dict[str, Any]:
         """Per-world facts the CallRunner needs, surfaced on `EnvironmentRuntime.metadata`:
@@ -10203,6 +10426,7 @@ class ProcessRuntimeProvider:
         self._destroy_provider_target(world_index)
         if self._context is not None:
             close_browsers(self._context, world_index)
+            self._context.site_keys.pop(world_index, None)
         handles = self._world_handles.pop(world_index, {})
         # N12, p6-review-r2 (MINOR): reversed — `handles`' insertion order is `spawn_world`'s own
         # `_topological_order` (dependencies first), so terminating it forward sends SIGTERM to a
@@ -10249,6 +10473,15 @@ class ProcessRuntimeProvider:
         import asyncio
 
         return await asyncio.to_thread(self._stop_process_sync, runtime, process_name)
+
+    def agent_process(self, runtime: EnvironmentRuntime) -> AgentProcess | None:
+        """How this world's agent process (the bundle's `control_service`) was last started, or None when the world has
+        no such process of its own."""
+        control = self._manifest.runtime.control_service if self._manifest is not None else None
+        handle = (self._world_handles.get(runtime.world_index) or {}).get(control or "")
+        if handle is None or handle.cwd is None:
+            return None
+        return AgentProcess(dict(handle.environment), handle.cwd)
 
     def _stop_process_sync(self, runtime: EnvironmentRuntime, process_name: str) -> bool:
         handle = (self._world_handles.get(runtime.world_index) or {}).get(process_name)
@@ -10315,6 +10548,7 @@ class ProcessRuntimeProvider:
         if current is None:
             current = runtime
             self._runtimes[world_index] = current
+        current._site_key = self._context.site_keys.get(world_index)
         if not sentinel_ok:
             current.state = RuntimeState.UNHEALTHY
             return
@@ -10430,6 +10664,13 @@ class ProcessRuntimeProvider:
             }
         )
 
+    def policy_calls(self, episode: str) -> int | None:
+        """RL path B: the model calls this run's relays forwarded for `episode`; None on a run without a policy
+        endpoint, so every other run's receipts stay as they were."""
+        if self._context is None or self._context.policy_endpoint is None:
+            return None
+        return sum(relay.calls(episode) for relay in self._context.policy_relays.values())
+
     async def close(self, *, work_directory: Path) -> None:
         import asyncio
 
@@ -10507,11 +10748,16 @@ class ProcessRuntimeProvider:
         if self._context:
             self._context.local_auth_values.clear()
             self._context.local_auth_redactions.clear()
+            self._context.site_keys.clear()
             for proxy in self._context.egress_proxies.values():
                 proxy.close()
             self._context.egress_proxies.clear()
+            for relay in self._context.policy_relays.values():
+                relay.close()
+            self._context.policy_relays.clear()
         for runtime in self._runtimes.values():
             runtime._local_auth_values.clear()
+            runtime._site_key = None
         self._job_shared_handles = {}
         self._world_handles = {}
         self._runtimes = {}

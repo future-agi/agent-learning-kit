@@ -245,6 +245,21 @@ class PostgresStore(ContainerStore):
             return self._read_held(held, statement, params)
         return self._read(self.dsn(), statement, params, WORLD_ROLE_SESSION)
 
+    def table_as_world(self, name: str) -> list[dict[str, Any]]:
+        """``table`` as the agent's tools' own role, under the world's row security: a handler's read."""
+        with self._world_reader() as connection:
+            return self._select_ordered(connection, name)
+
+    def tables_as_world(self) -> list[str]:
+        """The world's tables as the agent's tools' own role sees them: a handler's ``collections``."""
+        with self._world_reader() as connection:
+            return self._tables(connection)
+
+    def _world_reader(self) -> Any:
+        return _psycopg().connect(
+            self.dsn(), autocommit=True, options=f"{WORLD_ROLE_SESSION} -c default_transaction_read_only=on"
+        )
+
     def _reader_address(self) -> str:
         return getattr(self, "_reader_dsn", None) or self.dsn()
 

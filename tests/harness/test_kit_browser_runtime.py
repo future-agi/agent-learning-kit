@@ -498,3 +498,355 @@ def test_closing_the_provider_closes_each_browser_before_the_worlds_folders_go(
     asyncio.run(provider.close(work_directory=tmp_path))
     assert seen == [True] * len(made)
     assert not worlds.exists()
+
+
+# Simulated websites in browser_runtime: start without live browser_allowed_sites, rotate SITE_KEY into proxy only
+
+
+def test_read_browser_allowed_sites_and_simulated_sites_from_bundle_metadata(
+    tmp_path,
+) -> None:
+    bundle_meta = {
+        "simulated_sites": [
+            {"host": "app.taskly.test", "capability": "site", "version": "1.0"}
+        ]
+    }
+    # Even with no job.json at all, bundle simulated_sites enables the browser for the simulated host.
+    assert br.read_simulated_sites(bundle_meta) == (("app.taskly.test", "site"),)
+    assert br.read_browser_allowed_sites(tmp_path, bundle_metadata=bundle_meta) == (
+        "app.taskly.test",
+    )
+
+    # With job.json having empty metadata (no browser_allowed_sites) and empty egress, still valid.
+    (tmp_path / "job.json").write_text(
+        json.dumps({"metadata": {"egress_allowed_hosts": []}})
+    )
+    assert br.read_browser_allowed_sites(tmp_path, bundle_metadata=bundle_meta) == (
+        "app.taskly.test",
+    )
+
+    # Invalid host in bundle simulated_sites fails closed.
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        br.read_simulated_sites(
+            {"simulated_sites": [{"host": "github.com", "capability": "site"}]}
+        )
+    assert raised.value.code == "spawn_failed"
+
+
+def test_simulated_site_routes_fail_closed_without_site_key_or_endpoint(
+    tmp_path,
+) -> None:
+    _, _, context, _, _ = _browser_world(tmp_path)
+    context = dataclasses.replace(
+        context,
+        browser_allowed_sites=None,
+        simulated_sites=(("app.taskly.test", "site"),),
+    )
+    assert br.browser_started(context) is True
+
+    site_endpoint = pr.RuntimeEndpoint(
+        capability="site", protocol="http", address="http://127.0.0.1:18080"
+    )
+    # Missing SITE_KEY fails closed.
+    with pytest.raises(pr.ProcessRuntimeError, match="SITE_KEY"):
+        br.simulated_site_routes(context, 0, {"site": site_endpoint})
+
+    # Missing site endpoint fails closed.
+    context.site_keys[0] = "lease-key-1"
+    with pytest.raises(pr.ProcessRuntimeError, match="has no endpoint"):
+        br.simulated_site_routes(context, 0, {})
+
+    # Non-loopback endpoint fails closed.
+    remote_endpoint = pr.RuntimeEndpoint(
+        capability="site", protocol="http", address="http://10.0.0.5:8080"
+    )
+    with pytest.raises(pr.ProcessRuntimeError, match="loopback HTTP"):
+        br.simulated_site_routes(context, 0, {"site": remote_endpoint})
+
+    # Valid loopback endpoint + SITE_KEY resolves cleanly.
+    assert br.simulated_site_routes(context, 0, {"site": site_endpoint}) == {
+        "app.taskly.test": (18080, "lease-key-1")
+    }
+
+
+def test_provisioned_simulated_site_bundle_starts_browser_without_live_sites_and_rotates_proxy_key(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(kit_browser, "chromium_binary", lambda: "/opt/alk-chromium")
+    launched_browsers: list[dict] = []
+    spawned_processes: list[tuple[str, dict[str, str]]] = []
+
+    def runner(argv, *, cwd, env, log_path, user=None, group=None, **_):
+        if argv[0] == "/opt/alk-chromium":
+            launched_browsers.append({"argv": list(argv), "env": dict(env)})
+            (Path(cwd) / "DevToolsActivePort").write_text("9333\n/devtools/browser/1\n")
+        else:
+            spawned_processes.append((Path(cwd).name, dict(env)))
+        return FakeHandle()
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "processes": [
+                *body["processes"],
+                {
+                    "name": "site-server",
+                    "kind": "source",
+                    "working_directory": ".",
+                    "source_origin": "bundle",
+                    "run_command": ["python3", "-m", "fi.alk.harness.site_server"],
+                    "environment": {
+                        "PORT": "{{PORT_site-server}}",
+                        "SITE_KEY": "{{SITE_KEY}}",
+                    },
+                    "user": "svc-tools",
+                    "depends_on": ["postgres"],
+                },
+            ],
+            "capabilities": {
+                **body["capabilities"],
+                "site": {
+                    "protocol": "http",
+                    "service": "site-server",
+                    "container_port": 8080,
+                    "configuration_name": "SITE_URL",
+                },
+            },
+            "readiness": [],
+            "metadata": {
+                "simulated_sites": [
+                    {
+                        "host": "app.taskly.test",
+                        "name": "taskly",
+                        "capability": "site",
+                        "version": "1.0",
+                    }
+                ]
+            },
+        }
+    )
+    source, bundle_dir = _provision_dirs(tmp_path)
+    (bundle_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "taskly-browser",
+                "one_liner": "Uses Taskly in a browser.",
+                "modality": "chat",
+                "environment_needs": ["browser"],
+            }
+        )
+    )
+    # No browser_allowed_sites in job.json at all!
+    (tmp_path / "job.json").write_text(
+        json.dumps({"metadata": {"egress_allowed_hosts": []}})
+    )
+
+    provider = _sql_spy_provider(runner=runner)
+    try:
+        [runtime] = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+        context = provider._context
+        assert context is not None
+        assert context.simulated_sites == (("app.taskly.test", "site"),)
+        assert context.browser_allowed_sites == ("app.taskly.test",)
+        assert context.needs_browser is True
+        assert runtime.metadata["browser"]["state"] == "started"
+
+        browser = context.browsers[0]
+        first_key = context.site_keys[0]
+        site_port = pr._split_host_port(runtime.endpoints["site"].address)[1]
+        # Proxy has app.taskly.test ONLY in routes (not live allowed sites), with first_key.
+        assert browser.proxy.allowed == ()
+        assert browser.proxy._routes == {"app.taskly.test": (site_port, first_key)}
+
+        # Neither agent env nor Chromium env/argv contains SITE_KEY.
+        agent_envs = [env for name, env in spawned_processes if name == "agent"]
+        site_envs = [env for name, env in spawned_processes if name == "site-server"]
+        assert agent_envs and all(BROWSER_CDP_URL_ENV in env for env in agent_envs)
+        assert all(
+            "SITE_KEY" not in env and first_key not in env.values()
+            for env in agent_envs
+        )
+        assert site_envs[-1]["SITE_KEY"] == first_key
+        assert launched_browsers
+        assert all(first_key not in b["env"].values() for b in launched_browsers)
+        assert all(first_key not in " ".join(b["argv"]) for b in launched_browsers)
+
+        # Reset rotates SITE_KEY and updates the existing KitBrowser's proxy routes to the new key.
+        asyncio.run(
+            provider.reset(runtime, work_directory=tmp_path, keep_processes=True)
+        )
+        second_key = context.site_keys[0]
+        assert second_key and second_key != first_key
+        assert context.browsers[0] is browser
+        assert browser.proxy._routes == {"app.taskly.test": (site_port, second_key)}
+        site_envs_after = [
+            env for name, env in spawned_processes if name == "site-server"
+        ]
+        agent_envs_after = [env for name, env in spawned_processes if name == "agent"]
+        assert site_envs_after[-1]["SITE_KEY"] == second_key
+        assert all(
+            second_key not in env.values() and "SITE_KEY" not in env
+            for env in agent_envs_after
+        )
+    finally:
+        asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_a_path_b_run_on_a_simulated_site_bundle_reaches_its_relay_beside_the_browser_and_counts_the_call(
+    tmp_path, monkeypatch
+) -> None:
+    """RL path B on a bundle with a simulated site: the agent gets the browser, the egress proxy and its world's
+    relay together; the relay is on loopback, so a client that honours NO_PROXY and one that sends everything
+    through the proxy both reach it; the call reaches the trainer labelled with the episode and is counted for the
+    receipt; and neither the trainer's key nor the site key reaches the agent."""
+    import urllib.request
+
+    from test_policy_relay import TRAINER_KEY, _Trainer
+
+    from fi.alk.harness import privilege
+    from fi.alk.harness.policy_relay import EPISODE_HEADER
+    from fi.alk.harness.privilege import IsolationMode
+
+    monkeypatch.setattr(kit_browser, "chromium_binary", lambda: "/opt/alk-chromium")
+    trainer = _Trainer()
+    real_read = pr._read_policy_endpoint
+
+    def read_then_point_at_the_stub(work_directory, secret_values, secret_purposes):
+        # The real check runs on the job's https endpoint under per-user isolation; only then is the relay pointed
+        # at the in-process trainer, which the check would refuse as loopback.
+        monkeypatch.setattr(privilege, "_mode", IsolationMode.PER_USER)
+        try:
+            found = real_read(work_directory, secret_values, secret_purposes)
+        finally:
+            monkeypatch.setattr(privilege, "_mode", IsolationMode.FIXED_USER)
+        assert found == ("https://trainer.example/v1", TRAINER_KEY)
+        return trainer.url, found[1]
+
+    monkeypatch.setattr(pr, "_read_policy_endpoint", read_then_point_at_the_stub)
+    spawned: list[tuple[str, dict[str, str]]] = []
+
+    def runner(argv, *, cwd, env, log_path, user=None, group=None, **_):
+        if argv[0] == "/opt/alk-chromium":
+            (Path(cwd) / "DevToolsActivePort").write_text("9333\n/devtools/browser/1\n")
+        else:
+            spawned.append((Path(cwd).name, dict(env)))
+        return FakeHandle()
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "processes": [
+                *body["processes"],
+                {
+                    "name": "site-server",
+                    "kind": "source",
+                    "working_directory": ".",
+                    "source_origin": "bundle",
+                    "run_command": ["python3", "-m", "fi.alk.harness.site_server"],
+                    "environment": {"PORT": "{{PORT_site-server}}", "SITE_KEY": "{{SITE_KEY}}"},
+                    "user": "svc-tools",
+                    "depends_on": ["postgres"],
+                },
+            ],
+            "capabilities": {
+                **body["capabilities"],
+                "site": {
+                    "protocol": "http",
+                    "service": "site-server",
+                    "container_port": 8080,
+                    "configuration_name": "SITE_URL",
+                },
+            },
+            "readiness": [],
+            "metadata": {
+                "simulated_sites": [
+                    {"host": "app.taskly.test", "name": "taskly", "capability": "site", "version": "1.0"}
+                ]
+            },
+        }
+    )
+    source, bundle_dir = _provision_dirs(tmp_path)
+    (bundle_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "taskly-browser",
+                "one_liner": "Uses Taskly in a browser.",
+                "modality": "chat",
+                "environment_needs": ["browser"],
+            }
+        )
+    )
+    (tmp_path / "job.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "egress_allowed_hosts": [],
+                    "policy_endpoint": {"base_url": "https://trainer.example/v1"},
+                }
+            }
+        )
+    )
+    provider = _sql_spy_provider(runner=runner)
+    provider._secret_values = {"OPENAI_API_KEY": "customer-key", "FI_POLICY_API_KEY": TRAINER_KEY}
+    provider._secret_purposes = {"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"}
+    provider._secrets_loaded = True
+    try:
+        [runtime] = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+        context = provider._context
+        assert context is not None and runtime.metadata["browser"]["state"] == "started"
+        relay = context.policy_relays[0]
+        [agent] = [env for name, env in spawned if name == "agent"]
+
+        # All three settings reach the agent together, the relay's applied last over the agent's own model settings.
+        assert BROWSER_CDP_URL_ENV in agent
+        assert agent["HTTP_PROXY"] == context.egress_proxies[0].url
+        assert agent["OPENAI_BASE_URL"] == agent["OPENAI_API_BASE"] == relay.url
+        assert agent["OPENAI_API_KEY"] == relay.environment()["OPENAI_API_KEY"] != "customer-key"
+        site_key = context.site_keys[0]
+        for _, env in spawned:
+            assert TRAINER_KEY not in json.dumps(env)
+        assert "SITE_KEY" not in agent and site_key not in agent.values()
+
+        # The relay is on loopback, which the run's NO_PROXY always names.
+        relay_host = relay.url.split("//", 1)[1].split(":", 1)[0]
+        assert relay_host == "127.0.0.1"
+        assert urllib.request.proxy_bypass_environment(relay_host, proxies={"no": agent["NO_PROXY"]})
+
+        call_file = pr.simulation_call_file(tmp_path, 0)
+        call_file.parent.mkdir(parents=True, exist_ok=True)
+        call_file.write_text("call-execution-7")
+        body = json.dumps({"model": "policy", "messages": [{"role": "user", "content": "add a task"}]}).encode()
+
+        def call(opener: urllib.request.OpenerDirector) -> dict:
+            request = urllib.request.Request(
+                relay.url.rstrip("/") + "/chat/completions",
+                data=body,
+                headers={
+                    "Authorization": f"Bearer {agent['OPENAI_API_KEY']}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with opener.open(request, timeout=5) as answer:
+                return json.loads(answer.read())
+
+        # A client that honours NO_PROXY goes straight to the relay...
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        assert call(direct)["choices"][0]["message"]["content"] == "hi"
+        # ...and one that sends everything through the run's proxy is let through to it as well.
+        proxied = urllib.request.build_opener(urllib.request.ProxyHandler({"http": agent["HTTP_PROXY"]}))
+        assert call(proxied)["choices"][0]["message"]["content"] == "hi"
+
+        assert [seen["headers"].get(EPISODE_HEADER) for seen in trainer.seen] == ["call-execution-7"] * 2
+        assert all(seen["headers"]["Authorization"] == f"Bearer {TRAINER_KEY}" for seen in trainer.seen)
+        assert provider.policy_calls("call-execution-7") == 2
+        assert provider.policy_calls("another-episode") == 0
+
+        # A reset that rotates the site key keeps the world's relay, so the next episode's calls are still counted.
+        asyncio.run(provider.reset(runtime, work_directory=tmp_path, keep_processes=True))
+        assert context.site_keys[0] != site_key
+        assert context.policy_relays[0] is relay
+    finally:
+        asyncio.run(provider.close(work_directory=tmp_path))
+        trainer.server.shutdown()
+    assert context.policy_relays == {}

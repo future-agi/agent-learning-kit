@@ -13,13 +13,16 @@ import re
 from enum import Enum
 from pathlib import Path
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contract import AgentContract, runtime_owns_tools
 from .source_tool_evidence import module_defines_top_level_function
 from .world_door import READ_METHODS
+
+if TYPE_CHECKING:
+    from .process_runtime import RuntimeEndpoint
 
 TOOL_CERTIFICATION_SCHEMA_VERSION = "futureagi.tool-certification.v1"
 
@@ -71,6 +74,36 @@ class ToolCertificationReport(BaseModel):
         }
         raw["fingerprint"] = _fingerprint(raw)
         return cls.model_validate(raw)
+
+    @property
+    def external_driver_blockers(self) -> tuple[ToolCertification, ...]:
+        """Tools that stop this bundle serving a driver outside the submitted agent's process.
+
+        An external RL trainer never runs the submitted agent, so a tool is only usable when
+        this layer can execute it: ``CERTIFIED`` with ``DISPOSABLE_WORLD``, meaning a compiled
+        handler exists in the bundle and its effects land in a world we own.
+
+        ``RUNTIME_ONLY`` is the blocker that matters. Those tools are declared but execute
+        inside the agent's own process or service, so a trainer calling one is acknowledged
+        while nothing in the world changes -- see ``ProvisionedWorld.call``, which answers
+        ``ok=True`` with ``execution="submitted_agent_runtime"``. Reward earned that way is
+        measuring a tool that did nothing. ``REJECTED`` blocks for the plainer reason that no
+        seam was found at all.
+        """
+        return tuple(
+            item
+            for item in self.tools
+            if item.availability is not ToolAvailability.CERTIFIED
+            or item.probe_mode is not ToolProbeMode.DISPOSABLE_WORLD
+        )
+
+    @property
+    def serves_external_driver(self) -> bool:
+        """Whether every declared tool can be driven without the submitted agent running.
+
+        A bundle with no tools is not serviceable: there is nothing for a trainer to do.
+        """
+        return bool(self.tools) and not self.external_driver_blockers
 
     @model_validator(mode="after")
     def _canonical(self) -> "ToolCertificationReport":
@@ -197,6 +230,16 @@ def _library_the_app_depends_on(source: Path, package: str, found: list[Path]) -
     return False
 
 
+def _http_seam(matches: list[Any]) -> bool:
+    """Whether a tool's one entrypoint is an HTTP route of the repository's own backend: the provider calls that route,
+    but the backend serves it, so the provider agent does not own the tool."""
+    return (
+        len(matches) == 1
+        and matches[0].mode == "service"
+        and bool((matches[0].endpoint or matches[0].service) and matches[0].method)
+    )
+
+
 def certify_tool_inventory(
     contract: AgentContract,
     bundle_dir: Path,
@@ -219,7 +262,7 @@ def certify_tool_inventory(
     results: list[ToolCertification] = []
     for tool in contract.tools:
         matches = entries.get(tool.name, [])
-        if external_provider:
+        if external_provider and not _http_seam(matches):
             results.append(
                 ToolCertification(
                     tool=tool.name,
@@ -400,6 +443,54 @@ def certify_tool_inventory(
 
 
 
+# The runtime capability a trainer's door calls for a `service` tool: the agent's own tools service.
+TOOLS_SERVICE = "tools_api"
+# The door (`chat_door`) has no MCP route yet, so a tool only an MCP Toolbox serves cannot be played through it. The one
+# place that rule lives: what a sandbox offers a trainer and what the audit script reports both read it here.
+_TOOLBOX_NOT_CALLED = "an MCP Toolbox serves it, and a trainer's door does not call a toolbox yet"
+
+
+def drivable_tools(
+    contract: AgentContract, certification: ToolCertificationReport, endpoints: Mapping[str, RuntimeEndpoint]
+) -> dict[str, str | None]:
+    """Each contract tool, mapped to None when a driver outside the agent can play it and otherwise to why not.
+
+    Drivable: a tool whose sealed handler runs in a world we own (`serves_external_driver`'s own rule), and a `service`
+    tool with a route of its own, which the door forwards to the runtime's tools service (`tools_api`). Everything else
+    runs inside the agent's own process or the provider's, or is served by an MCP Toolbox the door does not call yet:
+    playing it would be acknowledged with nothing changed in the world."""
+    from .live_proof import outside_the_agent, served_by_toolbox
+
+    rows = {row.tool: row for row in certification.tools}
+    blocked = {row.tool for row in certification.external_driver_blockers}
+    toolbox = served_by_toolbox(endpoints) & outside_the_agent(contract)
+    verdicts: dict[str, str | None] = {}
+    for name in sorted(contract.tool_names()):
+        row = rows.get(name)
+        entry = contract.entry_for(name)
+        route = str(entry.endpoint or "").strip("/") if entry is not None and entry.mode == "service" else ""
+        if row is None:
+            verdicts[name] = "the tool certification has no row for it"
+        elif name not in blocked:
+            verdicts[name] = None
+        elif row.availability is ToolAvailability.REJECTED:
+            verdicts[name] = row.reason
+        elif not route:
+            if name in toolbox:
+                verdicts[name] = _TOOLBOX_NOT_CALLED
+            elif entry is not None and entry.mode == "service":
+                verdicts[name] = f"{row.reason}; its entry names no route, so the door has nothing to call"
+            else:
+                verdicts[name] = f"{row.reason}; the agent's tools service does not serve it"
+        elif TOOLS_SERVICE not in endpoints:
+            verdicts[name] = f"{row.reason}; no tools service in the runtime serves it"
+        elif "{" in route:
+            verdicts[name] = f"its route /{route} takes a path parameter, which only a handler could fill"
+        else:
+            verdicts[name] = None
+    return verdicts
+
+
 def compare_declared_tables(
     report: ToolCertificationReport, contract: AgentContract, proofs: Mapping[str, Any]
 ) -> tuple[ToolCertificationReport, list[str]]:
@@ -447,4 +538,5 @@ __all__ = [
     "ToolProbeMode",
     "certify_tool_inventory",
     "compare_declared_tables",
+    "drivable_tools",
 ]

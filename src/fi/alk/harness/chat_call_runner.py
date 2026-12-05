@@ -37,7 +37,7 @@ from .privilege import IsolationMode, isolation_mode
 from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, Scenario, World
 from .kit_browser import browser_notices
 from .outbound import ArtifactKind, format_rfc3339_millis
-from .process_runtime import EnvironmentRuntime
+from .process_runtime import AgentProcess, EnvironmentRuntime
 from .run.conversation import ChatActors, TargetConversationEnded, Transcript, converse
 from .scenario import Scenario as ConversationScenario
 from .source_folder import contract_folder
@@ -122,6 +122,10 @@ async def _record_text_usage(
             "Hosted text call produced no simulator tokens for scenario %s",
             scenario_key,
         )
+
+
+# The same function under a public name, for the RL episode, which records its usage as a chat call does.
+record_text_usage = _record_text_usage
 
 
 DEFAULT_CHAT_TARGET_TIMEOUT_SECONDS = 300.0
@@ -275,8 +279,22 @@ def _scenario_document(bundle_dir: Path, key: str) -> dict[str, Any]:
             body = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(body, dict) and body.get("scenario_key") == key:
-            return body
+        if not isinstance(body, dict):
+            continue
+        if body.get("scenario_key") == key or body.get("task_id") == key:
+            doc = dict(body)
+            doc.setdefault("scenario_key", key)
+            if not str(doc.get("instruction") or "").strip():
+                slug = str(doc.get("slug") or path.parent.name)
+                sim_path = bundle_dir / "user_simulator" / "scenarios" / f"{slug}.json"
+                if sim_path.is_file():
+                    try:
+                        sim_doc = json.loads(sim_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        sim_doc = None
+                    if isinstance(sim_doc, dict) and sim_doc.get("instruction"):
+                        doc["instruction"] = str(sim_doc["instruction"])
+            return doc
     raise CallAborted(f"chat_scenario_document_unavailable: scenario_key={key!r}")
 
 
@@ -324,19 +342,33 @@ class _HostedToolStore:
         return self._store.add(collection, dict(record))
 
 
+class _HandlerToolStore(_HostedToolStore):
+    """The store as the agent's code in its handler child reaches it: every read and write as the agent's tools' own
+    role, under the world's row security. The harness's own reads (`_HostedToolStore.records`) see past it, so that
+    checks grade the whole world."""
+
+    def collections(self) -> list[str]:
+        return self._store.tables_as_world()
+
+    def records(self, collection: str) -> list[dict[str, Any]]:
+        return self._store.table_as_world(collection)
+
+
 def _entries(contract: Any) -> list[dict[str, Any]]:
     return [entry if isinstance(entry, dict) else entry.model_dump() for entry in (contract.tool_entrypoints or [])]
 
 
 def service_actions(contract: Any) -> set[str]:
     """The agent's tools its own tools service runs, as world actions: a service entry's route, `/` read as `.`.
-    A route with a path parameter is left to the world's handler."""
+    A route with a path parameter is left to the world's handler, and so is a fronted method the builder's factory
+    builds: what it sends the route (a session id its entrypoint opened) is the agent's, never the caller's."""
     return {
         world_action(route)
         for entry in _entries(contract)
         if entry.get("mode") == "service"
         and (route := str(entry.get("endpoint") or "").strip("/"))
         and "{" not in route
+        and not str(entry.get("factory") or "").strip()
     }
 
 
@@ -380,6 +412,10 @@ class _ServiceTools:
         return ran
 
 
+class HandlerFailed(RuntimeError):
+    """A world's handler raised something other than a refusal: the world falling over, never its answer."""
+
+
 def chat_door(
     world: Any,
     mirror_dsn: str | None,
@@ -410,9 +446,14 @@ def chat_door(
     def handle(call: Any) -> tuple[bool, Any, str] | None:
         made = len(getattr(world, "calls", []))
         result = world.handle_tool_call({"name": call.name, "arguments": call.arguments})
+        recorded = getattr(world, "calls", [])[made:]
         if call.actor != AGENT and hasattr(world, "calls"):
             # An actor's action is in the action log, never in the agent's own calls that grading reads.
             del world.calls[made:]
+        if recorded and recorded[-1].ok is False and recorded[-1].refused is False:
+            # The handler raised something other than a refusal: the world fell over (`GeneratedWorld._call`), which
+            # the door answers as its own failure, never as the world saying no. Its text stays on the world's call.
+            raise HandlerFailed(recorded[-1].error or "")
         if result is None:
             return None
         return bool(getattr(result, "success", True)), getattr(result, "result", None), str(result.content)
@@ -593,8 +634,10 @@ def tool_world(
         # read as the harness, as with one fixed user, so checks grade the same rows.
         return ChildWorld(
             store=_HostedToolStore(attached),
+            handler_store=_HandlerToolStore(attached),
             channel=handler_channel,
             tools=tools,
+            handlers=handler_sources(bundle_dir, contract),
             refusal_signature=contract.refusal_signature,
         )
     world = GeneratedWorld(store=_HostedToolStore(attached))
@@ -633,9 +676,13 @@ def handler_child_at(
     source_directory: Path | None,
     work_directory: Path,
     runtime: EnvironmentRuntime,
+    agent: AgentProcess | None = None,
 ) -> HandlerChild | None:
-    """`handler_child_for` from its parts, for a caller that runs no conversation context."""
-    if isolation_mode() is not IsolationMode.PER_USER:
+    """`handler_child_for` from its parts, for a caller that runs no conversation context. With `agent`, how the world's
+    agent process was started, there is a child under either isolation mode, run as that process ran (an RL episode:
+    nothing of the agent's runs in its own process there)."""
+    per_user = isolation_mode() is IsolationMode.PER_USER
+    if not per_user and agent is None:
         return None
     if runtime.metadata.get("observation_mode") == "native":
         return None
@@ -647,7 +694,7 @@ def handler_child_at(
         or not contract_path.is_file()
     ):
         return None
-    if endpoint.tool_address is None:
+    if per_user and endpoint.tool_address is None:
         # The world's own role is what the agent's code may use; without one (an authoring lane)
         # there is no safe address to hand it, so the conversation does not start.
         raise CallAborted(
@@ -658,22 +705,23 @@ def handler_child_at(
         contract_path.read_text(encoding="utf-8")
     )
     return start_handler_child(
-        handlers=handler_sources(bundle_dir, contract),
-        tools=[tool.model_dump(mode="json") for tool in contract.tools],
-        refusal_signature=contract.refusal_signature,
-        dsn=endpoint.tool_address,
         source=source_directory,
         work_directory=work_directory,
         world_index=runtime.world_index,
         subfolder=contract_folder(contract),
+        agent=agent,
     )
 
 
 def _tools(contract: AgentContract) -> list[dict[str, Any]]:
+    """Each tool as it is published, saying only what the contract knows: an argument is required when the contract
+    records it so, and typed only when its type is a plain one. An episode refuses whatever this schema refuses
+    (`Episode.step`), so it must never refuse what the agent's own tool would take."""
     values: list[dict[str, Any]] = []
     for spec in contract.tools:
+        required = [argument for argument in spec.arg_required if argument in spec.args]
         properties = {
-            argument: {"type": _json_type(spec.arg_types.get(argument, "string"))}
+            argument: _json_type(spec.arg_types.get(argument), optional=argument not in required)
             for argument in spec.args
         }
         values.append(
@@ -683,24 +731,37 @@ def _tools(contract: AgentContract) -> list[dict[str, Any]]:
                 "parameters": {
                     "type": "object",
                     "properties": properties,
-                    "required": list(spec.args),
+                    "required": required,
                 },
             }
         )
     return values
 
 
-def _json_type(declared: str) -> str:
-    normalized = str(declared or "").lower()
-    if any(mark in normalized for mark in ("int", "float", "number")):
-        return "number"
-    if "bool" in normalized:
-        return "boolean"
-    if any(mark in normalized for mark in ("list", "array", "sequence")):
-        return "array"
-    if any(mark in normalized for mark in ("dict", "map", "object")):
-        return "object"
-    return "string"
+# The JSON types a plain annotation takes from a call. A number or a flag also takes the string a tool's schema coerces
+# ("5"); a parameterized, union, custom or unknown annotation constrains nothing.
+_JSON_TYPES = {
+    "str": ["string"],
+    "string": ["string"],
+    "int": ["integer", "string"],
+    "integer": ["integer", "string"],
+    "float": ["number", "string"],
+    "number": ["number", "string"],
+    "bool": ["boolean", "string"],
+    "boolean": ["boolean", "string"],
+    "list": ["array"],
+    "array": ["array"],
+    "dict": ["object"],
+    "object": ["object"],
+}
+
+
+def _json_type(declared: str | None, *, optional: bool) -> dict[str, Any]:
+    types = _JSON_TYPES.get(str(declared or "").strip().lower())
+    if types is None:
+        return {}
+    types = [*types, "null"] if optional else types
+    return {"type": types[0] if len(types) == 1 else types}
 
 
 def _tool_call(call: dict[str, Any], index: int) -> tuple[str, dict[str, Any], str]:
@@ -1078,13 +1139,20 @@ class HostedChatCallRunner:
     """Drive a repository chat ingress inside its leased world."""
 
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
-        from .call_runner import TrialRecords, sealed_seed
+        from .call_runner import TrialRecords, is_site_bundle, sealed_seed
 
         self._adapter = adapter
         self._context = context
         # The last conversation's calls the harness ran at the world (``HostedChatTarget``).
         self.received: list[Call] = []
-        self._records = TrialRecords(sealed_seed(context.work_directory))
+        self._is_site = is_site_bundle(
+            context.bundle_dir, metadata=getattr(context.job, "metadata", None)
+        )
+        self._records = TrialRecords(
+            sealed_seed(context.work_directory),
+            require_sealed_seed=self._is_site,
+        )
+        self._reset_ms: dict[int, int] = {}
         contract_path = context.bundle_dir / "contract.json"
         if not contract_path.is_file():
             self._contract: AgentContract | None = None
@@ -1092,6 +1160,16 @@ class HostedChatCallRunner:
             self._contract = AgentContract.model_validate_json(
                 contract_path.read_text(encoding="utf-8")
             )
+
+    async def before_setup(
+        self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+    ) -> dict[str, Any] | None:
+        """Read the trial's start on its reset world, before the scenario's setup writes."""
+        from .call_runner import record_before_setup
+
+        return await record_before_setup(
+            self._records, self._reset_ms, runtime, reset_ms=reset_ms
+        )
 
     def started_before_setup(self, runtime: EnvironmentRuntime, state: dict[str, Any]) -> None:
         """Whether the trial started from the seed, as the process that ran its setup read it first."""
@@ -1165,14 +1243,19 @@ class HostedChatCallRunner:
         from .actor_dispatch import DoorActs, action_descriptions, build_dispatcher
         from .actor_meter import ActorMeter
         from .actors import acting_fields, load_actors
-        from .call_runner import actor_limits
+        from .call_runner import actor_limits, is_site_bundle
 
         listing = load_actors(self._context.bundle_dir)
         world_db = runtime.endpoints.get("world_db")
         service = runtime.endpoints.get("tools_api")
-        # The tool proxy and the in-process door log the agent's and its limited workers' calls in the world's table:
-        # read it whenever the trial is proxied or has limited workers, cast or not.
+        # The tool proxy, in-process door, and simulated-site server all log the agent's calls in
+        # the world's `_alk_tool_trace` table: mirror and read it whenever any of them is present.
         proxied = runtime.endpoints.get("tool_proxy") is not None or runtime.endpoints.get("world_door") is not None
+        site_world = self._is_site or is_site_bundle(
+            self._context.bundle_dir, runtime, getattr(self._context.job, "metadata", None)
+        )
+        if site_world:
+            self._records.enable_sealed_seed_requirement()
         limited_workers = (Path(self._context.bundle_dir) / "generated" / "tool-proxy" / "permissions.json").is_file()
         # The scenario's faults are a rule of its graded trials; a readiness probe checks the tools' binding without them.
         from .call_runner import _bundle_contract
@@ -1186,7 +1269,7 @@ class HostedChatCallRunner:
         door = chat_door(
             target_world,
             world_db.address
-            if (listing.actors or proxied or limited_workers) and world_db is not None and world_db.protocol == "postgres"
+            if (listing.actors or proxied or site_world or limited_workers) and world_db is not None and world_db.protocol == "postgres"
             else None,
             {
                 one.id: {"permitted_actions": list(one.permitted_actions), "on_behalf_of": one.on_behalf_of}
@@ -1207,9 +1290,10 @@ class HostedChatCallRunner:
         trial = f"{job_id}:{scenario.scenario_key}"
         trial_started = time.time()
         records_dsn = world_db.address if world_db is not None and world_db.protocol == "postgres" else None
-        # The door sees the agent's tools when it runs them itself (tools the agent asks for over its interface), or
-        # when a tool proxy or the in-process door stands in front of the agent's own.
-        door_sees_tools = proxied or bool(interface is not None and getattr(interface, "include_tools", False))
+        # The door sees the agent's tools when it runs them itself (tools the agent asks for over its interface),
+        # when a tool proxy or the in-process door stands in front of the agent's own, or on a simulated site
+        # where the site server executes and logs every page action against the world database.
+        door_sees_tools = proxied or site_world or bool(interface is not None and getattr(interface, "include_tools", False))
         dispatcher = build_dispatcher(
             # What actors watch (an on_tool trigger) includes the agent's calls through its tool proxy.
             document, self._context.bundle_dir, act=acts, read_log=lambda: _trial_log(door, trial_started),
@@ -1422,6 +1506,13 @@ class HostedChatCallRunner:
             from .call_runner import upload_end_state, worker_channels_held
 
             sealed = await asyncio.to_thread(self._records.end, id(runtime), records_dsn)
+            reset_ms = self._reset_ms.pop(id(runtime), None)
+            if (
+                reset_ms is not None
+                and isinstance(sealed.get("start"), dict)
+                and "reset_ms" not in sealed["start"]
+            ):
+                sealed["start"] = {**sealed["start"], "reset_ms": reset_ms}
             kept = await upload_end_state(self._adapter, scenario.scenario_key, sealed, _trial_log(door, trial_started))
             # `door` says a door stood for these counts, so a reader never takes a record from before it for one.
             world_record = {
@@ -1458,12 +1549,20 @@ class HostedChatCallRunner:
                 world_record["unenforced_deadlines"] = unenforced
 
         # The world applied one of the agent's writes twice after its answer was lost: the scenario fails.
-        trial_log = _readable_trial_log(door, trial_started, proxied=proxied) if door is not None else []
+        trial_log = (
+            _readable_trial_log(door, trial_started, proxied=(proxied or site_world))
+            if door is not None
+            else []
+        )
         transcript.calls[:] = one_call_per_lost_answer(transcript.calls, trial_log)
         duplicates = duplicate_commits(trial_log or [], getattr(scenario, "solution", None) or ())
         if duplicates:
             world_record = {**(world_record or {}), "duplicates": duplicates}
-        if door_sees_tools and sealed_without_door(runtime.endpoints, transcript.calls, trial_log):
+        if (
+            door_sees_tools
+            and not site_world
+            and sealed_without_door(runtime.endpoints, transcript.calls, trial_log)
+        ):
             # Sealed with no world door, the agent ran the tools it was offered itself: its calls are in its own trace
             # and none reached the world here, so what it changed is unknown, never "no change". The workers the
             # harness stopped, and those it could not, are still said.
@@ -1564,7 +1663,11 @@ class HostedChatCallRunner:
             duplicates=tuple(duplicates),
             unmeasured=unmeasured_reasons(transcript.notices or ()),
             world_failures=world_failure_reasons(transcript.notices or ()),
-            missing_evidence=missing_evidence(transcript.notices or (), world_record),
+            missing_evidence=missing_evidence(
+                transcript.notices or (),
+                world_record,
+                require_reset_record=site_world,
+            ),
             actor_briefs={
                 **{str(one["id"]): str(one.get("brief") or "") for one in chat_actors if one.get("brief")},
                 **(dispatcher.briefs if dispatcher is not None else {}),
