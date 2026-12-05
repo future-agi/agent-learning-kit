@@ -2361,6 +2361,28 @@ def test_the_modality_can_be_corrected_when_the_source_reads_the_other_way(tmp_p
     assert load(tmp_path).modality == "voice"
 
 
+def test_a_build_started_from_the_agents_reading_keeps_its_modality(tmp_path):
+    from fi.alk.harness.amend import set_modality
+    from fi.alk.harness.seed_contract import SEED_INSTALLED
+
+    contract = _written_contract(tmp_path)
+    contract.modality = "chat"
+    (tmp_path / SEED_INSTALLED).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / SEED_INSTALLED).write_bytes(b"")
+
+    done, said = set_modality(
+        contract, tmp_path, modality="voice", why="deployed on Vapi, customers phone in"
+    )
+
+    assert not done and "Read the agent again" in said
+    assert contract.modality == "chat"
+    assert load(tmp_path).modality == "chat"
+    assert not any("modality" in one for one in load(tmp_path).amendments)
+
+    same, said = set_modality(contract, tmp_path, modality="chat", why="it is a chat agent")
+    assert not same and "already says chat" in said
+
+
 def test_a_rule_the_agent_does_not_have_can_be_taken_away(tmp_path):
     """A rule nobody has is worse than a missing one: the agent is told to obey it and the
     judge fails it for not doing something it was never supposed to do."""

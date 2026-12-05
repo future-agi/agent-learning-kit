@@ -4,6 +4,9 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- `set_modality` now refuses in a build that started from the agent's reading (the seeded contract), so the
+  build cannot switch between voice and chat after the platform read the agent. Read the agent again to change
+  its type. Asking for the type the contract already has still says so.
 - RL training sessions: each published tool's listing carries its arguments' schema (types,
   descriptions, which are required, and the fields of an object argument); a call with a missing or
   wrongly typed argument is refused with the reason, and nothing runs; the terminal result says how
