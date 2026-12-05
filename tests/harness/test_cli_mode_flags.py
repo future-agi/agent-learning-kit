@@ -128,3 +128,13 @@ def _rebinding(build, run):
         sub.choices["author"].set_defaults(run=run)
         return parser
     return rebuilt
+
+
+@pytest.mark.parametrize("argv", [["run", "--name", "x"], ["simulate", "--name", "x"], ["author", "--path", ".", "--out", "o"]])
+def test_on_platform_outside_auto_fails_clearly(argv, monkeypatch, capsys):
+    monkeypatch.setenv("FI_API_KEY", "test-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
+    with pytest.raises(SystemExit) as error:
+        cli.main([*argv, "--on", "platform"])
+    assert error.value.code == 2
+    assert "`--on platform` is only supported by `harness auto`" in capsys.readouterr().err

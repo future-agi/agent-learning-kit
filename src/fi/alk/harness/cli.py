@@ -2128,6 +2128,9 @@ def main(argv: list[str] | None = None) -> int:
 
     execution = getattr(args, "on", None)
     telemetry = getattr(args, "telemetry", None)
+    submits = args.run is _auto and not getattr(args, "authoring_only", False)
+    if execution == "platform" and not submits:
+        parser.error("`--on platform` is only supported by `harness auto`")
     if getattr(args, "local_only", False):
         if execution == "platform" or telemetry not in (None, "off"):
             parser.error("--local-only conflicts with --on platform or --telemetry other than off")
@@ -2141,7 +2144,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if message := _mode.notice(mode):
         print(message, file=sys.stderr)
-    if mode.execution is _mode.Execution.PLATFORM and args.run is _auto and not getattr(args, "authoring_only", False):
+    if mode.execution is _mode.Execution.PLATFORM and submits:
         from .submit import submit
 
         if mode.telemetry is _mode.Telemetry.OFF:
