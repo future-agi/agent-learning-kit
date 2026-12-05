@@ -39,8 +39,8 @@ TELEMETRY_OFF_VALUE = "off"
 # --- sync mode (Phase 14, W&B `WANDB_MODE` analogue) -------------------------
 # Reconciles the user's "keys present -> dashboard" (W&B-online) intent with the
 # P8 doctrine that emission must NOT auto-sync in release/CI flows. ``auto``
-# (default) emits when keys resolve; ``local`` queues locally + explicit
-# ``runs sync`` only. The kill switch overrides both. The test/gate harness
+# (opt-in) emits when keys resolve; ``local`` (the default) queues locally +
+# explicit ``runs sync`` only. The kill switch overrides both. The test/gate harness
 # pins ``local`` so no internal flow makes a surprise network call.
 SYNC_MODE_ENV = "AGENT_LEARNING_SYNC"
 SYNC_MODE_AUTO = "auto"
@@ -107,8 +107,10 @@ SYNC_STATES = ("local", "metadata", "metadata+content", "queued", "off")
 
 def sync_mode() -> str:
     """The W&B-style telemetry mode (Phase 14). ``off`` when the kill switch is
-    set (it binds everything, P8-D6); otherwise ``AGENT_LEARNING_SYNC`` —
-    ``auto`` (default: emit when keys resolve) or ``local`` (queue only)."""
+    set (it binds everything, P8-D6); otherwise ``auto`` (emit when keys
+    resolve) only after an opt-in (``--telemetry auto``, ``ALK_TELEMETRY=auto``
+    or ``AGENT_LEARNING_SYNC=auto``), and ``local`` (ledger only; sync is an
+    explicit ``agent-learn runs sync``) by default (TH-11282)."""
 
     from fi.alk import _mode
 

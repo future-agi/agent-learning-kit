@@ -6,7 +6,8 @@ from fi.alk._mode import Execution, ModeError, Telemetry, resolve
 def test_defaults():
     mode = resolve(environ={})
     assert mode.execution is Execution.LOCAL
-    assert mode.telemetry is Telemetry.AUTO
+    # Reporting is opt-in: by default nothing about a run leaves the machine.
+    assert mode.telemetry is Telemetry.OFFLINE
     assert mode.decided_by == {"execution": "default", "telemetry": "default"}
 
 
@@ -27,7 +28,9 @@ def test_legacy_off_switch_forces_off():
 @pytest.mark.parametrize("value", ["off", "0"])
 def test_harness_observability_only_controls_tracing(value):
     # The platform sets it off in every hosted sandbox; it must not switch off the mark hook or reporting.
-    assert resolve(environ={"HARNESS_OBSERVABILITY": value}).telemetry is Telemetry.AUTO
+    assert resolve(environ={"HARNESS_OBSERVABILITY": value}) == resolve(environ={})
+    hosted = {"ALK_HOSTED_EXECUTION": "1"}
+    assert resolve(environ={**hosted, "HARNESS_OBSERVABILITY": value}).telemetry is Telemetry.AUTO
 
 
 def test_sync_local_maps_to_offline():
@@ -83,3 +86,19 @@ def test_a_blank_env_value_is_unset(blank):
     mode = resolve(environ={"ALK_TELEMETRY": blank, "AGENT_LEARNING_TELEMETRY": "off"})
     assert mode.telemetry is Telemetry.OFF
     assert mode.decided_by["telemetry"] == "AGENT_LEARNING_TELEMETRY"
+
+
+def test_opting_in_reports_and_can_be_the_standing_default():
+    assert resolve(telemetry="auto", environ={}).telemetry is Telemetry.AUTO
+    # `export ALK_TELEMETRY=auto` in a shell profile switches the default to opt-out.
+    assert resolve(environ={"ALK_TELEMETRY": "auto"}).telemetry is Telemetry.AUTO
+    assert resolve(telemetry="off", environ={"ALK_TELEMETRY": "auto"}).telemetry is Telemetry.OFF
+    # The legacy explicit opt-in still opts in.
+    legacy = resolve(environ={"AGENT_LEARNING_SYNC": "auto"})
+    assert (legacy.telemetry, legacy.decided_by["telemetry"]) == (Telemetry.AUTO, "AGENT_LEARNING_SYNC")
+
+
+def test_a_hosted_worker_reports_by_default():
+    mode = resolve(environ={"ALK_HOSTED_EXECUTION": "1"})
+    assert (mode.execution, mode.telemetry) == (Execution.PLATFORM, Telemetry.AUTO)
+    assert resolve(environ={"ALK_HOSTED_EXECUTION": "1", "AGENT_LEARNING_TELEMETRY": "off"}).telemetry is Telemetry.OFF

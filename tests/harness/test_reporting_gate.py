@@ -19,18 +19,37 @@ def shell_keys(monkeypatch):
     monkeypatch.setenv("FI_BASE_URL", "http://localhost:9")
 
 
-def test_repo_env_keys_do_not_enable_reporting(tmp_path):
+def test_repo_env_keys_do_not_enable_reporting(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")  # even opted in
     (tmp_path / ".env").write_text("FI_API_KEY=test-key\nFI_SECRET_KEY=test-secret\n")
     cli._load_connection_env(tmp_path)
     assert bool(os.environ.get("FI_API_KEY"))
     assert "FI_API_KEY" in os.environ["ALK_REPOSITORY_ENV_NAMES"]
     assert "came only from the agent's .env" in platform.configured()
     assert observability.enabled() is False
-    assert _contract.sync_mode() == "auto"
+    assert _contract.sync_mode() == "auto"  # but _run's keys_present check keeps it local
+
+
+def test_keyed_default_sends_nothing(monkeypatch):
+    # Opt-in: keys in the shell are not consent to send runs.
+    shell_keys(monkeypatch)
+    assert "opt-in" in platform.configured()
+    assert observability.enabled() is False
+    assert _contract.sync_mode() == "local"
+    assert _contract.kill_switch_on() is False
+    assert platform_evals.configured() is False
+
+
+def test_platform_execution_is_the_opt_in(monkeypatch):
+    shell_keys(monkeypatch)
+    monkeypatch.setenv("ALK_EXECUTION", "platform")
+    assert _mode.current().telemetry is _mode.Telemetry.AUTO
+    assert platform_evals.configured() is True
 
 
 def test_shell_keys_enable_reporting_in_auto(monkeypatch):
     shell_keys(monkeypatch)
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
     assert platform.configured() == ""
     assert observability.enabled() is True
 
@@ -53,11 +72,13 @@ def test_offline_keeps_ledger_local(monkeypatch):
 
 def test_platform_evals_never_local(monkeypatch):
     shell_keys(monkeypatch)
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
     assert platform_evals.configured() is False
 
 
 def test_platform_evals_require_reporting(monkeypatch):
     shell_keys(monkeypatch)
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
     monkeypatch.setenv("ALK_EXECUTION", "platform")
     assert platform_evals.configured() is True
     monkeypatch.setenv("ALK_TELEMETRY", "off")
@@ -72,7 +93,9 @@ def test_repo_loader_does_not_mark_shell_keys(tmp_path, monkeypatch):
     assert not os.environ.get("ALK_REPOSITORY_ENV_NAMES")
 
 
-def test_missing_keys_preserve_auto_sync_mode():
+def test_sync_mode_is_auto_only_when_opted_in(monkeypatch):
+    assert _contract.sync_mode() == "local"
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
     assert _contract.sync_mode() == "auto"
 
 

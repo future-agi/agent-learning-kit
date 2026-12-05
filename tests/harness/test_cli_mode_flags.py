@@ -71,11 +71,15 @@ def test_mode_flags_available(stage, required):
     assert args.telemetry == "off"
 
 
-def test_notice_printed_once_on_keyed_auto(monkeypatch, capsys):
+@pytest.mark.parametrize("opt_in", [["--telemetry", "auto"], "env"])
+def test_notice_printed_once_on_keyed_auto(monkeypatch, capsys, opt_in):
     monkeypatch.setenv("FI_API_KEY", "test-key")
     monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
     monkeypatch.setenv("HARNESS_PLATFORM_URL", "https://user:password@report.example/path?token=private")
-    assert cli.main(["run", "--name", "x"]) == 0
+    if opt_in == "env":
+        monkeypatch.setenv("ALK_TELEMETRY", "auto")
+        opt_in = []
+    assert cli.main(["run", "--name", "x", *opt_in]) == 0
     assert capsys.readouterr().err.splitlines() == [
         "Reporting to report.example · use --local-only to stop"
     ]
@@ -138,3 +142,18 @@ def test_on_platform_outside_auto_fails_clearly(argv, monkeypatch, capsys):
         cli.main([*argv, "--on", "platform"])
     assert error.value.code == 2
     assert "`--on platform` is only supported by `harness auto`" in capsys.readouterr().err
+
+
+def test_keyed_default_says_the_run_stays_local_and_how_to_opt_in(monkeypatch, capsys):
+    monkeypatch.setenv("FI_API_KEY", "test-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
+    assert cli.main(["run", "--name", "x"]) == 0
+    assert capsys.readouterr().err.splitlines() == [
+        "This run stays local · use --telemetry auto to report it to Future AGI"
+    ]
+    assert os.environ["ALK_TELEMETRY"] == "offline"
+
+
+def test_unkeyed_default_prints_nothing(capsys):
+    assert cli.main(["run", "--name", "x"]) == 0
+    assert capsys.readouterr().err == ""

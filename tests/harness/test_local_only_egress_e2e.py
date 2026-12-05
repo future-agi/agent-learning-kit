@@ -85,9 +85,17 @@ def test_local_only_egress_with_keys_in_shell_and_repo_env(tmp_path):
         assert not (artifacts / 'ledger' / 'runs.jsonl').exists()
 
 
+def test_keyed_default_sends_nothing_and_keeps_the_ledger(tmp_path):
+    # Reporting is opt-in: shell keys alone send nothing.
+    with Sink() as sink:
+        artifacts = run_cli(tmp_path, sink, [])
+        assert sink.requests() == []
+        assert len((artifacts / 'ledger' / 'runs.jsonl').read_text().splitlines()) == 1
+
+
 def test_auto_with_shell_keys_reports(tmp_path):
     with Sink() as sink:
-        run_cli(tmp_path, sink, [])
+        run_cli(tmp_path, sink, ['--telemetry', 'auto'])
         requests = sink.requests()
         assert any(r['method'] == 'POST' and r['path'].startswith('/simulate/api/alk-simulate/') for r in requests)
         assert any(r['method'] == 'PATCH' and r['path'].endswith('/result/') for r in requests)
@@ -103,13 +111,13 @@ def test_telemetry_offline_writes_ledger_no_egress(tmp_path):
 
 
 def test_run_auto_reports_and_local_only_does_not(tmp_path):
-    for name, flags in [('auto', []), ('local', ['--local-only'])]:
+    for name, flags in [('auto', ['--telemetry', 'auto']), ('default', []), ('local', ['--local-only'])]:
         folder = tmp_path / name
         folder.mkdir()
         with Sink() as sink:
             run_cli(folder, sink, flags, command='run')
             requests = sink.requests()
-            if name == 'local':
+            if name != 'auto':
                 assert requests == []
             else:
                 assert any(r['method'] == 'POST' and r['path'].startswith('/simulate/api/alk-simulate/') for r in requests)

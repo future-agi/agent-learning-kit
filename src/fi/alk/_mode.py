@@ -1,4 +1,11 @@
-"""Resolve execution and reporting policy for ALK and its child processes."""
+"""Resolve execution and reporting policy for ALK and its child processes.
+
+Reporting is opt-in. With no choice made, telemetry is ``offline``: runs are kept in the local
+ledger and nothing about them is sent, even with Future AGI keys in the shell. ``--telemetry auto``
+(or ``ALK_TELEMETRY=auto``, which a shell profile can make the standing default) reports when keys
+resolve; ``--local-only`` then opts a single run out. Platform execution (``--on platform``, or
+a hosted sandbox worker) is recorded on the platform, so it reports by default.
+"""
 
 from __future__ import annotations
 
@@ -64,13 +71,18 @@ def resolve(
                 if source.get(legacy, "").strip().lower() in {"off", "0", "false"}:
                     value, origin = "off", legacy
                     break
-            if value is None and source.get("AGENT_LEARNING_SYNC", "").strip().lower() == "local":
-                value, origin = "offline", "AGENT_LEARNING_SYNC"
+            sync = source.get("AGENT_LEARNING_SYNC", "").strip().lower()
+            if value is None and sync in {"local", "auto"}:
+                value, origin = ("offline" if sync == "local" else "auto"), "AGENT_LEARNING_SYNC"
         if value is None and name == "execution" and source.get("ALK_HOSTED_EXECUTION", "").strip() == "1":
             # A hosted sandbox worker runs on the platform; the sandbox server sets only this name.
             value, origin = "platform", "ALK_HOSTED_EXECUTION"
+        if value is None and name == "telemetry" and values["execution"] is Execution.PLATFORM:
+            # A platform run is recorded on the platform: choosing it is the opt-in.
+            value, origin = "auto", decided_by["execution"]
         if value is None:
-            value = "local" if name == "execution" else "auto"
+            # Opt-in: by default nothing about a run is sent, keys or not.
+            value = "local" if name == "execution" else "offline"
             origin = "default"
         try:
             values[name] = kind(value.strip().lower())
@@ -111,6 +123,8 @@ def reporting_blocked(environ: Mapping[str, str] | None = None) -> str:
         origin = mode.decided_by["telemetry"]
         return f"telemetry off ({origin}=off), so this run stays local"
     if mode.telemetry is Telemetry.OFFLINE:
+        if mode.decided_by["telemetry"] == "default":
+            return "reporting is opt-in, so this run stays local; use --telemetry auto to report it"
         return "telemetry offline, so this run is kept locally; upload later with agent-learn runs sync"
     if not keys_present(source):
         if keys_present({**source, "ALK_REPOSITORY_ENV_NAMES": ""}):
@@ -132,6 +146,9 @@ def notice(mode: Mode, environ: Mapping[str, str] | None = None) -> str:
     from urllib.parse import urlsplit
 
     source = dict(os.environ if environ is None else environ)
+    if mode.decided_by["telemetry"] == "default":
+        # The opt-in default: say so once on a keyed machine, where reporting was possible.
+        return "This run stays local · use --telemetry auto to report it to Future AGI" if keys_present(source) else ""
     source.update(ALK_EXECUTION=mode.execution.value, ALK_TELEMETRY=mode.telemetry.value)
     if mode.telemetry is not Telemetry.AUTO or reporting_blocked(source):
         return ""
