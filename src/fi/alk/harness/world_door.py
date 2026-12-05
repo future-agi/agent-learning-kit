@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
 from typing import Any, Protocol
 from urllib import error, request
 
@@ -1589,19 +1590,139 @@ class HandlerExecutor:
         )
 
 
-class Routed:
-    """Record changes to the record executor, everything else to the world's own executor. Only an actor's call can
-    be a record change; the agent's calls always take the route they came by."""
+SURFACE_ACTIONS = frozenset(
+    {
+        "browser.inject_perturbation",
+        "browser.post_toast",
+        "desktop.write_file",
+    }
+)
 
-    def __init__(self, tools: Executor, records: Executor | None = None) -> None:
-        self.tools = tools
-        self.records = records
+
+def surface_action(action: str) -> bool:
+    """Whether ``action`` targets a live browser/desktop surface through ``SurfaceExecutor``."""
+    return str(action or "") in SURFACE_ACTIONS
+
+
+class SurfaceExecutor:
+    """Executes actor-permitted surface mutations (browser perturbations / toasts and desktop file drops)."""
+
+    def __init__(
+        self,
+        *,
+        browser: Any = None,
+        desktop: Any = None,
+        world: Any = None,
+    ) -> None:
+        self.browser = browser
+        self.desktop = desktop
+        self.world = world
+
+    def _resolve_browser(self) -> Any:
+        return (
+            self.browser
+            or (getattr(self.desktop, "browser", None) if self.desktop is not None else None)
+            or (getattr(self.world, "browser_session", None) if self.world is not None else None)
+        )
 
     def run(self, call: ToolCall) -> Executed:
-        if call.form == "record" and call.actor != AGENT:
-            if self.records is None:
-                return Executed(400, None, error="this world takes no record changes")
-            return self.records.run(call)
+        arguments = call.arguments if isinstance(call.arguments, dict) else {}
+        if call.action == "browser.inject_perturbation":
+            browser = self._resolve_browser()
+            if browser is None:
+                return Executed(400, None, error="no browser session attached to this world")
+            kind = str(arguments.get("kind") or arguments.get("perturbation") or "").strip()
+            if not kind:
+                return Executed(400, None, error="browser.inject_perturbation requires 'kind'")
+            kwargs = {
+                k: v
+                for k, v in arguments.items()
+                if k not in ("kind", "perturbation", "actor_id")
+            }
+            try:
+                result = browser.inject_perturbation(kind, **kwargs)
+            except ValueError as exc:
+                return Executed(400, None, error=str(exc))
+            return Executed(200, result)
+
+        if call.action == "browser.post_toast":
+            browser = self._resolve_browser()
+            if browser is None:
+                return Executed(400, None, error="no browser session attached to this world")
+            message = str(arguments.get("message") or arguments.get("text") or "").strip()
+            if not message:
+                return Executed(400, None, error="browser.post_toast requires 'message'")
+            title = str(arguments.get("title") or "Notice")
+            browser.evaluate(
+                f"(() => {{ "
+                f"const t = document.createElement('div'); "
+                f"t.setAttribute('role', 'status'); "
+                f"t.setAttribute('data-alk-toast', 'true'); "
+                f"t.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:2147483646;"
+                f"background:#0f172a;color:#f8fafc;padding:12px 16px;border-radius:8px;"
+                f"box-shadow:0 10px 25px rgba(0,0,0,0.3);font-family:system-ui,sans-serif;max-width:360px;'; "
+                f"const b = document.createElement('strong'); b.textContent = {json.dumps(title)} + ': '; "
+                f"const s = document.createElement('span'); s.textContent = {json.dumps(message)}; "
+                f"t.append(b, s); "
+                f"const host = document.body || document.documentElement; if (host) host.append(t); "
+                f"}})()",
+                internal=True,
+            )
+            return Executed(200, {"posted": True, "title": title, "message": message})
+
+        if call.action == "desktop.write_file":
+            rel_path = str(arguments.get("path") or arguments.get("filename") or "").strip()
+            if not rel_path or rel_path == ".Xauthority" or rel_path.endswith("/.Xauthority"):
+                return Executed(400, None, error="desktop.write_file requires a safe relative 'path'")
+            raw_content = arguments.get("content", "")
+            data = raw_content if isinstance(raw_content, bytes) else str(raw_content).encode("utf-8")
+            desktop = self.desktop or (
+                getattr(self.world, "desktop_session", None) if self.world is not None else None
+            )
+            if desktop is not None and getattr(desktop, "workspace_dir", None) is not None:
+                from .world import files as world_files
+
+                try:
+                    world_files.write(Path(desktop.workspace_dir), rel_path, data)
+                except Exception as exc:  # noqa: BLE001
+                    return Executed(400, None, error=str(exc))
+                return Executed(200, {"path": rel_path, "bytes": len(data)})
+            if self.world is not None and hasattr(self.world, "write_file"):
+                try:
+                    self.world.write_file("desktop", rel_path, data)
+                except Exception as exc:  # noqa: BLE001
+                    return Executed(400, None, error=str(exc))
+                return Executed(200, {"path": rel_path, "bytes": len(data)})
+            return Executed(400, None, error="no desktop workspace attached to this world")
+
+        return Executed(400, None, error=f"unsupported surface action: {call.action}")
+
+
+class Routed:
+    """Record changes to the record executor, surface actions to the surface executor, and everything else to
+    the world's own executor. Only an actor's call can be a record change or surface action; the agent's calls
+    always take the route they came by."""
+
+    def __init__(
+        self,
+        tools: Executor,
+        records: Executor | None = None,
+        surface: Executor | None = None,
+    ) -> None:
+        self.tools = tools
+        self.records = records
+        self.surface = surface
+
+    def run(self, call: ToolCall) -> Executed:
+        if call.actor != AGENT:
+            if call.form == "record":
+                if self.records is None:
+                    return Executed(400, None, error="this world takes no record changes")
+                return self.records.run(call)
+            if call.form == "surface" or surface_action(call.action):
+                if self.surface is None:
+                    return Executed(400, None, error="this world takes no surface actions")
+                return self.surface.run(call)
         return self.tools.run(call)
 
 

@@ -95,6 +95,9 @@ from .world_roles import (
     store_role_name,
     world_role_name,
 )
+from .browser_door import BrowserSession
+from .browser_environment import SurfaceConfig, surface_config as parse_surface_config
+from .desktop_door import DesktopSession
 from .egress_proxy import EgressProxy
 from .policy_relay import PolicyRelay
 from .world_door import (
@@ -5520,6 +5523,9 @@ class SpawnContext:
     # The hosts a controlled run allows (job.json `metadata`); None when egress is not controlled.
     egress_allowed_hosts: tuple[str, ...] | None = None
     egress_proxies: dict[int, EgressProxy] = field(default_factory=dict, repr=False)
+    surface_config: SurfaceConfig | None = None
+    browser_sessions: dict[int, BrowserSession] = field(default_factory=dict, repr=False)
+    desktop_sessions: dict[int, DesktopSession] = field(default_factory=dict, repr=False)
     # RL path B: the outside trainer's (base URL, key) the agent's model calls go to; None on every other run.
     policy_endpoint: tuple[str, str] | None = field(default=None, repr=False)
     policy_relays: dict[int, PolicyRelay] = field(default_factory=dict, repr=False)
@@ -5670,13 +5676,27 @@ def spawn_world(
                         browser_environment = world_browser_environment(
                             context, world_index, endpoints
                         )
-                    agent_environment = {
-                        **(
+                    cfg = getattr(context, "surface_config", None)
+                    if cfg is not None and (
+                        cfg.has_desktop or (cfg.has_browser and not browser_environment)
+                    ):
+                        surface_env = (
+                            _agent_surface_environment(
+                                context, world_index, endpoints, configuration_addresses
+                            )
+                            or {}
+                        )
+                    else:
+                        surface_env = (
                             _egress_environment(
                                 context, world_index, endpoints, configuration_addresses
                             )
                             or {}
-                        ),
+                        )
+                        if cfg is not None and cfg.first_page:
+                            surface_env["BROWSER_FIRST_PAGE"] = cfg.first_page
+                    agent_environment = {
+                        **surface_env,
                         **browser_environment,
                         # Applied last, over the agent's own settings: on a path-B run, its model
                         # endpoint is its world's relay to the trainer.
@@ -8514,9 +8534,14 @@ def _egress_environment(
     """The agent's proxy variables in a controlled run: this world's refusing proxy, started once per world and
     logging to the world's action log, with every host of the environment's own processes left off it and let through
     by it, for a client that ignores `NO_PROXY`."""
-    if context.egress_allowed_hosts is None:
+    cfg = getattr(context, "surface_config", None)
+    needs_surface_proxy = bool(cfg and (cfg.host_overrides or cfg.read_only_writes))
+    if context.egress_allowed_hosts is None and not needs_surface_proxy:
         return None
     hosts = {urlsplit(address).hostname or "" for address in configuration_addresses.values() if "://" in address}
+    allowed_base = context.egress_allowed_hosts if context.egress_allowed_hosts is not None else (
+        cfg.allowed_sites if cfg else ()
+    )
     proxy = context.egress_proxies.get(world_index)
     if proxy is None:
         database = next((one for one in endpoints.values() if one.protocol == "postgres"), None)
@@ -8526,12 +8551,172 @@ def _egress_environment(
                 "are refused but not recorded"
             )
         proxy = EgressProxy(
-            (*context.egress_allowed_hosts, *sorted(one for one in hosts if one)),
+            (*allowed_base, *sorted(one for one in hosts if one)),
             PostgresLog(database.address) if database is not None else None,
             _egress_tools_by_host(context.bundle_dir),
+            host_overrides=dict(cfg.host_overrides) if cfg else None,
+            read_only_writes=bool(cfg.read_only_writes) if cfg else False,
         )
         context.egress_proxies[world_index] = proxy
     return proxy.environment(sorted(hosts))
+
+
+def _read_surface_config(work_directory: Path, bundle_dir: Path | None) -> SurfaceConfig | None:
+    """Load browser/desktop surface settings when the job or saved contract requests one."""
+    metadata: dict[str, Any] = {}
+    try:
+        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("metadata"), dict):
+            metadata = raw["metadata"]
+    except (OSError, ValueError):
+        pass
+    cfg = parse_surface_config(metadata)
+    if cfg.has_browser or cfg.has_desktop:
+        return cfg
+    # Check saved contract environment_needs for local-only runs without job.json metadata.
+    if bundle_dir is not None:
+        try:
+            contract = json.loads((Path(bundle_dir) / "contract.json").read_text(encoding="utf-8"))
+            needs = set(contract.get("environment_needs") or []) if isinstance(contract, dict) else set()
+            if "desktop" in needs:
+                from .browser_environment import DesktopConfig
+
+                return SurfaceConfig(local_world=True, desktop=DesktopConfig(enabled=True))
+            if "browser" in needs:
+                return SurfaceConfig(local_world=True)
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+_SURFACE_REGISTRY_LOCK = threading.Lock()
+_WORLD_SURFACES: dict[tuple[str, int], tuple[BrowserSession | None, DesktopSession | None]] = {}
+
+
+def world_surface(work_directory: Path, world_index: int) -> tuple[BrowserSession | None, DesktopSession | None]:
+    """Look up live (BrowserSession, DesktopSession) registered for a world slot."""
+    with _SURFACE_REGISTRY_LOCK:
+        return _WORLD_SURFACES.get((str(Path(work_directory).resolve()), world_index), (None, None))
+
+
+def _register_world_surface(
+    work_directory: Path,
+    world_index: int,
+    *,
+    browser: BrowserSession | None = None,
+    desktop: DesktopSession | None = None,
+) -> None:
+    with _SURFACE_REGISTRY_LOCK:
+        _WORLD_SURFACES[(str(Path(work_directory).resolve()), world_index)] = (browser, desktop)
+
+
+def _unregister_world_surface(work_directory: Path, world_index: int) -> None:
+    with _SURFACE_REGISTRY_LOCK:
+        _WORLD_SURFACES.pop((str(Path(work_directory).resolve()), world_index), None)
+
+
+def _resolve_agent_ugid(context: SpawnContext) -> tuple[int | None, int | None]:
+    pw = _resolve_process_user(
+        ProcessUser.SVC_AGENT,
+        resolver=context.user_resolver,
+        require=context.require_declared_user,
+        process_name="surface",
+        stage="spawn",
+        domain=FailureDomain.INFRASTRUCTURE,
+    )
+    if pw is None:
+        return None, None
+    return pw.pw_uid, pw.pw_gid
+
+
+def _agent_surface_environment(
+    context: SpawnContext,
+    world_index: int,
+    endpoints: dict[str, RuntimeEndpoint],
+    configuration_addresses: dict[str, str],
+) -> dict[str, str] | None:
+    """Merged egress + browser/desktop environment variables injected into svc-agent."""
+    egress_env = _egress_environment(context, world_index, endpoints, configuration_addresses)
+    cfg = getattr(context, "surface_config", None)
+    if cfg is None or (not cfg.has_browser and not cfg.has_desktop):
+        return egress_env
+    merged = dict(egress_env or {})
+    proxy = context.egress_proxies.get(world_index)
+    proxy_url = proxy.url if proxy is not None else None
+    database = next((one for one in endpoints.values() if one.protocol == "postgres"), None)
+    action_log = PostgresLog(database.address) if database is not None else None
+    world_dir = context.work_directory / "worlds" / f"w{world_index}"
+    uid, gid = _resolve_agent_ugid(context)
+
+    if cfg.has_desktop:
+        desktop = context.desktop_sessions.get(world_index)
+        if desktop is None:
+            desktop = DesktopSession(
+                world_dir,
+                width=cfg.desktop.width,
+                height=cfg.desktop.height,
+                proxy_url=proxy_url,
+                host_overrides=dict(cfg.host_overrides),
+                storage_state_path=cfg.storage_state,
+                enable_vnc=cfg.desktop.enable_vnc,
+                start_browser=True,
+                uid=uid,
+                gid=gid,
+                log=action_log,
+            )
+            context.desktop_sessions[world_index] = desktop
+            try:
+                desktop.start()
+            except BaseException:
+                context.desktop_sessions.pop(world_index, None)
+                desktop.close()
+                raise
+            if desktop.browser is not None:
+                context.browser_sessions[world_index] = desktop.browser
+            _register_world_surface(
+                context.work_directory, world_index, browser=desktop.browser, desktop=desktop
+            )
+        merged.update(desktop.environment())
+    elif cfg.has_browser:
+        browser = context.browser_sessions.get(world_index)
+        if browser is None:
+            browser = BrowserSession(
+                world_dir,
+                width=cfg.viewport_width,
+                height=cfg.viewport_height,
+                proxy_url=proxy_url,
+                host_overrides=dict(cfg.host_overrides),
+                storage_state_path=cfg.storage_state,
+                uid=uid,
+                gid=gid,
+                log=action_log,
+            )
+            context.browser_sessions[world_index] = browser
+            try:
+                browser.start()
+            except BaseException:
+                context.browser_sessions.pop(world_index, None)
+                browser.close()
+                raise
+            _register_world_surface(context.work_directory, world_index, browser=browser, desktop=None)
+        merged.update(browser.environment())
+    if cfg.first_page:
+        merged["BROWSER_FIRST_PAGE"] = cfg.first_page
+    return merged or None
+
+
+def reset_world_surface(context: SpawnContext, world_index: int) -> None:
+    """Reset per-world browser/desktop session and proxy logs between scenarios (P0-3)."""
+    desktop = context.desktop_sessions.get(world_index)
+    if desktop is not None:
+        desktop.reset()
+    else:
+        browser = context.browser_sessions.get(world_index)
+        if browser is not None:
+            browser.reset()
+    proxy = context.egress_proxies.get(world_index)
+    if proxy is not None:
+        proxy.clear_requests_log()
 
 
 def _read_policy_endpoint(
@@ -9383,6 +9568,7 @@ class ProcessRuntimeProvider:
                     work_directory
                 ),
                 egress_allowed_hosts=_read_egress_allowed_hosts(work_directory),
+                surface_config=_read_surface_config(work_directory, bundle_dir),
                 policy_endpoint=_read_policy_endpoint(
                     work_directory, self._secret_values, self._secret_purposes
                 ),
@@ -10447,6 +10633,14 @@ class ProcessRuntimeProvider:
         if runtime is not None:
             runtime.state = RuntimeState.STOPPED
         if self._context is not None:
+            _unregister_world_surface(self._context.work_directory, world_index)
+            desktop = self._context.desktop_sessions.pop(world_index, None)
+            if desktop is not None:
+                desktop.close()
+                self._context.browser_sessions.pop(world_index, None)
+            browser = self._context.browser_sessions.pop(world_index, None)
+            if browser is not None:
+                browser.close()
             # m4, p6-review-r1: the per-world scratch tree (`/work/worlds/w<N>/`) covers every
             # process under this world, managed and source alike — left behind otherwise, the
             # other space-leak half of the same finding.
@@ -10490,6 +10684,19 @@ class ProcessRuntimeProvider:
         _terminate_and_wait(handle.handle)
         return True
 
+    @property
+    def work_directory(self) -> Path:
+        return self._work_directory
+
+    def world_surface(self, world_index: int) -> tuple[BrowserSession | None, DesktopSession | None]:
+        """Single source of truth for this world slot's live BrowserSession / DesktopSession (N8)."""
+        if self._context is None:
+            return None, None
+        return (
+            self._context.browser_sessions.get(world_index),
+            self._context.desktop_sessions.get(world_index),
+        )
+
     def _reset_sync(
         self, runtime: EnvironmentRuntime, keep_processes: bool = False
     ) -> None:
@@ -10507,6 +10714,9 @@ class ProcessRuntimeProvider:
         self._ensure_job_shared_handles_alive(
             current_world_index=world_index
         )  # N11/Q7.
+        # Reset live browser/desktop surface (fresh BrowserContext, cleared default-context
+        # storage/cookies, cleared downloads/workspace/action buffers) before respawning world.
+        reset_world_surface(self._context, world_index)
         try:
             handles, sentinel_ok = reset_world(
                 self._manifest,
@@ -10748,6 +10958,14 @@ class ProcessRuntimeProvider:
         if self._context:
             self._context.local_auth_values.clear()
             self._context.local_auth_redactions.clear()
+            for wi in set(self._context.desktop_sessions) | set(self._context.browser_sessions):
+                _unregister_world_surface(self._context.work_directory, wi)
+            for desktop in self._context.desktop_sessions.values():
+                desktop.close()
+            self._context.desktop_sessions.clear()
+            for browser in self._context.browser_sessions.values():
+                browser.close()
+            self._context.browser_sessions.clear()
             self._context.site_keys.clear()
             for proxy in self._context.egress_proxies.values():
                 proxy.close()

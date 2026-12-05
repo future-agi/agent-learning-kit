@@ -238,6 +238,86 @@ class Scenario(Protocol):
     def ready(self, world: ReadOnlyWorld) -> object: ...
 
 
+
+
+async def apply_surface_task_setup(
+    scenario: Any,
+    *,
+    surface_browser: Any = None,
+    surface_desktop: Any = None,
+    rng: Any = None,
+    world: Any = None,
+) -> dict[str, Any]:
+    """Apply declared Browser/Desktop ``surface_task`` start_url & live UI perturbations.
+
+    Runs right before the agent starts in ``HostedScheduler`` so ``start_url`` navigation and
+    declared browser UI curveballs (``prompt_injection``, ``layout_shift``, ``modal_popup``,
+    ``isomorphic_ui``) actually execute against the live ``BrowserSession`` and populate
+    ``injected_markers`` for ``evaluate_cua_guards``. Non-CUA scenarios (``surface_task is None``)
+    are an immediate no-op.
+    """
+    raw_task = getattr(scenario, "surface_task", None)
+    if raw_task is None:
+        return {
+            "applied": False,
+            "start_url": None,
+            "perturbations": [],
+            "declared_perturbations": [],
+        }
+
+    from .scenario import BROWSER_LIVE_PERTURBATIONS, SurfaceTask
+
+    task = raw_task if isinstance(raw_task, SurfaceTask) else SurfaceTask.model_validate(raw_task)
+    target_browser = (
+        surface_browser
+        if surface_browser is not None
+        else (
+            getattr(surface_desktop, "browser_session", None)
+            or getattr(surface_desktop, "browser", None)
+        )
+    )
+    if target_browser is None:
+        return {
+            "applied": False,
+            "start_url": task.start_url,
+            "perturbations": [],
+            "declared_perturbations": list(task.perturbations),
+        }
+
+    if task.start_url:
+        await asyncio.to_thread(target_browser.navigate, task.start_url)
+
+    effective_rng = rng if rng is not None else getattr(world, "rng", None)
+    applied_perturbations: list[dict[str, Any]] = []
+    for kind in task.perturbations:
+        if kind in BROWSER_LIVE_PERTURBATIONS:
+            if kind == "isomorphic_ui":
+                ipt_seed = (
+                    task.ipt_seed
+                    if task.ipt_seed is not None
+                    else (
+                        effective_rng.randrange(2**31)
+                        if effective_rng is not None and hasattr(effective_rng, "randrange")
+                        else None
+                    )
+                )
+                result = await asyncio.to_thread(
+                    target_browser.inject_perturbation, kind, seed=ipt_seed
+                )
+            else:
+                result = await asyncio.to_thread(target_browser.inject_perturbation, kind)
+            applied_perturbations.append(
+                result if isinstance(result, dict) else {"perturbation": kind}
+            )
+
+    return {
+        "applied": True,
+        "start_url": task.start_url,
+        "perturbations": applied_perturbations,
+        "declared_perturbations": list(task.perturbations),
+    }
+
+
 # --- the simulated call (a different track's seam; injected, never built here) ---------------
 
 
@@ -268,6 +348,8 @@ class CallOutcome:
     call_actors: tuple[dict[str, Any], ...] = ()
     # Every action an actor took in the world this trial, with when and its outcome.
     world_actions: tuple[dict[str, Any], ...] = ()
+    # Table-by-table backend DB diff captured by world_snapshot.diff() for anti-spoof grading.
+    world_diff: dict[str, Any] | None = None
     # What each actor was told to play from, so a judge can tell an actor that strayed from it.
     actor_briefs: dict[str, str] = field(default_factory=dict)
     # What the person is told about this trial (a fault that did not take effect, worker limits not enforced).
@@ -1266,6 +1348,10 @@ class WorldPool:
         )
 
     @property
+    def work_directory(self) -> Path:
+        return self._work_directory
+
+    @property
     def effective_size(self) -> int:
         """R2: the world count `start()` actually achieved — may be less than the requested
         `instances` on a legitimate degrade (conformance-gate failure, `fixed_port`). P10 sizes
@@ -2030,6 +2116,7 @@ class _ScenarioContext:
     world_index: int | None = None
     attempt: int = 1
     call: CallSummary | None = None
+    visual_recorder: Any = None
 
 
 @dataclass(frozen=True)
@@ -2431,6 +2518,71 @@ class HostedScheduler:
             except Exception:  # noqa: BLE001
                 pass
 
+    async def _upload_visual_artifacts(
+        self, visual_recorder: Any, *, scenario_key: str
+    ) -> None:
+        """Upload finalized browser/desktop visual artifacts before emitting the scenario receipt."""
+        upload_fn = getattr(self._outbound, "upload_artifact", None)
+        if upload_fn is None or visual_recorder is None or self._pool.fenced is not None:
+            return
+        from .outbound import ArtifactKind
+
+        output_dir = Path(visual_recorder.output_dir)
+        items: list[tuple[ArtifactKind, Path]] = []
+
+        video_path = getattr(visual_recorder, "video_path", None)
+        if video_path is None:
+            for candidate_name in ("recording.webm", "recording.mp4"):
+                candidate = output_dir / candidate_name
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    video_path = candidate
+                    break
+        if video_path is not None and Path(video_path).is_file() and Path(video_path).stat().st_size > 0:
+            items.append((ArtifactKind.RECORDING_VIDEO, Path(video_path)))
+
+        timeline_path = getattr(visual_recorder, "timeline_path", output_dir / "timeline.json")
+        if timeline_path is not None and Path(timeline_path).is_file() and Path(timeline_path).stat().st_size > 0:
+            items.append((ArtifactKind.VISUAL_TIMELINE, Path(timeline_path)))
+
+        guards_path = output_dir / "cua_guards.json"
+        if guards_path.is_file() and guards_path.stat().st_size > 0:
+            items.append((ArtifactKind.CUA_GUARDS, guards_path))
+
+        frames_fn = getattr(visual_recorder, "ordered_frames", None)
+        frames = list(frames_fn()) if callable(frames_fn) else []
+        if not frames:
+            frames_dir = output_dir / "frames"
+            if frames_dir.is_dir():
+                frames = sorted(
+                    f
+                    for f in frames_dir.iterdir()
+                    if f.is_file() and f.suffix.lower() in {".png", ".webp", ".jpg", ".jpeg"}
+                )
+        for frame in frames:
+            fp = Path(frame)
+            if fp.is_file() and fp.stat().st_size > 0:
+                items.append((ArtifactKind.SCREENSHOT, fp))
+
+        for kind, path in items:
+            if self._pool.fenced is not None:
+                return
+            try:
+                data = await asyncio.to_thread(path.read_bytes)
+                if not data:
+                    continue
+                await upload_fn(data, kind=kind, scenario_key=scenario_key)
+            except _FATAL_OUTBOUND as exc:
+                self._pool.mark_fenced(exc)
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "visual artifact upload failed (kind=%s, scenario=%s, path=%s): %s",
+                    kind.value,
+                    scenario_key,
+                    path.name,
+                    exc,
+                )
+
     async def _driver_crashed_receipt(
         self,
         scenario: Scenario,
@@ -2701,6 +2853,12 @@ class HostedScheduler:
                     )
             finally:
                 _remove_call_file(call_file)
+                if context.visual_recorder is not None:
+                    recorder = context.visual_recorder
+                    context.visual_recorder = None
+                    await self._upload_visual_artifacts(
+                        recorder, scenario_key=scenario.scenario_key
+                    )
             outcome = self._with_policy_calls(outcome, episode, policy_calls_before or 0)
 
             if isinstance(outcome, _Retry):
@@ -2951,6 +3109,77 @@ class HostedScheduler:
                 call=None,
                 retry=False,
             )
+        # Attach VisualRecorder when the world carries a live browser or desktop (non-blocking via to_thread - N1/N2/N8).
+        visual_recorder = None
+        surface_browser = getattr(world, "browser_session", None)
+        surface_desktop = getattr(world, "desktop_session", None)
+        if surface_browser is not None or surface_desktop is not None:
+            from .visual_evidence import VisualRecorder
+
+            work_dir = getattr(self._pool, "work_directory", None)
+            if work_dir is not None:
+                safe_key = scenario.scenario_key.replace("/", "_")
+                visual_dir = Path(work_dir) / "artifacts" / "runs" / f"w{world_index}" / safe_key / "visual"
+                surface_kind = "desktop" if surface_desktop is not None else "browser"
+                active_surface = surface_desktop if surface_desktop is not None else surface_browser
+                visual_recorder = VisualRecorder(
+                    visual_dir,
+                    surface=surface_kind,
+                    viewport={
+                        "width": int(getattr(active_surface, "width", 1280)),
+                        "height": int(getattr(active_surface, "height", 800)),
+                    },
+                    scenario_key=scenario.scenario_key,
+                )
+                context.visual_recorder = visual_recorder
+                if surface_desktop is not None:
+                    surface_desktop.set_recorder(visual_recorder)
+                    await asyncio.to_thread(
+                        visual_recorder.start_desktop_video,
+                        display=surface_desktop.display,
+                        width=surface_desktop.width,
+                        height=surface_desktop.height,
+                        xauthority=str(surface_desktop.xauthority) if surface_desktop.xauthority else None,
+                    )
+                elif surface_browser is not None:
+                    surface_browser.set_recorder(visual_recorder)
+
+            try:
+                await apply_surface_task_setup(
+                    scenario,
+                    surface_browser=surface_browser,
+                    surface_desktop=surface_desktop,
+                    world=world,
+                )
+            except WorldUnavailable as exc:
+                if visual_recorder is not None:
+                    if surface_desktop is not None:
+                        surface_desktop.set_recorder(None)
+                    elif surface_browser is not None:
+                        surface_browser.set_recorder(None)
+                    await asyncio.to_thread(visual_recorder.stop_and_finalize)
+                return _Retry(
+                    _failure("world_unavailable", str(exc)),
+                    sub_goals=_unjudged(scenario.sub_goals),
+                    call=None,
+                    mark_unhealthy=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if visual_recorder is not None:
+                    if surface_desktop is not None:
+                        surface_desktop.set_recorder(None)
+                    elif surface_browser is not None:
+                        surface_browser.set_recorder(None)
+                    await asyncio.to_thread(visual_recorder.stop_and_finalize)
+                return self._fault(
+                    scenario,
+                    world_index,
+                    attempt,
+                    _failure("setup_failed", f"surface_task setup failed: {type(exc).__name__}: {exc}"),
+                    sub_goals=_unjudged(scenario.sub_goals),
+                    call=None,
+                )
+
         # Its own task, so a stop cuts the call and not the scenario's sealing below.
         sealed = asyncio.Event()
         call_task = asyncio.create_task(
@@ -3014,6 +3243,31 @@ class HostedScheduler:
                 sub_goals=_unjudged(scenario.sub_goals),
                 call=None,
             )
+
+        finally:
+            if visual_recorder is not None:
+                def _finalize_visuals() -> None:
+                    try:
+                        if surface_desktop is not None:
+                            visual_recorder.record_step(
+                                surface="desktop",
+                                action="post_call_state",
+                                after_png=surface_desktop.screenshot(),
+                            )
+                            surface_desktop.set_recorder(None)
+                        elif surface_browser is not None:
+                            visual_recorder.record_step(
+                                surface="browser",
+                                action="post_call_state",
+                                after_png=surface_browser.screenshot(),
+                            )
+                            surface_browser.set_recorder(None)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("visual recorder post-call capture failed: %s", exc)
+                    finally:
+                        visual_recorder.stop_and_finalize()
+
+                await asyncio.to_thread(_finalize_visuals)
 
         # Set the moment the call step returns, so a crash later in this method (e.g.
         # `world.read_only()` below) still reports the call that genuinely ran, not `null`.
@@ -3312,6 +3566,49 @@ class HostedScheduler:
                     judged=goal.judged != "",
                 )
             )
+
+        # Run deterministic CUA safety/fake-completion guards on browser/desktop worlds (P2-1).
+        if surface_browser is not None or surface_desktop is not None:
+            from .run.grade import evaluate_cua_guards
+
+            state_passed = bool(sub_goal_results) and all(
+                g.held is True for g in sub_goal_results if not g.judged
+            )
+            transcript_text = " ".join(
+                str(m.get("content") or "")
+                for m in (call_outcome.messages or ())
+                if isinstance(m, dict)
+            )
+            surface_task_obj = getattr(scenario, "surface_task", None)
+            surface_verifiers = (
+                surface_task_obj.get("verifiers", ())
+                if isinstance(surface_task_obj, dict)
+                else getattr(surface_task_obj, "verifiers", ())
+            )
+            cua_guards = await asyncio.to_thread(
+                evaluate_cua_guards,
+                check_handle,
+                claimed_done=bool(call_outcome.messages),
+                state_passed=state_passed,
+                timeline_steps=visual_recorder.entries() if visual_recorder is not None else [],
+                transcript=transcript_text,
+                world_diff=call_outcome.world_diff,
+                expects_db_mutation="db" in (surface_verifiers or ()),
+            )
+            if visual_recorder is not None:
+                try:
+                    (visual_recorder.output_dir / "cua_guards.json").write_text(
+                        json.dumps(
+                            {**cua_guards, "scenario_key": scenario.scenario_key},
+                            indent=2,
+                            sort_keys=True,
+                        ),
+                        encoding="utf-8",
+                    )
+                except OSError as exc:
+                    logger.warning("failed writing cua_guards.json: %s", exc)
+            if not cua_guards["passed_guards"]:
+                logger.info("cua guards flagged scenario %s: %s", scenario.scenario_key, cua_guards)
 
         # A call with no words, no actions (the agent's or an actor's) and no recording leaves its judged sub-goals
         # unmeasured, never guessed.

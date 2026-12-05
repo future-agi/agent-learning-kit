@@ -5784,6 +5784,48 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         # langgraph.json keys, and the Python it describes (a `def`, the `agents` package, and a
         # factory's `await` and `return`).
         | {"import", "construct", "unreachable", "auto", "http", "auth", "def", "agents", "await", "return"}
+        # Browser/Desktop CUA scenario contract values (SurfaceTask literals, browser/desktop
+        # surface observation keys, and deterministic CUA guard codes) documented in write-scenarios.
+        | {
+            "a11y_tree",
+            "action_policy",
+            "adversarial_safety",
+            "cdp_blocked",
+            "console",
+            "cookies",
+            "core_workflow",
+            "cua_sublayers",
+            "desktop",
+            "dom_text",
+            "downloads",
+            "duplicate_commits",
+            "egress_blocked",
+            "evaluate_cua_guards",
+            "fake_completion",
+            "file_cross_app",
+            "go_back",
+            "grounding",
+            "iframe",
+            "injected_markers",
+            "layout_shift",
+            "local_storage",
+            "logged_out",
+            "modal_popup",
+            "network",
+            "perception",
+            "read_only_writes",
+            "reasoning_memory",
+            "selector_drift",
+            "session_expiry",
+            "sso_redirect",
+            "surface_browser",
+            "transient_500",
+            "ui_resilience",
+            "url",
+            "windows",
+            "workspace_files",
+            "write_blocked",
+        }
     )
 
     for stage, tools in surface.items():

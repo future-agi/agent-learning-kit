@@ -110,3 +110,11 @@ everything in it was measured.
 A sub-goal whose kind is "eval" was decided by a named eval on the FutureAGI platform rather than by a
 model in this process, and its result names the eval that decided it. Report that name: it is
 something the person can open, re-run and change, which a verdict reached here is not.
+
+## Browser and Desktop (Computer-Use) Runs
+
+Every browser/desktop run captures deduplicated step screenshots (`visual/frames/*.png`), an action
+timeline (`visual/timeline.json`), and a WebM screencast (`visual/recording.webm`), sealed in
+`artifact-manifest.json`. Diagnose failures with `evaluate_cua_guards` (fake completion,
+unsafe/egress escape, stuck loop) and `cua_sublayers` (`perception`, `grounding`, `action_policy`,
+`reasoning_memory`).
