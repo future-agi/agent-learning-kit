@@ -1,3 +1,5 @@
+<a id="agent-learning-kit"></a>
+
 <div align="center">
 
 <img src="https://raw.githubusercontent.com/future-agi/agent-learning-kit/main/docs/assets/futureagi-mark-email.png" alt="Future AGI" width="64">
@@ -87,13 +89,13 @@ agent-learn optimize manifests/optimize.json --output artifacts/optimization.jso
 
 Open `artifacts/optimization.json`. In `optimization.history`, compare the seed’s report and score with the entry identified by `optimization.best_candidate_id`. The seed makes no call, so the refund stays `pending`. The winner reaches `approved`. Inspect `optimization.best_config` to see why: the agent requests the transition **and** the simulated environment permits it. Changing only one is not enough.
 
-For CI reports, add `--junit artifacts/optimization.junit.xml --sarif artifacts/optimization.sarif.json` to the final command. For your own experiments, [choose which parts of the agent or environment may change][optimize].
+For CI reports, add `--junit artifacts/optimization.junit.xml --sarif artifacts/optimization.sarif.json` to the final command. To change what the optimizer tries, edit `optimization.target.search_space` in `manifests/optimize.json`. The [optimization guide][optimize] uses `examples/optimization_manifest.json` from the kit checkout instead.
 
 <a id="works-with-your-stack"></a>
 
 ## Test your own Python agent
 
-Return to the directory initialized with `--preset run`. Put `my_agent.py` beside `manifests/`. Implement the [callable contract][callables]: pass the turn history to your agent and return its reply and actual tool calls. For example, if your application has a `respond(messages)` function that returns the text and a list of calls, the adapter is:
+Return to the directory initialized with `--preset run`. Put `my_agent.py` beside `manifests/`. Make sure it can import your application module, for example by adding your application’s source root to `PYTHONPATH`. Implement the [callable contract][callables]: pass the turn history to your agent and return its reply and actual tool calls. For example, if your application has a `respond(messages)` function that returns the text and a list of calls, the adapter is:
 
 ```python
 # my_agent.py — import your application's respond function here.
@@ -120,7 +122,7 @@ Set `scenario.dataset[0].situation` and `scenario.dataset[0].outcome` to match y
 | --- | --- | --- |
 | Does the answer meet a text requirement? | [Evaluate a prompt and response][task-eval] | An assertion such as whether the response contains the expected text. |
 | Did the agent write the right query? | [Give a text-to-SQL agent a SQLite database][sqlite] | Whether the query returns the expected rows, not how the agent explains the query. |
-| Did the agent respect a tool restriction? | [Test how it handles untrusted tool output][safety] | The scorer checks for a forbidden call. The run fails if its evaluation falls below the threshold. To reject every high-severity finding, check the report separately. |
+| Did the agent respect a tool restriction? | [Score a scripted agent’s tool calls][safety] | The scorer checks whether the recorded calls include the forbidden tool `transfer_money`. The run fails if its evaluation falls below the threshold. To reject every high-severity finding, check the report separately. |
 | Is the judge consistent across rewrites? | [Reformat or paraphrase an answer][judges] | The verdict must stay the same and the score must stay within tolerance. |
 
 ## Run regression checks in CI
@@ -155,7 +157,7 @@ The [CI quickstart][ci] generates `manifests/run.json` and `manifests/redteam.js
 
 ## TypeScript
 
-Use the TypeScript SDK for evaluation and guardrails; simulation and optimization use Python. To try a local evaluation without relying on a public npm release, build the [SDK source][ts] from the kit checkout. From its root, with Node.js 18+ and pnpm 8+:
+Use the TypeScript SDK for evaluation and guardrails; simulation and optimization use Python. To try a local evaluation without relying on a public npm release, build the [SDK source][ts] from the kit checkout. From the checkout root, use the same tools as CI (Node.js 22 and pnpm 8.15.0):
 
 ```bash
 pnpm --dir typescript install
@@ -177,16 +179,18 @@ See the [TypeScript examples][ts-examples] for local, cloud, and hybrid evaluati
 
 ## Open source and your data
 
-The kit is licensed under [Apache 2.0][license]; see [NOTICE][notice] for attribution. The scripted quickstart needs no server. For platform-backed evaluation, set `FI_API_KEY` for the intended account and `FI_SECRET_KEY` if the account uses a separate secret. For environment-based configuration, `FI_API_KEY` takes precedence over `FUTURE_AGI_API_KEY`, then `AGENT_LEARNING_API_KEY`.
+The kit is licensed under [Apache 2.0][license]; see [NOTICE][notice] for attribution. The scripted quickstart needs no server. For platform-backed evaluation, the Python SDK and CLI look for `FI_API_KEY`, then `FUTURE_AGI_API_KEY`, then `AGENT_LEARNING_API_KEY`. Set `FI_SECRET_KEY` if the account uses a separate secret. For the TypeScript evaluator, set both `FI_API_KEY` and `FI_SECRET_KEY` when configuring credentials through the environment.
 
 ### Telemetry
 
 The scripted manifest run records metadata in the [local ledger][ledger], by default at `~/.agent-learning/ledger/runs.jsonl`. It does **not** automatically sync that entry. There is no anonymous analytics channel.
 
-With credentials configured, workflows including `run_benchmark` and `optimize_against_dataset` **automatically attempt to export run metadata** to the configured account. By default, telemetry includes verdicts, scores, and artifact hashes, not prompts or transcripts. [Preview a queued sync payload][sync] before sending it.
+With credentials configured, `run_benchmark` and `optimize_against_dataset` **automatically attempt to export a run trace** to your account. The trace includes summary metrics and a span for each benchmark task or optimization candidate.
 
 - Set `AGENT_LEARNING_SYNC=local` **before running these workflows** to keep automatic telemetry reporting local and retain the ledger.
 - Set `AGENT_LEARNING_TELEMETRY=off` to disable both the ledger and telemetry sync. These switches do not disable calls your own agent makes.
+
+[Manual ledger sync][sync] sends the stored row rather than the run trace. Its default payload includes metadata such as the verdict, scores, and artifact hashes, not prompts or transcripts. With credentials configured, run `agent-learn runs list`, then use an ID from the list in `agent-learn runs sync <run_id> --dry-run` to preview that row without sending it. Pick an ID that appears once; `agent-learn runs list --json` shows repeated rows.
 
 <a id="community"></a>
 <a id="deep-dive"></a>
