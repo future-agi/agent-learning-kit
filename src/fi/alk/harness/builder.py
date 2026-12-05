@@ -38,7 +38,7 @@ from .scenario_tools import (
     world_summary,
 )
 from .source_folder import contract_folder
-from .scenarios import writer_worker
+from .scenarios import contract_flags, writer_worker
 from .session import Stage
 from .tools import schema
 from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
@@ -113,6 +113,7 @@ def knowledge_server(contract: AgentContract | None, destination: Path) -> ToolS
                 modality=contract.modality,
                 voicemail="on" if voicemail_enabled() else "off",
                 conversational="yes" if contract.conversational else "no",
+                **contract_flags(contract),
             )
         return _ok(text)
 
