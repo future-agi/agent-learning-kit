@@ -36,6 +36,7 @@ from fi.evals.guardrails.config import (
 )
 from fi.evals.guardrails.types import GuardrailResult
 from fi.evals.protect import _NOT_RUN_MESSAGE, Protect
+from fi.evals.protect_input_adapter import ProtectInputAdapter
 from fi.utils.errors import InvalidValueType
 
 ALL_PASSED = "All checks passed"
@@ -616,6 +617,29 @@ def test_flash_zero_budget_not_passed(server, inputs):
     assert server["requests"] == []
     result.pop("time_taken")
     assert result == _flash_not_run_expected("budget_exhausted")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/media/sample.png",
+        "//[draft/notes.txt",
+        "  ./sample.wav  ",
+        "notes.txt",
+        "data:image/png;base64,AA==",
+        "https://example.com/sample.wav",
+    ],
+)
+def test_adapter_leaves_inputs_unchanged_without_filesystem_access(monkeypatch, text):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Protect must not look up or open screened text as a local file")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("os.stat", forbidden)
+        patch.setattr("builtins.open", forbidden)
+        adapted = ProtectInputAdapter(input=text)
+
+    assert adapted.model_dump() == {"input": text, "call_type": "protect"}
 
 
 @pytest.mark.parametrize("use_flash", [False, True], ids=["standard", "flash"])
