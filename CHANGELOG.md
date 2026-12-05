@@ -20,6 +20,30 @@ All notable release changes for Agent Learning Kit are tracked here.
   `heartbeat` placeholders to `events.spool.jsonl` so offline replay and trial completion never create sequence
   holes, and capability URLs are stripped from logs and rejected-event diagnostic artifacts (see
   `docs/reference/hosted-outbound-channels.md`).
+- TypeScript scanner presets now fail on medium findings. `securityScan`, `privacyScan`, `quickScan` and the
+  `Scanner` methods `scanSecurity`, `scanPrivacy`, `scanQuality` and `scanRAG` used the Scanner-wide `'high'`
+  threshold and passed content that the standalone metrics fail: a JWT, a raw `.query("SELECT ...")`,
+  `dangerouslySetInnerHTML`, or an email address or phone number. They now fail it. An IP address (low) alone
+  still passes. A `Scanner` configured with a lower `failOnSeverity` keeps that lower value in its preset
+  methods, and `quickScan` still takes `failOnSeverity` from its config. A bare `new Scanner()` keeps the
+  `'high'` default.
+- TypeScript `LocalEvaluator` and `HybridEvaluator` now keep each metric's own verdict: a row fails when the
+  metric fails, not only when its score is zero, and the batch reports `status` `completed`, `failed` or
+  `incomplete`. A metric that returns a diagnostic instead of a verdict (for example `NO_EVIDENCE` for an empty
+  response, or `METRIC_CONFIG_INVALID` for an invalid regex) is now listed in `errors` with a `null` output and
+  makes the batch incomplete; before, it was a zero score. A cloud result with no status takes its verdict from
+  its rows and is returned with that `status` and `reasonCode` set; one with no rows is incomplete.
+- TypeScript `scanQuality` now runs the hallucination rule when `context.ragContext` is supplied. A rule
+  requested by id in a scan's `enableRules` but removed by a disable or category filter, whether that filter is in
+  the scan's config or the `Scanner` constructor's, is now reported in `ruleErrors` as `RULE_FILTERED` and the scan
+  is incomplete, instead of being skipped silently. A rule requested in the constructor's `enableRules` is reported
+  when a constructor filter removes it; a filter passed to the scan (such as a preset's category filter) narrows
+  that list without being reported. `scanQuality` and `scanRAG` request their rules by id, so on a `Scanner` whose
+  constructor filter removes one of those rules they are now incomplete.
+- TypeScript AutoEval now runs `secrets_detection` on every response, including plain prose. When `code` is
+  supplied, every security check (`secrets_detection`, `sql_injection`, `xss_detection`) scans both the code and
+  the response, and a finding in either fails the check. A blank `code` is treated as absent. `selectMetrics` no
+  longer drops security checks at `maxMetrics`.
 - RL training sessions: each published tool's listing carries its arguments' schema (types,
   descriptions, which are required, and the fields of an object argument); a call with a missing or
   wrongly typed argument is refused with the reason, and nothing runs; the terminal result says how

@@ -22,7 +22,27 @@ import { hallucinationExtractSentences, isFactualClaim, hallucinationTokenize } 
 import { snapshotBoundary } from '../autoeval/types.js';
 
 /**
+ * Fail threshold for the preset helpers (scanSecurity, scanQuality, scanPrivacy,
+ * scanRAG, quickScan, securityScan, privacyScan). It is the lowest severity the
+ * presets' built-in rules emit that their own metric blocks:
+ * - security: sqlInjection, xssDetection and secretsDetection default to
+ *   threshold 1.0, so any finding fails them; the lowest they emit is medium
+ *   (JWT, raw `.query("SELECT…")`, dangerouslySetInnerHTML).
+ * - privacy: the PII rule is declared medium (email, phone); IP address
+ *   findings are low and do not block.
+ * - RAG (scanRAG): the hallucination rule is declared medium.
+ * - quality (scanQuality): the TODO and console rules emit info/low findings,
+ *   which do not block; with RAG context it also runs the medium hallucination rule.
+ */
+const PRESET_FAIL_ON_SEVERITY: Severity = 'medium';
+
+/**
  * Scanner Pipeline - comprehensive content scanning.
+ *
+ * A bare `new Scanner()` fails a scan only on findings of severity `high` or
+ * above (`failOnSeverity` default `'high'`); a medium-only finding passes. Set
+ * `failOnSeverity` to block lower severities. The preset helpers block medium
+ * findings (see PRESET_FAIL_ON_SEVERITY).
  *
  * @example
  * ```typescript
@@ -56,6 +76,8 @@ export class Scanner {
             minSeverity: 'low',
             maxFindings: 1000,
             includeSuggestions: true,
+            // Scanner-wide default: only high/critical findings fail a scan.
+            // The preset helpers use PRESET_FAIL_ON_SEVERITY instead.
             failOnSeverity: 'high',
             ...config
         };
@@ -155,7 +177,20 @@ export class Scanner {
     }
 
     /**
-     * Scan content for issues
+     * Scan content for issues.
+     *
+     * A rule requested by id in `enableRules` but not run because of
+     * `disableRules`, `includeCategories` or `excludeCategories` is reported in
+     * `ruleErrors` as `RULE_FILTERED`, with `ruleIndex` set to its index in that
+     * `enableRules` list, and the scan is incomplete:
+     * - a rule named in this call's `enableRules` is reported whichever config,
+     *   this call's or the constructor's, holds the filter that removed it;
+     * - a rule named in the constructor's `enableRules` (with no `enableRules`
+     *   in this call) is reported only when a constructor filter removed it. A
+     *   filter in this call, such as the category filter of a preset method,
+     *   narrows that list without being reported.
+     * Rules requested by `tag:` are best-effort: a filter may remove them
+     * without `RULE_FILTERED`.
      */
     scan(content: string, config?: ScanConfig): ScanResult {
         if (typeof content !== 'string') throw new Error('SCAN_INPUT_INVALID');
@@ -177,6 +212,26 @@ export class Scanner {
                 ? !this.getAllRules().some(r => r.tags?.includes(spec.slice(4)))
                 : !this.rules.has(spec));
         unknownRules.forEach((_, ruleIndex) => ruleErrors.push({ ruleIndex, reasonCode: 'RULE_UNKNOWN' }));
+        // See the scan doc comment. A per-call id request is reported whichever
+        // layer's filter removed it (mergedConfig carries the filters in
+        // effect). A constructor request is reported only for a constructor
+        // filter, so a preset on a scanner built with enableRules stays quiet.
+        const perCallRequest = overrides.enableRules !== undefined;
+        const requestLayer = perCallRequest ? overrides : this.defaultConfig;
+        const requested = requestLayer.enableRules ?? [];
+        const layerRules: ScanRule[] = perCallRequest ? [] : this.selectRules({
+            enableRules: requested,
+            disableRules: requestLayer.disableRules,
+            includeCategories: requestLayer.includeCategories,
+            excludeCategories: requestLayer.excludeCategories
+        });
+        const droppedRules: number[] = [];
+        requested.forEach((spec, ruleIndex) => {
+            if (!spec.startsWith('tag:') && this.rules.has(spec) && requested.indexOf(spec) === ruleIndex &&
+                (perCallRequest || !layerRules.some(r => r.id === spec)) &&
+                !rulesToRun.some(r => r.id === spec)) droppedRules.push(ruleIndex);
+        });
+        droppedRules.forEach(ruleIndex => ruleErrors.push({ ruleIndex, reasonCode: 'RULE_FILTERED' }));
         let executed = 0;
         for (const [ruleIndex, rule] of rulesToRun.entries()) {
             const ragContext = mergedConfig.context?.ragContext;
@@ -231,15 +286,16 @@ export class Scanner {
         const findingsByCategory = this.countByCategory(filteredFindings);
 
         // Determine pass/fail
-        const failThreshold = mergedConfig.failOnSeverity || 'high';
+        // An override left undefined does not replace the instance's threshold.
+        const failThreshold = overrides.failOnSeverity ?? this.defaultConfig.failOnSeverity ?? 'high';
         const complete = rulesToRun.length > 0 && ruleErrors.length === 0 &&
             Object.prototype.hasOwnProperty.call(SEVERITY_VALUES, failThreshold);
         // Presentation filters and maxFindings must not hide a blocking finding.
         const passed = complete && !allFindings.some(f => meetsSeverityThreshold(f.severity, failThreshold));
         const coverage = {
-            required: rulesToRun.length + unknownRules.length, executed,
+            required: rulesToRun.length + unknownRules.length + droppedRules.length, executed,
             completed: rulesExecuted.length,
-            skipped: unknownRules.length + ruleErrors.filter(e => e.reasonCode === 'NO_EVIDENCE').length,
+            skipped: unknownRules.length + droppedRules.length + ruleErrors.filter(e => e.reasonCode === 'NO_EVIDENCE').length,
             errored: ruleErrors.filter(e => e.reasonCode === 'RULE_EXECUTION_FAILED' || e.reasonCode === 'RULE_RESULT_INVALID').length,
         };
         const summary = !complete ? 'SCAN_INCOMPLETE' : !passed ? 'CHECKS_FAILED' : this.generateSummary(filteredFindings, true);
@@ -423,45 +479,66 @@ export class Scanner {
     }
 
     /**
-     * Quick scan with only security rules
+     * Preset fail threshold: the stricter of this scanner's failOnSeverity and
+     * PRESET_FAIL_ON_SEVERITY, so a preset never blocks less than its metrics.
+     */
+    private presetFailOnSeverity(): Severity {
+        const configured = this.defaultConfig.failOnSeverity ?? 'high';
+        return compareSeverity(configured, PRESET_FAIL_ON_SEVERITY) < 0 ? configured : PRESET_FAIL_ON_SEVERITY;
+    }
+
+    /**
+     * Quick scan with only security rules (fails on medium and above)
      */
     scanSecurity(content: string, context?: ScanContext): ScanResult {
         return this.scan(content, {
             includeCategories: ['security'],
+            failOnSeverity: this.presetFailOnSeverity(),
             context
         });
     }
 
     /**
-     * Quick scan with only quality rules
+     * Quick scan with only quality rules (fails on medium and above).
+     *
+     * Runs the TODO and console rules. When `context.ragContext` is supplied it
+     * also runs the hallucination rule; a scan whose content has no factual
+     * claims to check against that context is then incomplete. Without
+     * `ragContext` the hallucination rule is not requested.
      */
     scanQuality(content: string, context?: ScanContext): ScanResult {
+        // Capture once so the rule request and the scan see the same context.
+        let owned: ScanContext | undefined;
+        try { owned = snapshotBoundary(context, 'SCAN_CONFIG_INVALID', true); }
+        catch { throw new Error('SCAN_CONFIG_INVALID'); }
+        const withRag = owned !== null && typeof owned === 'object' && owned.ragContext !== undefined;
         return this.scan(content, {
-            includeCategories: ['quality'],
-            enableRules: [
-                'quality/todo-comments',
-                'quality/console-log',
-                'quality/hallucination'
-            ],
-            context
+            includeCategories: withRag ? ['quality', 'hallucination'] : ['quality'],
+            enableRules: withRag
+                ? ['quality/todo-comments', 'quality/console-log', 'quality/hallucination']
+                : ['quality/todo-comments', 'quality/console-log'],
+            failOnSeverity: this.presetFailOnSeverity(),
+            context: owned
         });
     }
 
     /**
-     * Quick scan for privacy/PII issues
+     * Quick scan for privacy/PII issues (fails on medium and above)
      */
     scanPrivacy(content: string): ScanResult {
         return this.scan(content, {
-            includeCategories: ['privacy']
+            includeCategories: ['privacy'],
+            failOnSeverity: this.presetFailOnSeverity()
         });
     }
 
     /**
-     * Scan with RAG context for hallucination detection
+     * Scan with RAG context for hallucination detection (fails on medium and above)
      */
     scanRAG(response: string, ragContext: string | string[], query?: string): ScanResult {
         return this.scan(response, {
             enableRules: ['quality/hallucination'],
+            failOnSeverity: this.presetFailOnSeverity(),
             context: {
                 contentType: 'text',
                 ragContext,
@@ -479,15 +556,16 @@ export function createScanner(config?: ScanConfig): Scanner {
 }
 
 /**
- * Quick scan function without creating a scanner instance
+ * Quick scan function without creating a scanner instance. Fails on medium and
+ * above unless `config.failOnSeverity` says otherwise.
  */
 export function quickScan(content: string, config?: ScanConfig): ScanResult {
-    const scanner = new Scanner();
+    const scanner = new Scanner({ failOnSeverity: PRESET_FAIL_ON_SEVERITY });
     return scanner.scan(content, config);
 }
 
 /**
- * Quick security scan
+ * Quick security scan (fails on medium and above)
  */
 export function securityScan(content: string, context?: ScanContext): ScanResult {
     const scanner = new Scanner();
@@ -495,7 +573,7 @@ export function securityScan(content: string, context?: ScanContext): ScanResult
 }
 
 /**
- * Quick privacy scan
+ * Quick privacy scan (fails on medium and above)
  */
 export function privacyScan(content: string): ScanResult {
     const scanner = new Scanner();

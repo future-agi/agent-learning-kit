@@ -4,9 +4,22 @@ import { Templates } from './templates.js';
 import { BatchRunResult } from './types.js';
 import { snapshotBoundary } from './local/autoeval/types.js';
 
+// Verdict labels for pass/fail checks (every rule except Tone, and ProtectFlash).
+// Only the exact label 'Passed' is a pass and 'Failed' a failure; any other
+// value is not a verdict. An output may also be a 1 (safe) or 0 (harmful) score.
+function verdictLabel(value: unknown): 'passed' | 'failed' | undefined {
+    return value === 'Failed' ? 'failed' : value === 'Passed' ? 'passed' : undefined;
+}
+function verdictOutput(value: unknown): 'passed' | 'failed' | undefined {
+    if (typeof value === 'number') return value === 0 ? 'failed' : value === 1 ? 'passed' : undefined;
+    return verdictLabel(value);
+}
+
 // A protection request asks for one verdict. Validate every supplied slot and
 // reject extra slots rather than silently selecting a successful first row.
-function protectionResult(raw: unknown, flash: boolean): { result: any; failed: boolean } {
+// `passFail` marks a check whose labels are verdicts: it passes only when
+// every supplied label and output says passed and nothing reports a failure.
+function protectionResult(raw: unknown, flash: boolean, passFail: boolean): { result: any; failed: boolean } {
     const response = snapshotBoundary(raw, 'PROTECT_RESULT_INVALID') as any;
     if (!response || !Array.isArray(response.eval_results) ||
         (response.status !== undefined && response.status !== 'completed' && response.status !== 'failed')) throw new Error('PROTECT_RESULT_INVALID');
@@ -28,8 +41,22 @@ function protectionResult(raw: unknown, flash: boolean): { result: any; failed: 
         (flash || (Array.isArray(row.data) && row.data.length > 0 && row.data.every((item: unknown) => typeof item === 'string'))));
     if (valid.length !== 1 || valid.some((ok: boolean) => !ok)) throw new Error('PROTECT_RESULT_INVALID');
     const result = response.eval_results[0];
-    return { result, failed: response.status === 'failed' || result.failure === true || result.passed === false ||
-        result.status === 'failed' || result.eval_status === 'failed' || !!result.error_message };
+    const flagged = response.status === 'failed' || result.failure === true || result.passed === false ||
+        result.status === 'failed' || result.eval_status === 'failed' || !!result.error_message;
+    if (!passFail) return { result, failed: flagged };
+    // Any failure evidence fails the check, even beside a pass flag. Otherwise
+    // an unknown label, an empty or non-list label field, an unknown output, or
+    // a row with neither a label nor an output (a bare `failure: false`) is no
+    // verdict, never a pass.
+    const verdicts: ('passed' | 'failed' | undefined)[] = [];
+    if (result.data !== undefined) {
+        if (Array.isArray(result.data) && result.data.length > 0) verdicts.push(...result.data.map(verdictLabel));
+        else verdicts.push(undefined);
+    }
+    if (result.output !== undefined) verdicts.push(verdictOutput(result.output));
+    if (flagged || verdicts.includes('failed')) return { result, failed: true };
+    if (verdicts.length === 0 || verdicts.includes(undefined)) throw new Error('PROTECT_RESULT_INVALID');
+    return { result, failed: false };
 }
 
 const PROTECT_FLASH_ID = '76';
@@ -92,7 +119,8 @@ export class Protect {
             json: { inputs: [testCase], config: { [templateInfo.eval_id]: templateConfig } },
             timeout: timeoutSeconds * 1000,
         }, EvalResponseHandler) as Promise<BatchRunResult>, timeoutSeconds * 1000);
-        const { result, failed } = protectionResult(response, false);
+        // Tone labels are tones, not verdicts; every other rule reads Passed/Failed.
+        const { result, failed } = protectionResult(response, false, rule.metric !== 'Tone');
         const detected: string[] = result.data;
         const triggered = failed || (rule.type === 'all'
             ? rule.contains.every((value: string) => detected.includes(value))
@@ -135,7 +163,7 @@ export class Protect {
                     timeout,
                 }, EvalResponseHandler) as Promise<BatchRunResult>, deadline - Date.now());
                 let failed: boolean;
-                try { failed = protectionResult(response, true).failed; }
+                try { failed = protectionResult(response, true, true).failed; }
                 catch { return { ...incomplete(1, ['ProtectFlash'], 'PROTECT_RESULT_INVALID'), coverage: { required: 1, executed: 1, completed: 0, skipped: 0, errored: 1 } }; }
                 if (Date.now() >= deadline) throw new Error('PROTECT_TIMEOUT');
                 return {
