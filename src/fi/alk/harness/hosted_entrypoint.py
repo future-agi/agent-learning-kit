@@ -3192,6 +3192,8 @@ async def run_job(
             ),
         )
         from .benchmark_world_dispatch import (
+            _compute_verifier_source_digest,
+            _verify_expected_suite_digest,
             build_hosted_benchmark_agent_driver,
             build_hosted_tau2_user_simulator_driver,
             is_benchmark_world_release,
@@ -3202,6 +3204,7 @@ async def run_job(
             bundle_dir if is_benchmark_world_release(bundle_dir) else None
         )
         benchmark_suite_path: Path | None = None
+        benchmark_expected_suite_digest: str | None = None
         benchmark_agent_driver = None
         benchmark_user_simulator_driver = None
         if benchmark_release_path is not None:
@@ -3212,6 +3215,30 @@ async def run_job(
                 bundle_dir / "user_simulator"
             ).is_dir():
                 benchmark_suite_path = bundle_dir
+            pinned_suite_digest = (
+                getattr(job, "benchmark_suite_digest", None)
+                or getattr(job, "suite_digest", None)
+                or None
+            )
+            if benchmark_suite_path is not None and (
+                benchmark_suite_path.is_file()
+                or (benchmark_suite_path / "suite_release.tar.gz").is_file()
+                or (benchmark_suite_path / "verifier").exists()
+            ):
+                computed_suite_digest = _compute_verifier_source_digest(
+                    benchmark_suite_path
+                )
+                if pinned_suite_digest is not None:
+                    _verify_expected_suite_digest(
+                        benchmark_suite_path,
+                        str(pinned_suite_digest),
+                        actual_source_digest=computed_suite_digest,
+                    )
+                    benchmark_expected_suite_digest = str(pinned_suite_digest)
+                else:
+                    benchmark_expected_suite_digest = computed_suite_digest
+            elif pinned_suite_digest is not None:
+                benchmark_expected_suite_digest = str(pinned_suite_digest)
             benchmark_agent_driver = build_hosted_benchmark_agent_driver(
                 call_runner,
                 scenarios=scenarios,
@@ -3238,6 +3265,7 @@ async def run_job(
             worker_names=contract_worker_names(bundle_dir),
             benchmark_release_path=benchmark_release_path,
             benchmark_suite_path=benchmark_suite_path,
+            benchmark_expected_suite_digest=benchmark_expected_suite_digest,
             benchmark_agent_driver=benchmark_agent_driver,
             benchmark_user_simulator_driver=benchmark_user_simulator_driver,
         )

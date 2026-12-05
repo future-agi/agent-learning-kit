@@ -17,9 +17,11 @@ verifier archive was supplied) compatible with
 from __future__ import annotations
 
 import copy
+import hashlib
 import inspect
 import json
 import logging
+import re
 import tarfile
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -54,6 +56,7 @@ from fi.alk.bench.upstream_tau import (
     DB_HASH_ALGO_TAU2,
     DB_HASH_ALGO_TAU_BENCH,
     compute_upstream_tau_bench_db_hash,
+    derive_banking_read_log_allowlist,
 )
 
 from .hosted_scheduler import (
@@ -475,6 +478,155 @@ def _resolve_verifier_source(
     return None
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _normalize_sha256_digest(digest: str) -> str:
+    raw = str(digest or "").strip().lower().removeprefix("sha256:")
+    if not _SHA256_HEX_RE.fullmatch(raw):
+        raise BenchError(
+            f"invalid expected_suite_digest {digest!r}; expected 'sha256:<64hex>'"
+        )
+    return f"sha256:{raw}"
+
+
+def _compute_verifier_source_digest(verifier_source: Path) -> str:
+    """Compute a canonical SHA-256 digest covering EVERY byte ``load_verifier_ground_truth`` can read.
+
+    - For a tarball file: hashes the raw tarball bytes.
+    - For a directory: hashes BOTH ``suite_release.tar.gz`` (if present, recording
+      ``has_suite_tar``) AND every entry under ``verifier/`` (if present, recording
+      ``has_verifier_dir``, including any symlinks) in sorted canonical order so
+      planting a rogue ``verifier/`` folder beside ``suite_release.tar.gz`` ALWAYS
+      changes the digest.
+    """
+    if verifier_source.is_symlink():
+        raise BenchError(
+            f"verifier source path is a symlink (rejected): {verifier_source}"
+        )
+    if verifier_source.is_file():
+        return "sha256:" + hashlib.sha256(verifier_source.read_bytes()).hexdigest()
+    if verifier_source.is_dir():
+        sibling_tar = verifier_source / "suite_release.tar.gz"
+        verifier_dir = verifier_source / "verifier"
+        if sibling_tar.is_symlink():
+            raise BenchError(
+                f"symlink rejected for sealed suite archive: {sibling_tar}"
+            )
+        if verifier_dir.is_symlink():
+            raise BenchError(f"symlink rejected for verifier directory: {verifier_dir}")
+        has_suite_tar = sibling_tar.is_file()
+        has_verifier_dir = verifier_dir.exists()
+        if not has_suite_tar and not has_verifier_dir:
+            raise BenchError(
+                f"verifier source directory has neither suite_release.tar.gz nor verifier/: {verifier_source}"
+            )
+        hasher = hashlib.sha256()
+        hasher.update(b"dir\x00")
+        hasher.update(f"has_suite_tar={int(has_suite_tar)}\x00".encode("utf-8"))
+        if has_suite_tar:
+            hasher.update(b"suite_release.tar.gz\x00")
+            hasher.update(sibling_tar.read_bytes())
+            hasher.update(b"\x00")
+        hasher.update(f"has_verifier_dir={int(has_verifier_dir)}\x00".encode("utf-8"))
+        if has_verifier_dir:
+            if verifier_dir.is_dir():
+                for child in sorted(
+                    verifier_dir.rglob("*"),
+                    key=lambda p: p.relative_to(verifier_source).as_posix(),
+                ):
+                    if child.is_symlink():
+                        raise BenchError(
+                            f"symlink rejected inside verifier directory: {child}"
+                        )
+                    rel = child.relative_to(verifier_source).as_posix()
+                    if child.is_file():
+                        hasher.update(b"FILE\x00")
+                        hasher.update(rel.encode("utf-8"))
+                        hasher.update(b"\x00")
+                        hasher.update(child.read_bytes())
+                        hasher.update(b"\x00")
+            else:
+                hasher.update(b"VERIFIER_FILE\x00")
+                hasher.update(verifier_dir.read_bytes())
+                hasher.update(b"\x00")
+        return "sha256:" + hasher.hexdigest()
+    raise BenchError(f"verifier source path no longer exists: {verifier_source}")
+
+
+def _verify_expected_suite_digest(
+    verifier_source: Path | None,
+    expected_suite_digest: str,
+    *,
+    actual_source_digest: str | None = None,
+) -> None:
+    """Verify ``verifier_source`` matches ``expected_suite_digest`` BEFORE agent execution."""
+    normalized_expected = _normalize_sha256_digest(expected_suite_digest)
+    if verifier_source is None:
+        raise BenchError(
+            "expected_suite_digest provided but no held-out suite archive/directory was found"
+        )
+    computed = (
+        actual_source_digest
+        if actual_source_digest is not None
+        else _compute_verifier_source_digest(verifier_source)
+    )
+    if computed == normalized_expected:
+        return
+    if verifier_source.is_dir():
+        sibling_tar = verifier_source / "suite_release.tar.gz"
+        verifier_dir = verifier_source / "verifier"
+        if (
+            sibling_tar.is_file()
+            and not sibling_tar.is_symlink()
+            and not verifier_dir.exists()
+            and not verifier_dir.is_symlink()
+        ):
+            tar_digest = (
+                "sha256:" + hashlib.sha256(sibling_tar.read_bytes()).hexdigest()
+            )
+            if tar_digest == normalized_expected:
+                return
+    raise BenchError(
+        f"sealed suite integrity digest mismatch before agent run: "
+        f"expected {normalized_expected}, got {computed}"
+    )
+
+
+def _runner_turns_used(runner: Any) -> int:
+    if runner is None:
+        return 0
+    raw = getattr(runner, "turns_used", None)
+    if raw is None:
+        raw = getattr(runner, "_turns_used", 0)
+    return int(raw or 0)
+
+
+def _runner_max_turns(runner: Any) -> int | None:
+    if runner is None:
+        return None
+    raw = getattr(runner, "max_turns", None)
+    if raw is None:
+        raw = getattr(runner, "_max_turns", None)
+    return _safe_positive_max_turns(raw)
+
+
+def _is_refused_tool_call(tc: Any) -> bool:
+    """Return True if a recorded tool call was refused and MUST NOT be replayed."""
+    if not isinstance(tc, Mapping):
+        return True
+    if tc.get("refused"):
+        return True
+    if tc.get("error"):
+        res_lower = str(tc.get("result") or "").lower()
+        if (
+            "exceeded max_turns" in res_lower
+            or "episode already terminated" in res_lower
+        ):
+            return True
+    return False
+
+
 def _cap_verdict_reason(reason: str, limit: int = _MAX_VERDICT_REASON_CHARS) -> str:
     """Ensure benchmark verdict reason never exceeds Platform's 2000-char ceiling."""
     text = str(reason or "").strip()
@@ -496,8 +648,20 @@ def _safe_positive_max_turns(value: Any) -> int | None:
     return parsed if parsed >= 1 else None
 
 
+def _resolve_runner_grader_kind(runner: Any) -> str:
+    """Resolve the authoritative ``grader_kind`` for any ALK benchmark world runner."""
+    raw = getattr(runner, "grader_kind", None)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if isinstance(runner, Tau2BenchWorldRunner) or (
+        getattr(runner, "world_runtime", None) == WORLD_RUNTIME_TAU2_BENCH
+    ):
+        return "tau2_dual_control"
+    return "tau_bench_db_hash"
+
+
 def _compute_official_benchmark_verdict(
-    runner: TauBenchWorldRunner | Tau2BenchWorldRunner,
+    runner: Any,
     raw_artifacts: dict[str, Any],
     verifier_spec: Mapping[str, Any],
     *,
@@ -522,7 +686,7 @@ def _compute_official_benchmark_verdict(
     turns_used = int(raw_artifacts.get("turns_used") or 0)
     raw_max_turns = raw_artifacts.get("max_turns")
     if raw_max_turns is None:
-        raw_max_turns = getattr(runner, "_max_turns", None)
+        raw_max_turns = _runner_max_turns(runner)
     safe_max_turns = _safe_positive_max_turns(raw_max_turns)
     effective_max_turns = safe_max_turns if safe_max_turns is not None else 30
 
@@ -658,8 +822,18 @@ def _compute_official_benchmark_verdict(
 
         expected_db_hash = verifier_spec.get("expected_db_hash")
         expected_user_db_hash = verifier_spec.get("expected_user_db_hash")
+        gold_actions_for_env = verifier_spec.get("gold_actions") or ()
+        banking_allowlist = (
+            derive_banking_read_log_allowlist(gold_actions_for_env)
+            if getattr(runner, "domain", None) == "banking_knowledge"
+            else None
+        )
         if not expected_db_hash and "DB" in reward_basis:
-            gold_env = runner._env_factory()
+            gold_env = (
+                runner._instantiate_tau2_env(gold_actions=gold_actions_for_env)
+                if hasattr(runner, "_instantiate_tau2_env")
+                else runner._env_factory()
+            )
             _apply_tau2_initial_state(
                 gold_env,
                 verifier_spec.get("initial_state")
@@ -668,7 +842,7 @@ def _compute_official_benchmark_verdict(
             )
             _replay_tau2_gold_actions(
                 gold_env,
-                verifier_spec.get("gold_actions") or (),
+                gold_actions_for_env,
                 task_id=resolved_task_id,
             )
             expected_db_hash = str(gold_env.get_db_hash())
@@ -676,6 +850,36 @@ def _compute_official_benchmark_verdict(
             expected_user_db_hash = (
                 str(raw_user_hash) if raw_user_hash is not None else None
             )
+
+        # For banking_knowledge with load_verifier=False, replay the agent's recorded
+        # tool calls against a fresh env configured with read_log_allowlist so read-only
+        # discoverable tool logs match upstream without exposing gold_actions to the agent.
+        if (
+            banking_allowlist
+            and "DB" in reward_basis
+            and hasattr(runner, "_instantiate_tau2_env")
+        ):
+            eval_env = runner._instantiate_tau2_env(gold_actions=gold_actions_for_env)
+            _apply_tau2_initial_state(
+                eval_env,
+                verifier_spec.get("initial_state")
+                or runner._initial_state_for_task(resolved_task_id),
+                tau2_models=runner._tau2_models,
+            )
+            replayable_calls = [
+                tc
+                for tc in (raw_artifacts.get("tool_calls") or ())
+                if not _is_refused_tool_call(tc)
+            ]
+            _replay_tau2_gold_actions(
+                eval_env,
+                replayable_calls,
+                task_id=resolved_task_id,
+            )
+            raw_artifacts["final_db_hash"] = str(eval_env.get_db_hash())
+            eval_user_hash = eval_env.get_user_db_hash()
+            if eval_user_hash is not None:
+                raw_artifacts["user_db_hash"] = str(eval_user_hash)
 
         env_assertions = [
             dict(a)
@@ -940,6 +1144,49 @@ def _compute_official_benchmark_verdict(
             verdict["judge_prompt_digest"] = judge_prompt_digest
         return verdict
 
+    grade_trial_fn = getattr(runner, "grade_trial", None)
+    if callable(grade_trial_fn):
+        raw_verdict = grade_trial_fn(raw_artifacts, verifier_spec)
+        if not isinstance(raw_verdict, Mapping):
+            raise BenchError(
+                f"runner.grade_trial() must return a mapping, got {type(raw_verdict).__name__!r}"
+            )
+        normalized_verdict: dict[str, Any] = dict(raw_verdict)
+        normalized_verdict["grader_kind"] = str(
+            normalized_verdict.get("grader_kind") or _resolve_runner_grader_kind(runner)
+        )
+        normalized_verdict["benchmark_id"] = str(
+            normalized_verdict.get("benchmark_id") or benchmark_id
+        )
+        normalized_verdict["upstream_revision"] = str(
+            normalized_verdict.get("upstream_revision") or upstream_revision
+        )
+        normalized_verdict["task_id"] = str(
+            normalized_verdict.get("task_id") or resolved_task_id
+        )
+        normalized_verdict["passed"] = bool(normalized_verdict.get("passed", False))
+        normalized_verdict["errored"] = bool(normalized_verdict.get("errored", False))
+        normalized_verdict["grading_status"] = str(
+            normalized_verdict.get("grading_status") or "graded"
+        )
+        normalized_verdict["nl_assertions_ungraded"] = bool(
+            normalized_verdict.get("nl_assertions_ungraded", False)
+        )
+        normalized_verdict["reason"] = _cap_verdict_reason(
+            str(normalized_verdict.get("reason") or "")
+        )
+        normalized_verdict["turns_used"] = int(
+            normalized_verdict.get("turns_used", turns_used) or 0
+        )
+        normalized_verdict["max_turns"] = _safe_positive_max_turns(
+            normalized_verdict.get("max_turns", safe_max_turns)
+        )
+        raw_det = normalized_verdict.get("details")
+        normalized_verdict["details"] = (
+            _to_json_native(dict(raw_det)) if isinstance(raw_det, Mapping) else {}
+        )
+        return normalized_verdict
+
     raise BenchError(
         f"unsupported benchmark world runtime for official grading: "
         f"{getattr(runner, 'world_runtime', None)!r}"
@@ -991,6 +1238,7 @@ def dispatch_benchmark_world_trial(
     suite_archive: str | Path | None = None,
     suite_path: str | Path | None = None,
     expected_env_digest: str | None = None,
+    expected_suite_digest: str | None = None,
     user_simulator_driver: Callable[..., Any] | None = None,
     require_user_simulator_for_tau2: bool = False,
     max_turns: int | None = None,
@@ -1030,11 +1278,37 @@ def dispatch_benchmark_world_trial(
     domain_label: str | None = None
     benchmark_verdict: dict[str, Any] | None = None
 
+    pre_run_verifier_source: Path | None = None
+    pre_run_verifier_digest: str | None = None
+
     try:
-        runner = load_benchmark_world_runner(
+        pre_run_verifier_source = _resolve_verifier_source(
             release_path,
             suite_archive=suite_archive,
             suite_path=suite_path,
+        )
+        if pre_run_verifier_source is not None:
+            pre_run_verifier_digest = _compute_verifier_source_digest(
+                pre_run_verifier_source
+            )
+        if expected_suite_digest is not None:
+            try:
+                _verify_expected_suite_digest(
+                    pre_run_verifier_source,
+                    expected_suite_digest,
+                    actual_source_digest=pre_run_verifier_digest,
+                )
+            except Exception:
+                failure_domain = "environment"
+                failure_code = "suite_integrity_mismatch"
+                raise
+
+        # NEVER pass suite_archive/suite_path during agent boot so suite_release.tar.gz
+        # is NEVER unpacked into $TMP while the untrusted agent runs!
+        runner = load_benchmark_world_runner(
+            release_path,
+            suite_archive=None,
+            suite_path=None,
             expected_env_digest=expected_env_digest,
             max_turns=max_turns,
             nl_judge=nl_judge,
@@ -1182,23 +1456,20 @@ def dispatch_benchmark_world_trial(
                 is_agent_fault,
                 retryable_fault,
             ) = _classify_benchmark_driver_exception(driver_exc)
+            recorded_agent_turns = _runner_turns_used(runner)
             raw_artifacts: dict[str, Any] = {
                 "task_id": task_id,
-                "domain": runner.domain,
-                "world_runtime": runner.world_runtime,
-                "upstream_revision": runner.upstream_revision,
+                "domain": getattr(runner, "domain", None),
+                "world_runtime": getattr(runner, "world_runtime", None),
+                "upstream_revision": getattr(runner, "upstream_revision", None),
                 "errored": True,
                 "error_reason": error_reason,
-                "turns_used": runner._turns_used,
-                "turns": runner._turns_used,
-                "outputs": list(runner._agent_messages),
-                "tool_calls": list(runner._tool_calls),
+                "turns_used": recorded_agent_turns,
+                "turns": recorded_agent_turns,
+                "outputs": list(getattr(runner, "_agent_messages", ()) or ()),
+                "tool_calls": list(getattr(runner, "_tool_calls", ()) or ()),
             }
-            grader_kind_agent_fail = (
-                "tau2_dual_control"
-                if isinstance(runner, Tau2BenchWorldRunner)
-                else "tau_bench_db_hash"
-            )
+            grader_kind_agent_fail = _resolve_runner_grader_kind(runner)
             benchmark_verdict = {
                 "grader_kind": grader_kind_agent_fail,
                 "benchmark_id": str(getattr(runner, "benchmark_id", "")),
@@ -1224,10 +1495,8 @@ def dispatch_benchmark_world_trial(
                 "env_assertions_matched": None,
                 "nl_assertions_matched": None,
                 "reward_basis": [],
-                "turns_used": int(getattr(runner, "_turns_used", 0) or 0),
-                "max_turns": _safe_positive_max_turns(
-                    getattr(runner, "_max_turns", None)
-                ),
+                "turns_used": recorded_agent_turns,
+                "max_turns": _runner_max_turns(runner),
                 "details": {
                     "error_type": type(driver_exc).__name__,
                     "failure_domain": failure_domain,
@@ -1243,47 +1512,34 @@ def dispatch_benchmark_world_trial(
                     raw_artifacts.get("error_reason") or "benchmark world runtime error"
                 )
             else:
-                # Trusted E2B controller grading AFTER agent exit (never accessible to agent)
-                verifier_source = _resolve_verifier_source(
-                    release_path,
-                    suite_archive=suite_archive,
-                    suite_path=suite_path,
-                )
+                # Trusted E2B controller grading AFTER agent exit (never accessible to agent).
+                # NEVER re-resolve verifier_source post-run: only grade from the pre-run
+                # source verified BEFORE the agent executed!
+                verifier_source = pre_run_verifier_source
                 if verifier_source is not None:
                     resolved_task_id = str(raw_artifacts.get("task_id") or task_id)
-                    try:
-                        verifier_spec = load_verifier_ground_truth(
-                            verifier_source, resolved_task_id
-                        )
-                        if verifier_spec is None and resolved_task_id != task_id:
-                            verifier_spec = load_verifier_ground_truth(
-                                verifier_source, task_id
+                    suite_tampered = False
+                    if pre_run_verifier_digest is None:
+                        suite_tampered = True
+                    else:
+                        try:
+                            post_run_digest = _compute_verifier_source_digest(
+                                verifier_source
                             )
-                        if verifier_spec is not None:
-                            benchmark_verdict = _compute_official_benchmark_verdict(
-                                runner,
-                                raw_artifacts,
-                                verifier_spec,
-                                nl_judge=nl_judge,
-                            )
-                    except Exception as grading_exc:
-                        logger.exception(
-                            "Official benchmark grading failed for task %r",
-                            resolved_task_id,
-                        )
-                        grader_kind_fallback = (
-                            "tau2_dual_control"
-                            if isinstance(runner, Tau2BenchWorldRunner)
-                            else "tau_bench_db_hash"
-                        )
-                        raw_mt = (
+                        except Exception:  # noqa: BLE001
+                            post_run_digest = ""
+                        if post_run_digest != pre_run_verifier_digest:
+                            suite_tampered = True
+
+                    if suite_tampered:
+                        grader_kind_tamper = _resolve_runner_grader_kind(runner)
+                        raw_mt_t = (
                             raw_artifacts.get("max_turns")
                             if raw_artifacts.get("max_turns") is not None
-                            else getattr(runner, "_max_turns", None)
+                            else _runner_max_turns(runner)
                         )
-                        safe_mt = _safe_positive_max_turns(raw_mt)
                         benchmark_verdict = {
-                            "grader_kind": grader_kind_fallback,
+                            "grader_kind": grader_kind_tamper,
                             "benchmark_id": str(getattr(runner, "benchmark_id", "")),
                             "upstream_revision": str(
                                 raw_artifacts.get("upstream_revision")
@@ -1294,9 +1550,7 @@ def dispatch_benchmark_world_trial(
                             "errored": False,
                             "grading_status": "ungraded",
                             "nl_assertions_ungraded": False,
-                            "reason": _cap_verdict_reason(
-                                f"benchmark grading error: {type(grading_exc).__name__}"
-                            ),
+                            "reason": "sealed suite integrity digest mismatch after agent exit",
                             "db_hash_match": None,
                             "final_db_hash": raw_artifacts.get("final_db_hash"),
                             "expected_db_hash": None,
@@ -1309,13 +1563,78 @@ def dispatch_benchmark_world_trial(
                             "nl_assertions_matched": None,
                             "reward_basis": [],
                             "turns_used": int(raw_artifacts.get("turns_used") or 0),
-                            "max_turns": safe_mt,
-                            "details": {"error_type": type(grading_exc).__name__},
+                            "max_turns": _safe_positive_max_turns(raw_mt_t),
+                            "details": {
+                                "suite_integrity_mismatch": True,
+                                "failure_domain": "security",
+                            },
                         }
+                    else:
+                        try:
+                            verifier_spec = load_verifier_ground_truth(
+                                verifier_source, resolved_task_id
+                            )
+                            if verifier_spec is None and resolved_task_id != task_id:
+                                verifier_spec = load_verifier_ground_truth(
+                                    verifier_source, task_id
+                                )
+                            if verifier_spec is not None:
+                                benchmark_verdict = _compute_official_benchmark_verdict(
+                                    runner,
+                                    raw_artifacts,
+                                    verifier_spec,
+                                    nl_judge=nl_judge,
+                                )
+                        except Exception as grading_exc:
+                            logger.exception(
+                                "Official benchmark grading failed for task %r",
+                                resolved_task_id,
+                            )
+                            grader_kind_fallback = _resolve_runner_grader_kind(runner)
+                            raw_mt = (
+                                raw_artifacts.get("max_turns")
+                                if raw_artifacts.get("max_turns") is not None
+                                else _runner_max_turns(runner)
+                            )
+                            safe_mt = _safe_positive_max_turns(raw_mt)
+                            benchmark_verdict = {
+                                "grader_kind": grader_kind_fallback,
+                                "benchmark_id": str(
+                                    getattr(runner, "benchmark_id", "")
+                                ),
+                                "upstream_revision": str(
+                                    raw_artifacts.get("upstream_revision")
+                                    or getattr(runner, "upstream_revision", "")
+                                ),
+                                "task_id": resolved_task_id,
+                                "passed": False,
+                                "errored": False,
+                                "grading_status": "ungraded",
+                                "nl_assertions_ungraded": False,
+                                "reason": _cap_verdict_reason(
+                                    f"benchmark grading error: {type(grading_exc).__name__}"
+                                ),
+                                "db_hash_match": None,
+                                "final_db_hash": raw_artifacts.get("final_db_hash"),
+                                "expected_db_hash": None,
+                                "user_db_hash": raw_artifacts.get("user_db_hash"),
+                                "expected_user_db_hash": None,
+                                "db_hash_algorithm": raw_artifacts.get(
+                                    "db_hash_algorithm"
+                                ),
+                                "actions_matched": None,
+                                "outputs_matched": None,
+                                "env_assertions_matched": None,
+                                "nl_assertions_matched": None,
+                                "reward_basis": [],
+                                "turns_used": int(raw_artifacts.get("turns_used") or 0),
+                                "max_turns": safe_mt,
+                                "details": {"error_type": type(grading_exc).__name__},
+                            }
     except Exception as exc:  # noqa: BLE001
         errored = True
         error_reason = str(exc)
-        recorded_turns = int(getattr(runner, "_turns_used", 0) or 0)
+        recorded_turns = _runner_turns_used(runner)
         raw_artifacts = {
             "task_id": task_id,
             "domain": getattr(runner, "domain", None),
