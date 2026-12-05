@@ -175,6 +175,32 @@ def test_world_index_and_rng_are_carried_through_unchanged() -> None:
     assert world.rng is rng
 
 
+def test_sql_ascii_catalogue_names_are_text_at_the_world_boundary() -> None:
+    class SQLAsciiStore(FakeStore):
+        def query(self, statement: str, params: tuple = ()) -> list[dict[str, Any]]:
+            return [
+                {
+                    key: value.encode() if isinstance(value, str) else value
+                    for key, value in row.items()
+                }
+                for row in super().query(statement, params)
+            ]
+
+    store = SQLAsciiStore(
+        {"orders": [{"id": "one", "item": "before"}]},
+        primary_keys={"orders": ["id"]},
+        columns={"orders": {"id", "item"}},
+    )
+    world = HostedWorld(
+        store,
+        world_index=0,
+        rng=random.Random(0),
+        baseline_row_counts={"orders": 1},
+    )
+
+    assert world.change("orders", "one", {"item": "after"}) == 1
+
+
 def test_checkpoint_and_revert_delegate_complete_state_to_hosted_store() -> None:
     world = _world(
         {"orders": [{"id": 1, "item": "before"}]},
@@ -663,7 +689,7 @@ def test_read_only_dunder_lookups_stay_plain_attribute_errors() -> None:
         view.__wrapped__
 
 
-# --- call(): not implemented, the http_tool shim's wire format is unpinned ------------------
+# --- call(): a tool with no bound service endpoint is unavailable ------------------------
 
 
 def test_call_is_unavailable() -> None:

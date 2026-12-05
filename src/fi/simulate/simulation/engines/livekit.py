@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import contextvars
 import json
 import math
 import logging
@@ -14,7 +15,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from pathlib import Path
 from collections.abc import Awaitable, Callable
-from typing import Any, AsyncIterable
+from typing import Any, AsyncIterable, AsyncIterator
 from uuid import uuid4
 
 try:
@@ -64,6 +65,15 @@ from .caller_barge_in import (
     selected_call_indices,
 )
 from .opening import PromptOpeningGate
+from .call_actor_voice import (
+    SILENCE_RMS,
+    CallActorsOnCall,
+    CallActorVoice,
+    at_level,
+    with_call_actor_turns,
+    world_access,
+    world_records,
+)
 from fi.simulate.agent.definition import (
     AgentDefinition,
     LiveKitSimulatorRuntime,
@@ -93,7 +103,12 @@ from fi.simulate.endpoints.originators import (
 )
 from fi.simulate.simulation.bridge import LiveKitAudioBridge
 from fi.simulate.simulation.bridge.audio import PCMResampler
-from fi.simulate.simulation.livekit_models import LiveKitModels, build_livekit_models
+from fi.simulate.simulation.livekit_models import (
+    LiveKitModels,
+    build_livekit_llm,
+    build_livekit_models,
+    build_livekit_tts,
+)
 from fi.simulate.recording.room_recorder import (
     RoomRecorder,
     mix_recordings,
@@ -107,8 +122,30 @@ from fi.simulate.runtime import (
     new_run_id,
 )
 from fi.simulate.simulation.engines.base import BaseEngine
+from fi.simulate.simulation.engines.livekit_text import (
+    AGENT_STATE_ATTRIBUTE,
+    CALL_ACTORS_MESSAGE,
+    CALL_ACTORS_REFUSED,
+    CHAT_TOPIC,
+    LINE_NOT_SENT,
+    NO_AUDIO_TRACK,
+    NO_REPLY,
+    NO_REPLY_MESSAGE,
+    ONE_ANSWER_MESSAGE,
+    TEXT_REHEARSAL,
+    UNSUPPORTED_TRANSPORT,
+    CallerLineSender,
+    TargetTurnGate,
+    line_not_sent_message,
+    unsupported_transport_message,
+    without_timings,
+)
 from fi.simulate.simulation.generator import ScenarioGenerator
 from fi.simulate.simulation.models import Persona, Scenario, TestCaseResult, TestReport
+from fi.simulate.simulation.call_actors import (
+    ACTOR_VOICES_ALIAS,
+    ACTOR_WORLD_ALIAS,
+)
 from fi.simulate.simulation.voice_prompt import (
     HOLD_MARKER,
     CallType,
@@ -700,6 +737,8 @@ class _TestRunnerAgent(Agent):
         self._min_turn_messages = min_turn_messages
         self._session_turn_handling = turn_handling
         self._session: AgentSession | None = None
+        # The event that closed the session, so a case can report what closed it.
+        self.session_close: Any | None = None
         self._end_requested = asyncio.Event()
         self._end_speech_handle: Any | None = None
         self._hold_check: asyncio.Task | None = None
@@ -708,6 +747,11 @@ class _TestRunnerAgent(Agent):
         self._usage_collector = metrics.ModelUsageCollector()
         self._prompt_opening: PromptOpeningGate | None = None
         self._caller_barge_in: CallerBargeIn | None = None
+        # Told about each committed agent turn; True while an actor holds the line.
+        self._call_actor_turn: Any = None
+        # The person's speech so far, so a background voice is set against how loud they are.
+        self._voice_squares = 0.0
+        self._voice_samples = 0
 
     async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
         if self._call_over:
@@ -717,6 +761,14 @@ class _TestRunnerAgent(Agent):
         gate = self._prompt_opening
         if gate is not None and not gate.accepts(new_message.text_content):
             logger.info("prompt opening gate: waiting after non-interactive disclosure")
+            raise StopResponse()
+        if self._call_actor_turn is not None and await self._call_actor_turn(
+            new_message.text_content or ""
+        ):
+            # Someone else holds the line and has answered this turn; the person stays silent.
+            if self._session is not None:
+                self._session.history.insert(new_message)
+            await _remember_answered_turn(self, new_message)
             raise StopResponse()
         if self._caller_barge_in is not None:
             self._caller_barge_in.target_ended()
@@ -824,6 +876,7 @@ class _TestRunnerAgent(Agent):
         *,
         participant_kinds: list | None = None,
         participant_identity: str | None = None,
+        text_rehearsal: bool = False,
     ) -> AgentSession:
         session = AgentSession(
             stt=self.stt,
@@ -833,6 +886,12 @@ class _TestRunnerAgent(Agent):
             turn_handling=self._session_turn_handling,
         )
         self._session = session
+        self.session_close = None
+
+        def on_close(event: Any) -> None:
+            self.session_close = event
+
+        session.on("close", on_close)
         session.on(
             "metrics_collected",
             lambda event: self._usage_collector.collect(event.metrics),
@@ -892,12 +951,18 @@ class _TestRunnerAgent(Agent):
         }
         if participant_identity:
             room_kwargs["participant_identity"] = participant_identity
+        if text_rehearsal:
+            # No audio track is published, so the agent's speech-to-text has nothing to hear and
+            # nothing to bill; the caller hears nothing and reads the agent's text instead.
+            room_kwargs["audio_input"] = False
+            room_kwargs["audio_output"] = False
         await session.start(
             self,
             room=room,
             room_options=RoomOptions(**room_kwargs),
         )
-        await self._maybe_start_background_audio(room, session)
+        if not text_rehearsal:
+            await self._maybe_start_background_audio(room, session)
         return session
 
     async def _maybe_start_background_audio(
@@ -916,7 +981,12 @@ class _TestRunnerAgent(Agent):
             # Nothing stands behind a recording, and a room behind one gives the game away.
             logger.info("mailbox answered, so ambience is dropped (noise %r)", source)
             source = ""
-        if not source and not tone_style and not _answered_by_voicemail():
+        if (
+            not source
+            and not tone_style
+            and not _answered_by_voicemail()
+            and not _bound_call_actor_voices()
+        ):
             return
 
         try:
@@ -1285,6 +1355,20 @@ class _TestRunnerAgent(Agent):
         logger.info("simulator hold rescue generating check-in")
         session.generate_reply(instructions=_HOLD_CHECK_IN)
 
+    def _hear_own_voice(self, frame: Any) -> None:
+        samples = array.array("h", bytes(frame.data))
+        squares = sum(sample * sample for sample in samples)
+        # Speech only: pauses would make the person seem quieter than they sound.
+        if samples and squares / len(samples) > SILENCE_RMS**2:
+            self._voice_squares += squares
+            self._voice_samples += len(samples)
+
+    def voice_rms(self) -> float | None:
+        """The person's speech level so far, or None before they have said anything."""
+        if not self._voice_samples:
+            return None
+        return math.sqrt(self._voice_squares / self._voice_samples)
+
     async def tts_node(self, text: AsyncIterable[str], model_settings: ModelSettings):
         started = time.monotonic()
         frames = 0
@@ -1300,6 +1384,8 @@ class _TestRunnerAgent(Agent):
                         time.monotonic() - started,
                     )
                 frames += 1
+                if self._call_actor_turn is not None:
+                    self._hear_own_voice(frame)
                 yield frame
         except asyncio.CancelledError:
             state = "cancelled"
@@ -1581,6 +1667,30 @@ async def _without_hold_marker(
             on_unspoken(text)
 
 
+async def _announce_call(provider_call_id: str | None) -> None:
+    """Tell the hosting harness the provider's id for the call just placed. Never fails the call."""
+    on_call_connected = CALL_CONNECTED.get()
+    if on_call_connected is None or not provider_call_id:
+        return
+    try:
+        await on_call_connected(provider_call_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "voice call connected callback failed", exc_info=redacted_exc_info(exc)
+        )
+
+
+def _announce_in_background(provider_call_id: str | None) -> asyncio.Task[None]:
+    return asyncio.create_task(_announce_call(provider_call_id))
+
+
+async def _settle_announcement(task: asyncio.Task[None], timeout: float) -> None:
+    done, _ = await asyncio.wait({task}, timeout=max(timeout, 0.0))
+    if not done:
+        task.cancel()
+        task.add_done_callback(_consume_background_task_result)
+
+
 class LiveKitEngine(BaseEngine):
     async def run(
         self,
@@ -1600,6 +1710,7 @@ class LiveKitEngine(BaseEngine):
         cleanup_timeout: float = 30.0,
         conversation_direction: str = "simulator_first",
         agent_first_silence_timeout_seconds: float = 120.0,
+        text_rehearsal: bool = False,
         recording_root: str | Path = "recordings",
         recording_case_directory: str | Path | None = None,
         run_id: str | None = None,
@@ -1764,7 +1875,7 @@ class LiveKitEngine(BaseEngine):
                         invocation_id=invocation_id,
                         room_name=room_name,
                         case_directory=case_directory,
-                        record_audio=record_audio,
+                        record_audio=record_audio and not text_rehearsal,
                         recorder_sample_rate=recorder_sample_rate,
                         recorder_join_delay=recorder_join_delay,
                         min_turn_messages=min_turn_messages,
@@ -1774,7 +1885,9 @@ class LiveKitEngine(BaseEngine):
                         cleanup_timeout=cleanup_timeout,
                         conversation_direction=conversation_direction,
                         agent_first_silence_timeout_seconds=agent_first_silence_timeout_seconds,
-                        barge_in_selected=index in selected_barge_in_cases,
+                        barge_in_selected=index in selected_barge_in_cases
+                        and not text_rehearsal,
+                        text_rehearsal=text_rehearsal,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -1902,6 +2015,7 @@ class LiveKitEngine(BaseEngine):
         conversation_direction: str,
         agent_first_silence_timeout_seconds: float,
         barge_in_selected: bool = False,
+        text_rehearsal: bool = False,
     ) -> _CaseOutcome:
         # Teardown is a run of independent steps that each used to take the full
         # ``cleanup_timeout``. Ten of them at up to sixty seconds is six hundred seconds of
@@ -1917,7 +2031,7 @@ class LiveKitEngine(BaseEngine):
             if not _cleanup_started:
                 _cleanup_started.append(time.monotonic())
             spent = time.monotonic() - _cleanup_started[0]
-            remaining = max(0.1, cleanup_timeout - spent)
+            remaining = max(0.1, _cleanup_limit(cleanup_timeout) - spent)
             return min(cap, remaining)
 
         api_key = os.environ.get(runtime.api_key_env)
@@ -1942,6 +2056,7 @@ class LiveKitEngine(BaseEngine):
         target_transcription_handler_registered = False
         target_transcription_tasks: set[asyncio.Task[None]] = set()
         caller_barge_in: CallerBargeIn | None = None
+        call_actors = CallActorsOnCall([], seed="", play=None, say=None)
         # Set the moment the conversation ends. A target transcription stream
         # still in flight at that point is the target's final utterance; it must
         # be recorded into the transcript, but WITHOUT triggering another
@@ -1954,6 +2069,8 @@ class LiveKitEngine(BaseEngine):
         # chat context. These are merged into the report so the trailing target
         # turn is never lost.
         captured_target_turns: list[dict[str, Any]] = []
+        # Text rehearsal: when each captured agent turn began, to tell a reply from a greeting.
+        target_turns_opened: list[float] = []
         # Bridged targets reach the simulator only through its STT. A segment that
         # turns final while the session closes is never committed to its history,
         # so the final segments are kept here to restore that trailing text.
@@ -2003,6 +2120,7 @@ class LiveKitEngine(BaseEngine):
         caller_verification: str | None = None
         audio_bridge: LiveKitAudioBridge | None = None
         bridge_task: asyncio.Task[None] | None = None
+        announce_task: asyncio.Task[None] | None = None
         case_started_at = datetime.now(timezone.utc)
         transport = agent_definition.transport or TelephonyTransport()
         profile = _resolve_target_profile(transport.kind)
@@ -2017,6 +2135,33 @@ class LiveKitEngine(BaseEngine):
         sip_answer_timeout = transport.answer_timeout_seconds or max(
             connect_timeout, 60.0
         )
+        if text_rehearsal and not profile.uses_external_room:
+            return _failure_outcome(
+                TestCaseStatus.FAILED,
+                FailureStage.PREPARING,
+                UNSUPPORTED_TRANSPORT,
+                unsupported_transport_message(transport.kind),
+            )
+        if text_rehearsal and _bound_call_actor_voices():
+            return _failure_outcome(
+                TestCaseStatus.FAILED,
+                FailureStage.PREPARING,
+                CALL_ACTORS_REFUSED,
+                CALL_ACTORS_MESSAGE,
+            )
+        caller_lines: CallerLineSender | None = None
+        target_turn_gate: TargetTurnGate | None = None
+        if text_rehearsal:
+
+            def target_agent_state() -> str | None:
+                if target is None:
+                    return None
+                one = room.remote_participants.get(target.identity)
+                return (getattr(one, "attributes", None) or {}).get(
+                    AGENT_STATE_ATTRIBUTE
+                )
+
+            target_turn_gate = TargetTurnGate(target_agent_state)
 
         def buffer_target_transcription(
             reader: "rtc.TextStreamReader",
@@ -2314,16 +2459,36 @@ class LiveKitEngine(BaseEngine):
                     room,
                     participant_kinds=session_participant_kinds,
                     participant_identity=session_participant_identity,
+                    text_rehearsal=text_rehearsal,
                 ),
                 timeout=connect_timeout,
             )
+            if text_rehearsal:
+                caller_lines = CallerLineSender(
+                    lambda text: room.local_participant.send_text(
+                        text, topic=CHAT_TOPIC
+                    ),
+                    opened=lambda: target_turns_opened,
+                    state=target_agent_state,
+                )
+                session.on("conversation_item_added", caller_lines.on_item_added)
+                room.on(
+                    "participant_attributes_changed",
+                    lambda changed, one: _note_target_state(
+                        caller_lines, target, changed, one
+                    ),
+                )
             if barge_in_selected:
                 caller_barge_in = CallerBargeIn(
                     session=session,
                     agent=customer_agent,
                     model=models.llm,
                     tts=models.tts,
-                    audio_output=_RoomInterjectionAudio(session.room_io.audio_output),
+                    audio_output=_RoomInterjectionAudio(
+                        _session_room_io(
+                            session, getattr(customer_agent, "session_close", None)
+                        ).audio_output
+                    ),
                     language=caller_language(persona),
                     seed=f"{run_id}:{test_case_id}",
                     propensity=(
@@ -2342,6 +2507,13 @@ class LiveKitEngine(BaseEngine):
 
                 session.on("agent_state_changed", on_simulator_state_changed)
 
+            call_actors = self._call_actors_on_call(
+                customer_agent, models, session, seed=run_id
+            )
+            customer_agent._call_actor_turn = (
+                call_actors.agent_turn if call_actors else None
+            )
+            call_actors.prepare_menu()
 
             # "Agent speaks first" is a four-second race for speech ONSET, not four seconds of
             # silence after the target finishes. Register before dispatch/readiness so even an
@@ -2454,6 +2626,7 @@ class LiveKitEngine(BaseEngine):
                     )
                     provider_call_id = audio_bridge.call_id
                     bridge_task = asyncio.create_task(audio_bridge.run())
+                    announce_task = _announce_in_background(provider_call_id)
                 except asyncio.TimeoutError:
                     outcome = _failure_outcome(
                         TestCaseStatus.TIMED_OUT,
@@ -2473,15 +2646,7 @@ class LiveKitEngine(BaseEngine):
                             "transport": transport.kind,
                         },
                     )
-                    outcome = _failure_outcome(
-                        TestCaseStatus.FAILED,
-                        FailureStage.PREPARING,
-                        "web_bridge_start_failed",
-                        "Failed to start the provider web bridge",
-                        details=_safe_provider_error_details(
-                            exc, operation="web_bridge_start"
-                        ),
-                    )
+                    outcome = _web_bridge_start_failure(exc)
                     raise _PreparationFailed
             if profile.places_outbound_call and api_client is not None:
                 try:
@@ -2587,6 +2752,7 @@ class LiveKitEngine(BaseEngine):
                         call_originator.start(), timeout=connect_timeout
                     )
                     provider_call_id = originated_call.call_id
+                    announce_task = _announce_in_background(provider_call_id)
                 except asyncio.TimeoutError:
                     outcome = _failure_outcome(
                         TestCaseStatus.TIMED_OUT,
@@ -2712,7 +2878,9 @@ class LiveKitEngine(BaseEngine):
             # RoomIO auto-links to the first participant that joined — the
             # recorder, which publishes no audio — so the simulator's STT never
             # hears the target. Re-point it at the target readiness selected.
-            target_room_io = getattr(session, "room_io", None)
+            target_room_io = _session_room_io(
+                session, getattr(customer_agent, "session_close", None)
+            )
             if target_room_io is not None:
                 target_room_io.set_participant(target.identity)
 
@@ -2784,6 +2952,7 @@ class LiveKitEngine(BaseEngine):
                         session,
                         conversation_ended=conversation_ended,
                         captured_target_turns=captured_target_turns,
+                        turns_opened=target_turns_opened if text_rehearsal else None,
                         transcription_errors=transcription_errors,
                         opening_turn=(
                             opening_turn and conversation_direction == "agent_first"
@@ -2795,6 +2964,8 @@ class LiveKitEngine(BaseEngine):
                         opening_followup_started=target_after_preamble_started,
                         prompt_opening=prompt_opening,
                         caller_barge_in=caller_barge_in,
+                        call_actor_turn=call_actors.agent_turn if call_actors else None,
+                        text_turn=target_turn_gate,
                     )
                 )
                 target_transcription_tasks.add(task)
@@ -2815,7 +2986,22 @@ class LiveKitEngine(BaseEngine):
 
             opener: asyncio.Task[None] | None = None
             preamble_opener: asyncio.Task[None] | None = None
-            if conversation_direction == "simulator_first" or _answered_by_voicemail():
+            menu_answers = (
+                conversation_direction == "simulator_first"
+                and not _answered_by_voicemail()
+            )
+            if call_actors.menu() is not None and not menu_answers:
+                call_actors.menu_cannot_answer(
+                    "the agent spoke first, so the person's phone menu never answered"
+                )
+            if call_actors.menu() is not None and menu_answers:
+                # The person's menu answers; the person comes on once it puts the call through. A menu that
+                # could not speak leaves the call to the person, never to a silence on both sides.
+                if not await call_actors.answer_first():
+                    customer_agent.open_conversation()
+            elif (
+                conversation_direction == "simulator_first" or _answered_by_voicemail()
+            ):
                 # A mailbox speaks first and needs no watchdog to break a mutual silence.
                 customer_agent.open_conversation()
             elif prompt_opening is not None:
@@ -2871,6 +3057,7 @@ class LiveKitEngine(BaseEngine):
             customer_agent.end_of_call()
             if caller_barge_in is not None:
                 await caller_barge_in.close()
+            await call_actors.close()
             if stop_reason == "simulator_end_call":
                 wait_for_end_speech = getattr(
                     customer_agent,
@@ -2889,7 +3076,10 @@ class LiveKitEngine(BaseEngine):
                         extra={"run_id": run_id, "test_case_id": test_case_id},
                     )
             _loop = asyncio.get_running_loop()
-            _commit_deadline = _loop.time() + _FINAL_TURN_COMMIT_WAIT_SECONDS
+            # A person's Stop cuts the call where it is: no wait for the turn in flight or the target's last words.
+            _commit_deadline = _loop.time() + (
+                0.0 if stop_reason == "user_canceled" else _FINAL_TURN_COMMIT_WAIT_SECONDS
+            )
             while _loop.time() < _commit_deadline:
                 try:
                     if session.current_speech is None:
@@ -2898,7 +3088,7 @@ class LiveKitEngine(BaseEngine):
                     break
                 await asyncio.sleep(0.2)
             session_messages = _session_messages(session)
-            waited = await _await_target_last_words(
+            waited = 0.0 if stop_reason == "user_canceled" else await _await_target_last_words(
                 speaking=lambda: bool(target_transcription_tasks)
                 or getattr(session, "user_state", None) == "speaking",
                 present=lambda: any(
@@ -2957,7 +3147,9 @@ class LiveKitEngine(BaseEngine):
                 message = "No inbound SIP participant joined before deadline"
             elif stage == FailureStage.READINESS:
                 code = "agent_unavailable"
-                message = "Target agent did not become ready"
+                message = "Target agent did not become ready" + (
+                    NO_AUDIO_TRACK if text_rehearsal else ""
+                )
             else:
                 code = "livekit_connect_timeout"
                 message = "LiveKit setup exceeded its deadline"
@@ -2984,6 +3176,21 @@ class LiveKitEngine(BaseEngine):
                 "The participant that answered is not calling from the customer's configured number",
                 retryable=True,
             )
+        except _SimulatorSessionClosed as closed:
+            # In the message itself: the hosted log prints nothing else of a record.
+            logger.error(
+                "simulator voice session closed run=%s case=%s details=%s",
+                run_id,
+                test_case_id,
+                json.dumps(closed.log_details, sort_keys=True),
+            )
+            outcome = _failure_outcome(
+                TestCaseStatus.FAILED,
+                FailureStage.RUNNING,
+                "livekit_simulator_session_closed",
+                closed.message,
+                details=closed.details,
+            )
         except Exception as exc:
             logger.error(
                 "LiveKit test case failed",
@@ -3009,6 +3216,7 @@ class LiveKitEngine(BaseEngine):
             )
             if caller_barge_in is not None:
                 await caller_barge_in.close()
+            await call_actors.close()
             if customer_agent is not None:
                 customer_agent.end_of_call()
             # Stop the media source before flushing its final transcription.
@@ -3170,6 +3378,8 @@ class LiveKitEngine(BaseEngine):
                         run_id,
                         test_case_id,
                     )
+            if announce_task is not None:
+                await _settle_announcement(announce_task, _cleanup_budget())
             if (
                 api_client is not None
                 and sip_dispatch_rule_id
@@ -3225,6 +3435,17 @@ class LiveKitEngine(BaseEngine):
         messages = _merge_captured_target_turns(messages, captured_target_turns)
         if not target_transcription_mode:
             messages = _append_uncommitted_stt_tail(messages, target_stt_finals)
+        if text_rehearsal:
+            if caller_lines is not None:
+                await caller_lines.settle(_cleanup_budget())
+            outcome = _text_rehearsal_end(
+                outcome,
+                stop_reason=stop_reason,
+                replied=caller_lines.answered()
+                if caller_lines
+                else bool(captured_target_turns),
+                caller_lines=caller_lines,
+            )
         if outcome is None:
             if transcription_errors:
                 outcome = _failure_outcome(
@@ -3236,7 +3457,10 @@ class LiveKitEngine(BaseEngine):
                 )
             elif stop_reason is not None:
                 outcome = _conversation_outcome(
-                    stop_reason, messages, min_turn_messages=min_turn_messages
+                    stop_reason,
+                    messages,
+                    min_turn_messages=min_turn_messages,
+                    text_rehearsal=text_rehearsal,
                 )
             else:
                 outcome = _failure_outcome(
@@ -3245,6 +3469,10 @@ class LiveKitEngine(BaseEngine):
                     "livekit_outcome_missing",
                     "LiveKit test case ended without an outcome",
                 )
+        call_actor_events = call_actors.events()
+        messages = _final_messages(
+            messages, call_actor_events, text_rehearsal=text_rehearsal
+        )
         # Failed calls keep their evidence and original failure, too.
         outcome.messages = messages
         outcome.transcript = "\n".join(
@@ -3255,6 +3483,8 @@ class LiveKitEngine(BaseEngine):
             "completed" if session_to_close is not None else "not_started"
         )
         outcome.metadata["transcript_finalization_errors"] = transcription_errors
+        if text_rehearsal:
+            outcome.metadata["mode"] = TEXT_REHEARSAL
         if recorder is not None:
             _attach_recordings(
                 outcome,
@@ -3301,6 +3531,8 @@ class LiveKitEngine(BaseEngine):
         outcome.metadata.update(
             {
                 "simulator_participant_identity": simulator_identity,
+                "call_actor_events": call_actor_events,
+                "call_actors": call_actors.summary(),
                 "caller_barge_in": (
                     caller_barge_in.summary() if caller_barge_in is not None
                     else {
@@ -3367,6 +3599,101 @@ class LiveKitEngine(BaseEngine):
         )
         return outcome
 
+    def _call_actors_on_call(
+        self, customer_agent: Any, models: Any, session: Any, *, seed: str
+    ) -> CallActorsOnCall:
+        """Every actor this call carries, each in a voice of its own."""
+        llm_config = (getattr(self, "_last_simulator_setup", None) or {}).get("llm_config")
+        player = getattr(customer_agent, "_background_player", None)
+        base = (getattr(self, "_last_simulator_setup", None) or {}).get("tts_config")
+
+        async def heard(note: str) -> None:
+            context = customer_agent.chat_ctx.copy()
+            context.add_message(role="system", content=note)
+            await customer_agent.update_chat_ctx(context)
+
+        def conversation() -> list[str]:
+            # The person's context: the agent is its user, the person its assistant.
+            speakers = {"user": "The agent", "assistant": "The person"}
+            return [
+                f"{speakers[item.role]}: {item.text_content}"
+                for item in customer_agent.chat_ctx.items
+                if getattr(item, "type", "") == "message"
+                and item.role in speakers
+                and item.text_content
+            ]
+
+        async def say(frames: AsyncIterable[Any], text: str, name: str) -> None:
+            # Spoken on the person's line as its own turn, and noted in the person's context.
+            handle = session.say(
+                text, audio=frames, allow_interruptions=False, add_to_chat_ctx=False
+            )
+            waiter = getattr(handle, "wait_for_playout", None)
+            if callable(waiter):
+                try:
+                    await waiter()
+                except asyncio.CancelledError:
+                    # Out of actor time: the line stops, so the person can take the phone back.
+                    handle.interrupt(force=True)
+                    raise
+            await heard(f"{name} said on the line: {text}")
+
+        async def play(
+            frames: AsyncIterable[Any], ratio: float, text: str, name: str
+        ) -> None:
+            level = at_level(frames, ratio, customer_agent.voice_rms())
+            handle = player.play(AudioConfig(_stream_at_mixer_rate(level), volume=1.0))
+            try:
+                await handle.wait_for_playout()
+            except asyncio.CancelledError:
+                handle.stop()
+                raise
+            await heard(
+                f"{name} said nearby, and you heard it: {text} React as you would in person: if it calls"
+                f" for an answer, answer {name} briefly in your next line, then carry on with the call."
+                " What you want from the call stays your own."
+            )
+
+        voices = []
+        for actor in _bound_call_actor_voices():
+            delivery = {
+                key: actor[key] for key in ("speed", "emotion") if actor.get(key)
+            }
+            try:
+                tts = build_livekit_tts(
+                    _with_voice(base, str(actor["voice"]), **delivery),
+                    models.http_session,
+                )
+            except Exception:  # noqa: BLE001 - never the person's voice: the agent could not tell them apart
+                logger.warning("actor %s has no voice of its own", actor.get("id"))
+                tts = None
+            else:
+                # Connected now, as the person's voice is, so a first line is not held up by a cold start.
+                tts.prewarm()
+                tts.on("metrics_collected", customer_agent._usage_collector.collect)
+            voices.append(
+                CallActorVoice(
+                    actor=actor,
+                    model=actor_llm(
+                        actor, models.llm, llm_config, getattr(customer_agent, "_usage_collector", None)
+                    ),
+                    tts=tts,
+                    situation=str(actor.get("situation") or ""),
+                    language=str(actor.get("language") or ""),
+                    report_action=_action_reporter(_bound_call_actors()["actions_file"]),
+                )
+            )
+        return CallActorsOnCall(
+            voices,
+            seed=seed,
+            play=play if player is not None else None,
+            say=say,
+            tools_called=world_access(os.environ.get(ACTOR_WORLD_ALIAS, "")),
+            records=world_records(os.environ.get(ACTOR_WORLD_ALIAS, "")),
+            limits=_bound_call_actors()["limits"],
+            conversation=conversation,
+        )
+
     async def _create_customer_agent(
         self,
         persona: Persona,
@@ -3432,8 +3759,7 @@ class LiveKitEngine(BaseEngine):
             else None
         )
         if persona_voice:
-            field = "model" if tts_config.provider == "deepgram" else "voice"
-            tts_config = tts_config.model_copy(update={field: str(persona_voice)})
+            tts_config = _with_voice(tts_config, str(persona_voice))
         models = await build_livekit_models(
             llm_config=llm_config,
             stt_config=stt_config,
@@ -3533,6 +3859,7 @@ async def _forward_target_transcription(
     *,
     conversation_ended: "asyncio.Event | None" = None,
     captured_target_turns: list[dict[str, Any]] | None = None,
+    turns_opened: list[float] | None = None,
     transcription_errors: list[str] | None = None,
     opening_turn: bool = False,
     opening_preamble_detected: asyncio.Event | None = None,
@@ -3542,6 +3869,8 @@ async def _forward_target_transcription(
     opening_followup_started: asyncio.Event | None = None,
     prompt_opening: PromptOpeningGate | None = None,
     caller_barge_in: CallerBargeIn | None = None,
+    call_actor_turn: Any = None,
+    text_turn: "TargetTurnGate | None" = None,
 ) -> None:
     # Receiver-side wall clock — same clock domain as the simulator's
     # ChatMessage.metrics, and the target's transcript IO is playback-synced
@@ -3550,6 +3879,10 @@ async def _forward_target_transcription(
     # sender's (laptop) clock; skew there would corrupt the derived latencies.
     started_at = time.time()
     logger.info("target transcription stream started")
+    # A turn counts as begun when its stream opens, so one the call's end cuts off still counts.
+    if turns_opened is not None:
+        turns_opened.append(started_at)
+    heard = False
     try:
         if caller_barge_in is not None and hasattr(reader, "__aiter__"):
             chunks: list[str] = []
@@ -3566,7 +3899,10 @@ async def _forward_target_transcription(
             "target transcription stream completed characters=%s", len(transcript)
         )
         if not transcript:
+            if turns_opened is not None:
+                turns_opened.remove(started_at)
             return
+        heard = True
         # Capture the target's turn independently of the simulator session FIRST.
         # Once the session drains it rejects new input ("speech scheduling is
         # paused"), so a closing delivered after the simulator is done never
@@ -3574,7 +3910,9 @@ async def _forward_target_transcription(
         # trailing target turn survives regardless of session state.
         if captured_target_turns is not None:
             captured_target_turns.append(
-                {
+                {"content": transcript}
+                if text_turn is not None
+                else {
                     "content": transcript,
                     "started_speaking_at": started_at,
                     "stopped_speaking_at": stopped_at,
@@ -3627,6 +3965,18 @@ async def _forward_target_transcription(
                     getattr(session, "current_agent", None), message
                 )
                 return
+        ended = conversation_ended is not None and conversation_ended.is_set()
+        if (
+            call_actor_turn is not None
+            and not ended
+            and await call_actor_turn(transcript)
+        ):
+            # Someone else holds the line and has answered this turn; the person stays silent.
+            message = session.history.add_message(role="user", content=transcript)
+            await _remember_answered_turn(
+                getattr(session, "current_agent", None), message
+            )
+            return
         # Only elicit a simulator response while the conversation is live; once
         # it has ended the target's turn is recorded but the simulator stays
         # silent. The turn MUST travel through ``generate_reply(user_input=...)``:
@@ -3634,6 +3984,14 @@ async def _forward_target_transcription(
         # ``session.history``, so a turn only added to the history is invisible
         # to the simulator LLM (it answers as if it heard nothing). The pipeline
         # then persists the message into both contexts once the reply schedules.
+        if text_turn is not None:
+            # Text rehearsal answers a whole reply, not each piece of it (TargetTurnGate).
+            # Numbered here, not when the stream opened: a segment dropped before this point
+            # (empty, refused, held by an actor) must not take the reply's place.
+            reply = await text_turn.finish(text_turn.segment_opened(), transcript)
+            if reply is None:
+                return
+            transcript = reply
         if conversation_ended is None or not conversation_ended.is_set():
             try:
                 session.generate_reply(user_input=transcript)
@@ -3655,6 +4013,8 @@ async def _forward_target_transcription(
             transcription_errors.append("target_transcription_cancelled")
         raise
     except Exception as exc:  # noqa: BLE001
+        if turns_opened is not None and not heard:
+            turns_opened.remove(started_at)
         if transcription_errors is not None:
             transcription_errors.append(f"target_transcription:{type(exc).__name__}")
         logger.warning(
@@ -3855,6 +4215,67 @@ async def _await_target_last_words(
     return loop.time() - started
 
 
+# The hosting harness's Stop, read while a conversation runs: set by the voice environment for one run, so a person's
+# Stop ends the call at once and the call is sealed with what was said up to it.
+STOP_CHECK: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
+    "livekit_stop_check", default=None
+)
+_STOP_POLL_SECONDS = 0.25
+
+# The hosting harness's ear for a placed call: set by its call worker for one run, so a stop can check the call with
+# its provider by id while it is still live.
+CALL_CONNECTED: contextvars.ContextVar[Callable[[str], Awaitable[None]] | None] = (
+    contextvars.ContextVar("livekit_call_connected", default=None)
+)
+
+
+# After a person's Stop the call is sealed with what it has: teardown gets this much in all, so the transcript and the
+# recording reach the harness inside its seal bound (15 s from the stop) however long LiveKit takes to let go.
+_STOPPED_CLEANUP_SECONDS = 8.0
+
+
+# Until when the target is known to be working with nobody speaking (a tool call the harness's world is holding for
+# its timeout), as an epoch second; read while a conversation runs. Unset, the silence backstop is as it always was.
+TARGET_BUSY_UNTIL: contextvars.ContextVar[Callable[[], float | None] | None] = contextvars.ContextVar(
+    "livekit_target_busy_until", default=None
+)
+
+
+def _target_held() -> bool:
+    """Whether the hosting harness says the target is still working on a held tool call."""
+    check = TARGET_BUSY_UNTIL.get()
+    if check is None:
+        return False
+    try:
+        until = check()
+    except Exception:  # noqa: BLE001 - a failing check is no hold
+        return False
+    return until is not None and time.time() < until
+
+
+def _stop_requested() -> bool:
+    check = STOP_CHECK.get()
+    try:
+        return bool(check is not None and check())
+    except Exception:  # noqa: BLE001 - a failing check is no stop
+        return False
+
+
+def _cleanup_limit(cleanup_timeout: float) -> float:
+    """The whole teardown's budget: the run's own, cut short once the person stopped the call."""
+    return min(cleanup_timeout, _STOPPED_CLEANUP_SECONDS) if _stop_requested() else cleanup_timeout
+
+
+async def _wait_for_stop(check: Callable[[], bool]) -> None:
+    while True:
+        try:
+            if check():
+                return
+        except Exception:  # noqa: BLE001 - a failing check never ends the call
+            pass
+        await asyncio.sleep(_STOP_POLL_SECONDS)
+
+
 async def _wait_for_conversation_end(
     room: rtc.Room,
     session: AgentSession,
@@ -3926,6 +4347,9 @@ async def _wait_for_conversation_end(
         )
     if provider_task is not None:
         tasks["provider_disconnected"] = provider_task
+    stop_check = STOP_CHECK.get()
+    if stop_check is not None:
+        tasks["user_canceled"] = asyncio.create_task(_wait_for_stop(stop_check))
     try:
         done, pending = await asyncio.wait(
             set(tasks.values()),
@@ -3955,15 +4379,26 @@ async def _wait_for_conversation_end(
             else:
                 monitor_failures[name] = exc
         for name, exc in monitor_failures.items():
+            extra: dict[str, object] = {
+                "monitor": name,
+                "target_identity": target_identity,
+            }
+            if name == "provider_disconnected" and isinstance(exc, Exception):
+                # Only the sanitized code and status, never the message.
+                extra.update(
+                    _safe_provider_error_details(exc, operation="provider_audio")
+                )
             logger.warning(
                 "conversation end monitor failed",
                 exc_info=redacted_exc_info(exc),
-                extra={"monitor": name, "target_identity": target_identity},
+                extra=extra,
             )
         # A bridge task error is still a real provider-side disconnect.
         if "provider_disconnected" in monitor_failures:
-            completed.add("provider_disconnected")
+            completed.add("provider_bridge_failed")
         for reason in (
+            # The person's Stop outranks every other ending.
+            "user_canceled",
             "simulator_end_call",
             "target_disconnected",
             "room_disconnected",
@@ -3974,6 +4409,7 @@ async def _wait_for_conversation_end(
             "conversation_silence_timeout",
             "conversation_stalled",
             "provider_disconnected",
+            "provider_bridge_failed",
             "closed",
         ):
             if reason in completed:
@@ -4130,7 +4566,8 @@ async def _wait_for_conversation_silence(
             await asyncio.sleep(0.1)
             continue
         now = loop.time()
-        participant_busy = _either_side_busy(session)
+        # A tool call the world holds keeps the target working in silence: the wait starts again once it is answered.
+        participant_busy = _either_side_busy(session) or _target_held()
         floor, _ = _turn_requirements(min_turn_messages)
         # Far enough in for the measured window to beat the fixed one. A third of the floor is a
         # threshold, not a derived figure: enough turns to have timed a reply, well short of done.
@@ -4268,6 +4705,29 @@ def _frame_at_mixer_rate(frame: "rtc.AudioFrame") -> "rtc.AudioFrame":
     )
 
 
+async def _stream_at_mixer_rate(frames: AsyncIterable[Any]) -> AsyncIterator[Any]:
+    """A voice's audio at the mixer's rate. The mixer reinterprets what it is given, so a voice made at
+    another rate would play fast and high. One resampler per stream, as its state carries between frames."""
+    resampler = None
+    async for frame in frames:
+        if frame.sample_rate == _BACKGROUND_MIXER_RATE:
+            yield frame
+            continue
+        resampler = resampler or PCMResampler(
+            from_rate=frame.sample_rate,
+            to_rate=_BACKGROUND_MIXER_RATE,
+            channels=frame.num_channels,
+        )
+        converted = resampler.convert(bytes(frame.data))
+        if converted:
+            yield rtc.AudioFrame(
+                data=converted,
+                sample_rate=_BACKGROUND_MIXER_RATE,
+                num_channels=frame.num_channels,
+                samples_per_channel=len(converted) // (2 * frame.num_channels),
+            )
+
+
 def _tone_frame(hz: float, seconds: float) -> "rtc.AudioFrame":
     """One frame of sine, faded in and out: a burst at full amplitude clicks and a detector hears the click."""
     total = int(_BACKGROUND_MIXER_RATE * seconds)
@@ -4289,6 +4749,54 @@ def _tone_frame(hz: float, seconds: float) -> "rtc.AudioFrame":
         num_channels=1,
         samples_per_channel=total,
     )
+
+
+def _with_voice(tts_config: Any, voice: str, **delivery: Any) -> Any:
+    """This TTS setting in another voice. Deepgram encodes the voice in the model name (``aura-*``)."""
+    field = "model" if tts_config.provider == "deepgram" else "voice"
+    return tts_config.model_copy(update={field: voice, **delivery})
+
+
+def _bound_call_actors() -> dict[str, Any]:
+    """The speaking actors this call carries and the limits in force; set per scenario by the call runner, as
+    `{"voices": [...], "limits": {...}}` (a bare list is voices with the default limits)."""
+    try:
+        bound = json.loads(os.environ.get(ACTOR_VOICES_ALIAS, "") or "[]")
+    except ValueError:
+        return {"voices": [], "limits": None, "actions_file": None}
+    if isinstance(bound, list):
+        bound = {"voices": bound, "limits": None}
+    if not isinstance(bound, dict):
+        return {"voices": [], "limits": None, "actions_file": None}
+    voices = bound.get("voices")
+    limits = bound.get("limits")
+    actions = bound.get("actions_file")
+    return {
+        "voices": [one for one in voices if isinstance(one, dict)] if isinstance(voices, list) else [],
+        "limits": limits if isinstance(limits, dict) else None,
+        "actions_file": actions if isinstance(actions, str) and actions else None,
+    }
+
+
+def _action_reporter(path: str | None) -> Callable[[dict[str, Any]], None] | None:
+    """Where an actor's decided action goes: one JSON line in the file the run reads during the call. The run, which
+    holds the trial's token, sends it through the world's door; this process never does."""
+    if not path:
+        return None
+
+    def report(action: dict[str, Any]) -> None:
+        try:
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(action, default=str) + "\n")
+        except OSError:
+            logger.warning("an actor's action could not be handed to the run")
+
+    return report
+
+
+def _bound_call_actor_voices() -> list[dict[str, Any]]:
+    """The speaking actors this call carries; set per scenario by the call runner."""
+    return _bound_call_actors()["voices"]
 
 
 def _answered_by_voicemail() -> bool:
@@ -4784,6 +5292,20 @@ def _caller_never_spoke(messages: list[dict[str, Any]]) -> bool:
     )
 
 
+_AGENT_ENDED_REASONS = frozenset(
+    {
+        "assistant-ended-call",
+        "assistant-ended-call-after-message-spoken",
+        "assistant-ended-call-with-hangup-task",
+        "assistant-forwarded-call",
+        "assistant-said-end-call-phrase",
+        "agent_hangup",
+    }
+)
+_AGENT_ENDING_TOOLS = frozenset({"endcall", "transfercall"})
+_END_CALL_TOOLS = frozenset({"endcall"})
+
+
 def _recover_successful_provider_end_call(
     outcome: _CaseOutcome,
     provider_summary: EvidenceSourceSummary,
@@ -4805,20 +5327,43 @@ def _recover_successful_provider_end_call(
         return
     if not _has_role_alternation(outcome.messages):
         return
-    calls = provider_summary.metadata.get("tool_calls")
-    if not isinstance(calls, list):
-        return
-    ended_cleanly = any(
-        isinstance(call, dict)
-        and str(call.get("name") or "").strip().lower() == "end_call"
-        and call.get("ok") is not False
-        for call in calls
-    )
-    if not ended_cleanly:
+    if not _provider_reports_agent_ending(provider_summary.metadata):
         return
     outcome.status = TestCaseStatus.COMPLETED
     outcome.failure = None
     outcome.metadata["provider_end_call_recovered"] = True
+
+
+def _provider_reports_agent_ending(metadata: dict[str, Any]) -> bool:
+    reason = (
+        str(metadata.get("ended_reason") or metadata.get("end_reason") or "")
+        .strip()
+        .lower()
+    )
+    if reason in _AGENT_ENDED_REASONS:
+        return True
+    unfinished = _caller_or_unfinished_transfer(reason)
+    if "transfer" in reason and not unfinished:
+        return True
+    calls = metadata.get("tool_calls")
+    if not isinstance(calls, list):
+        return False
+    ending_tools = _END_CALL_TOOLS if unfinished else _AGENT_ENDING_TOOLS
+    return any(
+        isinstance(call, dict)
+        and call.get("ok") is not False
+        and any(
+            str(call.get(field) or "").strip().lower().replace("_", "") in ending_tools
+            for field in ("name", "type")
+        )
+        for call in calls
+    )
+
+
+def _caller_or_unfinished_transfer(reason: str) -> bool:
+    return reason.startswith(("customer", "user")) or any(
+        word in reason for word in ("cancel", "fail", "error")
+    )
 
 
 def _reconcile_provider_observation(
@@ -4935,19 +5480,97 @@ def _target_has_gone_quiet(messages: list[dict[str, Any]]) -> bool:
     return trailing >= _QUIET_AFTER_UNANSWERED_TURNS
 
 
+_TARGET_ENDED_STOP_REASONS = frozenset(
+    {"target_disconnected", "room_disconnected", "provider_disconnected"}
+)
+
+
+_STALLED = frozenset({"conversation_stalled", "conversation_silence_timeout"})
+# The only endings a missing reply explains: the call stalled or ran out of time.
+_UNANSWERED = _STALLED | {"timeout"}
+
+
+def _text_rehearsal_end(
+    outcome: "_CaseOutcome | None",
+    *,
+    stop_reason: str | None,
+    replied: bool,
+    caller_lines: CallerLineSender | None,
+) -> "_CaseOutcome | None":
+    """A text-rehearsal call's own ending. No reply to any line of ours is not the agent failing
+    the scenario, and retrying cannot change it. A line of ours that was lost before the agent
+    answered, or before it stalled, is our failure and can be tried again. Any other ending, and
+    a call where no line of ours went out, keeps the usual ending, as on a spoken call."""
+    if outcome is not None or stop_reason not in _UNANSWERED:
+        return outcome
+    if not caller_lines or not (caller_lines.sent or caller_lines.errors):
+        return outcome
+    sent = str(caller_lines.sent)
+    errors = caller_lines.errors
+    if errors and (not replied or stop_reason in _STALLED):
+        return _failure_outcome(
+            TestCaseStatus.FAILED,
+            FailureStage.RUNNING,
+            LINE_NOT_SENT,
+            line_not_sent_message(errors),
+            retryable=True,
+            details={"caller_lines_sent": sent, "caller_line_errors": ",".join(errors)},
+        )
+    if replied:
+        return None
+    words = ONE_ANSWER_MESSAGE if caller_lines.answered_once() else NO_REPLY_MESSAGE
+    return _failure_outcome(
+        TestCaseStatus.FAILED,
+        FailureStage.RUNNING,
+        NO_REPLY,
+        f"{words} Lines of ours sent: {sent}.",
+        details={"caller_lines_sent": sent},
+    )
+
+
+def _note_target_state(
+    caller_lines: CallerLineSender, target: Any, changed, participant
+) -> None:
+    """Passes each change of the agent's published state to our caller's lines (heard by event)."""
+    if target is not None and participant.identity == target.identity:
+        if AGENT_STATE_ATTRIBUTE in changed:
+            caller_lines.note_state(changed[AGENT_STATE_ATTRIBUTE])
+
+
+def _final_messages(
+    messages: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    *,
+    text_rehearsal: bool,
+) -> list[dict[str, Any]]:
+    """The call's messages with each actor line placed where it was heard; then, in text
+    rehearsal, every time removed, so the actors' rows keep their place and no time."""
+    merged = with_call_actor_turns(messages, events)
+    return without_timings(merged) if text_rehearsal else merged
+
+
 def _conversation_outcome(
     stop_reason: str,
     messages: list[dict[str, str]],
     *,
     min_turn_messages: int,
+    text_rehearsal: bool = False,
 ) -> _CaseOutcome:
     transcript = "\n".join(
         f"{message['role']}: {message['content']}" for message in messages
     )
+    if stop_reason == "user_canceled":
+        # Stopped by the person: the call is kept as said up to the stop; the harness reports it as cancelled.
+        return _CaseOutcome(
+            status=TestCaseStatus.COMPLETED,
+            transcript=transcript,
+            messages=messages,
+            metadata={"stop_reason": stop_reason},
+        )
     if (
-        stop_reason in {"target_disconnected", "room_disconnected"}
+        stop_reason in _TARGET_ENDED_STOP_REASONS
         and _has_role_alternation(messages)
-        and _has_natural_terminal_exchange(messages)
+        and _has_natural_terminal_exchange(messages, target_ended=True)
     ):
         # A provider target can deliberately end a short call before the generated
         # minimum-turn budget (for example, by accepting a caller's request to hang
@@ -4996,7 +5619,11 @@ def _conversation_outcome(
             messages=messages,
             retryable=True,
         )
-    if stop_reason == "conversation_silence_timeout" and _caller_never_spoke(messages):
+    if (
+        stop_reason == "conversation_silence_timeout"
+        and not text_rehearsal
+        and _caller_never_spoke(messages)
+    ):
         # The target sat in real silence because nothing was ever spoken at it. Retrying cannot
         # put a voice back on the line, so fail fast and name the synthesis rather than spending
         # the attempt budget reporting the agent as stalled.
@@ -5080,7 +5707,43 @@ def _conversation_outcome(
     )
 
 
-def _has_natural_terminal_exchange(messages: list[dict[str, str]]) -> bool:
+_TRANSFER_WORD = re.compile(r"\btransfer(?:r(?:ing|ed))?\b")
+_TRANSFER_DIRECT_PHRASE = re.compile(
+    r"\b(?:transfer|transferring|connect|connecting)\s+(?:you|your\s+call)\b"
+)
+_TRANSFER_HANDOFF_PHRASE = re.compile(
+    _TRANSFER_DIRECT_PHRASE.pattern
+    + r"|\btransfer(?:r(?:ing|ed))?\s+(?:(?:the|this)\s+call\s+)?(?:over\s+)?to\b"
+    r"|\btransfer(?:ring)?\s+(?:the|this)\s+call\b"
+    r"|\btransferring\s+now\b"
+    r"|\b(?:be|being|get\s+you|have\s+you)\s+transferred\b"
+)
+_TRANSFER_HANDOFF_MARKER = re.compile(r"\b(?:now|connect|connecting|please\s+wait)\b")
+_TRANSFER_REFUSAL = re.compile(
+    r"\b(?:can['\u2019]?t|cannot|can\s+not|unable|not\s+able|won['\u2019]?t)\b"
+)
+
+
+def _is_transfer_handoff(role: str, text: str) -> bool:
+    return (
+        role == "assistant"
+        and _TRANSFER_WORD.search(text) is not None
+        and _TRANSFER_HANDOFF_PHRASE.search(text) is not None
+        and _TRANSFER_HANDOFF_MARKER.search(text) is not None
+    )
+
+
+def _is_direct_transfer_handoff(role: str, text: str) -> bool:
+    return (
+        _is_transfer_handoff(role, text)
+        and _TRANSFER_DIRECT_PHRASE.search(text) is not None
+        and _TRANSFER_REFUSAL.search(text) is None
+    )
+
+
+def _has_natural_terminal_exchange(
+    messages: list[dict[str, str]], *, target_ended: bool = False
+) -> bool:
     """Recognize only explicit terminal language near the end of a call.
 
     This deliberately avoids broad sentiment or short-answer heuristics.  A
@@ -5120,10 +5783,10 @@ def _has_natural_terminal_exchange(messages: list[dict[str, str]]) -> bool:
     if any(marker in text for _role, text in tail for marker in farewell_markers):
         return True
 
+    if target_ended and _is_direct_transfer_handoff(*tail[-1]):
+        return True
     for index, (role, text) in enumerate(tail[:-1]):
-        if role != "assistant" or "transfer" not in text:
-            continue
-        if not any(marker in text for marker in ("now", "connect", "please wait")):
+        if not _is_transfer_handoff(role, text):
             continue
         next_role, acknowledgement = tail[index + 1]
         if next_role == "user" and acknowledgement.rstrip(".! ") in {
@@ -5136,6 +5799,84 @@ def _has_natural_terminal_exchange(messages: list[dict[str, str]]) -> bool:
         }:
             return True
     return False
+
+
+def _web_bridge_start_failure(exc: BaseException) -> _CaseOutcome:
+    """The case outcome when a provider's web bridge doesn't start. A cause the bridge marks
+    as passing (a rate limit, media servers at capacity, a timeout) can be retried."""
+    return _failure_outcome(
+        TestCaseStatus.FAILED,
+        FailureStage.PREPARING,
+        "web_bridge_start_failed",
+        "Failed to start the provider web bridge",
+        retryable=bool(getattr(exc, "retryable", False)),
+        details=_safe_provider_error_details(exc, operation="web_bridge_start"),
+    )
+
+
+# What a closed session's error was raised by, in the words a person reads.
+_SESSION_ERROR_SOURCES = {
+    "stt_error": "speech-to-text",
+    "tts_error": "text-to-speech",
+    "llm_error": "language model",
+}
+
+
+class _SimulatorSessionClosed(Exception):
+    """The simulator's own voice session closed before the conversation began.
+
+    livekit-agents closes a session on an unrecoverable STT, TTS or LLM error and records
+    that error on its close event. The error's message is never kept: like every error
+    here, it may carry a provider's response.
+
+    ``message`` and ``details`` reach the customer, in a receipt or in the report a run
+    returns. The message names only the part that failed; the report's details also hold
+    the close reason, which part it was and the status. Which plugin it was and the
+    cause's class are in ``log_details``, for the log alone. A status is an HTTP status,
+    or the code a plugin's websocket closed with.
+    """
+
+    def __init__(self, close_event: Any) -> None:
+        reason = getattr(close_event, "reason", None)
+        details = {"close_reason": str(getattr(reason, "value", reason) or "unknown")}
+        log_details = dict(details)
+        error = getattr(close_event, "error", None)
+        message = "The simulator's voice session closed before the conversation began"
+        if error is None:
+            message += f" (reason: {details['close_reason']})"
+        else:
+            error_type = str(getattr(error, "type", "") or type(error).__name__)
+            log_details["error_type"] = error_type
+            # A type not listed is the library's own name for it: for the log only.
+            source = _SESSION_ERROR_SOURCES.get(error_type, "")
+            if source:
+                details["error_type"] = error_type
+            message += f": its {source} failed" if source else " on an error"
+            label = str(getattr(error, "label", "") or "")
+            if label:
+                log_details["error_label"] = label
+            cause = getattr(error, "error", None)
+            if cause is not None:
+                log_details["cause"] = type(cause).__name__
+                status = getattr(cause, "status_code", None)
+                if isinstance(status, int) and status > 0:
+                    details["status_code"] = log_details["status_code"] = str(status)
+        super().__init__(message)
+        self.message = message
+        self.details = details
+        self.log_details = log_details
+
+
+def _session_room_io(session: Any, close_event: Any | None) -> Any | None:
+    """The session's RoomIO, or the error that closed the session.
+
+    livekit-agents drops a session's RoomIO when it closes, and reading ``room_io`` then
+    raises RuntimeError ("not started with a room"), which ``getattr``'s default does not
+    catch. That error would be reported in place of the one that closed the session.
+    """
+    if close_event is not None:
+        raise _SimulatorSessionClosed(close_event)
+    return getattr(session, "room_io", None)
 
 
 def _failure_outcome(
@@ -5356,6 +6097,22 @@ def _target_evidence_base_url(target: VoiceProviderTarget | None) -> str | None:
         parsed = urlsplit(str(target.api_url))
         return f"{parsed.scheme}://{parsed.netloc}"
     return None
+
+
+def actor_llm(actor: dict[str, Any], shared: Any, llm_config: Any, collector: Any, build: Any = None) -> Any:
+    """A speaking actor's own model when it names one, on the simulator's provider, its calls counted as simulator
+    usage like the caller's. Otherwise the caller's model, whose calls the session already counts."""
+    named = str(actor.get("model") or "")
+    if not named or llm_config is None or named == getattr(llm_config, "model", None):
+        return shared
+    try:
+        own = (build or build_livekit_llm)(llm_config.model_copy(update={"model": named}))
+    except Exception:  # noqa: BLE001 - an actor on the caller's model is still played
+        logger.warning("actor %s cannot use model %s; it uses the caller's", actor.get("id"), named)
+        return shared
+    if collector is not None:
+        own.on("metrics_collected", collector.collect)
+    return own
 
 
 def _default_simulator_llm_config() -> LLMConfig:

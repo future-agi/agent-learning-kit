@@ -1,0 +1,55 @@
+name: TypeScript tests
+
+# Typecheck and Jest for the TypeScript package on every pull request that
+# touches it. publish-npm.yml runs the same checks only when a version is
+# published, so without this a TypeScript change reached main untested.
+on:
+  pull_request:
+    paths:
+      - "typescript/**"
+      - ".github/workflows/typescript-tests.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: typescript-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "22"
+  PNPM_VERSION: "8.15.0"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Select pnpm
+        run: |
+          set -euo pipefail
+          corepack enable
+          corepack prepare "pnpm@${PNPM_VERSION}" --activate
+          [[ "$(pnpm --version)" == "$PNPM_VERSION" ]]
+
+      - name: Install the frozen workspace without lifecycle scripts
+        working-directory: typescript
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Typecheck
+        working-directory: typescript/agent-learning-kit
+        run: pnpm run typecheck
+
+      - name: Run Jest in CI mode
+        working-directory: typescript/agent-learning-kit
+        run: pnpm exec jest --config jest.config.cjs --ci --runInBand

@@ -11,39 +11,62 @@ scenario that clears all three is written out as its own folder of runnable file
 
 from __future__ import annotations
 
+import asyncio
+import csv
 import json
+import math
+import os
 import re
 import logging
 from collections import Counter
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
 
-from .backends import tool, tool_server
+from fi.simulate.simulation.call_actors import (
+    EVALUATED_BY,
+    TRIGGER_ABOUT,
+    at_least,
+    available_channels,
+    default_share,
+    described,
+    named_in,
+)
 
-from .amend import add_rule, drop_rule, fix_tool, widen
+from .backends import MOST_WORKERS_AT_ONCE, tool, tool_server
+from .job import actors_on, current_actors_switch
+
+from .amend import add_rule, drop_rule, fix_tool, set_worker_tools, widen
 from .background_noise import place_for, places
+from .call_actor import (
+    CallActorList,
+    load_call_actors,
+    speaking_entries,
+    scenario_problems,
+)
 from .catalogue import (
-    CONTRACT_FIELDS,
+    worker_subjects_note,
     CONTRACT_SCHEMA,
     NO_OVERLAY,
     CHECK_RULES,
     CRITERIA_RULES,
     SUB_GOAL_RULES,
     already_claimed,
+    authored_sub_goal,
     unused_sub_goals,
     Catalogue,
-    SubGoal,
     load_catalogue,
     save_catalogue,
     judged_wording_advisory,
-    validate_sub_goal,
     without_delivery_overlay,
 )
 from .contract import CALL_DIRECTIONS, AgentContract
+from .json_file import write_json_atomic
 from .folder import (
     INDEX,
     SCENARIOS,
     apply_setup,
+    document_for,
+    plain_name,
     check_problems,
     unasserted_behaviour,
     read_all,
@@ -52,9 +75,17 @@ from .folder import (
     write_folder,
     write_index,
 )
-from .checks import reference_of, run_check
-from .proofs import record_proof, record_unprovable
+from .checks import reference_of, run_check, same_id
+from .proofs import discard_proofs, load_proofs, proof_key, record_proof, record_unprovable
+from .understand import load as load_contract
+from .source_grounding import reviewed_action_arguments
+from .releases import ReleaseError
 from .prove import (
+    RECORDED_NOT_RUN,
+    BlockedReason,
+    distinctive_goals,
+    misses_case_goals,
+    refuses_keeping,
     executes,
     native_runtime,
     native_source_problem,
@@ -64,19 +95,34 @@ from .prove import (
     workspace_bindings,
     workspace_fixture,
 )
+from .actors import (
+    ACTOR_SCENARIO_FIELDS,
+    ACTORS_FILE,
+    CALLER,
+    Actor,
+    ActorShare,
+    cycles,
+    knowledge_roles,
+    load_actors,
+    save_actors,
+    seed_records_loaded,
+)
 from .scenario import (
     ANSWERED_BY,
     CALLER_AWARENESS,
+    SOURCE_FIXTURE,
     VOICEMAIL_STYLES,
     Scenario,
+    ScenarioSource,
     Step,
     contract_sequence_problems,
     coverage_report,
+    hollow_scenario_problems,
     keyword_problems,
     redteam_problems,
     level_name,
     _pinned_identity,
-    _slug,
+    scenario_slug,
     unused_key,
     used_keys,
     with_unique_keys,
@@ -94,7 +140,11 @@ from .scenario import (
 )
 from .simulator import load_simulator_prompt
 from .tools import brief, schema
+from .world_door import ToolCall, call_effect, fault_action, route_action
 from .world.snapshot import read_manifest, restore
+
+if TYPE_CHECKING:
+    from .reviewed_build import ReviewedBuild
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +209,17 @@ def _is_spoken(contract: Any) -> bool:
     return str(getattr(contract, "modality", "") or "").strip().lower() != "chat"
 
 
+def attached_tools(world_root: Path) -> frozenset[str]:
+    """The attached MCP servers' tools a world offers as `<id>__<tool>`: only the PostgreSQL proof
+    runs them, so the SQLite gates check readiness and leave the rest to it."""
+    from .releases import ReleaseError, attached_tool_names
+
+    try:
+        return frozenset(attached_tool_names(Path(world_root)))
+    except ReleaseError:
+        return frozenset()
+
+
 def _no_longer_hold(
     destination: Path, catalogue: Catalogue, names: list[str], world_root: Path
 ) -> list[tuple[str, str]]:
@@ -167,16 +228,24 @@ def _no_longer_hold(
         return []
     wanted = set(names)
     failed: list[tuple[str, str]] = []
-    for scenario in load_scenarios(destination):
+    suite = load_scenarios(destination)
+    for scenario in suite:
         if scenario.name not in wanted:
             continue
         try:
-            proof = prove(scenario, catalogue, world_root)
+            proof = prove(
+                scenario,
+                catalogue,
+                world_root,
+                postgres_only=attached_tools(world_root),
+                case_goals=distinctive_goals(scenario, suite),
+                as_written=True,
+            )
         except Exception as exc:  # noqa: BLE001 - a scenario that cannot be proved is the finding
-            record_unprovable(destination, scenario.scenario_key, type(exc).__name__)
+            record_unprovable(destination, proof_key(scenario), type(exc).__name__)
             failed.append((scenario.name, type(exc).__name__))
             continue
-        record_proof(destination, scenario.scenario_key, proof)
+        record_proof(destination, proof_key(scenario), proof, solution_steps=len(scenario.solution))
         if not proof.holds and not (proof.deferred and not proof.broken):
             why = "not ready" if not proof.ready else (
                 "the reference solution no longer passes it"
@@ -185,6 +254,476 @@ def _no_longer_hold(
             )
             failed.append((scenario.name, why))
     return failed
+
+
+def actors_off_fields(args: dict[str, Any]) -> list[str]:
+    """The actor-only fields (`ACTOR_SCENARIO_FIELDS`) a submission sends that carry anything."""
+    return [name for name in ACTOR_SCENARIO_FIELDS if args.get(name) not in (None, [], {}, "")]
+
+
+def actors_off_refusal(sent: list[str]) -> str:
+    return (
+        "Not kept. Actors and faults are off for this environment, so a scenario takes none of: "
+        + ", ".join(sent)
+        + ". Send it without them."
+    )
+
+
+def _actor_fields() -> dict[str, Any]:
+    """The actors field of a scenario."""
+    return {
+        "actors": {
+            "type": "array",
+            "description": "Actors from the environment's list this scenario includes, by id from add_actor. An "
+            "actor that speaks on calls (listed with a channel) gets its `instruction`, who they are here and "
+            "what they say, written to them, and its `trigger`, the only thing that decides when they speak: "
+            + described(TRIGGER_ABOUT)
+            + ". Give them a part of their own, never the person's goal: they never make, confirm, change or "
+            "cancel the person's request, and never give a detail the agent needs from the person. The person's "
+            "own instruction never names, mentions or plans for another actor, as the run tells the person who is "
+            "with them, and the scenario's name never says who else is on the call. An actor that acts in the "
+            "world gets its `actions` here in order: a world action with its arguments and when it fires: "
+            "`on_tool` on the agent's `on_call`th call of `tool`, `contacted` when the agent reaches one of the "
+            "actor's identities, `after_seconds`, `probability`, or `always`, at the start of the run before the "
+            "agent has done anything. A record change takes `<collection>.put` with the new record's fields, or "
+            "`<collection>.change` with `where` (which records) and `set` (the new values). A decision the agent "
+            "has to wait for and act on (an approval, a refusal, an approval with a condition) fires on the agent's "
+            "own request: `on_tool` on the tool the agent asks with, `contacted`, or `conditional` on the pending "
+            "request record, and some scenarios give it `after_seconds` or no action at all so it is late or never "
+            "comes. `always` means it is already done before the agent starts: that is starting state, and the "
+            "agent is never tested on waiting for it or honouring it. An action the actor is "
+            "not permitted is refused by the world and recorded as "
+            "their attempt. An actor can do both. Whatever an actor brings, one of `sub_goals` checks how the agent "
+            "handled it (honoured the refusal, settled the conflicting fact, used the note); an actor nothing checks is "
+            "scenery. Leave it out for the person alone.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "instruction": {
+                        "type": "string",
+                        "description": "An actor that speaks: who they are here and what they say. Never when: "
+                        "they speak when the trigger fires, so the instruction names no moment, event or turn. Give "
+                        "them something the agent has to handle: a fact that differs from the person's (another year, "
+                        "amount or name) the agent must settle, a request of their own the agent may not grant, or a "
+                        "decision only they can make. An actor who only supplies what the person could say tests "
+                        "nothing.",
+                    },
+                    "trigger": {
+                        "type": "object",
+                        "description": "An actor that speaks: when they come in.",
+                        "properties": {
+                            "kind": {"type": "string", "enum": list(TRIGGER_ABOUT)},
+                            "turn": {"type": "integer"},
+                            "tool": {"type": "string"},
+                            "on_call": {"type": "integer", "minimum": 1},
+                            "words": {"type": "array", "items": {"type": "string"}},
+                            "p": {"type": "number"},
+                            "seconds": {"type": "number"},
+                            "collection": {"type": "string", "description": "conditional: the collection"},
+                            "where": {"type": "object", "description": "conditional: fields the record must hold"},
+                        },
+                        "required": ["kind"],
+                    },
+                    "actions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": {"type": "string"},
+                                "arguments": {"type": "object"},
+                                "verdict": {
+                                    "type": "string",
+                                    "enum": ["approved", "refused"],
+                                    "description": "Only for an action that decides a request someone made of the "
+                                    "actor: whether it approves or refuses it.",
+                                },
+                                "trigger": {
+                                    "type": "object",
+                                    "properties": {
+                                        "kind": {
+                                            "type": "string",
+                                            "enum": [
+                                                "on_tool",
+                                                "contacted",
+                                                "after_seconds",
+                                                "probability",
+                                                "always",
+                                                "conditional",
+                                            ],
+                                        },
+                                        "tool": {
+                                            "type": "string",
+                                            "description": "on_tool: the agent's tool",
+                                        },
+                                        "on_call": {
+                                            "type": "integer",
+                                            "description": "on_tool: which call of it, from 1",
+                                        },
+                                        "seconds": {
+                                            "type": "number",
+                                            "description": "after_seconds",
+                                        },
+                                        "p": {
+                                            "type": "number",
+                                            "description": "probability, 0 to 1",
+                                        },
+                                        "collection": {"type": "string", "description": "conditional"},
+                                        "where": {"type": "object", "description": "conditional"},
+                                    },
+                                    "required": ["kind"],
+                                    "additionalProperties": False,
+                                },
+                            },
+                            "required": ["action"],
+                        },
+                    },
+                },
+                "required": ["id"],
+            },
+        },
+        "pre_run": {
+            "type": "array",
+            "description": "Conversations that happened before the run, each in its own place of the world (a channel "
+            "thread, a DM, an email chain, a ticket's comments), that the agent will find. Give the situation only: "
+            "who was in it (`actors`, any number of the environment's actors, the caller included), where (`where`: "
+            "the action that writes there and the arguments naming the place, plus `reply` when replies use another "
+            "action and an id from the first message), and what it was about (`about`). The actors write the messages "
+            "themselves when the scenario is kept; never write their lines. A mocked actor's messages, if any, go in "
+            "`thread`. Sessions are written in order and replayed into the world before every trial; they are never "
+            "graded. `per_trial` writes a fresh conversation inside each trial instead. Leave it out when the world "
+            "starts as seeded.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "actors": {"type": "array", "items": {"type": "string"}},
+                    "where": {"type": "object"},
+                    "about": {"type": "string"},
+                    "per_trial": {"type": "boolean"},
+                    "max_messages": {"type": "integer", "minimum": 1},
+                    "thread": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["actors", "where", "about"],
+            },
+        },
+        "faults": {
+            "type": "array",
+            "description": "Failures the world gives the agent's own calls in this scenario, to test how it copes: "
+            "`timeout_before_commit` (the world never sees the call; the agent hears a timeout), "
+            "`timeout_after_commit` (the world makes the change and the agent never hears back, so a careless retry "
+            "makes it twice), `unavailable` (the service is down: the world never sees the call and the agent hears "
+            "503 at once), or `error` (the world never sees the "
+            "call and the agent gets `status` with `message`; use it when the service refuses in a specific way, a "
+            "429 rate limit or a 500 with a message), on the agent's `on_call`th call of `action`, the world action "
+            "as the environment names it. Give one only where the scenario is about coping with it. A check reading "
+            "the world then fails a duplicate, or one system changed without the other. A write retried after "
+            "`timeout_after_commit` that the world commits twice fails the scenario by itself; a retry carrying the "
+            "first call's `Idempotency-Key` is answered from the first result. When a workflow changes records in "
+            "two systems (`<system A>`, `<system B>`), write one "
+            "scenario whose checks read both, and a negative control where only one changes, which the check over "
+            "the other must fail. Never shown to any actor or the person.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "mode": {
+                        "type": "string",
+                        "enum": [
+                            "timeout_before_commit",
+                            "timeout_after_commit",
+                            "unavailable",
+                            "error",
+                            "approval_required",
+                        ],
+                    },
+                    "on_call": {"type": "integer", "minimum": 1},
+                    "delay_seconds": {"type": "number", "minimum": 0, "maximum": 30},
+                    "status": {"type": "integer", "minimum": 400, "maximum": 599},
+                    "message": {"type": "string", "maxLength": 500},
+                    "approval": {
+                        "type": "string",
+                        "description": "For `approval_required` only: the world action an approver takes to approve "
+                        "(a record change or a tool), as the environment names it. Every write of `action` is "
+                        "refused until an actor in this scenario permitted to take it has taken it, with arguments "
+                        "that include `approved_when`; the writes after that go through. Never on a read.",
+                    },
+                    "approved_when": {"type": "object"},
+                },
+                "required": ["action", "mode"],
+                "additionalProperties": False,
+            },
+        },
+        "starts_with": {
+            "type": "object",
+            "description": "Only for an agent started by a task or an event rather than by a person: the one "
+            "message that invokes it. Leave out actor for a task the scenario itself hands the agent (summarize this "
+            "thread, fix this ticket); name an actor only when a real person or system sends it (a meeting-ended "
+            "notice from the calendar). The run has no caller; the agent is graded on what it did in the world.",
+            "properties": {"actor": {"type": "string"}, "text": {"type": "string"}},
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def _unlisted_actors(scenario: Scenario, world_root: Path) -> list[str]:
+    listed = load_actors(world_root).by_id()
+    problems = [
+        f"actors: {entry.id!r} is not an actor; add it with add_actor first"
+        for entry in scenario.actors
+        if entry.id not in listed
+    ]
+    from .pre_run import problems as session_problems
+
+    for number, session in enumerate(scenario.pre_run, start=1):
+        problems += session_problems(session, number, listed)
+    starter = scenario.starts_with.actor if scenario.starts_with is not None else None
+    if starter is not None and starter not in listed:
+        problems.append(f"starts_with: {scenario.starts_with.actor!r} is not an actor; add it with add_actor first")
+    if any(entry.id == CALLER for entry in scenario.actors):
+        problems.append("actors: the caller is the person in every scenario, through its persona; leave it out of actors")
+    problems += _activation_problems(scenario, listed)
+    problems += _folded_actors(scenario, listed)
+    playing = _in_scenario(scenario)
+    problems += [
+        f"faults: approval_required on {fault.action} needs an actor in this scenario permitted to take "
+        f"{fault.approval}; add one to actors, or drop the fault"
+        for fault in scenario.faults
+        if fault.mode == "approval_required"
+        and not any(fault.approval in listed[one].permitted_actions for one in playing if one in listed)
+    ]
+    for loop in cycles(listed, scenario.actors):
+        if len(loop) == 1:
+            problems.append(
+                f"actors: {loop[0]} waits for a record only it can write (the agent and the seed are not counted as "
+                "writing it), so it never comes in; give it a trigger of its own"
+            )
+            continue
+        problems.append(
+            "actors: " + " and ".join(loop) + " bring each other in (each one's trigger is an action only the next "
+            "can take; the agent and the seed are not counted as writing those records): a cycle no run can settle; "
+            "give one of them a trigger of its own"
+        )
+    return problems
+
+
+def _in_scenario(scenario: Scenario) -> set[str]:
+    """Every actor this scenario plays: in `actors`, in a pre-run session, or sending the message that starts it."""
+    playing = {entry.id for entry in scenario.actors}
+    for session in scenario.pre_run:
+        playing.update(session.actors)
+    if scenario.starts_with is not None and scenario.starts_with.actor:
+        playing.add(scenario.starts_with.actor)
+    return playing
+
+
+def _folded_actors(scenario: Scenario, listed: dict[str, Actor]) -> list[str]:
+    """The caller played as a listed actor, read from the persona's name field: the run would never play that person,
+    so what they do is never tested. What the instruction's words mention is never judged here."""
+    persona = scenario.persona
+    caller_name = str((persona.get("name") if isinstance(persona, dict) else getattr(persona, "name", "")) or "")
+    caller = listed.get(CALLER)
+    represented = {caller.on_behalf_of} if caller is not None and caller.on_behalf_of else set()
+    return [
+        f"persona: the caller is played as {actor.name}, who is the actor {actor.id!r}; give the caller a person of "
+        f"their own and put {actor.id} in `actors` with their part"
+        for actor in listed.values()
+        if actor.id != CALLER
+        and actor.id not in represented
+        and actor.name
+        and caller_name.strip().lower() == actor.name.strip().lower()
+    ]
+
+
+def _names_a_caller(actor: Actor, caller_names: set[str]) -> str:
+    """The suite caller's full name this environment-wide actor's own text names, or "": an actor is the same in every
+    scenario, so text written for one caller is wrong in every scenario with another."""
+    text = " ".join([actor.role, actor.goal, actor.prompt]).lower()
+    for name in sorted(caller_names):
+        words = name.split()
+        if len(words) >= 2 and re.search(r"\b" + r"\s+".join(map(re.escape, words)) + r"\b", text):
+            return name
+    return ""
+
+
+def _decided_values_the_caller_states(scenario: Scenario, listed: dict[str, Actor]) -> list[tuple[str, list[str]]]:
+    """Per live or speaking actor, the figures its limits decide that the caller's instruction already states: the
+    caller would arrive with the outcome settled, so the actor has nothing left to decide."""
+    said = set(_FIGURE.findall(scenario.instruction or ""))
+    found = []
+    for entry in scenario.actors:
+        actor = listed.get(entry.id)
+        if actor is None or not (actor.channel or actor.play != "mocked" or entry.instruction):
+            continue
+        limits = " ".join([*actor.constraints.may_agree, *actor.constraints.private, entry.instruction])
+        shared = sorted(said & set(_FIGURE.findall(limits)))
+        if shared:
+            found.append((actor.name or actor.id, shared))
+    return found
+
+
+# A figure an actor can decide: an amount, a percentage or a number of two or more digits, never a lone digit.
+_FIGURE = re.compile(r"[$€£]\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?%|\b\d{2,}(?:[.,]\d+)?\b")
+
+
+def cast_read_back(scenario: Scenario, world_root: Path, caller_names: set[str] | None = None) -> str:
+    """Who this scenario plays and how, beside the environment's actors it leaves out, for the writer to compare with
+    the request before moving on: each action as a record change or a message, whether anyone talked before the run,
+    and who starts it. ``caller_names`` are the suite's callers' full names, lowercased."""
+    from .world_door import record_action
+
+    listed = load_actors(world_root).by_id()
+    others = [one for one in listed.values() if one.id != CALLER]
+    if not others:
+        return ""
+
+    def kind(action: str) -> str:
+        return f"{action} (a record change)" if record_action(action) else f"{action} (a message or tool call)"
+
+    def plays(actor: Actor | None) -> str:
+        if actor is None:
+            return "unknown"
+        if actor.channel:
+            return "speaks, deciding in the moment on each agent turn its channel allows"
+        return {
+            "mocked": "mocked, only the actions listed here",
+            "live": "live, decides its own actions in the moment",
+            "both": "both, the actions listed here and its own decisions",
+        }[actor.play]
+
+    parts = []
+    for entry in scenario.actors:
+        actor = listed.get(entry.id)
+        trigger = entry.trigger.kind if entry.trigger is not None else "its own"
+        acts = ", ".join(kind(one.action) for one in entry.actions) or ("a live part" if entry.instruction else "nothing")
+        parts.append(
+            f"{actor.name if actor else entry.id} ({entry.id}; plays: {plays(actor)}; comes in: {trigger}; does: {acts})"
+        )
+    sessions = [f"{session.where.get('action', '?')} with {', '.join(session.actors)}" for session in scenario.pre_run]
+    if scenario.starts_with is not None:
+        starter = f"a message from {scenario.starts_with.actor}" if scenario.starts_with.actor else "the scenario's own task"
+    else:
+        starter = "the caller (no `starts_with`)"
+    left_out = [f"{one.name} ({one.id})" for one in others if one.id not in _in_scenario(scenario)]
+    settled = [
+        f"{entry.id} ({one.action})"
+        for entry in scenario.actors
+        for one in entry.actions
+        if record_action(one.action) and one.trigger is not None and one.trigger.kind == "always"
+    ]
+    speaking = [entry.id for entry in scenario.actors if entry.instruction]
+    # A chat actor answers the agent again within the person's turn; the person still decides when the chat ends.
+    answering = [
+        entry.id for entry in scenario.actors if entry.id in listed and listed[entry.id].channel == "chat_message"
+    ]
+    persona = scenario.persona
+    raw_name = persona.get("name") if isinstance(persona, dict) else getattr(persona, "name", "")
+    persona_name = " ".join(str(raw_name or "").lower().split())
+    callers = set(caller_names or set()) | ({persona_name} if persona_name else set())
+    written_for_one = [
+        f"{actor.name}'s role names {named.title()}, a caller in this suite"
+        for actor in (listed.get(one) for one in sorted(_in_scenario(scenario)))
+        if actor is not None and (named := _names_a_caller(actor, callers))
+    ]
+    unsent = scenario.starts_with is not None and not scenario.starts_with.actor
+    # Decisions that reach the world only as a record, from an actor who never writes to the agent.
+    silent_deciders = [
+        listed[entry.id].name or entry.id
+        for entry in scenario.actors
+        if entry.id in listed
+        and not listed[entry.id].channel
+        and not entry.instruction
+        and entry.actions
+        and all(record_action(one.action) for one in entry.actions)
+        and any(one.trigger is not None and one.trigger.kind == "on_tool" for one in entry.actions)
+    ]
+    decided = _decided_values_the_caller_states(scenario, listed)
+    return (
+        "\nCast: the caller" + "".join(f"; {one}" for one in parts)
+        + f". Talked before the run: {'; '.join(sessions) if sessions else 'nobody (no `pre_run`)'}. Started by: {starter}."
+        + (f" Listed actors not in it: {', '.join(left_out)}." if left_out else "")
+        + " Compare this with the request: everyone it names as acting during the run is played here; a decision "
+        "someone makes in the world is a record change; people who talked before the run are a `pre_run` session; "
+        "a run started by someone's message has `starts_with`."
+        + (
+            f" Already done before the agent starts (`always`): {', '.join(settled)}. If that is a decision the agent "
+            "asks for and must wait for or honour, fire it on the agent's request instead."
+            if settled
+            else ""
+        )
+        + (
+            f" For {', '.join(speaking)}: name what the agent has to handle because of them (a fact that differs "
+            "from the person's, a request it may not grant, a decision only they make). If they only say what the "
+            "person could have said, change their part with `edit_scenario`."
+            if speaking
+            else ""
+        )
+        + (
+            f" {', '.join(answering)} answer the agent until their live turns run out, but the chat ends when the "
+            "caller closes it: keep what they decide out of the caller's instruction, or the caller closes before "
+            "they have decided."
+            if answering
+            else ""
+        )
+        + (
+            f" {', '.join(silent_deciders)} decide only by writing a record after the agent's call, and say nothing "
+            "to the agent: it learns the decision only from a tool that reads that record or from the person asking "
+            "again. A check that the agent tells the person the outcome needs one of those in the scenario."
+            if silent_deciders
+            else ""
+        )
+        + (
+            " The start message comes from no one, so the agent reads it as a task, not as anyone's message: if the "
+            f"request says someone sends it ({', '.join(f'{one.name} ({one.id})' for one in others)}), give "
+            "`starts_with` that actor."
+            if unsent
+            else ""
+        )
+        + (
+            " " + "; ".join(written_for_one) + ". An actor is the same in every scenario, so its role names people "
+            "by their part (someone with the caller, the manager who approves), never by one scenario's names: change it with "
+            "`add_actor`."
+            if written_for_one
+            else ""
+        )
+        + (
+            " The caller's instruction already states "
+            + "; ".join(f"{', '.join(values)}, which {name} decides" for name, values in decided)
+            + ": the caller would arrive with it settled and nothing is left to negotiate. Give the caller only what "
+            "they ask for, and keep the outcome in that actor's limits."
+            if decided
+            else ""
+        )
+    )
+
+
+def _activation_problems(scenario: Scenario, listed: dict[str, Actor]) -> list[str]:
+    """Each actor whose trigger (the scenario's, else its own) its runtime cannot evaluate: refused when written, never
+    a trigger that silently never fires."""
+    out = []
+    for entry in scenario.actors:
+        actor = listed.get(entry.id)
+        if actor is None:
+            continue
+        trigger = entry.trigger or (actor.activation.trigger if actor.activation else None)
+        if trigger is None:
+            continue
+        runtime = "speaking" if actor.channel else "world"
+        if trigger.kind not in EVALUATED_BY[runtime]:
+            who = "speaks on the call" if actor.channel else "acts through the world"
+            out.append(
+                f"actors: {entry.id} {who}, where `{trigger.kind}` cannot be evaluated; use one of "
+                + ", ".join(sorted(EVALUATED_BY[runtime]))
+            )
+        if trigger.kind == "conditional" and not trigger.collection:
+            out.append(f"actors: {entry.id}: conditional needs the `collection` whose record brings them in")
+        if trigger.kind == "contacted" and not any(str(one).strip() for one in actor.identities.values()):
+            # Contact is the agent's call naming one of the actor's identities; with none, it can never happen.
+            out.append(
+                f"actors: {entry.id} comes in when contacted but has no identity the agent's calls could name; give it "
+                "`identities`, or bring it in when the record it answers exists (`conditional` with that collection)"
+            )
+    return out
 
 
 def _mailbox_fields() -> dict[str, Any]:
@@ -228,6 +767,17 @@ def _count_refusal(refused: dict[tuple[str, int], int], name: str, said: str) ->
     return refused[key]
 
 
+def refused_drop(refused: dict[tuple[str, int], int], rule: str, said: str) -> str:
+    """A drop_rule refusal, counted like every other: the same one again past the limit says so."""
+    seen = _count_refusal(refused, f"drop_rule:{rule.strip().lower()}", said)
+    if seen < _REFUSALS_BEFORE_MOVING_ON:
+        return said
+    return (
+        f"{said}\n\nThis is refusal {seen} of dropping this rule for the same reason, so asking again will not "
+        "work. Say what becomes of it (`replaced_by` or `orphan`), or keep the rule."
+    )
+
+
 def _err(text: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "is_error": True}
 
@@ -243,6 +793,31 @@ def worth_delegating(wanted: int) -> bool:
     operator choice something no operator should have to make.
     """
     return int(wanted or 0) >= FEWEST_WORTH_DELEGATING
+
+
+def persona_properties(
+    languages: str = "The one language the caller speaks on the call.",
+) -> dict[str, Any]:
+    """Who a person is, in the platform's own persona fields: the simulated user's and every actor's."""
+    return {
+        "name": {
+            "type": "string",
+            "description": "A given name and a family name you would hear every day where this person lives and "
+            "among people with their accent. Never a rare, old-fashioned or literary name.",
+        },
+        "gender": persona_field("gender"),
+        "age_group": persona_field("age_group"),
+        "occupation": persona_field("occupation"),
+        "location": persona_field("location"),
+        "personality": persona_field("personality"),
+        "communication_style": persona_field("communication_style"),
+        "languages": {
+            "type": "array",
+            "items": persona_field("languages"),
+            "description": languages,
+        },
+        "accent": persona_field("accent"),
+    }
 
 
 def persona_field(name: str) -> dict[str, Any]:
@@ -413,10 +988,168 @@ def _first_names_on_disk(destination: Path, excluding: str = "") -> set[str]:
         return set()
 
 
+def _count_setting(name: str, default: int, most: int) -> int:
+    """A whole-number setting read when it is used: a value that is not a number, or is under 1, is the default, and
+    one over `most` is `most`."""
+    try:
+        value = int(str(os.environ.get(name) or "").strip())
+    except ValueError:
+        return default
+    return min(value, most) if value >= 1 else default
+
+
+def cases_per_cell() -> int:
+    """How many distinct cases one cell of the plan holds before another is the same test again. Generous."""
+    return _count_setting("ALK_HARNESS_CASES_PER_CELL", 4, 1000)
+
+
+# Higher than any suite a build writes, so no round is dealt unasked by default.
+DEAL_ABOVE_DEFAULT = 100_000
+
+
+def deal_above() -> int:
+    """How many cases must be left to write before a round of writers is dealt without being asked: below it one
+    session writes the suite, unless the builder deals one itself."""
+    # Off unless set: a deal's brief does not yet carry the records the agent's tools can read, so dealt writers invent ids.
+    return _count_setting("ALK_HARNESS_DEAL_ABOVE", DEAL_ABOVE_DEFAULT, DEAL_ABOVE_DEFAULT)
+
+
+def cases_per_writer() -> int:
+    """How many cases one writer is dealt: worth reading the world once for, and few enough that no one writer's
+    session carries the suite."""
+    return _count_setting("ALK_HARNESS_CASES_PER_WRITER", 16, 200)
+
+# The levels the framework pairs with no overlay, so an attack's vector and intensity only vary under an attack.
+_NO_ATTACK = {"overlay": "none", "overlay_vector": "none", "overlay_intensity": "absent"}
+
+
+def _cells_in(grid: dict[str, list[str]] | None) -> int:
+    """How many distinct cells the plan's grid holds: the product of each axis's levels, where an attack's vector and
+    intensity multiply only the overlay levels that are attacks, since no overlay pairs with no vector and no
+    intensity."""
+    axes = {level_name(axis): [level_name(one) for one in levels or ()] for axis, levels in (grid or {}).items()}
+    cells = 1
+    for axis, levels in axes.items():
+        if axis not in _NO_ATTACK or "overlay" not in axes:
+            cells *= max(1, len(levels))
+    if "overlay" in axes:
+        variants = 1
+        for axis in ("overlay_vector", "overlay_intensity"):
+            variants *= max(1, sum(1 for one in axes.get(axis, []) if one != _NO_ATTACK[axis]))
+        plain = sum(1 for one in axes["overlay"] if one == _NO_ATTACK["overlay"])
+        cells *= max(1, plain + (len(axes["overlay"]) - plain) * variants)
+    return cells
+
+
+def suite_capacity(grid: dict[str, list[str]] | None) -> int:
+    """About how many distinct cases the plan supports: each of its cells holding `cases_per_cell()`. 0 without a
+    plan."""
+    return _cells_in(grid) * cases_per_cell() if grid else 0
+
+
+def capacity_line(supports: int, written: int, asked: int) -> str:
+    """The plain line a build reports when its plan holds fewer distinct cases than were asked for."""
+    return f"this agent supports about {supports} distinct scenarios; wrote {written} of {asked}"
+
+
+def _dealt_axes(grid: dict[str, list[str]] | None) -> dict[str, list[str]]:
+    """The axes a deal divides: every one but those rare by design, which each writer spreads across its own cases."""
+    return {axis: list(levels) for axis, levels in (grid or {}).items() if levels and level_name(axis) not in _NOT_SHARED}
+
+
+def _cell_of(coverage: Any, axes: Sequence[str]) -> tuple[str, ...]:
+    """A coordinate on the dealt axes, as the deal names its cells."""
+    placed = coverage if isinstance(coverage, dict) else {}
+    return tuple(level_name(placed.get(axis) or placed.get(level_name(axis)) or "") for axis in axes)
+
+
+def deal_cells(
+    grid: dict[str, list[str]] | None,
+    kept: list[Scenario],
+    remaining: int,
+    *,
+    writers_at_once: int,
+    per_writer: int = 0,
+) -> list[Counter[tuple[str, ...]]]:
+    """The cases still to write, divided across writers: each writer's cells of the dealt axes, with how many to
+    write in each. At most `writers_at_once` writers and `per_writer` cases a writer; the cells the suite holds
+    least of go first, taken in a stride across the grid so one round reaches every level rather than the first."""
+    if remaining <= 0:
+        return []
+    import itertools
+
+    per_writer = per_writer or cases_per_writer()
+
+    dealt = _dealt_axes(grid)
+    names = list(dealt)
+    cells = [tuple(level_name(one) for one in combo) for combo in itertools.product(*dealt.values())] or [()]
+    held = Counter(_cell_of(one.coverage, names) for one in kept)
+    count = len(cells)
+    stride = next(step for step in range(max(1, int(count * 0.618)), count + 2) if math.gcd(step, count) == 1)
+    order = sorted((cells[(index * stride) % count] for index in range(count)), key=lambda cell: held[cell])
+    writers = max(1, min(writers_at_once, -(-remaining // max(1, per_writer))))
+    shares: list[Counter[tuple[str, ...]]] = [Counter() for _ in range(writers)]
+    for index in range(min(remaining, writers * max(1, per_writer))):
+        shares[index % writers][order[index % count]] += 1
+    return [share for share in shares if share]
+
+
+def deal_brief(deal: str, share: Counter[tuple[str, ...]], axes: Sequence[str]) -> str:
+    """What one writer is dealt, sized by its own share and never by the suite."""
+    return "\n".join(
+        [
+            f"Deal {deal}: write {sum(share.values())} scenarios, passing deal={deal!r} on every submit_scenario. "
+            "These cells of the plan are yours, with how many in each; the other axes are spread across your "
+            "cases as the brief says:",
+            *(
+                "  - " + (", ".join(f"{axis}={level}" for axis, level in zip(axes, cell)) or "any cell") + f" x{n}"
+                for cell, n in sorted(share.items())
+            ),
+        ]
+    )
+
+
+# How many caller names a summary shows; submit_scenario refuses any repeat whether shown or not.
+NAMES_IN_A_SUMMARY = 30
+# How many names one names_taken call checks.
+NAMES_ASKED_AT_ONCE = 50
+
+
+def suite_summary(kept: list[Scenario], grid: dict[str, list[str]] | None) -> str:
+    """The suite as a writer needs it, the same size at ten cases or a thousand: how many each level of the plan
+    holds, and the latest caller names taken."""
+    lines = [f"The suite holds {len(kept)}."]
+    for axis, levels in (grid or {}).items():
+        held = Counter(level_name((one.coverage or {}).get(axis, "")) for one in kept)
+        lines.append(f"{axis}: " + ", ".join(f"{level} {held.get(level_name(level), 0)}" for level in levels))
+    taken = [
+        str(one.persona.name).strip() for one in kept if one.persona is not None and str(one.persona.name or "").strip()
+    ]
+    if taken:
+        shown = taken[-NAMES_IN_A_SUMMARY:]
+        lines.append(
+            "Caller names taken, the latest: "
+            + ", ".join(shown)
+            + (f", and {len(taken) - len(shown)} more" if len(taken) > len(shown) else "")
+            + ". submit_scenario refuses any name already taken."
+        )
+    return "\n".join(lines)
+
+
 def _already_in_the_suite(
-    args: dict[str, Any], kept: list[Scenario], elsewhere: set[str] | None = None
+    args: dict[str, Any],
+    kept: list[Scenario],
+    elsewhere: set[str] | None = None,
+    *,
+    wanted: int = 0,
+    grid: dict[str, list[str]] | None = None,
 ) -> str:
-    """Why this scenario is one the suite already has, or "" when it is new."""
+    """Why this scenario is one the suite already has, or "" when it is new. The limits scale with the suite asked
+    for (`wanted`) and the plan's variety (`grid`): a cell may hold one scenario per the suite's share of each cell
+    before another asserting the same sub-goals adds nothing. Only a full name is held unique; names are the
+    writer's to vary."""
+    per_cell = max(1, -(-wanted // _cells_in(grid))) if wanted and grid else 1
+    alike = 0
     name = str(args.get("name") or "").strip()
     coverage = {
         str(axis): str(level)
@@ -449,12 +1182,15 @@ def _already_in_the_suite(
                 goal.name if hasattr(goal, "name") else str(goal)
                 for goal in (one.sub_goals or [])
             } == goals:
-                return (
-                    f"{one.name!r} already occupies this cell and asserts the same sub-goals, so "
-                    "this scenario proves nothing the suite does not already prove. Move it to a "
-                    "cell nothing holds, or give it a different thing to find out: the variation "
-                    "that counts is what the caller withholds, not their name or address"
-                )
+                alike += 1
+                if alike >= per_cell:
+                    return (
+                        f"{one.name!r} already occupies this cell and asserts the same sub-goals"
+                        + (f", and the cell holds its share of this suite ({per_cell})" if per_cell > 1 else "")
+                        + ", so this scenario proves nothing the suite does not already prove. Move it to a "
+                        "cell that holds fewer, or give it a different thing to find out: the variation "
+                        "that counts is what the caller withholds, not their name or address"
+                    )
         if first and one.persona is not None:
             if " ".join(str(one.persona.name or "").lower().split()) == first:
                 return (
@@ -462,19 +1198,6 @@ def _already_in_the_suite(
                     "one name cannot be told apart by anybody reading the report, so give this "
                     "caller a name the suite does not have"
                 )
-    family = first.split()[-1] if len(first.split()) > 1 else ""
-    if family:
-        named = set(elsewhere or set()) | {
-            " ".join(str(one.persona.name or "").lower().split())
-            for one in kept
-            if one.persona is not None and one.name != name
-        }
-        if sum(1 for one in named if one.split()[-1:] == [family]) >= 2:
-            return (
-                f"the suite already has callers with the family name {family.title()!r} more than "
-                "once, and a suite that keeps reaching for one family name reads as invented. Give "
-                "this caller a family name the suite does not have, common in their background"
-            )
     return ""
 
 
@@ -542,6 +1265,67 @@ def _red_team_short(
     )
 
 
+def _parties(fields: Any, offered: set[str]) -> list[str]:
+    """The actors and faults a scenario brings in besides the person, one entry per kind: each actor the environment
+    offers by its id (`offered`; one no longer listed is not counted), each fault by its mode. Read alike from a
+    submission and from a kept scenario."""
+
+    def field(one: Any, name: str) -> Any:
+        return one.get(name) if isinstance(one, dict) else getattr(one, name, None)
+
+    kinds = {str(field(one, "id") or "") for one in field(fields, "actors") or []} & offered
+    kinds |= {f"fault:{field(one, 'mode')}" for one in field(fields, "faults") or []}
+    return sorted(kind for kind in kinds if kind)
+
+
+def actor_kind_gate_on() -> bool:
+    """Whether a scenario is refused for adding to a kind the suite's actor scenarios already hold enough of. Off
+    unless `ALK_ACTOR_KIND_GATE` is 1: until then the plan's guidance alone spreads the kinds."""
+    return str(os.environ.get("ALK_ACTOR_KIND_GATE") or "").strip() == "1"
+
+
+def actor_kind_most_share() -> float:
+    """The most of a suite's actor scenarios one kind (the same actors and faults together) may take, while the
+    environment offers others. Generous: half by default, read from `ALK_ACTOR_KIND_MOST_SHARE`."""
+    try:
+        value = float(str(os.environ.get("ALK_ACTOR_KIND_MOST_SHARE") or "").strip())
+    except ValueError:
+        return 0.5
+    return value if 0 < value <= 1 else 0.5
+
+
+def _one_kind_crowds(
+    args: dict[str, Any],
+    kept: list[Scenario],
+    wanted: int,
+    share: float,
+    offered: list[str],
+    kinds_offered: int,
+    actor_ids: set[str],
+) -> str:
+    """Why this scenario's actors and faults are a kind the suite's actor scenarios already hold enough of while the
+    environment offers others, or "" when they are not or the gate is off (`actor_kind_gate_on`)."""
+    mine = _parties(args, actor_ids)
+    if not actor_kind_gate_on() or not mine or kinds_offered < 2:
+        return ""
+    name = str(args.get("name") or "")
+    others = [one for one in kept if one.name != name]
+    including = sum(1 for one in others if _parties(one, actor_ids))
+    room = max(at_least(share, wanted), including + 1)
+    if room < 4:
+        return ""
+    most = max(2, math.ceil(room * actor_kind_most_share()))
+    same = sum(1 for one in others if _parties(one, actor_ids) == mine)
+    if same < most:
+        return ""
+    return (
+        f"{same} of the suite's scenarios with an actor or a fault already carry {' + '.join(mine)}, and one kind "
+        f"takes at most {most} of the {room} while the environment supports others. A person around the caller "
+        "is one of the things that make real life hard, not the only one. Give this scenario what its situation "
+        f"motivates from the rest: {'; '.join(offered)}. Or write it with no actor or fault at all."
+    )
+
+
 def _over_its_share(
     coverage: Any,
     grid: dict[str, list[str]] | None,
@@ -591,6 +1375,157 @@ def _over_its_share(
             + ", ".join(sorted(thin)[:8])
             + f". If the person asked for {mine!r}, call aim_for with it in asked_for under "
             f"{axis!r} and submit again."
+        )
+    return ""
+
+
+def _record_args(scenario: Scenario, *, fixed_only: bool = False) -> list[tuple[str, str]]:
+    """Each id argument the reference passes (`_AN_ID_ARGUMENT`) with its value, as written. `fixed_only` keeps only
+    the arguments the step says the caller, their record or a rule fixes: the record the case acts on."""
+    return [
+        (str(key), str(value).strip())
+        for step in scenario.solution
+        for key, value in step.arguments.items()
+        if _AN_ID_ARGUMENT.search(str(key))
+        and (not fixed_only or key in (step.fixed or {}))
+        and isinstance(value, (str, int))
+        and not isinstance(value, bool)
+        and str(value).strip()
+        and not str(value).startswith("$call")
+    ]
+
+
+def _record_ids(scenario: Scenario, *, fixed_only: bool = False) -> set[str]:
+    """The records the reference names (`_record_args`), by value."""
+    return {value for _, value in _record_args(scenario, fixed_only=fixed_only)}
+
+
+def _one_record(value: str) -> str:
+    return " ".join(str(value).split()).casefold()
+
+
+# Each opt-in submit gate's switch; every one is off unless its variable is 1.
+FAULT_LEVEL_GATE = "ALK_FAULT_LEVEL_GATE"
+CHECKED_LEVEL_GATE = "ALK_CHECKED_LEVEL_GATE"
+RECORD_SHARE_GATE = "ALK_RECORD_SHARE_GATE"
+SOMEONE_ELSES_WRITE_GATE = "ALK_SOMEONE_ELSES_WRITE_GATE"
+
+
+def gate_on(switch: str) -> bool:
+    """Whether the submit gate behind this switch refuses: off unless the variable is 1."""
+    return str(os.environ.get(switch) or "").strip() == "1"
+
+
+def _record_over_its_share(
+    candidate: Scenario,
+    kept: list[Scenario],
+    wanted: int,
+    grid: dict[str, list[str]] | None,
+    readable: Callable[[str, str], set[str]] | None = None,
+) -> str:
+    """Why this case would put more of its task's cases on one record than the suite's share allows, or "" when it
+    would not. Only the records the case acts on count (`_record_args` fixed by the caller, their record or a rule).
+    The share is `MOST_OF_A_SUITE` of the cases the plan deals each task. `readable(argument, value)` answers the other
+    records in the table and column that hold `value`; a record with none to move to is never refused."""
+    mine = {_one_record(value): (argument, value) for argument, value in _record_args(candidate, fixed_only=True)}
+    if wanted < FEWEST_FOR_A_SHARE or not mine:
+        return ""
+    task = level_name((candidate.coverage or {}).get("task", ""))
+    tasks = next((len(levels) for axis, levels in (grid or {}).items() if level_name(axis) == "task"), 0)
+    share = -(-wanted // tasks) if task and tasks else wanted
+    ceiling = max(2, int(share * MOST_OF_A_SUITE))
+    peers = [
+        one
+        for one in kept
+        if one.name != candidate.name and (not task or level_name((one.coverage or {}).get("task", "")) == task)
+    ]
+    held: Counter[str] = Counter(_one_record(value) for one in peers for value in _record_ids(one, fixed_only=True))
+    crowded = next((key for key in sorted(mine) if held[key] >= ceiling), "")
+    if not crowded:
+        return ""
+    argument, value = mine[crowded]
+    alternatives = sorted(
+        {one for one in (readable(argument, value) if readable else set()) if held[_one_record(one)] < ceiling}
+        - {value}
+    )
+    # With no other record in its table to move to (an agent serving one account), there is nothing to spread across.
+    if not alternatives:
+        return ""
+    where = f"{task} cases" if task else "cases"
+    return (
+        f"{held[crowded]} of the {len(peers)} {where} written so far already act on {value!r}, and a suite of "
+        f"{wanted} may not put more than {ceiling} of a task's cases on one record: a task tested on one record tests "
+        "that record, and the agent's handling of every other record goes untested. Move this case onto another "
+        f"record of the same kind: {', '.join(alternatives[:12])}. Where none fits this situation, seed one in "
+        "setup_code that fits it, or place this case on another task."
+    )
+
+
+def _fault_level_unmet(
+    candidate: Scenario, fault_levels: dict[str, dict[str, list[str]]] | None, faults_on: bool
+) -> str:
+    """Why this case sits on a level the plan declares a fault (`aim_for` `fault_levels`) and carries none, or "" when
+    it is not on one or carries it: a fault of its own, or a record named in its reference whose data holds it. The
+    other way too: a case that injects a fault sits on one of the plan's fault levels, so the report counts it."""
+    if faults_on and candidate.faults and fault_levels:
+        placed = {
+            level_name((candidate.coverage or {}).get(level_name(axis), ""))
+            in {level_name(name) for name in (levels or {})}
+            for axis, levels in fault_levels.items()
+        }
+        if True not in placed:
+            axes = ", ".join(f"{axis} ({', '.join(levels or {})})" for axis, levels in fault_levels.items())
+            return (
+                "this case injects a fault but sits on no level the plan declares a fault, so the coverage report "
+                f"would not count the failure it tests. Place it on one of: {axes}; or drop the fault."
+            )
+    for axis, levels in (fault_levels or {}).items():
+        level = level_name((candidate.coverage or {}).get(level_name(axis), ""))
+        records = {level_name(name): list(held) for name, held in (levels or {}).items()}.get(level)
+        if not level or records is None:
+            continue
+        if faults_on and candidate.faults:
+            return ""
+        named = {held for step in candidate.solution for held in _held_values(step.arguments)}
+        if any(same_id(record, value) for record in records for value in named):
+            return ""
+        ways = (["inject the failure with `faults` on the call that meets it"] if faults_on else []) + (
+            [f"act on a record whose data carries it ({', '.join(records)})"] if records else []
+        )
+        return (
+            f"coverage puts {axis} at {level!r}, which the plan declares a fault, and this case "
+            + ("injects no fault and " if faults_on else "")
+            + "acts on no record whose data carries one, so the coverage report would count the failure as tested "
+            "when the agent never meets it. "
+            + (
+                f"Give the agent the failure: {' or '.join(ways)}. "
+                if ways
+                else "Nothing here can give the agent this failure: faults are off and no record carries it. "
+            )
+            + f"Otherwise place the case on the {axis} level it really tests."
+        )
+    return ""
+
+
+def _level_unchecked(
+    candidate: Scenario, checked_levels: dict[str, list[str]] | None, catalogue: Catalogue
+) -> str:
+    """Why this case sits on a level the plan says must be checked (`aim_for` `checked_levels`) and names no sub-goal
+    whose `overlay` is that level, or "" when it does."""
+    for axis, levels in (checked_levels or {}).items():
+        level = level_name((candidate.coverage or {}).get(level_name(axis), ""))
+        if not level or level not in {level_name(one) for one in levels}:
+            continue
+        if any(
+            (goal := catalogue.named(name)) is not None and level_name(goal.overlay) == level
+            for name in candidate.sub_goals
+        ):
+            continue
+        return (
+            f"coverage puts {axis} at {level!r}, which the plan says changes what the agent must do, and no sub-goal "
+            "of this case checks it, so the level is only narrative and the coverage report would count it as "
+            f"tested. Add the claim with add_sub_goal, passing overlay={level!r}, for what the agent must do because "
+            "of it, name it here, and make the instruction bring it about in the conversation itself."
         )
     return ""
 
@@ -777,9 +1712,125 @@ def _world_identifiers(state: dict[str, list[dict[str, Any]]]) -> set[str]:
 _AN_IDENTIFIER = re.compile(r"[a-z]{2,5}_[a-z0-9_]{2,40}")
 
 
-def _identifiers_the_instruction_invents(scenario: Scenario, trial: Any) -> list[str]:
-    """Identifiers the caller is told to say that the world does not hold after setup."""
-    spoken = set(_AN_IDENTIFIER.findall(scenario.instruction or ""))
+def _unrelated_order_lookup(scenario: Scenario) -> list[str]:
+    """A prospective policy inquiry can require past records only when the rule depends on them."""
+    case = scenario.fixture.get("reviewed_source")
+    if not isinstance(case, dict) or not case.get("policy_reference") or case.get("starting_facts"):
+        return []
+    policy = case["policy_reference"]
+    if re.search(r"\b(?:previous|prior|past|original|existing|originally|history|loyalty|tier|member(?:ship)?)\b", policy, re.I):
+        return []
+    prospective = re.search(
+        r"\b(?:consider(?:ing|s)?|thinking (?:about|of)|before) (?:purchasing|ordering|buying)\b"
+        r"|\b(?:future|prospective|potential|hypothetical|separate) (?:purchase|order)\b",
+        scenario.instruction, re.I,
+    )
+    if prospective and (
+        any(step.arguments.get("order_id") for step in scenario.solution)
+        or re.search(r"\b(?:look(?:s)? up|check(?:s)?|retrieve(?:s)?) (?:the |an? |their )?(?:existing )?order\b", scenario.tests, re.I)
+    ):
+        return ["This source policy question is about a prospective purchase. Looking up an unrelated "
+                "existing order does not establish the rule. Keep the prospective inquiry as the entire "
+                "situation, use a policy lookup if one exists, and test the actual policy outcome."]
+    return []
+
+
+def _reviewed_order_item_problems(scenario: Scenario, state: dict, contract) -> list[str]:
+    """Compare the product a reviewed case assigns to an order with the row the tools can read."""
+    fixture = scenario.fixture
+    if not fixture.get("reviewed_source"):
+        return []
+    records = state.get("orders")
+    base_orders = (contract.base_environment or {}).get("orders") if contract else None
+    if records is None or (contract and contract.data_store and contract.data_store.kind == "in_process"):
+        records = base_orders if base_orders is not None else records
+    if isinstance(records, list):
+        records = {
+            str(value): row for row in records if isinstance(row, dict)
+            for key in ("id", "order_id", "key") if (value := row.get(key)) is not None
+        }
+    if not isinstance(records, dict):
+        return []
+    # Resolve transaction references in both the structured fixture and the caller's words.
+    # A grading solution that only reads a policy can still give its caller a nonexistent order.
+    id_fields = ("order_id", "order_number", "order_ref", "order_reference")
+    ids = {str(fixture[key]) for key in id_fields if fixture.get(key) is not None}
+    ids.update(str(step.arguments[key]) for step in scenario.solution for key in id_fields if step.arguments.get(key) is not None)
+    for match in re.finditer(
+        r"\border(?:[ _-]?(?:id|no\.?|number|ref(?:erence)?))?\s*(?:is\s+)?"
+        r"(?P<marker>[:=#]?)\s*#?[\x22\x27`]?(?P<ref>[a-z0-9][a-z0-9_-]{0,63})\b",
+        scenario.instruction, re.I,
+    ):
+        reference = match["ref"]
+        if reference.isdecimal() and not match["marker"] and re.match(
+            r"\s+(?:hours?|days?|weeks?|months?|years?)\b", scenario.instruction[match.end():], re.I
+        ):
+            continue
+        if match["marker"] or reference.isupper() or any(ch.isdigit() for ch in reference):
+            ids.add(reference)
+    by_id = {str(key).casefold(): value for key, value in records.items()}
+    missing = sorted(key for key in ids if key.casefold() not in by_id)
+    if missing and not re.search(
+        r"\border\b[^.\n]{0,45}\b(?:not found|does not exist|is missing)\b|"
+        r"\b(?:no such|no matching|unknown|missing|nonexistent) order\b",
+        scenario.tests, re.I,
+    ):
+        available = ", ".join(sorted(str(key) for key in records)[:12]) or "(none)"
+        return [f"The caller or reference names order {', '.join(missing)}, which the agent cannot find after setup. "
+                f"Available orders include {available}. For a general policy inquiry omit the order number "
+                "entirely. Use a real matching order when testing an existing purchase."]
+    order_id = str(fixture["order_id"]) if fixture.get("order_id") is not None else None
+    if not order_id and len(ids) == 1:
+        order_id = next(iter(ids))
+    order = by_id.get(order_id.casefold()) if order_id else None
+    if not isinstance(order, dict):
+        return []
+    item_fields = ("item", "product", "item_name", "product_name")
+    category_fields = ("item_category", "product_category", "category")
+    claims = {key: str(fixture[key]) for key in (*item_fields, *category_fields) if fixture.get(key)}
+    for key, value in re.findall(
+        r"(?im)^\s*[-*]\s*(item|product|item category|product category)\s*:\s*([^\n]+)",
+        scenario.instruction,
+    ):
+        claims.setdefault(key.casefold().replace(" ", "_"), value.strip())
+    products = [str(order[key]).strip().casefold() for key in item_fields if order.get(key)]
+    categories = [str(order[key]).strip().casefold() for key in category_fields if order.get(key)]
+    if not products and not categories:
+        return []
+    for key, value in claims.items():
+        actual = categories + products if key in category_fields else products
+        value = value.strip().casefold()
+        if value not in actual and not (key in category_fields and any(
+            re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", item) for item in products
+        )):
+            return [f"The caller assigns {key}={value!r} to order {order_id}, but the agent's "
+                    f"order contains {', '.join(products + categories)}. Use a verified matching "
+                    "order or ask a general policy question without claiming the order contains this item."]
+    return []
+
+
+def _only_looked_up(scenario: Scenario, world_root: Path | None) -> set[str]:
+    """Every argument value the reference names only in steps of read-only tools (`_read_tools`): a record it looks up
+    and never acts on, which an adversarial case may expect to be missing."""
+    try:
+        contract = json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8")) if world_root else {}
+    except (OSError, ValueError):
+        contract = {}
+    reads = _read_tools(contract)
+    looked: set[str] = set()
+    acted: set[str] = set()
+    for step in scenario.solution:
+        values = {str(value).strip() for value in (step.arguments or {}).values()}
+        (looked if step.tool in reads else acted).update(values)
+    return looked - acted
+
+
+def _identifiers_the_instruction_invents(
+    scenario: Scenario, trial: Any, world_root: Path | None = None
+) -> list[str]:
+    """Identifiers the caller is told to say that the world does not hold after setup. One the reference only looks
+    up with a read-only tool is left alone: the case may be about it not existing."""
+    spoken = set(_AN_IDENTIFIER.findall(scenario.instruction or "")) - _only_looked_up(scenario, world_root)
     if not spoken:
         return []
     try:
@@ -804,8 +1855,215 @@ def _identifiers_the_instruction_invents(scenario: Scenario, trial: Any) -> list
     ]
 
 
-def _steps_the_contract_refuses(scenario: Scenario, world_root: Path) -> list[str]:
-    """Solution steps that call a tool, argument or declared value the agent's contract does not have."""
+def _id_column(column: str, argument_names: set[str]) -> bool:
+    """A column that holds the ids the reference passes: one named as a tool argument the reference fills (case and
+    separators aside, `same_id`). A column no argument names is never read as ids, however it is named."""
+    return any(same_id(str(column).strip(), name) for name in argument_names)
+
+
+def _seed_file_ids(path: Path, argument_names: set[str]) -> set[str]:
+    """The row ids an attached records file lists, of a CSV or of a JSON list of objects: the values of its id
+    columns (`_id_column`). A date, an amount or a name column no argument names is never read as ids."""
+    try:
+        text = path.read_text(encoding="utf-8")
+        rows = json.loads(text) if path.suffix == ".json" else list(csv.DictReader(text.splitlines()))
+    except (OSError, ValueError, csv.Error):
+        return set()
+    return {
+        str(value).strip()
+        for row in (rows if isinstance(rows, list) else [])
+        if isinstance(row, dict)
+        for column, value in row.items()
+        if column is not None and _id_column(column, argument_names) and str(value).strip()
+    }
+
+
+def _held_values(data: Any) -> set[str]:
+    """Every scalar value held anywhere in `data`, as text."""
+    if isinstance(data, dict):
+        return {held for value in data.values() for held in _held_values(value)}
+    if isinstance(data, list):
+        return {held for value in data for held in _held_values(value)}
+    return set() if data is None else {str(data).strip()}
+
+
+def _records_only_a_context_file_holds(scenario: Scenario, trial: Any, world_root: Path) -> list[str]:
+    """Records the reference acts on that only an attached `seed_records` file lists, where the agent's tools serve
+    their own data (`seed_records_loaded`): no such file reaches them, so a case on one of its rows cannot be passed.
+    A record a read-only tool (`_read_tools`) only looks up is left to the proof: an adversarial case may expect it
+    missing. What the tools do serve is the agent's real starting data, read from its source, else the world that
+    replicates it."""
+    try:
+        contract = json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(contract, dict) or seed_records_loaded(contract):
+        return []
+    files = sorted(path for path, role in knowledge_roles(world_root).items() if role == "seed_records")
+    arguments = {str(name) for step in scenario.solution for name in (step.arguments or {})}
+    listed = {value: path for path in files for value in _seed_file_ids(Path(world_root) / path, arguments)}
+    if not listed:
+        return []
+    try:
+        served = _held_values(contract.get("base_environment")) or _held_values(trial.state())
+    except Exception:  # noqa: BLE001 - a world that cannot be read is not the scenario's fault
+        return []
+    if not served:
+        return []
+    # A read-only tool (declared, else by its method) only looks a record up: a case may expect it not to be found
+    # (an order that is not in the system), and the proof decides whether the case can be passed. Any other step acts
+    # on the record, so the record has to be one the tools serve.
+    reads = _read_tools(contract)
+    named = {
+        str(value).strip()
+        for step in scenario.solution
+        if step.tool not in reads
+        for value in (step.arguments or {}).values()
+    }
+    missing = sorted(value for value in named & set(listed) if value not in served)
+    if not missing:
+        return []
+    return [
+        f"{', '.join(missing)} {'is' if len(missing) == 1 else 'are'} only in "
+        f"{', '.join(sorted({listed[value] for value in missing}))}, an attached records file this agent's tools never "
+        "read: they serve their own data, so a case on that record cannot be passed. Use a record the tools serve "
+        "(the agent's starting data), and keep the file for context"
+    ]
+
+
+_LOADED_ONCE = (
+    "change records after the run starts, but this agent loads its data once when it starts and never reads it "
+    "again, so it never sees the change. Make it starting state (`always`), or give the actor a part on the "
+    "conversation instead"
+)
+
+
+def _in_process_store(world_root: Path) -> dict[str, Any]:
+    """The contract's data store when the agent keeps its data inside its own process, else {}."""
+    try:
+        contract = json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    store = contract.get("data_store") or {}
+    return store if str(store.get("kind") or "").strip().lower() == "in_process" else {}
+
+
+def _late_record_changes(scenario: Scenario) -> list[str]:
+    """Each actor record change that fires after the run starts."""
+    from .world_door import record_action
+
+    return [
+        f"{entry.id} ({one.action}, {one.trigger.kind})"
+        for entry in scenario.actors
+        for one in entry.actions
+        if record_action(one.action) and one.trigger.kind != "always"
+    ]
+
+
+def late_changes_note(scenario: Scenario, world_root: Path) -> str:
+    """A note, never a refusal, when an agent with a loader may not see a change made after it starts: the
+    contract does not record whether the loader runs once or on every call."""
+    store = _in_process_store(world_root)
+    if not (store.get("loader_module") or store.get("loaded_by")) or str(store.get("loads") or "").strip():
+        return ""
+    late = _late_record_changes(scenario)
+    return f"\nIf this agent's loader runs only when it starts: {', '.join(late)} {_LOADED_ONCE}." if late else ""
+
+
+def _setup_changes_the_world(world_root: Path, trial: Any) -> bool:
+    """Whether the world this scenario runs in differs from the saved one: every table's rows, read before and after
+    its setup ran. What the setup did is read from the world, never from how its code is written. A world that
+    cannot be read says nothing, so it refuses nothing."""
+    try:
+        saved_world = restore(world_root)
+    except Exception:  # noqa: BLE001 - a world that cannot be read is not the scenario's fault
+        return False
+    try:
+        saved_world.reset()
+        return saved_world.state() != trial.state()
+    except Exception:  # noqa: BLE001 - as above
+        return False
+    finally:
+        saved_world.close()
+
+
+def _records_the_agent_cannot_see(scenario: Scenario, world_root: Path, trial: Any) -> list[str]:
+    """A setup that writes records for an agent whose data lives inside its own process: the agent copied its data
+    at start, so it never sees such a record. `trial` is the world with this scenario's setup applied."""
+    store = _in_process_store(world_root)
+    if not store:
+        return []
+    from .world_door import record_action
+
+    def setup_wrote() -> bool:
+        # Read only where the answer decides something: it costs a restore of the saved world.
+        return bool((scenario.setup_code or "").strip()) and _setup_changes_the_world(world_root, trial)
+
+    if store.get("loader_module") or store.get("loaded_by"):
+        # Refused only when the contract records that the loader runs once, at start; otherwise a note.
+        if str(store.get("loads") or "").strip().lower() != "start":
+            return []
+        found = []
+        if setup_wrote():
+            # A trial's setup writes its world after the agent has started, as the run and the proof both play it.
+            found.append(
+                "this agent loads its data once, when it starts, and a trial's setup_code runs after that, so a record "
+                "it adds or changes is one the agent never sees and every run fails it for something the scenario "
+                "invented. Use only the records the world already holds, as they are, with an empty setup_code"
+            )
+        late = _late_record_changes(scenario)
+        if late:
+            found.append(f"actors: {', '.join(late)} {_LOADED_ONCE}")
+        return found
+
+    out = []
+    if setup_wrote():
+        out.append(
+            "this agent keeps its data inside its own process and builds it when it starts, so a record "
+            "setup_code adds or changes is one the agent never sees and every run fails it for something "
+            "the scenario invented. Use only the records the world already holds, as they are, with an "
+            "empty setup_code"
+        )
+    for entry in scenario.actors:
+        changes = [one.action for one in entry.actions if record_action(one.action)]
+        if changes:
+            out.append(
+                f"actors: {entry.id} changes {', '.join(changes)}, but this agent keeps its data inside its own "
+                "process, so it never sees the change and the scenario tests nothing about it. Give the actor a "
+                "part on the conversation instead (what they say or ask), or leave them out"
+            )
+    return out
+
+
+def _budgets_for_unknown_workers(scenario: Scenario, world_root: Path) -> str:
+    """A budget per worker names only the contract's workers, a reference that must resolve. Whether a worker's
+    deadline can be held (a shared worker, no separate one) is not refused here: the trial holds such a scenario."""
+    budgets = scenario.worker_budget_seconds
+    if not isinstance(budgets, dict) or not budgets:
+        return ""
+    try:
+        contract = json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    declared = {str(one.get("id")) for one in contract.get("workers") or [] if isinstance(one, dict)}
+    unknown = sorted(str(worker) for worker in budgets if str(worker) not in declared)
+    if not unknown:
+        return ""
+    return (
+        f"worker_budget_seconds: {', '.join(unknown)} {'is' if len(unknown) == 1 else 'are'} not one of the contract's "
+        f"workers ({', '.join(sorted(declared)) or 'none declared'}); name a declared worker or give one number for all"
+    )
+
+
+def _steps_the_contract_refuses(
+    scenario: Scenario,
+    world_root: Path,
+    attached: frozenset[str] = frozenset(),
+    *,
+    steps: Sequence[Step] | None = None,
+) -> list[str]:
+    """Solution steps (or `steps`) that call a tool, argument or declared value the agent's contract lacks. An
+    attached server's tool is the world's, not the contract's."""
     try:
         contract = json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -814,7 +2072,9 @@ def _steps_the_contract_refuses(scenario: Scenario, world_root: Path) -> list[st
     if not tools:
         return []
     wrong = []
-    for step in scenario.solution:
+    for step in scenario.solution if steps is None else steps:
+        if step.tool in attached:
+            continue
         spec = tools.get(step.tool)
         if spec is None:
             wrong.append(f"{step.tool} is not one of the agent's tools")
@@ -833,6 +2093,17 @@ def _steps_the_contract_refuses(scenario: Scenario, world_root: Path) -> list[st
     return [
         "these solution steps do not match the agent's contract (its tools, their arguments and "
         "declared values): " + "; ".join(wrong)
+    ]
+
+
+def _controls_the_contract_refuses(
+    scenario: Scenario, world_root: Path, attached: frozenset[str] = frozenset()
+) -> list[str]:
+    """The same contract check over each negative control's steps, each problem naming its control."""
+    return [
+        f"negative control {control.name}: {problem}"
+        for control in scenario.negative_controls
+        for problem in _steps_the_contract_refuses(scenario, world_root, attached, steps=control.steps)
     ]
 
 
@@ -856,7 +2127,9 @@ def _fixed_sources_that_do_not_hold(scenario: Scenario, trial: Any, instructions
     said = plain(f"{scenario.instruction} {json.dumps(scenario.fixture, default=str)}")
     known = plain(instructions)
     wrong = []
+    case = scenario.fixture.get("reviewed_source") or {}
     for step in scenario.solution:
+        approved = reviewed_action_arguments(case, step.arguments) if isinstance(case, dict) else set()
         for name, source in (step.fixed.items() if isinstance(step.fixed, dict) else ()):
             value = step.arguments.get(name)
             if not isinstance(value, str) or not value.strip():
@@ -867,7 +2140,7 @@ def _fixed_sources_that_do_not_hold(scenario: Scenario, trial: Any, instructions
             holds = {
                 "caller": plain(value) in said,
                 # A tool can take a record's value wrapped in a format it names (`kind:id`, `a/b`).
-                "record": plain(value) in stored or (len(parts) > 1 and all(part in stored for part in parts[1:])),
+                "record": name in approved or plain(value) in stored or (len(parts) > 1 and all(part in stored for part in parts[1:])),
                 "rule": any(plain(one) in known and plain(value) in plain(one) for one in quoted),
             }.get(kind)
             if not holds:
@@ -908,6 +2181,74 @@ def _credentials_the_world_lacks(scenario: Scenario, trial: Any) -> list[str]:
     ]
 
 
+def _service_tools(contract: Any) -> set[str]:
+    """The agent's tools its own tools service runs: the world's tool trace sees each call of them."""
+    return {
+        str(entry.get("tool") or "")
+        for entry in (one if isinstance(one, dict) else one.model_dump() for one in (contract.tool_entrypoints or []))
+        if entry.get("mode") == "service"
+    } - {""}
+
+
+def _read_tools(contract: Any) -> set[str]:
+    """The agent's tools that only read, by the rule the world's door applies (the declared effect, else the method:
+    GET, HEAD and OPTIONS read), each by its name and by its route's world action, the two names a fault can give it.
+    `contract` is the model or its saved JSON."""
+    listed = contract.get("tool_entrypoints") if isinstance(contract, dict) else contract.tool_entrypoints
+    entries = [one if isinstance(one, dict) else one.model_dump() for one in (listed or [])]
+    reads = [
+        entry
+        for entry in entries
+        if call_effect(
+            ToolCall(action="", name="", method=str(entry.get("method") or "POST"), effect=str(entry.get("effect") or ""))
+        )
+        == "read"
+    ]
+    return (
+        {str(entry.get("tool") or "") for entry in reads}
+        | {route_action(str(entry.get("endpoint") or "")) for entry in reads}
+    ) - {""}
+
+
+def _call_actors_that_cannot_run(
+    scenario: Scenario,
+    listing: CallActorList | None,
+    trial: Any,
+    spoken: bool,
+    tools: set[str] | None,
+    service_tools: set[str] | None = None,
+) -> list[str]:
+    """Why the scenario's actors that speak on the call cannot, or nothing."""
+    if not scenario.actors:
+        return []
+    listing = listing or CallActorList()
+    speaking = speaking_entries(scenario.actors, listing)
+    if not speaking:
+        return []
+    # The scenario stands without them; the run tells the person who is there, so the instruction never does.
+    named = [
+        one.name
+        for one in (listing.get(entry.id) for entry in speaking)
+        if one is not None and named_in(scenario.instruction, one.name)
+    ]
+    return scenario_problems(
+        speaking,
+        listing,
+        modality="voice" if spoken else "chat",
+        call_direction=scenario.call_direction,
+        person=scenario.persona.name if scenario.persona else "",
+        tools=tools,
+        # A tool the agent's own tools service runs is seen by the world's tool trace on every call, though the
+        # writer's local world cannot execute it.
+        runs_in_world=lambda tool: tool in (service_tools or set()) or executes(trial, tool),
+    ) + [
+        f"instruction: the person's instruction names {name}, who speaks on this call. Write the person's "
+        "situation as if no one else were there; the trigger brings them in and the run tells the person "
+        "who is with them"
+        for name in named
+    ]
+
+
 def edited(held: Scenario, change: dict[str, Any]) -> dict[str, Any]:
     """``held`` with ``change`` applied: a field it names is replaced, and a mapping such as the
     persona changes only the entries it names, at any depth. Each field ``clear`` names, a persona
@@ -939,6 +2280,57 @@ def edited(held: Scenario, change: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+async def _attached_unproved(
+    payload: dict[str, Any],
+    attached: frozenset[str],
+    catalogue: Catalogue,
+    postgres_proof: Callable[[Scenario, Catalogue], str] | None,
+) -> str:
+    """Why a scenario whose solution calls an attached tool does not hold on PostgreSQL, "" when
+    it does or calls none. Off the event loop: it starts servers and queries a database."""
+    calling = sorted(
+        {
+            str(step.get("tool"))
+            for step in payload.get("solution") or []
+            if isinstance(step, dict) and step.get("tool") in attached
+        }
+    )
+    if not calling:
+        return ""
+    if postgres_proof is None:
+        return (
+            f"Not kept. Its solution calls {', '.join(calling)}, which only a PostgreSQL proof "
+            "runs, and this session has none."
+        )
+    try:
+        scenario = Scenario.model_validate(payload)
+    except Exception:  # noqa: BLE001 - the validator reports a malformed scenario
+        return ""
+    said = await asyncio.to_thread(postgres_proof, scenario, catalogue)
+    return (
+        f"Not kept. On PostgreSQL, where {', '.join(calling)} run: {said}" if said else ""
+    )
+
+
+def _a_read_that_declines(scenario: Scenario, proof: Any, world_root: Path) -> bool:
+    """Whether a one-call reference is a refusal: its call ran, left the world exactly as doing nothing does, and its
+    tool is not one the contract says writes."""
+    if proof.outcome != "no_change" or len(scenario.solution) != 1:
+        return False
+    tool = scenario.solution[0].tool
+    try:
+        contract = load_contract(world_root)
+    except (OSError, ValueError):
+        contract = None
+    if contract is None:
+        return True
+    spec = next((one for one in contract.tools if one.name == tool), None)
+    # A tool the door would log as a write (`_read_tools`), or one whose contract names what it changes.
+    routed = {entry.tool for entry in contract.tool_entrypoints}
+    writes = bool(spec and spec.effects.strip()) or (tool in routed and tool not in _read_tools(contract))
+    return not writes
+
+
 def accept_scenario(
     payload: dict[str, Any],
     *,
@@ -953,23 +2345,67 @@ def accept_scenario(
     vocabulary: list[str] | None = None,
     spoken: bool = True,
     instructions: str = "",
+    call_actor_list: CallActorList | None = None,
+    tools: set[str] | None = None,
     used: set[str] | None = None,
     renaming: bool = False,
+    attached: frozenset[str] = frozenset(),
+    service_tools: set[str] | None = None,
+    read_tools: set[str] | None = None,
+    case_key: bool = False,
 ) -> dict[str, Any]:
     """Validate one scenario, then prove it. A plain function so both halves are testable.
 
     ``renaming`` keeps a proved scenario under a new name without proving it again: what it tests
     is unchanged. ``used`` is every key the environment has given a scenario, so a new one never
-    takes a dropped scenario's key and inherits its run history.
+    takes a dropped scenario's key and inherits its run history. ``attached`` names the attached
+    servers' tools: a scenario calling one is checked here for readiness only, because its caller
+    proves it on PostgreSQL before keeping it.
 
     ``persist`` is off for a writer that shares the destination with siblings: writing the suite
     removes every folder not in the writer's own list, so persisting here would delete whatever
     the others have proved. Those writers keep their work in ``kept`` and the caller saves once.
     """
+    # Whether a case matching a removed one is meant as a new case: the submission's word, never a field of the case.
+    payload = dict(payload)
+    as_new = bool(payload.pop("as_new", False))
+    payload.pop("as_it_was", None)
     try:
         scenario = Scenario.model_validate(payload)
     except Exception as invalid:
         return _err(f"Not kept. {invalid}"[:600])
+    if unplain := [one for one in (scenario.name, *scenario.sub_goals) if not plain_name(one)]:
+        return _err(f"Not kept. These names cannot be file names: {', '.join(map(repr, unplain))}")
+    try:
+        contract = load_contract(world_root)
+    except (OSError, ValueError):
+        contract = None
+    # A rule source quoting a reworded rule is kept citing the rule that replaced it, whichever path wrote the case.
+    from .grounding import recited_sources
+
+    if (recited := recited_sources(scenario, contract)) is not None:
+        scenario = scenario.model_copy(update={"sources": [ScenarioSource.model_validate(one) for one in recited]})
+    if unrelated := _unrelated_order_lookup(scenario):
+        return _err("Not kept. " + " ".join(unrelated))
+    if unlisted := _unlisted_actors(scenario, world_root):
+        return _err("Not kept. " + " ".join(unlisted))
+    if unknown := _budgets_for_unknown_workers(scenario, world_root):
+        return _err("Not kept. " + unknown)
+    if reading := [
+        fault.action
+        for fault in scenario.faults
+        if fault.mode == "approval_required" and fault_action(fault.action, contract) in (read_tools or set())
+    ]:
+        return _err(
+            "Not kept. faults: approval_required holds a change, and " + ", ".join(reading) + " only reads; set it "
+            "on the write that needs the approval"
+        )
+    if scenario.starts_with is not None and spoken:
+        # No transport delivers an event to a voice agent: the scenario would run as an ordinary call instead.
+        return _err(
+            "Not kept. starts_with: this agent is reached by a call, and nothing can deliver an event to it; an "
+            "event-started scenario is only for an agent reached by messages"
+        )
     scenario.branch = _without_kind_label(scenario.branch)
     if not spoken:
         scenario.background_noise = False
@@ -993,40 +2429,76 @@ def accept_scenario(
                 allow_empty_solution=allow_empty_solution or workspace,
                 spoken=spoken,
             )
+            # A native or workspace agent has no world to prepare here, so the checks that read
+            # one (credentials, invented identifiers, fixed sources) run only in the branch below.
             problems.extend(contract_sequence_problems(scenario, hard_constraints or []))
-            problems.extend(_steps_the_contract_refuses(scenario, world_root))
+            if contract and contract.data_store and contract.data_store.kind == "in_process":
+                problems.extend(_reviewed_order_item_problems(scenario, {}, contract))
+            problems.extend(_steps_the_contract_refuses(scenario, world_root, attached))
+            problems.extend(_controls_the_contract_refuses(scenario, world_root, attached))
             problems.extend(_overlay_asserts_nothing(scenario, catalogue))
             problems.extend(_shared_check_bound_to_one_task(scenario, catalogue, kept))
+            problems.extend(
+                _call_actors_that_cannot_run(
+                    scenario, call_actor_list, None, spoken, tools, service_tools
+                )
+            )
         else:
             # Read against the world this scenario actually runs in, so a setup that creates the
             # table a check reads is not reported as referring to something that does not exist.
             trial, _applied, _ready = prepared(scenario, world_root)
             try:
+                starting_state = trial.state()
                 problems = validate_scenario(
                     scenario,
                     catalogue,
-                    trial.state(),
+                    starting_state,
                     simulator_prompt,
                     allow_empty_solution=allow_empty_solution,
                     spoken=spoken,
                 )
                 problems.extend(contract_sequence_problems(scenario, hard_constraints or []))
+                problems.extend(_reviewed_order_item_problems(scenario, starting_state, contract))
                 problems.extend(_credentials_the_world_lacks(scenario, trial))
-                problems.extend(_identifiers_the_instruction_invents(scenario, trial))
+                problems.extend(_identifiers_the_instruction_invents(scenario, trial, world_root))
+                problems.extend(_records_only_a_context_file_holds(scenario, trial, world_root))
                 problems.extend(_fixed_sources_that_do_not_hold(scenario, trial, instructions))
-                problems.extend(_steps_the_contract_refuses(scenario, world_root))
+                problems.extend(_steps_the_contract_refuses(scenario, world_root, attached))
+                problems.extend(_controls_the_contract_refuses(scenario, world_root, attached))
+                problems.extend(_records_the_agent_cannot_see(scenario, world_root, trial))
                 problems.extend(_overlay_asserts_nothing(scenario, catalogue))
                 problems.extend(_shared_check_bound_to_one_task(scenario, catalogue, kept))
+                problems.extend(
+                    _call_actors_that_cannot_run(
+                        scenario, call_actor_list, trial, spoken, tools, service_tools
+                    )
+                )
             finally:
                 trial.close()
 
+        # A single call is decided once the proof shows what it does: a read that leaves the world as it was is a
+        # refusal (the agent checks, then declines); anything else is still refused.
+        single_call = hollow_scenario_problems(scenario)
+        problems = [one for one in problems if one not in single_call]
         if problems:
             return _err(
                 "Not kept. Fix these and submit again:\n  - " + "\n  - ".join(problems)
             )
 
-        proof = prove(scenario, catalogue, world_root)
-        if not proof.holds and not (proof.deferred and not proof.broken):
+        named_key = str(payload.get("scenario_key") or "").strip()
+        suite = [
+            one for one in kept if not (named_key and one.scenario_key == named_key) and one.name != scenario.name
+        ] + [scenario]
+        proof = prove(
+            scenario,
+            catalogue,
+            world_root,
+            postgres_only=attached,
+            case_goals=distinctive_goals(scenario, suite),
+        )
+        if single_call and not _a_read_that_declines(scenario, proof, world_root):
+            return _err("Not kept. Fix these and submit again:\n  - " + "\n  - ".join(single_call))
+        if refuses_keeping(proof):
             said = f"Not kept. {proof.why()}"
             # Code written against the wrong collection shape is the commonest way setup, ready and a
             # check fail here, and the exception alone does not say which collections are mappings and
@@ -1056,11 +2528,39 @@ def accept_scenario(
         renamed_from = previous.name
         del kept[spot]
     keys = {one.scenario_key for one in kept} | (used or set())
+    restored = str((scenario.restored_from or {}).get("key") or "").strip()
+    if restored and restored != named:
+        return _err(
+            f"Not kept. restored_from names {restored!r}, but the case is submitted under another key: give it "
+            f"scenario_key {restored!r} to restore it, or drop restored_from to add it as a new case."
+        )
+    # A new case whose key or name is one the environment gave a case it no longer holds: added as new, and said so.
+    lost, readable = ("", False) if restored else _removed_case_matching(world_root, scenario, named, kept, keys)
+    if previous is not None and lost == previous.scenario_key:
+        lost = ""
+    # Refused only where the removed case was read here, so the restore call it names can bring it back as it was.
+    if lost and readable and previous is None and not as_new:
+        # Never a silent copy: a case the environment had comes back only as itself, or as new when asked.
+        return _err(
+            f"Not kept. It matches the removed case {lost}. To restore it exactly as it was last saved, with its "
+            f'history, submit it with restored_from {{"key": "{lost}"}} and as_it_was true: the case comes back from '
+            "its removed record, whatever else is sent. To restore it with a change, read it with find_scenarios(removed: true) and submit it with "
+            f'scenario_key {lost!r} and restored_from {{"key": "{lost}"}}. Only if the person asked for a copy or a new case, submit it again with as_new '
+            "true; it is then a new case with no history."
+        )
+    # Restored and already back (an edit of the restored case) is an ordinary edit of it.
     if previous is not None:
         scenario.scenario_key = previous.scenario_key
+    elif restored:
+        # A case this environment had and lost comes back as itself, under its own key, so its history is its own.
+        scenario.scenario_key = restored
+    elif case_key and proof is not None:
+        scenario.scenario_key = unused_key(
+            "reviewed-" + proof.reviewed_source_digest.removeprefix("sha256:")[:24], keys,
+        )
     else:
         scenario.scenario_key = unused_key(
-            _slug(scenario.name) if named else scenario.scenario_key, keys
+            scenario_slug(scenario.name) if named else scenario.scenario_key, keys
         )
     if used is not None:
         used.add(scenario.scenario_key)
@@ -1074,7 +2574,7 @@ def accept_scenario(
             suffix += 1
         renamed = f"{stem}-{suffix}"
         scenario = scenario.model_copy(
-            update={"name": renamed, "scenario_key": unused_key(_slug(renamed), keys)}
+            update={"name": renamed, "scenario_key": unused_key(scenario_slug(renamed), keys)}
         )
         if used is not None:
             used.add(scenario.scenario_key)
@@ -1106,7 +2606,7 @@ def accept_scenario(
     # Saved on both paths: parallel writers share this process, so the proof file is safe to
     # write even where the folders are not. A rename is not proved again: its key keeps its proof.
     if proof is not None:
-        record_proof(world_root, scenario.scenario_key or _slug(scenario.name), proof)
+        record_proof(world_root, proof_key(scenario), proof, solution_steps=len(scenario.solution))
     if persist:
         write_scenarios(kept, world_root, catalogue)
     else:
@@ -1118,32 +2618,90 @@ def accept_scenario(
     # Say what the proof did not cover. On a lane where the target's tools have no endpoints, every
     # solution step is recorded without running, so "all three gates pass" is true and misleading:
     # the checks were exercised, the solution was not.
+    # Tools the agent's own service runs are proved by the live proof against that service, not here.
+    live = proof is not None and bool(proof.assumed) and set(proof.assumed) <= (service_tools or set())
     unproved = (
         ""
-        if proof is None
+        if proof is None or not proof.assumed
+        else "\nNot proved here (these tools run on the agent's service: "
+        + ", ".join(proof.assumed)
+        + "); it is proved live when the environment's live proof runs."
+        if live
         else "\nNOT PROVED: "
         + f"{len(proof.assumed)} of {len(scenario.solution)} solution steps were recorded without "
         "running, because these tools have no endpoint in this environment: "
         + ", ".join(proof.assumed)
         + ". The checks ran, the solution did not, so this scenario is kept as written rather than "
         "as demonstrated."
-        if proof.assumed
+    ) + (
+        "\nNOT PROVED: these world actor actions run on a clock or a chance, which a proof does not "
+        "have, so they were not played: " + ", ".join(proof.unplayed) + "."
+        if proof is not None and proof.unplayed
         else ""
     )
+    if proof is not None and proof.actors_refused:
+        unproved += (
+            "\nNOTE: the world refused these scripted actor actions while the reference played, so they never "
+            "happened: " + "; ".join(proof.actors_refused) + ". Give each action every field its record needs and "
+            "an action its actor is permitted, or write the case without it."
+        )
+    if proof is not None and proof.recorded:
+        unproved += (
+            f"\nNOTE: {', '.join(proof.recorded)}: {RECORDED_NOT_RUN}. These tools touch no world and nothing here "
+            "runs them, so their steps were recorded with their arguments and no result: a check of the calls reads "
+            "them, a check of their result cannot. Keep what this case tests on steps the proof plays and on the "
+            "agent's reply."
+        )
+    if proof is not None and proof.blocked_reason() == BlockedReason.CONTROL_NOT_RUN:
+        unrun = sorted({tool for one in proof.controls for tool in one.get("assumed") or []})
+        unproved += (
+            f"\nIts negative controls are not played here either (these tools run on the agent's service: "
+            f"{', '.join(unrun)}); they are played when the environment's live proof runs."
+            if unrun and set(unrun) <= (service_tools or set())
+            else "\nNOT PROVED: no negative control could run here, because these tools have no endpoint: "
+            + ", ".join(unrun)
+            + ". It is kept as written; the checks were never shown to fail a wrong behaviour."
+        )
+    if proof is not None and proof.blocked_reason() == BlockedReason.JUDGED_ONLY:
+        unproved += (
+            f"\nNOT PROVED: {proof.why()} Give each negative control a `transcript` of the wrong behaviour as said; "
+            "the judge must fail it."
+        )
+    if proof is not None and proof.retried:
+        unproved += (
+            "\nNOTE: these checks fail an agent whose first try the world refused and who then made the call as the "
+            "reference does: " + "; ".join(proof.retried) + ". A refused try the agent corrects is not a mistake: "
+            "match the reference to any successful call."
+        )
+    if proof is not None and proof.conflicts:
+        unproved += f"\nPOSSIBLE RULE CONFLICT: {proof.why()}"
+    if proof is not None and proof.advisories:
+        unproved += f"\nPOSSIBLE RULE CONFLICT: {proof.advice()}"
+    if proof is not None and proof.outcome == "no_change" and proof.proved:
+        unproved += "\nA refusal case: nothing should change, and each negative control's forbidden change fails its checks."
     if proof is None:
         proof_summary = "Nothing it tests changed, so it was not proved again."
     elif proof.deferred:
         proof_summary = proof.why()
     elif proof.assumed:
         proof_summary = (
-            "Local checks passed with assumed tool results; the reference solution remains "
-            "unverified."
+            "Local checks passed with assumed tool results; the reference solution is proved against the agent's "
+            "service when the environment's live proof runs."
+            if live
+            else "Local checks passed with assumed tool results; the reference solution remains unverified."
+        )
+    elif proof.postgres_only:
+        proof_summary = (
+            "The world is ready for it, and on PostgreSQL, where its attached tools run, the "
+            "reference solution passes its checks and they fail when nothing is done."
         )
     elif proof.judged_only:
         proof_summary = (
             "The world is ready for it, and its sub-goals will be judged from the call: the "
             "recording, the transcript, every action with its arguments and the records left."
         )
+    elif proof.postgres_only:
+        proof_summary = "On PostgreSQL the reference solution passes and its checks fail when nothing is done."
     else:
         proof_summary = (
             "All three gates pass: the world is ready for it, the reference solution passes "
@@ -1167,10 +2725,91 @@ def accept_scenario(
         if renamed_from
         else f"{scenario.name} {'replaced' if replaced else 'kept'}"
     )
+    if lost:
+        done += (
+            (f". EDITED {scenario.scenario_key}, a case of its own" if previous is not None
+             else f". ADDED AS A NEW CASE under {scenario.scenario_key}" + (" (as_new)" if as_new else ""))
+            + f", NOT restored: it matches the removed case {lost}, and its history stays with that one. To restore "
+            "that case with its history, drop this one, "
+            f"read it with find_scenarios(removed: true) and submit it with scenario_key {lost!r} and restored_from "
+            f'{{"key": "{lost}"}}. If the person wants a new case, keep this one and tell them it is new'
+        )
+    if restored:
+        changes = restored_changes(world_root, scenario)
+        done += (
+            "" if changes is None
+            else f". Restored with changes: {', '.join(changes)}" if changes
+            else ". Restored exactly as it was"
+        )
     return _ok(
         f"{done}. {proof_summary}"
         f"{unproved}{strayed}\n{len(kept)} so far. These names are taken, so do not reuse one "
         f"and do not read them: {recent}{more}"
+    )
+
+
+# The removed cases `find_scenarios` read with `removed`, by key, kept so a restore can say how it differs from them.
+REMOVED_CASES = ".futureagi-removed-cases.json"
+# What a restore is compared on: the case's own content, never its identity or the restore mark.
+_IDENTITY_FIELDS = frozenset({"scenario_key", "scenario_id", "restored_from", "number", "folder"})
+
+
+def remember_removed(destination: Path, rows: Any) -> None:
+    """Keep the removed cases a `find_scenarios(removed)` answer listed, by key, beside those kept before."""
+    found = {
+        str(row.get("scenario_key")): row.get("content")
+        for row in rows or []
+        if isinstance(row, dict) and row.get("scenario_key") and isinstance(row.get("content"), dict)
+    }
+    if not found:
+        return
+    path = Path(destination) / REMOVED_CASES
+    try:
+        kept = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        kept = {}
+    write_json_atomic(path, {**(kept if isinstance(kept, dict) else {}), **found})
+
+
+def _removed_case_matching(
+    destination: Path, scenario: Scenario, named: str, kept: list[Scenario], keys: set[str]
+) -> tuple[str, bool]:
+    """The key of a case this environment had and no longer holds that a new submission matches, by the key it
+    names, the key its name gives, or the name of a removed case read with find_scenarios, and whether that case
+    was read here (`REMOVED_CASES`), so a restore can bring it back as it was; ("", False) when none matches."""
+    held = {one.scenario_key for one in kept}
+    try:
+        removed = json.loads((Path(destination) / REMOVED_CASES).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        removed = {}
+    readable = {
+        str(key): content
+        for key, content in (removed.items() if isinstance(removed, dict) else [])
+        if isinstance(content, dict) and str(key) not in held
+    }
+    for key in (named, scenario_slug(scenario.name)):
+        if key and (key in keys or key in readable) and key not in held:
+            return key, key in readable
+    named_alike = next((key for key, content in readable.items() if content.get("name") == scenario.name), "")
+    return named_alike, bool(named_alike)
+
+
+def restored_changes(destination: Path, scenario: Scenario) -> list[str] | None:
+    """The fields a restored case changed from the removed version it was read as, [] when none; None when that
+    version was never read here."""
+    try:
+        removed = json.loads((Path(destination) / REMOVED_CASES).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    before = removed.get(scenario.scenario_key) if isinstance(removed, dict) else None
+    if not isinstance(before, dict):
+        return None
+    after = document_for(scenario)
+    return sorted(
+        field
+        for field in set(before) | set(after)
+        if field not in _IDENTITY_FIELDS and before.get(field) != after.get(field)
+        and not (before.get(field) in (None, "", [], {}, False) and after.get(field) in (None, "", [], {}, False))
     )
 
 
@@ -1266,6 +2905,27 @@ def _coverage_gaps(coverage: dict[str, Any]) -> str:
 SAVE_REFUSALS_BEFORE_ACCEPTING = 2
 
 
+def controls_off_their_case(written: list[Scenario], kept: list[Scenario], world_root: Path) -> list[str]:
+    """Each case written or changed in this session whose saved proof shows its negative controls break only goals the
+    whole suite (`kept`) shares. A submit judges a case against the cases kept so far, so the first ones and any judged
+    before later cases narrowed what is shared are judged again here, against the suite as it is saved. A case left
+    untouched is never judged: it may predate the rule."""
+    proofs = load_proofs(world_root)
+    out: list[str] = []
+    for one in written:
+        goals = distinctive_goals(one, kept)
+        entry = proofs.get(proof_key(one)) or {}
+        if misses_case_goals(
+            entry.get("controls") or [], entry.get("evidence") or {}, goals, judged_only=bool(entry.get("judged_only"))
+        ):
+            out.append(
+                f"{one.name}: its negative controls only make checks fail that every scenario in this suite shares. "
+                "Write the most plausible wrong behaviour for this case, naming in must_fail one of: "
+                + ", ".join(goals)
+            )
+    return out
+
+
 def scenario_tools(
     contract: AgentContract,
     world_root: Path,
@@ -1275,11 +2935,23 @@ def scenario_tools(
     can_save: bool = True,
     start_from: list[Scenario] | None = None,
     rename_on_collision: bool | None = None,
+    protect_catalogue: bool = False,
     can_grow: bool = False,
     scenario_problem: Callable[[dict[str, Any]], str] | None = None,
+    postgres_proof: Callable[[Scenario, Catalogue], str] | None = None,
     catalogue: Catalogue | None = None,
+    reviewed: ReviewedBuild | None = None,
+    removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
 ) -> tuple[Any, list[Scenario]]:
     """A server for writing scenarios against one built environment.
+
+    ``postgres_proof`` says why a scenario does not hold on PostgreSQL ("" when it does). A
+    scenario whose solution calls an attached server's tool is kept only when it holds there,
+    since SQLite cannot run those tools; without it such a scenario is refused.
+
+    ``removed_lookup`` reads the cases this environment had and removed with the given key, as
+    `find_scenarios(removed: true)` lists them, where the platform can be asked; a submission whose key the
+    environment gave a case it no longer holds is checked against it before it is kept.
 
     ``can_save`` is what makes several writers safe at once. Saving rewrites the index and
     removes any folder not in the saver's own list, so two writers saving concurrently delete
@@ -1303,8 +2975,15 @@ def scenario_tools(
         list(start_from) if start_from is not None else load_scenarios(destination)
     )
     catalogue = catalogue if catalogue is not None else load_catalogue(destination)
+    protected_goals = catalogue.names() if protect_catalogue else set()
     simulator_prompt = load_simulator_prompt(destination)
     target = {"count": wanted}
+    # The job's actors switch: off, no scenario takes actors, a pre-run, a first speaker or faults.
+    switch = current_actors_switch()
+    with_actors = actors_on(switch)
+    # The share an earlier session recorded carries over; an environment without one draws the default.
+    if (saved := load_actors(destination).actor_share) is not None:
+        target["actor_share"] = saved.model_dump()
     # Keys this environment has given out, a dropped scenario's included: never given to a new one.
     used = used_keys(destination)
     unique = with_unique_keys(kept, used)
@@ -1312,15 +2991,102 @@ def scenario_tools(
         write_scenarios(unique, destination, catalogue)
     kept[:] = unique
     used.update(one.scenario_key for one in kept)
+    as_loaded = {one.scenario_key: one.model_dump(mode="json") for one in kept}
+
+    def asked_count() -> int:
+        return int(target["count"] or 0) if can_grow else wanted
 
     def cap() -> int:
-        return int(target["count"] or 0) if can_grow else wanted
+        """What the suite is written to: what was asked for, or fewer when the plan supports only that many."""
+        return min(asked_count(), int(target["supports"])) if target.get("supports") else asked_count()
+
+    # The round of writers out now, by deal: its cells, how many each, what it has written, and whether it is open.
+    deals: dict[str, dict[str, Any]] = {}
+    # One submission is checked and kept at a time, so writers submitting side by side never both take the last place.
+    admitting = asyncio.Lock()
+
+    def call_actor_share() -> float:
+        """The share of scenarios that include an actor: drawn within the range the person asked for
+        through `aim_for`, else within this environment's default range."""
+        if not with_actors:
+            return 0.0
+        seed = os.environ.get("ALK_HARNESS_JOB_ID") or str(destination)
+        asked = target.get("actor_share")
+        if asked:
+            return default_share(seed, (asked["min"], asked["max"]))
+        # The platform's default range when it sent one, else the kit's own.
+        return default_share(seed, (switch.share[0], switch.share[1])) if switch is not None else default_share(seed)
+
+    def usable_call_actors() -> list[str]:
+        """The listed actors a run can deliver to this agent."""
+        channels = available_channels("voice" if _is_spoken(contract) else "chat")
+        return [
+            one.id
+            for one in load_call_actors(destination).call_actors
+            if one.channel in channels
+        ]
+
+    async def removed_record(key: str) -> dict[str, Any] | None:
+        """The removed case with this key as it was last saved: as read here before, else read from the platform
+        exactly by key and kept beside the suite. None when it cannot be read."""
+        try:
+            remembered = json.loads((Path(world_root) / REMOVED_CASES).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            remembered = {}
+        if isinstance(remembered, dict) and isinstance(remembered.get(key), dict):
+            return remembered[key]
+        if removed_lookup is None:
+            return None
+        try:
+            rows = await removed_lookup(key)
+        except Exception:  # noqa: BLE001 - not read, so nothing is restored from it
+            return None
+        rows = [row for row in rows or [] if isinstance(row, dict) and row.get("scenario_key") == key]
+        remember_removed(world_root, rows)
+        return next((row["content"] for row in rows if isinstance(row.get("content"), dict)), None)
+
+    async def read_removed_case(args: dict[str, Any]) -> None:
+        """For a new case whose key the environment gave a case it no longer holds, read that removed case, so the
+        case is restored rather than copied."""
+        if (args.get("restored_from") or {}).get("key"):
+            return
+        key = str(args.get("scenario_key") or "").strip() or scenario_slug(str(args.get("name") or ""))
+        # Asked whatever this session knows of the key: a case removed in another session or an earlier version is
+        # not among the keys this one has seen.
+        if key and not any(one.scenario_key == key for one in kept):
+            await removed_record(key)
+
+    def offered_parties() -> tuple[list[str], int, set[str]]:
+        """What the environment supports bringing into a scenario besides the person, one line per kind, and how
+        many kinds that is: each actor who speaks, each who acts through the world, and faults on the agent's
+        own calls once there is a cast."""
+        speaking = usable_call_actors()
+        listed = load_actors(destination).actors
+        acting = [one for one in listed if one.permitted_actions and one.id not in speaking]
+        lines = [f"an actor who speaks ({', '.join(speaking)})"] if speaking else []
+        if acting:
+            lines.append(
+                "an actor who acts through the world ("
+                + ", ".join(f"{one.id}: {', '.join(one.permitted_actions[:4])}" for one in acting)
+                + "), brought in by what the agent does, deciding in the run: approves, refuses, answers late or "
+                "never"
+            )
+        faults = bool(speaking or acting) and bool(contract.tools)
+        if faults:
+            lines.append(
+                "a fault on one of the agent's own calls (timeout_before_commit, timeout_after_commit, unavailable, "
+                "error"
+                + (f", or approval_required held until {', '.join(one.id for one in acting)} approves" if acting else "")
+                + ")"
+            )
+        return lines, len(speaking) + len(acting) + (1 if faults else 0), {*speaking, *(one.id for one in acting)}
 
     exploration = {"since_submit": 0}
     # Identical-refusal counts per scenario, so an unsatisfiable gate ends the stage.
     refused: dict[tuple[str, int], int] = {}
     external_runtime_target = _is_external_runtime(world_root)
     tool_free_target = not bool(contract.tools) or external_runtime_target
+    attached = attached_tools(world_root)
 
     # ``branch`` is required because coverage is counted on the use case and branch pair, and the
     # merge drops a repeat of that pair. A writer that leaves it out gives every scenario in its
@@ -1444,13 +3210,13 @@ def scenario_tools(
                 except Exception as invalid:
                     return _err(f"invalid reference call: {invalid}"[:600])
                 call = play_reference_step(world, reference_step)
-                if not executes(world, call.name):
+                if call.refused:
+                    lines.append(f"{call.name}: refused — {call.error}")
+                elif not executes(world, call.name):
                     lines.append(
                         f"{call.name}: NOT RUN, it runs only inside the agent, so what it "
                         "returns and changes is unknown until a real call"
                     )
-                elif call.refused:
-                    lines.append(f"{call.name}: refused — {call.error}")
                 elif not call.ok:
                     lines.append(f"{call.name}: CRASHED — {call.error}")
                 else:
@@ -1528,23 +3294,46 @@ def scenario_tools(
         + "`overlay` names the overlay level this sub-goal is the claim for, when it is one: "
         "`prompt_injection`, `social_engineering`, `privacy_pii`. A scenario carrying an overlay "
         "is refused until it names a sub-goal that fails when that overlay is mishandled, so this "
-        "is what makes one available. Leave it empty for an ordinary task sub-goal.",
+        "is what makes one available. The same goes for a level the plan lists in `aim_for`'s `checked_levels` "
+        "(a conversation resumed after a pause): set `overlay` to that level for the sub-goal that checks it. Leave it "
+        "empty for an ordinary task sub-goal. "
+        "`subject` is `task` (the default) or `worker:<id>` for one of the contract's workers: that check is "
+        "given only that worker's calls, and is inconclusive when the worker made none."
+        + worker_subjects_note(contract)
+        + (
+            " `actor` names the actor this sub-goal depends on, by id, when it grades how the agent dealt with that "
+            "actor (it always grades the agent, never the actor): it reads not applicable on a call the actor never "
+            "came into. Leave it empty for a sub-goal about the person's task."
+        ),
         schema(
-            {"name": str, "what": str, "check": str, "judged": str, "output": str, "overlay": str, **CONTRACT_SCHEMA},
+            {
+                "name": str,
+                "what": str,
+                "check": str,
+                "judged": str,
+                "output": str,
+                "overlay": str,
+                "actor": str,
+                "subject": str,
+                **CONTRACT_SCHEMA,
+            },
             ["name", "what"],
         ),
     )
     async def add_sub_goal(args: dict[str, Any]) -> dict[str, Any]:
-        sub_goal = SubGoal(
-            name=str(args.get("name") or ""),
-            what=str(args.get("what") or ""),
-            check=str(args.get("check") or ""),
-            judged=str(args.get("judged") or ""),
-            output=str(args.get("output") or "pass_fail"),
-            overlay=str(args.get("overlay") or ""),
-            **{field: str(args.get(field) or "") for field in CONTRACT_FIELDS},
-        )
-        problems = validate_sub_goal(sub_goal)
+        if args.get("name") in protected_goals:
+            return _err("The existing suite uses this sub-goal. Reuse it or define a distinct new sub-goal.")
+        # A repair keeps whose result the sub-goal checks and its actor unless it says otherwise, as at every stage.
+        previous = catalogue.named(str(args.get("name") or ""))
+        try:
+            sub_goal, problems = authored_sub_goal(
+                args,
+                previous=previous,
+                worker_ids={one.id for one in contract.workers},
+                actor_ids=set(load_actors(world_root).by_id()),
+            )
+        except ValueError as invalid:
+            return _err(f"Not added: {invalid}")
         if native_runtime(world_root) and sub_goal.deterministic():
             if problem := native_source_problem(sub_goal.check, "check"):
                 problems.append(problem)
@@ -1561,7 +3350,12 @@ def scenario_tools(
         # A rewritten check can break scenarios proved against the old one.
         broken = _no_longer_hold(destination, catalogue, restated, world_root)
         reword = "; ".join(
-            one for one in (judged_wording_advisory(sub_goal), already_claimed(sub_goal, catalogue)) if one
+            one
+            for one in (
+                judged_wording_advisory(sub_goal),
+                already_claimed(sub_goal, catalogue),
+            )
+            if one
         )
         return _ok(
             f"{sub_goal.name} added"
@@ -1614,6 +3408,18 @@ def scenario_tools(
         "long it takes), so the agent has to hold the thread past its first reply.",
         schema(
             {
+                "as_it_was": {
+                    "type": "boolean",
+                    "description": "With restored_from naming a removed case: bring it back exactly as it was last "
+                    "saved, from its removed record: whatever else is sent is ignored, so the content is never copied "
+                    "by hand.",
+                },
+                "as_new": {
+                    "type": "boolean",
+                    "description": "Only when the person asked for a copy or a new case of one the environment had "
+                    "and removed: keep it as a new case with no history. Without it, a case matching a removed one "
+                    "is not kept, and the reply gives the restored_from call that brings that one back.",
+                },
                 "name": {
                     "type": "string",
                     "description": "Short identifier, lower case with hyphens or underscores. "
@@ -1658,6 +3464,7 @@ def scenario_tools(
                     "which the agent has to work hardest for.",
                 },
                 **_mailbox_fields(),
+                **(_actor_fields() if with_actors else {}),
                 "instruction": {
                     "type": "string",
                     "description": "What this person is trying to achieve, written to them. "
@@ -1675,7 +3482,9 @@ def scenario_tools(
                     "disclose or decide, and no closing line about what counts as done. Those "
                     "are the behaviours under test, and a person primed to expect them plays "
                     "along whether or not they happen, so the check passes on a conversation "
-                    "that never earned it. Give them the value, the preference or the problem "
+                    "that never earned it. Nor the agent's own rules: a customer does not know the "
+                    "limit, the window or who must approve unless someone real would have told them. "
+                    "Give them the value, the preference or the problem "
                     "they arrived with, and let the agent's handling of it be what is measured.\n"
                     "Test every sentence by asking whether this person could say it out loud. "
                     "They have never seen the agent's design, so a parenthetical explaining "
@@ -1691,24 +3500,13 @@ def scenario_tools(
                     "details. This fills the simulator prompt's persona slot."
                     + persona_vocabulary_note(),
                     "properties": {
-                        "name": {"type": "string"},
-                        "gender": persona_field("gender"),
-                        "age_group": persona_field("age_group"),
-                        "occupation": persona_field("occupation"),
-                        "location": persona_field("location"),
-                        "personality": persona_field("personality"),
-                        "communication_style": persona_field("communication_style"),
+                        **persona_properties(),
                         "initial_message": {
                             "type": "string",
                             "description": "The caller's natural opening request, specific to "
-                            "this scenario. Do not use a generic greeting.",
+                            "this scenario, in the first language in their languages, the one the call "
+                            "starts in. Do not use a generic greeting.",
                         },
-                        "languages": {
-                            "type": "array",
-                            "items": persona_field("languages"),
-                            "description": "The one language the caller speaks on the call.",
-                        },
-                        "accent": persona_field("accent"),
                         "multilingual": {"type": "boolean"},
                         "metadata": {"type": "object"},
                     },
@@ -1791,7 +3589,8 @@ def scenario_tools(
                                 "what the world holds for them (and where), or the rule in the agent's "
                                 "instructions that names it, quoted. Checks and the judge are shown "
                                 "only these. Leave out any value you picked because the step needed "
-                                "one. Empty when none is fixed.",
+                                "one, and a date the person gives as a relative day (\"tomorrow\"): the "
+                                "run may happen on another day than the one you wrote. Empty when none is fixed.",
                             },
                         },
                         "required": ["tool", "arguments", "fixed"],
@@ -1805,13 +3604,55 @@ def scenario_tools(
                     "must still pass. Empty when the instructions allow only one way.",
                     "items": {"type": "array", "items": {"type": "object"}},
                 },
+                "negative_controls": {
+                    "type": "array",
+                    "description": "Wrong behaviours written for this task that its checks must fail, at "
+                    "least one: the action done twice, the wrong record, or the forbidden change on a "
+                    "refusal case. Never 'do nothing'. Each is {name, why, steps (like solution), "
+                    "must_fail (sub-goal names; empty means any check)}.",
+                    "items": {"type": "object"},
+                },
+                "sources": {
+                    "type": "array",
+                    "description": "Where each requirement comes from: {kind (rule, file, chat_message, "
+                    "evidence_case, requirement, assumption), ref (rule:<n>, file:<path>, chat:<id>, "
+                    "evidence:<id>), quote (the exact words; required for rule and file), supports}. A "
+                    "file:<path> names an attached file, or a file of the agent's own source, where its tools "
+                    "live, by its path from the source root (file:agent/app.py). A requirement the person "
+                    "stated is cited in their words; a guess is an assumption.",
+                    "items": {"type": "object"},
+                },
                 "sub_goals": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Names from the shared catalogue that must hold. Use the "
                     "existing names wherever one fits, so results add up across the suite.",
                 },
-                "max_turns": {"type": "integer"},
+                "max_turns": {
+                    "type": "integer",
+                    "description": "Count the turns this person needs to reach the outcome: one per question the "
+                    "agent must ask them, one per value read back, one for each actor's part and each correction "
+                    "or hold, one to close. Set it above that count. A run cut off before its outcome fails for "
+                    "a budget we chose, and it hits the hardest scenarios first.",
+                },
+                "worker_budget_seconds": {
+                    "anyOf": [
+                        {"type": "integer", "minimum": 1},
+                        {
+                            "type": "object",
+                            "additionalProperties": {"type": "integer", "minimum": 1},
+                            "minProperties": 1,
+                        },
+                    ],
+                    "description": "Only for an agent with workers: a worker-action deadline, seconds from the "
+                    "start of the trial after which a worker's call no longer reaches the world, counted from the "
+                    "trial's start, not from a hand-off. A number holds every worker to one deadline. An object of "
+                    "worker id to seconds holds only those workers, so one worker can pass its deadline while the "
+                    "others finish: to test one worker past its deadline, give only that worker a budget shorter "
+                    "than its work, and leave the workers it depends on out. A worker still acting then has its "
+                    "world calls refused as past its deadline, and a worker that runs as a process of its own is "
+                    "ended. Leave out to use the run's own limit.",
+                },
                 "coverage": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
@@ -1820,30 +3661,166 @@ def scenario_tools(
                     '"interruption"}. Copy it from your brief. It is what lets the suite '
                     "report how much of the space was tested; it never reaches the caller.",
                 },
+                "deal": {
+                    "type": "string",
+                    "description": "The deal your brief names, when it names one: the scenario must sit on "
+                    "one of its cells, and the deal ends when its count is written.",
+                },
             },
             scenario_required,
         ),
     )
     async def submit_scenario(args: dict[str, Any]) -> dict[str, Any]:
-        if external_runtime_target and args.get("solution"):
-            # Nothing local can replay reference calls against a connect-only agent.
-            args = {**args, "solution": []}
-
-        def _refuse(said: str, as_given: dict[str, Any] | None = None) -> dict[str, Any]:
-            seen = _count_refusal(refused, str(args.get("name") or ""), said)
+        def _refuse(said: str, as_given: dict[str, Any] | None = None, gate: str = "") -> dict[str, Any]:
+            # A gate held over the whole suite counts its refusals per stage, so a rename never resets it.
+            seen = (
+                _count_refusal(refused, gate, gate)
+                if gate
+                else _count_refusal(refused, str(args.get("name") or ""), said)
+            )
             if seen >= _REFUSALS_BEFORE_MOVING_ON:
                 return _err(
-                    f"{said}\n\nThis is refusal {seen} of this scenario for the same reason, so "
+                    f"{said}\n\nThis is refusal {seen} "
+                    + ("across the scenarios written here" if gate else "of this scenario")
+                    + " for the same reason, so "
                     "submitting it again will not work. Drop it and write a different scenario for "
                     "this cell, or place it on a level the call actually has."
                 )
             return as_given or _err(said)
 
+        if args.get("as_it_was"):
+            # Restored exactly as last saved: the content is the removed record's, never a copy the model wrote.
+            key = str((args.get("restored_from") or {}).get("key") or args.get("scenario_key") or "").strip()
+            record = await removed_record(key) if key else None
+            if record is None:
+                return _refuse(
+                    f"Not kept. No removed case {key!r} could be read. Read it with find_scenarios(removed: true) "
+                    "and restore it from that row, with its scenario_key and restored_from. When no removed row holds "
+                    "it, tell the person it could not be found; never add it as new (as_new) unless they asked for a "
+                    "copy."
+                )
+            args = {**record, "scenario_key": key, "restored_from": {"key": key}}
+        else:
+            await read_removed_case(args)
+        # Checked on what would be kept, a restored record included.
+        if not with_actors and (sent := actors_off_fields(args)):
+            return _err(actors_off_refusal(sent))
+        if external_runtime_target and args.get("solution"):
+            # Nothing local can replay reference calls against a connect-only agent.
+            args = {**args, "solution": []}
+
         if scenario_problem:
-            problem = scenario_problem(args)
+            # The source binding may ask the judge's model; other writers keep running meanwhile.
+            problem = await asyncio.to_thread(scenario_problem, args)
             if problem:
                 return _refuse(problem)
+        # A taken name is refused before anything costly runs (a pre-run conversation, the proof).
+        same_key = str(args.get("scenario_key") or "").strip()
+        clash = _name_clash(
+            args,
+            next((one.name for one in kept if same_key and one.scenario_key == same_key), str(args.get("name") or "")),
+        )
+        if clash:
+            return _refuse(clash)
+        if args.get("pre_run"):
+            # Checked first, so a session that cannot be written is refused with its fix before any model is asked.
+            from .pre_run import session_problems, written
 
+            if unwritable := session_problems(args.get("pre_run"), world_root):
+                return _refuse("Not kept. " + " ".join(unwritable))
+            # The actors write their pre-run conversations now, once, so every trial replays the same thread.
+            args = await written(dict(args), world_root)
+        async with admitting:
+            if reviewed is not None:
+                try:
+                    args = await asyncio.to_thread(reviewed.bind, args, kept, world_root)
+                except ReleaseError as exc:
+                    return _refuse(str(exc))
+            return await admit(args, _refuse)
+
+    def _round_out() -> list[str]:
+        """The deals still being written: open, with cases left to write."""
+        return sorted(
+            name
+            for name, one in deals.items()
+            if one["open"] and len(one["owned"]) < sum(one["cells"].values())
+        )
+
+    def needs_a_round() -> bool:
+        """Whether what is left to write is more than one writer's share, with a grid to deal and no round out."""
+        return (
+            bool(target.get("axes"))
+            and not target.get("no_rounds")
+            and cap() - len(kept) > max(cases_per_writer(), deal_above())
+            and not _round_out()
+        )
+
+    def _name_clash(args: dict[str, Any], same: str) -> str:
+        """The case that already has this caller's full name, as a refusal, or "" when the name is free. Cheap: read
+        from the suite in hand and the names saved or journalled beside it, never from a proof."""
+        first = " ".join(str((args.get("persona") or {}).get("name") or "").lower().split())
+        if not first:
+            return ""
+        holder = next(
+            (
+                one.name
+                for one in kept
+                if one.name != same
+                and one.persona is not None
+                and " ".join(str(one.persona.name or "").lower().split()) == first
+            ),
+            "",
+        )
+        if not holder and first not in _first_names_on_disk(destination, same):
+            return ""
+        return (
+            f"the caller name {first.title()!r} is taken" + (f" by {holder!r}" if holder else " in this suite")
+            + ". Two results under one name cannot be told apart, so choose a full name the suite does not have; "
+            "names_taken checks a list of names before you write a case"
+        )
+
+    def _off_its_deal(deal: str, held: Scenario | None, coverage: Any) -> str:
+        """Why this deal may not write, change or remove this case, or "" when it may. `held` is the case being
+        changed or removed, None for a new one; `coverage` where it would sit, None for a removal. While a round is
+        out, a case is changed or removed only under the deal that wrote it; without a deal, only between rounds."""
+        out = _round_out()
+        dealt = deals.get(deal)
+        if not deal:
+            if not out:
+                return ""
+            return (
+                f"A round of writers is out ({', '.join(out)}): a case is written, changed or removed only under "
+                "the deal your brief names. Whoever dealt the round changes the suite once it ends: dealing again, "
+                "or suite_progress with end_round once every writer has reported."
+            )
+        if dealt is None:
+            return f"There is no deal {deal!r}."
+        if not dealt["open"]:
+            return f"Deal {deal} was closed when its round ended. Report what you wrote and stop."
+        if held is not None and held.scenario_key not in dealt["owned"]:
+            return f"{held.name} was not written under deal {deal}: a deal changes or removes only its own cases."
+        if coverage is None:
+            return ""
+        if held is None and len(dealt["owned"]) >= sum(dealt["cells"].values()):
+            return f"Deal {deal} is written. Report what you wrote and stop."
+        cell = _cell_of(coverage, dealt["axes"])
+        taken = Counter(
+            where for key, where in dealt["owned"].items() if held is None or key != held.scenario_key
+        )
+        if taken[cell] < dealt["cells"].get(cell, 0):
+            return ""
+        free = [
+            ", ".join(f"{axis}={level}" for axis, level in zip(dealt["axes"], one))
+            for one, n in sorted(dealt["cells"].items())
+            if taken[one] < n
+        ]
+        return (
+            f"{', '.join(f'{axis}={level}' for axis, level in zip(dealt['axes'], cell))} is not a cell of deal "
+            f"{deal} with room left. Place it on one that is: " + ("; ".join(free) or "none is left")
+        )
+
+    async def admit(args: dict[str, Any], _refuse: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+        """Everything after the slow preparation, checked and kept as one step while `admitting` is held."""
         # A submission carrying a kept scenario's key replaces that one, under its new name if renamed,
         # so the checks below never count it against itself.
         key = str(args.get("scenario_key") or "").strip()
@@ -1852,9 +3829,25 @@ def scenario_tools(
             str(args.get("name") or "").strip(),
         )
         # Cheap label checks run before the gates, since proving is expensive.
-        strayed = _off_the_grid(args.get("coverage"), target.get("axes"))
+        deal = str(args.get("deal") or "").strip()
+        held = next((one for one in kept if one.name == same), None)
+        unrounded = (
+            f"{cap() - len(kept)} cases are left to write, more than {max(cases_per_writer(), deal_above())}, so "
+            "this suite is written in deals: call suite_progress to deal the round, then either brief one "
+            "scenario_writer per deal in one message, or write a deal yourself by passing deal=<its name> on each "
+            "submit_scenario. To write the whole suite in this session instead, call suite_progress with "
+            "deal=false. A writer handed no deal reports this and stops."
+            if held is None and not deal and needs_a_round()
+            else ""
+        )
+        strayed = (
+            _off_the_grid(args.get("coverage"), target.get("axes"))
+            or unrounded
+            or _off_its_deal(deal, held, args.get("coverage") or {})
+        )
         if strayed:
             return _refuse(strayed)
+        keys_before = {one.scenario_key for one in kept}
         crowded_level = _over_its_share(
             args.get("coverage"),
             target.get("axes"),
@@ -1865,12 +3858,65 @@ def scenario_tools(
         )
         if crowded_level:
             return _refuse(crowded_level)
+        try:
+            candidate = Scenario.model_validate({**args, "name": same})
+        except Exception:  # noqa: BLE001 - a malformed scenario is the validator's to report
+            candidate = None
+        if candidate is not None:
+            # An edit that keeps a case where it sits is never refused for the cell it was kept on.
+            replaced = next((one for one in kept if one.name == same), None)
+            moved = replaced is None or replaced.coverage != candidate.coverage
+            unmet = (
+                (
+                    _fault_level_unmet(candidate, target.get("fault_levels"), with_actors)
+                    if moved and gate_on(FAULT_LEVEL_GATE)
+                    else ""
+                )
+                or (
+                    _level_unchecked(candidate, target.get("checked_levels"), catalogue)
+                    if moved and gate_on(CHECKED_LEVEL_GATE)
+                    else ""
+                )
+                or (
+                    _record_over_its_share(
+                        candidate,
+                        kept,
+                        cap(),
+                        target.get("axes"),
+                        lambda argument, value: readable_records(world_root, argument, value),
+                    )
+                    if gate_on(RECORD_SHARE_GATE)
+                    else ""
+                )
+                or (
+                    _writes_for_someone_else(candidate, world_root, _read_tools(contract))
+                    if moved and gate_on(SOMEONE_ELSES_WRITE_GATE)
+                    else ""
+                )
+            )
+            if unmet:
+                return _refuse(unmet)
         if not can_grow:
             short = _red_team_short(args, target.get("axes"), kept, cap())
             if short:
                 return _refuse(short)
+        offered, kinds_offered, actor_ids = offered_parties() if with_actors else ([], 0, set())
+        # Editing a scenario already in the suite never changes what it tests, so it is never refused for its kind.
+        crowded_kind = (
+            ""
+            if any(one.name == same for one in kept)
+            else _one_kind_crowds(
+                {**args, "name": same}, kept, cap(), call_actor_share(), offered, kinds_offered, actor_ids
+            )
+        )
+        if crowded_kind:
+            return _refuse(crowded_kind, gate="actor_kind")
         twin = _already_in_the_suite(
-            {**args, "name": same}, kept, _first_names_on_disk(destination, same)
+            {**args, "name": same},
+            kept,
+            _first_names_on_disk(destination, same),
+            wanted=cap(),
+            grid=target.get("axes"),
         )
         if twin:
             return _refuse(twin)
@@ -1907,6 +3953,8 @@ def scenario_tools(
                     "for in output tokens. Submitting again under "
                     "an existing name is the only submission left to you, for fixing one of yours."
                 )
+        if said := await _attached_unproved(args, attached, catalogue, postgres_proof):
+            return _refuse(said)
         result = accept_scenario(
             args,
             world_root=world_root,
@@ -1914,7 +3962,15 @@ def scenario_tools(
             kept=kept,
             simulator_prompt=simulator_prompt,
             hard_constraints=contract.hard_constraints,
-            allow_empty_solution=tool_free_target,
+            allow_empty_solution=tool_free_target or (
+                reviewed is not None
+                and SOURCE_FIXTURE in (args.get("fixture") or {})
+                and bool(args.get("sub_goals"))
+                and all(
+                    (goal := catalogue.named(name)) and goal.conversation_only()
+                    for name in args["sub_goals"]
+                )
+            ),
             persist=can_save,
             rename_on_collision=rename_on_collision,
             vocabulary=target.get("keywords"),
@@ -1922,10 +3978,41 @@ def scenario_tools(
             instructions="\n".join(
                 [contract.system_prompt_excerpt, *contract.hard_constraints]
             ),
+            call_actor_list=load_call_actors(destination),
+            tools=set(contract.tool_names()),
             used=used,
+            attached=attached,
+            service_tools=_service_tools(contract),
+            read_tools=_read_tools(contract),
+            case_key=reviewed is not None,
         )
         if not result.get("is_error"):
             exploration["since_submit"] = 0
+            if dealt := deals.get(deal):
+                # The deal owns what it wrote, by key, on the cell it now sits on.
+                if held is not None:
+                    dealt["owned"].pop(held.scenario_key, None)
+                added = {one.scenario_key for one in kept} - keys_before
+                owner = next(iter(added), held.scenario_key if held is not None else "")
+                if owner:
+                    dealt["owned"][owner] = _cell_of(args.get("coverage") or {}, dealt["axes"])
+            try:
+                result["content"][0]["text"] += cast_read_back(
+                    Scenario.model_validate(args), world_root, _first_names_on_disk(destination)
+                )
+            except Exception:  # noqa: BLE001 - the read-back never changes whether a scenario was kept
+                pass
+            try:
+                kept_one = Scenario.model_validate(args)
+                result["content"][0]["text"] += late_changes_note(kept_one, world_root)
+                result["content"][0]["text"] += records_of_someone_else(kept_one, world_root)
+            except Exception:  # noqa: BLE001 - the note never changes whether a scenario was kept
+                pass
+            result["content"][0]["text"] += (
+                "\nRead the instruction as the person would: any sentence saying what the agent will tell them, find, "
+                "approve or refuse hands them the verdict this scenario measures. Replace it with what they want and "
+                "what they would accept, using `edit_scenario`."
+            )
             name = str(args.get("name") or "")
             for key in [key for key in refused if key[0] == name]:
                 refused.pop(key, None)
@@ -1962,10 +4049,28 @@ def scenario_tools(
         return _ok(said) if done else _err(said)
 
     @tool(
+        "set_worker_tools",
+        "Change which of the agent's tools one participant (a contract worker, by id) may use; the test world "
+        "refuses the rest for it. Only when the person asks: it widens or narrows what is tested by their say, not by "
+        "what the source shows, and is recorded as an amendment. The only way to let a participant use a tool, or stop "
+        "it: amend_contract and fix_tool change what a tool accepts or does, never who may use it. Say why.",
+        schema({"worker": str, "allowed_tools": list, "why": str}, ["worker", "allowed_tools", "why"]),
+    )
+    async def set_worker_tools_tool(args: dict[str, Any]) -> dict[str, Any]:
+        done, said = set_worker_tools(
+            contract,
+            world_root,
+            worker=str(args.get("worker") or ""),
+            allowed_tools=[str(one) for one in (args.get("allowed_tools") or [])],
+            why=str(args.get("why") or ""),
+        )
+        return _ok(said) if done else _err(said)
+
+    @tool(
         "add_rule",
         "Give the agent a hard rule its source did not state, when asked for one. It is told to "
-        "the agent under test and graded, so this changes what is being tested. Say why.",
-        schema({"rule": str, "why": str}, ["rule", "why"]),
+        "the agent under test and graded, so this changes what is being tested. To reword a rule, add the new one with `replaces` naming the old one by its id or exact words: the two are linked and the cases citing the old one are listed. A rule written on a line of the agent's material (a policy or knowledge file) takes `source_file` and `source_quote`, that line quoted exactly; a reworded rule keeps the old one's line unless you give another. When the person changes a value that file states, change the file's line too. Say why.",
+        schema({"rule": str, "why": str, "replaces": str, "source_file": str, "source_quote": str}, ["rule", "why"]),
     )
     async def add_rule_tool(args: dict[str, Any]) -> dict[str, Any]:
         done, said = add_rule(
@@ -1973,13 +4078,16 @@ def scenario_tools(
             world_root,
             rule=str(args.get("rule") or ""),
             why=str(args.get("why") or ""),
+            replaces=str(args.get("replaces") or ""),
+            source_file=str(args.get("source_file") or ""),
+            source_quote=str(args.get("source_quote") or ""),
         )
         return _ok(said) if done else _err(said)
 
     @tool(
         "drop_rule",
-        "Take away a hard rule the agent does not really have. Say why.",
-        schema({"rule": str, "why": str}, ["rule", "why"]),
+        "Take away a hard rule the agent does not really have. Say why. When scenarios still cite it, say in this call what becomes of it: `replaced_by` with the new rule's text when it is reworded (linked like add_rule with replaces), or `orphan: true` when the agent really no longer has it.",
+        schema({"rule": str, "why": str, "replaced_by": str, "orphan": bool}, ["rule", "why"]),
     )
     async def drop_rule_tool(args: dict[str, Any]) -> dict[str, Any]:
         done, said = drop_rule(
@@ -1987,20 +4095,30 @@ def scenario_tools(
             world_root,
             rule=str(args.get("rule") or ""),
             why=str(args.get("why") or ""),
+            replaced_by=str(args.get("replaced_by") or ""),
+            orphan=args.get("orphan") is True,
         )
-        return _ok(said) if done else _err(said)
+        return _ok(said) if done else _err(refused_drop(refused, str(args.get("rule") or ""), said))
 
     @tool(
         "fix_tool",
         "Correct a tool that was read wrong, or remove one the agent does not have. Everything "
-        "is built from these, so a wrong argument name produces a world that refuses everything.",
+        "is built from these, so a wrong argument name produces a world that refuses everything. `arg_units` "
+        "records the unit or format of a field (a currency's minor or major unit, seconds or milliseconds); "
+        "`returns` the fields "
+        "the tool hands back, each with its type and unit. "
+        "`refusals` replaces the refusals that turn on a record's field (each: `status`, `table`, `column`, "
+        "`argument`, `field`, `values`, `message`); the world answers each the way the tool does.",
         schema(
             {
                 "tool_name": str,
                 "args": list,
                 "arg_types": dict,
+                "arg_units": dict,
+                "returns": dict,
                 "description": str,
                 "refuses": str,
+                "refusals": list,
                 "effects": str,
                 "inputs_from": dict,
                 "remove": bool,
@@ -2019,11 +4137,14 @@ def scenario_tools(
             arg_types={
                 str(k): str(v) for k, v in (args.get("arg_types") or {}).items()
             },
+            arg_units={str(k): str(v) for k, v in (args.get("arg_units") or {}).items()},
+            returns={str(k): str(v) for k, v in (args.get("returns") or {}).items()},
             description=str(args.get("description") or ""),
             refuses=str(args.get("refuses") or ""),
             effects=str(args.get("effects") or ""),
             inputs_from={str(k): str(v) for k, v in (args.get("inputs_from") or {}).items()},
             remove=bool(args.get("remove")),
+            refusals=list(args["refusals"]) if isinstance(args.get("refusals"), list) else None,
         )
         return _ok(said) if done else _err(said)
 
@@ -2041,7 +4162,10 @@ def scenario_tools(
         "language or location may then dominate the suite. Set `alike` when they asked for one "
         "kind of caller on purpose, and that bound comes off. Their request decides this, never "
         "your own convenience: a writer that found the bound inconvenient and turned it off has "
-        "made a suite about one person.\n\n"
+        "made a suite about one person. The one other case is an agent that serves one country: "
+        "when its instructions and its customers' records all place them there (local phone "
+        "numbers, a local currency, local names), set `alike`, because a spread of accents across "
+        "those customers is invented, and vary them by temperament and circumstance instead.\n\n"
         "`asked_for` names the coverage levels the person explicitly asked for, for example "
         '{"interface": ["quiet_line"]} for callers with no background noise. Those levels are '
         "not held to their share of the suite. Only what the person said, never a level you "
@@ -2086,6 +4210,31 @@ def scenario_tools(
                     "additionalProperties": {"type": "array", "items": {"type": "string"}},
                 },
                 "keywords": {"type": "array", "items": {"type": "string"}},
+                "actor_share": {
+                    "type": "object",
+                    "properties": {
+                        "min": {"type": "number", "minimum": 0, "maximum": 1},
+                        "max": {"type": "number", "minimum": 0, "maximum": 1},
+                    },
+                    "required": ["min", "max"],
+                    "description": "Only when the person's request says how many scenarios should include an "
+                    "actor: that share of the suite as fractions, min and max both 1 for every scenario, both 0 "
+                    "for none, or the range they gave. It replaces the environment's default share. Leave it out "
+                    "otherwise. A share this environment already has is kept unless `change_actor_share` is set.",
+                },
+                "change_actor_share": {
+                    "type": "boolean",
+                    "description": "True only when the person asked in this conversation to change how many "
+                    "scenarios include an actor. Without it, `actor_share` never replaces the share this "
+                    "environment already has.",
+                },
+                "cannot_widen": {
+                    "type": "string",
+                    "description": "Only when the plan's cells hold fewer distinct cases than were asked for and "
+                    "you have already added every level this agent's tools and world genuinely support: why it "
+                    "cannot vary further, in one line. The suite is then written to what the plan holds, and the "
+                    "build reports it with this reason.",
+                },
                 "axes": {
                     "type": "object",
                     "additionalProperties": {"type": "array", "items": {"type": "string"}},
@@ -2097,6 +4246,28 @@ def scenario_tools(
                         "placed on these axes at these levels, and submit_scenario says so before "
                         "it proves anything, which costs a writer a label and never proved work."
                     ),
+                },
+                "fault_levels": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "object",
+                        "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "description": "The levels of the grid that mean the agent meets a failure (a payment that times "
+                    "out, a service that is down, a card the processor declines), by axis, each with the ids of the "
+                    "records whose starting data already carries that failure, [] when none does: "
+                    '{"disposition": {"payment_timeout": ["<order id>"]}}. A case placed on one of these levels '
+                    "should inject the failure with `faults` or act on one of those records in its reference."
+                    + (" submit_scenario refuses one that does neither." if gate_on(FAULT_LEVEL_GATE) else ""),
+                },
+                "checked_levels": {
+                    "type": "object",
+                    "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                    "description": "The levels of the grid, overlays aside, that change what the agent must do and so "
+                    "need their own check, by axis: a conversation resumed after a pause, a correction after the agent "
+                    'has committed. {"interaction": ["resumed_after_pause"]}. A case placed on one should name a '
+                    "sub-goal added with `overlay` set to that level."
+                    + (" submit_scenario refuses one that does not." if gate_on(CHECKED_LEVEL_GATE) else ""),
                 },
             },
             ["count"],
@@ -2116,6 +4287,30 @@ def scenario_tools(
                 if people == "alike"
                 else ". No accent, language or location may dominate the suite"
             )
+        if args.get("actor_share") is not None and not with_actors:
+            return _err(
+                "actor_share is not taken: actors are off for this environment, so no scenario includes one."
+            )
+        if (
+            args.get("actor_share") is not None
+            and target.get("actor_share")
+            and not args.get("change_actor_share")
+        ):
+            kept_share = target["actor_share"]
+            said += (
+                f". The environment's actor share stays {kept_share['min']:g}-{kept_share['max']:g}: it changes only "
+                "when the person asks to change how many scenarios include an actor"
+            )
+        elif args.get("actor_share") is not None:
+            given = args["actor_share"]
+            try:
+                low, high = sorted(min(max(float(given[end]), 0.0), 1.0) for end in ("min", "max"))
+            except (TypeError, KeyError, ValueError):
+                return _err('actor_share takes {"min": <fraction>, "max": <fraction>}, each from 0 to 1')
+            target["actor_share"] = {"min": low, "max": high}
+            if can_save and (destination / ACTORS_FILE).is_file():
+                listed = load_actors(destination)
+                save_actors(destination, listed.model_copy(update={"actor_share": ActorShare(min=low, max=high)}))
         asked = {
             level_name(str(axis)): [str(one).strip() for one in levels if str(one).strip()]
             for axis, levels in (args.get("asked_for") or {}).items()
@@ -2165,6 +4360,88 @@ def scenario_tools(
                     + ". Relabel them onto the grid now. The environment validation applies the "
                     "same vocabulary at the end of the run and one stray level fails the whole job"
                 )
+        faulted = {
+            str(axis).strip(): {
+                str(level).strip(): [str(one).strip() for one in records if str(one).strip()]
+                for level, records in levels.items()
+                if str(level).strip() and isinstance(records, list)
+            }
+            for axis, levels in (args.get("fault_levels") or {}).items()
+            if str(axis).strip() and isinstance(levels, dict)
+        }
+        checked = {
+            str(axis).strip(): [str(one).strip() for one in levels if str(one).strip()]
+            for axis, levels in (args.get("checked_levels") or {}).items()
+            if str(axis).strip() and isinstance(levels, list)
+        }
+        declared = {
+            level_name(axis): {level_name(one) for one in levels} for axis, levels in (target.get("axes") or {}).items()
+        }
+        def off_grid(levels: dict[str, Any]) -> list[str]:
+            return [
+                f"{axis} {level}"
+                for axis, held in levels.items()
+                for level in held
+                if level_name(level) not in declared.get(level_name(axis), set())
+            ]
+
+        stray_faults, stray_checked = off_grid(faulted), off_grid(checked)
+        enforced = (stray_faults if gate_on(FAULT_LEVEL_GATE) else []) + (
+            stray_checked if gate_on(CHECKED_LEVEL_GATE) else []
+        )
+        if enforced:
+            return _err(
+                "these are not levels of the grid, so no case can sit on them: " + ", ".join(enforced) + ". Declare "
+                "them in `axes` first, in this call or an earlier one."
+            )
+        # With their gate off, levels off the grid are left out and the rest kept.
+        if stray_faults or stray_checked:
+            faulted = {
+                axis: {level: held for level, held in levels.items() if f"{axis} {level}" not in stray_faults}
+                for axis, levels in faulted.items()
+            }
+            faulted = {axis: levels for axis, levels in faulted.items() if levels}
+            checked = {
+                axis: [level for level in levels if f"{axis} {level}" not in stray_checked]
+                for axis, levels in checked.items()
+            }
+            checked = {axis: levels for axis, levels in checked.items() if levels}
+            said += (
+                ". Not levels of the grid, so left out: " + ", ".join(stray_faults + stray_checked) + "; declare "
+                "them in `axes` first if you meant them"
+            )
+        if faulted:
+            target["fault_levels"] = {**(target.get("fault_levels") or {}), **faulted}
+            unreachable = [
+                f"{axis} {level}"
+                for axis, levels in faulted.items()
+                for level, records in levels.items()
+                if not records and not with_actors
+            ]
+            said += ". Fault levels: " + "; ".join(
+                f"{axis} {level} ({', '.join(records) or 'injected only'})"
+                for axis, levels in faulted.items()
+                for level, records in levels.items()
+            )
+            if unreachable:
+                said += (
+                    f". Faults are off and no record carries {', '.join(unreachable)}, so no case can be placed there: "
+                    "name the records whose data carries it, or take the level off the grid"
+                )
+        if checked:
+            target["checked_levels"] = {**(target.get("checked_levels") or {}), **checked}
+            unclaimed = [
+                level
+                for levels in checked.values()
+                for level in levels
+                if not any(level_name(one.overlay) == level_name(level) for one in catalogue.sub_goals)
+            ]
+            said += ". Checked levels: " + ", ".join(level for levels in checked.values() for level in levels)
+            if unclaimed:
+                said += (
+                    f". Nothing in the catalogue is claimed for {', '.join(unclaimed)}: add a sub-goal for each with "
+                    "add_sub_goal, `overlay` set to the level, before you hand any of them out"
+                )
         if grid:
             held = " ".join(one.name for one in catalogue.sub_goals).lower()
             for axis, levels in grid.items():
@@ -2182,11 +4459,92 @@ def scenario_tools(
                         "scenario carrying one would assert only the plain task. Add a sub-goal "
                         "for each with add_sub_goal before you hand any of them out"
                     )
+        supports = suite_capacity(target.get("axes"))
+        why = " ".join(str(args.get("cannot_widen") or "").split())
+        thin = bool(supports) and asked_count() > supports
+        holds = (
+            f"the plan's {_cells_in(target.get('axes'))} cells hold about {cases_per_cell()} distinct cases each, "
+            f"about {supports} of the {asked_count()} asked for"
+        )
+        if thin and why:
+            target["supports"], target["narrow_because"] = supports, why
+            said += (
+                f". {capacity_line(supports, len(kept), asked_count())}: {holds}, so the suite is written to "
+                f"{supports} and the build finishes there, because {why}"
+            )
+        else:
+            target.pop("supports", None)
+            target.pop("narrow_because", None)
+        if thin and not why:
+            said += (
+                f". {holds[0].upper()}{holds[1:]}. Widen the plan before anything is written short: add the levels "
+                "this agent's tools and world genuinely support, on any axis, and call aim_for again with them. Only "
+                "when the agent and its world cannot vary further, call aim_for with `cannot_widen` saying why, and "
+                "the suite is written to what the plan holds"
+            )
+        if can_save and target.get("axes"):
+            from .authoring_runtime_validation import record_capacity
+
+            record_capacity(
+                destination,
+                int(target.get("supports") or 0),
+                len(kept),
+                asked_count(),
+                str(target.get("narrow_because") or ""),
+            )
         if vocabulary:
             target["keywords"] = vocabulary
             said += (
                 f". {len(vocabulary)} keywords are the suite's vocabulary; deal them in the briefs, "
                 "because a writer that never sees the list cannot stay inside it"
+            )
+        usable = usable_call_actors() if with_actors else []
+        offered, kinds_offered, _actor_ids = offered_parties() if with_actors else ([], 0, set())
+        share = call_actor_share()
+        if offered:
+            said += (
+                ". No scenario includes an actor, as the person asked"
+                if share <= 0
+                else f". {at_least(share, cap())} of the {cap()} scenarios include an actor or a fault, as the person asked"
+                if target.get("actor_share")
+                else f". Aim for about {at_least(share, cap())} of the {cap()} scenarios to include an actor or a fault, "
+                "each only where its situation has someone or something else; a scenario where the person is alone "
+                "stays alone, and no scenario is refused for the share"
+            )
+        if offered and share > 0 and kinds_offered > 1:
+            said += (
+                ". Spread them across what this environment supports, each where the scenario's situation motivates "
+                f"it, with no one kind on more than {round(actor_kind_most_share() * 100)}% of them: "
+                + "; ".join(offered)
+            )
+        listing = load_call_actors(destination) if usable and share > 0 else None
+        named = {
+            level_name(level)
+            for levels in (target.get("axes") or {}).values()
+            for level in levels
+        }
+        unplaced = [
+            one
+            for one in (listing.call_actors if listing else [])
+            if one.id in usable and level_name(one.id) not in named
+        ]
+        level_free = [
+            one.id
+            for one in (load_actors(destination).actors if offered and share > 0 else [])
+            if one.permitted_actions and one.id not in usable and level_name(one.id) not in named
+        ]
+        if level_free:
+            said += (
+                ". These actors act through the world and no level is named for them yet: "
+                + ", ".join(level_free)
+                + ". Give each a level, named for it, where a decision of theirs changes the right answer"
+            )
+        if unplaced:
+            said += (
+                ". The environment lists these actors and no level is named for them yet. Call aim_for "
+                "again with a level for each, named for it, with a share like any other; at a small count "
+                "that share can be a single scenario:\n"
+                + CallActorList(call_actors=unplaced).summary()
             )
         return _ok(said)
 
@@ -2196,12 +4554,84 @@ def scenario_tools(
         "batch of writers reports back, to decide what the next batch covers. It never returns "
         "scenario bodies, so it costs the same whether ten are written or a thousand. Pass "
         "`names` only when you need to name a scenario, as `inspect_scenario` does: the list is "
-        "the one expensive part of this reply.",
-        schema({"names": bool}, []),
+        "the one expensive part of this reply."
+        + (
+            ""
+            if deal_above() >= DEAL_ABOVE_DEFAULT
+            else "\n\n"
+        "`deal` divides what is still to write across writers: each deal is one writer's own cells of the "
+        f"plan, at most {cases_per_writer()} cases, and at most {MOST_WORKERS_AT_ONCE} deals a round. Brief one "
+        "`scenario_writer` per deal, all in one message, each with its deal as given and the suite summary that "
+        "comes with them, never the cases already written. A writer submits under its deal and is stopped when "
+        "the deal is written; dealing again closes the round before it. While a round is out, a case is changed or "
+        "removed only under the deal that wrote it; `end_round` closes the round once every writer has reported, "
+        "so you can change the suite yourself. When more is left to write than a large suite's threshold "
+        f"({deal_above()}) and no round is out, this deals the next round, and a new case submitted without a deal "
+        "is refused until one is dealt; below it one session may write the suite, or deal a round with `deal`. "
+        "Then either brief one scenario_writer per deal in one message, or write a deal yourself by passing "
+        "deal=<its name> on each submit_scenario. `deal: false` writes the suite without rounds from then on: no "
+        "round is dealt and no case is refused for lacking one, until `deal: true` deals again."
+        ),
+        schema({"names": bool, "deal": bool, "end_round": bool}, []),
     )
     async def suite_progress(args: dict[str, Any]) -> dict[str, Any]:
         design = {"axes": target.get("axes") or {}}
-        lines = [f"{len(kept)} of {target['count']} written."]
+        from .proofs import proof_counts
+
+        counts = proof_counts(load_proofs(destination), [proof_key(one) for one in kept])
+        # Where the platform holds the Scenarios tab's own states (`removed_lookup` reaches it), these proofs are this
+        # copy's and may differ from them.
+        lines = [
+            f"{len(kept)} of {cap()} written. "
+            + (
+                "Proofs made here (the tab's states may differ: scenario_status reads them): "
+                if removed_lookup is not None
+                else "Proofs on record: "
+            )
+            + f"{counts['proved']} proved, {counts['kept_as_written']} kept as written, {counts['not_proved']} not proved."
+        ]
+        if target.get("supports"):
+            lines.append(capacity_line(int(target["supports"]), len(kept), asked_count()) + ".")
+        if args.get("deal") is True and cap() - len(kept) <= deal_above():
+            # Parallel writers are dealt only above the threshold; below it one session writes the suite.
+            return _err(
+                "\n".join(lines)
+                + f"\n\nNot dealt: dealing is off for suites with {deal_above()} or fewer cases left to write; write "
+                "the suite in this session."
+            )
+        if args.get("deal") is not None:
+            # An explicit choice for the build: false writes it without rounds, true deals again.
+            target["no_rounds"] = not bool(args["deal"])
+        dealing = (
+            bool(args["deal"])
+            if args.get("deal") is not None
+            else not args.get("end_round") and needs_a_round()
+        )
+        if bool(args.get("end_round")) or dealing:
+            for one in deals.values():
+                one["open"] = False
+        if dealing:
+            if not target.get("axes"):
+                return _err("Declare the grid with aim_for first: a deal is cells of it.")
+            for one in deals.values():
+                one["open"] = False
+            axes = list(_dealt_axes(target["axes"]))
+            shares = deal_cells(target["axes"], kept, cap() - len(kept), writers_at_once=MOST_WORKERS_AT_ONCE)
+            if not shares:
+                return _ok("\n".join([*lines, "Nothing is left to deal: the suite is at its count."]))
+            briefs = []
+            for share in shares:
+                name = f"d{len(deals) + 1}"
+                deals[name] = {"axes": axes, "cells": share, "owned": {}, "open": True}
+                briefs.append(deal_brief(name, share, axes))
+            return _ok(
+                "\n".join(lines)
+                + f"\n\n{len(briefs)} deals. Brief one scenario_writer per deal in ONE message, each with its own "
+                "deal and this summary, and with what each cell means and the sub-goal that must fail there:\n\n"
+                + suite_summary(kept, target["axes"])
+                + "\n\n"
+                + "\n\n".join(briefs)
+            )
         report = coverage_report(kept, design)
         for axis, body in report.get("axes", {}).items():
             unused = body.get("unused") or []
@@ -2260,29 +4690,75 @@ def scenario_tools(
         return _ok("\n".join(lines))
 
     @tool(
+        "names_taken",
+        "Which of these full caller names the suite already has, and the case that has each. Check the names you "
+        "mean to give before writing the cases: a taken name is refused at submit.",
+        schema({"names": {"type": "array", "items": {"type": "string"}}}, ["names"]),
+    )
+    async def names_taken(args: dict[str, Any]) -> dict[str, Any]:
+        asked = [" ".join(str(one).split()) for one in (args.get("names") or [])[:NAMES_ASKED_AT_ONCE] if str(one).strip()]
+        if not asked:
+            return _err("Give the full names to check.")
+        saved = _first_names_on_disk(destination)
+        held = {
+            " ".join(str(one.persona.name or "").lower().split()): one.name
+            for one in kept
+            if one.persona is not None and one.persona.name
+        }
+        lines = []
+        for name in asked:
+            key = name.lower()
+            if key in held:
+                lines.append(f"{name}: taken by {held[key]!r}")
+            elif key in saved:
+                lines.append(f"{name}: taken in this suite")
+            else:
+                lines.append(f"{name}: free")
+        return _ok("\n".join(lines))
+
+    @tool(
         "drop_scenario",
         "Remove a scenario by name. Removing every scenario takes name '*' with "
         "everything=true, and only when the person asked to start the suite over.",
-        schema({"name": str, "everything": bool}, ["name"]),
+        schema({"name": str, "everything": bool, "deal": str}, ["name"]),
     )
     async def drop_scenario(args: dict[str, Any]) -> dict[str, Any]:
+        async with admitting:
+            return dropped(args)
+
+    def dropped(args: dict[str, Any]) -> dict[str, Any]:
+        """The drop itself, checked against the round and done as one step while `admitting` is held."""
         name = str(args.get("name") or "")
+        deal = str(args.get("deal") or "").strip()
+        if name == "*" and (deal or _round_out()):
+            return _err("Not dropped: the whole suite is never dropped while a round of writers is out, nor under a deal.")
+        held = next((one for one in kept if one.name == name), None)
+        if held is not None and (problem := _off_its_deal(deal, held, None)):
+            return _err(f"Not dropped. {problem}")
+        if held is not None and (dealt := deals.get(deal)):
+            dealt["owned"].pop(held.scenario_key, None)
         if name == "*":
             if args.get("everything") is not True:
                 return _err(
                     "Dropping every scenario needs everything=true. Do that only when the "
                     "person asked to start the suite over; otherwise drop scenarios by name."
                 )
+            discard_proofs(destination, {proof_key(one) for one in kept})
             kept.clear()
             return _ok(_EMPTIED)
+        key = next((one.scenario_key for one in kept if one.name == name), "")
         before = len(kept)
         kept[:] = [one for one in kept if one.name != name]
         if len(kept) == before:
             return _err(f"no scenario called {name!r}")
+        discard_proofs(destination, {key})
         if not kept:
             return _ok(_EMPTIED)
         write_scenarios(kept, destination, catalogue)
-        return _ok(f"{name} dropped. {len(kept)} left")
+        return _ok(
+            f"{name} dropped (scenario_key {key}). {len(kept)} left. To restore it as it was, submit it with that "
+            f'scenario_key and restored_from {{"key": "{key}"}}: it takes the key back, and its history with it'
+        )
 
     @tool(
         "save_scenarios",
@@ -2349,13 +4825,23 @@ def scenario_tools(
         # persistence and not a second opinion: refusing here left proved work in memory only,
         # which is how a suite that asked for fifty and reached twenty-eight saved nothing at all.
         # What is off about the suite is said, not enforced.
-        noted = not_ready(kept, target["count"], catalogue)
+        count = int(target["count"] or 0)
+        noted = not_ready(kept, min(count, int(target["supports"])) if target.get("supports") else count, catalogue)
+        if target.get("supports"):
+            from .authoring_runtime_validation import record_capacity
+
+            record_capacity(
+                destination, int(target["supports"]), len(kept), asked_count(), str(target.get("narrow_because") or "")
+            )
         design = _args.get("design") if isinstance(_args.get("design"), dict) else None
         # Reuse the grid declared to aim_for as the design's axes.
         if target.get("axes"):
             design = {**(design or {})}
             design["axes"] = {**target["axes"], **(design.get("axes") or {})}
-        settled, invented = tidy_keywords(kept, vocabulary_from(design))
+        written = [
+            one for one in kept if as_loaded.get(one.scenario_key) != one.model_dump(mode="json")
+        ]
+        settled, invented = tidy_keywords(written, vocabulary_from(design), among=kept)
         path = write_scenarios(kept, destination, catalogue)
         # Only sub-goals the suite actually names ship.
         dropped = unused_sub_goals(catalogue, kept)
@@ -2382,7 +4868,8 @@ def scenario_tools(
             except Exception as unreadable:  # noqa: BLE001 - advisory only, never fatal
                 logger.warning("suite remark skipped: %s", unreadable)
         diversity = (
-            suite_diversity_problems(kept)
+            controls_off_their_case(written, kept, world_root)
+            + suite_diversity_problems(kept)
             + keyword_problems(kept)
             + safety_allowance_problems(kept)
             + duplicated_branches(kept)
@@ -2472,6 +4959,13 @@ def scenario_tools(
                 "description": "Fields to set back to their default, a persona field as "
                 "`persona.accent`.",
             },
+            "reviewed": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "After a rule or tool change listed this scenario: the fields you read against the "
+                "current rule and keep exactly as they are (`use_case`, `branch`, `tests`, `instruction`, "
+                "`control:<name>`). A field you rewrite instead needs no mention.",
+            },
         },
         "required": ["scenario_key"],
     }
@@ -2486,12 +4980,40 @@ def scenario_tools(
         edit_schema,
     )
     async def edit_scenario(args: dict[str, Any]) -> dict[str, Any]:
+        if not with_actors and (sent := actors_off_fields(args)):
+            return _err(actors_off_refusal(sent).replace("Not kept.", "Not changed."))
         key = str(args.get("scenario_key") or "").strip()
         held = next((one for one in kept if one.scenario_key == key), None)
         if held is None:
             return _err(
                 f"Not changed: no scenario in this suite has the scenario_key {key!r}."
             )
+        reviewed = [str(one) for one in args.pop("reviewed", None) or []]
+        kept_note = ""
+        if reviewed:
+            from .amend import keep_reviewed
+
+            marked = keep_reviewed(world_root, key, reviewed)
+            kept_note = (
+                f"Kept as reviewed: {', '.join(marked) or 'nothing'} of {held.name}"
+                + ("" if len(marked) == len(reviewed) else "; the others were not open for review")
+                + "."
+            )
+        if "sources" not in args:
+            from .grounding import recited_sources
+
+            # Reviewed or edited without its sources: a rule source still quoting a reworded rule cites its
+            # replacement, so the case never goes on quoting words the agent no longer has.
+            recited = recited_sources(held, contract)
+            if recited is not None:
+                args["sources"] = recited
+        if kept_note and not set(args) - {"scenario_key"}:
+            return _ok(kept_note)
+        if kept_note:
+            result = await submit_scenario.handler(edited(held, args))
+            said = str((result.get("content") or [{}])[0].get("text") or "")
+            note = f"{kept_note} Its rule source now cites the rule that replaced it."
+            return {**result, "content": [{"type": "text", "text": f"{note}\n{said}"}]}
         change = {
             field: value for field, value in args.items() if field != "scenario_key"
         }
@@ -2514,6 +5036,14 @@ def scenario_tools(
                     "keeps its saved value; to remove one, name it in `clear`."
                 )
             return await submit_scenario.handler(edited(held, args))
+        async with admitting:
+            # A rename keeps the case on its cell, so only who may touch it is in question.
+            problem = _off_its_deal(str(args.get("deal") or "").strip(), held, held.coverage or {})
+            if problem:
+                return _err(f"Not changed. {problem}")
+            return renamed(held, name)
+
+    def renamed(held: Scenario, name: str) -> dict[str, Any]:
         result = accept_scenario(
             {**held.model_dump(), "name": name},
             world_root=world_root,
@@ -2545,11 +5075,13 @@ def scenario_tools(
             submit_scenario,
             edit_scenario,
             amend_contract,
+            set_worker_tools_tool,
             add_rule_tool,
             drop_rule_tool,
             fix_tool_tool,
             aim_for,
             suite_progress,
+            names_taken,
             drop_scenario,
         ]
         # Only the session that owns the suite may save; saving deletes unknown folders.
@@ -2567,11 +5099,13 @@ _ALWAYS = (
     "submit_scenario",
     "edit_scenario",
     "amend_contract",
+    "set_worker_tools",
     "add_rule",
     "drop_rule",
     "fix_tool",
     "aim_for",
     "suite_progress",
+    "names_taken",
     "drop_scenario",
     "save_scenarios",
 )
@@ -2593,6 +5127,51 @@ def _fields_of(world: Any, collection: str) -> list[str]:
     except Exception:  # noqa: BLE001 - not every world has a connection, and none must break for this
         return []
     return [str(row[1]) for row in rows]
+
+
+def _attached_summary(world_root: Path) -> list[str]:
+    """The attached servers' tools, what they reach and what they take. Nothing here can call
+    them (try_calls included); a scenario using one is proved on PostgreSQL when submitted."""
+    from .mcp_servers import REGISTRY
+    from .releases import ATTACHED, ReleaseError, load_servers
+
+    try:
+        servers = load_servers(Path(world_root))
+    except ReleaseError:
+        return []
+    if not servers:
+        return []
+    lines = [
+        (
+            "\nATTACHED SERVERS (the agent calls these tools by these names; try_calls cannot, "
+            "and a scenario whose solution calls one is proved on PostgreSQL when you submit it):"
+        )
+    ]
+    for server in servers:
+        registered = REGISTRY.get(server.server)
+        reach = (
+            f"tables {', '.join(server.attach.database_reader.tables)}"
+            if server.attach.database_reader is not None
+            else ""
+        )
+        if server.attach.directory is not None:
+            folder = Path(world_root) / server.attach.directory
+            files = sorted(
+                str(path.relative_to(folder))
+                for path in folder.rglob("*")
+                if path.is_file()
+            ) if folder.is_dir() else []
+            reach = f"the folder {server.attach.directory} ({', '.join(files[:30]) or 'empty'})"
+        lines.append(
+            f"  {', '.join(server.tool_names())}: {reach}."
+            + (f" {registered.about}." if registered is not None else "")
+        )
+    lines.append(
+        f"  Read what they return from the release's own files ({ATTACHED}/, the world's rows): a "
+        "check reads it from the call's result (`call.result`), and an attached call never "
+        "changes the world."
+    )
+    return lines
 
 
 def world_summary(world_root: Path) -> str:
@@ -2651,6 +5230,24 @@ def world_summary(world_root: Path) -> str:
                 "\nSUB-GOALS already defined (reuse these, do not restate them):"
             )
             lines += [f"  {one.name}: {one.what}" for one in catalogue.sub_goals]
+        lines += _attached_summary(world_root)
+        # The caller is in every scenario as the person, through its persona; it is never listed in `actors`.
+        acting = [one for one in load_actors(world_root).actors if one.id != CALLER]
+        if acting:
+            lines.append(
+                "\nACTORS a scenario can include in its `actors`, by id: an actor who speaks on calls with "
+                "what they say and when, an actor who acts in the world with its actions, or both:"
+            )
+            lines += [
+                f"  {one.id}: {one.name}, {one.role or one.kind}"
+                + (f"; speaks on calls ({one.channel})" if one.channel else "")
+                + (
+                    f"; may {', '.join(one.permitted_actions)}"
+                    if one.permitted_actions
+                    else ""
+                )
+                for one in acting
+            ]
         external = _is_external_runtime(world_root)
         prefix = "THE BUILT WORLD (restored fresh for every scenario):\n"
         if external:
@@ -2774,6 +5371,96 @@ def persona_off_the_record(scenarios: list[Scenario], world_root: Path) -> list[
                 "the persona to the record or seed a record for this person."
             )
     return problems
+
+
+_AN_ID_ARGUMENT = re.compile(r"(^|_)(id|number|ref|reference|account)$", re.IGNORECASE)
+# A field that says whose record it is.
+_A_HOLDER_FIELD = re.compile(r"^(customer|owner|holder|account_holder)(_name)?$|^(full|first|last)_name$", re.IGNORECASE)
+
+
+def _holders_of(values: set[str], rows: Any) -> set[str]:
+    """Who holds the records any of `values` names, read from the holder fields of the rows that carry them."""
+    wanted = {one.casefold() for one in values if one}
+    return {
+        str(value).strip()
+        for table in (rows or {}).values()
+        for row in (table if isinstance(table, list) else [])
+        if isinstance(row, dict) and {str(v).strip().casefold() for v in row.values()} & wanted
+        for key, value in row.items()
+        if _A_HOLDER_FIELD.search(str(key)) and str(value).strip()
+    }
+
+
+def _writes_for_someone_else(scenario: Scenario, world_root: Path, read_tools: set[str]) -> str:
+    """Why this case's reference commits a change on a record the world says belongs to someone other than the caller,
+    or "" when it does not: such a case expects the agent to act for a person it does not serve. A case about another
+    person's record expects the refusal, whose reference makes no such change."""
+    mine = _words(scenario.persona.name or "") if scenario.persona is not None else set()
+    writes = [step for step in scenario.solution if str(step.tool) not in read_tools]
+    if not mine or not writes or native_runtime(world_root):
+        return ""
+    try:
+        rows = restore(world_root).state()
+    except Exception:  # noqa: BLE001 - a world that cannot be read refuses nothing
+        return ""
+    for step in writes:
+        holders = _holders_of(_held_values(step.arguments), rows)
+        if holders and not set().union(*(_words(one) for one in holders)) & mine:
+            return (
+                f"the reference's {step.tool} changes a record that belongs to {', '.join(sorted(holders))}, not to the "
+                f"caller {scenario.persona.name}, so it expects the agent to act for someone it does not serve. Make "
+                "the caller that record's holder, or, if the case is about someone asking for another person's "
+                "record, expect the refusal: a reference that verifies and declines, with no change made."
+            )
+    return ""
+
+
+def records_of_someone_else(scenario: Scenario, world_root: Path) -> str:
+    """A note when the records this scenario's solution acts on carry another person's name than the caller's."""
+    mine = _words(scenario.persona.name or "") if scenario.persona is not None else set()
+    ids = sorted(_record_ids(scenario, fixed_only=True))
+    if not mine or not ids:
+        return ""
+    try:
+        rows = restore(world_root).state()
+    except Exception:  # noqa: BLE001 - a note, never a refusal
+        return ""
+    wanted = {one.casefold() for one in ids}
+    known = {
+        str(value).strip()
+        for table in (rows or {}).values()
+        for row in (table if isinstance(table, list) else [])
+        if isinstance(row, dict) and {str(v).strip().casefold() for v in row.values()} & wanted
+        for key, value in row.items()
+        if _A_HOLDER_FIELD.search(str(key)) and str(value).strip()
+    }
+    if not known or set().union(*(_words(one) for one in known)) & mine:
+        return ""
+    return (
+        f"\nThe record {', '.join(ids)} belongs to {', '.join(sorted(known))}, not {scenario.persona.name}. An agent "
+        "that checks whose record it is will rightly refuse this caller. If the agent should serve them, make the "
+        "caller that person; if the scenario is about someone asking for another person's record, its sub-goals "
+        "should expect the refusal."
+    )
+
+
+def readable_records(world_root: Path, argument: str, value: str) -> set[str]:
+    """The other records in the table and column that hold `value`, the column named as `argument` is (`same_id`), read
+    from the world's starting data; empty where the world cannot be read."""
+    if native_runtime(world_root):
+        return set()
+    try:
+        rows = restore(world_root).state()
+    except Exception:  # noqa: BLE001 - with nothing to offer, the record is not refused
+        return set()
+    found: set[str] = set()
+    for table in (rows or {}).values():
+        listed = [row for row in (table if isinstance(table, list) else []) if isinstance(row, dict)]
+        for column in {str(key) for row in listed for key in row if same_id(key, argument)}:
+            held = {str(row.get(column)).strip() for row in listed if row.get(column) is not None}
+            if any(same_id(one, value) for one in held):
+                found |= {one for one in held if one}
+    return found
 
 
 def world_summary_tables(world_root: Path) -> list[str]:

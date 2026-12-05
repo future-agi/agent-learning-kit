@@ -129,7 +129,9 @@ def _assembled(
     return source, authoring, job_path
 
 
-def _certifying_validate(calls: list[str]):
+def _certifying_validate(
+    calls: list[str], world_isolation: CheckStatus = CheckStatus.PASSED
+):
     """Stand-in for the runtime gate: build, record evidence and freeze, as validate_once does."""
 
     async def validate(job, source, authoring):
@@ -158,7 +160,7 @@ def _certifying_validate(calls: list[str]):
                     tool_contract="0/0",
                     action_behavior="0/0",
                     reset_equivalence=CheckStatus.PASSED,
-                    world_isolation=CheckStatus.PASSED,
+                    world_isolation=world_isolation,
                 ),
             )
         )
@@ -219,6 +221,7 @@ def _hosted(tmp_path: Path, monkeypatch, argv: list[str]) -> int:
     monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", tmp_path / "none.json")
     monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
     monkeypatch.setattr(entrypoint, "_TARGET_SECRETS_PATH", tmp_path / "target.json")
+    monkeypatch.setattr(entrypoint, "_FAILURE_CAUSE_PATH", tmp_path / "cause.json")
     return entrypoint.main(argv)
 
 
@@ -1033,6 +1036,70 @@ def test_certify_only_runs_the_real_runtime_gate_without_a_model(
     assert json.loads((authoring / ARTIFACT).read_text())["status"] == "not_applicable"
 
 
+def test_certify_only_asks_for_the_tools_the_qualifying_chat_did_not_show_once(tmp_path, monkeypatch) -> None:
+    from fi.alk.harness import tool_routing
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={}, authoring=authoring)
+    asked = []
+
+    async def request_uncovered_tools(**kwargs):
+        asked.append(kwargs["authoring"])
+
+    monkeypatch.setattr(tool_routing, "request_uncovered_tools", request_uncovered_tools)
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle")) == 0
+    assert asked == [authoring]
+
+
+@pytest.mark.parametrize(
+    "failure,cause",
+    [("agent_crashed", "agent_exited_before_ready"), ("chat_timed_out", "chat_target_timeout")],
+)
+def test_certify_only_rejection_records_the_closed_cause_and_no_guest_text(
+    tmp_path, monkeypatch, failure, cause
+) -> None:
+    """Through the real runtime gate and repair loop: the cause survives, the text stays out."""
+    from fi.alk.harness import chat_readiness, process_runtime
+    from fi.alk.harness.job import FailureCause, FailureDomain
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={}, authoring=authoring)
+    guest_text = "RuntimeError: HELD-BACK CASE"
+    if failure == "agent_crashed":
+
+        async def provision(self, *args, **kwargs):
+            raise process_runtime.ProcessRuntimeError(
+                "depends_on",
+                "spawn_failed",
+                f"agent: exited before started_check passed\n{guest_text}",
+                process="agent",
+                domain=FailureDomain.AGENT,
+                cause=FailureCause.AGENT_EXITED_BEFORE_READY,
+            )
+
+        monkeypatch.setattr(process_runtime.ProcessRuntimeProvider, "provision", provision)
+    else:
+
+        async def ingress(**_kwargs):
+            raise RuntimeValidationError(
+                "environment", guest_text, cause=FailureCause.CHAT_TARGET_TIMEOUT
+            )
+
+        monkeypatch.setattr(chat_readiness, "probe_chat_ingress", ingress)
+
+    assert (
+        _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle"))
+        == 78
+    )
+
+    recorded = (tmp_path / "cause.json").read_text()
+    assert json.loads(recorded) == {"cause": cause}
+    assert "HELD-BACK" not in recorded
+
+
 def test_certify_only_refuses_to_author_invariants_for_a_live_world_with_data(
     tmp_path, monkeypatch, capsys
 ) -> None:
@@ -1321,6 +1388,73 @@ def test_real_postgres_seeds_the_saved_world_for_the_agent_version_run(
     ] == [expected]
 
 
+def _recorded_source_model(dsn: str, source: Path, schema: str) -> SourceModel:
+    """The source model a build recorded: the source schema and the sentinel, no other harness table."""
+    import uuid
+
+    from fi.alk.harness.source_schema.postgres import inspect_postgres
+
+    psycopg = pytest.importorskip("psycopg")
+    database = f"recorded_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{database}"')
+    try:
+        target = psycopg.conninfo.make_conninfo(dsn, dbname=database)
+        with psycopg.connect(target, autocommit=True) as connection:
+            connection.execute(
+                "CREATE TABLE harness_seed_sentinel (id text PRIMARY KEY);\n" + schema
+            )
+            return inspect_postgres(
+                connection, source_digest="sha256:" + source_fingerprint(source)
+            )
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)')
+
+
+@pytest.mark.parametrize("seed", ["world.sqlite", "world-ir.json"])
+def test_real_postgres_recertifies_an_environment_from_its_own_archive(
+    tmp_path, seed: str
+) -> None:
+    """A re-certify seeds the world the first certify sealed, beside the harness's tables."""
+    import sqlite3
+    from contextlib import closing
+
+    from fi.alk.harness.world_import.sqlite import import_sqlite_world
+
+    dsn = os.environ.get("ALK_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("set ALK_TEST_POSTGRES_DSN to run the real seed test")
+    schema = "CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL);\n"
+    source, authoring, _ = _assembled(tmp_path, {"one": ["works"]})
+    (source / "db" / "schema.sql").write_text(schema, encoding="utf-8")
+    with closing(sqlite3.connect(authoring / "world.sqlite")) as connection:
+        connection.execute("CREATE TABLE users (id TEXT, name TEXT)")
+        connection.execute("INSERT INTO users VALUES ('u1', 'Ada')")
+        connection.commit()
+    store = GenericHarnessArtifactStore(authoring / "generic-harness")
+    store.write_source_model(_recorded_source_model(dsn, source, schema))
+    first = tmp_path / "first"
+    bundle_author.author_bundle_v2(
+        source=source, job=_job(1), authoring=authoring, output=first
+    )
+    assert _seed_real_postgres(dsn, "first", first) == {"users": 1}
+
+    if seed == "world-ir.json":
+        with closing(sqlite3.connect(authoring / "world.sqlite")) as connection:
+            imported = import_sqlite_world(
+                connection, store.read_source_model(), validate=False
+            )
+        store.write_world_ir(imported.world)
+    again = tmp_path / "again"
+    bundle_author.author_bundle_v2(
+        source=source, job=_job(1), authoring=authoring, output=again
+    )
+    (sealed,) = load_bundle_v2(again).seed.stores
+    assert any(path.endswith(seed) for path in sealed.seed_files)
+    assert _seed_real_postgres(dsn, "again", again) == {"users": 1}
+
+
 def _rebuilt_voice_environment(tmp_path: Path, agent_code: str):
     """An environment a nudge rebuild renamed geocode_address to search_places in.
 
@@ -1391,10 +1525,15 @@ def test_certify_only_rejects_a_tool_the_runs_source_does_not_define(
         _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 78
     )
 
-    assert "Tool contract certification rejected: search_places" in (
+    # The tool and its reason, in the message the platform keeps.
+    assert "Tool contract certification rejected: search_places (the submitted source defines no search_places)" in (
         capsys.readouterr().err
     )
     assert not bundle.exists()
+    # The contract it was certified from and each reason, kept with the process logs the platform stores.
+    kept = json.loads((authoring / "generic-harness" / "process-logs" / "tool-certification-rejected.log").read_text())
+    assert kept["rejected"] == {"search_places": "the submitted source defines no search_places"}
+    assert "search_places" in kept["tools"] and "tool_entrypoints" in kept and "workers" in kept
 
 
 def test_refresh_leaves_a_contract_whose_entrypoints_all_have_tools_untouched(
@@ -1412,3 +1551,307 @@ def test_refresh_leaves_a_contract_whose_entrypoints_all_have_tools_untouched(
 
     assert (authoring / "contract.json").read_bytes() == before
     assert not any("entrypoints" in note for note in notes)
+
+
+def _prove_only_argv(source: Path, authoring: Path, job_path: Path, *extra: str) -> list[str]:
+    return [str(job_path), "--source", str(source), "--output", str(authoring), "--prove-only", *extra]
+
+
+@pytest.mark.parametrize("live_pass_fails", [False, True])
+def test_prove_only_proves_on_the_sealed_runtime_then_offline(tmp_path, monkeypatch, live_pass_fails):
+    from fi.alk.harness import live_proof
+    from fi.alk.harness import prove_suite as prove_suite_module
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    job_path = tmp_path / "job.json"
+    job_path.write_text(_job(1).model_dump_json(), encoding="utf-8")
+    # An earlier job's live results: the requested case may have been edited since.
+    live_proof.write_live(authoring, {"case_a": {"assumed": ["stale"]}, "case_b": {"assumed": []}})
+    seen: dict[str, object] = {}
+
+    async def on_sealed_runtime(job, source, tree, *, keys, until):
+        seen["live_pass"] = (keys, until, live_proof.load_live(tree))
+        if live_pass_fails:
+            raise RuntimeError("the sealed runtime did not start")
+        live_proof.write_live(tree, {"case_a": {"assumed": []}})
+        return {"case_a": {"assumed": []}}
+
+    def offline(tree, output, *, deadline_at=None, keys=None, budget=1200, agent_document=None):
+        seen["offline"] = (keys, deadline_at, output, live_proof.load_live(tree))
+        seen["agent_document"] = agent_document
+        return {}
+
+    monkeypatch.setattr(runtime_validation, "prove_on_sealed_runtime", on_sealed_runtime)
+    monkeypatch.setattr(prove_suite_module, "prove_suite", offline)
+    _forbid_models(monkeypatch)
+
+    status = authoring_entrypoint.main(
+        _prove_only_argv(
+            tmp_path, authoring, job_path, "--keys", "case_a", "--deadline-at", "10000",
+            "--agent-document", str(tmp_path / "agent.json"),
+        )
+    )
+
+    assert status == 0
+    # The agent version's tools reach the offline pass, which bounds each case by them.
+    assert seen["agent_document"] == tmp_path / "agent.json"
+    assert seen["live_pass"] == ({"case_a"}, 10000 - 600, {"case_b": {"assumed": []}})
+    keys, deadline_at, output, live = seen["offline"]
+    assert (keys, deadline_at, output) == ({"case_a"}, 10000, authoring / "scenario-proofs.json")
+    expected = {"case_b": {"assumed": []}} if live_pass_fails else {"case_a": {"assumed": []}, "case_b": {"assumed": []}}
+    assert live == expected
+    # A live pass that never ran leaves the asked case unplayed, with why, for the offline pass to read.
+    unplayed = live_proof.load_unplayed(authoring)
+    assert unplayed == ({"case_a": "RuntimeError: the sealed runtime did not start"} if live_pass_fails else {})
+
+
+def _sealed_tree(tmp_path: Path, monkeypatch, capabilities: dict, kind=None) -> Path:
+    from fi.alk.harness import bundle_v2
+    from fi.alk.harness.bundle_v2 import RuntimeKindV2
+
+    authoring = tmp_path / "authoring"
+    bundle = authoring / "environment-bundle"
+    bundle.mkdir(parents=True)
+    (bundle / "contract.json").write_text(
+        json.dumps(
+            {
+                "tools": [{"name": "lookup_order"}, {"name": "refund_order"}],
+                "tool_entrypoints": [
+                    {"tool": "lookup_order", "mode": "service", "endpoint": "lookup"},
+                    {"tool": "refund_order", "mode": "service", "endpoint": "refund"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = SimpleNamespace(
+        runtime=SimpleNamespace(kind=kind or RuntimeKindV2.PROCESS), capabilities=capabilities
+    )
+    monkeypatch.setattr(bundle_v2, "load_bundle_v2", lambda path: manifest)
+    return authoring
+
+
+def test_prove_on_sealed_runtime_plays_the_cases_on_the_started_bundle(tmp_path, monkeypatch):
+    from fi.alk.harness import hosted_entrypoint, live_proof
+
+    from test_negative_controls import Stack
+    from proof_world import REFUND_CATALOGUE, catalogue, refund_case
+
+    authoring = _sealed_tree(tmp_path, monkeypatch, {"tool_proxy": object(), "target_http": object()})
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text("{}", encoding="utf-8")
+    stack = Stack()
+    started: list[str] = []
+
+    async def provision(manifest, *, source, bundle_dir, work_directory, instances):
+        # The sealed bundle, copied inside the runtime's own work directory, the only one its users may pass through.
+        assert bundle_dir.parent == work_directory and (bundle_dir / "contract.json").is_file()
+        started.append(bundle_dir.name)
+        return [stack]
+
+    async def close(*, work_directory):
+        started.append("closed")
+
+    stack.provision, stack.close = provision, close
+    monkeypatch.setattr(runtime_validation, "_runtime_provider", lambda *args, **kwargs: stack)
+    monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", lambda work, bundle: stack)
+    monkeypatch.setattr(live_proof, "load_scenarios", lambda path: [refund_case()])
+    monkeypatch.setattr(live_proof, "load_catalogue", lambda path: catalogue(**REFUND_CATALOGUE))
+    monkeypatch.setattr(live_proof, "_digest", lambda world: repr(sorted(world.state()["refunds"])))
+
+    results = asyncio.run(
+        runtime_validation.prove_on_sealed_runtime(_job(1), tmp_path, authoring, secrets_path=secrets)
+    )
+
+    assert started == ["bundle", "closed"]
+    assert results["refund_case"]["assumed"] == []
+    assert live_proof.load_live(authoring)["refund_case"] == results["refund_case"]
+    # Only the requested cases are played, within the budget.
+    for options in ({"keys": {"another_case"}}, {"until": 0.0}):
+        assert asyncio.run(
+            runtime_validation.prove_on_sealed_runtime(_job(1), tmp_path, authoring, secrets_path=secrets, **options)
+        ) == {}
+    # The case the budget kept it from playing is recorded unplayed, with why; a case played since clears it.
+    assert live_proof.load_unplayed(authoring) == {"refund_case": live_proof.BUDGET_SPENT}
+    asyncio.run(runtime_validation.prove_on_sealed_runtime(_job(1), tmp_path, authoring, secrets_path=secrets))
+    assert live_proof.load_unplayed(authoring) == {}
+
+
+@pytest.mark.parametrize("compose", [False, True])
+def test_prove_on_sealed_runtime_starts_nothing_without_a_tool_server(tmp_path, monkeypatch, compose):
+    from fi.alk.harness.bundle_v2 import RuntimeKindV2
+
+    capabilities = {"tool_proxy": object()} if compose else {"target_http": object()}
+    authoring = _sealed_tree(
+        tmp_path, monkeypatch, capabilities, kind=RuntimeKindV2.COMPOSE if compose else None
+    )
+
+    def no_provider(*args, **kwargs):
+        raise AssertionError("no runtime may start when no tool can be played on it")
+
+    monkeypatch.setattr(runtime_validation, "_runtime_provider", no_provider)
+    assert asyncio.run(runtime_validation.prove_on_sealed_runtime(_job(1), tmp_path, authoring)) == {}
+
+
+def _subfolder_certify(tmp_path: Path, subfolder: str, recorded: str | None):
+    """An assembled environment whose repository holds two agents, saved through the real save."""
+    from fi.alk.harness.job import RepositorySource, SourceKind, SourceVisibility
+    from fi.alk.harness.tools import accept_contract
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    for name in ("a", "b"):
+        (source / "agents" / name).mkdir(parents=True)
+        (source / "agents" / name / "agent.py").write_text("print('ok')\n")
+    if recorded is not None:
+        saved = accept_contract(
+            {
+                "agent": "pair",
+                "real_use_cases": ["order"],
+                "tools": [{"name": "add", "args": ["item_id"]}],
+            },
+            authoring,
+            source_root=source,
+            subfolder=recorded,
+        )
+        assert not saved.get("is_error")
+    job = _job(1).model_copy(
+        update={
+            "source": RepositorySource(
+                kind=SourceKind.GITHUB,
+                repository="acme/agents",
+                commit_sha="a" * 40,
+                visibility=SourceVisibility.PUBLIC,
+                subfolder=subfolder,
+            )
+        }
+    )
+    job_path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+    return source, authoring, job_path
+
+
+def _written_failure(authoring: Path) -> dict:
+    return json.loads((authoring / "failure.json").read_text())
+
+
+def test_bad_subfolder_writes_failure(tmp_path, monkeypatch) -> None:
+    source, authoring, job_path = _subfolder_certify(tmp_path, "agents/missing", None)
+    opened = _forbid_models(monkeypatch)
+    calls: list[str] = []
+    _use_validator(monkeypatch, _certifying_validate(calls))
+
+    code = _hosted(
+        tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle")
+    )
+
+    assert code == 78
+    failure = _written_failure(authoring)
+    assert (failure["domain"], failure["stage"], failure["code"], failure["retryable"]) == (
+        "agent",
+        "acquiring_source",
+        "subfolder_not_found",
+        False,
+    )
+    assert calls == [] and opened == []
+
+
+def test_contract_from_another_folder_writes_failure(tmp_path, monkeypatch) -> None:
+    source, authoring, job_path = _subfolder_certify(tmp_path, "agents/b", "agents/a")
+    calls: list[str] = []
+    _use_validator(monkeypatch, _certifying_validate(calls))
+
+    code = _hosted(
+        tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle")
+    )
+
+    assert code == 78
+    failure = _written_failure(authoring)
+    assert failure["code"] == "subfolder_not_found"
+    assert failure["details"] == {"subfolder": "agents/b", "built_from": "agents/a"}
+    assert calls == []
+
+
+@pytest.mark.parametrize("runtime", ["absent", "null"])
+def test_contract_without_runtime_writes_failure(tmp_path, monkeypatch, runtime) -> None:
+    source, authoring, job_path = _subfolder_certify(tmp_path, "agents/a", None)
+    contract = json.loads((authoring / "contract.json").read_text())
+    contract.pop("runtime", None)
+    if runtime == "null":
+        contract["runtime"] = None
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    calls: list[str] = []
+    _use_validator(monkeypatch, _certifying_validate(calls))
+
+    code = _hosted(
+        tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle")
+    )
+
+    assert code == 78
+    failure = _written_failure(authoring)
+    assert failure["code"] == "subfolder_not_found"
+    assert failure["details"] == {"subfolder": "agents/a", "built_from": ""}
+    assert calls == []
+
+
+def test_matching_folder_passes(tmp_path, monkeypatch) -> None:
+    source, authoring, job_path = _subfolder_certify(tmp_path, "agents/a", "agents/a")
+    reached: list[str] = []
+
+    async def validated(*args, **kwargs):
+        reached.append("validate")
+
+    monkeypatch.setattr(runtime_validation, "validate_and_repair", validated)
+    monkeypatch.setattr(
+        authoring_entrypoint, "_prepare_source_data_invariants", lambda *args: []
+    )
+    monkeypatch.setattr(
+        bundle_author, "_reuse_certified_bundle", lambda **kwargs: object()
+    )
+
+    code = _hosted(
+        tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle")
+    )
+
+    assert code == 0
+    assert reached == ["validate"]
+    assert not (authoring / "failure.json").exists()
+
+
+def test_a_kept_rejected_certification_is_cut_to_the_kept_size_without_splitting_a_character(
+    tmp_path, monkeypatch
+) -> None:
+    from fi.alk.harness import outbound
+    from fi.alk.harness.authoring_runtime_validation import _KEPT_LOG_BYTES, keep_rejected_certification
+    from fi.alk.harness.contract import AgentContract
+
+    # Text whose byte cap falls in the middle of a two-byte character.
+    monkeypatch.setattr(outbound, "redact_outbound_text", lambda text: "a" + "é" * _KEPT_LOG_BYTES)
+    keep_rejected_certification(tmp_path, AgentContract(agent="returns"), {"get_order": "no seam"})
+    kept = (tmp_path / "tool-certification-rejected.log").read_bytes()
+    assert 0 < len(kept) <= _KEPT_LOG_BYTES
+    kept.decode("utf-8")
+
+
+def test_a_certificate_the_gate_refuses_fails_reuse_with_a_named_error(
+    tmp_path, monkeypatch
+) -> None:
+    # A check left NOT_RUN (here concurrent world isolation with no parallelism recorded) is refused by the
+    # certificate gate; re-entering authoring must name that, not escape as an unexpected error.
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _forbid_models(monkeypatch)
+    _use_validator(
+        monkeypatch, _certifying_validate([], world_isolation=CheckStatus.NOT_RUN)
+    )
+    _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle"))
+    job = HarnessJob.model_validate_json(job_path.read_text())
+
+    from fi.alk.harness.certification import CertificationGateError
+
+    with pytest.raises(CertificationGateError) as raised:
+        bundle_author._reuse_certified_bundle(
+            source=source, job=job, authoring=authoring, output=tmp_path / "again"
+        )
+
+    # The code is what the hosted entrypoint reports as the build's failure (`_SECTION_2E_CODES`).
+    assert raised.value.code == "certification_incomplete"
+    assert "world_isolation" in str(raised.value)

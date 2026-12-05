@@ -40,17 +40,46 @@ _READER_INSTRUCTIONS = (
     "the contract."
 )
 PROVIDER_IMPORT_PROFILE_PATH_ENV = "ALK_PROVIDER_IMPORT_PROFILE_PATH"
+# Said once when a model ends its turn without saving; every unattended reading uses these words.
+SUBMIT_REMINDER = (
+    "Nothing was saved: you finished without calling submit_contract. Call it now "
+    "with the contract you worked out."
+)
+
+
+def _named_provider_profile() -> dict[str, Any] | None:
+    """The sanitized external-provider definition the control process named, if it named one.
+    One named but unreadable is still in force, as an empty definition: the build said the
+    agent has one, so repository lines are not its prompt either way."""
+    configured = os.environ.get(PROVIDER_IMPORT_PROFILE_PATH_ENV, "").strip()
+    if not configured:
+        return None
+    try:
+        profile = json.loads(Path(configured).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return profile if isinstance(profile, dict) else {}
+
+
+def provider_prompt() -> str:
+    """The prompt of the connected agent the build named (a Vapi, Retell, LiveKit or phone agent), or ""."""
+    return str((_named_provider_profile() or {}).get("system_prompt") or "")
+
+
+def profile_in_force(source: AgentSource) -> dict[str, Any] | None:
+    """The provider definition this reading is shown, if any: a source-free provider's own, or
+    the one the build named beside a repository."""
+    if source.kind == "provider":
+        return dict(getattr(source, "profile", None) or {})
+    return _named_provider_profile()
 
 
 def _provider_import_briefing() -> str:
     """Load the sanitized external-provider definition prepared by the control process."""
-    configured = os.environ.get(PROVIDER_IMPORT_PROFILE_PATH_ENV, "").strip()
-    if not configured:
-        return ""
-    path = Path(configured)
-    try:
-        profile = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    from .provider_import import without_prompt_check
+
+    profile = _named_provider_profile()
+    if not profile:
         return ""
     return (
         "\n\n## Imported provider target (authoritative, read-only)\n\n"
@@ -58,7 +87,7 @@ def _provider_import_briefing() -> str:
         "The externally hosted assistant definition below is equally authoritative for its "
         "conversation, prompt, model, voice, and tool schemas. Reconcile both sources. Do not "
         "invent behavior or tool inputs that conflict with the provider definition.\n\n"
-        f"```json\n{json.dumps(profile, indent=2, sort_keys=True)}\n```"
+        f"```json\n{json.dumps(without_prompt_check(profile), indent=2, sort_keys=True)}\n```"
     )
 
 
@@ -106,6 +135,23 @@ def _eval_catalogue_briefing(available_evals: list[dict[str, Any]] | None) -> st
     )
 
 
+def reading_settings(job: Any, *, interactive: bool = False) -> dict[str, Any]:
+    """The ``open_stage`` arguments a job's agent is read with, by a build or by a reading alone.
+
+    One choice for both, so a contract a reading saves is one the build's gate would keep. A
+    generic job read unattended must declare its setup, which takes more turns.
+    """
+    metadata = getattr(job, "metadata", None) if job is not None else None
+    metadata = metadata if isinstance(metadata, dict) else {}
+    offered = metadata.get("available_evals")
+    generic = metadata.get("generic_harness_v1") is True and not interactive
+    return {
+        "available_evals": offered if isinstance(offered, list) else None,
+        "require_setup_contract": generic,
+        "max_turns": 140 if generic else 70,
+    }
+
+
 def open_stage(
     source: AgentSource,
     *,
@@ -139,6 +185,9 @@ def open_stage(
                 scan_root=source.workdir() if source.kind in {"repo", "github"} else None,
                 require_setup_contract=require_setup_contract
                 and source.kind == "repo",
+                subfolder=source.subfolder if source.kind == "repo" else None,
+                provider_owned_state=source.kind == "provider",
+                provider_profile=profile_in_force(source),
             ),
         },
         extra_builtins=source.builtin_tools(),

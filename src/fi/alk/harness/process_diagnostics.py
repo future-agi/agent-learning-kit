@@ -1,13 +1,621 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
+import sys
 import uuid
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Iterable, Iterator, Mapping
+from itertools import chain
 from pathlib import Path
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from fi._diagnostics import sanitize_diagnostic
+
+from .backends.files import _SKIP_DIRS, secret_text
+
+# A string shorter than this is never masked. The files on the secret list also hold plain
+# settings (PORT=8080, DEBUG=true, HOST=localhost, region names, 127.0.0.1), and masking those
+# would shred every log that mentions them without hiding anything. Generated tokens, API keys
+# and passwords are longer than 10; "localhost", "127.0.0.1", "postgres" and "us-east-1" are not.
+# The cost is that a 9-character-or-shorter password in a listed file is not masked in a log.
+MIN_MASKED_LENGTH = 10
+_MAX_MASKED_FILE_BYTES = 64 * 1024  # a credential file is small; a state file is not
+_MAX_MASKED_TOTAL_BYTES = 1024 * 1024  # all listed files together
+_MAX_PUBLIC_FILE_BYTES = 16 * 1024 * 1024  # read to tell a large CA bundle from a key file
+# Listed by a broad glob (*token*.json) but public: a model's tokenizer files.
+_PUBLIC_TOKENIZER_NAMES = frozenset(
+    {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"}
+)
+_MAX_WALKED_ENTRIES = 50_000  # directory entries visited, so a huge tree cannot stall a run
+_ENV_LINE = re.compile(
+    # The value runs to the end of the line and is stripped in code: a lazy value followed by
+    # \s*$ backtracks quadratically on a long run of spaces.
+    r"^\s*(?:export\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(?P<value>.*)$"
+)
+_PLACEHOLDER = "<redacted>"
+# Committed placeholders, not secrets: no masks are built from them.
+_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")
+# A settings name that holds one of these parts has its value masked whatever the value looks like.
+_SECRET_NAME_PARTS = (
+    "KEY", "TOKEN", "SECRET", "PASS", "PWD", "AUTH", "CREDENTIAL", "DSN", "WEBHOOK",
+)
+_ENV_FILE_NAME = re.compile(r"(^|\.)env($|\.)", re.IGNORECASE)
+_LONG_RUN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
+_HEX_RUN = re.compile(r"[0-9a-fA-F]{32,}")
+_PADDED_BASE64 = re.compile(r"[A-Za-z0-9+/]{8,}={1,3}")
+
+
+def _is_template(name: str) -> bool:
+    return name.casefold().endswith(_TEMPLATE_SUFFIXES)
+
+
+def _is_env_file(name: str) -> bool:
+    return bool(_ENV_FILE_NAME.search(name))
+
+
+def _secret_name(name: str) -> bool:
+    upper = name.upper()
+    return any(part in upper for part in _SECRET_NAME_PARTS)
+
+
+def _looks_like_secret(value: str) -> bool:
+    """Whether a value, whatever its setting is called, has the shape of a secret: a URL with
+    userinfo (user:pw@host), a query string or a token-like path segment (a webhook), or a
+    token-like string. Plain words, model names and URLs with none of these
+    (https://api.openai.com/v1) do not."""
+    if not value or any(char.isspace() for char in value):
+        return False
+    if "://" in value:
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            return True
+        return (
+            "@" in parts.netloc
+            or bool(parts.query)
+            or "=" in parts.fragment
+            or _webhook_tail(parts) is not None
+            or any(_token_segment(segment) for segment in parts.path.split("/"))
+        )
+    if len(value) >= 16 and any(c.isalpha() for c in value) and any(c.isdigit() for c in value):
+        return True
+    if _HEX_RUN.fullmatch(value):
+        return True
+    return bool(
+        _LONG_RUN.fullmatch(value)
+        and sum(
+            (any(c.islower() for c in value), any(c.isupper() for c in value),
+             any(c.isdigit() for c in value))
+        )
+        >= 2
+    )
+
+
+_WEBHOOK_SEGMENTS = frozenset({"hook", "hooks", "webhook", "webhooks"})
+
+
+def _webhook_tail(parts) -> str | None:
+    """The path after a webhook's marker (a hooks.* host, or a hook/hooks/webhook(s) segment),
+    which holds its token, perhaps split over short segments; None for any other URL."""
+    segments = [segment for segment in parts.path.split("/")]
+    host = (parts.hostname or "").lower()
+    for index, segment in enumerate(segments):
+        if segment.lower() in _WEBHOOK_SEGMENTS:
+            tail = "/".join(segments[index + 1 :]).strip("/")
+            return tail or None
+    if host.split(".", 1)[0] in _WEBHOOK_SEGMENTS:
+        tail = parts.path.strip("/")
+        return tail or None
+    return None
+
+
+def _token_segment(segment: str) -> bool:
+    """Whether one segment of a URL's path is a token, as a webhook's is. Stricter than a whole
+    value's rule, so a model or project name in a path (gpt-4o-mini-2024-07-18,
+    Llama-3.1-8B-Instruct, my-project-123456, claude-sonnet-4-20250514) is left for the repair
+    to read: a token has one long piece between its separators, a model id has many short ones.
+    A webhook's token, whatever its pieces, is caught by its marker (_webhook_tail)."""
+    if _HEX_RUN.fullmatch(segment):
+        return True
+    if max(len(piece) for piece in re.split(r"[-_.]", segment)) < 16:
+        return False
+    if _LONG_RUN.fullmatch(segment):
+        return True
+    if len(segment) < 24 or "." in segment:
+        return False
+    has_digit = any(c.isdigit() for c in segment)
+    has_letter = any(c.isalpha() for c in segment)
+    mixed_case = any(c.islower() for c in segment) and any(c.isupper() for c in segment)
+    return has_letter and (has_digit or (mixed_case and "-" not in segment))
+
+
+def _line_values(line: str, *, only_secrets: bool = False) -> set[str]:
+    """The values a NAME=value, export NAME=value or NAME: value line holds: as written, with
+    quotes stripped, and without a trailing comment. With ``only_secrets``, none unless the
+    setting's name or the value's shape says it is one."""
+    match = _ENV_LINE.match(line)
+    if not match:
+        return set()
+    raw = match.group("value").strip()
+    values = {raw}
+    if raw[:1] in {'"', "'"}:
+        quote = raw[0]
+        # The closing quote is the first one not escaped by a backslash: K="ab\"<v>" holds ab"<v>.
+        end = 1
+        while end < len(raw) and raw[end] != quote:
+            end += 2 if raw[end] == "\\" else 1
+        inner = raw[1:end] if end < len(raw) else raw[1:]
+        values.add(inner)
+        unescaped = inner.replace("\\" + quote, quote).replace("\\\\", "\\")
+        values.add(unescaped)
+        values.update(inner.split("\\" + quote))
+        if raw.find(quote, 1) > 0:
+            values.add(raw[1 : raw.find(quote, 1)])  # a backslash before a closing quote
+    else:
+        # A trailing comment starts at the first space or tab before a #; found in one pass.
+        comment = re.search(r"[ \t]#", raw)
+        values.add((raw[: comment.start()] if comment else raw).strip())
+    values = {value.strip() for value in values}
+    if only_secrets and not (
+        _secret_name(match.group("name"))
+        or any(_looks_like_secret(value) for value in values)
+    ):
+        return set()
+    # A value written on one line with \n escapes (a PEM) is logged expanded once dotenv reads it.
+    for value in tuple(values):
+        if any(escape in value for escape in ("\\n", "\\r", "\\t")):
+            expanded = (
+                value.replace("\\r\\n", "\n").replace("\\n", "\n")
+                .replace("\\r", "\r").replace("\\t", "\t")
+            )
+            values.add(expanded)
+            values.update(line.strip() for line in expanded.splitlines())
+    # A secret URL's parts, since a log can print it in pieces or in its canonical form.
+    named = not only_secrets or _secret_name(match.group("name"))
+    for value in tuple(values):
+        if "://" in value:
+            values |= _url_masks(value, named=named)
+    return values
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+
+
+def _url_masks(value: str, *, named: bool = False) -> set[str]:
+    """The parts of a URL a log may print apart from it: its token-shaped path segments (and the
+    path from the first of them), its query and fragment values, its userinfo password, and the
+    URL with the host lowercased and a default port dropped (as httpx logs it). With ``named``
+    (the setting's name says secret), every long path segment counts as a token."""
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return set()
+    masks: set[str] = set()
+    tail = _webhook_tail(parts)
+    if tail is not None:
+        # The whole tail, with and without its slashes around it, however the log cuts it.
+        masks.update({tail, tail + "/", "/" + tail})
+    segments = parts.path.split("/")
+    for index, segment in enumerate(segments):
+        if _token_segment(segment) or (named and len(segment) >= 16):
+            masks.add(segment)
+            masks.add("/".join(segments[index:]))
+    for field in (parts.query, parts.fragment):
+        # A value on its own only when it has a secret's shape or its name says secret, so an
+        # ordinary word (production, verify-full) stays readable; decoded, and percent-encoded
+        # as a log prints it (an Azure SAS sig ends in %3D). The whole field is masked anyway.
+        for pair in field.split("&"):
+            name, _, raw = pair.partition("=")
+            decoded = unquote(raw.replace("+", " "))
+            if raw and (
+                _secret_name(name) or _looks_like_secret(decoded) or _looks_like_secret(raw)
+            ):
+                masks.update({raw, decoded})
+        if field:
+            masks.add(field)
+    if parts.query:
+        masks.add(parts.path + "?" + parts.query)
+    if parts.password and len(parts.password) >= MIN_MASKED_LENGTH:
+        masks.update({parts.password, unquote(parts.password)})
+    # A username only when it is a token (ghp_...), not an ordinary account name.
+    if parts.username and _looks_like_secret(unquote(parts.username)):
+        masks.update({parts.username, unquote(parts.username)})
+    host = (parts.hostname or "").lower()
+    if host:
+        netloc = host if port in (None, _DEFAULT_PORTS.get(parts.scheme.lower())) else f"{host}:{port}"
+        if "@" in parts.netloc:
+            netloc = parts.netloc.rsplit("@", 1)[0] + "@" + netloc
+        masks.add(urlunsplit((parts.scheme.lower(), netloc, parts.path, parts.query, parts.fragment)))
+    return masks
+
+
+def _json_strings(value) -> set[str]:
+    if isinstance(value, str):
+        return {value, *(line.strip() for line in value.splitlines())}
+    items = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return set().union(*(_json_strings(item) for item in items)) if items else set()
+
+
+def _field_masks(text: str, name: str) -> set[str]:
+    """The fields of a credentials file that is not NAME=value, since a field is printed alone:
+    .pgpass (host:port:db:user:password), .netrc (whitespace-separated words) and .git-credentials
+    (a URL per line, whose userinfo holds the password)."""
+    kind = name.casefold().lstrip("_.")
+    fields: set[str] = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if kind == "pgpass":
+            fields.update(part.strip() for part in line.split(":"))
+        elif kind == "netrc":
+            fields.update(line.split())
+        elif kind == "git-credentials":
+            try:
+                parts = urlsplit(line)
+                fields.update(
+                    unquote(field) for field in (parts.password, parts.username) if field
+                )
+                fields.update(field for field in (parts.password, parts.username) if field)
+            except ValueError:
+                pass
+    return fields
+
+
+def _masks_of(text: str, *, env: bool = False, names: tuple[str, ...] = ()) -> set[str]:
+    """The strings to mask for one listed file. A non-env file (PEM, JSON key, credentials) is
+    masked whole, by line and by value. A settings (.env) file is masked whole, and per setting
+    only where the name or the value's shape says secret; a line that is not a setting is masked
+    like a line of a non-env file."""
+    masks = {text, text.strip()}
+    for name in names:
+        masks |= _field_masks(text, name)
+    if not env:
+        try:
+            # A JSON key file: each string in it, since one is printed without its field name.
+            masks |= _json_strings(json.loads(text))
+        except (ValueError, RecursionError):
+            pass
+    for line in text.splitlines():
+        if not env:
+            masks.add(line.strip())
+            masks |= _line_values(line)
+            continue
+        match = _ENV_LINE.match(line)
+        if match and not _PADDED_BASE64.fullmatch(line.strip()):
+            masks |= _line_values(line, only_secrets=True)
+        else:
+            # Not a setting (a PEM line inside a quoted value, a padded base64 line, a comment).
+            masks.add(line.strip())
+    return masks
+
+
+def source_secret_masks(root: Path) -> frozenset[str]:
+    """The contents of the files on the secret list in the source, as strings to mask in a log.
+
+    Bounded (file size, total size, entries visited), follows no link out of the root, and judges
+    each path by its own name and by where it resolves, relative to the root. Strings under
+    MIN_MASKED_LENGTH are dropped. It never returns a partial set: a folder it cannot scan, a
+    listed file it cannot read or that is over a bound, or a walk past the entry bound raises
+    OSError, and the callers then withhold the evidence."""
+    root = root.resolve()
+    masks: set[str] = set()
+    total = 0
+    visited = 0
+    stack = [root]
+    while stack:
+        folder = stack.pop()
+        with os.scandir(folder) as entries:  # an unreadable folder raises OSError
+            listing = sorted(entries, key=lambda entry: entry.name)
+        for entry in listing:
+            visited += 1
+            if visited > _MAX_WALKED_ENTRIES:
+                raise OSError("too many entries to mask the source's listed files")
+            if entry.is_dir(follow_symlinks=False):
+                if entry.name not in _SKIP_DIRS:
+                    stack.append(Path(entry.path))
+                continue
+            own = Path(entry.path).relative_to(root).as_posix()
+            try:
+                resolved = Path(os.path.realpath(entry.path))
+                if not resolved.is_relative_to(root):
+                    continue
+                if not (secret_text(own) or secret_text(resolved.relative_to(root).as_posix())):
+                    continue
+            except ValueError:
+                continue
+            if _is_template(entry.name) or _is_template(resolved.name):
+                continue
+            try:
+                fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                continue  # a dangling link: nothing to read
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                rest = _public_listed_file(entry.name, resolved.name, stream, info.st_size)
+                if rest is not None:
+                    # Only what isn't public is masked, and only it counts against the bounds.
+                    size = len(rest.encode())
+                    if size > _MAX_MASKED_FILE_BYTES or total + size > _MAX_MASKED_TOTAL_BYTES:
+                        raise OSError("a listed file is too large to mask")
+                    total += size
+                    if rest.strip():
+                        masks |= _masks_of(rest, names=(entry.name, resolved.name))
+                    continue
+                if (
+                    info.st_size > _MAX_MASKED_FILE_BYTES
+                    or total + info.st_size > _MAX_MASKED_TOTAL_BYTES
+                ):
+                    raise OSError("a listed file is too large to mask")
+                total += info.st_size
+                text = stream.read(_MAX_MASKED_FILE_BYTES + 1).decode("utf-8", errors="replace")
+            masks |= _masks_of(
+                text,
+                env=_is_env_file(entry.name) or _is_env_file(resolved.name),
+                names=(entry.name, resolved.name),
+            )
+    return frozenset(mask for mask in masks if len(mask) >= MIN_MASKED_LENGTH)
+
+
+def _public_listed_file(name: str, resolved_name: str, stream, size: int) -> str | None:
+    """What of a listed file needs masks, when part of it is public: "" for a model's tokenizer
+    file, or the text outside the certificates of a PEM file of certificates only (a CA bundle,
+    whose comments stay masked). None for any other file, a PEM holding a key above all."""
+    names = {name.casefold(), resolved_name.casefold()}
+    if names & _PUBLIC_TOKENIZER_NAMES:
+        return ""
+    if not any(n.endswith((".pem", ".crt", ".cer")) for n in names):
+        return None
+    if size > _MAX_PUBLIC_FILE_BYTES:
+        return None
+    text = stream.read(_MAX_PUBLIC_FILE_BYTES + 1).decode("utf-8", errors="replace")
+    stream.seek(0)
+    kinds = set(re.findall(r"-----BEGIN ([A-Z0-9 ]+)-----", text))
+    if kinds != {"CERTIFICATE"}:
+        return None
+    return re.sub(
+        r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", "", text, flags=re.DOTALL
+    )
+
+
+def mask_source_secrets(text: str, masks: Iterable[str]) -> str:
+    """Replace each mask string with the sanitizer's placeholder, longest first, so a whole key
+    is masked before its lines."""
+    for mask in sorted(masks, key=len, reverse=True):
+        text = text.replace(mask, _PLACEHOLDER)
+    return text
+
+
+# Only parts that are clearly volatile are ignored when comparing two records: times and durations,
+# memory addresses, uuids and hex ids, long letter-and-digit ids and long numbers. Short numbers
+# (404, 500, a line number) and names (gpt-4) are compared as written, so two different errors
+# never count as copies.
+_VOLATILE = re.compile(
+    r"\d{4}-\d{2}-\d{2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
+    r"|\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b"
+    r"|\b0x[0-9a-fA-F]+\b"
+    r"|\b\d{5,}\b"
+    r"|\b\d+(?:\.\d+)?\s?(?:ms|s)\b"
+)
+# Opaque ids: hex runs that carry a digit (uuids, hashes), and letter-and-digit runs of twelve or more (job, request
+# and sandbox ids). Each alternative starts only where a run starts, so a long run is scanned once, not once per
+# position: the log is written by the tested agent and must not make this slow.
+_OPAQUE_ID = re.compile(
+    r"(?<![0-9A-Za-z-])(?=[0-9a-fA-F-]*\d)[0-9a-fA-F][0-9a-fA-F-]{7,}\b"
+    r"|(?<![A-Za-z0-9])(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{12,}(?![A-Za-z0-9])"
+)
+
+
+_CHAINED = (
+    "During handling of the above exception",
+    "The above exception was the direct cause",
+)
+
+
+def _records(lines: Iterable[str]) -> list[list[str]]:
+    """Split log lines into records (see ``_iter_records``)."""
+    return list(_iter_records(lines))
+
+
+def _iter_records(lines: Iterable[str]) -> Iterator[list[str]]:
+    """Split log lines into records, one at a time: a line with its indented continuation lines, and a Python
+    traceback kept whole from its header to its exception line, chained tracebacks included."""
+
+    record: list[str] | None = None
+    in_traceback = False
+    # The record's last non-blank line, kept as lines arrive rather than searched for at each header.
+    last_said = ""
+    for line in lines:
+        indented = line[:1] in (" ", "\t")
+        started = False
+        if line.startswith("Traceback (most recent call last)"):
+            # Python prints a blank line between "...direct cause..." and the next traceback.
+            if record is not None and last_said.strip().startswith(_CHAINED):
+                record.append(line)
+            else:
+                if record is not None:
+                    yield record
+                record = [line]
+                started = True
+            in_traceback = True
+        elif record is not None and (indented or not line.strip()):
+            record.append(line)
+        elif record is not None and line.startswith(_CHAINED):
+            record.append(line)
+        elif record is not None and in_traceback:
+            # The exception line closes the traceback.
+            record.append(line)
+            in_traceback = False
+        else:
+            if record is not None:
+                yield record
+            record = [line]
+            started = True
+            in_traceback = False
+        if line.strip():
+            last_said = line
+        elif started:
+            last_said = ""
+    if record is not None:
+        yield record
+
+
+def _shape(record: list[str]) -> str:
+    """A record with its clearly volatile parts (times, durations, addresses, ids, long numbers) replaced, so only
+    real copies share a shape."""
+
+    # Line endings are not part of a record: the log's last line has none, and CRLF and LF are the same line.
+    text = "\n".join(one.rstrip("\r\n") for one in record)
+    return _OPAQUE_ID.sub("#", _VOLATILE.sub("#", text))
+
+
+def _collapse_repeated_lines(text: str) -> str:
+    """Collapse a record repeated back to back into its last copy, with the count of the copies before it
+    above it.
+
+    A healthy process can repeat one line many times in a row (a stream notice, a poll, a retry); left in,
+    the copies push the line that explains a failure out of the retained tail. A record is a line with its
+    indented continuation, and a Python traceback stays whole. Only consecutive copies collapse, with
+    nothing in between: a record is never collapsed across another record, and no line is moved, so every
+    record stays next to what it was written with, in any language's log format. Two records are copies when
+    they differ only in clearly volatile parts: times and durations, memory addresses, uuids and hex ids,
+    long ids and numbers of five or more digits. Short numbers and names are compared as written. The kept copy is the
+    last one, so its time is the latest. A run collapses only when its note and kept copy are shorter than the
+    run, so collapsing never makes the text longer.
+    """
+
+    return "".join(_collapsed(_iter_records(text.splitlines(keepends=True))))
+
+
+# Longer than any omission note, so a run longer than its last copy and this is sure to shrink when collapsed.
+_NOTE_ROOM = 96
+
+
+def _collapsed(records: Iterable[list[str]]) -> Iterator[str]:
+    """``_collapse_repeated_lines`` over a stream of records, holding one run's copies only while they are
+    short enough that collapsing them might not pay."""
+
+    shape: str | None = None
+    count = size = 0
+    last: list[str] = []
+    held: list[list[str]] | None = []
+    for record in chain(records, (None,)):
+        # A record written again as it was is its last copy's shape, with no need to read it again.
+        current = (shape if record == last else _shape(record)) if record is not None else None
+        if record is not None and count and current == shape:
+            count += 1
+            last = record
+            size += sum(map(len, record))
+            if held is not None:
+                held.append(record)
+                if size > sum(map(len, record)) + _NOTE_ROOM:
+                    held = None
+            continue
+        if count:
+            what = "line" if len(last) == 1 else f"{len(last)} lines"
+            note = f"[earlier copies of the next {what} omitted: {count - 1}]\n"
+            if held is not None and len(note) + sum(map(len, last)) >= size:
+                for copy in held:
+                    yield from copy
+            else:
+                yield note
+                yield from last
+        if record is None:
+            return
+        shape, count, last = current, 1, record
+        held, size = [record], sum(map(len, record))
+
+
+# How far back a log is read, and how much collapsed text is kept for the retained 8 KB tail.
+_SCANNED_BYTES = 16 * 1024 * 1024
+_KEPT_CHARS = 64 * 1024
+_BACK_CHUNK = 64 * 1024
+# How far before the window a repeated record is followed back; past it the plain window is read.
+_MAX_BACK_SCAN_BYTES = 256 * 1024 * 1024
+
+
+def _lines_before(stream, position: int, floor: int = 0) -> Iterator[tuple[str, int]]:
+    """The log's lines that end at byte ``position`` (exclusive) and start at or after ``floor``, last first, each
+    with where it starts; read back in chunks, a line split across two chunks carried to the next."""
+    carry = b""
+    while position > floor:
+        size = min(_BACK_CHUNK, position - floor)
+        position -= size
+        stream.seek(position)
+        buffer = stream.read(size) + carry
+        pieces = buffer.split(b"\n")
+        # The first piece may begin in an earlier chunk.
+        carry = pieces[0]
+        end = position + len(buffer)
+        for piece in reversed(pieces[1:]):
+            begins = end - len(piece)
+            yield piece.decode("utf-8", errors="replace"), begins
+            end = begins - 1
+    if carry and position == 0:
+        yield carry.decode("utf-8", errors="replace"), 0
+
+
+def _continues(line: str) -> bool:
+    """A line that belongs to the record before it rather than starting one (see ``_iter_records``)."""
+    return line[:1] in (" ", "\t") or not line.strip() or line.startswith(_CHAINED)
+
+
+def _one_record(lines: list[str]) -> bool:
+    return sum(1 for _ in _iter_records(lines)) == 1
+
+
+def _scan_start(stream, size: int) -> int:
+    """Where to start reading: the last _SCANNED_BYTES, moved back past any run of one record that reaches into it
+    (it collapses to one note, so whatever came before it, the error that started it say, is kept). Records are
+    told apart as ``_iter_records`` does, so a repeated record of several lines extends the scan like one line."""
+    offset = max(0, size - _SCANNED_BYTES)
+    if not offset:
+        return 0
+    stream.seek(offset)
+    stream.readline()
+    # The first record that starts inside the window: skip the continuation lines of one that began before it.
+    while True:
+        start = stream.tell()
+        raw = stream.readline()
+        if not raw:
+            return offset
+        header = raw.decode("utf-8", errors="replace")
+        if not _continues(header):
+            break
+    first = [header]
+    while True:
+        mark = stream.tell()
+        raw = stream.readline()
+        line = raw.decode("utf-8", errors="replace")
+        if not raw or not _continues(line):
+            stream.seek(mark)
+            break
+        first.append(line)
+    if not _one_record(first):
+        return max(0, start - _KEPT_CHARS)
+    shape = _shape(first)
+    # Back from it, a record at a time: continuation lines gather until the line that starts their record.
+    floor = max(0, offset - _MAX_BACK_SCAN_BYTES)
+    pending: list[str] = []
+    for line, begins in _lines_before(stream, start - 1, floor):
+        text = line + "\n"
+        if _continues(text):
+            pending.append(text)
+            continue
+        record = [text, *reversed(pending)]
+        pending = []
+        if _shape(record) != shape or not _one_record(record):
+            break
+        start = begins
+    else:
+        if floor:
+            # The run reaches back further than is followed: read the plain window.
+            return offset
+    return max(0, start - _KEPT_CHARS)
 
 
 def retain_process_log(
@@ -29,15 +637,28 @@ def retain_process_log(
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return
-            offset = max(0, info.st_size - 65536)
+            offset = _scan_start(stream, info.st_size)
             stream.seek(offset)
-            raw = stream.read(65536)
             if offset:
                 # Drop the incomplete first record, including any split credential.
-                raw = raw.partition(b"\n")[2]
-        text = sanitize_diagnostic(
-            raw.decode("utf-8", errors="replace"), secrets, limit=65536
-        )[-8192:]
+                stream.readline()
+            # Collapse as the log streams by, before redacting (a redacted value can split lines that differ
+            # only in digits), keeping the last _KEPT_CHARS of the collapsed text in whole records: a root
+            # error followed by any amount of one repeated line survives, in bounded memory.
+            kept: deque[str] = deque()
+            held = 0
+            lines = (
+                piece
+                for raw in stream
+                for piece in raw.decode("utf-8", "replace").splitlines(True)
+            )
+            for piece in _collapsed(_iter_records(lines)):
+                kept.append(piece)
+                held += len(piece)
+                while held > _KEPT_CHARS and len(kept) > 1:
+                    held -= len(kept.popleft())
+        # All of the kept text is redacted before its tail is taken.
+        text = sanitize_diagnostic("".join(kept), secrets, limit=sys.maxsize)[-8192:]
         if not text:
             return
         destination.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -100,7 +721,12 @@ async def upload_process_logs(root: Path, adapter, **kwargs) -> None:
 
 
 def retained_process_evidence(
-    directory: Path, before: set[Path], secrets, *, process_name: str | None = None
+    directory: Path,
+    before: set[Path],
+    secrets,
+    *,
+    process_name: str | None = None,
+    masks: Iterable[str] = (),
 ) -> str:
     """Read only bounded, sanitized logs retained by the current validation attempt."""
     if not directory.is_dir() or directory.is_symlink():
@@ -126,12 +752,17 @@ def retained_process_evidence(
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_size > 32768:
                     continue
-                text = sanitize_diagnostic(
-                    stream.read(32768).decode("utf-8", errors="replace"),
-                    secrets,
-                    limit=32768,
+                text = mask_source_secrets(
+                    sanitize_diagnostic(
+                        stream.read(32768).decode("utf-8", errors="replace"),
+                        secrets,
+                        limit=32768,
+                    ),
+                    masks,
                 )
-            piece = (sanitize_diagnostic(name, secrets) + "\n" + text)[:remaining]
+            piece = (
+                mask_source_secrets(sanitize_diagnostic(name, secrets), masks) + "\n" + text
+            )[:remaining]
             pieces.append(piece)
             remaining -= len(piece)
             if not remaining:

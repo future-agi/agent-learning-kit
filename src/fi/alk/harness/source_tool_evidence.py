@@ -7,19 +7,56 @@ external packages and non-Python implementations still require runtime proof.
 from __future__ import annotations
 
 import ast
-import io
 import re
 import tokenize
 from pathlib import Path
 
-from .contract import AgentContract
+from .contract import AgentContract, ToolEntry
+from .python_source import (
+    EscapeBudget,
+    ParseBudget,
+    TokenBudget,
+    parsed,
+    parsed_or_syntax_error,
+    read_module,
+)
+from .runtime_selection import charged_path
+from .source_folder import SubfolderNotFound, agent_folder, is_within
 
 _NOT_AGENT_CODE = {"tests", "test", "node_modules", "site-packages", "venv", "__pycache__"}
+# Certification runs in the job, not while a conversation waits, so it reads what bundling reads.
+_LARGEST_TOOL_MODULE = 1024 * 1024
 
 
-def tool_evidence_problems(contract: AgentContract, source: Path) -> list[str]:
+def _file_in(candidate: Path, root: Path) -> bool:
+    """A file, resolving inside ``root``. The resolve is charged to the save's path budget: a
+    module's name can be dozens of links. A name past the system's limit can't be a file."""
+    try:
+        return candidate.is_file() and is_within(charged_path(candidate), root)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def tool_evidence_problems(
+    contract: AgentContract, source: Path, subfolder: str | None = None
+) -> list[str]:
     root = source.resolve()
+    bases = [root, root / "src"]
+    if subfolder:
+        # The run imports from the agent's folder first, so the check reads what will run.
+        try:
+            folder = agent_folder(root, subfolder)
+        except SubfolderNotFound:
+            pass  # The folder check reports this.
+        else:
+            bases = [folder, folder / "src", *bases]
     problems = []
+    # Many entries can name one module; each is read once, and all of them under one budget.
+    read: dict[Path, tuple[ast.Module, str] | None] = {}
+    commented: dict[Path, list[str] | None] = {}
+    budget = ParseBudget()
+    tokens = TokenBudget()
+    escapes = EscapeBudget(reader="tool check")
     for entry in contract.tool_entrypoints:
         if entry.mode not in {"import", "construct"} or not entry.module:
             continue
@@ -29,25 +66,29 @@ def tool_evidence_problems(contract: AgentContract, source: Path) -> list[str]:
         module = Path(*parts)
         candidates = [
             base / relative
-            for base in (root, root / "src")
+            for base in bases
             for relative in (module.with_suffix(".py"), module / "__init__.py")
         ]
-        path = next(
-            (p for p in candidates if p.is_file() and p.resolve().is_relative_to(root)),
-            None,
-        )
+        path = next((p for p in candidates if _file_in(p, root)), None)
         if path is None:
             continue
-        try:
-            text = path.read_text(encoding="utf-8")
-            tree = ast.parse(text)
-            comments = [
-                token.string
-                for token in tokenize.generate_tokens(io.StringIO(text).readline)
-                if token.type == tokenize.COMMENT
-            ]
-        except (UnicodeError, SyntaxError, tokenize.TokenError):
+        if path not in read:
+            text = read_module(path, escapes=escapes)
+            tree = parsed(text) if text is not None and budget.spend(text) else None
+            read[path] = None if tree is None else (tree, text)
+        if read[path] is None:
             continue  # The actual source interpreter/package validator owns these failures.
+        tree, text = read[path]
+        if entry.mode == "construct" and (needed := _unbuilt_arguments(tree, entry)):
+            owner = entry.callable.split(".")[0]
+            problems.append(
+                f"tool[{entry.tool}]:construct-needs-factory:{owner} — {owner}(...) needs {', '.join(needed)}, which "
+                "nothing gives it here: the agent builds them before its session starts. Write `factory` as those "
+                "steps, ending in `return {owner}(...)`: what the entrypoint does to build them, without the room, "
+                "the media or the session (open the session with its tools service, build its state and client). "
+                "`await` is allowed. It runs once per episode; return the agent and the session's userdata as a pair "
+                "when the tools read `ctx.userdata`."
+            )
         name = entry.callable.rsplit(".", 1)[-1]
         if not name.isidentifier():
             continue
@@ -67,11 +108,13 @@ def tool_evidence_problems(contract: AgentContract, source: Path) -> list[str]:
             for node in ast.walk(tree)
             if isinstance(node, ast.alias)
         )
-        commented = any(
-            re.search(r"\b(?:async\s+)?def\s+" + re.escape(name) + r"\s*\(", line)
-            for line in comments
-        )
-        if commented and name not in bindings:
+        written = re.compile(r"\b(?:async\s+)?def\s+" + re.escape(name) + r"\s*\(")
+        # A comment is in the text as written, so only a file with the line is tokenized.
+        if name in bindings or not written.search(text):
+            continue
+        if path not in commented:
+            commented[path] = _comments(text, tokens)
+        if commented[path] is not None and any(written.search(line) for line in commented[path]):
             problems.append(
                 f"tool[{entry.tool}]:commented-only-entrypoint:{entry.module}.{entry.callable} — "
                 "the named callable exists only in comments, not executable Python. Remove "
@@ -79,6 +122,67 @@ def tool_evidence_problems(contract: AgentContract, source: Path) -> list[str]:
                 "custom tools must use tools=[]; do not invent a tool or backing data."
             )
     return problems
+
+
+def _unbuilt_arguments(tree: ast.Module, entry: ToolEntry) -> list[str]:
+    """The required parameters of a construct entry's class's own `__init__` that nothing fills when its factory is
+    empty or calls it bare: past `self` and the session's userdata (named so, or typed as a `RunContext[...]` of the
+    class's tools declares it), which the kit fills as LiveKit's session holds it."""
+    owner = entry.callable.split(".")[0]
+    if entry.factory.strip() not in ("", f"{owner}()"):
+        return []
+    found = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner), None)
+    init = next(
+        (
+            node
+            for node in (found.body if found is not None else ())
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "__init__"
+        ),
+        None,
+    )
+    if init is None:
+        return []
+    userdata = {
+        _named(node.slice)
+        for node in ast.walk(found)
+        if isinstance(node, ast.Subscript) and _named(node.value).endswith("RunContext")
+    }
+    arguments = init.args
+    positional = [*arguments.posonlyargs, *arguments.args]
+    required = positional[1 : len(positional) - len(arguments.defaults)] + [
+        one for one, default in zip(arguments.kwonlyargs, arguments.kw_defaults) if default is None
+    ]
+    return [one.arg for one in required if one.arg != "userdata" and _named(one.annotation) not in userdata]
+
+
+def _named(node: ast.expr | None) -> str:
+    """A name as an annotation writes it: `Userdata`, `"Userdata"`, `mod.Userdata`."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value.rsplit(".", 1)[-1]
+    return ""
+
+
+def _comments(text: str, tokens: TokenBudget) -> list[str] | None:
+    """The file's comments, or None past the total, which leaves the check unproven."""
+    if not tokens.spend(text):
+        return None
+    try:
+        found = tokens.tokens(text)
+    except (SyntaxError, tokenize.TokenError):
+        return None
+    if found is None:
+        return None
+    return [token.string for token in found if token.type == tokenize.COMMENT]
+
+
+# What a line search reads as a definition in a file that doesn't parse: a ``def`` at any depth,
+# and an explicit ``name="..."``.
+_DEFINED_CALLABLE = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)", re.MULTILINE)
+_EXPLICIT_NAME = re.compile(r"""\bname\s*=\s*(['"])([^'"\\\n]+)\1""")
 
 
 def defined_tool_names(source: Path) -> set[str]:
@@ -89,9 +193,17 @@ def defined_tool_names(source: Path) -> set[str]:
         parts = path.relative_to(root).parts[:-1]
         if any(part.startswith(".") or part in _NOT_AGENT_CODE for part in parts):
             continue
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, SyntaxError, ValueError):
+        text = read_module(path, _LARGEST_TOOL_MODULE)
+        if text is None:
+            continue
+        tree = parsed_or_syntax_error(text)
+        if isinstance(tree, SyntaxError):
+            # A file the kit's own Python can't parse still defines its tools: a line search
+            # finds them, and a name too many only keeps a tool from being rejected.
+            names.update(_DEFINED_CALLABLE.findall(text))
+            names.update(match.group(2) for match in _EXPLICIT_NAME.finditer(text))
+            continue
+        if tree is None:
             continue
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -104,3 +216,38 @@ def defined_tool_names(source: Path) -> set[str]:
             ):
                 names.add(node.value.value)
     return names
+
+
+def module_defines_top_level_function(source: Path, module: str, name: str) -> bool:
+    """Whether the dotted ``module``, found the way the run imports it (the source root, then its
+    ``src/``), defines ``name`` as a module-level ``def`` or ``async def``.
+
+    Only a module-level function is bound by its bare name, which is what the in-run tool watcher wraps;
+    a method, a nested function or a name that appears only in a string or comment is not.
+    """
+    parts = module.split(".")
+    if (
+        not module
+        or not all(part.isidentifier() for part in parts)
+        or not name.isidentifier()
+    ):
+        return False
+    root = source.resolve()
+    relative = Path(*parts)
+    for base in (root, root / "src"):
+        for candidate in (
+            base / relative.with_suffix(".py"),
+            base / relative / "__init__.py",
+        ):
+            if not _file_in(candidate, root):
+                continue
+            text = read_module(candidate, _LARGEST_TOOL_MODULE)
+            tree = parsed(text) if text is not None else None
+            if tree is None:
+                return False
+            return any(
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == name
+                for node in tree.body
+            )
+    return False

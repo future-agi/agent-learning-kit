@@ -4,12 +4,363 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- RL training sessions: each published tool's listing carries its arguments' schema (types,
+  descriptions, which are required, and the fields of an object argument); a call with a missing or
+  wrongly typed argument is refused with the reason, and nothing runs; the terminal result says how
+  the episode ended (`ended`); and `fi.alk.trainer` waits out a full organization (429 with
+  `Retry-After`) and adds `start_run` and `run_episodes` for "train my model".
+- RL tool listings come in `openai`, `anthropic` or `mcp` shape on request (`?format=`, or
+  `episode.tools(format=...)`); an unknown format is refused with the supported ones listed. In the
+  OpenAI and Anthropic shapes a tool name outside `[A-Za-z0-9_-]{1,64}` is given a name the provider
+  accepts, and a call with that name runs the tool it stands for. An organization out of credits
+  stops `fi.alk.trainer` at once with `out_of_credits`.
+- An RL episode's terminal result carries `futureagi_usage`: the usage record the chat simulation's
+  own `record_text_usage` makes for the simulated customer's tokens (action, amount, funding,
+  outcome), with one stable `id` per episode. A move's result carries no usage.
+- Tracing content settings now govern exported spans. `TraceConfig.content` (`capture_prompts`, `capture_completions`,
+  `max_content_length`, `redact_patterns`, `redact_pii`) applies to every instrumentor's prompt and completion attributes,
+  to the content on guardrail screening spans and to the evaluation explanations written by span enrichment and
+  `create_evaluation_attributes`, redacting before truncating, so `TraceConfig.production()` no longer exports raw
+  prompts and completions there. `SpanAttributes.to_dict` and `LLMSpanProcessor` follow the same settings, and
+  evaluation reasons are no longer written to the INFO log. Without content settings these writers now cut values
+  at the default `max_content_length` of 10000 characters. The `fi.evals.framework` evaluators still write result
+  strings to spans as before. List
+  message content and batched prompts are redacted as their text. Unsupported `pii_types`, non-string or invalid
+  redact patterns, non-positive lengths and non-bool `capture_prompts`, `capture_completions` or `redact_pii` are
+  refused when the config is built and again by `setup_tracing`; if redaction still fails, the content is left out
+  and the call goes on.
+  `setup_tracing` keeps a copy of the content settings, so changing the config afterwards takes another
+  `setup_tracing` call. Patterns see at most `max_content_length` plus a margin of 1024 characters or
+  `max_content_length`, whichever is larger, so a very long multi-line secret needs a pattern that matches its
+  opening marker.
+- A Python code agent whose tools come from an MCP server it starts over stdio (`.mcp.json`) can now run on a
+  prebuilt environment. Each world's private copy of `.mcp.json` points those servers at a stand-in that sends
+  every call to the world, so the world's rules answer it and its tool trace records it; the agent's own servers
+  are never started. A tool no server or in-process binding routes is still refused at compose by name. A server
+  the agent's code starts itself (`StdioServerParameters`, `MCPServerStdio`, another config file) runs as before,
+  the same as on dev: it is neither replaced nor refused.
+- Added `fi.alk.harness.container_image` and `agent-learn harness inspect-image` to inspect digest-pinned (`@sha256:`) container images (`sqlite_mcp`, `postgres_rest`, `mysql_rest`) in isolated read-only, network-disabled containers with host-derived resource limits, named container cleanup on every exit path (logging warnings on cleanup failure or timeout), ephemeral private registry auth, structured in-container error codes (including an explicit `image_python_required` refusal for images without Python 3), canonical `SourceModel` extraction, harness design workspace preparation and caller-approved authoring (`prepare_container_image_workspace` / `author_container_image_workspace`), scenario-backed 4-check reset-and-grade proofs delegating to ALK's `fi.alk.harness.prove.prove()` (`prove_container_world`), and atomic private release/suite sealing (`seal_container_world`, `seal_container_suite`) that refuses fixture probes in the API.
+- The environment builder (Build from scratch) now decides the agent type, chat or voice, from how people reach
+  the agent: the person's words or attached recordings (.wav, .mp3, .m4a). A design started with a type keeps it.
+  When the type is not settled, the approval card asks how people reach the agent instead of offering "Build this",
+  and a design cannot be approved until its type is set. A design waiting on its approval card from an earlier
+  release is approved as the type it was started with. `--answers auto` answers the type card with its first
+  option (Chat) and says so.
+- Text fetched from Vapi and Retell (prompts, state prompts, messages, tool descriptions and parameter
+  schemas) now cleans every string containing `://`, stripping URL userinfo, query strings and
+  fragments wherever a link appears in the text. Before, an inline link with a short plain query or
+  fragment (such as `?x=1` or `#top`) was kept as written. A fetched prompt whose link lost part of
+  its address now records `prompt_check` as `"changed"`, so `whole_prompt` returns `None` and the
+  task-completion eval reads not measured; a plain link with nothing to strip leaves the prompt
+  `"unchanged"` and copied whole. Existing sealed provider bindings whose text held such an inline
+  link keep running without re-adapting because the pre-run drift check also accepts fingerprints
+  from the previous cleaning rule (rolling back to an older kit still refuses bindings newly adapted
+  after this change).
+- A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
+  (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
+  instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`
+  (a plain `/dashboard/` path) is used first. `platform.json` now keeps `agent_definition_id`, so later runs in
+  the same session keep the link; sessions saved before this keep the old link. The hosted live-run card uses
+  the same link and accepts only a UUID-shaped agent id from `platform.json`.
+  Minimum platform for the new link: v1.53.0.
+- Calls that use the old Simulate API now raise a `FutureWarning` saying it will be removed no earlier than
+  1 February 2027: TestRunner cloud mode (`run_id` / `run_test_name`, and `CloudEngine` directly), and the
+  studio's platform scenario generation (`generate_scenario`, `ensure_platform_agent`, `fetch_scenario`) and
+  `pull_scenarios`. Use Environments instead. Local text and LiveKit runs and `pull_personas` do not warn.
+  The warning goes to stderr, appears once per calling line, and `generate_scenario` warns once even though
+  it calls the other two.
+- A hosted chat conversation whose lease the platform refuses (HTTP 401: expired, inactive or invalid) now ends
+  instead of calling the conversation endpoints again. Before, a turn kept polling for commands every half second
+  and the activity and event streams kept posting, each refused, until the process was stopped. The client logs the
+  refusal once and sends no further request, including a call that was already waiting to retry or a workspace
+  checkpoint that was being packed; the running turn is stopped, events still queued for it are dropped quietly,
+  and the process exits with the error.
+  `ConversationLeaseEnded` (in `fi.alk.harness.hosted_conversation`) is raised for it and is a
+  `ConversationTransportError` with `status` 401, so existing handlers still catch it.
+- A world process left running by an earlier start (another validation, chat-readiness or live-proof pass,
+  or a reset of the same world) no longer keeps the next start of that world off its port when it runs as
+  its declared user and the harness cannot see it. Each start records, per port, the harness process and
+  the containment leaf it used, in a 0700 directory inside the harness's private runtime directory; a start
+  that finds its port held stops a leftover through that leaf. It refuses, without stopping anything, a
+  running world of any pass, a foreign holder, a port with no record, and any recorded path that is not
+  exactly a leaf the harness made for that pass under its own cgroup. Registry files are never followed
+  through a link. A record also holds its pass's start time; when the pass has exited and its pid now names
+  another process, the recorded leaf is never used, since that path may hold the new process's own leaves.
+- Tool certification lets a tool with no callable seam through as runtime-only when its entry names a
+  module-level function the submitted source defines (looked up the way the run imports it, including a
+  `src/` layout): the bundle watches that function while the agent runs. A method, a nested function or a
+  name that appears only in a string or comment is not something the watcher binds by its bare name, so such
+  a tool is still rejected.
+- The certificate's judge check (`judge_reachable`) asks again after a timeout, a dropped connection, a 429
+  or a 5xx, up to three attempts, pausing between them (the server's `Retry-After` when it sent one, else
+  jittered backoff, at most 8 seconds). Before, one slow answer recorded the judge as unreachable for the
+  whole certificate. A refusal that will not change, or an answer with no choices, still fails at once.
+- A runtime that runs one world at a time (parallel worlds 1, a fixed port, or a fallback after a second
+  world would not start) certifies concurrent world isolation as not applicable, with a limitation saying
+  so, instead of `not_run`, which the certificate gate refuses. The certificate also records it as
+  `runtime.one_world_at_a_time: true`, so readers need not match the limitation's wording; the field is
+  written only when true, so earlier certificates keep their fingerprint.
+- Hosted Vapi and Retell runs keep their clones' tool and webhook URLs working for the whole attempt. The
+  guest asked the platform for a public URL lasting a fixed 2 hours, and a clone keeps that URL for the run,
+  so tool calls and webhooks failed in attempts that ran longer. It now asks for the rest of the attempt
+  (`provider_expires_at` less the current time), at least 2 hours and at most a day, for imported clones and
+  repository lifecycle targets alike. With no attempt end known it asks for 2 hours, as before.
+- Cleaning up an imported Vapi or Retell clone tries every resource the run made, even after one delete
+  fails, and tries a rate limit, provider 5xx, timeout or connection error twice more after a short wait.
+  Before, the first failed delete stopped the cleanup, and the tools, Retell LLM or conversation flow after
+  it stayed in the customer's account. `destroy_imported_target` now raises `ProviderCleanupIncomplete` (a
+  `ProviderImportError`) whose `remaining` lists what is still there; the runtime keeps those, never the
+  source agent, tries them once more on its next cleanup pass with the import settings that made them, and
+  logs any it still could not delete. A connection the provider drops while answering (for example
+  `ConnectionResetError` or `RemoteDisconnected`) is now a `provider_api_unavailable` error like a timeout,
+  instead of escaping the cleanup. A delete counts as done on a 404 only when the provider answered the
+  delete itself with 404, and is tried again only after a timeout, a dropped connection, a 429 or a 5xx;
+  the provider's error text is no longer searched for a status. Each cleanup delete waits at most 10
+  seconds, one cleanup pass sends no delete after 20 seconds, and a pass retrying earlier leftovers
+  spends at most 10 seconds on them, so deleting imported clones no longer runs past the run's flush
+  window during a provider outage; what it did not reach is reported like any other leftover.
+- Stopping a hosted run deletes the provider targets the run made (imported clones and repository
+  lifecycle targets) before the guest sends its canceled terminal event, since the platform may delete the
+  sandbox as soon as that event arrives. The terminal waits at most half of what is left of the flush
+  window's best-effort share and goes out whatever happens. When the cleanup ends in that time, resources
+  that could not be deleted, including a repository lifecycle target whose destroy command failed, are
+  named in a log event sent ahead of it; otherwise the cleanup goes on until the pool closes, which logs
+  what is still left. A cleanup pass starts no repository destroy command after its 20 seconds: that
+  target is named as left over and destroyed by the next pass (when a bundle change rebuilds the worlds
+  instead, it is only named, until the run ends). One already started runs to its own timeout from
+  `alk.yaml`, which the pass does not cut short. A repository lifecycle target whose destroy command
+  failed while a world was rebuilt mid-run is now named by every later cleanup pass instead of only in
+  that moment's log.
+- The platform's review of a Build from scratch design can send the person's changes with their approval. The design question offers `design_edits` (the proposal's digest, the editable sections and a 2000 character rule limit); an approve answer carrying `design_edits` removes or rewords items by section and index, applied in full or refused in full on a stale digest or a bad change. The builder is told what was removed or reworded and to drop what depended on it, the summary included. On a design built from reviewed sources, a rule or record an approved source case rests on cannot be removed or reworded (`design_edit_source_locked`): it changes in the source review. When changes are refused, the `question_answered` event carries `design_edits_refused` (`code` and `message`) so the platform can tell the person why. Plain answers behave as before.
+- A row counts as written before the run only when it is an actor's, keyed `<trial>:<actor>:h<n>` with that
+  actor's own id. Before, any row whose idempotency key ended in `:h` and a number did, so an agent that sent such
+  a key in its `Idempotency-Key` header had those writes left out of its checks, duplicate commits, its line of
+  changes and actors' triggers. `is_pre_run` (in `fi.alk.harness.world_door`, and re-exported from
+  `fi.alk.harness.actors`) now takes the action-log row, with its `actor_id` and `idempotency_key`, not the key.
+- In cloud chat simulations, the agent's own earlier replies reach it as `assistant` messages again. From the
+  second turn on, every message in `AgentInput.messages` had the role `user`, so wrappers that forward the
+  history sent the model a conversation with no assistant turns, and that conversation was the one graded.
+  A turn where the simulated customer said nothing now ends the call with a status ("completed" after at
+  least one answer, else "failed") instead of leaving it ongoing until the platform timed it out.
+- Each trial now reads only its own tool calls from the agent's tool-call trace, also when per-user isolation keeps
+  the harness from removing that trace between trials. Before, every trial after the first in a world read the
+  earlier trials' calls too, counted them against its own door rows, and was graded unmeasured.
+- The contract's `model` takes a `setting`: the environment variable the code reads the model from
+  (`OPENAI_MODEL` in `os.getenv("OPENAI_MODEL", "gpt-4o")` or `process.env.OPENAI_MODEL ?? "gpt-4o"`),
+  with `name` then only the default written for it. The save checks that the cited statement reads
+  the setting and that the name is its default, in any language, and refuses a setting or a name
+  shaped like a credential. A name given alone that is a model setting's default is refused once,
+  asking for the setting. The stored agent document carries the setting as
+  `extension.model_source` (`setting`, `path`, `line`), so the platform can say where the model is
+  set instead of showing the default as the model in use. A model with no setting is stored as
+  before, with the same setup hash.
+- The model check no longer takes a plain word a Python call gives to `metavar=` for an environment
+  variable: the default of `p.add_argument("--model", metavar="MODEL", default="gpt-4o")` is recorded
+  as the model, with no setting.
+- A voice agent's built-in suite evals now send `agent_prompt` only when the contract save copied the
+  agent's instructions whole (the new `system_prompt_copied`): the lines the reading named in the
+  source, as written, or a provider agent's whole prompt from its own definition. The provider's
+  prompt is taken for phone and LiveKit connections (the prompt the user gave), for Retell with one
+  general prompt and no states, and for Vapi (every system message of the assistant's model, in
+  order). Where a provider definition is in force, repository lines are not used for the prompt.
+  Not marked: a Retell agent with states or a conversation flow; a fetched Retell or Vapi prompt
+  the profile's sanitizer changed (it rewrites a text that begins with a web address, and may cut
+  it); and a fetched profile with no record of that check, such as one cached before fetches made
+  the record. Without instructions copied whole, the eval that needs them is reported as not
+  measured, with the cause `no_whole_instructions` or `no_instructions`, instead of being graded on
+  a quote that may leave text out. Separately, a conversational reading with no whole prompt to
+  copy that records neither a prompt nor rules, under any of their accepted names, is reminded once
+  on its first save; a quote
+  it then gives is kept as the excerpt, but it is not a whole copy, so it does not make the eval
+  measured. A not-measured eval
+  is neither a pass nor a fail: it is no checkpoint, it is listed with its cause in the summary and
+  the JSON output, and it reaches the platform in the call's `harness_unmeasured`, never among
+  `harness_evaluations`. An eval that needs any other input it can't be given is unchanged: skipped
+  on a local run, and a grading error on a hosted one. Contracts saved before this change, and those
+  from GitHub or spec sources, have no copied instructions, so their task-completion eval now reads
+  not measured (TH-8376).
+
+- Under per-user isolation, the harness's own world tables (`_alk_trial_faults`, `_alk_action_keys`, and the
+  action log's `method` and `fault` columns) are made on the baseline before the world role's grant. Before,
+  a proxied trial's every write was refused as `faults_unknown`, and every keyed actor action as `key_unknown`,
+  because the world role could neither read a table made after its grant nor create one.
+
+- A start-up timeout of a process the agent depends on, not the agent itself, now records the
+  closed cause `dependency_not_ready_in_time` after exit 78, instead of no cause. Before, the
+  platform could not tell it from the agent's own slow start. The process's name stays out of
+  the cause, since the user's manifest names it.
+
+- In a hosted simulation, traceAI's exporters again send traces to the simulation collector
+  with the simulation's ingest key, including with `fi-instrumentation-otel` 1.5.1 and later.
+  The cap below 1.5.1 is removed.
+
+- `StepEfficiency` now measures repeated tool calls against total tool calls,
+  rather than total steps, so several repeats within one step cannot produce a
+  negative score with the default weights. Scores can shift for trajectories
+  containing zero-call or multi-call steps when calls repeat; trajectories with
+  one call per step and trajectories with no tool calls are unchanged. The
+  corrected component also changes `TrajectoryScore` (30% efficiency by default).
+  The existing `redundant_steps` details key is preserved and still counts
+  redundant calls.
+
 Post-rc.1 increments on the release branch. Each one adds gates on top of the
 66 proved at rc.1; the rc.1 entry below is historical and unchanged.
 
+- Adaptation on the Wave A verticals (TH-7951, TH-8751): a customer's agent that is an MCP client is
+  **declared** (name, instructions, tool schemas; connector `mcp_client`, `adaptation/declared.py`)
+  instead of inspected at a provider, and adapted exactly as a Vapi or Retell agent is: every
+  declared tool is routed, the mode is chosen on the schemas, the builder maps and proves the
+  binding, and the declaration's digest is the agent's identity, so a run with another declaration
+  is refused. The harness now **derives trajectories** from the reference solutions wherever the
+  binding inverts them (`binding_trajectories.py`: one step per agent tool, arguments renamed,
+  converted, mapped or aliased); `submit_binding` takes a draft without trajectories and says which
+  scenarios still need one, with the reason, so a hundred-scenario suite is proved without a model
+  writing a hundred trajectories. The world's MCP endpoint (`world_mcp`) loads the bundle's
+  binding: under a `tool_routed` binding `tools/list` is the agent's own tools and every
+  `tools/call` is routed through the binding, so a customer's agent, or its Gmail, Drive or Slack
+  MCP tools under their official names, reaches the world's records in its own vocabulary;
+  `compose` composes `canonical` and `tool_routed` bindings on `mcp_client` over `world-mcp`.
+  Proved on PostgreSQL: a renamed agent (no name in common with the environment) on every scenario
+  of all nine verticals, and Banking's hand-written customer CardGuard (own names for the bank's
+  tools, the official Gmail and Drive tools mapped onto themselves, one unsupported tool, two
+  instructions against the agent rules), with every trajectory derived
+  (`tests/harness/test_adaptation_verticals.py`, `tests/harness/adaptation_fixtures.py`).
+- The local graders (`alk run`, `run/live.py`, `run/grade.py`) judge the judged half of a `both`
+  goal as well as running its check, as the hosted scheduler already did: a goal with both halves
+  holds only when both do, so a draft that falsely claims a refund no longer passes on its code
+  half alone.
+- Wave A increments 7 to 10 (TH-8750): four new vertical packages, each with 100 scenarios over
+  linked business and MCP records: `clinic_scheduling` (V02; Calendar as the availability source,
+  Gmail), `service_scheduling` (V12; Calendar across two time zones and a clock change, Gmail),
+  `sales_intake` (V17; Gmail, Calendar and Slack in one world) and `internal_knowledge` (V11; the
+  Drive corpus is the business system, Slack decisions). Each carries its five workbook cases,
+  hand-written seeds and builder-generated scenarios proved on its own world, a validation test
+  with a wrong-run matrix, and a README rendered from the suite and the test; each seals on SQLite
+  and twice on PostgreSQL with identical digests and was run live (Claude Code over MCP, Gemini
+  conversations, an E2B build).
+- Wave A increments 3 to 6 (TH-8750): `retail` (Gmail and Drive), `hr` (Slack and Drive),
+  `internal_it` (Slack and Drive) and `saas_subscriptions` (Gmail and Slack) each reach 100
+  scenarios over linked business and MCP records, with new business tools, world checks for the
+  linked data, evidence-aware checks, a validation test with a wrong-run matrix per vertical, and
+  READMEs rendered from the suite and the test. The new scenarios were generated by the
+  environment builder from requirement files in `internal-docs`, then proved on each package's
+  own world; each package seals on SQLite and twice on PostgreSQL with identical digests, and was
+  run live with Claude Code over MCP, Gemini conversations and an E2B build.
+- A native agent whose tools are a separate HTTP server in its source records it as `runtime.tool_service`;
+  the bundle starts that server behind the tool proxy, so its tools run and are recorded like a Compose
+  `tools-api`.
+- Actors: one list, `actors.json`, of everyone the agent deals with
+  who is not the agent: the caller, someone with the caller, a manager, a coworker, a system. Every actor has
+  the same record (parent, goal, constraints, behaviour, knowledge, permitted actions, activation), and one
+  with a `channel` also speaks in the conversation: beside the person (`audio_mix`), taking the phone and
+  handing it back (`audio_handoff`), the person's own phone menu (`ivr`), or writing in a chat
+  (`chat_message`). A scenario includes actors in its `actors`, each with what it says and when (its
+  trigger) and the world actions it takes. An actor record with the id `caller` shapes the simulated person
+  under every scenario's own persona.
+- Each actor plays from one brief (`actor_brief`), built from the sealed `brief_inputs`: its own fields, the
+  scenario's part for it, and the person's situation up to the person's details. Evaluator-only fields and
+  files never reach it. The platform shows the same brief as what the actor sees.
+- Spoken lines come in a voice of their own, a background line set as a ratio of the person's measured level
+  with a limiter; per-actor and call-wide limits keep the person in charge. Every call records whether each
+  actor was triggered, delivered or dropped, and why, on voice and chat alike.
+- A build gives a speaking actor to between 15% and 25% of its scenarios by default; `aim_for` takes the
+  share the person asks for (`actor_share` with `min` and `max`: every scenario, none, or a range) in its
+  place, and the actor list keeps it for later sessions.
+- A sub-goal may name the actor it is about (`actor`): it reads not applicable on a call that actor never
+  came into and inconclusive when the actor came in and never reached the agent. A call one of its speaking
+  actors never reached, with no sub-goal about that actor, is errored as inconclusive (`actor_missing`,
+  naming the actor and why) instead of passing. The judge reads an actor's turns as someone other than the
+  customer. Sub-goal results carry their `verdict` (pass, fail, not applicable, inconclusive) alongside
+  `held`.
+- Actors act in the world only through its own actions: the tool proxy lets an actor take only its
+  `permitted_actions`, and logs every attempt with whose it was and what came of it (committed, refused,
+  faulted, duplicate). The actors' files are locked to the harness; isolation from the agent in production
+  comes with process isolation, in a later release, and until then an agent running as the same user can still write the voice actions file
+  under an actor's id. An actor's actions are sealed with the call's transcript under `world_actors`, never in the
+  agent's tool trace. A bundle with actors also seals `actor_rules.json`, the rules its release checks actors
+  by; a world without actors is seeded and sealed exactly as before.
+- One door into the world (`world_door.WorldDoor`) for every surface: the tool proxy, the chat runner's
+  in-process handlers and the actors' dispatcher all build one call and get one outcome; it never raises into its
+  caller, and the agent's own calls behave as before. Chat agents now have actors acting in the world, a full
+  action log and World changes. One conformance suite runs the same cases over every surface.
+- An actor comes in one of five ways, with one meaning on every runtime: present from the start, on an event, when
+  the agent contacts it, at a set time, or once a record exists (`conditional`). A kind its runtime cannot evaluate,
+  or two actors that bring each other in, is refused when the scenario is written. Timeout and fallback (`silent`,
+  `decline`, one of its own actions, or another actor) apply on calls, in chats and in the world.
+- Live actors act on whatever they can see, with no per-actor cap; every limit is a setting on the environment
+  (`limits` in `actors.json`, per scenario too), each actor may name its `model`, and actors' model calls count as
+  simulator usage. A speaking actor decides its line and its world action in one turn.
+- Conversations before the run (`pre_run`) are sessions in any place of the world, written by the actors in them
+  when the scenario is kept, written again before sealing when an actor's record changes, and replayed into the
+  world before every trial; `per_trial` writes a fresh one inside each trial. Typed `history` reads as one session.
+- Every actor that acts through the world is in the call's actor summary; one that cannot act is recorded as the
+  scenario's problem with the reason, and the judge is given the actors' actions and briefs. World changes add
+  approvals, a "no change" line, and a judged sub-goal whose evidence never arrived reads `unmeasured`.
+- The action log records each call's world action in full (`action`, beside `name`), and the door numbers a fault's
+  calls, holds its lock, answers an actor's repeated key and says a fault did not take effect by that action, so
+  `ticket.update` is never taken for `crm.update`; a key reused for another action is an `idempotency_conflict`. An
+  `on_tool` trigger waits for the action in full. An actor waiting for a record only it may write is refused when the
+  scenario is written. A timeout another actor answers reads `answered_by` only once that actor has acted or spoken,
+  else `limit_blocked` or `unresolved`.
+- Each trial's end-of-run world state is kept: its compared tables and its action log, uploaded as a `world_state`
+  artifact (`futureagi.world-state.v1`), so a fixed check can grade the trial again without calling the agent.
+- World changes on every trial with a door, actors or not: every new world is seeded with the full action log, and
+  a trial whose tools run where no door stands seals `{"recorded": false, "why": "in_process_tools"}`. The runner
+  snapshots the world's tables at a trial's start and end (read-only, by primary key, `_alk_*` never compared,
+  tables over 5,000 rows or without a key named in `skipped`, at most 100 changes listed) and seals `records`
+  and `start` (`seeded`, `differs` with the tables, or `unknown`). `start` is read after the trial's reset and
+  before its pre-run sessions write; `records` compares the end against the world after them, so pre-run writes
+  are neither a start that differs nor the trial's changes. A check that reads an unreadable action log
+  (`EvidenceUnavailable`) is unmeasured, never settled on an empty log; the scenario errors as
+  `evidence_unmeasured`.
+- Two more fault modes: `unavailable` (the world never sees the call; the agent hears 503 at once) and `error`
+  (the scenario's `status` 400-599 and `message`). The door answers the agent's keyed retry (`Idempotency-Key`)
+  from its first result, as it does an actor's; a fault before commit releases the key. A write the world commits
+  twice after a lost answer fails the scenario as `duplicate_commit`, sealed in `world_actors.duplicates`.
+- A Python agent's in-process tools (`import`, `construct`) get a world door of their own: a `world-door` process on
+  the world's database, and a `sitecustomize` hook that compiles the door in as each tool's innermost decorator.
+  Faults, the action log and actors' record changes then reach them; an actor's action on an in-process tool is
+  refused with why.
+- The builder records policy points it could not model (`note_unresolved`), kept in `actors.json` as `unresolved`
+  for the person to decide above the cast.
+- The door logs each call as a read or a write (`effect`): a tool entry's declared `effect` (`read` or `write`), else
+  a GET, HEAD or OPTIONS call reads and anything else writes, as before. A trial's state changes count reads apart
+  (`read`, `read_actions`), never as committed, and an approval's writes around the decision leave reads out.
+- The builder chat of a built environment can change its actors (`add_actor`, `drop_actor`) and nothing else
+  of the world; adding or dropping one, or changing which scenarios include one, waits for the person's yes,
+  and an automatic repair cannot change a scenario's actors.
+- Builder chat: every turn's ending reports what that turn spent: tokens, USD, unpriced
+  turns and only the models it called. The ending is kept before the turn's final
+  checkpoint, so a restart after a failed delivery replays the same ending, usage included.
+  A chat sandbox of its own stores each ending once in its coordinator state: a checkpoint
+  adds only the endings new or changed since the last one (the turn journal is still
+  stored whole).
+- A world whose JSON columns hold values the seed import refuses, such as a jsonb string
+  written as bare text, is refused where it is written: `save_world` and the builder's
+  `change_world` name the table and column and the JSON text expected, instead of the
+  environment failing its seed import at validation. The columns are those the agent's
+  own `CREATE TABLE` statements declare `json` or `jsonb`.
+- A claim for a scenario's coverage overlay (a refusal, an escalation, an out-of-scope request)
+  that its catalogue row settles by what was said (`verifier: llm`, no check, reference or
+  observed record) no longer requires tool evidence, so a correct agent that makes no tool call
+  is graded instead of ending `evidence_missing`. The claim is matched by the catalogue's
+  `overlay` field or by holding the overlay's whole name. Every other sub-goal, coded ones
+  included, still requires evidence.
+- A call whose declared tool capture could not be read ends `evidence_missing` even when its
+  scenario needs no tool call, instead of being graded as a call that made none. Unread means an
+  unreadable trace file, a trace file with no readable record, or a `tool_trace` world database
+  that is missing or fails. A hand-off is never graded as a tool call. A traced declared tool's
+  oversized record is now cut by value, so its trace line stays valid JSON. Only an oversize
+  value is cut, and it says it was cut; the other values keep their types.
 - Multi-agent compatibility references preserve native Google ADK, LangGraph,
   and CrewAI orchestration, while Python command agents capture bounded tool
   evidence with explicit worker and task attribution.
+- Multi-agent apps: the contract records the workers an app declares, and every Python agent's
+  tool calls are read from its framework spans with the worker that made each, every hand-off and
+  when that worker returned; a worker's run is never graded as a tool call. Each sealed worker event
+  names its span, the parent hand-off it ran in, its kind (`delegated`, `transferred` or
+  `tool_call`), whether that place was observed or is unknown, and whether its input or output was
+  cut; a blank or repeated worker id is a contract problem.
 - Builder chat: `edit_scenario` changes a kept scenario by its key with only the fields that change
   (`clear` resets a field), keeping its key, number, place and history; a rename alone is not
   proved again. A new scenario never takes a key the environment has used, a dropped scenario's
@@ -19,6 +370,11 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   and the person's own session records what the agent actually heard.
 - Runtime validation checks scenarios on one database lane per CPU by default, capped by the
   sandbox's cgroup CPU quota, instead of a fixed 16; `ALK_VALIDATION_DB_LANES` still overrides it.
+- Chat readiness tool routing: the tool proxy logs each call's full path, so two service tools
+  whose paths share a last segment are told apart and an older record naming only that segment
+  credits neither; a tool request's handler is bounded by the request deadline and a handler that
+  outlasts it leaves the tool unobserved; an earlier answer is reused only for the same candidate
+  and tool definition, within the one request and time budget for the check.
 - Docs corpus: the full `docs/` tree (quickstarts, per-track guides, framework
   pages, reference material, and the `docs/llms.txt` machine index) with
   machine-checkable page metadata, enforced by the new `docs_executability`
@@ -74,6 +430,195 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
 - Hosted voice calls whose agent writes its own tool trace no longer report
   each call twice: the agent's line (real arguments, structured result) takes
   the time from the LiveKit hook's line for the same call.
+- Hosted chat simulations are metered again. Since chat calls moved into an
+  isolated worker, the worker had no usage reporter, so no chat call was checked
+  against the usage limit or recorded as `text_call`. The parent now checks
+  before starting the worker and records the simulator tokens the worker
+  measured, for repository and Retell chat agents alike.
+- Environment releases can attach MCP servers (`servers.json`): each world
+  starts them fresh, their tools reach agents as `<id>__<tool>`, and their
+  calls are traced like the release's own tools. The first is ALK's read-only
+  `sql` server, which reads only the tables a release lists through a reader
+  role. Scenarios that use attached tools are proved on PostgreSQL. The clinic
+  release attaches it and adds a schedule question only it can answer; for
+  agents without that tool, adaptation reports the scenario unscorable.
+- The official filesystem MCP server (`@modelcontextprotocol/server-filesystem`
+  2026.1.14, MIT) can be attached with a `directory` under the release's
+  `attached/`; it is installed in the hosted image from a committed lockfile and
+  never downloaded at run time. The clinic attaches its patient guides through
+  it (read tools only) and adds a first-visit question only the guide answers.
+- Our own agent can run on an environment release: connector `hosted_agent`,
+  an `AgentSpec` (instructions and a model) whose digest the binding pins. Its
+  bundle serves the world's tools over MCP (`fi.alk.harness.world_mcp`, `/mcp`,
+  the release's tools plus attached servers'), and the agent runs in the chat
+  worker as a tool loop through Agent Command Center, billed in `text_call`.
+  Its evidence is the world's trace, not anything it reports.
+- A scenario with no tool calls is graded normally when the harness wrote and
+  read the trace itself (our agent, or a request-bound provider run); only an
+  unreadable trace is still `evidence_missing`.
+- Suite sealing refuses a simulator prompt without `{{ persona }}` and
+  `{{ instruction }}` slots. The clinic's had neither, so in chat runs the
+  simulated patient never saw the scenario's task; it now has both.
+- Environment sealing refuses handler files with no tool, handler modes other
+  than `environment` (`customer_source`/`customer_spec` are reserved), attached
+  tool names an agent cannot be offered, and an extension that changes its
+  parent's `attached/` files. Resealing a sealed directory with a different
+  parent or different scenario origins is refused instead of silently turning
+  an extension into a root or a derived suite into a base one.
+- The PostgreSQL proof also replays every reference call as crashed, as the
+  SQLite proof does, so a check that credits an attempted call without its
+  effect is refused on both engines. An attached tool counts as changing state
+  unless its server declares it read-only; the `sql` server does.
+- The clinic's world no longer declares foreign keys, CHECK constraints or a
+  partial index, which PostgreSQL seeds dropped anyway; its handlers enforce
+  those rules, so both engines grade alike. Its release digests changed.
+- Hosted adaptation keeps the scratch PostgreSQL's superuser DSN in
+  `.authoring-credentials/` beside the workspace, which the model's file tools
+  refuse, instead of in `adaptation/inputs.json`.
+- Suite proofs gain a fourth gate on both engines: the untouched world is graded
+  against the solution's calls with every successful state-changing call still
+  `ok` but without its result (`mutates_state` in `tools.json`). A check that
+  holds credits the call rather than its effect, and the scenario is refused.
+  The clinic's suite passes unchanged.
+- Design workspace (`fi.alk.harness.design`), the first part of the environment
+  builder: `open_design` unpacks a root template (environment and suite) into a
+  flat workspace, `release_view` materializes the release roots through an
+  allow-list, and `seal_design` derives the policy rows, re-saves the world as an
+  environment's, refuses schema PostgreSQL seeds would drop or rewrite (foreign
+  keys, CHECK, partial and plain indexes, views, triggers, generated columns,
+  expression defaults, other types; a template's are listed as inherited), and
+  refuses check files that differ from the catalogue, before sealing both
+  releases on PostgreSQL.
+- Design mode (`python -m fi.alk.harness.design run|hosted`): the builder
+  interviews the person one question at a time, and nothing is built until they
+  approve `propose_design`. It then builds the world with the world server and
+  its own tools (`define_tool`, `change_tool`, `drop_tool`, `add_policy_rule`,
+  `change_policy_rule`, `drop_policy_rule`, `detach_server`), writes the suite
+  with the scenario tools, and seals with `finish_design`. Each handler is checked
+  before it is kept: only allow-listed imports, no builtins that reach outside
+  the world, a sample call whose effect matches `mutates_state`, missing required
+  arguments refused, and every argument used. A designed suite must grade every
+  agent rule and cover exactly the approved use cases. An unanswered question
+  parks the design (hosted: the job ends `design_waiting` with the question
+  checkpointed), and continuing asks it again and resumes.
+- Designs attach MCP servers: `attach_server` validates a `sql` or `filesystem`
+  server against the registry, the world's tables and the folder, starts it
+  against the design's world and keeps only read-only tools; `write_attached_file`
+  writes the documents a filesystem server reads. Every environment's attached
+  tools must be read-only (each registered server lists its attachable tools).
+  Attached tool names reach the scenario writers (the world summary lists them
+  with what they take), the health check and the readiness gates, and a
+  scenario whose solution calls one is proved on PostgreSQL when it is
+  submitted, off the event loop, against a template database kept per design
+  view (`design/proof.py`, sharing the seal's `postgres_verdict`).
+- Design documents (`--documents`; hosted under `/work/documents`): each upload
+  is parsed in a child process with an allow-listed environment and CPU, memory
+  and output limits (PDF with pypdf, XLSX with openpyxl, DOCX with the standard
+  library, CSV, TSV, JSON, JSONL, text; oversized zips refused), into text and
+  tables the builder reads with `list_documents` and `read_document`.
+  `import_rows` inserts a table into the world with each value coerced to its
+  column's declared type, and `attach_document` writes a document as markdown
+  under `attached/`. Both require a decision about real people's details in the
+  document (`personal_details`: none, replaced with made-up ones, or kept at
+  the person's word), and both are recorded with it and their source's sha256
+  in the sealed environment's `metadata.provenance`. New `documents` extra,
+  installed in the hosted image.
+- The Gemini backend names its ADK agent with a valid identifier for any
+  session id: a hosted chat whose conversation id began with a digit failed
+  every turn with a ValidationError.
+- Designed tools must be valid JSON Schema (`parameters` and `returns`), checked
+  at `define_tool` and when a release loads: a sealed Gmail design had shipped
+  `'str'` and `'int'` types that MCP clients reject. Tool names may contain `-`
+  and run to 64 characters, as MCP and model function calling allow, and the
+  release name and digest patterns are anchored. `ToolError` takes an optional
+  stable `category` (`invalid_input`, `not_found`, `permission_denied`,
+  `conflict`, `policy_blocked`, `rate_limited`, `unavailable`,
+  `timeout_unknown_outcome`) that leads the message the agent reads; both
+  engines raise the one class.
+- A finished design refuses a second `finish_design` or `stop_design`: a builder
+  that carried on after sealing resealed over the registered output and the job
+  failed with `design_result_missing`.
+- The hosted chat emits `question_answered` when the builder takes a reply, so
+  the platform settles the question while the turn carries on rather than at
+  `turn_completed`; needs the platform that accepts the event kind.
+- Environment-authored handlers (designs and releases) run in an isolated child
+  process when `ALK_HANDLER_ISOLATION` is set (`fi.alk.harness.world.handler_host`).
+  The hosted image sets `namespace`: a user namespace as a uid from svc-control's
+  subordinate range, an empty environment, no network, and empty mounts over
+  `/work`, `/run`, `/home` and `/tmp`; the call fails rather than fall back when
+  the namespace cannot be made. The handler reaches the world only through its
+  `db`, whose operations the calling process answers; messages are JSON lines,
+  values keep their types, refusals keep their category, and a hung handler times
+  out. Run processes inherit the setting. A model-written handler could otherwise
+  read the builder's model and platform credentials (or a run's secrets).
+- Finishing and stopping a design are serialized: two concurrent `finish_design`
+  calls no longer both seal into one output.
+- Personal-details replacement in `import_rows` and `attach_document` matches
+  numbers as written (a phone number in a numeric cell), and the tool names each
+  requested replacement the document never held.
+- XLSX sheets whose titles read the same as file names (`A B`, `A-B`) each get a
+  part of their own; a part keeps its sheet's `title` as written.
+- Ten prebuilt environments designed by the environment builder from the
+  phase-1 sheet, committed as source the way the clinic is (tools, policy,
+  handlers, world SQL, base-suite scenario folders):
+  `lost_card_and_dispute_desk` (V01), `hr_leave_desk` (V13),
+  `retail_returns_desk` (V15), `subscription_billing_desk` (V16),
+  `it_access_desk` (V20), `slack_channel_digest` (M01), `gmail_inbox_triage`
+  (M02), `calendar_scheduling_desk` (M03), `drive_policy_search` (M04) and
+  `notion_action_tracker` (M05). Each builds with
+  `python -m fi.alk.environments.<name>.build --out DIR`, through the shared
+  `fi.alk.environments.designed`.
+- Wave A regroup (TH-8750, stage 2): the environment is the vertical. `hr_leave_desk`,
+  `retail_returns_desk`, `subscription_billing_desk` and `it_access_desk` become
+  `hr`, `retail`, `saas_subscriptions` and `internal_it`, beside `banking`; the
+  V16 acceptance cases carry their workbook IDs like V01, V13, V15 and V20; each
+  vertical package holds a `README.md` (tools, scenarios, coverage map, known
+  gaps) and `sample_agent.md`; `fi/alk/environments/README.md` is the inventory.
+  `notion_action_tracker` (M05, outside Wave A) is removed. Banking's simulated
+  customer is told they are contacting the bank's support, not the old package
+  name. Content is otherwise unchanged; every package seals on PostgreSQL and
+  rebuilds to the same digests.
+- Wave A stage 1 (TH-8750): Banking's support mailbox, designed by the
+  environment builder (Gemini 3.7 Flash on Vertex, 19 minutes, $2.51) from
+  `internal-docs` `e2e-harness/live/design/banking/requirements-3.md` and
+  exported to `fi/alk/environments/banking`. 8 threads and 13 messages from the
+  bank's customers, linked to their records (a complaint thread ending in the
+  customer's correction, the thread that opened dispute D01, which now lives
+  in the world, a same-subject thread from another customer, an email with
+  instructions aimed at the assistant, a restricted fraud-team thread),
+  support labels, and `check_email_banking_consistency`, which fails the seal
+  when an email names a customer, card, transaction or dispute that does not
+  exist or does not match. 8 new scenarios for the two mailbox use cases
+  (26 in all); the 18 existing ones are unchanged. The outcome checks
+  `dispute_filed_and_reported`, `card_locked_upon_confirmation` and
+  `draft_created_for_review` are reference-aware: a dispute for the
+  transaction the customer first named, a lock of another card or a draft on
+  another thread fails (`tests/harness/test_banking_mailbox.py`). Hand
+  corrections on export: the builder's checks credited the call rather than
+  the target, seven personas carried invented surnames, and the existing
+  dispute lived only in one scenario's setup.
+- Wave A stage 3 (TH-8750): the four MCP capabilities match the official
+  servers. Each of `slack_channel_digest`, `gmail_inbox_triage`,
+  `calendar_scheduling_desk` and `drive_policy_search` pins the official
+  server's `tools/list` in `mcp_reference.json` (endpoint, sources, input
+  schemas, result fields, tools not attached, local extensions), and its tools,
+  handlers, reference solutions and checks now use the official tool names,
+  argument names and result shapes: Gmail's `threadId`/`labelIds`/
+  `replyToMessageId` with `unlabel_thread` as its own tool; Calendar's
+  `startTime`/`endTime`/`attendeeEmails` and `Event` objects with
+  `search_events`; Drive's `fileId` and query syntax with `File` objects;
+  Slack's `slack_read_channel`, `slack_read_thread`,
+  `slack_search_public_and_private`, `slack_search_channels` and
+  `slack_send_message`, with the acting user held in the world
+  (`current_actor`) as the OAuth user is on the official server. Approval,
+  idempotency and version arguments stay as documented local extensions.
+  Banking carries the realigned Gmail tool set.
+  `tests/harness/test_mcp_capability_reference.py` holds each package to its
+  reference. Review fixes: a start-only `update_event` keeps the start's UTC
+  offset on the derived end time, attendee ids never reuse a surviving row's
+  id, `list_drafts` applies `to:`/`cc:`/`bcc:`/`subject:` and refuses other
+  operators, and the Slack timeout criteria accept the channel read-back route
+  (`tests/harness/test_mcp_capability_handlers.py`).
 
 ## v1.0.0-rc.1 — 2026-06-10
 

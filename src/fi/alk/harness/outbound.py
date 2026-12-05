@@ -70,6 +70,7 @@ from pydantic import (
 )
 from fi.simulate.results.futureagi import MAX_TARGET_LATENCY_TURNS
 
+from ..providers.agent import _log_redacted, _redact_text
 from .job import FailureDomain, HarnessStage
 
 logger = logging.getLogger(__name__)
@@ -103,10 +104,8 @@ ARTIFACT_CHUNKED_UPLOAD_THRESHOLD_BYTES = 64 * 1024 * 1024
 FLUSH_WINDOW_SECONDS = 120
 
 
-# =================================================================================================
-# Canonicalization -- the byte-exact serialization every digest in the contract is built from.
-# =================================================================================================
-
+# ==========================================================================================# Canonicalization -- the byte-exact serialization every digest in the contract is built from.
+# ==========================================================================================
 
 class OutboundError(RuntimeError):
     """Generic typed failure for this module's canonicalization/digest layer -- same `code`/
@@ -260,8 +259,10 @@ UtcMillisDatetime = Annotated[datetime, AfterValidator(_require_utc_millis)]
 # way a bearer token appears in git/registry output) -- a bare userinfo token is masked outright
 # rather than left verbatim on the theory that "a username alone is not a secret," which is false
 # for a token.
+# The scheme is held to 64 characters: unbounded, every start in a long run of letters and digits
+# with no "://" would scan to its end, so the time grows with the square of the run's length.
 _USERINFO_PATTERN = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.\-]*://)([^\s:/?#@]*)(:[^\s/?#]*)?@"
+    r"([a-zA-Z][a-zA-Z0-9+.\-]{0,63}://)([^\s:/?#@]*)(:[^\s/?#]*)?@"
 )
 
 
@@ -274,37 +275,159 @@ def _mask_userinfo(match: re.Match[str]) -> str:
 _SHORTEST_REDACTABLE_SECRET = 8
 
 
-def redact_outbound_text(value: str, extra_secret_values: tuple[str, ...] = ()) -> str:
-    """Scrubs a single free-text field before it can leave the sandbox on any of the three
-    channels (outbound-channels.md v1.3 "Redaction (enforced before emit)"; hosted-execution-
-    seams.md v1.11 §3 "any outbound projection ... redacts userinfo"). Two things, applied in
-    order:
+# Narrow high-confidence secret patterns for structured benchmark_artifacts.
+# Intentionally preserves URL query strings and benign tool-argument prose so
+# deterministic server-side replay on Platform is never corrupted by over-redaction.
+_BENCHMARK_ARTIFACT_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (
+        re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+)[^\s\"',;]+"),
+        r"\1***",
+    ),
+    (
+        re.compile(r"\b(Bearer\s+)[A-Za-z0-9._\-]{16,}\b"),
+        r"\1***",
+    ),
+    (
+        re.compile(
+            r"\b(?:sk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_\-]{16,}|"
+            r"gh[pousr]_[A-Za-z0-9]{20,}|"
+            r"AKIA[0-9A-Z]{16}|"
+            r"AIza[0-9A-Za-z\-_]{20,})\b"
+        ),
+        "***",
+    ),
+)
 
-    1. URL userinfo (`_USERINFO_PATTERN`/`_mask_userinfo`, above) -- a password is masked and the
-       username kept (matching the contract's own `postgresql://harness:***@...` example); a bare
-       token/username-only userinfo (no `:`) is masked outright, since that shape is how a bearer
-       token appears, not a username.
-    2. `extra_secret_values` -- exact-substring replacement for a caller-supplied list of secret
-       values. Always `()` today: the adapter (P10) is what will know the job's declared secrets
-       and pass them in -- this parameter exists now so `build_event_record`/`build_result_receipt`
-       never need to change shape when that wiring lands.
 
-    NOT a general secret-content scanner -- the contract's "same secret-content scan as the
-    artifact sealer" is a separate, sealer-side obligation. This is the narrow subset this module
-    can enforce on every string field it controls without false-positiving on ordinary diagnostic
-    text.
+def _redact_benchmark_artifact_text(
+    value: str,
+    extra_secret_values: tuple[str, ...] = (),
+) -> str:
+    """Scrub ONLY declared secrets and high-confidence credentials inside ``benchmark_artifacts``.
+
+    Preserves URL query parameters and ordinary benchmark tool arguments/outputs so
+    Platform deterministic replay remains exact.
     """
-    redacted = _USERINFO_PATTERN.sub(_mask_userinfo, value)
+    redacted = value
     for secret in extra_secret_values:
         if len(secret) >= _SHORTEST_REDACTABLE_SECRET:
             redacted = redacted.replace(secret, "***")
+    for pattern, repl in _BENCHMARK_ARTIFACT_SECRET_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    redacted = _USERINFO_PATTERN.sub(_mask_userinfo, redacted)
     return redacted
 
 
-# =================================================================================================
-# Capabilities -- `/run/futureagi/capabilities.json`, "Authentication" section.
-# =================================================================================================
+def _redact_benchmark_artifacts(
+    value: Any,
+    extra_secret_values: tuple[str, ...] = (),
+) -> Any:
+    if isinstance(value, str):
+        return _redact_benchmark_artifact_text(value, extra_secret_values)
+    if isinstance(value, dict):
+        return {
+            k: _redact_benchmark_artifacts(v, extra_secret_values)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _redact_benchmark_artifacts(item, extra_secret_values) for item in value
+        ]
+    if isinstance(value, tuple):
+        return [
+            _redact_benchmark_artifacts(item, extra_secret_values) for item in value
+        ]
+    return value
 
+
+def redact_outbound_text(
+    value: str,
+    extra_secret_values: tuple[str, ...] = (),
+    *,
+    hits: list[str] | None = None,
+) -> str:
+    """Scrubs a single free-text field before it can leave the sandbox on any of the three
+    channels (outbound-channels.md v1.3 "Redaction (enforced before emit)"; hosted-execution-
+    seams.md v1.11 §3 "any outbound projection ... redacts userinfo"). Three things, applied in
+    order (TH-9500):
+
+    1. `extra_secret_values` -- exact-substring replacement for a caller-supplied list of secret
+       values. First, so a declared secret is matched whole before the cleaner below can mask
+       part of it and leave the rest unmatched. Always `()` today: the adapter (P10) is what will
+       know the job's declared secrets and pass them in -- this parameter exists now so
+       `build_event_record`/`build_result_receipt` never need to change shape when that wiring
+       lands.
+    2. The kit's one cleaner, `providers.agent._redact_text`, all three of its steps: a URL loses
+       its userinfo, query and fragment, and keys, key blocks and named values are masked by
+       their shape. It logs nothing itself; one line names what it removed, on the cleaner's
+       own logger (not one of the loggers `MaskSecrets` filters, so the filter never re-enters),
+       and only when it changed the text.
+    3. URL userinfo (`_USERINFO_PATTERN`/`_mask_userinfo`, above), for whatever step 2 left: a
+       password is masked and the username kept; a bare token/username-only userinfo (no `:`)
+       is masked outright, since that shape is how a bearer token appears, not a username.
+
+    Step 2 removes a URL's userinfo outright, so `https://user:pw@host` now comes out as
+    `https://host`, not `https://user:***@host`.
+
+    With `hits`, the kinds masked are added to it and nothing is logged: a caller cleaning many
+    strings of one artifact logs once (`artifact_masking`).
+    """
+    redacted = value
+    for secret in extra_secret_values:
+        if len(secret) >= _SHORTEST_REDACTABLE_SECRET:
+            redacted = redacted.replace(secret, "***")
+    if hits is not None and redacted != value:
+        hits.append("declared value")
+    refused: list[str] = []
+    found: list[str] = []
+    cleaned = _redact_text(redacted, refused, found)
+    if (refused or found) and cleaned != redacted:
+        if hits is None:
+            _log_redacted(refused, found)
+        else:
+            hits.extend(found or ["url"])
+    return _USERINFO_PATTERN.sub(_mask_userinfo, cleaned)
+
+
+# Text the platform's database cannot store: U+0000, and a surrogate, which is not UTF-8 either.
+_UNSTORABLE_TEXT = re.compile("[\x00\ud800-\udfff]")
+
+
+def _storable(value: Any) -> Any:
+    """``value`` with each character the platform cannot store as U+FFFD, in every string at any
+    depth, keys included. One character for one, so no length limit is crossed."""
+    if isinstance(value, str):
+        return (
+            _UNSTORABLE_TEXT.sub("\ufffd", value)
+            if _UNSTORABLE_TEXT.search(value)
+            else value
+        )
+    if isinstance(value, dict):
+        return {_storable(key): _storable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_storable(item) for item in value]
+    return value
+
+
+def _masked(text: str, extra_secret_values: tuple[str, ...]) -> str:
+    """``text`` masked as it is and, where that finds something, as it reads without the
+    characters `_storable` replaces."""
+    masked = redact_outbound_text(text, extra_secret_values)
+    if not _UNSTORABLE_TEXT.search(masked):
+        return masked
+    plain = _UNSTORABLE_TEXT.sub("", masked)
+    plain_masked = redact_outbound_text(plain, extra_secret_values)
+    return masked if plain_masked == plain else plain_masked
+
+
+# ==========================================================================================# Capabilities -- `/run/futureagi/capabilities.json`, "Authentication" section.
+# ==========================================================================================
 
 class CapabilitiesError(RuntimeError):
     """A capability declaration is missing, malformed, or fails a shape rule.
@@ -581,10 +704,8 @@ def load_capabilities(
     return capabilities
 
 
-# =================================================================================================
-# Channel 1 -- Events. The closed `type` vocabulary and each type's payload shape.
-# =================================================================================================
-
+# ==========================================================================================# Channel 1 -- Events. The closed `type` vocabulary and each type's payload shape.
+# ==========================================================================================
 
 class DegradeReason(str, Enum):
     # C4 v1.3 §2 (FROZEN) -- the `parallelism_degraded` reason vocabulary, closed at EXACTLY
@@ -619,6 +740,7 @@ class OutboundEventType(str, Enum):
     WORLD_UNHEALTHY = "world_unhealthy"
     SCENARIO_STARTED = "scenario_started"
     SCENARIO_RETRIED = "scenario_retried"
+    CALL_CONNECTED = "call_connected"
     LOG = "log"
     TERMINAL = "terminal"
 
@@ -681,6 +803,15 @@ class ScenarioStartedPayload(BaseModel):
     scenario_key: str = Field(min_length=1)
     world_index: int = Field(ge=0)
     scenario_attempt: Literal[1, 2]
+
+
+class CallConnectedPayload(BaseModel):
+    """The provider's id for a call the moment it is placed, so a stop can check that call."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scenario_key: str = Field(min_length=1, max_length=255, pattern=r"\S")
+    provider_call_id: str = Field(min_length=1, max_length=255, pattern=r"\S")
 
 
 class ScenarioRetriedPayload(BaseModel):
@@ -753,6 +884,16 @@ class TerminalFailure(BaseModel):
     message: str
 
 
+class TerminalEventFailure(TerminalFailure):
+    """The terminal *event's* failure: ``TerminalFailure``, plus ``retryable`` and ``details`` when
+    the failure names them. This only checks the payload: the wire body is the dict the
+    entrypoint's ``_fail`` builds, which leaves out a key it wasn't given, so every failure that
+    never carried them is byte-for-byte what it was."""
+
+    retryable: bool | None = None
+    details: dict[str, Any] | None = None
+
+
 class ScenarioCounts(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -760,6 +901,9 @@ class ScenarioCounts(BaseModel):
     failed: int = Field(ge=0)
     errored: int = Field(ge=0)
     skipped: int = Field(ge=0)
+    completed: int | None = Field(default=None, ge=0)
+    pending_grade: int | None = Field(default=None, ge=0)
+    pending_grading: int | None = Field(default=None, ge=0)
 
 
 class TerminalPayload(BaseModel):
@@ -767,8 +911,13 @@ class TerminalPayload(BaseModel):
 
     stage: HarnessStage
     reason: TerminalReason | None
-    failure: TerminalFailure | None
+    failure: TerminalEventFailure | None
     scenario_counts: ScenarioCounts
+    # Campaign provenance echo: when the submitted job's `metadata` carries a
+    # `certification` block (production certification campaigns), the terminal
+    # event returns it verbatim so the platform can bind the terminal attempt
+    # to the campaign/case that ordered it. Optional — absent on ordinary runs.
+    certification: dict[str, JsonValue] | None = None
 
     @model_validator(mode="after")
     def _terminal_stage(self) -> "TerminalPayload":
@@ -785,6 +934,7 @@ _PAYLOAD_MODELS: dict[OutboundEventType, type[BaseModel]] = {
     OutboundEventType.WORLD_UNHEALTHY: WorldUnhealthyPayload,
     OutboundEventType.SCENARIO_STARTED: ScenarioStartedPayload,
     OutboundEventType.SCENARIO_RETRIED: ScenarioRetriedPayload,
+    OutboundEventType.CALL_CONNECTED: CallConnectedPayload,
     OutboundEventType.LOG: LogPayload,
     OutboundEventType.TERMINAL: TerminalPayload,
 }
@@ -890,38 +1040,39 @@ def build_event_record(
     contract's `code` vocabularies are closed in prose, but nothing enforces that here), and
     `baseline_ref` is likewise a free `str` that plausibly carries an OCI/registry reference in the
     same `https://<token>@registry/...` shape `redact_outbound_text` already scrubs.
+
+    Every string of the payload then has the characters the platform cannot store replaced
+    (`_storable`). The platform refuses a whole batch for one of them, and a refused batch is
+    never dropped, so one such event would hold back every event after it.
     """
     payload = dict(payload)
     if type is OutboundEventType.LOG:
         level, message = payload.get("level"), payload.get("message")
         if isinstance(message, str):
-            message = redact_outbound_text(message, extra_secret_values)
+            message = _storable(_masked(message, extra_secret_values))
             if isinstance(level, str):
                 message = truncate_log_message(level, message)
             payload["message"] = message
     elif type is OutboundEventType.WORLD_UNHEALTHY:
         cause = payload.get("cause")
         if isinstance(cause, str):
-            payload["cause"] = redact_outbound_text(cause, extra_secret_values)
+            payload["cause"] = _masked(cause, extra_secret_values)
     elif type is OutboundEventType.BASELINE_FROZEN:
         baseline_ref = payload.get("baseline_ref")
         if isinstance(baseline_ref, str):
-            payload["baseline_ref"] = redact_outbound_text(
-                baseline_ref, extra_secret_values
-            )
+            payload["baseline_ref"] = _masked(baseline_ref, extra_secret_values)
     elif type is OutboundEventType.TERMINAL:
         failure = payload.get("failure")
         if isinstance(failure, dict):
             redacted_failure = dict(failure)
             if isinstance(failure.get("code"), str):
-                redacted_failure["code"] = redact_outbound_text(
-                    failure["code"], extra_secret_values
-                )
+                redacted_failure["code"] = _masked(failure["code"], extra_secret_values)
             if isinstance(failure.get("message"), str):
-                redacted_failure["message"] = redact_outbound_text(
+                redacted_failure["message"] = _masked(
                     failure["message"], extra_secret_values
                 )
             payload["failure"] = redacted_failure
+    payload = _storable(payload)
     digest = event_payload_digest(payload)
     draft = HostedEventDraft(
         event_id=event_id,
@@ -937,10 +1088,8 @@ def build_event_record(
     return draft.model_dump(mode="json")
 
 
-# =================================================================================================
-# Spool -- durable on-disk queue + monotonic sequence allocator.
-# =================================================================================================
-
+# ==========================================================================================# Spool -- durable on-disk queue + monotonic sequence allocator.
+# ==========================================================================================
 
 @dataclass(frozen=True)
 class SpooledRecord:
@@ -1678,10 +1827,8 @@ if hasattr(os, "register_at_fork"):  # POSIX-only, like fcntl (N30)
     )
 
 
-# =================================================================================================
-# Transport -- the HTTP boundary every channel client speaks through, and its production impl.
-# =================================================================================================
-
+# ==========================================================================================# Transport -- the HTTP boundary every channel client speaks through, and its production impl.
+# ==========================================================================================
 
 @dataclass(frozen=True)
 class TransportResponse:
@@ -1785,11 +1932,9 @@ def _parse_retry_after(headers: Mapping[str, str] | None) -> float | None:
     return parsed if parsed >= 0 else None
 
 
-# =================================================================================================
-# Error map -- the contract's closed status-code vocabulary ("Error responses" / "Failure semantics
+# ==========================================================================================# Error map -- the contract's closed status-code vocabulary ("Error responses" / "Failure semantics
 # summary"), and the shared retry engine every channel client drives it through.
-# =================================================================================================
-
+# ==========================================================================================
 
 class ChannelOutcome(str, Enum):
     """Every way one outbound HTTP attempt can resolve, per the contract's failure table. Not a
@@ -2159,11 +2304,9 @@ def _perform_with_retry(
         sleep(delay)
 
 
-# =================================================================================================
-# Channel 1 -- Events client. Batches spooled events, advances the watermark only on confirmed
+# ==========================================================================================# Channel 1 -- Events client. Batches spooled events, advances the watermark only on confirmed
 # delivery.
-# =================================================================================================
-
+# ==========================================================================================
 
 @dataclass(frozen=True)
 class EventsFlushResult:
@@ -2443,16 +2586,17 @@ class EventsClient:
         )
 
 
-# =================================================================================================
-# Channel 2 -- Result receipts. Typed `ResultReceiptDraft` + delivery.
-# =================================================================================================
-
+# ==========================================================================================# Channel 2 -- Result receipts. Typed `ResultReceiptDraft` + delivery.
+# ==========================================================================================
 
 class ScenarioStatus(str, Enum):
     PASSED = "passed"
     FAILED = "failed"
     ERRORED = "errored"
     SKIPPED = "skipped"
+    COMPLETED = "completed"
+    PENDING_GRADE = "pending_grade"
+    PENDING_GRADING = "pending_grading"
 
 
 class SubGoalResult(BaseModel):
@@ -2462,6 +2606,13 @@ class SubGoalResult(BaseModel):
     held: bool | None
     reason: str | None
     judged: bool
+    verdict: (
+        Literal["pass", "fail", "not_applicable", "inconclusive", "unmeasured"] | None
+    ) = None
+    # What the sub-goal was decided from: `world_state`, `transcript`, `recording`, `tool_calls`.
+    evidence: list[str] | None = None
+    # Whose result: `worker:<id>`, or absent for the task.
+    subject: str | None = None
 
 
 class MetricEvaluation(BaseModel):
@@ -2537,6 +2688,15 @@ class CallSummary(BaseModel):
     # `latency`), never the simulator's.
     target_metrics: dict[str, Any] | None = None
     skill_usage: SkillUsage | None = None
+    # Writes the world applied twice after the agent's answer was lost; sent only when there were some.
+    duplicate_commits: int = Field(default=0, ge=0)
+    # RL path B: the agent's model calls the trainer's relay forwarded in this episode; sent only on such a run.
+    policy_calls: int | None = Field(default=None, ge=0)
+    # RL path B: the rules the trainer's reward is computed by (`terminal_verdict.REWARD_DEFINITION`), so Platform
+    # can refuse to label a reward scored by rules it does not know.
+    reward_definition: str | None = None
+    # Sent only for an agent driven with text instead of speech; such a call has no speed figures.
+    mode: Literal["text_rehearsal"] | None = None
 
     @model_validator(mode="after")
     def _validate(self) -> "CallSummary":
@@ -2582,7 +2742,39 @@ def _unset_default_fields(model: BaseModel, prefix: str = "") -> list[str]:
     return names
 
 
-_LATER_CALL_FIELDS = frozenset({"stop_reason", "target_metrics"})
+_LATER_CALL_FIELDS = frozenset(
+    {
+        "stop_reason",
+        "target_metrics",
+        "skill_usage",
+        "duplicate_commits",
+        "policy_calls",
+        "reward_definition",
+        "mode",
+    }
+)
+
+
+def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") -> None:
+    """Drop fields added after the first receipt protocol that the caller did not send, so a receipt
+    without them is unchanged byte for byte."""
+    if draft.call is not None:
+        for name in _LATER_CALL_FIELDS - draft.call.model_fields_set:
+            body["call"].pop(name, None)
+    for goal, model in zip(body["sub_goals"], draft.sub_goals):
+        for name in ("verdict", "evidence", "subject"):
+            if name not in model.model_fields_set:
+                goal.pop(name, None)
+    if "reason" not in draft.model_fields_set:
+        body.pop("reason", None)
+    if "benchmark_artifacts" not in draft.model_fields_set:
+        body.pop("benchmark_artifacts", None)
+    if "benchmark_verdict" not in draft.model_fields_set:
+        body.pop("benchmark_verdict", None)
+    if draft.failure is not None:
+        for name in ("retryable", "details"):
+            if name not in draft.failure.model_fields_set:
+                body["failure"].pop(name, None)
 
 
 class ResultReceiptDraft(BaseModel):
@@ -2606,7 +2798,10 @@ class ResultReceiptDraft(BaseModel):
     sub_goals: list[SubGoalResult]
     evaluations: list[EvaluationResult]
     call: CallSummary | None
-    failure: TerminalFailure | None
+    failure: TerminalEventFailure | None
+    reason: str | None = None
+    benchmark_artifacts: dict[str, Any] | None = None
+    benchmark_verdict: dict[str, Any] | None = None
     digest: str
 
     @model_validator(mode="after")
@@ -2619,9 +2814,7 @@ class ResultReceiptDraft(BaseModel):
         # ``stop_reason`` and ``target_metrics`` were added after the initial receipt
         # protocol. Preserve byte-for-byte compatibility for callers that omit them,
         # while including each in both the digest and wire body whenever supplied.
-        if self.call is not None:
-            for name in _LATER_CALL_FIELDS - self.call.model_fields_set:
-                expected_body["call"].pop(name, None)
+        _without_unsent_fields(expected_body, self)
         expected = whole_object_digest(expected_body)
         if self.digest != expected:
             unset = _unset_default_fields(self)
@@ -2644,6 +2837,19 @@ class ResultReceiptDraft(BaseModel):
                 raise ValueError("skipped_receipt_shape_invalid")
         elif self.status is ScenarioStatus.ERRORED and self.failure is None:
             raise ValueError("errored_receipt_requires_failure")
+        elif (
+            self.status
+            in (
+                ScenarioStatus.PASSED,
+                ScenarioStatus.FAILED,
+                ScenarioStatus.COMPLETED,
+                ScenarioStatus.PENDING_GRADE,
+                ScenarioStatus.PENDING_GRADING,
+            )
+            and self.failure is not None
+        ):
+            # The platform refuses a graded/pending receipt that carries a failure; refused, the result would be lost.
+            raise ValueError("graded_receipt_must_not_include_failure")
         return self
 
 
@@ -2662,6 +2868,9 @@ def build_result_receipt(
     call: dict[str, Any] | None,
     failure: dict[str, Any] | None,
     extra_secret_values: tuple[str, ...] = (),
+    reason: str | None = None,
+    benchmark_artifacts: dict[str, Any] | None = None,
+    benchmark_verdict: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate one receipt's shape and compute its digest, returning a plain wire-ready dict.
     Mirrors `build_event_record`'s contract exactly: callers must pass already wire-typed values
@@ -2716,13 +2925,30 @@ def build_result_receipt(
         "evaluations": evaluations,
         "call": call,
         "failure": failure,
+        **({"reason": _redact(reason)} if reason is not None else {}),
+        **(
+            {
+                "benchmark_artifacts": _redact_benchmark_artifacts(
+                    benchmark_artifacts, extra_secret_values
+                )
+            }
+            if benchmark_artifacts is not None
+            else {}
+        ),
+        **(
+            {
+                "benchmark_verdict": _redact_benchmark_artifacts(
+                    benchmark_verdict, extra_secret_values
+                )
+            }
+            if benchmark_verdict is not None
+            else {}
+        ),
     }
     digest = whole_object_digest(core)
     draft = ResultReceiptDraft.model_validate({**core, "digest": digest})
     wire = draft.model_dump(mode="json")
-    if call is not None:
-        for name in _LATER_CALL_FIELDS - call.keys():
-            wire["call"].pop(name, None)
+    _without_unsent_fields(wire, draft)
     return wire
 
 
@@ -2825,10 +3051,8 @@ class ResultsClient:
         )
 
 
-# =================================================================================================
-# Channel 3 -- Artifacts. Content-addressed upload + `ArtifactManifestDraft` + delivery.
-# =================================================================================================
-
+# ==========================================================================================# Channel 3 -- Artifacts. Content-addressed upload + `ArtifactManifestDraft` + delivery.
+# ==========================================================================================
 
 class ArtifactKind(str, Enum):
     RECORDING_COMBINED = "recording_combined"
@@ -2837,6 +3061,8 @@ class ArtifactKind(str, Enum):
     RECORDING_ASSISTANT = "recording_assistant"
     TRANSCRIPT = "transcript"
     TOOL_TRACE = "tool_trace"
+    # The world's records at a trial's end, with its action log: kept so a fixed check can grade the trial again.
+    WORLD_STATE = "world_state"
     RESULT = "result"
     BUILD = "build"
     TRACE = "trace"
@@ -2849,6 +3075,7 @@ _RESERVED_ARTIFACT_KINDS = frozenset(
         ArtifactKind.BUILD,
         ArtifactKind.TRANSCRIPT,
         ArtifactKind.TOOL_TRACE,
+        ArtifactKind.WORLD_STATE,
         ArtifactKind.RESULT,
         # Complete manifests require build, result, and log. A recording-heavy run must not be
         # allowed to consume the budget and strand terminalization after all scenarios finish.
@@ -3290,10 +3517,12 @@ __all__ = [
     "ScenarioCounts",
     "ScenarioRetriedPayload",
     "ScenarioStartedPayload",
+    "CallConnectedPayload",
     "ScenarioStatus",
     "SpooledRecord",
     "StageChangedPayload",
     "SubGoalResult",
+    "TerminalEventFailure",
     "TerminalFailure",
     "TerminalPayload",
     "TerminalReason",

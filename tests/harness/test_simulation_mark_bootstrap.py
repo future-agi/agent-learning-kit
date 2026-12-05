@@ -762,10 +762,60 @@ def test_hook_module_imports_only_the_standard_library_and_uses_python_39_syntax
         "functools",
         "importlib.machinery",
         "importlib.util",
+        "importlib",
         "inspect",
         "os",
         "sys",
         "urllib.parse",
+        # Imported only inside a process that already uses OpenTelemetry, to give a span asked for
+        # before any provider was set one; never at the hook's own import.
+        "opentelemetry.sdk.trace",
+        "opentelemetry.sdk.trace.export",
+        "opentelemetry.exporter.otlp.proto.http.trace_exporter",
+        # Imported only inside a process that has just imported the OpenAI Agents SDK.
+        "agents.tracing",
+    }
+    top_level = {
+        node.names[0].name if isinstance(node, ast.Import) else node.module
+        for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+    }
+    assert not {
+        name
+        for name in top_level
+        if name and name.startswith(("opentelemetry", "agents"))
+    }
+
+
+def test_worker_event_module_imports_only_the_standard_library_and_uses_python_39_syntax() -> (
+    None
+):
+    """It sits beside the hook in the customer's interpreter, under the same constraints."""
+    tree = ast.parse(
+        (_HARNESS / "simulation_worker_events.py").read_text(encoding="utf-8"),
+        feature_version=(3, 9),
+    )
+    imported = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    } | {
+        node.module or ""
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.level == 0
+    }
+    assert not any(
+        isinstance(node, ast.ImportFrom) and node.level for node in ast.walk(tree)
+    )
+    assert imported == {
+        "__future__",
+        "collections",
+        "functools",
+        "json",
+        "os",
+        "threading",
+        "time",
     }
 
 
@@ -774,6 +824,7 @@ INGEST = {
     "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
     "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": f"{COLLECTOR}/v1/traces",
+    "FI_ALLOW_INSECURE_HTTP": "1",
 }
 CUSTOMER_KEYS = {"FI_API_KEY": "customer-key", "FI_SECRET_KEY": "customer-secret"}
 OUR_AUTH = {"x-api-key": "ingest-key", "x-secret-key": "ingest-secret"}
@@ -828,6 +879,92 @@ print(json.dumps({
         assert {key: reported[name].get(key) for key in OUR_AUTH} == OUR_AUTH, name
     assert reported["keys"] == ["customer-key", "customer-secret"]
     assert reported["traceai_grpc"]["x-api-key"] == "customer-key"
+
+
+TRACEAI = """
+from fi_instrumentation.otel import GRPCSpanExporter, HTTPSpanExporter
+
+def no_ingest(headers):
+    return not {"ingest-key", "ingest-secret"} & set(headers.values())
+
+def kept(headers, wanted):
+    return {name: headers.get(name) for name in wanted} == wanted
+"""
+
+
+def test_traceai_exporters_aimed_elsewhere_get_no_ingest_key(tmp_path: Path) -> None:
+    script = TRACEAI + """
+print(json.dumps({
+    "http": no_ingest(sent(HTTPSpanExporter(endpoint="http://elsewhere.test:4318/v1/traces"))),
+    "grpc": no_ingest(sent(GRPCSpanExporter(endpoint="elsewhere.test:4317", insecure=True))),
+    "http_env": no_ingest(sent(HTTPSpanExporter())),
+    "grpc_env": no_ingest(sent(GRPCSpanExporter(insecure=True))),
+}))
+"""
+    elsewhere = {"FI_BASE_URL": "http://elsewhere.test:4318", "FI_GRPC_URL": "elsewhere.test:4317"}
+    reported = _reported(_export_run(tmp_path, script, elsewhere))
+
+    assert reported == {"http": True, "grpc": True, "http_env": True, "grpc_env": True}
+
+
+def test_traceai_exporters_aimed_elsewhere_keep_the_callers_explicit_headers(
+    tmp_path: Path,
+) -> None:
+    # The hook must leave these exporters exactly as traceAI builds them without it, whatever
+    # that traceAI version does with an explicit credential.
+    script = TRACEAI + """
+theirs = {"x-api-key": "theirs", "x-secret-key": "theirs-secret", "x-team": "a"}
+print(json.dumps({
+    "http": sent(HTTPSpanExporter(endpoint="http://elsewhere.test:4318/v1/traces", headers=theirs)),
+    "grpc": sent(GRPCSpanExporter(endpoint="elsewhere.test:4317", insecure=True, headers=theirs)),
+}))
+"""
+    elsewhere = {"FI_BASE_URL": "http://elsewhere.test:4318", "FI_GRPC_URL": "elsewhere.test:4317"}
+    hooked = _reported(_export_run(tmp_path, script, elsewhere))
+    unhooked = _reported(
+        _run(
+            EXPORTER_HEADERS + script,
+            path=[],
+            cwd=tmp_path,
+            extra_env={**INGEST, **CUSTOMER_KEYS, **elsewhere},
+        )
+    )
+
+    assert hooked == unhooked
+    for name in ("http", "grpc"):
+        assert hooked[name]["x-team"] == "a", name
+        assert not {"ingest-key", "ingest-secret"} & set(hooked[name].values()), name
+
+
+def test_traceai_exporters_aimed_at_the_collector_send_only_the_ingest_key(
+    tmp_path: Path,
+) -> None:
+    script = TRACEAI + """
+ours = {"x-api-key": "ingest-key", "x-secret-key": "ingest-secret"}
+explicit = sent(HTTPSpanExporter(headers={"X-Api-Key": "c", "X-Team": "a"}))
+print(json.dumps({
+    "grpc": kept(sent(GRPCSpanExporter(endpoint="collector.test:4318", insecure=True)), ours),
+    "grpc_env": kept(sent(GRPCSpanExporter(insecure=True)), ours),
+    "http_explicit": kept(explicit, {**ours, "x-team": "a"}),
+}))
+"""
+    collector = {"FI_BASE_URL": COLLECTOR, "FI_GRPC_URL": "collector.test:4318"}
+    reported = _reported(_export_run(tmp_path, script, collector))
+
+    assert reported == {"grpc": True, "grpc_env": True, "http_explicit": True}
+
+
+def test_traceai_headers_that_cannot_be_read_send_the_ingest_key_and_log_the_failure(
+    tmp_path: Path,
+) -> None:
+    script = TRACEAI + """
+print(json.dumps(sent(HTTPSpanExporter(headers=42))))
+"""
+    result = _export_run(tmp_path, script, {"FI_BASE_URL": COLLECTOR})
+    reported = _reported(result)
+
+    assert {key: reported.get(key) for key in OUR_AUTH} == OUR_AUTH
+    assert FAILED in result.stderr
 
 
 def test_explicit_headers_in_code_keep_their_other_entries_and_lose_only_fi_auth(
