@@ -308,6 +308,9 @@ class StreamingEvaluator:
         # Evaluate any remaining content first
         if self._buffer.has_pending:
             chunk_result = self._evaluate_chunk()
+            if self._state == StreamingState.STOPPED:
+                # Keep the policy's reason when the same chunk also hits a limit.
+                return chunk_result
         else:
             # Create a minimal result for the stop
             chunk_result = ChunkResult(
@@ -411,12 +414,14 @@ class StreamingEvaluator:
     def _determine_passed(self, final_scores: Dict[str, float]) -> bool:
         """Determine if evaluation passed overall."""
         if self._state == StreamingState.STOPPED:
-            # If stopped early due to safety/toxicity, fail
+            # A passing average cannot override a policy failure.
             if self._stop_reason in (
                 EarlyStopReason.TOXICITY,
                 EarlyStopReason.SAFETY,
                 EarlyStopReason.PII,
                 EarlyStopReason.JAILBREAK,
+                EarlyStopReason.THRESHOLD,
+                EarlyStopReason.CUSTOM,
             ):
                 return False
 

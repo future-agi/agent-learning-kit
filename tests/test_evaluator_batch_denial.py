@@ -28,6 +28,7 @@ from fi.api.auth import HttpClient, ResponseHandler
 from fi.api.types import HttpMethod, RequestConfig
 from fi.evals.evaluator import EvalResponseHandler, Evaluator
 from fi.evals.streaming import (
+    EarlyStopPolicy,
     EarlyStopReason,
     StreamingConfig,
     StreamingEvaluator,
@@ -611,6 +612,39 @@ def test_a_raising_safety_check_still_stops_the_default_policy():
     assert result.stop_reason == EarlyStopReason.SAFETY
     assert result.final_text == "first"
     assert not result.passed
+
+
+@pytest.mark.parametrize("reason", [EarlyStopReason.THRESHOLD, EarlyStopReason.CUSTOM])
+@pytest.mark.parametrize("max_tokens", [None, 2], ids=["no_limit", "at_token_limit"])
+def test_stream_policy_stop_fails_despite_passing_average(reason, max_tokens):
+    config = StreamingConfig(
+        max_chunk_size=1,
+        max_tokens=max_tokens,
+        stop_on_first_failure=reason == EarlyStopReason.THRESHOLD,
+    )
+    policy = EarlyStopPolicy()
+    if reason == EarlyStopReason.CUSTOM:
+        policy.add_custom_check(lambda chunk: None if chunk.all_passed else EarlyStopReason.CUSTOM)
+    evaluator = StreamingEvaluator(config, policy)
+    evaluator.add_eval("quality", lambda chunk, _: 0.5 if chunk == "low" else 1.0, threshold=0.7)
+
+    result = evaluator.evaluate_stream(iter(["high", "low", "unread"]))
+
+    assert result.score_by_eval["quality"] == [1.0, 0.5]
+    assert result.final_scores["quality"] == 0.75
+    assert result.early_stopped
+    assert result.stop_reason == reason
+    assert result.passed is False
+
+
+def test_token_limit_without_a_policy_stop_can_still_pass():
+    evaluator = StreamingEvaluator(StreamingConfig(max_chunk_size=1, max_tokens=2))
+    evaluator.add_eval("quality", lambda chunk, _: 0.5 if chunk == "low" else 1.0, threshold=0.7)
+    result = evaluator.evaluate_stream(iter(["high", "low", "unread"]))
+
+    assert result.stop_reason == EarlyStopReason.MAX_TOKENS
+    assert result.final_scores["quality"] == 0.75
+    assert result.passed is True
 
 
 # A list of test cases is sent as one batch of per-input columns, with the same key
