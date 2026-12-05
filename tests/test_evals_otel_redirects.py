@@ -40,24 +40,26 @@ _ELSEWHERE = "elsewhere.test"
 _STATUSES = [301, 302, 303, 307, 308]
 
 
-def _redirecting_transport(monkeypatch, status, location=f"http://{_ELSEWHERE}/v1/traces"):
+def _redirecting_transport(
+    monkeypatch, status, location=f"http://{_ELSEWHERE}/v1/traces", content=b""
+):
     """Answer the collector with a redirect to location, and anything else 200.
 
-    At urllib3's connection pool, below every session and adapter, so a redirect a
-    session follows shows up as a second request. Returns the list of (host, headers)
-    each request carried.
+    Every answer carries content as its body. At urllib3's connection pool, below every
+    session and adapter, so a redirect a session follows shows up as a second request.
+    Returns the list of (host, headers) each request carried.
     """
     seen = []
 
     def urlopen(self, method, url, body=None, headers=None, **kwargs):
         seen.append((self.host, dict(headers or {})))
-        answer = {"Content-Length": "0"}
+        answer = {"Content-Length": str(len(content))}
         code = 200
         if self.host == _COLLECTOR:
             code = status
             answer["Location"] = location
         return urllib3.HTTPResponse(
-            body=io.BytesIO(b""),
+            body=io.BytesIO(content),
             headers=answer,
             status=code,
             preload_content=False,
@@ -790,19 +792,80 @@ _REGISTRY_LOCATIONS = {
 }
 
 
+# Every answer, the redirect and whatever it points at, is a valid registry body. So a
+# load that followed the redirect, or read the body of the redirect answer itself,
+# would succeed with this entry instead of failing.
+_REGISTRY_BODY = json.dumps(
+    {"result": [{"name": "toxicity", "config": {"required_keys": ["output"]}}]}
+).encode("utf-8")
+_REGISTRY_URL = f"http://{_COLLECTOR}/sdk/api/v1/get-evals/"
+
+
+def _load_registry():
+    return cloud_registry.load_registry(
+        f"http://{_COLLECTOR}", "fake-api-key", "fake-secret-key"
+    )
+
+
 @pytest.mark.parametrize("where", sorted(_REGISTRY_LOCATIONS))
 @pytest.mark.parametrize("status", _STATUSES)
 def test_the_cloud_eval_registry_does_not_follow_a_redirect(monkeypatch, status, where):
     monkeypatch.setattr(cloud_registry, "_CACHE", {})
-    seen = _redirecting_transport(monkeypatch, status, _REGISTRY_LOCATIONS[where])
-
-    loaded = cloud_registry.load_registry(
-        f"http://{_COLLECTOR}", "fake-api-key", "fake-secret-key"
+    seen = _redirecting_transport(
+        monkeypatch, status, _REGISTRY_LOCATIONS[where], _REGISTRY_BODY
     )
 
+    loaded = _load_registry()
+
+    hosts = [host for host, _ in seen]
     # One request, so not even a same-host Location was asked for.
-    assert [host for host, _ in seen] == [_COLLECTOR]
+    assert hosts == [_COLLECTOR]
+    assert _ELSEWHERE not in hosts
     # The load was tried, so the check above is not vacuous.
     assert {"x-api-key", "x-secret-key"} <= {name.lower() for name in seen[0][1]}
+    # The redirect answer carried a readable registry, and none of it was taken.
     assert loaded == {}
     assert cloud_registry._CACHE == {}
+
+
+def test_the_cloud_eval_registry_without_a_redirect_still_loads(monkeypatch):
+    monkeypatch.setattr(cloud_registry, "_CACHE", {})
+    seen = _redirecting_transport(
+        monkeypatch, 200, _REGISTRY_LOCATIONS["other-host"], _REGISTRY_BODY
+    )
+
+    loaded = _load_registry()
+
+    assert [host for host, _ in seen] == [_COLLECTOR]
+    assert list(loaded) == ["toxicity"]
+    assert cloud_registry._CACHE == {("http://" + _COLLECTOR, "fake-api-key"): loaded}
+
+
+@pytest.mark.parametrize("status", _STATUSES)
+def test_a_plain_request_to_the_registry_follows_the_same_redirect(monkeypatch, status):
+    seen = _redirecting_transport(
+        monkeypatch, status, _REGISTRY_LOCATIONS["other-host"], _REGISTRY_BODY
+    )
+
+    response = requests.get(_REGISTRY_URL, headers={"x-api-key": "fake-api-key"}, timeout=5)
+
+    # What the registry load refuses, a default request does: it reaches the target.
+    assert [host for host, _ in seen] == [_COLLECTOR, _ELSEWHERE]
+    assert response.json()["result"][0]["name"] == "toxicity"
+
+
+@pytest.mark.parametrize("status", _STATUSES)
+def test_a_redirect_answer_is_not_an_http_error_without_the_registry_status_check(
+    monkeypatch, status
+):
+    seen = _redirecting_transport(
+        monkeypatch, status, _REGISTRY_LOCATIONS["other-host"], _REGISTRY_BODY
+    )
+
+    response = requests.get(_REGISTRY_URL, timeout=5, allow_redirects=False)
+
+    # Turning redirects off alone leaves a readable answer that raise_for_status accepts,
+    # so only the registry's own status check can make the load fail.
+    assert [host for host, _ in seen] == [_COLLECTOR]
+    response.raise_for_status()
+    assert response.json()["result"][0]["name"] == "toxicity"
