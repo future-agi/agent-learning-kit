@@ -1181,6 +1181,37 @@ def test_agents_import_rules(
     assert result["name"] == expected
 
 
+@pytest.mark.parametrize(
+    ("local_path", "shadows"),
+    [
+        ("pkg/agents.py", False),
+        ("pkg/agents/__init__.py", False),
+        ("support_agents/__init__.py", False),
+        ("agents.py", True),
+        ("agents/__init__.py", True),
+    ],
+)
+def test_agents_shadow_requires_a_top_level_name(
+    tmp_path: Path, local_path: str, shadows: bool
+) -> None:
+    folder = tmp_path / "backend"
+    _write(
+        folder,
+        {
+            "main.py": OPENAI_AGENT,
+            "requirements.txt": "openai-agents\n",
+            "pkg/__init__.py": "",
+            local_path: "",
+        },
+    )
+
+    found = folder_findings(folder, repo_root=tmp_path)
+    assert (fd._AGENTS_AMBIGUOUS in found.blockers) is shadows
+    assert detect_framework(folder, repo_root=tmp_path) == (
+        UNKNOWN if shadows else _named("openai_agents")
+    )
+
+
 def test_agents_module_under_repo_root_is_ambiguous(tmp_path: Path) -> None:
     _write(tmp_path, {"agent/main.py": OPENAI_AGENT, "agents.py": PLAIN})
 
