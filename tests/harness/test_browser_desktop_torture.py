@@ -876,6 +876,7 @@ def test_r4_process_runtime_provider_reset_calls_reset_world_surface(
         browser_sessions={0: _FakeSurface("browser")},
         desktop_sessions={0: _FakeSurface("desktop")},
         egress_proxies={},
+        site_keys={},
         prober=None,
     )  # type: ignore[assignment]
     provider._world_handles = {0: {}}

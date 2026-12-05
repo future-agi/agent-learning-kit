@@ -284,7 +284,6 @@ class DesktopSession:
         self._wm_proc: subprocess.Popen[bytes] | None = None
         self._vnc_proc: subprocess.Popen[bytes] | None = None
         self._vnc_port: int | None = None
-        self._vnc_password: str | None = None
         self.browser: BrowserSession | None = None
         self._daemon: ThreadingHTTPServer | None = None
         self._daemon_thread: threading.Thread | None = None
@@ -376,9 +375,18 @@ class DesktopSession:
             if self.enable_vnc:
                 x11vnc = shutil.which("x11vnc")
                 if x11vnc:
-                    self._vnc_password = secrets.token_urlsafe(12)
-                    pw_file = self.desktop_dir / ".vncpasswd"
-                    pw_file.write_text(self._vnc_password + "\n", encoding="utf-8")
+                    # Generate a random session token and store it via x11vnc's obfuscated
+                    # -rfbauth format instead of writing cleartext credentials to disk.
+                    vnc_token = secrets.token_urlsafe(12)[:8]
+                    pw_file = self.desktop_dir / ".vncauth"
+                    subprocess.run(
+                        [x11vnc, "-storepasswd", str(pw_file)],
+                        input=f"{vnc_token}\n{vnc_token}\ny\n",
+                        text=True,
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
                     os.chmod(pw_file, 0o600)
                     if self._uid is not None and self._gid is not None and can_drop_privileges():
                         safe_chown(pw_file, self._uid, self._gid)
@@ -393,7 +401,7 @@ class DesktopSession:
                             "-rfbport",
                             str(self._vnc_port),
                             "-localhost",
-                            "-passwdfile",
+                            "-rfbauth",
                             str(pw_file),
                             "-forever",
                             "-shared",

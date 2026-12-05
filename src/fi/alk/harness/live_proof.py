@@ -143,6 +143,19 @@ def _outcomes(scenario: Scenario, catalogue: Catalogue, world: Any, calls: list[
     return [run_check(source, world, calls, name=name, reference=reference) for name, source in checks_for(scenario, catalogue)]
 
 
+def set_up(scenario: Scenario, world: Any) -> None:
+    """Make `world` ready for `scenario`: its setup applied, its readiness checked, and the calls those made cleared.
+    Raises RuntimeError saying which failed."""
+    applied = apply_setup(scenario, world)
+    if not applied.ok:
+        raise RuntimeError(f"setup: {applied.said}")
+    ready = check_ready(scenario, world)
+    if not ready.ok:
+        raise RuntimeError(f"ready: {ready.said}")
+    world.calls = []
+    world.recorded = []
+
+
 def _play(
     scenario: Scenario,
     world: Any,
@@ -156,14 +169,7 @@ def _play(
     `authoring` tree, a scenario's actors act around the steps as in the offline proof (`actors_in`), so an
     approval an actor gives reaches the world before the step that needs it; their calls are never the agent's. As
     offline, they act before the first step of a reference or a control (`with_solution`), never in the empty run."""
-    applied = apply_setup(scenario, world)
-    if not applied.ok:
-        raise RuntimeError(f"setup: {applied.said}")
-    ready = check_ready(scenario, world)
-    if not ready.ok:
-        raise RuntimeError(f"ready: {ready.said}")
-    world.calls = []
-    world.recorded = []
+    set_up(scenario, world)
     acting, by_actors = (
         actors_in(scenario, authoring, world) if authoring is not None and has_actors(scenario) else (None, {})
     )
@@ -245,6 +251,27 @@ def _lanes_that_fit(lanes: int, before: float | None, peak: float | None) -> int
     return max(1, min(lanes, 1 + int(room // growth)))
 
 
+async def fresh_world(
+    provider: ProcessRuntimeProvider,
+    factory: ProcessWorldFactory,
+    lane: EnvironmentRuntime,
+    contract: AgentContract,
+    work: Path,
+    seed: int = 0,
+) -> Any:
+    """`lane` reset to its baseline and a hosted world opened on it, with the tools the lane serves bound to it."""
+    endpoints = service_endpoints(contract, lane.endpoints, served_by_toolbox(lane.endpoints))
+    await provider.reset(lane, work_directory=work)
+    world = await factory.create(lane, rng=random.Random(seed))
+    world.bind_tools(
+        _address(lane.endpoints.get(TOOL_PROXY, "")),
+        endpoints,
+        contract.tool_names(),
+        mcp_toolbox=_address(lane.endpoints.get(MCP_TOOLBOX, "")),
+    )
+    return world
+
+
 async def prove_live(
     *,
     authoring: Path,
@@ -315,15 +342,8 @@ async def prove_live(
             )
 
     async def _prove_on(lane: Any, scenario: Scenario) -> LiveResult:
-        endpoints = service_endpoints(contract, lane.endpoints, served_by_toolbox(lane.endpoints))
-        proxy = _address(lane.endpoints.get(TOOL_PROXY, ""))
-        toolbox = _address(lane.endpoints.get(MCP_TOOLBOX, ""))
-
         async def fresh() -> Any:
-            await provider.reset(lane, work_directory=work)
-            world = await factory.create(lane, rng=random.Random(seed))
-            world.bind_tools(proxy, endpoints, contract.tool_names(), mcp_toolbox=toolbox)
-            return world
+            return await fresh_world(provider, factory, lane, contract, work, seed)
 
         return await _prove_case(
             scenario,

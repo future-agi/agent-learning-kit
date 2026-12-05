@@ -3879,6 +3879,10 @@ async def _forward_target_transcription(
     # sender's (laptop) clock; skew there would corrupt the derived latencies.
     started_at = time.time()
     logger.info("target transcription stream started")
+    # A turn counts as begun when its stream opens, so one the call's end cuts off still counts.
+    if turns_opened is not None:
+        turns_opened.append(started_at)
+    heard = False
     try:
         if caller_barge_in is not None and hasattr(reader, "__aiter__"):
             chunks: list[str] = []
@@ -3895,14 +3899,15 @@ async def _forward_target_transcription(
             "target transcription stream completed characters=%s", len(transcript)
         )
         if not transcript:
+            if turns_opened is not None:
+                turns_opened.remove(started_at)
             return
+        heard = True
         # Capture the target's turn independently of the simulator session FIRST.
         # Once the session drains it rejects new input ("speech scheduling is
         # paused"), so a closing delivered after the simulator is done never
         # reaches the chat context. This list is merged into the report so the
         # trailing target turn survives regardless of session state.
-        if turns_opened is not None:
-            turns_opened.append(started_at)
         if captured_target_turns is not None:
             captured_target_turns.append(
                 {"content": transcript}
@@ -4008,6 +4013,8 @@ async def _forward_target_transcription(
             transcription_errors.append("target_transcription_cancelled")
         raise
     except Exception as exc:  # noqa: BLE001
+        if turns_opened is not None and not heard:
+            turns_opened.remove(started_at)
         if transcription_errors is not None:
             transcription_errors.append(f"target_transcription:{type(exc).__name__}")
         logger.warning(

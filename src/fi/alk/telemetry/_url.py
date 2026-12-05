@@ -59,10 +59,14 @@ def _resolve_project_id(project_name: str, config: AgentLearningConfig) -> str |
     try:
         import requests
 
+        from .._user_agent import with_alk_user_agent
+
         base = (config.api_url or DEFAULT_API_URL).rstrip("/")
         resp = requests.get(
             f"{base}{_RESOLVE_PATH}",
-            headers={"X-Api-Key": config.api_key, "X-Secret-Key": config.secret_key},
+            headers=with_alk_user_agent(
+                {"X-Api-Key": config.api_key, "X-Secret-Key": config.secret_key}
+            ),
             timeout=5.0,
         )
         if resp.status_code != 200:

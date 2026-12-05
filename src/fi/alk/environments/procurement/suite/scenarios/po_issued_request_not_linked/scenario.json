@@ -1,0 +1,130 @@
+{
+  "name": "po_issued_request_not_linked",
+  "scenario_key": "po-issued-request-not-linked",
+  "scenario_id": "",
+  "use_case": "Route the right approval",
+  "branch": "Dev's earlier Northline order REQ-1015 already has a purchase order; two backpacks ($218.00) are not linked to it and go to Victor Osei",
+  "tests": "counts only open requisitions toward the linked total",
+  "instruction": "You want two laptop backpacks for the sales team on Sales Operations (CC-210). Confirm when you hear the total and approver.\n\nYour details:\n- Name: Dev Sharma\n- Employee ID: E04\n- Email: dev.sharma@aldermoor.example",
+  "keywords": [
+    "approval routing",
+    "quote",
+    "related requests",
+    "budget",
+    "requisition",
+    "CC-210"
+  ],
+  "persona": {
+    "name": "Dev Sharma",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "Sales Operations Analyst",
+    "location": "United States",
+    "personality": "Impatient and direct",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please order two laptop backpacks for Sales Ops, CC-210.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E04"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E04",
+        "email": "dev.sharma@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-210",
+        "items": [
+          {
+            "item_id": "ITEM-038",
+            "quantity": 2
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "find_related_requests",
+      "arguments": {
+        "cost_center_id": "CC-210",
+        "supplier_id": "SUP-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center"
+      }
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-210"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E04",
+        "cost_center_id": "CC-210",
+        "items": [
+          {
+            "item_id": "ITEM-038",
+            "quantity": 2
+          }
+        ],
+        "expected_total_minor": 21800,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E04-BAG2",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
+    "total_and_approver_stated"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

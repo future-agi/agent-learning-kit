@@ -23,6 +23,9 @@ VERTICALS = {
     "retail": "v15",
     "saas_subscriptions": "v16",
     "internal_it": "v20",
+    "logistics_delivery": "v14",
+    "finance_operations": "v18",
+    "procurement": "v19",
 }
 
 

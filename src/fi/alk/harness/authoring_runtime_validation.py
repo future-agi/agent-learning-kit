@@ -113,10 +113,10 @@ def _world_isolation_status(build_output: dict):
 
     if build_output.get("conformance") is True:
         return CheckStatus.PASSED
-    if (
-        build_output.get("degrade_reason") == "fixed_port"
-        and build_output.get("effective_parallelism") == 1
-    ):
+    # One world runs at a time, whether asked for (parallel worlds 1) or enforced (a fixed port, a
+    # second world that would not start): there is no concurrent boundary to certify, and the
+    # conformance gate only runs above one world.
+    if build_output.get("effective_parallelism") == 1:
         return CheckStatus.NOT_APPLICABLE
     return CheckStatus.NOT_RUN
 
@@ -197,14 +197,17 @@ def _write_runtime_evidence(
                 "No runtime SQL business tables were available for source invariants; "
                 "private application state is not certified by this check"
             )
+    one_world_at_a_time = (
+        world_isolation is CheckStatus.NOT_APPLICABLE and not external_provider and not native_observation
+    )
     if world_isolation is CheckStatus.NOT_RUN:
         limitations.append(
             "concurrent world isolation was not applicable or runtime parallelism was safely degraded"
         )
-    elif world_isolation is CheckStatus.NOT_APPLICABLE and not external_provider and not native_observation:
+    elif one_world_at_a_time:
         limitations.append(
-            "concurrent world isolation is not applicable because a fixed-port runtime is "
-            "enforced at single-world parallelism; reset equivalence remains certified"
+            "concurrent world isolation is not applicable because the runtime runs one world at a "
+            "time; reset equivalence remains certified"
         )
     if action_report.executable != action_report.total:
         limitations.append(
@@ -259,6 +262,7 @@ def _write_runtime_evidence(
         limitations=tuple(limitations),
         process_isolation=isolation_mode().value,
         door_user=_door_user(manifest),
+        one_world_at_a_time=one_world_at_a_time,
     )
     store.write_runtime_evidence(evidence)
     store.write_tool_certification(tool_report)
@@ -396,6 +400,7 @@ def _write_generic_certificate(
             frameworks=installed_frameworks(source),
             process_isolation=evidence.process_isolation,
             door_user=evidence.door_user,
+            one_world_at_a_time=evidence.one_world_at_a_time,
         ),
         checks=_with_judge_check(evidence.checks, authoring),
         repairs=repairs,
@@ -1028,7 +1033,11 @@ async def validate_once(
             if review is not None:
                 # Only the source data review, against this world, while scenarios are written.
                 await provider.reset(runtimes[0], work_directory=work)
-                world = await ProcessWorldFactory(work, surface_lookup=provider.world_surface).create(
+                surface_lookup = getattr(provider, "world_surface", None)
+                factory_kwargs = (
+                    {"surface_lookup": surface_lookup} if surface_lookup is not None else {}
+                )
+                world = await ProcessWorldFactory(work, **factory_kwargs).create(
                     runtimes[0], rng=random.Random(job.seed or 0)
                 )
                 await review(world.read_only(), runtimes[0].endpoints)
@@ -1107,7 +1116,11 @@ async def validate_once(
                 # boundary to certify at that supported parallelism; clean lifecycle reuse is
                 # still proved independently by reset_equivalence.
                 world_isolation = _world_isolation_status(build_output)
-            factory = ProcessWorldFactory(work, bundle, surface_lookup=provider.world_surface)
+            surface_lookup = getattr(provider, "world_surface", None)
+            factory_kwargs = (
+                {"surface_lookup": surface_lookup} if surface_lookup is not None else {}
+            )
+            factory = ProcessWorldFactory(work, bundle, **factory_kwargs)
             runtime = runtimes[0]
             if readiness_only:
                 await _probe_runtime_readiness(
@@ -1675,13 +1688,17 @@ async def prove_on_sealed_runtime(
                 # Never more instances than cases: each one costs its start-up.
                 instances=max(1, min(live_proof.prove_concurrency(), cases)),
             )
+            surface_lookup = getattr(provider, "world_surface", None)
+            factory_kwargs = (
+                {"surface_lookup": surface_lookup} if surface_lookup is not None else {}
+            )
             return await live_proof.prove_live(
                 authoring=authoring,
                 contract=contract,
                 runtime=runtimes[0],
                 runtimes=runtimes,
                 provider=provider,
-                factory=hosted_entrypoint.ProcessWorldFactory(work, bundle, surface_lookup=provider.world_surface),
+                factory=hosted_entrypoint.ProcessWorldFactory(work, bundle, **factory_kwargs),
                 work=work,
                 seed=job.seed or 0,
                 keys=keys,
