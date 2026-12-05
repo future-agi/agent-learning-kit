@@ -40,10 +40,14 @@ def html_safe(value: object) -> str:
     return html.escape(str(value), quote=True)
 
 
+# The message helpers below escape terminal control characters in ``message``: callers
+# put run ids, paths, template names and exception text from files into it.
+
+
 def print_error(message: str, title: str = "Error", *, console: Console = console) -> None:
     """Print an error message with red styling."""
     console.print(Panel(
-        Text(message, style="red"),
+        Text(terminal_safe(message), style="red"),
         title=f"[red]{title}[/red]",
         border_style="red"
     ))
@@ -52,7 +56,7 @@ def print_error(message: str, title: str = "Error", *, console: Console = consol
 def print_success(message: str, title: str = "Success", *, console: Console = console) -> None:
     """Print a success message with green styling."""
     console.print(Panel(
-        Text(message, style="green"),
+        Text(terminal_safe(message), style="green"),
         title=f"[green]{title}[/green]",
         border_style="green"
     ))
@@ -61,7 +65,7 @@ def print_success(message: str, title: str = "Success", *, console: Console = co
 def print_warning(message: str, title: str = "Warning", *, console: Console = console) -> None:
     """Print a warning message with yellow styling."""
     console.print(Panel(
-        Text(message, style="yellow"),
+        Text(terminal_safe(message), style="yellow"),
         title=f"[yellow]{title}[/yellow]",
         border_style="yellow"
     ))
@@ -70,7 +74,7 @@ def print_warning(message: str, title: str = "Warning", *, console: Console = co
 def print_info(message: str, title: str = "Info") -> None:
     """Print an info message with blue styling."""
     console.print(Panel(
-        Text(message, style="blue"),
+        Text(terminal_safe(message), style="blue"),
         title=f"[blue]{title}[/blue]",
         border_style="blue"
     ))

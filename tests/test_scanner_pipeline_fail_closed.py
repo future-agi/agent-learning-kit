@@ -424,6 +424,236 @@ def test_eval_cli_unbatchable_error_escapes_template_names(eval_report_run, monk
     assert "m" + "\\x%02x" % ord(esc) + "[31mred" in output
 
 
+# ESC, CSI (0x9B), DEL and BEL: each must reach the terminal spelled out as \xNN.
+_CONTROL_CHARS = (chr(0x1B), chr(0x9B), chr(0x7F), chr(0x07))
+_ESC, _CSI, _DEL, _BEL = _CONTROL_CHARS
+
+
+def _spelled(text):
+    """``text`` with each of the four control characters written as ``\\xNN``."""
+    return "".join("\\x%02x" % ord(ch) if ch in _CONTROL_CHARS else ch for ch in text)
+
+
+def _assert_controls_escaped(output, *fields):
+    """No raw control character in ``output``, and every field shows in spelled-out form."""
+    for char in _CONTROL_CHARS:
+        assert char not in output
+    for field in fields:
+        assert any(char in field for char in _CONTROL_CHARS)
+        assert _spelled(field) in output
+
+
+def _take(stream):
+    text = stream.getvalue()
+    stream.seek(0)
+    stream.truncate(0)
+    return text
+
+
+@pytest.fixture
+def plain_cli_console(monkeypatch):
+    """Send the shared CLI console to a plain, uncoloured buffer and return the buffer.
+
+    The commands and the message panels all print through this one console object (the
+    panels bind it as a default argument), so it is pinned rather than replaced.
+    """
+    from fi.cli.utils.console import console
+
+    stream = io.StringIO()
+    monkeypatch.setattr(console, "_file", stream)
+    monkeypatch.setattr(console, "_color_system", None)
+    monkeypatch.setattr(console, "_force_terminal", False)
+    monkeypatch.setattr(console, "_width", 160)
+    monkeypatch.setattr(console, "_height", 25)
+    return stream
+
+
+def test_eval_cli_view_escapes_terminal_control_characters(tmp_path, monkeypatch, plain_cli_console):
+    monkeypatch.chdir(tmp_path)
+    runs = tmp_path / ".fi" / "runs"
+    runs.mkdir(parents=True)
+    # A stored run can be edited by hand; json.dumps writes the characters as \u escapes.
+    run_id = "id" + _ESC + "[2J"
+    timestamp = "ts" + _CSI + "1m" + _BEL  # under the 19 characters the views show
+    template = "tpl" + _DEL + _ESC + "]0;x" + _BEL
+    name, output, reason, runtime = (
+        "n" + _ESC + "[31m", "o" + _CSI + "2J", "r" + _DEL + _BEL, "rt" + _ESC + "c",
+    )
+    results_file = runs / "results.json"
+    results_file.write_text(json.dumps({
+        "run_id": run_id,
+        "timestamp": timestamp,
+        "eval_results": [{
+            "name": name, "output": output, "reason": reason, "runtime": runtime,
+            "output_type": None, "eval_id": None,
+        }],
+    }), encoding="utf-8")
+    (runs / "history.json").write_text(json.dumps([{
+        "run_id": run_id,
+        "timestamp": timestamp,
+        "config_file": None,
+        "templates": [template],
+        "total_evaluations": 1,
+        "successful": 1,
+        "failed": 0,
+        "pass_rate": None,
+        "avg_score": None,
+        "results_file": str(results_file),
+    }]), encoding="utf-8")
+
+    assert main(["eval-cli", "view", "--list"]) == 0
+    _assert_controls_escaped(_take(plain_cli_console), run_id, timestamp, template)
+
+    assert main(["eval-cli", "view", "--last", "--terminal", "--detailed"]) == 0
+    _assert_controls_escaped(
+        _take(plain_cli_console),
+        "Run ID: " + run_id,
+        "Timestamp: " + timestamp,
+        "Templates: " + template,
+        name, output, reason, runtime,
+    )
+
+    # The error panel for a run whose results file is gone shows the stored run id.
+    results_file.unlink()
+    main(["eval-cli", "view", "--last", "--terminal"])
+    _assert_controls_escaped(
+        _take(plain_cli_console), "Results file not found for run: " + run_id,
+    )
+
+
+def test_eval_cli_run_progress_and_error_lines_escape_terminal_control_characters(
+    eval_report_run, plain_cli_console, monkeypatch,
+):
+    from unittest.mock import Mock
+
+    from rich.console import Console
+    from rich.progress import Progress
+
+    from fi.evals.types import BatchRunResult, EvalResult
+
+    run_command = importlib.import_module("fi.cli.commands.run")
+
+    good = "ok" + _ESC + "[1m"
+    bad = "t" + _ESC + "[31m" + _CSI + "2J" + _DEL + _BEL
+    message = "boom" + _ESC + "]0;x" + _BEL + _CSI
+    failure = [RuntimeError]
+
+    def evaluate(eval_templates, **kwargs):
+        if eval_templates == bad:
+            raise failure[0](message)
+        return BatchRunResult(eval_results=[EvalResult(name="ok", output=1.0)])
+
+    evaluator = Mock()
+    evaluator.return_value.evaluate.side_effect = evaluate
+    monkeypatch.setattr("fi.evals.evaluator.Evaluator", evaluator)
+    # json.dumps writes the characters as \u escapes, which YAML reads back.
+    config = Path(eval_report_run[-1])
+    settings = json.loads(config.read_text(encoding="utf-8"))
+    data = settings["evaluations"][0]["data"]
+    settings["evaluations"] = [
+        {"name": "good", "template": good, "data": data},
+        {"name": "bad", "template": bad, "data": data},
+    ]
+    settings.pop("assertions", None)
+    config.write_text(json.dumps(settings), encoding="utf-8")
+
+    # A non-terminal stream never shows the live progress lines, so record them.
+    descriptions = []
+
+    class _RecordingProgress(Progress):
+        def add_task(self, description, *args, **kwargs):
+            descriptions.append(description)
+            return super().add_task(description, *args, **kwargs)
+
+        def update(self, task_id, **kwargs):
+            if kwargs.get("description") is not None:
+                descriptions.append(kwargs["description"])
+            return super().update(task_id, **kwargs)
+
+    monkeypatch.setattr(run_command, "Progress", _RecordingProgress)
+
+    main(eval_report_run)
+    live = _take(plain_cli_console)
+    _assert_controls_escaped(live, "Error running " + bad + ": " + message)
+    assert "Run saved:" in live
+    _assert_controls_escaped(
+        "\n".join(descriptions),
+        "Running " + good + "...",
+        "✓ " + good,
+        "Running " + bad + "...",
+        "✗ " + bad + ": " + message,
+    )
+
+    # Under -q each evaluation error goes to a separate stderr console.
+    errors = io.StringIO()
+    monkeypatch.setattr(
+        run_command,
+        "Console",
+        lambda *args, **kwargs: Console(
+            file=errors, width=160, color_system=None, force_terminal=False
+        ),
+    )
+    descriptions.clear()
+    main([*eval_report_run, "--quiet"])
+    _assert_controls_escaped(errors.getvalue(), "Error running " + bad + ": " + message)
+    _assert_controls_escaped(_take(plain_cli_console))
+    assert descriptions == []
+
+    # Test cases that cannot be batched end the run with an error panel naming the template.
+    failure[0] = ValueError
+    main(eval_report_run)
+    _assert_controls_escaped(_take(plain_cli_console), "Evaluation not run for " + bad)
+
+
+def test_eval_cli_validate_escapes_terminal_control_characters(
+    tmp_path, monkeypatch, plain_cli_console,
+):
+    from typer import Exit
+
+    validate_command = importlib.import_module("fi.cli.commands.validate")
+    monkeypatch.chdir(tmp_path)
+
+    # A missing config file: the path shows in the header and in the error line.
+    missing = Path("missing" + _ESC + _CSI + _DEL + _BEL + ".yaml")
+    with pytest.raises(Exit) as exc:
+        validate_command.validate(config=missing, strict=False)
+    assert exc.value.exit_code == 1
+    _assert_controls_escaped(
+        _take(plain_cli_console),
+        "Validating: " + str(missing),
+        "not found: " + str(missing),
+    )
+
+    name = "case" + _ESC + "[1m"
+    template = "tpl" + _CSI + "2J"
+    data = "data" + _DEL + _BEL + ".json"
+    output_dir = "out" + _ESC + "]0;x" + _BEL
+    config = Path("config.yaml")
+    # json.dumps writes the characters as \u escapes, which YAML reads back.
+    config.write_text(json.dumps({
+        "evaluations": [{"name": name, "template": template, "data": data}],
+        "output": {"path": output_dir},
+    }), encoding="utf-8")
+    with pytest.raises(Exit) as exc:
+        validate_command.validate(config=config, strict=False)
+    assert exc.value.exit_code == 1
+    _assert_controls_escaped(
+        _take(plain_cli_console),
+        "Unknown template '" + template + "' in evaluation '" + name + "'",
+        "Data file not found: " + data,
+        "Output directory does not exist (will be created): " + output_dir,
+    )
+
+
+def test_eval_cli_message_panels_escape_terminal_control_characters(plain_cli_console):
+    from fi.cli.utils.console import print_error, print_info, print_success, print_warning
+
+    for helper in (print_error, print_success, print_warning, print_info):
+        message = helper.__name__ + _ESC + "[2J" + _CSI + "1m" + _DEL + _BEL
+        helper(message)
+        _assert_controls_escaped(_take(plain_cli_console), message)
+
+
 def test_eval_cli_html_reports_escape_every_field(eval_report_run, monkeypatch, capsys, tmp_path):
     import tempfile
     from unittest.mock import Mock
