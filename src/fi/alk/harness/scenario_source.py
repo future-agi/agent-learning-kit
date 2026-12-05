@@ -313,9 +313,9 @@ class _CompiledScenario:
     actors: tuple[str, ...] = ()
     # Those of them that speak on the call: a call none of these reached is inconclusive.
     speaking_actors: tuple[str, ...] = ()
-    # `starts_with`, `pre_run` and `fixture` as written: the run sends them unmoved, so a
-    # date in them holds a trial its world would move (`scenario_clock.sends_dates`).
+    # Starts and pre-run threads are sent unmoved; only voice also sends the fixture.
     sent_as_written: tuple[Any, ...] = ()
+    voice_fixture: dict[str, Any] | None = None
 
 
 def _read_text(path: Path, *, label: str) -> str:
@@ -665,7 +665,8 @@ def load_one(
             for one in body.get("actors") or []
             if str((one or {}).get("id") or "") in speaking
         ),
-        sent_as_written=tuple(body.get(one) for one in ("starts_with", "pre_run", "fixture")),
+        sent_as_written=(body.get("starts_with"), body.get("pre_run")),
+        voice_fixture=body.get("fixture"),
     )
 
 

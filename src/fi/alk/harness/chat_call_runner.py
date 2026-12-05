@@ -1139,6 +1139,8 @@ async def _drive_conversation(
 class HostedChatCallRunner:
     """Drive a repository chat ingress inside its leased world."""
 
+    sends_fixture = False
+
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
         from .call_runner import TrialRecords, is_site_bundle, sealed_seed
 

@@ -877,6 +877,7 @@ class _DatedScenario(FakeScenario):
     source_scenario_key: str | None = None
     presented_fields: dict[str, Any] = field(default_factory=dict)
     sent_as_written: tuple[Any, ...] = ()
+    voice_fixture: dict[str, Any] | None = None
 
 
 def _booking(day: str) -> list[dict[str, Any]]:
@@ -1233,8 +1234,9 @@ def _dated(
     source: str | None = None,
     sub_goals: list[Any] | None = None,
     presented_fields: dict[str, Any] | None = None,
-    sent: tuple[Any, ...] = (),
+    sent: tuple[Any, ...] = (None, None, None),
 ) -> _DatedScenario:
+    starts_with, pre_run, fixture = sent
     if sub_goals is None:
         sub_goals = [FakeSubGoal("booked", lambda w, c: None), FakeSubGoal("on_the_day", lambda w, c: None)]
     return _DatedScenario(
@@ -1244,7 +1246,8 @@ def _dated(
         solution=_booking(day),
         source_scenario_key=source,
         presented_fields=presented_fields or {},
-        sent_as_written=sent,
+        sent_as_written=(starts_with, pre_run),
+        voice_fixture=fixture,
     )
 
 
@@ -1550,8 +1553,18 @@ def test_a_token_with_no_clock_to_render_from_holds_the_trial() -> None:
     assert runner.calls == []
 
 
-# `starts_with`, `pre_run` and `fixture` as a scenario document has them: the run sends
-# these as written, so a moved world would be described to the agent with its old dates.
+@pytest.mark.parametrize("space", [chr(0x00A0), chr(0x202F)])
+def test_a_date_between_nonbreaking_spaces_holds_the_trial(space: str) -> None:
+    message = {"text": f"Due{space}2026-11-20{space}at noon"}
+    moved = _moving(scenarios=[_dated(sent=(message, None, None))])
+
+    assert moved.receipt.failure is not None
+    assert moved.receipt.failure.code == hs.SCENARIO_DATES_PASSED
+    assert moved.schema.writes == []
+    assert moved.runner.calls == []
+
+
+# Authored starts, pre-run threads and voice fixtures describe the unmoved world.
 _SENT_WITH_A_DATE = {
     "starts_with": ({"text": "Book the follow-up on 2026-11-20"}, None, None),
     "pre_run": (
@@ -1602,6 +1615,27 @@ def test_what_the_run_sends_as_written_with_no_date_still_lets_the_world_move() 
     assert moved.stores[0]["slots"][0]["day"] == "2026-12-11"
 
 
+@pytest.mark.parametrize("field", ["fixture", "starts_with", "pre_run"])
+def test_chat_holds_for_dates_in_messages_but_not_in_the_fixture(field: str) -> None:
+    from fi.alk.harness.chat_worker import IsolatedChatCallRunner
+
+    class ChatRunner(_DatedRunner):
+        sends_fixture = IsolatedChatCallRunner.sends_fixture
+
+    moved = _moving(
+        scenarios=[_dated(sent=_SENT_WITH_A_DATE[field])], runner=ChatRunner()
+    )
+
+    if field == "fixture":
+        assert moved.receipt.status == "passed"
+        assert moved.runner.calls == [("s1", 0)]
+    else:
+        assert moved.receipt.failure is not None
+        assert moved.receipt.failure.code == hs.SCENARIO_DATES_PASSED
+        assert moved.schema.writes == []
+        assert moved.runner.calls == []
+
+
 def test_a_loaded_scenario_carries_what_the_run_sends_as_written(tmp_path: Path) -> None:
     import json
 
@@ -1621,7 +1655,8 @@ def test_a_loaded_scenario_carries_what_the_run_sends_as_written(tmp_path: Path)
     }
     (folder / "scenario.json").write_text(json.dumps(body))
     loaded = load_one(folder)
-    assert loaded.sent_as_written == (body["starts_with"], body["pre_run"], body["fixture"])
+    assert loaded.sent_as_written == (body["starts_with"], body["pre_run"])
+    assert loaded.voice_fixture == body["fixture"]
     assert not scenario_clock.sends_dates(loaded)
 
     fields = ("starts_with", "pre_run", "fixture")

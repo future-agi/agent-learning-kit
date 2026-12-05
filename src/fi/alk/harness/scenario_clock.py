@@ -62,6 +62,17 @@ def _spoken(day: date) -> str:
     return f"{day.strftime('%A, %B')} {day.day}"
 
 
+def _names_date(value: Any) -> bool:
+    """Match the authored strings, not their repr, which escapes Unicode spaces."""
+    if isinstance(value, str):
+        return bool(_EITHER.search(value))
+    if isinstance(value, Mapping):
+        return any(_names_date(key) or _names_date(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_names_date(item) for item in value)
+    return False
+
+
 def _in_text(text: str, days: int, anchor: date | None) -> str:
     def replace(found: re.Match[str]) -> str:
         try:
@@ -171,10 +182,11 @@ def checks_fix_dates(scenario: Any) -> bool:
     return bool(_ISO_DATE.search(_sealed(scenario)))
 
 
-def sends_dates(scenario: Any) -> bool:
-    """Whether what the run sends as written (`starts_with`, `pre_run` threads, the voice
-    fixture: `sent_as_written`) names a date or `{date:...}`, which cannot move."""
-    return bool(_EITHER.search(repr(getattr(scenario, "sent_as_written", None) or ())))
+def sends_dates(scenario: Any, *, sends_fixture: bool = True) -> bool:
+    """Whether a date or `{date:...}` occurs in fields this runner sends unmoved."""
+    if sends_fixture and _names_date(getattr(scenario, "voice_fixture", None)):
+        return True
+    return _names_date(getattr(scenario, "sent_as_written", None))
 
 
 def record_date_shift(
