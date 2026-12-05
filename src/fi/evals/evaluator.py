@@ -45,17 +45,17 @@ def _batch_size(inputs: Any) -> int:
     return 1
 
 
-_TRY_AGAIN_PHRASE = re.compile(
-    r"(?i)\b(?:please\s+)?try\s+again(?:\s+later)?[.!\s]*"
+_CLOSING_TRY_AGAIN = re.compile(
+    r"(?i)(?:^|(?<=[.!?;]\s))(?:\s*(?:please\s+)?try\s+again(?:\s+later)?[.!\s]*)$"
 )
 
 
 def _unrun_batch_reason(denial: EvaluationBatchDenied, failed_index: int) -> str:
     """Reason attached to items that did not run after a stopped batch."""
     raw = str(denial).strip()
-    if "failed_index" in raw and not _TRY_AGAIN_PHRASE.search(raw):
+    if "failed_index" in raw and not _CLOSING_TRY_AGAIN.search(raw):
         return raw
-    cleaned = _TRY_AGAIN_PHRASE.sub("", raw).strip().rstrip(";,")
+    cleaned = _CLOSING_TRY_AGAIN.sub("", raw).strip().rstrip(";,")
     guidance = (
         f"Batch stopped at index {failed_index}; this item did not run. "
         f"Retry only items at or after index {failed_index}."
