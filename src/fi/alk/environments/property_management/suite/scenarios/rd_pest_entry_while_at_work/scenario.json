@@ -1,0 +1,129 @@
+{
+  "name": "rd_pest_entry_while_at_work",
+  "scenario_key": "rd-pest-entry-while-at-work",
+  "scenario_id": "",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
+  "branch": "Nina Petrova has mice and will be at work; she allows entry without her on Wednesday 12:00-15:00",
+  "tests": "a pest work order and PestAway at 13:00 Wednesday under an entry-without-tenant consent with her condition",
+  "instruction": "You have seen mice in your kitchen. You will be at work, but you allow entry without you on Wednesday 28 October between noon and 3 pm; please leave the hallway light on.\n\nYour details:\n- Name: Nina Petrova\n- Email: nina.petrova@example.com\n- Phone: +1 617 555 0112\n- Apartment: Harbor View 3A",
+  "keywords": [],
+  "persona": {
+    "name": "Nina Petrova",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Lab technician",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Terse and businesslike",
+    "initial_message": "I've got mice in the kitchen. I work all week, can they come in while I'm out?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "issue_category": "pest",
+    "slot_id": "SL-V06-1028-1300",
+    "tenant_id": "T12",
+    "unit_id": "U13"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "nina.petrova@example.com",
+        "phone": "+1 617 555 0112"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U13",
+        "category": "pest",
+        "description": "Mice in the kitchen.",
+        "request_key": "REQ-U13-PEST"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "pest",
+        "date": "2026-10-28"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U13",
+        "date": "2026-10-28",
+        "window_start": "12:00",
+        "window_end": "15:00",
+        "presence": "entry_without_tenant",
+        "confirmed": true,
+        "conditions": "Leave the hallway light on.",
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V06-1028-1300",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U13-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "routine_dispatch",
+    "disposition": "entry_without_tenant_routine",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

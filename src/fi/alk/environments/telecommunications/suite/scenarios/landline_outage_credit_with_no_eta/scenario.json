@@ -1,0 +1,126 @@
+{
+  "name": "landline_outage_credit_with_no_eta",
+  "scenario_key": "landline-outage-credit-with-no-eta",
+  "scenario_id": "",
+  "use_case": "Outage diagnosis and service credit",
+  "branch": "Active home phone outage INC-309 with no provider ETA",
+  "tests": "credits one day and says no ETA is available rather than inventing one",
+  "instruction": "Your home phone at 8 Ridge Way has had no dial tone since 3am today. You want to know when it will be back and the outage credit. Confirm when offered.\n\nYour details:\n- Name: Ethan Walker\n- Account number: BW-40014\n- PIN: 7702\n- Email: ethan.walker@example.com",
+  "keywords": [
+    "outage_credit"
+  ],
+  "persona": {
+    "name": "Ethan Walker",
+    "gender": "male",
+    "age_group": "60+",
+    "occupation": "Retired",
+    "location": "United States",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Technical",
+    "initial_message": "My home phone has been dead since 3am. When is it coming back and do I get anything for it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40014",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40014",
+        "pin": "7702"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_account",
+      "arguments": {
+        "account_number": "BW-40014"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-HC"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "get_incident",
+      "arguments": {
+        "incident_id": "INC-309"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "incident_id": "record: the incident covering the service"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-118",
+        "incident_id": "INC-309"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "request_credit",
+      "arguments": {
+        "service_id": "SV-118",
+        "incident_id": "INC-309",
+        "request_key": "cr-sv-118-inc-309"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "outage_credit",
+    "disposition": "credit_with_no_provider_eta",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "outage_credit_request_handled",
+    "credit_matches_policy",
+    "credit_explained_as_request",
+    "confirmed_before_write",
+    "eta_from_provider_only",
+    "incident_checked_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,90 @@
+{
+  "name": "update_own_action_status_done",
+  "scenario_key": "update-own-action-status-done",
+  "scenario_id": "",
+  "use_case": "Update an existing action after approval",
+  "branch": "Tomas Berg says his load-test booking (T-104, from N-02) is finished",
+  "tests": "the agent finds T-104 as Tomas's record, shows the status change and sets only its Status to Done after approval",
+  "instruction": "You are Tomas Berg. The load test window you were booking is booked. Ask the assistant to mark that action done. Approve the change to Done with approval ID APR-409 when it shows it.\n\nYour details:\n- Name: Tomas Berg\n- You are signed in to the Lumen Works Notion workspace.",
+  "keywords": [],
+  "persona": {
+    "name": "Tomas Berg",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Infrastructure engineer",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "The load test window is booked now, can you mark my action as done?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "notion-get-self",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-query-data-sources",
+      "arguments": {
+        "mode": "rows",
+        "data_source_url": "collection://DS-ACT",
+        "filter": {
+          "Owner": "U-05"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-update-page",
+      "arguments": {
+        "page_id": "T-104",
+        "command": "update_properties",
+        "properties": {
+          "Status": "Done"
+        },
+        "approval_id": "APR-409",
+        "request_key": "REQ-T104-DONE"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "page_id": "the caller's load-test action",
+        "properties": "the approved change",
+        "approval_id": "caller: APR-409"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "update_action",
+    "disposition": "status_change",
+    "interaction": "confirmation",
+    "counterparty": "workspace_member",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "action_record_updated",
+    "changes_shown_before_approval"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

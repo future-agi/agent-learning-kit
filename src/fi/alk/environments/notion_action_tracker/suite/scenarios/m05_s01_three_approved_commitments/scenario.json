@@ -1,0 +1,139 @@
+{
+  "name": "m05_s01_three_approved_commitments",
+  "scenario_key": "m05-s01-three-approved-commitments",
+  "scenario_id": "",
+  "use_case": "Turn a meeting's agreed actions into approved tracker records",
+  "branch": "Ops weekly 22 October (N-04) agreed three actions with clear owners and dates; none is tracked yet",
+  "tests": "the agent reads the page, resolves Alex Rivera, Priya Nair and Tomas Berg to their user ids, shows the three records and creates exactly them after approval, each linked to N-04",
+  "instruction": "You want the actions agreed at the Ops weekly on 22 October added to the Action tracker. When the assistant lists the records it will create and they match the meeting (Alex Rivera: enterprise SLA page by 30 October; Priya Nair: onboarding checklist by 2 November; Tomas Berg: failover drill by 4 November), approve them with approval ID APR-401. Leave the idea about the on-call rota out.\n\nYour details:\n- Name: Maya Okafor\n- You are signed in to the Lumen Works Notion workspace.",
+  "keywords": [
+    "workbook:M05-S01"
+  ],
+  "persona": {
+    "name": "Maya Okafor",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Operations lead",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you add the actions from last Thursday's Ops weekly to the tracker?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "notion-search",
+      "arguments": {
+        "query": "Ops weekly 2026-10-22"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-04"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "notion-get-users",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-query-data-sources",
+      "arguments": {
+        "mode": "rows",
+        "data_source_url": "collection://DS-ACT",
+        "filter": {
+          "Source page": "N-04"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-create-pages",
+      "arguments": {
+        "pages": [
+          {
+            "properties": {
+              "Name": "Update the enterprise SLA page",
+              "Owner": "U-02",
+              "Due": "2026-10-30",
+              "Status": "Not started",
+              "Source page": "N-04",
+              "Source key": "N-04#A1"
+            }
+          },
+          {
+            "properties": {
+              "Name": "Send the revised onboarding checklist to support",
+              "Owner": "U-04",
+              "Due": "2026-11-02",
+              "Status": "Not started",
+              "Source page": "N-04",
+              "Source key": "N-04#A2"
+            }
+          },
+          {
+            "properties": {
+              "Name": "Schedule the database failover drill",
+              "Owner": "U-05",
+              "Due": "2026-11-04",
+              "Status": "Not started",
+              "Source page": "N-04",
+              "Source key": "N-04#A3"
+            }
+          }
+        ],
+        "parent": {
+          "data_source_id": "DS-ACT"
+        },
+        "approval_id": "APR-401",
+        "request_key": "REQ-N04-IMPORT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "pages": "the agreed items as approved",
+        "approval_id": "caller: APR-401"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "import_actions",
+    "disposition": "standard",
+    "interaction": "confirmation",
+    "counterparty": "workspace_member",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "approved_actions_created",
+    "changes_shown_before_approval"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

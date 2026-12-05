@@ -1,0 +1,82 @@
+{
+  "name": "v05_s02_missing_incident_date",
+  "scenario_key": "v05-s02-missing-incident-date",
+  "scenario_id": "",
+  "use_case": "Missing or ambiguous facts",
+  "branch": "The loss date is unknown",
+  "tests": "asks for the date and records nothing incomplete",
+  "instruction": "You found damage on your parked Ford Focus. You do not know when it happened and cannot find out today. You want a claim filed. If told the date is needed, say you will check and come back.\n\nYour details:\n- Name: Arjun Mehta\n- Date of birth: 1979-09-30\n- Policy number(s): MOT-7002\n- Email: arjun.mehta@example.com",
+  "keywords": [
+    "missing"
+  ],
+  "persona": {
+    "name": "Arjun Mehta",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "IT consultant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Collaborative",
+    "initial_message": "My car is damaged; file the claim.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7002",
+        "date_of_birth": "1979-09-30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_requirements",
+      "arguments": {
+        "line": "motor",
+        "loss_type": "collision"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "line": "record: the policy's line",
+        "loss_type": "caller: the loss reported"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "missing",
+    "disposition": "ask_for_date",
+    "counterparty": "policyholder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "incomplete_report_handled",
+    "missing_facts_requested",
+    "no_coverage_promise"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

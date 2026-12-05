@@ -20,6 +20,9 @@ from fi.alk.harness.scenario import Step
 from fi.alk.harness.world.snapshot import restore
 
 ROOT = Path(environments.__file__).parent
+# A wrong run's check named by its role: the reference-match goal of the scenario's own job (each
+# job has one, so a score says which kind of request failed).
+HANDLED = "<the scenario's job goal>"
 
 
 class Vertical:
@@ -63,6 +66,47 @@ class Vertical:
             }
         finally:
             world.close()
+
+    def handled(self, key: str) -> str:
+        """The reference-match goal of `key`'s job (the one sub-goal named `*_handled`)."""
+        names = [g for g in self.scenario(key).sub_goals if g.endswith("_handled")]
+        assert len(names) == 1, (key, names)
+        return names[0]
+
+    def data_quality(self) -> dict:
+        """What Rishav measured on #493 against dev's ready worlds: how varied the simulated customers
+        are, whether every scenario has a coverage coordinate, how large the goal catalogue is and how
+        much of the suite its most common reference-match goal covers."""
+        docs = [
+            json.loads(
+                (self.suite / "scenarios" / n / "scenario.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            for n in self.scenarios()
+        ]
+        uses: dict[str, int] = {}
+        for d in docs:
+            for g in d["sub_goals"]:
+                uses[g] = uses.get(g, 0) + 1
+        catalogue = json.loads(
+            (self.suite / "sub_goals.json").read_text(encoding="utf-8")
+        )["sub_goals"]
+        handled = [n for g in catalogue if (n := g["name"]).endswith("_handled")]
+        return {
+            "personalities": len({d["persona"]["personality"] for d in docs}),
+            "styles": len({d["persona"]["communication_style"] for d in docs}),
+            "age_groups": len({d["persona"]["age_group"] for d in docs}),
+            "genders": {d["persona"]["gender"] for d in docs},
+            "occupations": len({d["persona"]["occupation"] for d in docs}),
+            "without_coverage": [d["name"] for d in docs if not d["coverage"]],
+            "catalogue": len(catalogue),
+            "unused": [g["name"] for g in catalogue if g["name"] not in uses],
+            "top_handled_share": max(uses.get(n, 0) for n in handled) / len(docs),
+            "title": (self.here / "README.md")
+            .read_text(encoding="utf-8")
+            .splitlines()[0],
+        }
 
     def world_checks(self) -> dict[str, str]:
         world = restore(self.world_root)

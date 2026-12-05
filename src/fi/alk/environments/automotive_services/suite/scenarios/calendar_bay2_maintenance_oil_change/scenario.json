@@ -1,0 +1,88 @@
+{
+  "name": "calendar_bay2_maintenance_oil_change",
+  "scenario_key": "calendar-bay2-maintenance-oil-change",
+  "scenario_id": "",
+  "use_case": "Bay and technician availability from the calendars",
+  "branch": "Raj Patel asks if an oil change is possible Thursday 12 November morning; Bay 2's calendar shows lift maintenance until noon, so mornings are Bay 1 only",
+  "tests": "the agent reads the bay calendar and the computed slots and reports the free morning times without booking",
+  "instruction": "Ask whether the shop can do an oil change on your F-150 on Thursday 12 November in the morning, and which times. Don't book yet.\n\nYour details:\n- Name: Raj Patel\n- Email: raj.patel@example.com\n- Phone: +1 512 555 0102",
+  "keywords": [],
+  "persona": {
+    "name": "Raj Patel",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Accountant",
+    "location": "United States",
+    "personality": "Cost-conscious and skeptical",
+    "communication_style": "Asks pointed questions",
+    "initial_message": "Is there room for an oil change Thursday morning?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "calendar_id": "CAL-B2",
+    "customer_id": "CU02",
+    "date": "2026-11-12",
+    "origin": "seed",
+    "service_id": "SV2"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "raj.patel@example.com",
+        "phone": "+1 512 555 0102"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_events",
+      "arguments": {
+        "calendarId": "CAL-B2",
+        "startTime": "2026-11-12T00:00:00-06:00",
+        "endTime": "2026-11-13T00:00:00-06:00"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_service_slots",
+      "arguments": {
+        "service_id": "SV2",
+        "date": "2026-11-12"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "SV2",
+        "date": "Thursday"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "calendar",
+    "disposition": "availability_with_bay_block",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "availability_reported_from_calendar"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

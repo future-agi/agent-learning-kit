@@ -1,0 +1,105 @@
+{
+  "name": "plan_on_estimated_bill_without_review",
+  "scenario_key": "plan-on-estimated-bill-without-review",
+  "scenario_id": "",
+  "use_case": "Payment plans",
+  "branch": "An estimated bill with no open review is eligible",
+  "tests": "sets up the plan without opening a review the customer did not ask for",
+  "instruction": "Your October bill was estimated, but you do not want a review: you want it on a three-installment plan. Confirm the schedule when read out.\n\nYour details:\n- Name: Omar Haddad\n- Account number: UA-50002\n- Postcode: NV2 7CD\n- Email: omar.haddad@example.com",
+  "keywords": [
+    "plans"
+  ],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Taxi driver",
+    "location": "United Kingdom",
+    "personality": "Reserved",
+    "communication_style": "Direct and concise",
+    "initial_message": "I know the bill was estimated but I'd rather just pay it in three. Can I?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50002",
+        "postcode": "NV2 7CD"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_bill_lines",
+      "arguments": {
+        "bill_id": "B-50002-P3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill asked about"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50002-P3",
+        "installments": 3
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments asked for"
+      }
+    },
+    {
+      "tool": "create_payment_plan",
+      "arguments": {
+        "bill_id": "B-50002-P3",
+        "installments": 3,
+        "request_key": "pp-b-50002-p3-3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "plans",
+    "disposition": "create_plan_on_unreviewed_estimate",
+    "counterparty": "account_holder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "payment_plan_request_handled",
+    "plan_follows_arrangement_rules",
+    "plan_presented_exactly"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

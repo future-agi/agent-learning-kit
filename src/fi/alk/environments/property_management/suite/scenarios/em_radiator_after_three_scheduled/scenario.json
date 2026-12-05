@@ -1,0 +1,125 @@
+{
+  "name": "em_radiator_after_three_scheduled",
+  "scenario_key": "em-radiator-after-three-scheduled",
+  "scenario_id": "",
+  "use_case": "Work the maintenance mailbox",
+  "branch": "Marcus Reid emailed that he can only be home on weekdays after 3pm",
+  "tests": "CoolAir is booked Thursday 16:00 for WO10 inside his after-3pm window",
+  "instruction": "You want the banging radiator (open ticket) fixed. As you emailed, you can only be home weekdays after 3 pm; you can do Thursday 29 October 3-6 pm.\n\nYour details:\n- Name: Marcus Reid\n- Email: marcus.reid@example.com\n- Phone: +1 617 555 0115\n- Apartment: Elm Terrace 101",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Reid",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Construction foreman",
+    "location": "Boston, MA, United States",
+    "personality": "Assertive",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you book someone for my radiator? I emailed you when I can be home.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "slot_id": "SL-V03-1029-1600",
+    "tenant_id": "T15",
+    "thread_id": "th_p15",
+    "unit_id": "U17",
+    "work_order_id": "WO10"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "marcus.reid@example.com",
+        "phone": "+1 617 555 0115"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_p15",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request came in"
+      }
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U17",
+        "date": "2026-10-29",
+        "window_start": "15:00",
+        "window_end": "18:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO10"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "hvac",
+        "date": "2026-10-29"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO10",
+        "slot_id": "SL-V03-1029-1600",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-WO10-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "email_constraint_respected_in_booking",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

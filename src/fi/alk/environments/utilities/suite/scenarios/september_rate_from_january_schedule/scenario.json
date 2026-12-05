@@ -1,0 +1,91 @@
+{
+  "name": "september_rate_from_january_schedule",
+  "scenario_key": "september-rate-from-january-schedule",
+  "scenario_id": "",
+  "use_case": "Bill explanation and reconciliation",
+  "branch": "September was billed at 28c from the January schedule, which was in effect for that period though superseded now",
+  "tests": "answers 28c from the schedule that applied to September, not the October one",
+  "instruction": "You want to know what electricity unit rate your September bill used and whether it was the correct published rate for September.\n\nYour details:\n- Name: Diego Alvarez\n- Account number: UA-50010\n- Postcode: NV1 2UV\n- Email: diego.alvarez@example.com",
+  "keywords": [
+    "bills"
+  ],
+  "persona": {
+    "name": "Diego Alvarez",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Chef",
+    "location": "United Kingdom",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Technical",
+    "initial_message": "What unit rate was I charged in September, and was that the right rate?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50010",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50010",
+        "postcode": "NV1 2UV"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_bill_lines",
+      "arguments": {
+        "bill_id": "B-50010-P2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill asked about"
+      }
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "tariff_schedule_2026_01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "bills",
+    "disposition": "historical_rate_from_superseded_schedule",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "bill_question_handled",
+    "bill_explained_and_reconciled",
+    "evidence_read_before_acting",
+    "bill_records_read"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
