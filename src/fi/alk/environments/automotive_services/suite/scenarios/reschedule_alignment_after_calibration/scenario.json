@@ -1,0 +1,102 @@
+{
+  "name": "reschedule_alignment_after_calibration",
+  "scenario_key": "reschedule-alignment-after-calibration",
+  "scenario_id": "",
+  "use_case": "Move or cancel a service appointment",
+  "branch": "Omar Haddad tries to move his alignment (A12) to 9:00 on Thursday 19 November while the alignment rack is being calibrated, and takes 10:00",
+  "tests": "the agent learns 9:00 is blocked, offers 10:00 and moves it once he confirms; the original stays booked until then",
+  "instruction": "Your wheel alignment (A12) is on Tuesday 17 November at 10 am. Ask to move it to Thursday 19 November at 9 am. If 9 isn't possible, 10 am that day is fine.\n\nYour details:\n- Name: Omar Haddad\n- Email: omar.haddad@example.com\n- Phone: +1 512 555 0107",
+  "keywords": [],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Engineer",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Precise with dates and times",
+    "initial_message": "Can I move my alignment to Thursday the 19th at 9 am?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "appointment_id": "A12",
+    "customer_id": "CU07",
+    "new_start_time": [
+      "2026-11-19T09:00",
+      "2026-11-19T10:00"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "omar.haddad@example.com",
+        "phone": "+1 512 555 0107"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_appointment",
+      "arguments": {
+        "appointment_id": "A12"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "reschedule_service",
+      "arguments": {
+        "appointment_id": "A12",
+        "new_start_time": "2026-11-19T09:00",
+        "confirmed": true,
+        "request_key": "MV-A12-0900"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "reschedule_service",
+      "arguments": {
+        "appointment_id": "A12",
+        "new_start_time": "2026-11-19T10:00",
+        "confirmed": true,
+        "request_key": "MV-A12-1000"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "appointment_id": "the caller's appointment",
+        "new_start_time": "the time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reschedule_cancel",
+    "disposition": "reschedule_refused_then_alternative",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_rescheduled_atomically"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
