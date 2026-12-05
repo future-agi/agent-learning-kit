@@ -28,6 +28,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -66,7 +67,7 @@ def spoken_to(contract: AgentContract) -> bool:
 
 
 def new_run_id() -> str:
-    return datetime.now(UTC).strftime("run-%Y%m%d-%H%M%S")
+    return f"{datetime.now(UTC):run-%Y%m%d-%H%M%S-%f}-{uuid.uuid4().hex}"
 
 
 def run_root(destination: Path, run_id: str) -> Path:
@@ -216,7 +217,7 @@ async def simulate(
         concurrency = 1
     run_id = run_id or new_run_id()
     root = run_root(destination, run_id)
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=False)
     roles = for_roles(model)
 
     # Durations must not jump when the host clock is corrected (common on laptops/VMs). Keep the
