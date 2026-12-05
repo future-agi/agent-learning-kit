@@ -526,3 +526,33 @@ def test_stopped_batch_preserves_skipped_step_and_refusal_code_in_completed_resu
     assert third.output is None
     assert "try again" not in third.reason.lower()
     assert "index 2" in third.reason
+
+
+@pytest.mark.parametrize(
+    "server_message",
+    [
+        "Rate limit reached. Please try again in 30 seconds.",
+        "Usage limit reached; try again later; failed_index 1",
+    ],
+)
+def test_mid_string_try_again_message_stays_whole_in_stopped_batch_reason(
+    server_message,
+):
+    reply = (
+        500,
+        {
+            "status": False,
+            "message": server_message,
+            "completed_results": [_completed(0)],
+            "failed_index": 1,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 2
+    assert result.eval_results[0].eval_id == "eval-0"
+    unrun = result.eval_results[1]
+    assert unrun.output is None
+    assert server_message in unrun.reason
