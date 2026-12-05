@@ -14,10 +14,14 @@ nothing touches the network.
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
+from fi.evals.guardrails.backends.azure import AzureBackend
 from fi.evals.guardrails.backends.base import BaseBackend
 from fi.evals.guardrails.base import Guardrails
 from fi.evals.guardrails.config import (
@@ -665,6 +669,61 @@ def _assert_refused_block(response):
     assert len(refused) == 1
     assert refused[0].passed is False
     assert refused[0].action == "block"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_azure_text_limit_refuses_instead_of_truncating(monkeypatch, mode):
+    categories = SimpleNamespace(
+        HATE="Hate", SELF_HARM="SelfHarm", SEXUAL="Sexual", VIOLENCE="Violence",
+    )
+    monkeypatch.setitem(
+        sys.modules, "azure.ai.contentsafety.models",
+        SimpleNamespace(AnalyzeTextOptions=SimpleNamespace, TextCategory=categories),
+    )
+    backend = AzureBackend(M3, endpoint="https://example.invalid", api_key="test")
+    clean = SimpleNamespace(categories_analysis=[
+        SimpleNamespace(category=name, severity=0) for name in vars(categories).values()
+    ])
+    analyze = Mock(return_value=clean)
+    backend._client = SimpleNamespace(analyze_text=analyze)
+    if mode == "async":
+        analyze = AsyncMock(return_value=clean)
+        client = MagicMock()
+        client.__aenter__.return_value = SimpleNamespace(analyze_text=analyze)
+        monkeypatch.setitem(
+            sys.modules, "azure.ai.contentsafety.aio",
+            SimpleNamespace(ContentSafetyClient=Mock(return_value=client)),
+        )
+        monkeypatch.setitem(
+            sys.modules, "azure.core.credentials", SimpleNamespace(AzureKeyCredential=str),
+        )
+
+    guardrails = _build(monkeypatch, [backend], fail_open=True)
+    at_limit = "é" * 10_000
+    refused = _screen(guardrails, at_limit + "x", mode)
+    _assert_refused_block(refused)
+    assert "10,000" in refused.results[0].reason
+    analyze.assert_not_called()
+
+    allowed = _screen(guardrails, at_limit, mode)
+    assert allowed.passed is True
+    assert [r.category for r in allowed.results] == ["safe"]
+    analyze.assert_called_once()
+    assert analyze.call_args.args[0].text == at_limit
+
+
+def test_parallel_timeout_keeps_azure_length_refusal(monkeypatch):
+    # The first backend occupies the only worker past the deadline.
+    slow = _Stub(M1, delay=0.2)
+    azure = AzureBackend(M3, endpoint="https://example.invalid", api_key="test")
+    guardrails = _build(
+        monkeypatch, [slow, azure], parallel=True, max_workers=1, timeout_ms=20, fail_open=True,
+    )
+
+    response = guardrails.screen_input("x" * 10_001)
+
+    _assert_refused_block(response)
+    assert any(r.model == M3.value and r.category == "refused" for r in response.results)
 
 
 @pytest.mark.parametrize(
