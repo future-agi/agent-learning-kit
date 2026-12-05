@@ -56,7 +56,8 @@ def resolve(
         ("telemetry", telemetry, Telemetry),
     ):
         variable = f"ALK_{name.upper()}"
-        value = argument if argument is not None else source.get(variable)
+        # A blank variable (CI passing an undefined one through) is unset, not invalid.
+        value = argument if argument is not None else (source.get(variable) or "").strip() or None
         origin = "argument" if argument is not None else variable
         if value is None and name == "telemetry":
             for legacy in ("AGENT_LEARNING_TELEMETRY",):  # HARNESS_OBSERVABILITY gates tracing only

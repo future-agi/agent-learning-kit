@@ -74,3 +74,12 @@ def test_keys_present_requires_both_non_repository_names(api, secret):
     assert not keys_present({api: "test-key"})
     env["ALK_REPOSITORY_ENV_NAMES"] = secret
     assert not keys_present(env)
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_a_blank_env_value_is_unset(blank):
+    # CI passes `ALK_TELEMETRY: ${{ vars.ALK_TELEMETRY }}` through as "" when the variable is not defined.
+    assert resolve(environ={"ALK_TELEMETRY": blank, "ALK_EXECUTION": blank}) == resolve(environ={})
+    mode = resolve(environ={"ALK_TELEMETRY": blank, "AGENT_LEARNING_TELEMETRY": "off"})
+    assert mode.telemetry is Telemetry.OFF
+    assert mode.decided_by["telemetry"] == "AGENT_LEARNING_TELEMETRY"
