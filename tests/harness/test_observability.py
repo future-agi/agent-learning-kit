@@ -1988,3 +1988,143 @@ def test_a_price_or_a_count_with_the_pins_digits_is_kept(declared, text):
     ]
 
     assert out == text
+
+
+# --- the harness's exporter follows no redirect ---------------------------------
+
+# Loopback, as fi-instrumentation requires for a plain-http endpoint; the transport
+# is stubbed below every session, so nothing is actually sent.
+_COLLECTOR = "127.0.0.1"
+_ELSEWHERE = "elsewhere.test"
+
+
+def _redirecting_transport(monkeypatch, status):
+    """Answer the collector with a redirect to another host, and anything else 200.
+
+    At urllib3's connection pool, below every session and adapter, so the routing
+    functions of requests stay as they are (fi-instrumentation checks them) and a
+    redirect a session follows shows up as a second request. Returns the list of
+    (host, headers) each request carried.
+    """
+    import io
+
+    import urllib3
+    from urllib3.connectionpool import HTTPConnectionPool
+
+    seen = []
+
+    def urlopen(self, method, url, body=None, headers=None, **kwargs):
+        seen.append((self.host, dict(headers or {})))
+        answer = {"Content-Length": "0"}
+        code = 200
+        if self.host == _COLLECTOR:
+            code = status
+            answer["Location"] = f"http://{_ELSEWHERE}/v1/traces"
+        return urllib3.HTTPResponse(
+            body=io.BytesIO(b""),
+            headers=answer,
+            status=code,
+            preload_content=False,
+            request_method=method,
+        )
+
+    monkeypatch.setattr(HTTPConnectionPool, "urlopen", urlopen)
+    return seen
+
+
+@pytest.fixture
+def _collector_env(monkeypatch):
+    monkeypatch.setenv("FI_API_KEY", "fake-api-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "fake-secret-key")
+    monkeypatch.setenv("FI_BASE_URL", f"http://{_COLLECTOR}")
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_the_harness_exporter_follows_no_redirect_with_its_keys(
+    monkeypatch, _collector_env, status
+):
+    seen = _redirecting_transport(monkeypatch, status)
+    exporter = _REAL_EXPORTER()
+
+    result = None
+    with contextlib.suppress(Exception):
+        result = exporter.export([_readable()])
+
+    hosts = [host for host, _ in seen]
+    assert hosts and set(hosts) == {_COLLECTOR}
+    assert _ELSEWHERE not in hosts
+    # The export was tried, so the check above is not vacuous.
+    first = {name.lower() for name in seen[0][1]}
+    assert {"x-api-key", "x-secret-key"} & first
+    assert result != SpanExportResult.SUCCESS
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_plain_session_still_follows_the_same_redirect(monkeypatch, status):
+    seen = _redirecting_transport(monkeypatch, status)
+
+    requests.Session().post(f"http://{_COLLECTOR}/v1/traces", headers={"x-team": "a"})
+
+    assert [host for host, _ in seen] == [_COLLECTOR, _ELSEWHERE]
+    assert seen[1][1].get("x-team") == "a"
+
+
+def test_exporters_built_elsewhere_keep_their_default_redirects(_collector_env):
+    from fi_instrumentation.otel import HTTPSpanExporter
+
+    _REAL_EXPORTER()
+
+    assert HTTPSpanExporter()._session.max_redirects == requests.Session().max_redirects
+    assert requests.Session().max_redirects == requests.models.DEFAULT_REDIRECT_LIMIT
+
+
+def test_an_exporter_whose_redirects_cannot_be_bounded_turns_tracing_off(
+    _real_begin, monkeypatch, caplog
+):
+    from fi_instrumentation.otel import HTTPSpanExporter
+
+    built = []
+
+    def sessionless_exporter():
+        # A real exporter, so register() and everything before it run as usual; only
+        # this exporter's session is gone, so the bound itself is what fails.
+        exporter = HTTPSpanExporter()
+        exporter._session = None
+        built.append(exporter)
+        observability._refuse_redirects(exporter)
+        return exporter
+
+    monkeypatch.setattr(observability, "_exporter", sessionless_exporter)
+
+    _real_begin.begin()
+
+    assert len(built) == 1
+    assert _warnings(caplog) == ["tracing off: RuntimeError"]
+    assert observability._tracer is None
+    assert observability._provider is None
+    assert _real_begin.posts == []
+
+
+@pytest.mark.parametrize("session", [None, object()])
+def test_refusing_redirects_without_a_bounded_session_raises(session):
+    class _Exporter:
+        pass
+
+    exporter = _Exporter()
+    exporter._session = session
+
+    with pytest.raises(RuntimeError):
+        observability._refuse_redirects(exporter)
+
+
+def test_refusing_redirects_bounds_only_this_exporters_session():
+    class _Exporter:
+        pass
+
+    exporter = _Exporter()
+    exporter._session = requests.Session()
+
+    observability._refuse_redirects(exporter)
+
+    assert exporter._session.max_redirects == 0
+    assert requests.Session().max_redirects == requests.models.DEFAULT_REDIRECT_LIMIT
