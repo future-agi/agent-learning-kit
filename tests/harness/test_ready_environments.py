@@ -174,6 +174,43 @@ def test_the_command_line_refuses_an_unknown_world(tmp_path, capsys):
         ready.main(["--out", str(tmp_path), "--world", "nowhere"])
 
 
+def test_a_world_that_cannot_be_sealed_is_held_back(tmp_path, monkeypatch):
+    def seal(world, out, *, postgres_dsn):
+        if world == "hr":
+            raise ReleaseError("ready_environment_splits_invalid", "broken ledger")
+        return {"name": world}
+
+    monkeypatch.setattr(ready, "seal", seal)
+    manifest = ready.publish(
+        tmp_path / "out",
+        postgres_dsn="postgresql://unused",
+        version="1.2.3",
+        revision="abc",
+        worlds=("banking", "hr", "retail"),
+    )
+    assert manifest["environments"] == [{"name": "banking"}, {"name": "retail"}]
+    assert manifest["held_back"] == {
+        "hr": "ready_environment_splits_invalid: broken ledger"
+    }
+    assert manifest == json.loads((tmp_path / "out" / ready.MANIFEST).read_text())
+
+
+def test_a_release_with_every_world_held_back_fails(tmp_path, monkeypatch):
+    def seal(world, out, *, postgres_dsn):
+        raise ReleaseError("ready_environment_splits_invalid", "broken ledger")
+
+    monkeypatch.setattr(ready, "seal", seal)
+    with pytest.raises(ReleaseError) as error:
+        ready.publish(
+            tmp_path / "out",
+            postgres_dsn="postgresql://unused",
+            version="1.2.3",
+            revision="abc",
+            worlds=("banking", "hr"),
+        )
+    assert error.value.code == "ready_environment_none"
+
+
 @pytest.mark.skipif(not DSN, reason="set ALK_RELEASE_POSTGRES_DSN")
 def test_a_published_world_is_what_the_list_names(tmp_path):
     out = tmp_path / "out"

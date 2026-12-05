@@ -7,7 +7,8 @@ The ready environments are the vertical environments of this package's README; t
 capabilities and the `appointment_booking` reference are not customer-facing. Each world is built
 and sealed as its own `build` would, with the suite proved on PostgreSQL, then packed as
 `ready-environment-<name>.tar.gz` holding `environment/` and `suite/`. `ready-environments.json` lists each
-archive with its SHA-256 and both release digests. The release workflow attaches all of them to a
+archive with its SHA-256 and both release digests. A world that cannot be sealed is held back: the list
+names it under `held_back` with the reason, and the other worlds still ship. The release workflow attaches all of them to a
 GitHub release, and the platform registers what the list names on every deploy.
 
 Each ready suite commits its canonical train/test assignments in `suite/splits.json`;
@@ -169,11 +170,25 @@ def publish(
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         raise ReleaseError("ready_environment_invalid", f"{out} is not empty")
+    # A world that cannot be sealed is held back from this release with its reason; the others
+    # still ship. A release with nothing to ship fails.
+    environments, held_back = [], {}
+    for world in worlds:
+        try:
+            environments.append(seal(world, out, postgres_dsn=postgres_dsn))
+        except ReleaseError as exc:
+            held_back[world] = f"{exc.code}: {exc.detail}"
+    if not environments:
+        raise ReleaseError(
+            "ready_environment_none",
+            f"every ready world was held back: {json.dumps(held_back, sort_keys=True)}",
+        )
     manifest = {
         "schema_version": SCHEMA,
         "alk_version": version,
         "alk_source_revision": revision,
-        "environments": [seal(world, out, postgres_dsn=postgres_dsn) for world in worlds],
+        "environments": environments,
+        "held_back": held_back,
     }
     (out / MANIFEST).write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -230,6 +245,11 @@ def main(argv: list[str] | None = None) -> int:
     except ReleaseError as exc:
         print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
         return 1
+    for world, reason in manifest["held_back"].items():
+        print(
+            f"::warning::{world} is held back from this release: {reason}",
+            file=sys.stderr,
+        )
     print(json.dumps({world["name"]: world["sha256"] for world in manifest["environments"]}))
     return 0
 
