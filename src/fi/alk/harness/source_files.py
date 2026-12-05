@@ -10,8 +10,10 @@ from .backends.files import secret_text
 
 SOURCE_IGNORED = {
     '.git', '.venv', 'node_modules', '__pycache__', '.pytest_cache',
-    '.mypy_cache', '.ruff_cache', 'environment-bundle', 'runs', 'generic-harness',
+    '.mypy_cache', '.ruff_cache',
 }
+# ALK output folders, skipped only at the source root: a nested `runs/` may be the agent's own package.
+ROOT_OUTPUTS = {'environment-bundle', 'runs', 'generic-harness'}
 _APPLEDOUBLE_MAGIC = b'\x00\x05\x16\x07'
 
 
@@ -38,6 +40,7 @@ def source_files(source: Path, excluded: set[Path]) -> Iterator[tuple[Path, str]
     excluded = excluded | {path.resolve() for path in plan_secrets(source, environ).files.values()}
     for root, dirs, files in os.walk(source, followlinks=False):
         dirs[:] = sorted(d for d in dirs if d not in SOURCE_IGNORED
+                         and not (d in ROOT_OUTPUTS and Path(root) == source)
                          and not (Path(root) / d).is_symlink()
                          and (Path(root) / d).resolve() not in excluded)
         for name in sorted(files):

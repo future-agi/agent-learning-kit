@@ -274,3 +274,17 @@ def test_fingerprint_excludes_declared_credential_file(tmp_path, monkeypatch):
     assert {relative for _, relative in _source_files(source, set(plan.files.values()))} == {'agent.py'}
     (source / 'key.json').write_text('changed-private-content')
     assert source_fingerprint(source) == expected
+
+
+@pytest.mark.parametrize("directory", ["runs", "generic-harness", "environment-bundle"])
+def test_a_nested_package_named_like_alk_output_is_uploaded_and_fingerprinted(tmp_path, directory):
+    from fi.alk.harness.submit import _source_files
+
+    (tmp_path / 'agent.py').write_text('print(42)')
+    module = tmp_path / 'src' / 'app' / directory / '__init__.py'
+    module.parent.mkdir(parents=True)
+    module.write_text('VALUE = 1\n')
+    assert f'src/app/{directory}/__init__.py' in {relative for _, relative in _source_files(tmp_path, set())}
+    before = source_fingerprint(tmp_path)
+    module.write_text('VALUE = 2\n')
+    assert source_fingerprint(tmp_path) != before
