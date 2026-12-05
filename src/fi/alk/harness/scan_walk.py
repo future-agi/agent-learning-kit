@@ -36,6 +36,7 @@ from .framework_detection import (
     _has_long_line,
     _is_side_file,
     _is_side_part,
+    _is_test_file,
     _OverBudget,
     _own_modules,
     _read_file,
@@ -696,12 +697,18 @@ class _OwnReader:
             self.imports[key] = None
 
 
-def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
+def _python_facts(data: bytes, shadowed: frozenset[str], path: str = "") -> _Facts:
     """Raises for a file that has to count as unread."""
     if _has_long_line(data):
         raise _Unread()
     work = _Work(_FILE_WORK)
     scan = _FileScan(shadowed, frozenset(), work)
+    parts = path.split("/")
+    if _is_test_file(parts[-1]) or not {"test", "tests"}.isdisjoint(parts[:-1]):
+        # A test can define an agent, but running a fixture does not define one.
+        scan.ignored_builders = frozenset(
+            {"Runner", "InMemoryRunner", "RealtimeRunner"}
+        )
     if _scan_file(data, scan, read_uses=True):
         raise _Unread()
     own = _OwnReader()
@@ -1145,7 +1152,8 @@ class _Walk:
         try:
             data = self.reader.read(full)
             if name.endswith(".py"):
-                self._keep_facts(path, _python_facts(data, self.shadowed.for_folder(folder)))
+                facts = _python_facts(data, self.shadowed.for_folder(folder), path)
+                self._keep_facts(path, facts)
             elif name == _LANGGRAPH:
                 self._keep_graphs(path, self._graph_targets(folder, data))
             else:
@@ -1750,7 +1758,9 @@ class _Description:
             return
         try:
             if name.endswith(".py"):
-                self.facts[path] = _python_facts(data, self.shadowed.for_folder(folder))
+                self.facts[path] = _python_facts(
+                    data, self.shadowed.for_folder(folder), path
+                )
             else:
                 self.script_env |= _script_names(data)
         except _FILE_ERRORS:
