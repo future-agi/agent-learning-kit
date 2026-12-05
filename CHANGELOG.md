@@ -4,6 +4,7 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Evaluation calls (`Evaluator.evaluate`) now read a stopped batch directly from `completed_results` and `failed_index` in the response body regardless of HTTP status, keeping finished items without resending the batch; HTTP 400 responses are no longer retried, while 500 responses without completed results are still retried. `EvalResult` now exposes optional `skipped_step` and `refusal_code` fields reported by the API.
 - `Protect.protect` reports a check that did not run as `"failed"` with a `refusals` entry instead of `"passed"`:
   a rule check that times out, runs out of the time budget (`timeout=0` included), raises, or gets no readable
   verdict. New refusal codes: `timeout`, `budget_exhausted`, `no_verdict`, `check_error`, `transport` and
