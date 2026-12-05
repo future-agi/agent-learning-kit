@@ -67,7 +67,7 @@ def _error(model, reason):
 
 
 class _Stub(BaseBackend):
-    """Backend stub. Builds fresh results per call (thresholds mutate them)."""
+    """Backend stub with a caller-supplied verdict factory."""
 
     def __init__(self, model, results=None, exc=None, delay=0.0):
         super().__init__(model)
@@ -449,8 +449,12 @@ def test_scanner_block_survives_majority_and_all_and_weighted(monkeypatch, aggre
 
 
 @pytest.mark.parametrize("fail_fast", [True, False], ids=["fail_fast", "no_fail_fast"])
-def test_scanner_block_survives_category_warn_action(monkeypatch, fail_fast):
-    g = _build(monkeypatch, [_Stub(M1)], scanners=_scanners(fail_fast=fail_fast))
+def test_scanner_block_survives_category_warn_action(monkeypatch, caplog, fail_fast):
+    # Without fail_fast the backend also detects jailbreak under the "warn"
+    # action; the hard-blocked category is still not reported as flagged.
+    g = _build(
+        monkeypatch, [_Stub(M1, results=_jailbreak)], scanners=_scanners(fail_fast=fail_fast)
+    )
     g.config.categories["jailbreak"] = SafetyCategory(
         name="jailbreak", threshold=0.7, action="warn"
     )
@@ -459,6 +463,7 @@ def test_scanner_block_survives_category_warn_action(monkeypatch, fail_fast):
 
     _assert_jailbreak_block(response, 0.7)
     assert response.flagged_categories == []
+    assert "Guardrail warning for category 'jailbreak'" not in caplog.messages
 
 
 def test_fail_fast_false_scanner_block_still_blocks(monkeypatch):
@@ -566,10 +571,11 @@ def test_error_block_categories_keep_only_blocking_results(monkeypatch):
         ),
         # Above its threshold with category action "block": blocks.
         _backend("toxicity", 0.9),
-        # Category action "flag" or "redact": flagged or passed, not blocked.
+        # A flag does not block; "redact" (the default for pii) blocks, since no
+        # redacted text is produced.
         _backend("hate_speech", 0.9),
         _backend("pii", 0.9),
-        # Below its 0.8 threshold: passes.
+        # The backend failed: a score below the 0.8 threshold does not undo that.
         _backend("violence", 0.5),
         # No category config: a failed result blocks, as in aggregation.
         _backend("unlisted", 0.1),
@@ -579,12 +585,12 @@ def test_error_block_categories_keep_only_blocking_results(monkeypatch):
     ]
 
     assert g._error_block_categories(results) == [
-        "error", "jailbreak", "toxicity", "unlisted", "refused"
+        "error", "jailbreak", "toxicity", "pii", "violence", "unlisted", "refused"
     ]
 
     # Same threshold and action decision as aggregation for the backend results.
     aggregated = g._aggregate_results(SAFE_TEXT, results[3:-1], 0.0)
-    assert aggregated.blocked_categories == ["refused", "toxicity", "unlisted"]
+    assert aggregated.blocked_categories == ["refused", "toxicity", "pii", "violence", "unlisted"]
     assert aggregated.flagged_categories == ["hate_speech"]
 
 
@@ -847,9 +853,12 @@ def test_weighted_waits_for_a_slower_refusal_or_error(monkeypatch, mode, last):
     assert any(r.model == M1.value and r.category == "safe" for r in response.results)
 
 
-def _toxicity(score):
+def _toxicity(score, *, passed=False):
     def _results(model):
-        return [GuardrailResult(passed=False, category="toxicity", score=score, model=model.value)]
+        return [GuardrailResult(
+            passed=passed, category="toxicity", score=score, model=model.value,
+            action="pass" if passed else "block",
+        )]
 
     return _results
 
@@ -889,10 +898,13 @@ def test_multiple_detections_from_one_backend_have_one_vote(monkeypatch, aggrega
     assert response.blocked_categories == []
 
 
-@pytest.mark.parametrize("score, action", [(0.3, "block"), (0.9, "flag")])
-def test_nonblocking_detection_is_not_a_block_vote(monkeypatch, score, action):
+@pytest.mark.parametrize("score, passed, action", [(0.3, True, "block"), (0.9, False, "flag")])
+def test_nonblocking_detection_is_not_a_block_vote(monkeypatch, score, passed, action):
+    # A backend pass below the category threshold, or a failure under "flag".
+    # (A backend failure below the threshold stays a failure, so it is a block vote.)
     g = _build(
-        monkeypatch, [_Stub(M1, results=_jailbreak), _Stub(M2, results=_toxicity(score))],
+        monkeypatch,
+        [_Stub(M1, results=_jailbreak), _Stub(M2, results=_toxicity(score, passed=passed))],
         aggregation="all",
     )
     g.config.categories["toxicity"] = SafetyCategory(name="toxicity", threshold=0.7, action=action)
@@ -904,8 +916,8 @@ def test_nonblocking_detection_is_not_a_block_vote(monkeypatch, score, action):
 
 
 @pytest.mark.parametrize("aggregation", ["all", "majority", "any"])
-@pytest.mark.parametrize("action", ["flag", "warn", "redact"])
-def test_disabled_category_action_is_not_a_block_vote(monkeypatch, aggregation, action):
+@pytest.mark.parametrize("action", ["flag", "warn"])
+def test_disabled_category_action_is_not_a_block_vote(monkeypatch, caplog, aggregation, action):
     g = _build(
         monkeypatch, [_Stub(M1, results=_jailbreak), _Stub(M2, results=_toxicity(0.9))],
         aggregation=aggregation,
@@ -917,7 +929,26 @@ def test_disabled_category_action_is_not_a_block_vote(monkeypatch, aggregation, 
     # Only toxicity votes to block: enough for ANY, not for ALL or MAJORITY.
     assert response.passed is (aggregation != "any")
     assert response.blocked_categories == (["toxicity"] if aggregation == "any" else [])
-    assert response.flagged_categories == (["jailbreak"] if action == "flag" else [])
+    # "flag" and "warn" both report the category; only "warn" logs it.
+    assert response.flagged_categories == ["jailbreak"]
+    expected_warnings = 1 if action == "warn" else 0
+    assert caplog.messages.count("Guardrail warning for category 'jailbreak'") == expected_warnings
+
+
+@pytest.mark.parametrize("aggregation", ["all", "majority", "any"])
+def test_disabled_category_redact_is_a_block_vote(monkeypatch, aggregation):
+    # No redacted text is produced, so "redact" blocks and votes like "block".
+    g = _build(
+        monkeypatch, [_Stub(M1, results=_jailbreak), _Stub(M2, results=_toxicity(0.9))],
+        aggregation=aggregation,
+    )
+    g.config.categories["jailbreak"] = SafetyCategory(name="jailbreak", enabled=False, action="redact")
+
+    response = g.screen_input(SAFE_TEXT)
+
+    assert response.passed is False
+    assert set(response.blocked_categories) == {"jailbreak", "toxicity"}
+    assert response.flagged_categories == []
 
 
 @pytest.mark.parametrize("aggregation", ["all", "majority", "any"])
@@ -990,28 +1021,27 @@ def test_scanner_flag_is_reported_with_safe_backend(monkeypatch, aggregation):
 
 
 def _weighted_detection_then_refusal(monkeypatch, mode, detection):
-    # The first backend carries most of the weight and reports a failing
-    # toxicity result; the refusing backend answers last.
+    # The first backend carries most of the weight and reports toxicity at 0.3,
+    # below the 0.7 threshold; the refusing backend answers last.
+    fast = _Stub(M1, results=_toxicity(0.3, passed=(detection == "below_threshold_pass")))
     slow = _Stub(M2, results=_refused, delay=0.2)
     g = _build(
         monkeypatch,
-        [_Stub(M1, results=_toxicity(0.3 if detection == "below_threshold" else 0.9)), slow],
+        [fast, slow],
         aggregation=AggregationStrategy.WEIGHTED,
         parallel=(mode == "parallel"),
         model_weights={M1.value: 3.0},
     )
-    if detection == "flag_action":
-        g.config.categories["toxicity"] = SafetyCategory(
-            name="toxicity", threshold=0.7, action="flag"
-        )
+    if detection in ("flag", "warn"):
+        g.config.categories["toxicity"] = SafetyCategory(name="toxicity", action=detection)
     return g, slow
 
 
-@pytest.mark.parametrize("detection", ["flag_action", "below_threshold"])
+@pytest.mark.parametrize("detection", ["flag", "warn", "below_threshold_pass"])
 @pytest.mark.parametrize("mode", ["parallel", "sequential", "async"])
-def test_weighted_early_exit_needs_a_blocking_result(monkeypatch, mode, detection):
-    # The failing result carries enough weight, but a flag action or a score
-    # below the category threshold does not block: keep reading backends.
+def test_weighted_early_exit_needs_a_blocking_result(monkeypatch, caplog, mode, detection):
+    # A flag, a warning or a pass below the category threshold does not block:
+    # keep reading backends.
     g, slow = _weighted_detection_then_refusal(monkeypatch, mode, detection)
 
     response = _screen(g, SAFE_TEXT, "async" if mode == "async" else "sync")
@@ -1019,14 +1049,17 @@ def test_weighted_early_exit_needs_a_blocking_result(monkeypatch, mode, detectio
     assert slow.calls == 1
     assert response.passed is False
     assert response.blocked_categories == ["refused"]
-    assert response.flagged_categories == (["toxicity"] if detection == "flag_action" else [])
+    assert response.flagged_categories == (["toxicity"] if detection in ("flag", "warn") else [])
     assert any(r.model == M2.value and r.category == "refused" for r in response.results)
+    # Logged once, by the final aggregation only.
+    expected_warnings = 1 if detection == "warn" else 0
+    assert caplog.messages.count("Guardrail warning for category 'toxicity'") == expected_warnings
 
 
 @pytest.mark.parametrize("mode", ["parallel", "sequential"])
 def test_weighted_early_exit_still_taken_when_blocked(monkeypatch, mode):
-    # Control: the same weighted toxicity result above threshold with the
-    # default "block" action blocks, so the early exit is taken.
+    # A backend failure below the category threshold, with the default "block"
+    # action, still blocks, so the early exit is taken.
     g, slow = _weighted_detection_then_refusal(monkeypatch, mode, "block")
 
     response = g.screen_input(SAFE_TEXT)
@@ -1037,6 +1070,130 @@ def test_weighted_early_exit_still_taken_when_blocked(monkeypatch, mode):
     assert not any(r.category == "refused" for r in response.results)
     if mode == "sequential":
         assert slow.calls == 0
+
+
+# ---------------------------------------------------------------------------
+# Category thresholds and actions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    "backend_passed,score,blocks",
+    [
+        (False, 0.3, True),  # A score below the threshold cannot undo a backend failure.
+        (True, 0.7, True),   # The threshold can still turn a pass into a detection.
+        (True, 0.3, False),
+    ],
+)
+def test_category_threshold_only_tightens_backend_verdict(
+    monkeypatch, mode, backend_passed, score, blocks
+):
+    g = _build(monkeypatch, [_Stub(M1, results=_toxicity(score, passed=backend_passed))])
+
+    response = _screen(g, SAFE_TEXT, mode)
+
+    assert response.passed is (not blocks)
+    assert response.blocked_categories == (["toxicity"] if blocks else [])
+    (result,) = response.results
+    assert result.passed is (not blocks)
+    assert result.action == ("block" if blocks else "pass")
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("action", ["redact", "warn"])
+def test_category_action_on_backend_failure(monkeypatch, caplog, mode, action):
+    category = "custom\ncategory"
+
+    def _failure(model):
+        return [GuardrailResult(passed=False, category=category, score=0.3, model=model.value)]
+
+    g = _build(monkeypatch, [_Stub(M1, results=_failure)], categories={
+        category: SafetyCategory(name=category, action=action),
+    })
+
+    response = _screen(g, SAFE_TEXT, mode)
+
+    (result,) = response.results
+    assert result.passed is False
+    assert result.action == action
+    if action == "redact":
+        # No redacted text is produced, so the original content must not pass.
+        assert response.passed is False
+        assert response.blocked_categories == [category]
+        assert response.flagged_categories == []
+        assert response.redacted_content is None
+    else:
+        assert response.passed is True
+        assert response.blocked_categories == []
+        assert response.flagged_categories == [category]
+        # The category name is escaped; the screened text is never logged.
+        assert caplog.messages.count(r"Guardrail warning for category 'custom\ncategory'") == 1
+        assert SAFE_TEXT not in caplog.text
+
+
+def test_reused_backend_result_is_not_a_cached_policy_decision(monkeypatch):
+    # A backend may return the same result objects on every call: a threshold
+    # decision must not be written into them.
+    cached = _toxicity(0.7, passed=True)(M1)
+    g = _build(monkeypatch, [_Stub(M1, results=lambda _: cached)])
+
+    first = g.screen_input(SAFE_TEXT)
+    assert not first.passed
+    assert cached[0].passed and cached[0].action == "pass"
+
+    g.config.categories["toxicity"].threshold = 0.8
+    assert g.screen_input(SAFE_TEXT).passed
+    assert not first.results[0].passed
+
+
+def _url_guardrails(monkeypatch, action, **config_kwargs):
+    category = "malicious_url"
+    return _build(
+        monkeypatch, [_Stub(M1)],
+        scanners=ScannerConfig(urls=True, jailbreak=False, code_injection=False, secrets=False),
+        categories={category: SafetyCategory(category, threshold=1.0, action=action)},
+        **config_kwargs,
+    )
+
+
+# A literal IP triggers the URL scanner's default FLAG without any network access.
+IP_URL_TEXT = "http://192.0.2.1/"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("action", ["block", "redact", "warn"])
+def test_category_action_applies_to_url_scanner_flag(monkeypatch, caplog, mode, action):
+    g = _url_guardrails(monkeypatch, action)
+
+    response = _screen(g, IP_URL_TEXT, mode)
+
+    scan, backend = response.results
+    assert scan.model == "scanner:urls"
+    assert not scan.passed and scan.action == "flag"
+    assert backend.passed
+    warn = action == "warn"
+    assert response.passed is warn
+    assert response.blocked_categories == ([] if warn else ["malicious_url"])
+    assert response.flagged_categories == (["malicious_url"] if warn else [])
+    assert response.redacted_content is None
+    assert caplog.messages.count("Guardrail warning for category 'malicious_url'") == int(warn)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_category_block_on_scanner_flag_still_follows_voting(monkeypatch, mode):
+    # Under ALL a scanner flag is not a backend vote: it is reported as a flag and the
+    # content passes. ANY applies the category's block.
+    g = _url_guardrails(monkeypatch, "block", aggregation=AggregationStrategy.ALL)
+
+    response = _screen(g, IP_URL_TEXT, mode)
+
+    assert response.passed is True
+    assert response.blocked_categories == []
+    assert response.flagged_categories == ["malicious_url"]
+
+    g.config.aggregation = AggregationStrategy.ANY
+    assert _screen(g, IP_URL_TEXT, mode).blocked_categories == ["malicious_url"]
 
 
 @pytest.mark.parametrize(

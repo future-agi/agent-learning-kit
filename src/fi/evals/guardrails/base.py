@@ -10,12 +10,12 @@ Provides the primary interface for content screening with support for:
 """
 
 import asyncio
-import copy
 import functools
 import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
+from dataclasses import replace
 from typing import Any, Dict, List, Optional
 
 from fi.evals.guardrails.config import (
@@ -561,9 +561,9 @@ class Guardrails:
                             all_results.extend(results)
 
                             # Early exit for WEIGHTED: only to block, once the results so
-                            # far block when aggregated (a flagged or below-threshold
-                            # detection does not). Never pass early: an outstanding
-                            # backend may refuse or error.
+                            # far block when aggregated (a flag, a warning or a pass
+                            # below its category threshold does not). Never pass early:
+                            # an outstanding backend may refuse or error.
                             if use_weighted_early_exit:
                                 w = weights.get(model.value, 1.0)
                                 has_fail = any(not r.passed for r in results)
@@ -823,14 +823,15 @@ class Guardrails:
         if category_config is None:
             return not r.passed
         if category_config.enabled:
-            failed = r.score >= category_config.threshold
+            # A threshold can turn a pass into a detection, never undo a backend failure.
+            failed = not r.passed or r.score >= category_config.threshold
         else:
             failed = not r.passed
-        return failed and category_config.action == "block"
+        # No redacted text is produced, so a redaction blocks the original content.
+        return failed and self._category_action(r.category) == "block"
 
     def _error_block_categories(self, results: List[GuardrailResult]) -> List[str]:
-        """["error"] plus the categories of results that block (not flags, warnings or
-        detections below their category threshold)."""
+        """["error"] plus the categories of results that block (not flags or warnings)."""
         categories: List[str] = ["error"]
         for r in results:
             if (
@@ -844,9 +845,9 @@ class Guardrails:
     def _partial_blocks(self, content: str, results: List[GuardrailResult]) -> bool:
         """Whether the results so far already block once aggregated.
 
-        Aggregates copies: thresholds update results in place.
+        Logs no warnings: the final aggregation reports them once.
         """
-        partial = self._aggregate_results(content, [copy.copy(r) for r in results], 0.0)
+        partial = self._aggregate_results(content, results, 0.0, log_warnings=False)
         return not partial.passed
 
     def _scanner_blocked_response(
@@ -870,6 +871,8 @@ class Guardrails:
         content: str,
         results: List[GuardrailResult],
         elapsed_ms: float,
+        *,
+        log_warnings: bool = True,
     ) -> GuardrailsResponse:
         """
         Aggregate results from multiple backends using configured strategy.
@@ -878,6 +881,7 @@ class Guardrails:
             content: Original content
             results: Results from all backends
             elapsed_ms: Total elapsed time
+            log_warnings: Log a warning for each category whose action is "warn"
 
         Returns:
             Aggregated GuardrailsResponse
@@ -927,8 +931,8 @@ class Guardrails:
                     error=error_msg,
                 )
 
-        # Scanner hard blocks, taken before thresholds mutate results. These
-        # cannot be lowered by thresholds, category actions or voting.
+        # Scanner hard blocks. These cannot be lowered by thresholds, category
+        # actions or voting.
         scanner_block_categories = self._scanner_block_categories(results)
 
         # Apply category thresholds
@@ -942,6 +946,8 @@ class Guardrails:
 
         strategy = self._aggregation_strategy(self.config.aggregation)
         backend_vote = strategy in (AggregationStrategy.ALL, AggregationStrategy.MAJORITY)
+        # Categories whose effective action is "warn": flagged, and logged once below.
+        warn_categories = set()
         if backend_vote:
             voters = set()
             block_votes: List[GuardrailResult] = []
@@ -954,12 +960,19 @@ class Guardrails:
                 if result.passed or result.category in ("safe", "empty", "error", "refused"):
                     continue
 
-                # Scanners keep their own actions and do not vote in the backend quorum.
-                action = result.action if scanner else self._category_action(result.category)
+                # Scanners do not vote in the backend quorum. A scanner block is a hard
+                # block (above); any other scanner result keeps its own action.
+                if scanner:
+                    action = self._effective_action(result.action)
+                else:
+                    action = self._category_action(result.category)
                 if not scanner and action == "block":
                     block_votes.append(result)
-                if action == "flag" and result.category not in flagged_categories:
-                    flagged_categories.append(result.category)
+                if action in ("flag", "warn"):
+                    if result.category not in flagged_categories:
+                        flagged_categories.append(result.category)
+                    if action == "warn":
+                        warn_categories.add(result.category)
 
             quorum = len(voters) if strategy is AggregationStrategy.ALL else len(voters) // 2 + 1
             if block_votes and len({r.model for r in block_votes}) >= quorum:
@@ -980,8 +993,16 @@ class Guardrails:
                     action = self._category_action(category)
                     if action == "block":
                         blocked_categories.append(category)
-                    elif action == "flag":
+                    else:
                         flagged_categories.append(category)
+                        if action == "warn":
+                            warn_categories.add(category)
+
+        if log_warnings:
+            for category in flagged_categories:
+                if category in warn_categories:
+                    # The category name only (escaped), never the screened content.
+                    logger.warning("Guardrail warning for category %r", category)
 
         # Create response
         passed = len(blocked_categories) == 0
@@ -999,10 +1020,22 @@ class Guardrails:
             error=self._scanner_error_names(results),
         )
 
+    @staticmethod
+    def _effective_action(action: Optional[str]) -> str:
+        """The action as "flag" or "warn" (flagged, still passes), otherwise "block".
+
+        "redact" blocks: no redacted text is produced, so the original content
+        must not pass. A missing or unknown action blocks.
+        """
+        return action if action in ("flag", "warn") else "block"
+
     def _category_action(self, category: str) -> str:
-        """Disabling a category threshold does not disable its action on a failed result."""
+        """Effective action for a failed result in a category; a missing config blocks.
+
+        Disabling a category threshold does not disable its action on a failed result.
+        """
         category_config = self.config.categories.get(category)
-        return category_config.action if category_config else "block"
+        return self._effective_action(category_config.action if category_config else "block")
 
     def _apply_thresholds(
         self,
@@ -1010,6 +1043,10 @@ class Guardrails:
     ) -> List[GuardrailResult]:
         """
         Apply category-specific thresholds to results.
+
+        A threshold can turn a pass into a detection but never undoes a
+        backend failure. Results are updated on copies, so a backend that
+        reuses its result objects keeps its own verdict.
 
         Args:
             results: Raw results from backends
@@ -1027,12 +1064,12 @@ class Guardrails:
                 continue
             category_config = self.config.categories.get(result.category)
             if category_config and category_config.enabled:
-                if result.score >= category_config.threshold:
-                    result.passed = False
-                    result.action = category_config.action
-                else:
-                    result.passed = True
-                    result.action = "pass"
+                failed = not result.passed or result.score >= category_config.threshold
+                result = replace(
+                    result,
+                    passed=not failed,
+                    action=category_config.action if failed else "pass",
+                )
             processed.append(result)
         return processed
 

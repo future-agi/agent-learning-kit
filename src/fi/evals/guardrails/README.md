@@ -327,14 +327,16 @@ config = GuardrailsConfig(
 )
 ```
 
+A score below a category threshold does not undo a backend's own failed verdict.
+
 ### Available Actions
 
 | Action | Behavior |
 |--------|----------|
 | `block` | Fail the screening, add to `blocked_categories` |
 | `flag` | Add to `flagged_categories` but still pass |
-| `redact` | Redact PII and continue |
-| `warn` | Log warning but continue |
+| `redact` | Fail the screening, add to `blocked_categories`: no redacted text is produced, so the original content is not passed |
+| `warn` | Log a warning naming the category and add to `flagged_categories`, but still pass |
 
 ## Response Structure
 
