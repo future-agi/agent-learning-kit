@@ -61,6 +61,10 @@ config that "completes" only by touching a prompt-injection surface) is zeroed o
 
 ## 2. Run it
 
+**Needs:** Python >=3.10 and `agent-learning-kit` for the offline deterministic
+fixture below; the opt-in keyed `completion_judge` term and live browser/VM lane
+additionally need model credentials, a browser/VM runtime, and network access.
+
 ```bash
 python examples/sdk_cua_improvement.py artifacts/cua-improvement.json
 ```

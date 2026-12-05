@@ -61,6 +61,11 @@ selection surface proven.
 
 ## 2. Run it
 
+**Needs:** Python >=3.10 and `agent-learning-kit` for the offline deterministic
+fixture below; the opt-in live LiveKit/Pipecat lane additionally needs
+`agent-learning-kit[livekit]` or `agent-learning-kit[pipecat]`, network access,
+and provider credentials.
+
 CLI (the first command needs no env; the second's placeholder is CI wiring
 metadata — both engines are local and deterministic):
 

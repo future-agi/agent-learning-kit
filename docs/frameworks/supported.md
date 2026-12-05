@@ -10,6 +10,8 @@ claims: []
 
 Generated from `src/fi/alk/harness/data/framework_support.json`; a test keeps this page equal to it.
 
+Only a row marked proven at Run is supported for local runs.
+
 - **Found:** the kit names the framework from the code.
 - **Read:** a real reading described the reference agent correctly.
 - **Run:** the agent ran from that reading, with five checks: start, a two-turn session, tool binding, evidence, stop. It is proven only when all five passed.

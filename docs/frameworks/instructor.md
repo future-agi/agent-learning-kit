@@ -14,7 +14,7 @@ claims: []
 doctor_checks:
   - missing_engine_modules
   - public_boundary_passed
-opt_in_lane: false
+opt_in_lane: true
 ---
 
 # Instructor: offline framework-adapter simulation
@@ -40,6 +40,8 @@ The IO surface this preset binds to is `typed_output` (one of the eight existing
 framework-adapter IO contracts), classified by adapter shape, not reinvented.
 
 ## 2. Run it
+
+**Needs:** Python >=3.10 and `agent-learning-kit` for the offline shim probe below; the optional `--live` command needs `OPENAI_API_KEY` and network access to OpenAI.
 
 CLI — the twin is executable and writes the probe artifact:
 

@@ -53,6 +53,10 @@ yields a clean-PCM loopback with a `channels` block but no `phone_survival`.
 
 ## 2. Run it
 
+**Needs:** Python >=3.10 and `agent-learning-kit` for the offline rung-2
+loopback below; the opt-in rung-3 live-provider lane additionally needs provider
+credentials and network access.
+
 ```bash
 python examples/sdk_voice_loopback.py artifacts/voice-loopback.json
 ```

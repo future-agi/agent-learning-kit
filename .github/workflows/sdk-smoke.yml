@@ -202,6 +202,15 @@ jobs:
         run: python -m pip install .
       - name: Run doctor
         run: agent-learn doctor --quiet
+      - name: Run offline quickstart in a clean directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          agent-learn init "$smoke_dir" --preset run --quiet
+          agent-learn run "$smoke_dir/manifests/run.json" --output "$smoke_dir/artifacts/run.json" --quiet
+          python -c "import json, pathlib; p=json.loads(pathlib.Path('$smoke_dir/artifacts/run.json').read_text()); assert p['kind']=='agent-learning.run.v1' and p['status']=='passed', p"
       - name: Run local text simulation
         env:
           AGENT_LEARNING_RUN_EXAMPLE_KEY: smoke
@@ -469,6 +478,7 @@ jobs:
           tests/test_environment_source_audiences.py
           tests/test_environment_inputs.py
           tests/test_environment_source_transport.py
+          tests/test_offline_quickstart_egress.py
           tests/episode
       - name: Run the LiveKit reference on the version it pins, failing if it skips
         if: matrix.dependencies == 'minimum-livekit'

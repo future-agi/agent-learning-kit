@@ -14,7 +14,7 @@ claims: []
 doctor_checks:
   - missing_engine_modules
   - public_boundary_passed
-opt_in_lane: false
+opt_in_lane: true
 ---
 
 # Strands: offline framework-adapter simulation
@@ -40,6 +40,8 @@ The IO surface this preset binds to is `message_history` (one of the eight exist
 framework-adapter IO contracts), classified by adapter shape, not reinvented.
 
 ## 2. Run it
+
+**Needs:** Python >=3.10 and `agent-learning-kit` for the offline shim probe below; the optional `--live` command needs `AWS_BEARER_TOKEN_BEDROCK` and network access to Bedrock.
 
 CLI — the twin is executable and writes the probe artifact:
 

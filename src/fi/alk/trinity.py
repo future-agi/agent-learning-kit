@@ -10381,6 +10381,10 @@ def _release_docs_executability_status(
         # The supported-frameworks page is generated from its data file, which its own tests
         # check; it has no example to run.
         "docs/frameworks/supported.md",
+        # Local ALK reference pages; checked by tests/test_offline_quickstart_egress.py.
+        "docs/reference/bundle-formats.md",
+        "docs/reference/network-boundaries.md",
+        "docs/reference/runtimes.md",
     }
 
     for path in page_paths:
