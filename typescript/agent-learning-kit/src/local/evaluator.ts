@@ -111,13 +111,21 @@ const METRIC_ERROR_CODES: readonly string[] = [
 ];
 
 /**
- * Batch verdict in the cloud result's shape: no rows, a row without output or
+ * Batch verdict in the cloud result's shape: no rows, a row without a verdict
+ * (no output, a pending output, or a `failure` flag that is not a boolean) or
  * any error is incomplete; otherwise any row marked `failure` fails the batch.
+ * Every index is read, so a hole in a sparse array counts as a missing row
+ * (array callbacks such as `some` skip holes).
  */
 function batchVerdict(rows: (EvalResult | null)[], errored: boolean): Pick<BatchRunResult, 'status' | 'reasonCode'> {
-    const incomplete = errored || rows.length === 0 ||
-        rows.some(row => !row || row.output === null || row.output === undefined);
-    const failed = rows.some(row => row?.failure === true);
+    let incomplete = errored || rows.length === 0;
+    let failed = false;
+    for (let index = 0; index < rows.length; index++) {
+        const row = rows[index];
+        if (!row || typeof row !== 'object' || row.output === null || row.output === undefined ||
+            row.output === 'Pending' || (row.failure !== undefined && typeof row.failure !== 'boolean')) incomplete = true;
+        if (row?.failure === true) failed = true;
+    }
     return {
         status: incomplete ? 'incomplete' : failed ? 'failed' : 'completed',
         reasonCode: incomplete ? 'EVALUATION_INCOMPLETE' : failed ? 'EVALUATION_FAILED' : 'EVALUATION_COMPLETED'
@@ -466,14 +474,30 @@ export class HybridEvaluator {
             if (!result || typeof result !== 'object' || Array.isArray(result)) {
                 return evaluationFailure(template, 'EVALUATION_INCOMPLETE');
             }
-            // The cloud result carries its own verdict; an incomplete one is an
-            // error. Without a status, derive the verdict (status and
-            // reasonCode) from its rows; rows that are not a list are incomplete.
+            // A cloud status is trusted only as far as its rows bear it out: the
+            // verdict is the stricter of that status, its declared reasonCode
+            // and the one derived from the rows (incomplete, then failed, then
+            // completed). A status other than completed or failed, or a
+            // reasonCode other than the three evaluation codes, is incomplete;
+            // rows that are not a list are incomplete. An incomplete result is
+            // an error.
             const rows: unknown = result.eval_results;
-            const results = result.status !== undefined ? result
-                : { ...result, ...batchVerdict(Array.isArray(rows) ? rows as (EvalResult | null)[] : [], false) };
-            const status = results.status;
-            const incomplete = status !== 'completed' && status !== 'failed';
+            const fromRows = batchVerdict(Array.isArray(rows) ? rows as (EvalResult | null)[] : [], false).status ?? 'incomplete';
+            const declared: unknown = result.status;
+            const fromCloud = declared === undefined ? fromRows
+                : declared === 'completed' ? 'completed' : declared === 'failed' ? 'failed' : 'incomplete';
+            const declaredCode: unknown = result.reasonCode;
+            const fromCode = declaredCode === undefined ? fromRows
+                : declaredCode === 'EVALUATION_COMPLETED' ? 'completed'
+                    : declaredCode === 'EVALUATION_FAILED' ? 'failed' : 'incomplete';
+            const status = fromRows === 'incomplete' || fromCloud === 'incomplete' || fromCode === 'incomplete' ? 'incomplete'
+                : fromRows === 'failed' || fromCloud === 'failed' || fromCode === 'failed' ? 'failed' : 'completed';
+            const reasonCode = status === 'incomplete' ? 'EVALUATION_INCOMPLETE'
+                : status === 'failed' ? 'EVALUATION_FAILED' : 'EVALUATION_COMPLETED';
+            // Return the cloud object itself when it already agrees; never change it.
+            const results: BatchRunResult = result.status === status && result.reasonCode === reasonCode
+                ? result : { ...result, status, reasonCode };
+            const incomplete = status === 'incomplete';
             return {
                 results,
                 executedLocally: [],
