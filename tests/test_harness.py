@@ -3910,6 +3910,81 @@ def test_semantic_worker_trace_preserves_agent_facing_arguments(tmp_path):
     assert calls[0].task_label == "Process request"
 
 
+def test_spoken_grading_keeps_only_matching_world_refusals(tmp_path, monkeypatch):
+    import asyncio
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from fi.alk.harness import catalogue
+    from fi.alk.harness.run import call, evidence, live, simulation, tools
+    from fi.alk.harness.world.handler_child import answered
+    from fi.alk.harness.world.runtime import Call
+
+    args = {"order_id": "X9"}
+    goal = catalogue.SubGoal(
+        name="looked_up",
+        check=(
+            "def check(world, calls):\n"
+            "    return None if answered(calls, 'lookup_order') else 'not answered'"
+        ),
+    )
+    goals = catalogue.Catalogue(sub_goals=[goal], suite_evals=[])
+    scenario = Scenario(name="unknown-order", sub_goals=[goal.name])
+    world = SimpleNamespace(calls=[], observe=lambda: SimpleNamespace(state={}))
+    webhook = SimpleNamespace(stop=lambda: None)
+    monkeypatch.setattr(tools, "configure_source_voice", lambda *_: None)
+    monkeypatch.setattr(tools, "missing_prerequisites", lambda *_: [])
+    wired = (world, "", webhook, None, "", {})
+    monkeypatch.setattr(live, "wire", lambda *a, **kw: wired)
+    monkeypatch.setattr(evidence, "newest_report", lambda *a, **kw: {})
+    monkeypatch.setattr(catalogue, "load_catalogue", lambda _: goals)
+
+    def place(*_, **__):
+        # The same lookup first crashed, then was refused by rule. A different order
+        # also crashed locally and never reached the world.
+        for code in ("", "world_rule"):
+            world.calls.append(
+                Call(
+                    "lookup_order",
+                    args,
+                    ok=False,
+                    refused=bool(code),
+                    refusal_code=code,
+                )
+            )
+        outcomes = [(args, "crash"), ({"order_id": "Y1"}, "crash"), (args, "not found")]
+        trace = [
+            {
+                "name": "lookup_order",
+                "arguments": given,
+                "output": text,
+                "is_error": True,
+            }
+            for given, text in outcomes
+        ]
+        (tmp_path / "agent-tool-calls.jsonl").write_text(
+            "\n".join(map(json.dumps, trace)), encoding="utf-8"
+        )
+        return 0
+
+    monkeypatch.setattr(call, "place_the_call", place)
+    with patch.dict(os.environ):
+        result = asyncio.run(
+            simulation._spoken_to(
+                scenario,
+                AgentContract(modality="voice"),
+                world,
+                tmp_path,
+                tmp_path,
+                roles={"judge": "unused"},
+            )
+        )
+    assert [(c.name, c.passed) for c in result.checkpoints] == [(goal.name, True)]
+    assert [c.refusal_code for c in world.calls] == ["", "", "world_rule"]
+    assert [c.result for c in answered(world.calls, "lookup_order")] == ["not found"]
+
+
 def test_transcript_actions_identify_the_worker_and_task() -> None:
     from fi.alk.harness.run.conversation import Transcript
     from fi.alk.harness.run.simulation import _calls_of
