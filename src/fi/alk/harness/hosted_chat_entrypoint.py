@@ -1223,7 +1223,7 @@ class HostedChatRuntime:
                 "question": question,
                 "options": options,
                 # The same review as data, for the platform's review page.
-                "data": self.workbench.approval_data(),
+                "data": getattr(self.workbench, "recovery", None) or self.workbench.approval_data(),
             },
             None,
         )
