@@ -6,6 +6,7 @@ from base64 import b64encode
 import pytest
 
 from fi.alk.harness.compile.postgres import (
+    PostgresCompileError,
     PostgresCompileResult,
     PostgresSequenceReset,
     apply_postgres,
@@ -667,3 +668,261 @@ def test_all_logical_types_round_trip_through_real_postgres() -> None:
         "source-default",
         "7",
     )
+
+
+def _integer_row(identity: str, **values: int | None) -> WorldRow:
+    return WorldRow(
+        identity=identity,
+        values={
+            name: (
+                WorldValue.null(LogicalType.INTEGER)
+                if value is None
+                else WorldValue.present(LogicalType.INTEGER, value)
+            )
+            for name, value in values.items()
+        },
+    )
+
+
+def _id_key(column: str, table: str) -> ForeignKey:
+    return ForeignKey(
+        columns=(column,), referenced_table=table, referenced_columns=("id",)
+    )
+
+
+def _tree(*rows: WorldRow) -> tuple[SourceModel, WorldIR]:
+    node = SourceTable(
+        name="node",
+        columns=(
+            _column("id", LogicalType.INTEGER, "bigint"),
+            _column("parent_id", LogicalType.INTEGER, "bigint", nullable=True),
+        ),
+        primary_key=("id",),
+        foreign_keys=(_id_key("parent_id", "node"),),
+    )
+    source = SourceModel.create(
+        source_digest=SOURCE_DIGEST, engine="postgres", tables=(node,)
+    )
+    world = WorldIR.create(
+        source_model_fingerprint=source.fingerprint,
+        tables=(WorldTable(source_name="node", rows=rows),),
+    )
+    return source, world
+
+
+def _staff() -> tuple[SourceModel, WorldIR]:
+    teams = SourceTable(
+        name="teams",
+        columns=(_column("id", LogicalType.INTEGER, "bigint"),),
+        primary_key=("id",),
+    )
+    employees = SourceTable(
+        name="employees",
+        columns=(
+            _column("id", LogicalType.INTEGER, "bigint"),
+            _column("team_id", LogicalType.INTEGER, "bigint"),
+            _column("manager_id", LogicalType.INTEGER, "bigint", nullable=True),
+            _column("mentor_id", LogicalType.INTEGER, "bigint", nullable=True),
+        ),
+        primary_key=("id",),
+        foreign_keys=(
+            _id_key("manager_id", "employees"),
+            _id_key("mentor_id", "employees"),
+            _id_key("team_id", "teams"),
+        ),
+    )
+    source = SourceModel.create(
+        source_digest=SOURCE_DIGEST, engine="postgres", tables=(employees, teams)
+    )
+    # Ordering by only one of the two self keys puts a row before a row it references.
+    world = WorldIR.create(
+        source_model_fingerprint=source.fingerprint,
+        tables=(
+            WorldTable(
+                source_name="employees",
+                rows=(
+                    _integer_row("a", id=3, team_id=1, manager_id=1, mentor_id=2),
+                    _integer_row("b", id=2, team_id=1, manager_id=1, mentor_id=None),
+                    _integer_row("c", id=1, team_id=1, manager_id=None, mentor_id=None),
+                ),
+            ),
+            WorldTable(source_name="teams", rows=(_integer_row("team", id=1),)),
+        ),
+    )
+    return source, world
+
+
+def _leaf_first_tree() -> tuple[SourceModel, WorldIR]:
+    # Identities sort each child before its parent.
+    return _tree(
+        _integer_row("a-leaf", id=3, parent_id=2),
+        _integer_row("b-child", id=2, parent_id=1),
+        _integer_row("c-root", id=1, parent_id=None),
+    )
+
+
+def test_self_referencing_rows_are_inserted_parent_first() -> None:
+    source, world = _leaf_first_tree()
+
+    compiled = compile_postgres(source, world)
+
+    assert [operation.params for operation in compiled.operations] == [
+        (1, None),
+        (2, 1),
+        (3, 2),
+    ]
+
+
+def test_rows_ordered_by_every_self_key_after_their_other_tables() -> None:
+    source, world = _staff()
+
+    compiled = compile_postgres(source, world)
+
+    assert [
+        (operation.table, operation.params[0]) for operation in compiled.operations
+    ] == [("teams", 1), ("employees", 1), ("employees", 2), ("employees", 3)]
+
+
+def _self_pointing_tree() -> tuple[SourceModel, WorldIR]:
+    # The root's parent is itself, and its child is authored first.
+    return _tree(
+        _integer_row("loop-child", id=5, parent_id=4),
+        _integer_row("loop-root", id=4, parent_id=4),
+    )
+
+
+def test_a_row_that_references_itself_is_not_a_cycle() -> None:
+    source, world = _self_pointing_tree()
+
+    compiled = compile_postgres(source, world)
+
+    assert [operation.params for operation in compiled.operations] == [
+        (4, 4),
+        (5, 4),
+    ]
+
+
+def test_self_referencing_row_cycles_fail_with_a_stable_diagnostic() -> None:
+    # A row below the cycle cannot be placed either, but it is not in the cycle.
+    source, world = _tree(
+        _integer_row("below", id=4, parent_id=1),
+        _integer_row("first", id=1, parent_id=2),
+        _integer_row("root", id=3, parent_id=None),
+        _integer_row("second", id=2, parent_id=1),
+    )
+
+    with pytest.raises(PostgresCompileError, match="seed_order_invalid") as error:
+        compile_postgres(source, world)
+    assert error.value.code == "seed_order_invalid"
+    assert error.value.message == (
+        "rows of node reference each other in a cycle: first, second"
+    )
+
+
+def test_a_row_between_two_row_cycles_is_not_named_as_in_a_cycle() -> None:
+    source, _ = _staff()
+    # "bridge" follows one cycle by manager and leads to the other by mentor.
+    world = WorldIR.create(
+        source_model_fingerprint=source.fingerprint,
+        tables=(
+            WorldTable(
+                source_name="employees",
+                rows=(
+                    _integer_row("a1", id=1, team_id=1, manager_id=2, mentor_id=None),
+                    _integer_row("a2", id=2, team_id=1, manager_id=1, mentor_id=None),
+                    _integer_row("b1", id=4, team_id=1, manager_id=5, mentor_id=3),
+                    _integer_row("b2", id=5, team_id=1, manager_id=4, mentor_id=None),
+                    _integer_row("below", id=6, team_id=1, manager_id=4, mentor_id=None),
+                    _integer_row("bridge", id=3, team_id=1, manager_id=1, mentor_id=None),
+                    _integer_row("root", id=7, team_id=1, manager_id=None, mentor_id=None),
+                ),
+            ),
+            WorldTable(source_name="teams", rows=(_integer_row("team", id=1),)),
+        ),
+    )
+
+    with pytest.raises(PostgresCompileError, match="seed_order_invalid") as error:
+        compile_postgres(source, world)
+    assert error.value.message == (
+        "rows of employees reference each other in a cycle: a1, a2, b1, b2"
+    )
+
+
+def test_table_cycles_still_fail_with_a_stable_diagnostic() -> None:
+    def table(name: str, target: str) -> SourceTable:
+        return SourceTable(
+            name=name,
+            columns=(
+                _column("id", LogicalType.INTEGER, "bigint"),
+                _column("other_id", LogicalType.INTEGER, "bigint"),
+            ),
+            primary_key=("id",),
+            foreign_keys=(_id_key("other_id", target),),
+        )
+
+    source = SourceModel.create(
+        source_digest=SOURCE_DIGEST,
+        engine="postgres",
+        tables=(table("a", "b"), table("b", "a")),
+    )
+    world = WorldIR.create(
+        source_model_fingerprint=source.fingerprint,
+        tables=tuple(
+            WorldTable(
+                source_name=name, rows=(_integer_row(f"{name}-1", id=1, other_id=1),)
+            )
+            for name in ("a", "b")
+        ),
+    )
+
+    with pytest.raises(PostgresCompileError, match="seed_order_invalid") as error:
+        compile_postgres(source, world)
+    assert error.value.code == "seed_order_invalid"
+
+
+def test_self_referencing_rows_apply_to_real_postgres() -> None:
+    dsn = os.environ.get("ALK_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("set ALK_TEST_POSTGRES_DSN to run the real compiler test")
+    psycopg = pytest.importorskip("psycopg")
+    tree_source, tree_world = _leaf_first_tree()
+    staff_source, staff_world = _staff()
+    tree = compile_postgres(tree_source, tree_world, schema="compiler_self_reference")
+    loop_source, loop_world = _self_pointing_tree()
+    loop = compile_postgres(loop_source, loop_world, schema="compiler_self_reference")
+    staff = compile_postgres(
+        staff_source, staff_world, schema="compiler_self_reference"
+    )
+
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        connection.execute("DROP SCHEMA IF EXISTS compiler_self_reference CASCADE")
+        connection.execute("CREATE SCHEMA compiler_self_reference")
+        connection.execute(
+            """
+            CREATE TABLE compiler_self_reference.node (
+                id bigint PRIMARY KEY,
+                parent_id bigint REFERENCES compiler_self_reference.node(id)
+            );
+            CREATE TABLE compiler_self_reference.teams (id bigint PRIMARY KEY);
+            CREATE TABLE compiler_self_reference.employees (
+                id bigint PRIMARY KEY,
+                team_id bigint NOT NULL REFERENCES compiler_self_reference.teams(id),
+                manager_id bigint REFERENCES compiler_self_reference.employees(id),
+                mentor_id bigint REFERENCES compiler_self_reference.employees(id)
+            );
+            """
+        )
+        apply_postgres(connection, tree)
+        apply_postgres(connection, loop)
+        apply_postgres(connection, staff)
+        nodes = connection.execute(
+            "SELECT id, parent_id FROM compiler_self_reference.node ORDER BY id"
+        ).fetchall()
+        employees = connection.execute(
+            "SELECT id, manager_id, mentor_id FROM compiler_self_reference.employees "
+            "ORDER BY id"
+        ).fetchall()
+        connection.execute("DROP SCHEMA compiler_self_reference CASCADE")
+
+    assert nodes == [(1, None), (2, 1), (3, 2), (4, 4), (5, 4)]
+    assert employees == [(1, None, None), (2, 1, None), (3, 1, 2)]
