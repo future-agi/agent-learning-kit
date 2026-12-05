@@ -994,6 +994,7 @@ class CdpProxy:
         downloads_dir: Path | None = None,
         workspace_dir: Path | None = None,
         on_attach: Callable[[], None] | None = None,
+        log_allowed_actions: bool = True,
     ) -> None:
         effective_log = action_log if action_log is not None else log
         self._transport: CdpPipeTransport | None = transport
@@ -1003,6 +1004,7 @@ class CdpProxy:
         self._downloads_dir = downloads_dir
         self._workspace_dir = workspace_dir
         self._on_attach = on_attach
+        self._log_allowed_actions = log_allowed_actions
         self.door = (
             WorldDoor(_BrowserDoorExecutor(), effective_log, _BrowserDoorExecutor())
             if effective_log is not None
@@ -1369,7 +1371,7 @@ class CdpProxy:
             if actor == AGENT and len(self._actions) < 2000:
                 self._actions.append(entry)
             recorder = self._recorder
-        if actor == AGENT:
+        if actor == AGENT and self._log_allowed_actions:
             self._enqueue_door(
                 "enter",
                 ToolCall(

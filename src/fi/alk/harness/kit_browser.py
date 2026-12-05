@@ -688,6 +688,7 @@ class KitBrowser:
             transport=None,
             action_log=log,
             on_attach=self._tracker.on_attach,
+            log_allowed_actions=False,
         )
         self.cdp_proxy.start()
         try:
