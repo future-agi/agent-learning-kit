@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -26,10 +27,11 @@ from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnection
 from fi.api.auth import HttpClient, ResponseHandler
 from fi.api.types import HttpMethod, RequestConfig
 from fi.evals.evaluator import EvalResponseHandler, Evaluator
-from fi.utils.errors import DatasetNotFoundError, EvaluationBatchDenied
+from fi.utils.errors import DatasetNotFoundError, EvaluationBatchDenied, MissingAuthError
 
 EVAL_NAME = "synthetic_eval"
 EVAL_ROUTE = "/sdk/api/v1/new-eval/"
+REGISTRY_ROUTE = "/sdk/api/v1/get-evals/"
 
 
 def _completed(index: int) -> dict:
@@ -70,10 +72,28 @@ class _FakeBackend:
     def __init__(self, replies: list[tuple]) -> None:
         self.replies = replies
         self.posts: list[dict] = []
+        self.registry_fields: dict[tuple[str, str], str] = {}
+        self.auth: list[tuple[str, str | None, str | None]] = []
         backend = self
 
         class Handler(BaseHTTPRequestHandler):
+            def _record_auth(self):
+                backend.auth.append(
+                    (self.path, self.headers.get("X-Api-Key"), self.headers.get("X-Secret-Key"))
+                )
+
+            def do_GET(self):
+                self._record_auth()
+                pair = (self.headers.get("X-Api-Key"), self.headers.get("X-Secret-Key"))
+                field = backend.registry_fields.get(pair)
+                if self.path == REGISTRY_ROUTE and field is not None:
+                    template = {"name": EVAL_NAME, "config": {"required_keys": [field]}}
+                    self._send(200, {"result": [template]})
+                else:
+                    self._send(404, {"status": False, "message": "not found"})
+
             def do_POST(self):
+                self._record_auth()
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if self.path != EVAL_ROUTE:
@@ -121,6 +141,43 @@ def _evaluate(backend: _FakeBackend, texts: list[str]):
         inputs={"text": texts},
         skip_input_mapping=True,
     )
+
+
+@pytest.mark.parametrize("second_keys", [
+    ("synthetic-api-b", "secret-a"),  # Only the API key suffix differs.
+    ("synthetic-api-a", "secret-b"),  # Only the secret differs.
+])
+def test_each_evaluator_uses_its_own_keys_for_registry_and_evaluation(monkeypatch, second_keys):
+    first_keys = ("synthetic-api-a", "secret-a")
+    monkeypatch.setenv("FI_API_KEY", first_keys[0])
+    monkeypatch.setenv("FI_SECRET_KEY", first_keys[1])
+    monkeypatch.setattr("fi.evals.core.cloud_registry._CACHE", {})
+    reply = (200, {"result": [{"evaluations": [_completed(0)]}]})
+    with (
+        _FakeBackend([reply]) as backend,
+        closing(Evaluator(fi_base_url=backend.url)) as first,
+        closing(Evaluator(*second_keys, fi_base_url=backend.url)) as second,
+    ):
+        backend.registry_fields = {first_keys: "input", second_keys: "output"}
+        for evaluator in (first, second, first):
+            evaluator.evaluate(eval_templates=EVAL_NAME, inputs={"input": "question", "output": "answer"})
+
+    assert backend.auth == [
+        (REGISTRY_ROUTE, *first_keys), (EVAL_ROUTE, *first_keys),
+        (REGISTRY_ROUTE, *second_keys), (EVAL_ROUTE, *second_keys),
+        (EVAL_ROUTE, *first_keys),  # Cache hit for the original account.
+    ]
+    assert [post["inputs"] for post in backend.posts] == [
+        {"input": "question"}, {"output": "answer"}, {"input": "question"},
+    ]
+
+
+def test_missing_credentials_do_not_change_an_existing_evaluators_keys(monkeypatch):
+    monkeypatch.delenv("FI_SECRET_KEY", raising=False)
+    with closing(Evaluator("initial-api", "initial-secret")) as evaluator:
+        with pytest.raises(MissingAuthError):
+            Evaluator(fi_api_key="other-api")
+        assert (evaluator._fi_api_key, evaluator._fi_secret_key) == ("initial-api", "initial-secret")
 
 
 @pytest.mark.parametrize("status", [429, 402])

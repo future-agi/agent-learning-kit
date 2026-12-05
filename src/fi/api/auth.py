@@ -249,9 +249,6 @@ class HttpClient:
 class APIKeyAuth(HttpClient):
     """HTTP client that injects FutureAGI API + secret key headers."""
 
-    _fi_api_key: Optional[str] = None
-    _fi_secret_key: Optional[str] = None
-
     def __init__(
         self,
         fi_api_key: Optional[str] = None,
@@ -259,8 +256,8 @@ class APIKeyAuth(HttpClient):
         fi_base_url: Optional[str] = None,
         **kwargs,
     ) -> None:
-        self.__class__._fi_api_key = fi_api_key or os.environ.get(API_KEY_ENVVAR_NAME)
-        self.__class__._fi_secret_key = fi_secret_key or os.environ.get(SECRET_KEY_ENVVAR_NAME)
+        self._fi_api_key = fi_api_key or os.environ.get(API_KEY_ENVVAR_NAME)
+        self._fi_secret_key = fi_secret_key or os.environ.get(SECRET_KEY_ENVVAR_NAME)
         if self._fi_api_key is None or self._fi_secret_key is None:
             raise MissingAuthError(self._fi_api_key, self._fi_secret_key)
 
