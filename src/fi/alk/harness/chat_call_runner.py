@@ -402,6 +402,7 @@ def chat_door(
         PostgresLog,
         RecordExecutor,
         Routed,
+        SurfaceExecutor,
         TeeLog,
         WorldDoor,
     )
@@ -425,14 +426,39 @@ def chat_door(
         # Record changes run as the world's own role; the mirror's superuser only keeps the log. With world roles and
         # none given, the door has no record changes at all rather than make them as the superuser.
         records = RecordExecutor(PostgresRecords(records_dsn or mirror_dsn))
+    else:
+        store = getattr(world, "store", None) or getattr(world, "_store", None)
+        if store is not None and type(store).__name__ == "SqliteStore" and callable(getattr(store, "execute", None)):
+            records = RecordExecutor(store.execute, placeholder="?")
+
+    browser_session = getattr(world, "browser_session", None)
+    desktop_session = getattr(world, "desktop_session", None)
+    surface = (
+        SurfaceExecutor(browser=browser_session, desktop=desktop_session, world=world)
+        if browser_session is not None or desktop_session is not None
+        else None
+    )
+
+    primary_log: Any = MemoryLog()
+    if not mirror_dsn:
+        for candidate in (
+            getattr(getattr(getattr(browser_session, "_proxy", None), "door", None), "log", None),
+            getattr(browser_session, "_action_log", None),
+            getattr(getattr(desktop_session, "door", None), "log", None),
+            getattr(desktop_session, "_action_log", None),
+        ):
+            if candidate is not None and hasattr(candidate, "rows") and hasattr(candidate, "write"):
+                primary_log = candidate
+                break
+
     tools = (
         _ServiceTools(world, HttpExecutor(tools_url), HandlerExecutor(handle), set(service_actions or ()))
         if tools_url
         else HandlerExecutor(handle)
     )
     return WorldDoor(
-        Routed(tools, records),
-        TeeLog(MemoryLog(), PostgresLog(mirror_dsn) if mirror_dsn else None),
+        Routed(tools, records, surface=surface),
+        TeeLog(primary_log, PostgresLog(mirror_dsn) if mirror_dsn else None),
         DictRoster(roster),
         faults=lambda: [one for one in faults if isinstance(one, dict)],
         faults_by_tool=True,
@@ -1182,10 +1208,16 @@ class HostedChatCallRunner:
             if self._context.readiness_probe
             else routed_faults(document.get("faults") or [], _bundle_contract(self._context.bundle_dir))
         )
+        has_surface = (
+            getattr(target_world, "browser_session", None) is not None
+            or getattr(target_world, "desktop_session", None) is not None
+        )
         door = chat_door(
             target_world,
             world_db.address
-            if (listing.actors or proxied or limited_workers) and world_db is not None and world_db.protocol == "postgres"
+            if (listing.actors or proxied or limited_workers or has_surface)
+            and world_db is not None
+            and world_db.protocol == "postgres"
             else None,
             {
                 one.id: {"permitted_actions": list(one.permitted_actions), "on_behalf_of": one.on_behalf_of}
@@ -1557,6 +1589,7 @@ class HostedChatCallRunner:
             messages=tuple(transcript.canonical_messages()),
             call_actors=_chat_actor_summary(cast, world_record, listing),
             world_actions=tuple((world_record or {}).get("actions") or ()),
+            world_diff=(world_record or {}).get("records") if isinstance((world_record or {}).get("records"), dict) else None,
             duplicates=tuple(duplicates),
             unmeasured=unmeasured_reasons(transcript.notices or ()),
             world_failures=world_failure_reasons(transcript.notices or ()),

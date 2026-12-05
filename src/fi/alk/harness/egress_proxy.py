@@ -10,6 +10,7 @@ import re
 import select
 import socket
 import threading
+import time
 from collections.abc import Iterable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -18,7 +19,9 @@ from urllib.parse import urlsplit
 from .world_door import AGENT, ActionLog, Executed, ToolCall, WorldDoor
 
 REFUSAL_CODE = "egress_blocked"
+WRITE_BLOCKED_CODE = "write_blocked"
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 # How long a client may go silent while sending a request before its connection is dropped, unless
 # `ALK_EGRESS_CLIENT_TIMEOUT_SECONDS` says otherwise.
 _CLIENT_SECONDS = 30.0
@@ -147,12 +150,97 @@ class EgressProxy:
         allowed: Iterable[str],
         log: ActionLog | None = None,
         tools_by_host: Mapping[str, str] | None = None,
+        *,
+        host_overrides: Mapping[str, str] | None = None,
+        read_only_writes: bool = False,
     ) -> None:
+        from .browser_environment import parse_loopback_target
+
+        self.host_overrides: dict[str, tuple[str, int]] = {}
+        for raw_host, raw_target in (host_overrides or {}).items():
+            h = raw_host.strip().lower()
+            if not h or not raw_target or not raw_target.strip() or h.startswith("*."):
+                raise ValueError(f"invalid host_override key: {raw_host!r}")
+            normalized = parse_loopback_target(raw_target)
+            if normalized is None:
+                raise ValueError(
+                    f"host_override target must be loopback:port (1..65535), got {raw_target!r}"
+                )
+            if normalized.startswith("["):
+                target_host, _, port_s = normalized[1:].partition("]:")
+            else:
+                target_host, port_s = normalized.rsplit(":", 1)
+            self.host_overrides[h] = (target_host, int(port_s))
+        # Never merge host_overrides into self.allowed: override hosts match EXACTLY only, so
+        # overriding example.com never admits *.example.com to the public internet.
         self.allowed = tuple(allowed)
+        self.read_only_writes = bool(read_only_writes)
+        self._log_lock = threading.Lock()
+        self._requests: list[dict[str, Any]] = []
         self.door = WorldDoor(_Refused(), log, _Refused()) if log is not None else None
         self.tools_by_host = {key.lower(): value for key, value in (tools_by_host or {}).items()}
         self.server = _Server(("127.0.0.1", 0), _handler(self))
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def record_request(
+        self,
+        *,
+        method: str,
+        host: str,
+        path: str = "",
+        status: int = 0,
+        blocked: str = "",
+        overridden_to: str = "",
+    ) -> None:
+        with self._log_lock:
+            if len(self._requests) < 2000:
+                self._requests.append(
+                    {
+                        "at": time.time(),
+                        "method": method,
+                        "host": host,
+                        "path": path,
+                        "status": status,
+                        "blocked": blocked,
+                        "overridden_to": overridden_to,
+                    }
+                )
+
+    def requests_log(self) -> list[dict[str, Any]]:
+        with self._log_lock:
+            return list(self._requests)
+
+    def clear_requests_log(self) -> None:
+        with self._log_lock:
+            self._requests.clear()
+
+    def is_overridden(self, host: str) -> bool:
+        return host.strip().lower().rstrip(".") in self.host_overrides
+
+    def is_host_permitted(self, host: str) -> bool:
+        return self.is_overridden(host) or host_allowed(host, self.allowed)
+
+    def resolve_override(self, host: str, default_port: int) -> tuple[str, int, str]:
+        override = self.host_overrides.get(host.strip().lower().rstrip("."))
+        if override is None:
+            return host, default_port, ""
+        return override[0], override[1], f"{override[0]}:{override[1]}"
+
+    def refuse_write(self, host: str, method: str, path: str) -> None:
+        self.record_request(method=method, host=host, path=path, status=403, blocked=WRITE_BLOCKED_CODE)
+        if self.door is None:
+            return
+        self.door.refuse(
+            ToolCall(
+                action=f"egress.write_blocked.{host}",
+                name=host,
+                arguments={"host": host, "method": method, "path": path},
+                actor=AGENT,
+                method=method,
+            ),
+            WRITE_BLOCKED_CODE,
+            f"{method} to {host} blocked by read_only_writes",
+        )
 
     @property
     def url(self) -> str:
@@ -160,7 +248,9 @@ class EgressProxy:
 
     def environment(self, hosts: Iterable[str] = ()) -> dict[str, str]:
         """The proxy variables for the agent's process, in both cases, since clients read one or the other."""
-        excluded = no_proxy(self.allowed, hosts)
+        # Overridden hosts MUST stay routed through the proxy so host_overrides take effect.
+        passthrough = [one for one in self.allowed if one.lower() not in self.host_overrides]
+        excluded = no_proxy(passthrough, hosts)
         return {
             "HTTP_PROXY": self.url,
             "HTTPS_PROXY": self.url,
@@ -172,10 +262,29 @@ class EgressProxy:
             "NODE_USE_ENV_PROXY": "1",
         }
 
+    # Hardcoded Chromium internal updater/telemetry endpoints: always still refused (HTTP 403)
+    # so zero traffic leaves the sandbox, without attributing browser background pings to the agent.
+    _BROWSER_INTERNAL_TELEMETRY_HOSTS = frozenset(
+        {
+            "clients2.google.com",
+            "redirector.gvt1.com",
+            "update.googleapis.com",
+            "safebrowsing.googleapis.com",
+            "optimizationguide-pa.googleapis.com",
+            "content-autofill.googleapis.com",
+            "edgedl.me.gvt1.com",
+        }
+    )
+
     def refuse(self, host: str, method: str) -> None:
+        normalized = host.strip().lower().rstrip(".")
+        if normalized in self._BROWSER_INTERNAL_TELEMETRY_HOSTS:
+            self.record_request(method=method, host=host, status=403, blocked="browser_telemetry_blocked")
+            return
+        self.record_request(method=method, host=host, status=403, blocked=REFUSAL_CODE)
         if self.door is None:
             return
-        tool = self.tools_by_host.get(host.lower())
+        tool = self.tools_by_host.get(normalized)
         arguments = {"host": host, "method": method, **({"tool": tool} if tool else {})}
         self.door.refuse(
             ToolCall(action=f"egress.{host}", name=host, arguments=arguments, actor=AGENT, method=method),
@@ -199,13 +308,26 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
         def do_CONNECT(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
             host, _, port = self.path.rpartition(":")
             host = host.strip("[]") or self.path
-            if not host_allowed(host, proxy.allowed):
+            if not proxy.is_host_permitted(host):
                 proxy.refuse(host, "CONNECT")
                 self._refuse(host)
                 return
-            upstream = self._upstream(host, port or 443)
-            if upstream is None:
+            # Fail-closed HTTPS write guard: CONNECT tunnels opaque TLS so HTTP methods cannot be
+            # inspected; refuse non-loopback, non-overridden HTTPS tunnels when read_only_writes is on.
+            if (
+                proxy.read_only_writes
+                and host.lower() not in LOOPBACK
+                and not proxy.is_overridden(host)
+            ):
+                proxy.refuse_write(host, "CONNECT", "")
+                self.send_error(403, f"HTTPS CONNECT to {host} blocked by read_only_writes")
                 return
+            target_host, target_port, override_label = proxy.resolve_override(host, int(port or 443))
+            upstream = self._upstream(target_host, target_port)
+            if upstream is None:
+                proxy.record_request(method="CONNECT", host=host, status=502, overridden_to=override_label)
+                return
+            proxy.record_request(method="CONNECT", host=host, status=200, overridden_to=override_label)
             self.send_response(200, "Connection established")
             self.end_headers()
             # What the client sent right behind its CONNECT already sits in the read buffer, never seen by `_pipe`.
@@ -267,9 +389,18 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 # Not a proxy request (`GET /x` names no host): nothing was asked of the world, so nothing is logged.
                 self.send_error(400, "A proxy request names an absolute http:// URL")
                 return
-            if not host_allowed(host, proxy.allowed):
+            if not proxy.is_host_permitted(host):
                 proxy.refuse(host, self.command)
                 self._refuse(host)
+                return
+            if (
+                proxy.read_only_writes
+                and self.command.upper() not in _SAFE_METHODS
+                and host.lower() not in LOOPBACK
+                and not proxy.is_overridden(host)
+            ):
+                proxy.refuse_write(host, self.command.upper(), target.path or "/")
+                self.send_error(403, f"{self.command.upper()} to {host} blocked by read_only_writes")
                 return
             framing = self._framing()
             if framing is None:
@@ -288,9 +419,24 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
             head = [f"{self.command} {path} {self.request_version}", f"host: {authority}"] + [
                 f"{key}: {value}" for key, value in self.headers.items() if key.lower() not in dropped
             ]
-            upstream = self._upstream(host, port)
+            target_host, target_port, override_label = proxy.resolve_override(host, port)
+            upstream = self._upstream(target_host, target_port)
             if upstream is None:
+                proxy.record_request(
+                    method=self.command.upper(),
+                    host=host,
+                    path=path,
+                    status=502,
+                    overridden_to=override_label,
+                )
                 return
+            proxy.record_request(
+                method=self.command.upper(),
+                host=host,
+                path=path,
+                status=200,
+                overridden_to=override_label,
+            )
             self.close_connection = True
             try:
                 upstream.sendall(("\r\n".join([*head, "connection: close"]) + "\r\n\r\n").encode("latin-1"))

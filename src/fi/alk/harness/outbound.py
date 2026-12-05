@@ -2936,6 +2936,10 @@ class ArtifactKind(str, Enum):
     RECORDING_STEREO = "recording_stereo"
     RECORDING_CUSTOMER = "recording_customer"
     RECORDING_ASSISTANT = "recording_assistant"
+    RECORDING_VIDEO = "recording_video"
+    VISUAL_TIMELINE = "visual_timeline"
+    SCREENSHOT = "screenshot"
+    CUA_GUARDS = "cua_guards"
     TRANSCRIPT = "transcript"
     TOOL_TRACE = "tool_trace"
     # The world's records at a trial's end, with its action log: kept so a fixed check can grade the trial again.
@@ -2976,6 +2980,7 @@ _RECORDING_ARTIFACT_KINDS = frozenset(
         ArtifactKind.RECORDING_STEREO,
         ArtifactKind.RECORDING_CUSTOMER,
         ArtifactKind.RECORDING_ASSISTANT,
+        ArtifactKind.RECORDING_VIDEO,
     }
 )
 
@@ -3125,6 +3130,10 @@ _DEFAULT_ARTIFACT_CONTENT_TYPES: dict[ArtifactKind, str] = {
     ArtifactKind.RECORDING_STEREO: "video/mp4",
     ArtifactKind.RECORDING_CUSTOMER: "video/mp4",
     ArtifactKind.RECORDING_ASSISTANT: "video/mp4",
+    ArtifactKind.RECORDING_VIDEO: "video/webm",
+    ArtifactKind.VISUAL_TIMELINE: "application/json",
+    ArtifactKind.CUA_GUARDS: "application/json",
+    ArtifactKind.SCREENSHOT: "image/png",
     ArtifactKind.TRANSCRIPT: "application/json",
     ArtifactKind.RESULT: "application/json",
 }
@@ -3155,6 +3164,20 @@ def _artifact_content_type(kind: ArtifactKind, data: bytes) -> str:
             return "audio/wav"
         if len(data) >= 12 and data[4:8] == b"ftyp":
             return "video/mp4"
+    if kind is ArtifactKind.RECORDING_VIDEO:
+        if data.startswith(b"\x1a\x45\xdf\xa3"):
+            return "video/webm"
+        if len(data) >= 12 and data[4:8] == b"ftyp":
+            return "video/mp4"
+        return "video/webm"
+    if kind is ArtifactKind.SCREENSHOT:
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        return "image/png"
     return _default_content_type(kind)
 
 

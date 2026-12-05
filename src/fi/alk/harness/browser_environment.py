@@ -1,32 +1,56 @@
-"""Whether a build has the environment its agent needs, checked at the build's start.
+"""Whether a build has the browser or desktop environment its agent needs, checked at build start.
 
-An agent read as driving a web browser is stored as a chat agent that needs a browser
-(``contract.how_it_runs``). It runs only in an environment that gives it one, and the job says
-which sites that browser may open in ``metadata.browser_allowed_sites``. A browser agent with no
-sites is refused here, before anything is installed: refusing it at the reading is impossible, as a
-reading knows no job.
+An agent read as driving a web browser is stored as a chat agent with ``environment_needs=["browser"]``,
+and a computer-use agent as a chat agent with ``environment_needs=["desktop"]`` (``contract.how_it_runs``).
 
-The list is read strictly. Absent means the environment has no browser. Present, it must be a
-non-empty list of host names, each one the run's egress allows where the job also controls
-egress: a list that is wrong is the platform's fault, shown at once rather than as pages that never
-load.
+A browser agent may run against:
+  1. Allowlisted external/staging sites (``metadata.browser_allowed_sites``), strictly validated
+     against ``egress_allowed_hosts`` when the job controls egress;
+  2. A local sandbox web app/world (``metadata.browser_local_world: true``); or
+  3. Both (local app + allowlisted sites) or inside a desktop environment (``metadata.desktop_environment``).
+
+A desktop (computer-use) agent requires ``metadata.desktop_environment`` (``true`` or a mapping with
+optional ``width``, ``height``, ``record_video``, ``local_world``). Absent on a desktop contract, the
+build stops with ``desktop_environment_required`` before installing anything.
 """
 
 from __future__ import annotations
 
+import os
+
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .contract import AgentContract, how_it_runs
 from .egress_proxy import LOOPBACK, host_allowed
 from .job import FailureDomain, HarnessFailure, HarnessStage
 
 BROWSER_ALLOWED_SITES = "browser_allowed_sites"
+BROWSER_LOCAL_WORLD = "browser_local_world"
+BROWSER_HOST_OVERRIDES = "browser_host_overrides"
+BROWSER_READ_ONLY_WRITES = "browser_read_only_writes"
+BROWSER_STORAGE_STATE = "browser_storage_state"
+BROWSER_VIEWPORT = "browser_viewport"
+BROWSER_FIRST_PAGE = "browser_first_page"
+SURFACE_WORKS_BY = "surface_works_by"
+DESKTOP_ENVIRONMENT = "desktop_environment"
+
 BROWSER_ENVIRONMENT_REQUIRED = "browser_environment_required"
+DESKTOP_ENVIRONMENT_REQUIRED = "desktop_environment_required"
 BROWSER_SITES_INVALID = "browser_allowed_sites_invalid"
 BROWSER_SITE_NOT_IN_EGRESS = "browser_site_not_in_egress"
+DESKTOP_CONFIG_INVALID = "desktop_environment_invalid"
+BROWSER_HOST_OVERRIDES_INVALID = "browser_host_overrides_invalid"
+BROWSER_FLAGS_INVALID = "browser_flags_invalid"
+
+DEFAULT_VIEWPORT_WIDTH = 1280
+DEFAULT_VIEWPORT_HEIGHT = 800
+_MIN_DIM = 320
+_MAX_DIM = 3840
 
 # A host name: dot-separated labels of letters, digits and inner hyphens, with an optional `*.`
 # for every name under it, as the egress list writes it. No scheme, port, path or address.
@@ -38,8 +62,41 @@ _HOST = re.compile(rf"(?:\*\.)?{_LABEL}(?:\.{_LABEL})*", re.IGNORECASE | re.ASCI
 _NUMBER_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*", re.IGNORECASE | re.ASCII)
 
 
+@dataclass(frozen=True)
+class DesktopConfig:
+    enabled: bool = False
+    width: int = DEFAULT_VIEWPORT_WIDTH
+    height: int = DEFAULT_VIEWPORT_HEIGHT
+    local_world: bool = True
+    record_video: bool = True
+    enable_vnc: bool = False
+
+
+@dataclass(frozen=True)
+class SurfaceConfig:
+    """Resolved browser/desktop environment settings parsed from job metadata."""
+
+    allowed_sites: tuple[str, ...] = ()
+    local_world: bool = False
+    desktop: DesktopConfig = DesktopConfig()
+    read_only_writes: bool = False
+    host_overrides: tuple[tuple[str, str], ...] = ()
+    storage_state: str | None = None
+    viewport_width: int = DEFAULT_VIEWPORT_WIDTH
+    viewport_height: int = DEFAULT_VIEWPORT_HEIGHT
+    first_page: str | None = None
+
+    @property
+    def has_browser(self) -> bool:
+        return bool(self.allowed_sites) or self.local_world or self.desktop.enabled
+
+    @property
+    def has_desktop(self) -> bool:
+        return self.desktop.enabled
+
+
 class SitesProblem(ValueError):
-    """The job's site list can't be used; ``failure`` says why, for the platform."""
+    """The job's browser/desktop metadata can't be used; ``failure`` says why, for the platform."""
 
     def __init__(self, failure: HarnessFailure) -> None:
         super().__init__(failure.code)
@@ -69,6 +126,49 @@ def _is_host(site: str) -> bool:
     )
 
 
+def _is_exact_host(site: str) -> bool:
+    return not site.startswith("*.") and _is_host(site)
+
+
+def parse_loopback_target(raw: str) -> str | None:
+    """Validate an override target strictly to loopback host + port 1..65535 (blocks SSRF)."""
+    value = raw.strip()
+    if not value:
+        return None
+    if "://" in value:
+        parsed = urlsplit(value)
+        if parsed.scheme.lower() not in ("http", "https") or parsed.username or parsed.password:
+            return None
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return None
+        host = (parsed.hostname or "").lower()
+        try:
+            port = parsed.port
+        except ValueError:
+            return None
+        if port is None:
+            port = 443 if parsed.scheme.lower() == "https" else 80
+    elif value.startswith("["):
+        if "]:" not in value:
+            return None
+        host_part, _, port_s = value[1:].partition("]:")
+        host = host_part.lower()
+        if not port_s.isdigit():
+            return None
+        port = int(port_s)
+    else:
+        if value.count(":") != 1:
+            return None
+        host_part, port_s = value.split(":", 1)
+        host = host_part.lower()
+        if not port_s.isdigit():
+            return None
+        port = int(port_s)
+    if host not in LOOPBACK or not (1 <= port <= 65535):
+        return None
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 # The sites a message names before it counts the rest: the platform reads a message of at most
 # 2000 characters, and the whole list is in the failure's details.
 _NAMED_IN_A_MESSAGE = 5
@@ -81,7 +181,7 @@ def _some(sites: list[str]) -> str:
 
 
 def allowed_sites(metadata: Mapping[str, Any] | None) -> tuple[str, ...] | None:
-    """The sites the job's browser may open, or None when the job gives it no browser.
+    """The sites the job's browser may open, or None when the job names no external sites.
 
     Raises ``SitesProblem`` for a list that is present and wrong.
     """
@@ -123,10 +223,222 @@ def allowed_sites(metadata: Mapping[str, Any] | None) -> tuple[str, ...] | None:
     return sites
 
 
+def host_overrides(metadata: Mapping[str, Any] | None) -> tuple[tuple[str, str], ...]:
+    """Validate ``metadata.browser_host_overrides`` strictly: exact host -> loopback:port only."""
+    if not isinstance(metadata, Mapping) or BROWSER_HOST_OVERRIDES not in metadata:
+        return ()
+    raw = metadata[BROWSER_HOST_OVERRIDES]
+    if raw is None:
+        return ()
+    if not isinstance(raw, Mapping):
+        raise SitesProblem(
+            _failure(
+                BROWSER_HOST_OVERRIDES_INVALID,
+                "browser_host_overrides must be a mapping of host name to loopback host:port.",
+                reason="not_a_mapping",
+            )
+        )
+    resolved: list[tuple[str, str]] = []
+    for index, (host, target) in enumerate(raw.items()):
+        if not isinstance(host, str) or not _is_exact_host(host):
+            raise SitesProblem(
+                _failure(
+                    BROWSER_HOST_OVERRIDES_INVALID,
+                    "browser_host_overrides keys must be exact host names (no wildcard, scheme, port, or IP).",
+                    reason="invalid_host",
+                    position=index,
+                )
+            )
+        parsed = parse_loopback_target(target) if isinstance(target, str) else None
+        if parsed is None:
+            raise SitesProblem(
+                _failure(
+                    BROWSER_HOST_OVERRIDES_INVALID,
+                    "browser_host_overrides targets must point to a loopback address and port (1..65535).",
+                    reason="target_not_loopback",
+                    position=index,
+                )
+            )
+        resolved.append((host.lower(), parsed))
+    return tuple(resolved)
+
+
+def _strict_bool(metadata: Mapping[str, Any], key: str) -> bool:
+    if key not in metadata or metadata[key] is None:
+        return False
+    val = metadata[key]
+    if not isinstance(val, bool):
+        raise SitesProblem(
+            _failure(
+                BROWSER_FLAGS_INVALID,
+                f"{key} must be a boolean.",
+                field=key,
+                reason="not_a_bool",
+            )
+        )
+    return val
+
+
+def _viewport_dimensions(metadata: Mapping[str, Any] | None) -> tuple[int, int]:
+    """Parse optional ``metadata.browser_viewport`` -> (width, height), raising SitesProblem if invalid."""
+    if not isinstance(metadata, Mapping) or BROWSER_VIEWPORT not in metadata:
+        return DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT
+    raw = metadata[BROWSER_VIEWPORT]
+    if raw is None:
+        return DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT
+    if not isinstance(raw, Mapping):
+        raise SitesProblem(
+            _failure(
+                BROWSER_FLAGS_INVALID,
+                "browser_viewport must be an object with integer width and height.",
+                field=BROWSER_VIEWPORT,
+                reason="not_a_mapping",
+            )
+        )
+    width = raw.get("width", DEFAULT_VIEWPORT_WIDTH)
+    height = raw.get("height", DEFAULT_VIEWPORT_HEIGHT)
+    if (
+        isinstance(width, bool)
+        or isinstance(height, bool)
+        or not isinstance(width, int)
+        or not isinstance(height, int)
+        or not (_MIN_DIM <= width <= _MAX_DIM)
+        or not (_MIN_DIM <= height <= _MAX_DIM)
+    ):
+        raise SitesProblem(
+            _failure(
+                BROWSER_FLAGS_INVALID,
+                f"browser_viewport dimensions must be integers between {_MIN_DIM} and {_MAX_DIM}.",
+                field=BROWSER_VIEWPORT,
+                reason="invalid_dimensions",
+            )
+        )
+    return width, height
+
+
+def desktop_config(metadata: Mapping[str, Any] | None) -> DesktopConfig:
+    """Parse ``metadata.desktop_environment``, raising ``SitesProblem`` if malformed."""
+    if not isinstance(metadata, Mapping):
+        return DesktopConfig(enabled=False)
+    vp_w, vp_h = _viewport_dimensions(metadata)
+    if DESKTOP_ENVIRONMENT not in metadata:
+        works_by = metadata.get(SURFACE_WORKS_BY)
+        if isinstance(works_by, str) and works_by.strip().lower() == "screen":
+            return DesktopConfig(enabled=True, width=vp_w, height=vp_h)
+        return DesktopConfig(enabled=False)
+    raw = metadata[DESKTOP_ENVIRONMENT]
+    if raw is None or raw is False:
+        return DesktopConfig(enabled=False)
+    if raw is True:
+        return DesktopConfig(enabled=True, width=vp_w, height=vp_h)
+    if not isinstance(raw, Mapping):
+        raise SitesProblem(
+            _failure(
+                DESKTOP_CONFIG_INVALID,
+                "The job's desktop_environment must be a boolean or configuration object.",
+                reason="not_bool_or_mapping",
+            )
+        )
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise SitesProblem(
+            _failure(
+                DESKTOP_CONFIG_INVALID,
+                "desktop_environment.enabled must be a boolean.",
+                reason="invalid_enabled",
+            )
+        )
+    width = raw.get("width", DEFAULT_VIEWPORT_WIDTH)
+    height = raw.get("height", DEFAULT_VIEWPORT_HEIGHT)
+    if (
+        isinstance(width, bool)
+        or isinstance(height, bool)
+        or not isinstance(width, int)
+        or not isinstance(height, int)
+        or not (_MIN_DIM <= width <= _MAX_DIM)
+        or not (_MIN_DIM <= height <= _MAX_DIM)
+    ):
+        raise SitesProblem(
+            _failure(
+                DESKTOP_CONFIG_INVALID,
+                f"desktop_environment dimensions must be integers between {_MIN_DIM} and {_MAX_DIM}.",
+                reason="invalid_dimensions",
+            )
+        )
+    local_world = raw.get("local_world", True)
+    record_video = raw.get("record_video", True)
+    enable_vnc = raw.get("enable_vnc", False)
+    if not all(isinstance(v, bool) for v in (local_world, record_video, enable_vnc)):
+        raise SitesProblem(
+            _failure(
+                DESKTOP_CONFIG_INVALID,
+                "desktop_environment flags (local_world, record_video, enable_vnc) must be booleans.",
+                reason="invalid_flags",
+            )
+        )
+    return DesktopConfig(
+        enabled=enabled,
+        width=width,
+        height=height,
+        local_world=local_world,
+        record_video=record_video,
+        enable_vnc=enable_vnc,
+    )
+
+
+def surface_config(metadata: Mapping[str, Any] | None) -> SurfaceConfig:
+    """Parse and validate all browser/desktop settings from job metadata."""
+    sites = allowed_sites(metadata) or ()
+    desktop = desktop_config(metadata)
+    overrides = host_overrides(metadata)
+    if not isinstance(metadata, Mapping):
+        return SurfaceConfig(allowed_sites=sites, desktop=desktop, host_overrides=overrides)
+    local_world = _strict_bool(metadata, BROWSER_LOCAL_WORLD) or (
+        desktop.enabled and desktop.local_world
+    )
+    read_only_writes = _strict_bool(metadata, BROWSER_READ_ONLY_WRITES)
+    storage = metadata.get(BROWSER_STORAGE_STATE)
+    if storage is not None and not isinstance(storage, str):
+        raise SitesProblem(
+            _failure(
+                BROWSER_FLAGS_INVALID,
+                "browser_storage_state must be a file path string.",
+                field=BROWSER_STORAGE_STATE,
+                reason="not_a_string",
+            )
+        )
+    storage_state = storage.strip() if isinstance(storage, str) and storage.strip() else None
+    vp_w, vp_h = _viewport_dimensions(metadata)
+    if desktop.enabled:
+        vp_w, vp_h = desktop.width, desktop.height
+    raw_first = metadata.get(BROWSER_FIRST_PAGE)
+    if raw_first is not None and not isinstance(raw_first, str):
+        raise SitesProblem(
+            _failure(
+                BROWSER_FLAGS_INVALID,
+                "browser_first_page must be an http:// or https:// URL string.",
+                field=BROWSER_FIRST_PAGE,
+                reason="not_a_string",
+            )
+        )
+    first_page = raw_first.strip() if isinstance(raw_first, str) and raw_first.strip() else None
+    return SurfaceConfig(
+        allowed_sites=sites,
+        local_world=local_world,
+        desktop=desktop,
+        read_only_writes=read_only_writes,
+        host_overrides=overrides,
+        storage_state=storage_state,
+        viewport_width=vp_w,
+        viewport_height=vp_h,
+        first_page=first_page,
+    )
+
+
 def job_failure(metadata: Mapping[str, Any] | None) -> HarnessFailure | None:
-    """What is wrong with the job's site list on its own, before any contract is known."""
+    """What is wrong with the job's browser/desktop settings on their own, before any contract is known."""
     try:
-        allowed_sites(metadata)
+        surface_config(metadata)
     except SitesProblem as problem:
         return problem.failure
     return None
@@ -136,25 +448,41 @@ def environment_failure(
     contract: AgentContract, metadata: Mapping[str, Any] | None
 ) -> HarnessFailure | None:
     """The refusal of an agent the job gives no environment it needs; None when it has one."""
-    if "browser" not in how_it_runs(contract).needs:
+    needs = how_it_runs(contract).needs
+    wants_desktop = "desktop" in needs
+    wants_browser = "browser" in needs
+    if not wants_desktop and not wants_browser:
         return None
     try:
-        sites = allowed_sites(metadata)
+        cfg = surface_config(metadata)
     except SitesProblem as problem:
         return problem.failure
-    if sites:
-        return None
-    return HarnessFailure(
-        domain=FailureDomain.ENVIRONMENT,
-        stage=HarnessStage.UNDERSTANDING_AGENT,
-        code=BROWSER_ENVIRONMENT_REQUIRED,
-        message=(
-            "This agent drives a web browser, so it runs only in an environment that gives it a "
-            "browser and the sites it may open. This job names no sites."
-        ),
-        retryable=False,
-        details={"needs": ["browser"]},
-    )
+    if wants_desktop and not cfg.has_desktop:
+        return HarnessFailure(
+            domain=FailureDomain.ENVIRONMENT,
+            stage=HarnessStage.UNDERSTANDING_AGENT,
+            code=DESKTOP_ENVIRONMENT_REQUIRED,
+            message=(
+                "This agent operates a computer through its screen, so it runs only in a desktop "
+                "environment (metadata.desktop_environment)."
+            ),
+            retryable=False,
+            details={"needs": ["desktop"]},
+        )
+    if wants_browser and not cfg.has_browser:
+        return HarnessFailure(
+            domain=FailureDomain.ENVIRONMENT,
+            stage=HarnessStage.UNDERSTANDING_AGENT,
+            code=BROWSER_ENVIRONMENT_REQUIRED,
+            message=(
+                "This agent drives a web browser, so it runs only in an environment that gives it a "
+                "browser and either allowed sites (metadata.browser_allowed_sites) or a local "
+                "sandbox world (metadata.browser_local_world)."
+            ),
+            retryable=False,
+            details={"needs": ["browser"]},
+        )
+    return None
 
 
 def saved_contract_failure(folder: Path, metadata: Mapping[str, Any] | None) -> HarnessFailure | None:
@@ -179,3 +507,15 @@ def refuse_saved_contract(folder: Path, metadata: Mapping[str, Any] | None) -> s
         return None
     write_failure_file(failure, folder)
     return failure.code
+
+
+DEFAULT_E2B_BROWSER_TEMPLATE = "alk-hosted"
+DEFAULT_E2B_DESKTOP_TEMPLATE = "alk-hosted-desktop"
+
+
+def e2b_template_for_needs(environment_needs: tuple[str, ...] | list[str] | frozenset[str] | set[str] | None) -> str:
+    """Select the E2B sandbox template matching the contract's ``environment_needs`` (P1-7)."""
+    needs = {str(n).lower() for n in (environment_needs or ())}
+    if "desktop" in needs:
+        return os.environ.get("ALK_E2B_DESKTOP_TEMPLATE") or DEFAULT_E2B_DESKTOP_TEMPLATE
+    return os.environ.get("ALK_E2B_TEMPLATE") or DEFAULT_E2B_BROWSER_TEMPLATE

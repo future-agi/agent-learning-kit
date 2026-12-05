@@ -231,7 +231,7 @@ async def run_local_certified(
             provider = compose_provider(target_values, run_root / "compose-logs")
             world_factory = ObservationWorldFactory(bundle_dir)
         else:
-            world_factory = ProcessWorldFactory(work, bundle_dir)
+            world_factory = ProcessWorldFactory(work, bundle_dir, surface_lookup=provider.world_surface)
         pool = WorldPool(
             provider,
             bundle=manifest,

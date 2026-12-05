@@ -391,6 +391,16 @@ class HarnessJobMetadata(BaseModel):
     # The hosts a controlled run lets the agent reach; absent when the platform does not control its egress.
     egress_allowed_hosts: list[str] | None = None
     actors: ActorsSwitch | None = None
+    # Browser and desktop (computer-use) environment configuration for jobs whose agent needs them.
+    browser_allowed_sites: list[str] | None = None
+    browser_local_world: bool = False
+    desktop_environment: bool | dict[str, Any] | None = None
+    browser_read_only_writes: bool = False
+    browser_host_overrides: dict[str, str] | None = None
+    browser_storage_state: str | None = None
+    browser_viewport: dict[str, int] | None = None
+    browser_first_page: str | None = None
+    surface_works_by: str | None = None
 
 
 def actors_switch(metadata: Mapping[str, Any] | None, *, hosted: bool) -> ActorsSwitch | None:
