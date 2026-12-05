@@ -1604,6 +1604,30 @@ def test_a_date_the_run_sends_as_written_holds_the_trial_as_before_and_moves_not
     assert ("mark_unhealthy", 0) not in moved.seen
 
 
+@pytest.mark.parametrize("field", ["origin", "reviewed_source", "booking_case"])
+def test_a_voice_fixture_date_only_in_control_data_allows_the_trial(field: str) -> None:
+    fixture = {field: {"day": "2026-11-20"}, "account_state": "active"}
+    moved = _moving(scenarios=[_dated(sent=(None, None, fixture))])
+
+    assert moved.receipt.status == "passed"
+    assert moved.runner.calls == [("s1", 0)]
+    assert moved.stores[0]["slots"][0]["day"] == "2026-12-11"
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    [{"account_state": {"origin": "2026-11-20"}}, {"reviewed_source": {"caller_phone": "2026-11-20"}}],
+    ids=["nested_fact", "phone_metadata"],
+)
+def test_a_voice_fixture_date_in_caller_knowledge_or_metadata_holds_the_trial(fixture: dict[str, Any]) -> None:
+    moved = _moving(scenarios=[_dated(sent=(None, None, fixture))])
+
+    assert moved.receipt.failure is not None
+    assert moved.receipt.failure.code == hs.SCENARIO_DATES_PASSED
+    assert moved.schema.writes == []
+    assert moved.runner.calls == []
+
+
 def test_what_the_run_sends_as_written_with_no_date_still_lets_the_world_move() -> None:
     sent = ({"text": "Book the follow-up"}, [{"actors": ["mia"], "about": "the follow-up"}], {"origin": "seed"})
 

@@ -73,6 +73,15 @@ def _names_date(value: Any) -> bool:
     return False
 
 
+def _fixture_names_date(fixture: Any) -> bool:
+    if not isinstance(fixture, Mapping) or not fixture:
+        return False
+    from .simulator_voice import caller_fixture_facts, fixture_caller_phone
+
+    # The caller gets the facts as knowledge and the selected phone in persona metadata.
+    return _names_date(caller_fixture_facts(fixture)) or _names_date(fixture_caller_phone(fixture))
+
+
 def _in_text(text: str, days: int, anchor: date | None) -> str:
     def replace(found: re.Match[str]) -> str:
         try:
@@ -184,7 +193,7 @@ def checks_fix_dates(scenario: Any) -> bool:
 
 def sends_dates(scenario: Any, *, sends_fixture: bool = True) -> bool:
     """Whether a date or `{date:...}` occurs in fields this runner sends unmoved."""
-    if sends_fixture and _names_date(getattr(scenario, "voice_fixture", None)):
+    if sends_fixture and _fixture_names_date(getattr(scenario, "voice_fixture", None)):
         return True
     return _names_date(getattr(scenario, "sent_as_written", None))
 
