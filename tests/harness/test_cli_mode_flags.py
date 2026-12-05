@@ -88,3 +88,43 @@ def test_no_notice_when_off_or_no_keys(monkeypatch, capsys, mode, keys):
         monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
     assert cli.main(["run", "--name", "x", "--telemetry", mode]) == 0
     assert "Reporting to" not in capsys.readouterr().err
+
+
+def _subcommands():
+    parser = cli.build_parser()
+    sub = next(action for action in parser._actions if action.choices and "run" in action.choices)
+    return {name: one for name, one in sub.choices.items() if name not in {"sessions", "list"}}
+
+
+@pytest.mark.parametrize("stage", sorted(_subcommands()))
+def test_every_harness_subcommand_takes_the_mode_flags(stage):
+    options = _subcommands()[stage]._option_string_actions
+    assert {"--on", "--telemetry", "--local-only"} <= set(options)
+
+
+def test_author_local_only_exports_no_traces(monkeypatch, tmp_path):
+    from fi.alk.harness import observability
+
+    monkeypatch.setenv("FI_API_KEY", "test-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
+    seen = []
+
+    async def authoring(args):
+        seen.append((args.authoring_only, observability.enabled()))
+        return 0
+
+    monkeypatch.setattr(cli, "_auto", authoring)
+    monkeypatch.setattr(cli, "build_parser", _rebinding(cli.build_parser, authoring))
+    assert cli.main(["author", "--path", str(tmp_path), "--out", str(tmp_path / "out"), "--local-only"]) == 0
+    assert seen == [(True, False)]
+    assert os.environ["ALK_TELEMETRY"] == "off"
+
+
+def _rebinding(build, run):
+    """build_parser binds `_auto` at definition time; point the author stage at the stub."""
+    def rebuilt():
+        parser = build()
+        sub = next(action for action in parser._actions if action.choices and "author" in action.choices)
+        sub.choices["author"].set_defaults(run=run)
+        return parser
+    return rebuilt

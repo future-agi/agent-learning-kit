@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import json
 import logging
 import os
@@ -1669,10 +1670,13 @@ async def _chat(args: argparse.Namespace) -> int:
     return 0
 
 
-def _add_mode_flags(parser: argparse.ArgumentParser) -> None:
+def _mode_flags() -> argparse.ArgumentParser:
+    """The flags every harness subcommand takes, so the notice's advice always parses."""
+    parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--on", choices=("local", "platform"), default=None)
     parser.add_argument("--telemetry", choices=("auto", "on", "offline", "off"), default=None)
     parser.add_argument("--local-only", action="store_true")
+    return parser
 
 
 async def _sessions(args: argparse.Namespace) -> int:
@@ -1804,13 +1808,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-harness", description=__doc__)
     # Talking to it is the way in, so that is what happens when you just start it.
     sub = parser.add_subparsers(dest="stage", required=False)
+    add = functools.partial(sub.add_parser, parents=[_mode_flags()])
     listing = sub.add_parser('sessions', aliases=['list'], help='list local and platform runs')
     listing.add_argument('action', nargs='?', choices=['list'])
     listing.add_argument('--out', help='session root (defaults to artifacts/sessions)')
     listing.set_defaults(run=_sessions)
 
 
-    understand = sub.add_parser(
+    understand = add(
         "understand", help="read an agent and produce its contract"
     )
     understand.add_argument("--name", required=True, help="what to call this agent")
@@ -1828,7 +1833,7 @@ def build_parser() -> argparse.ArgumentParser:
     understand.add_argument("--model", default=None, help=argparse.SUPPRESS)
     understand.set_defaults(run=_understand, interactive=True)
 
-    world = sub.add_parser("build", help="build the world from an agent's contract")
+    world = add("build", help="build the world from an agent's contract")
     world.add_argument("--name", required=True, help="which agent")
     world.add_argument("--out", default=None, help="artifact directory")
     world.add_argument(
@@ -1844,7 +1849,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     world.set_defaults(run=_build, interactive=True)
 
-    environment = sub.add_parser(
+    environment = add(
         "environment", help="start, inspect, or stop the runtime shipped by an agent"
     )
     environment.add_argument("action", choices=("up", "status", "reset", "down"))
@@ -1859,7 +1864,7 @@ def build_parser() -> argparse.ArgumentParser:
     environment.add_argument("--out", required=True, help="session artifact directory")
     environment.set_defaults(run=_environment)
 
-    scenarios = sub.add_parser(
+    scenarios = add(
         "scenarios", help="write the scenarios to test the agent with"
     )
     scenarios.add_argument("--name", required=True, help="which agent")
@@ -1890,7 +1895,7 @@ def build_parser() -> argparse.ArgumentParser:
     scenarios.add_argument("--job", type=Path, default=None, help=argparse.SUPPRESS)
     scenarios.set_defaults(run=_scenarios, interactive=True)
 
-    live = sub.add_parser(
+    live = add(
         "live", help="run the scenarios against the real agent, as a conversation"
     )
     live.add_argument("--name", required=True, help="which agent")
@@ -1903,7 +1908,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     live.set_defaults(run=_live, interactive=True)
 
-    runs = sub.add_parser("run", help="run the scenarios and grade what happened")
+    runs = add("run", help="run the scenarios and grade what happened")
     runs.add_argument("--name", required=True, help="which agent")
     runs.add_argument("--out", default=None, help="artifact directory")
     runs.add_argument(
@@ -1921,10 +1926,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="only the verdicts, without the conversations as they happen",
     )
-    _add_mode_flags(runs)
     runs.set_defaults(run=_run)
 
-    simulation = sub.add_parser(
+    simulation = add(
         "simulate",
         help="run through the agent modality and shipped runtime inferred from its contract",
     )
@@ -1934,10 +1938,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--only", nargs="*", default=None, help="run only these scenarios, by name"
     )
     simulation.add_argument("--model", default=None, help=argparse.SUPPRESS)
-    _add_mode_flags(simulation)
     simulation.set_defaults(run=_simulate)
 
-    auto = sub.add_parser(
+    auto = add(
         "auto",
         help="from one agent source connection, build everything and run unattended",
     )
@@ -1962,10 +1965,9 @@ def build_parser() -> argparse.ArgumentParser:
     build_choice = auto.add_mutually_exclusive_group()
     build_choice.add_argument("--use-bundle", action="store_true")
     build_choice.add_argument("--fresh-build", action="store_true")
-    _add_mode_flags(auto)
     auto.set_defaults(run=_auto)
 
-    author = sub.add_parser(
+    author = add(
         "author",
         help=(
             "understand an agent, create its logical environment, and write scenarios "
@@ -1988,7 +1990,7 @@ def build_parser() -> argparse.ArgumentParser:
     author.add_argument("--model", default=chosen_model(), help=argparse.SUPPRESS)
     author.set_defaults(run=_auto, authoring_only=True, run_model=None)
 
-    chat = sub.add_parser(
+    chat = add(
         "chat",
         help="one conversation: understand, build the world, write the scenarios",
     )
@@ -2002,7 +2004,7 @@ def build_parser() -> argparse.ArgumentParser:
     chat.add_argument("--out", default=None, help=argparse.SUPPRESS)
     chat.set_defaults(run=_chat)
 
-    inspect_image = sub.add_parser(
+    inspect_image = add(
         "inspect-image",
         help="inspect a pinned container image, optionally prove reset+grading and seal a release",
     )
