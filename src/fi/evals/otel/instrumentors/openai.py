@@ -5,11 +5,11 @@ Automatic instrumentation for the OpenAI Python client library.
 Supports both sync and async APIs.
 """
 
-from typing import Any, Dict, Callable, Optional
+from typing import Any, Dict, Callable
 import functools
 import logging
 
-from .base import BaseInstrumentor
+from .base import BaseInstrumentor, _PatchConflictError, _serialized_patch
 from ..content_policy import message_text
 from ..processors import OTEL_AVAILABLE
 from ..conventions import (
@@ -58,33 +58,20 @@ class OpenAIInstrumentor(BaseInstrumentor):
     system_name = "openai"
     library_name = "openai"
 
-    def __init__(
-        self,
-        capture_prompts: Optional[bool] = None,
-        capture_completions: Optional[bool] = None,
-        capture_streaming: bool = True,
-    ):
-        """
-        Initialize the OpenAI instrumentor.
-
-        Args:
-            capture_prompts: Whether to capture input prompts (None: content policy)
-            capture_completions: Whether to capture outputs (None: content policy)
-            capture_streaming: Whether to trace streaming responses
-        """
-        super().__init__()
-        self._capture_prompts = capture_prompts
-        self._capture_completions = capture_completions
-        self._capture_streaming = capture_streaming
-
+    @_serialized_patch
     def instrument(self, **kwargs) -> None:
-        """Apply instrumentation to OpenAI client."""
+        """Apply instrumentation to OpenAI client, optionally overriding capture flags."""
+        self._configure_capture(**kwargs)
         if self._instrumented:
             return
 
         try:
             from openai.resources.chat import completions as chat_completions
             from openai.resources import embeddings
+
+            primary_create = self._wrap_primary_create(
+                chat_completions.Completions.create, self._wrap_chat_create
+            )
 
             # Store original methods
             self._original_methods["chat_completions_create"] = (
@@ -101,10 +88,7 @@ class OpenAIInstrumentor(BaseInstrumentor):
             )
 
             # Patch chat completions
-            chat_completions.Completions.create = self._wrap_chat_create(
-                self._original_methods["chat_completions_create"],
-                is_async=False,
-            )
+            chat_completions.Completions.create = primary_create
             chat_completions.AsyncCompletions.create = self._wrap_chat_create(
                 self._original_methods["async_chat_completions_create"],
                 is_async=True,
@@ -136,11 +120,14 @@ class OpenAIInstrumentor(BaseInstrumentor):
             self._instrumented = True
             logger.info("OpenAI instrumentation applied")
 
+        except _PatchConflictError:
+            raise
         except ImportError:
             logger.warning("OpenAI library not installed, skipping instrumentation")
         except Exception as e:
             logger.error(f"Failed to instrument OpenAI: {e}")
 
+    @_serialized_patch
     def uninstrument(self, **kwargs) -> None:
         """Remove instrumentation from OpenAI client."""
         if not self._instrumented:
@@ -191,14 +178,14 @@ class OpenAIInstrumentor(BaseInstrumentor):
         if is_async:
             @functools.wraps(original)
             async def async_wrapper(self_arg, *args, **kwargs):
-                return await instrumentor._trace_chat_completion(
+                return await instrumentor._for_request()._trace_chat_completion(
                     original, self_arg, args, kwargs, is_async=True
                 )
             return async_wrapper
         else:
             @functools.wraps(original)
             def wrapper(self_arg, *args, **kwargs):
-                return instrumentor._trace_chat_completion(
+                return instrumentor._for_request()._trace_chat_completion(
                     original, self_arg, args, kwargs, is_async=False
                 )
             return wrapper
@@ -262,29 +249,16 @@ class OpenAIInstrumentor(BaseInstrumentor):
         stream: bool,
     ):
         """Trace a synchronous call."""
-        tracer = self.get_tracer()
+        with self._span(span_name, attributes) as span:
+            response = original(self_arg, *args, **kwargs)
 
-        with tracer.start_as_current_span(span_name, attributes=attributes) as span:
-            try:
-                response = original(self_arg, *args, **kwargs)
+            if stream:
+                return self._wrap_stream_response(response, span) if self._capture_streaming else response
 
-                if stream and self._capture_streaming:
-                    # Wrap streaming response
-                    return self._wrap_stream_response(response, span)
-
-                # Extract response data
-                self._extract_response_data(response, span)
-
-                if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.OK))
-
-                return response
-
-            except Exception as e:
-                if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.ERROR, str(e)))
-                    span.record_exception(e)
-                raise
+            self._extract_response_data(response, span)
+            if OTEL_AVAILABLE:
+                span.set_status(Status(StatusCode.OK))
+            return response
 
     async def _trace_async(
         self,
@@ -297,28 +271,16 @@ class OpenAIInstrumentor(BaseInstrumentor):
         stream: bool,
     ):
         """Trace an asynchronous call."""
-        tracer = self.get_tracer()
+        with self._span(span_name, attributes) as span:
+            response = await original(self_arg, *args, **kwargs)
 
-        with tracer.start_as_current_span(span_name, attributes=attributes) as span:
-            try:
-                response = await original(self_arg, *args, **kwargs)
+            if stream:
+                return self._wrap_async_stream_response(response, span) if self._capture_streaming else response
 
-                if stream and self._capture_streaming:
-                    # Wrap async streaming response
-                    return self._wrap_async_stream_response(response, span)
-
-                self._extract_response_data(response, span)
-
-                if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.OK))
-
-                return response
-
-            except Exception as e:
-                if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.ERROR, str(e)))
-                    span.record_exception(e)
-                raise
+            self._extract_response_data(response, span)
+            if OTEL_AVAILABLE:
+                span.set_status(Status(StatusCode.OK))
+            return response
 
     def _extract_response_data(self, response: Any, span: Any) -> None:
         """Extract data from a chat completion response."""
@@ -410,7 +372,7 @@ class OpenAIInstrumentor(BaseInstrumentor):
         if is_async:
             @functools.wraps(original)
             async def async_wrapper(self_arg, *args, **kwargs):
-                tracer = instrumentor.get_tracer()
+                bound = instrumentor._for_request()
                 model = kwargs.get("model", "text-embedding-ada-002")
 
                 attributes = {
@@ -423,43 +385,32 @@ class OpenAIInstrumentor(BaseInstrumentor):
                 input_text = kwargs.get("input", "")
                 if isinstance(input_text, (list, tuple)):
                     input_text = " ".join(str(t) for t in input_text[:5])
-                input_text = instrumentor._prompt_value(input_text)
+                input_text = bound._prompt_value(input_text)
                 if input_text:
                     attributes[GenAIAttributes.prompt_content(0)] = input_text
 
-                with tracer.start_as_current_span(
-                    "openai.embeddings.create",
-                    attributes=attributes
-                ) as span:
-                    try:
-                        response = await original(self_arg, *args, **kwargs)
+                with bound._span("openai.embeddings.create", attributes) as span:
+                    response = await original(self_arg, *args, **kwargs)
 
-                        # Extract usage
-                        if hasattr(response, "usage") and response.usage:
-                            span.set_attribute(
-                                GenAIAttributes.USAGE_INPUT_TOKENS,
-                                response.usage.prompt_tokens
-                            )
-                            span.set_attribute(
-                                GenAIAttributes.USAGE_TOTAL_TOKENS,
-                                response.usage.total_tokens
-                            )
+                    if hasattr(response, "usage") and response.usage:
+                        span.set_attribute(
+                            GenAIAttributes.USAGE_INPUT_TOKENS,
+                            response.usage.prompt_tokens
+                        )
+                        span.set_attribute(
+                            GenAIAttributes.USAGE_TOTAL_TOKENS,
+                            response.usage.total_tokens
+                        )
 
-                        if OTEL_AVAILABLE:
-                            span.set_status(Status(StatusCode.OK))
-
-                        return response
-                    except Exception as e:
-                        if OTEL_AVAILABLE:
-                            span.set_status(Status(StatusCode.ERROR, str(e)))
-                            span.record_exception(e)
-                        raise
+                    if OTEL_AVAILABLE:
+                        span.set_status(Status(StatusCode.OK))
+                    return response
 
             return async_wrapper
         else:
             @functools.wraps(original)
             def wrapper(self_arg, *args, **kwargs):
-                tracer = instrumentor.get_tracer()
+                bound = instrumentor._for_request()
                 model = kwargs.get("model", "text-embedding-ada-002")
 
                 attributes = {
@@ -471,36 +422,26 @@ class OpenAIInstrumentor(BaseInstrumentor):
                 input_text = kwargs.get("input", "")
                 if isinstance(input_text, (list, tuple)):
                     input_text = " ".join(str(t) for t in input_text[:5])
-                input_text = instrumentor._prompt_value(input_text)
+                input_text = bound._prompt_value(input_text)
                 if input_text:
                     attributes[GenAIAttributes.prompt_content(0)] = input_text
 
-                with tracer.start_as_current_span(
-                    "openai.embeddings.create",
-                    attributes=attributes
-                ) as span:
-                    try:
-                        response = original(self_arg, *args, **kwargs)
+                with bound._span("openai.embeddings.create", attributes) as span:
+                    response = original(self_arg, *args, **kwargs)
 
-                        if hasattr(response, "usage") and response.usage:
-                            span.set_attribute(
-                                GenAIAttributes.USAGE_INPUT_TOKENS,
-                                response.usage.prompt_tokens
-                            )
-                            span.set_attribute(
-                                GenAIAttributes.USAGE_TOTAL_TOKENS,
-                                response.usage.total_tokens
-                            )
+                    if hasattr(response, "usage") and response.usage:
+                        span.set_attribute(
+                            GenAIAttributes.USAGE_INPUT_TOKENS,
+                            response.usage.prompt_tokens
+                        )
+                        span.set_attribute(
+                            GenAIAttributes.USAGE_TOTAL_TOKENS,
+                            response.usage.total_tokens
+                        )
 
-                        if OTEL_AVAILABLE:
-                            span.set_status(Status(StatusCode.OK))
-
-                        return response
-                    except Exception as e:
-                        if OTEL_AVAILABLE:
-                            span.set_status(Status(StatusCode.ERROR, str(e)))
-                            span.record_exception(e)
-                        raise
+                    if OTEL_AVAILABLE:
+                        span.set_status(Status(StatusCode.OK))
+                    return response
 
             return wrapper
 
@@ -510,7 +451,7 @@ class OpenAIInstrumentor(BaseInstrumentor):
 
         @functools.wraps(original)
         def wrapper(self_arg, *args, **kwargs):
-            tracer = instrumentor.get_tracer()
+            bound = instrumentor._for_request()
             model = kwargs.get("model", "unknown")
 
             attributes = {
@@ -523,48 +464,38 @@ class OpenAIInstrumentor(BaseInstrumentor):
             if isinstance(prompt, (list, tuple)):
                 # A batch of prompts is recorded as its text, not the list's repr.
                 prompt = "\n".join(p for p in prompt if isinstance(p, str)) or None
-            prompt = instrumentor._prompt_value(prompt)
+            prompt = bound._prompt_value(prompt)
             if prompt:
                 attributes[GenAIAttributes.prompt_content(0)] = prompt
 
-            with tracer.start_as_current_span(
-                "openai.completions.create",
-                attributes=attributes
-            ) as span:
-                try:
-                    response = original(self_arg, *args, **kwargs)
+            with bound._span("openai.completions.create", attributes) as span:
+                response = original(self_arg, *args, **kwargs)
 
-                    if hasattr(response, "usage") and response.usage:
+                if hasattr(response, "usage") and response.usage:
+                    span.set_attribute(
+                        GenAIAttributes.USAGE_INPUT_TOKENS,
+                        response.usage.prompt_tokens
+                    )
+                    span.set_attribute(
+                        GenAIAttributes.USAGE_OUTPUT_TOKENS,
+                        response.usage.completion_tokens
+                    )
+                    span.set_attribute(
+                        GenAIAttributes.USAGE_TOTAL_TOKENS,
+                        response.usage.total_tokens
+                    )
+
+                if getattr(response, "choices", None):
+                    text = bound._completion_value(response.choices[0].text)
+                    if text:
                         span.set_attribute(
-                            GenAIAttributes.USAGE_INPUT_TOKENS,
-                            response.usage.prompt_tokens
-                        )
-                        span.set_attribute(
-                            GenAIAttributes.USAGE_OUTPUT_TOKENS,
-                            response.usage.completion_tokens
-                        )
-                        span.set_attribute(
-                            GenAIAttributes.USAGE_TOTAL_TOKENS,
-                            response.usage.total_tokens
+                            GenAIAttributes.completion_content(0),
+                            text
                         )
 
-                    if getattr(response, "choices", None):
-                        text = instrumentor._completion_value(response.choices[0].text)
-                        if text:
-                            span.set_attribute(
-                                GenAIAttributes.completion_content(0),
-                                text
-                            )
-
-                    if OTEL_AVAILABLE:
-                        span.set_status(Status(StatusCode.OK))
-
-                    return response
-                except Exception as e:
-                    if OTEL_AVAILABLE:
-                        span.set_status(Status(StatusCode.ERROR, str(e)))
-                        span.record_exception(e)
-                    raise
+                if OTEL_AVAILABLE:
+                    span.set_status(Status(StatusCode.OK))
+                return response
 
         return wrapper
 

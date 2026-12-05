@@ -5,11 +5,11 @@ Automatic instrumentation for the Anthropic Python client library.
 Supports both sync and async APIs.
 """
 
-from typing import Any, Dict, Callable, Optional
+from typing import Any, Dict, Callable
 import functools
 import logging
 
-from .base import BaseInstrumentor
+from .base import BaseInstrumentor, _PatchConflictError, _serialized_patch
 from ..content_policy import message_text
 from ..processors import OTEL_AVAILABLE
 from ..conventions import (
@@ -54,32 +54,19 @@ class AnthropicInstrumentor(BaseInstrumentor):
     system_name = "anthropic"
     library_name = "anthropic"
 
-    def __init__(
-        self,
-        capture_prompts: Optional[bool] = None,
-        capture_completions: Optional[bool] = None,
-        capture_streaming: bool = True,
-    ):
-        """
-        Initialize the Anthropic instrumentor.
-
-        Args:
-            capture_prompts: Whether to capture input prompts (None: content policy)
-            capture_completions: Whether to capture outputs (None: content policy)
-            capture_streaming: Whether to trace streaming responses
-        """
-        super().__init__()
-        self._capture_prompts = capture_prompts
-        self._capture_completions = capture_completions
-        self._capture_streaming = capture_streaming
-
+    @_serialized_patch
     def instrument(self, **kwargs) -> None:
-        """Apply instrumentation to Anthropic client."""
+        """Apply instrumentation to Anthropic client, optionally overriding capture flags."""
+        self._configure_capture(**kwargs)
         if self._instrumented:
             return
 
         try:
             from anthropic.resources import messages
+
+            primary_create = self._wrap_primary_create(
+                messages.Messages.create, self._wrap_messages_create
+            )
 
             # Store original methods
             self._original_methods["messages_create"] = messages.Messages.create
@@ -88,10 +75,7 @@ class AnthropicInstrumentor(BaseInstrumentor):
             )
 
             # Patch messages.create
-            messages.Messages.create = self._wrap_messages_create(
-                self._original_methods["messages_create"],
-                is_async=False,
-            )
+            messages.Messages.create = primary_create
             messages.AsyncMessages.create = self._wrap_messages_create(
                 self._original_methods["async_messages_create"],
                 is_async=True,
@@ -100,11 +84,14 @@ class AnthropicInstrumentor(BaseInstrumentor):
             self._instrumented = True
             logger.info("Anthropic instrumentation applied")
 
+        except _PatchConflictError:
+            raise
         except ImportError:
             logger.warning("Anthropic library not installed, skipping instrumentation")
         except Exception as e:
             logger.error(f"Failed to instrument Anthropic: {e}")
 
+    @_serialized_patch
     def uninstrument(self, **kwargs) -> None:
         """Remove instrumentation from Anthropic client."""
         if not self._instrumented:
@@ -135,14 +122,14 @@ class AnthropicInstrumentor(BaseInstrumentor):
         if is_async:
             @functools.wraps(original)
             async def async_wrapper(self_arg, *args, **kwargs):
-                return await instrumentor._trace_messages_create(
+                return await instrumentor._for_request()._trace_messages_create(
                     original, self_arg, args, kwargs, is_async=True
                 )
             return async_wrapper
         else:
             @functools.wraps(original)
             def wrapper(self_arg, *args, **kwargs):
-                return instrumentor._trace_messages_create(
+                return instrumentor._for_request()._trace_messages_create(
                     original, self_arg, args, kwargs, is_async=False
                 )
             return wrapper
@@ -207,29 +194,16 @@ class AnthropicInstrumentor(BaseInstrumentor):
         stream: bool,
     ):
         """Trace a synchronous call."""
-        tracer = self.get_tracer()
+        with self._span(span_name, attributes) as span:
+            response = original(self_arg, *args, **kwargs)
 
-        with tracer.start_as_current_span(span_name, attributes=attributes) as span:
-            try:
-                response = original(self_arg, *args, **kwargs)
+            if stream:
+                return self._wrap_stream_response(response, span) if self._capture_streaming else response
 
-                if stream and self._capture_streaming:
-                    # Wrap streaming response
-                    return self._wrap_stream_response(response, span)
-
-                # Extract response data
-                self._extract_response_data(response, span)
-
-                if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.OK))
-
-                return response
-
-            except Exception as e:
-                if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.ERROR, str(e)))
-                    span.record_exception(e)
-                raise
+            self._extract_response_data(response, span)
+            if OTEL_AVAILABLE:
+                span.set_status(Status(StatusCode.OK))
+            return response
 
     async def _trace_async(
         self,
@@ -242,27 +216,16 @@ class AnthropicInstrumentor(BaseInstrumentor):
         stream: bool,
     ):
         """Trace an asynchronous call."""
-        tracer = self.get_tracer()
+        with self._span(span_name, attributes) as span:
+            response = await original(self_arg, *args, **kwargs)
 
-        with tracer.start_as_current_span(span_name, attributes=attributes) as span:
-            try:
-                response = await original(self_arg, *args, **kwargs)
+            if stream:
+                return self._wrap_async_stream_response(response, span) if self._capture_streaming else response
 
-                if stream and self._capture_streaming:
-                    return self._wrap_async_stream_response(response, span)
-
-                self._extract_response_data(response, span)
-
-                if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.OK))
-
-                return response
-
-            except Exception as e:
-                if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.ERROR, str(e)))
-                    span.record_exception(e)
-                raise
+            self._extract_response_data(response, span)
+            if OTEL_AVAILABLE:
+                span.set_status(Status(StatusCode.OK))
+            return response
 
     def _extract_response_data(self, response: Any, span: Any) -> None:
         """Extract data from a messages response."""
