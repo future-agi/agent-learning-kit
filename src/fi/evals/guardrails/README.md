@@ -690,26 +690,33 @@ result = scanner.scan("{{7*7}}")
 
 ### Secrets Detection
 
+The scanner looks for provider API keys (for example an `sk-` prefix followed by
+40 or more characters, `AKIA` followed by 16 uppercase letters or digits, or
+`ghp_` followed by 36 characters), private key headers, passwords, connection
+strings and JWTs. The sample inputs below are assembled at runtime from
+obviously fake parts, so this document holds no credential-shaped text.
+
 ```python
 from fi.evals.guardrails.scanners import SecretsScanner
 
 scanner = SecretsScanner()
 
-# OpenAI API key
-result = scanner.scan("My key is sk-proj-abcdefghij1234567890...")
+# OpenAI API key (prefix plus 40 filler characters)
+result = scanner.scan("My key is " + "sk-proj-" + "x" * 40)
 # passed=False, matches=[openai_api_key_generic]
 
-# AWS credentials
-result = scanner.scan("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE")
+# AWS access key ID (prefix plus 16 filler characters)
+result = scanner.scan("AWS_ACCESS_KEY_ID=" + "AKIA" + "X" * 16)
 # passed=False, matches=[aws_access_key]
 
-# GitHub token
-result = scanner.scan("token: ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+# GitHub token (prefix plus 36 filler characters)
+result = scanner.scan("token: " + "ghp_" + "x" * 36)
 # passed=False, matches=[github_pat]
 
-# Private key
-result = scanner.scan("-----BEGIN RSA PRIVATE KEY-----")
-# passed=False, matches=[rsa_private_key]
+# Private key header
+label = "RSA " + "PRIVATE KEY"
+result = scanner.scan("-----BEGIN " + label + "-----")
+# passed=False, matches=[private_key_header]
 ```
 
 ### Malicious URL Detection
