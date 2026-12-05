@@ -5265,11 +5265,17 @@ END_STATE_SCHEMA = "futureagi.world-state.v1"
 
 
 async def upload_end_state(
-    adapter: Any, scenario_key: str, sealed: dict[str, Any], log: Sequence[Mapping[str, Any]] | None
+    adapter: Any,
+    scenario_key: str,
+    sealed: dict[str, Any],
+    log: Sequence[Mapping[str, Any]] | None,
+    *,
+    browser_counts: Mapping[str, Any] | None = None,
 ) -> str | None:
     """Store the world's records at the trial's end and its action log as the trial's `world_state` artifact, so a
     fixed check can grade the trial again without calling the agent; pops the snapshot out of `sealed`. Nothing is
-    stored when the end could not be read."""
+    stored when the end could not be read. A world with a browser adds its counts, never its rows: those are in the
+    browser's own file."""
     end = sealed.pop(END_STATE_KEY, None)
     if end is None:
         return None
@@ -5279,6 +5285,9 @@ async def upload_end_state(
         "skipped": list(end.skipped),
         "action_log": [dict(row) for row in log or []],
     }
+    if browser_counts is not None:
+        # That a browser ran, as the sealed record says it: apart from the action log, so no check counts it as calls.
+        body["browser"] = dict(browser_counts)
     try:
         return await adapter.upload_artifact(
             json.dumps(body, sort_keys=True, default=str).encode("utf-8"),

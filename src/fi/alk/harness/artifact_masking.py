@@ -70,6 +70,9 @@ MASKING: dict[ArtifactKind, str] = {
     ArtifactKind.RECORDING_STEREO: "sent as it is: audio",
     ArtifactKind.RECORDING_CUSTOMER: "sent as it is: audio",
     ArtifactKind.RECORDING_ASSISTANT: "sent as it is: audio",
+    ArtifactKind.SCREENSHOT: (
+        "sent as it is: an image of the page, sent only at a level that keeps screenshots"
+    ),
     ArtifactKind.RESULT: "sent as it is: the run's verdict, built from cleaned fields",
     ArtifactKind.BUILD: "sent as it is: the build's own output",
     ArtifactKind.LOG: "sent as it is: lines cleaned when they were logged",
