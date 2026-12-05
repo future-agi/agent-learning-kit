@@ -108,8 +108,10 @@ def _upload_bundle(jobs: Any, bundle: LocalBundle, authoring: Path) -> Any:
                 if not root.exists():
                     continue
                 paths = [root, *sorted(root.rglob('*'))] if root.is_dir() else [root]
+                # Only links at or below the uploaded folders count; ancestors such as macOS /tmp may be links.
+                base = authoring if root.is_relative_to(authoring) else root
                 for path in paths:
-                    if path.is_symlink() or any(p.is_symlink() for p in path.parents if p != authoring.parent):
+                    if any(p.is_symlink() for p in (path, *path.parents) if p.is_relative_to(base)):
                         raise SubmitError('upload_bundle')
                     if not path.is_file() or path.name == 'runtime-validation.json':
                         continue

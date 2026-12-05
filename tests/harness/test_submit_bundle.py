@@ -153,3 +153,28 @@ def test_secret_edits_do_not_mark_bundle_stale(source, bundle):
     assert not module.find_local_bundle(bundle, source).stale
     (source / 'agent.py').write_text('changed code')
     assert module.find_local_bundle(bundle, source).stale
+
+
+def test_bundle_uploads_from_an_out_under_a_symlinked_directory(tmp_path, bundle):
+    # macOS /tmp and /var/folders are symlinks; so is a project linked from ~/code.
+    linked = tmp_path / 'linked'
+    linked.symlink_to(tmp_path.parent)
+    out = linked / tmp_path.name / 'out'
+    found = module.LocalBundle(out / 'generic-harness/certified-bundle', 'sha256:' + 'a' * 64, 'b' * 64, 'now', '2', False)
+    fake = BundleFake()
+    module._upload_bundle(fake, found, out)
+    assert 'environment-bundle/manifest.json' in fake.bundle_files
+
+
+def test_a_symlinked_bundle_or_a_symlink_inside_it_is_refused(tmp_path, bundle):
+    frozen = bundle / 'generic-harness/certified-bundle'
+    (frozen / 'leak.json').symlink_to(bundle / 'contract.json')
+    found = module.LocalBundle(frozen, 'sha256:' + 'a' * 64, 'b' * 64, 'now', '2', False)
+    with pytest.raises(module.SubmitError):
+        module._upload_bundle(BundleFake(), found, bundle)
+    (frozen / 'leak.json').unlink()
+    elsewhere = tmp_path / 'elsewhere'
+    frozen.rename(elsewhere)
+    frozen.symlink_to(elsewhere)
+    with pytest.raises(module.SubmitError):
+        module._upload_bundle(BundleFake(), found, bundle)
