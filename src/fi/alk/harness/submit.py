@@ -12,6 +12,7 @@ import re
 import tempfile
 import time
 import uuid
+from types import SimpleNamespace as NS
 from pathlib import Path
 import sys
 from typing import Any, Literal
@@ -144,6 +145,23 @@ def _pair_check(exc: Exception) -> str | None:
     return None
 
 
+def _bundle_default_version(environments: Any, jobs: Any, env_id: str) -> tuple[Any, str] | None:
+    """The default agent version of an environment made from an uploaded bundle, with the code
+    fingerprint the bundle was certified for; None for any other environment."""
+    versions = environments.versions.list(env_id)
+    default = next((v for v in _get(versions, 'agent') or [] if _get(v, 'is_default')), None)
+    if default is None:
+        return None
+    if _get(_get(default, 'source') or {}, 'kind') != 'bundle':
+        return None  # a platform-built environment: nothing more to read
+    setup_job = _get(jobs.get(env_id), 'job') or {}
+    certified = _get(_get(setup_job, 'metadata') or {}, 'bundle_source_digest')
+    if not isinstance(certified, str) or not re.fullmatch(r'[0-9a-f]{64}', certified):
+        raise SubmitError('agent_version', 'platform submission failed at agent_version: '
+                          'the environment does not record the code its bundle was built for')
+    return default, certified
+
+
 async def _until_terminal(jobs: Any, job_id: str) -> dict | None:
     """Poll a job until it ends; None when WAIT_TIMEOUT passes first."""
     deadline = time.monotonic() + WAIT_TIMEOUT
@@ -230,17 +248,34 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                   'Use a unique environment name.', file=sys.stderr)
             return 2
         existing = matches[0] if matches else None
-        step = 'upload_source'
-        with ExitStack() as stack:
-            entries = list(_source_files(source, {p.resolve() for p in plan.files.values()}))
-            if not entries:
+        bundle_default = None
+        if existing:
+            # An environment made from an uploaded bundle takes no new agent source: it reruns as
+            # it is, and only for the agent code its bundle was certified for.
+            step = 'agent_version'
+            bundle_default = _bundle_default_version(environments, jobs, _get(existing, 'id'))
+            if bundle_default is not None:
+                from .provision import source_fingerprint
+
+                certified = bundle_default[1]
+                if certified != source_fingerprint(source, exclude=out):
+                    print(f'"{name}" was created from a bundle built for different agent code. '
+                          'Rebuild the bundle locally and use a new --name, or use --fresh-build '
+                          'with a new --name so the platform builds it.', file=sys.stderr)
+                    return 2
+        source_id = None
+        if bundle_default is None:
+            step = 'upload_source'
+            with ExitStack() as stack:
+                entries = list(_source_files(source, {p.resolve() for p in plan.files.values()}))
+                if not entries:
+                    raise SubmitError(step)
+                uploaded = jobs.upload_sources(
+                    files=[stack.enter_context(p.open('rb')) for p, _ in entries],
+                    paths=[relative for _, relative in entries], name=name)
+            source_id = _get(uploaded, 'source_id')
+            if not source_id:
                 raise SubmitError(step)
-            uploaded = jobs.upload_sources(
-                files=[stack.enter_context(p.open('rb')) for p, _ in entries],
-                paths=[relative for _, relative in entries], name=name)
-        source_id = _get(uploaded, 'source_id')
-        if not source_id:
-            raise SubmitError(step)
         job_source = {'kind': 'archive', 'archive_artifact_id': source_id}
         selected = not existing and _choose_bundle(
             bundle, interactive=interactive, use_bundle=use_bundle, fresh_build=fresh_build)
@@ -256,17 +291,20 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         next_version = None
         if existing:
             env_id = _get(existing, 'id')
-            # Bind the fresh source to a version so kept secrets remain server-side.
-            step = 'agent_version'
-            try:
-                version = environments.versions.create_agent(env_id, archive_artifact_id=source_id)
-            except Exception as exc:
-                if getattr(exc, 'code', None) == 'agent_change_unsupported':
-                    raise SubmitError(step, f'platform submission failed at {step}: environment '
-                                      f"{name} doesn't take a new agent version from uploaded "
-                                      'code; use a new --name') from None
-                raise
-            step = 'secrets'
+            if bundle_default is not None:
+                version = NS(agent_version=bundle_default[0])
+            else:
+                # Bind the fresh source to a version so kept secrets remain server-side.
+                step = 'agent_version'
+                try:
+                    version = environments.versions.create_agent(env_id, archive_artifact_id=source_id)
+                except Exception as exc:
+                    if getattr(exc, 'code', None) == 'agent_change_unsupported':
+                        raise SubmitError(step, f'platform submission failed at {step}: environment '
+                                          f"{name} doesn't take a new agent version from uploaded "
+                                          'code; use a new --name') from None
+                    raise
+                step = 'secrets'
             version_id = _get(_get(version, 'agent_version'), 'id')
             number = re.fullmatch(r'v([0-9]+)', _get(_get(version, 'agent_version'), 'label', '') or '')
             # A replacement adds one version on top of the source version just created.
@@ -357,7 +395,8 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
             return _component(_get(created, 'job_id'))
 
         if existing:
-            job_id = await start_run(env_id, version_id)
+            # An uploaded bundle's environment refuses version picks: its new default is run.
+            job_id = await start_run(env_id, None if bundle_default is not None else version_id)
         else:
             payload = dict(agent={'connector': 'auto', 'secret_refs': file_refs},
                            artifacts={'level': 'full'}, source=job_source,

@@ -673,6 +673,79 @@ def test_existing_environment_still_takes_one_job(source, tmp_path):
     assert 'create' not in fake.calls
 
 
+class BundleEnvironmentFake(Fake):
+    """An existing environment created from an uploaded bundle: its default agent version's
+    source is the bundle, and its setup job records the code fingerprint it was certified for."""
+
+    def __init__(self, certified_digest, *, comparison=None):
+        super().__init__(existing=True)
+        self.certified_digest = certified_digest
+        self.comparison = comparison if comparison is not None else {'OPENAI_API_KEY': 'unchanged'}
+
+    def versions(self, id):
+        assert id == 'env-1'
+        self.calls.append('versions')
+        return NS(agent=[NS(id='bundle-v1', label='v1', is_default=True,
+                            credential_names=['OPENAI_API_KEY'], source={'kind': 'bundle'})])
+
+    def run_environment(self, id, *, idempotency_key, **picks):
+        # An uploaded bundle's environment refuses version picks: it runs its defaults.
+        assert id == 'env-1' and idempotency_key and picks == {}
+        self.calls.append('run')
+        self.run_version = None
+        return NS(job_id='job-1', environment_id=id)
+
+    def get(self, id):
+        if id == 'env-1':
+            self.calls.append('get:env-1')
+            return {'job': {'job_id': id, 'source': {'kind': 'bundle'},
+                            'metadata': {'bundle_source_digest': self.certified_digest}},
+                    'status': {'state': 'completed'}, 'receipts': []}
+        return super().get(id)
+
+
+def _fingerprint(source, tmp_path):
+    from fi.alk.harness.provision import source_fingerprint
+    return source_fingerprint(source, exclude=tmp_path / 'out')
+
+
+def test_bundle_environment_with_the_same_code_reruns_without_uploading(source, tmp_path):
+    fake = BundleEnvironmentFake(_fingerprint(source, tmp_path))
+
+    assert run(source, tmp_path, fake) == 0
+
+    assert 'upload_sources' not in fake.calls
+    assert 'create_agent' not in fake.calls
+    assert 'set_secret_values' not in fake.calls
+    assert fake.calls[-3:] == ['run', 'get', 'download']
+    assert (tmp_path / 'out/runs/run-1/case-1/result.json').is_file()
+
+
+def test_bundle_environment_with_changed_code_stops_before_uploading(source, tmp_path, capsys):
+    fake = BundleEnvironmentFake('0' * 64)
+
+    assert run(source, tmp_path, fake) == 2
+
+    err = capsys.readouterr().err
+    assert '"agent" was created from a bundle built for different agent code' in err
+    assert '--fresh-build' in err and 'new --name' in err
+    assert not {'upload_sources', 'create_agent', 'compare', 'set_secret_values', 'run'} & set(fake.calls)
+    assert not (tmp_path / 'out').exists()
+
+
+def test_bundle_environment_with_a_changed_secret_runs_its_new_default(source, tmp_path, capsys):
+    fake = BundleEnvironmentFake(_fingerprint(source, tmp_path),
+                                 comparison={'OPENAI_API_KEY': 'different'})
+
+    assert run(source, tmp_path, fake) == 0
+
+    assert 'upload_sources' not in fake.calls and 'create_agent' not in fake.calls
+    # The new secrets version becomes the default once its check passes; the run takes it.
+    assert fake.calls.index('set_secret_values') < fake.calls.index('preflight') < fake.calls.index('run')
+    assert fake.checked_version == 'credential-version'
+    assert 'creates agent version 2' in capsys.readouterr().out
+
+
 def test_agent_version_refusal_is_named_and_readable(source, tmp_path, capsys):
     class Refused(Exception):
         status_code = 422
