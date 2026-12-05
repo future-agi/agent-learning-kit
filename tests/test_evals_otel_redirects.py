@@ -7,10 +7,14 @@ actually sent, and a redirect a session follows shows up as a second request.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import importlib.metadata
 import io
+import json
 import logging
+import sys
 import types
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -23,6 +27,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from urllib3.connectionpool import HTTPConnectionPool
 
+from fi.evals.metrics.agents import report
 from fi.evals.otel import tracer
 from fi.evals.otel.config import ExporterConfig
 from fi.evals.otel.types import ExporterType
@@ -668,3 +673,110 @@ def test_ci_runs_this_file():
         "test_a_zipkin_exporter_that_opts_in_follows_the_redirect",
     ):
         assert f"tests/test_evals_otel_redirects.py::{name}" in text
+
+
+# The agent-report evaluation hook calls through urllib, so it is stubbed at
+# http.client's connection, below every urllib opener, and a redirect an opener
+# follows shows up as a second request.
+_HOOK_PATH = "/hook"
+_HOOK_LOCATIONS = {
+    "other-host": f"http://{_ELSEWHERE}/hook",
+    "same-host": f"http://{_COLLECTOR}/moved",
+}
+
+
+class _Socket:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def makefile(self, *args, **kwargs):
+        return io.BytesIO(self._raw)
+
+
+def _redirecting_connection(monkeypatch, status, location):
+    """Answer the hook path on the collector with a redirect to location, and anything else 200.
+
+    Returns the list of (host, path, headers) each request carried.
+    """
+    seen = []
+    scored = json.dumps({"score": 1.0}).encode("utf-8")
+
+    class Connection(http.client.HTTPConnection):
+        def request(self, method, url, body=None, headers=None, **kwargs):
+            seen.append((self.host, url, dict(headers or {})))
+            if (self.host, url) == (_COLLECTOR, _HOOK_PATH):
+                head = f"HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\n"
+                self._answer = (head + "Content-Length: 0\r\n\r\n").encode("ascii")
+            else:
+                head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                head += f"Content-Length: {len(scored)}\r\n\r\n"
+                self._answer = head.encode("ascii") + scored
+
+        def getresponse(self):
+            response = http.client.HTTPResponse(_Socket(self._answer))
+            response.begin()
+            return response
+
+    # A proxy from the environment would take the request elsewhere.
+    for name in ("http_proxy", "HTTP_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(http.client, "HTTPConnection", Connection)
+    return seen
+
+
+def _hook(path, method):
+    return {
+        "name": "judge",
+        "endpoint": f"http://{_COLLECTOR}{path}",
+        "method": method,
+        "timeout": 5,
+        "headers": {"x-team": "a"},
+        "auth": {"type": "bearer", "token": "fake-token"},
+    }
+
+
+def _run_hook(hook):
+    config = report.AgentReportEvalConfig(evaluation_hooks=[hook])
+    return report._evaluation_hook_metrics({}, config)
+
+
+@pytest.mark.parametrize("method", ["POST", "GET"])
+@pytest.mark.parametrize("where", sorted(_HOOK_LOCATIONS))
+@pytest.mark.parametrize("status", _STATUSES)
+def test_an_evaluation_hook_does_not_follow_a_redirect(monkeypatch, status, where, method):
+    seen = _redirecting_connection(monkeypatch, status, _HOOK_LOCATIONS[where])
+
+    [result] = _run_hook(_hook(_HOOK_PATH, method))
+
+    assert [(host, path) for host, path, _ in seen] == [(_COLLECTOR, _HOOK_PATH)]
+    # The call was tried, so the check above is not vacuous.
+    assert {"x-team", "authorization"} <= {name.lower() for name in seen[0][2]}
+    assert result.score == 0.0
+    assert result.reason.startswith("Evaluation hook failed")
+    assert result.details["evaluation_hook_trace"]["success"] is False
+
+
+def test_an_evaluation_hook_without_a_redirect_still_scores(monkeypatch):
+    seen = _redirecting_connection(monkeypatch, 302, _HOOK_LOCATIONS["other-host"])
+
+    [result] = _run_hook(_hook("/scored", "POST"))
+
+    assert [(host, path) for host, path, _ in seen] == [(_COLLECTOR, "/scored")]
+    assert result.score == 1.0
+    assert result.details["evaluation_hook_trace"]["success"] is True
+
+
+@pytest.mark.parametrize("status", _STATUSES)
+def test_a_default_urllib_opener_still_follows_the_same_redirect(monkeypatch, status):
+    if status == 308 and sys.version_info < (3, 11):
+        pytest.skip("urllib follows 308 from Python 3.11")
+    seen = _redirecting_connection(monkeypatch, status, _HOOK_LOCATIONS["other-host"])
+    request = urllib.request.Request(
+        f"http://{_COLLECTOR}{_HOOK_PATH}", headers={"x-team": "a"}, method="GET"
+    )
+
+    with urllib.request.build_opener().open(request, timeout=5) as response:
+        response.read()
+
+    assert [host for host, _, _ in seen] == [_COLLECTOR, _ELSEWHERE]
+    assert {name.lower(): value for name, value in seen[1][2].items()}["x-team"] == "a"
