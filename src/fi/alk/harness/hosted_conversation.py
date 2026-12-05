@@ -25,6 +25,26 @@ _UNAVAILABLE_BUDGET_SECONDS = 60.0
 logger = logging.getLogger(__name__)
 
 
+def _display_payload(value: Any) -> Any:
+    """Escape binary/invalid Unicode in event previews, without changing tool results.
+
+    These copies are persisted as PostgreSQL JSONB. The model's actual tool
+    response remains untouched; an escaped character stays visible to the reader.
+    Apply this before computing the event digest so retries remain identical.
+    """
+    if isinstance(value, str):
+        return (
+            value.replace("\x00", "\\u0000")
+            .encode("utf-8", "backslashreplace")
+            .decode("utf-8")
+        )
+    if isinstance(value, list):
+        return [_display_payload(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _display_payload(item) for key, item in value.items()}
+    return value
+
+
 class ConversationTransportError(RuntimeError):
     """`status` is the HTTP status the platform refused with; None when nothing answered."""
 
@@ -35,6 +55,12 @@ class ConversationTransportError(RuntimeError):
 
 class _RejectedRequest(ConversationTransportError):
     """The endpoint returned a definitive rejection."""
+
+
+class ConversationLeaseEnded(_RejectedRequest):
+    """The platform no longer accepts this conversation's lease (HTTP 401): expired, inactive or
+    invalid. The token cannot be renewed from inside the sandbox, so every later call would be
+    refused too; the client sends none and the conversation ends."""
 
 
 class ConversationEndpoints(BaseModel):
@@ -166,6 +192,21 @@ class ConversationClient:
         self.turn_context = dict(capabilities.turn_context)
         self._emit_lock = asyncio.Lock()
         self._pending_event: dict[str, Any] | None = None
+        # Why the platform refused the lease; once set, no request leaves this client.
+        self._lease_ended: str | None = None
+
+    def _refuse_if_lease_ended(self) -> None:
+        if self._lease_ended is not None:
+            raise ConversationLeaseEnded(self._lease_ended, status=401)
+
+    def _end_lease(self, message: str) -> ConversationLeaseEnded:
+        if self._lease_ended is None:
+            self._lease_ended = message
+            logger.warning(
+                "the platform refused this conversation's lease, sending no more requests: %s",
+                message,
+            )
+        return ConversationLeaseEnded(message, status=401)
 
     async def commands(self) -> list[dict[str, Any]]:
         separator = "&" if "?" in self.capabilities.endpoints.commands else "?"
@@ -212,7 +253,7 @@ class ConversationClient:
                 "invocation_id": invocation_id,
                 "function_call_id": function_call_id,
                 "emitted_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "payload": payload or {},
+                "payload": _display_payload(payload or {}),
             }
             event["digest"] = _canonical_digest(event)
             acknowledged = (
@@ -241,7 +282,10 @@ class ConversationClient:
         self._pending_event = None
 
     async def checkpoint(self, workspace: Path) -> dict[str, Any]:
+        self._refuse_if_lease_ended()
         body = await asyncio.to_thread(_workspace_archive, workspace)
+        # Packing can take a while; another call may have been refused meanwhile.
+        self._refuse_if_lease_ended()
         digest = "sha256:" + hashlib.sha256(body).hexdigest()
         headers = {
             **self.capabilities.auth_headers(),
@@ -257,6 +301,8 @@ class ConversationClient:
             data=body,
             timeout=120.0,
         )
+        if response.status_code == 401:
+            raise self._end_lease("workspace checkpoint returned HTTP 401")
         if response.status_code != 200 or response.body is None:
             raise ConversationTransportError(
                 f"workspace checkpoint returned HTTP {response.status_code}"
@@ -368,6 +414,8 @@ class ConversationClient:
         deadline = loop.time() + _UNAVAILABLE_BUDGET_SECONDS
         delay = 0.25
         while True:
+            # Checked on every pass: another call may have been refused while this one waited.
+            self._refuse_if_lease_ended()
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise ConversationTransportError("conversation endpoint remained unavailable")
@@ -401,11 +449,13 @@ class ConversationClient:
                     if isinstance(response.body, dict)
                     else ""
                 )
-                raise _RejectedRequest(
+                message = (
                     f"conversation endpoint returned HTTP {response.status_code}"
-                    + (f": {said}" if said else ""),
-                    status=response.status_code,
+                    + (f": {said}" if said else "")
                 )
+                if response.status_code == 401:
+                    raise self._end_lease(message)
+                raise _RejectedRequest(message, status=response.status_code)
             if loop.time() + delay > deadline:
                 status = response.status_code if response is not None else "unreachable"
                 raise ConversationTransportError(
@@ -461,9 +511,12 @@ def _pack(workspace: Path) -> bytes:
         with tarfile.open(fileobj=file, mode="w:gz") as archive:
             for path in sorted(root.rglob("*")):
                 relative = path.relative_to(root)
-                if not relative.parts or any(
-                    part in {"__pycache__", "outbound-spool", "telemetry", *PRIVATE_SOURCE_FILES}
-                    for part in relative.parts
+                # Caches and private files anywhere; the run's own scratch folders only at the top, so an
+                # agent's source package of the same name (OpenHands' `agent_server/telemetry`) is still sealed.
+                if (
+                    not relative.parts
+                    or relative.parts[0] in {"outbound-spool", "telemetry"}
+                    or any(part in {"__pycache__", *PRIVATE_SOURCE_FILES} for part in relative.parts)
                 ):
                     continue
                 if path.is_symlink():

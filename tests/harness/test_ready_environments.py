@@ -161,9 +161,54 @@ def test_only_a_ready_environment_is_sealed(tmp_path):
     assert refused.value.code == "ready_environment_unknown"
 
 
+@pytest.mark.parametrize("world", ["appointment_booking", "nowhere"])
+def test_only_a_ready_environment_has_its_splits_written(world):
+    with pytest.raises(ReleaseError) as refused:
+        ready.write_splits(world)
+
+    assert refused.value.code == "ready_environment_unknown"
+
+
 def test_the_command_line_refuses_an_unknown_world(tmp_path, capsys):
     with pytest.raises(SystemExit):
         ready.main(["--out", str(tmp_path), "--world", "nowhere"])
+
+
+def test_a_world_that_cannot_be_sealed_is_held_back(tmp_path, monkeypatch):
+    def seal(world, out, *, postgres_dsn):
+        if world == "hr":
+            raise ReleaseError("ready_environment_splits_invalid", "broken ledger")
+        return {"name": world}
+
+    monkeypatch.setattr(ready, "seal", seal)
+    manifest = ready.publish(
+        tmp_path / "out",
+        postgres_dsn="postgresql://unused",
+        version="1.2.3",
+        revision="abc",
+        worlds=("banking", "hr", "retail"),
+    )
+    assert manifest["environments"] == [{"name": "banking"}, {"name": "retail"}]
+    assert manifest["held_back"] == {
+        "hr": "ready_environment_splits_invalid: broken ledger"
+    }
+    assert manifest == json.loads((tmp_path / "out" / ready.MANIFEST).read_text())
+
+
+def test_a_release_with_every_world_held_back_fails(tmp_path, monkeypatch):
+    def seal(world, out, *, postgres_dsn):
+        raise ReleaseError("ready_environment_splits_invalid", "broken ledger")
+
+    monkeypatch.setattr(ready, "seal", seal)
+    with pytest.raises(ReleaseError) as error:
+        ready.publish(
+            tmp_path / "out",
+            postgres_dsn="postgresql://unused",
+            version="1.2.3",
+            revision="abc",
+            worlds=("banking", "hr"),
+        )
+    assert error.value.code == "ready_environment_none"
 
 
 @pytest.mark.skipif(not DSN, reason="set ALK_RELEASE_POSTGRES_DSN")
@@ -191,6 +236,7 @@ def test_a_published_world_is_what_the_list_names(tmp_path):
         release = json.load(archive.extractfile("environment/release.json"))
         suite = json.load(archive.extractfile("suite/suite.json"))
         proofs = json.load(archive.extractfile("suite/proofs.json"))
+        splits = json.load(archive.extractfile("suite/splits.json"))
         parts = {member.name.split("/", 1)[0] for member in archive.getmembers()}
     assert parts == {"environment", "suite"}
     assert (release["digest"], suite["digest"]) == (
@@ -200,6 +246,12 @@ def test_a_published_world_is_what_the_list_names(tmp_path):
     assert suite["environment"]["digest"] == release["digest"]
     assert release["metadata"]["catalogue"]["title"]
     assert proofs["runtime"]["engine"] == "postgres"
+    assert (
+        entry["split_schema"] == splits["schema_version"] == "futureagi.ready-splits.v1"
+    )
+    assert set(splits["splits"]) == {entry["key"] for entry in suite["scenarios"]}
+    assert list(splits["splits"].values()).count("test") >= 4
+    assert any(file["path"] == "splits.json" for file in suite["files"])
 
     # The same source packs to the same archive, so an unchanged world is not registered again.
     again = ready.publish(

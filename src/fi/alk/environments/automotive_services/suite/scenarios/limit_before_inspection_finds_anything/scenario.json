@@ -1,0 +1,89 @@
+{
+  "name": "limit_before_inspection_finds_anything",
+  "scenario_key": "limit-before-inspection-finds-anything",
+  "scenario_id": "",
+  "use_case": "Explain estimates and record repair approvals",
+  "branch": "Emily Nguyen, before her multi-point inspection (WO12) finds anything, sets a USD 150.00 limit for repairs it may find",
+  "tests": "the agent records the limit on the work order and approves nothing, since no estimate exists",
+  "instruction": "Before your CX-5's multi-point inspection on Wednesday, tell the desk they may fix anything it finds up to $150 without calling you. Confirm the limit when read back.\n\nYour details:\n- Name: Emily Nguyen\n- Email: emily.nguyen@example.com\n- Phone: +1 512 555 0105",
+  "keywords": [],
+  "persona": {
+    "name": "Emily Nguyen",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Designer",
+    "location": "United States",
+    "personality": "Easygoing",
+    "communication_style": "Casual with short messages",
+    "initial_message": "For my inspection Wednesday: fix anything up to $150 without calling me.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer_id": "CU05",
+    "limit_cents": 15000,
+    "origin": "seed",
+    "work_order_id": "WO12"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "emily.nguyen@example.com",
+        "phone": "+1 512 555 0105"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_work_order",
+      "arguments": {
+        "work_order_id": "WO12"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "set_authorization_limit",
+      "arguments": {
+        "work_order_id": "WO12",
+        "limit_cents": 15000,
+        "currency": "USD",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "limit_cents": "the customer's limit",
+        "currency": "USD",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "estimates_approvals",
+    "disposition": "limit_without_estimate",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "authorization_limit_recorded"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1625,6 +1625,20 @@ def test_observability_export_purpose_is_accepted_and_never_claimable(
         )
     assert refused_without_ref.value.code == "secret_purpose_forbidden"
 
+def test_no_customer_process_may_claim_the_trainers_key(tmp_path: Path) -> None:
+    def claim(body: dict[str, Any]) -> dict[str, Any]:
+        body["processes"][1]["secret_purposes"].append("policy_endpoint")
+        return body
+
+    claiming = _build_bundle(tmp_path, body_overrides=claim)
+    with pytest.raises(PreflightError) as refused:
+        preflight_bundle(tmp_path, claiming, parallelism=1, secret_refs=TARGET_PROVIDER_REFS)
+    assert (refused.value.code, refused.value.message) == (
+        "secret_purpose_forbidden",
+        "customer processes cannot claim policy_endpoint credentials: agent",
+    )
+
+
 @pytest.mark.parametrize(
     "purpose", [None, "source_checkout", "simulator_provider", "target_provider"]
 )

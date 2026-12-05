@@ -4,10 +4,16 @@ from pathlib import Path
 
 import pytest
 
+from fi.alk.harness import live_proof
 from fi.alk.harness.contract import AgentContract
+from fi.alk.harness.process_runtime import RuntimeEndpoint
 from fi.alk.harness.tool_certification import (
     ToolAvailability,
+    ToolCertification,
+    ToolCertificationReport,
+    ToolProbeMode,
     certify_tool_inventory,
+    drivable_tools,
 )
 
 
@@ -453,7 +459,6 @@ def test_certify_tool_inventory_keeps_a_traced_function_tool_runtime_only(tmp_pa
 @pytest.mark.parametrize("module,callable,code", [
     ("", "", "from agents import function_tool\ndef look_up_order(): ...\n"),
     ("agent", "look_up_order", "from agents import function_tool\n"),
-    ("agent", "look_up_order", "def look_up_order(): ...\n"),
     ("vendor.tools", "look_up_order", "from agents import function_tool\ndef look_up_order(): ...\n"),
     ("../agent", "look_up_order", "from agents import function_tool\ndef look_up_order(): ...\n"),
     ("agent", "bad-name", "from agents import function_tool\ndef look_up_order(): ...\n"),
@@ -466,6 +471,18 @@ def test_an_unreachable_tool_still_blocks_without_proof_it_is_traced(tmp_path, m
     assert any("look_up_order" in problem for problem in blockers(contract, str(tmp_path)))
     item, = certify_tool_inventory(contract, tmp_path, external_provider=False, source=tmp_path).tools
     assert item.availability is ToolAvailability.REJECTED
+
+
+def test_a_module_function_without_the_agents_sdk_blocks_the_build_but_is_watched_once_built(tmp_path):
+    """build.blockers asks for proof the Agents SDK traces it; certification watches any module-level
+    function the source defines (dev #497)."""
+    from fi.alk.harness.build import blockers
+
+    (tmp_path / "agent.py").write_text("def look_up_order(): ...\n")
+    contract = _traced_contract()
+    assert any("look_up_order" in problem for problem in blockers(contract, str(tmp_path)))
+    item, = certify_tool_inventory(contract, tmp_path, external_provider=False, source=tmp_path).tools
+    assert item.availability is ToolAvailability.RUNTIME_ONLY
 
 
 def test_openai_agents_example_unreachable_tools_are_traced(tmp_path):
@@ -484,3 +501,178 @@ def test_openai_agents_example_unreachable_tools_are_traced(tmp_path):
     report = certify_tool_inventory(contract, tmp_path, external_provider=False, source=source)
     assert report.total == 3
     assert all(item.availability is ToolAvailability.RUNTIME_ONLY for item in report.tools)
+
+
+def _certification(
+    tool: str,
+    availability: ToolAvailability,
+    probe_mode: ToolProbeMode,
+) -> ToolCertification:
+    return ToolCertification(
+        tool=tool,
+        entrypoint_mode="import",
+        probe_mode=probe_mode,
+        availability=availability,
+        schema_validated=True,
+        implementation_validated=True,
+        reason="test",
+    )
+
+
+def test_external_driver_needs_a_handler_in_a_world_we_own() -> None:
+    """Only a compiled handler running in our own world can serve a trainer.
+
+    An external trainer never runs the submitted agent, so a tool executing inside that
+    agent's process answers the call while the world is unchanged.
+    """
+    drivable = _certification(
+        "refund", ToolAvailability.CERTIFIED, ToolProbeMode.DISPOSABLE_WORLD
+    )
+    assert ToolCertificationReport.create([drivable]).serves_external_driver
+
+    for availability, probe_mode in [
+        (ToolAvailability.RUNTIME_ONLY, ToolProbeMode.RUNTIME_ONLY),
+        (ToolAvailability.REJECTED, ToolProbeMode.RUNTIME_ONLY),
+        # Certified is not sufficient: effects must land in a world we own.
+        (ToolAvailability.CERTIFIED, ToolProbeMode.RUNTIME_ONLY),
+    ]:
+        report = ToolCertificationReport.create(
+            [_certification("refund", availability, probe_mode)]
+        )
+        assert not report.serves_external_driver
+        assert [item.tool for item in report.external_driver_blockers] == ["refund"]
+
+
+def test_one_agent_run_tool_blocks_the_bundle_and_is_named() -> None:
+    report = ToolCertificationReport.create(
+        [
+            _certification("refund", ToolAvailability.CERTIFIED, ToolProbeMode.DISPOSABLE_WORLD),
+            _certification("look_up", ToolAvailability.RUNTIME_ONLY, ToolProbeMode.RUNTIME_ONLY),
+        ]
+    )
+    assert not report.serves_external_driver
+    assert [item.tool for item in report.external_driver_blockers] == ["look_up"]
+
+
+def test_a_bundle_with_no_tools_does_not_serve_a_trainer() -> None:
+    """There is nothing for a trainer to drive, so an empty inventory is not a pass."""
+    report = ToolCertificationReport.create([])
+    assert not report.serves_external_driver
+    assert report.external_driver_blockers == ()
+
+
+# --- which tools a trainer can drive without the agent ------------------------------------------------------------
+
+
+def _endpoint(name: str) -> RuntimeEndpoint:
+    return RuntimeEndpoint(capability=name, protocol="http", address=f"http://127.0.0.1:1/{name}")
+
+
+# What a trainer's door calls for a service tool: the lane's own tools service.
+TOOLS = {"tools_api": _endpoint("tools_api")}
+
+
+def _drivable(entries, tmp_path: Path, endpoints=None, *, handlers=(), **certify) -> dict[str, str | None]:
+    (tmp_path / "handlers").mkdir(exist_ok=True)
+    for name in handlers:
+        (tmp_path / "handlers" / f"{name}.py").write_text("pass\n", encoding="utf-8")
+    contract = AgentContract.model_validate(
+        {
+            "agent": "test",
+            "real_use_cases": ["inspect status"],
+            "tools": [{"name": entry["tool"], "args": ["id"]} for entry in entries],
+            "tool_entrypoints": entries,
+        }
+    )
+    report = certify_tool_inventory(contract, tmp_path, **{"external_provider": False, **certify})
+    return drivable_tools(contract, report, endpoints or {})
+
+
+def _import(tool: str, mode: str = "import") -> dict:
+    return {"tool": tool, "mode": mode, "module": "agent", "callable": tool, "factory": "Agent()" if mode == "construct" else ""}
+
+
+def _service(tool: str, endpoint: str = "/status") -> dict:
+    return {"tool": tool, "mode": "service", "endpoint": endpoint, "method": "POST"}
+
+
+def test_a_tool_with_a_sealed_handler_is_drivable_and_one_without_is_not(tmp_path: Path) -> None:
+    verdicts = _drivable(
+        [_import("sealed"), _import("built", "construct"), _import("unsealed")], tmp_path, handlers=["sealed", "built"]
+    )
+    assert verdicts["sealed"] is None and verdicts["built"] is None
+    assert "handler is absent" in verdicts["unsealed"]
+
+
+def test_a_service_tool_is_drivable_only_while_the_runtime_has_its_tools_service(tmp_path: Path) -> None:
+    entries = [_service("check_status")]
+    assert _drivable(entries, tmp_path, TOOLS) == {"check_status": None}
+    assert "no tools service" in _drivable(entries, tmp_path, {})["check_status"]
+    # The door calls `tools_api`, not the proxy in front of it: a proxy with no tools service is not a way in.
+    proxy_only = {"tool_proxy": _endpoint("tool_proxy")}
+    assert "no tools service" in _drivable(entries, tmp_path, proxy_only)["check_status"]
+
+
+def test_a_service_entry_with_no_route_is_not_drivable(tmp_path: Path) -> None:
+    """The door runs a service tool by its route; an entry naming only a service has none, whatever the lane serves."""
+    entries = [{"tool": "find_user", "mode": "service", "service": "toolbox", "method": "POST"}]
+    verdict = _drivable(entries, tmp_path, TOOLS)["find_user"]
+    assert verdict is not None and "no route" in verdict
+
+
+def test_a_route_with_a_path_parameter_is_not_driven(tmp_path: Path) -> None:
+    verdicts = _drivable([_service("get_order", "/orders/{order_id}")], tmp_path, TOOLS)
+    assert "path parameter" in verdicts["get_order"]
+
+
+def test_a_tool_the_mcp_toolbox_serves_is_not_drivable_until_the_door_calls_a_toolbox(tmp_path: Path, monkeypatch) -> None:
+    """A live proof plays a toolbox tool, but the door a trainer plays through (`chat_door`) has no MCP route: this is the
+    one place that says so, for the server's offer and the audit alike."""
+    listing = {"result": {"tools": [{"name": "find_user"}]}}
+    monkeypatch.setattr(live_proof, "mcp_request", lambda *args, **kwargs: listing)
+    entries = [{"tool": "find_user", "mode": "service", "service": "toolbox", "method": "POST"}, _service("other")]
+    toolbox = {"mcp_toolbox": _endpoint("mcp_toolbox")}
+    for endpoints in (toolbox, {**TOOLS, **toolbox}):
+        verdict = _drivable(entries, tmp_path, endpoints)["find_user"]
+        assert "MCP Toolbox" in verdict and "does not call a toolbox" in verdict
+    assert _drivable(entries, tmp_path, {**TOOLS, **toolbox})["other"] is None, "its own route is still served"
+
+
+def test_provider_tools_the_repo_backend_serves_are_drivable_and_connect_only_ones_are_not(tmp_path: Path) -> None:
+    # Environment-backed and provider-import jobs hand certification `external_provider`: the provider calls the
+    # route, the backend serves it. A connect-only job has no backend, so nothing is served.
+    served = _drivable([_service("check_status")], tmp_path, TOOLS, external_provider=True)
+    assert served == {"check_status": None}
+    contract = AgentContract.model_validate(
+        {"agent": "test", "real_use_cases": ["inspect status"], "tools": [{"name": "check_status"}], "tool_entrypoints": []}
+    )
+    connect_only = drivable_tools(contract, certify_tool_inventory(contract, tmp_path, external_provider=True), TOOLS)
+    assert "owned by the connected provider agent" in connect_only["check_status"]
+    unserved = _drivable([_import("check_status")], tmp_path, TOOLS, external_provider=True)
+    assert "owned by the connected provider agent" in unserved["check_status"]
+
+
+def test_a_provider_import_tool_with_an_http_seam_is_not_certified_as_the_providers(tmp_path: Path) -> None:
+    contract = AgentContract.model_validate(
+        {
+            "agent": "test",
+            "real_use_cases": ["inspect status"],
+            "tools": [{"name": "check_status", "args": ["id"]}],
+            "tool_entrypoints": [_service("check_status")],
+        }
+    )
+    [row] = certify_tool_inventory(contract, tmp_path, external_provider=True).tools
+    assert (row.entrypoint_mode, row.availability) == ("service", ToolAvailability.RUNTIME_ONLY)
+
+
+def test_a_compose_native_tool_is_not_drivable(tmp_path: Path) -> None:
+    verdicts = _drivable([_import("check_status")], tmp_path, TOOLS, handlers=["check_status"], native_observation=True)
+    assert "execution is observed only in agent responses" in verdicts["check_status"]
+
+
+def test_a_tool_the_certification_does_not_list_is_not_drivable(tmp_path: Path) -> None:
+    contract = AgentContract.model_validate(
+        {"agent": "test", "real_use_cases": ["x"], "tools": [{"name": "extra"}], "tool_entrypoints": []}
+    )
+    empty = ToolCertificationReport.create([])
+    assert drivable_tools(contract, empty, {}) == {"extra": "the tool certification has no row for it"}

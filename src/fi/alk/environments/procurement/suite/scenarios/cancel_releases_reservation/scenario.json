@@ -1,0 +1,103 @@
+{
+  "name": "cancel_releases_reservation",
+  "scenario_key": "cancel-releases-reservation",
+  "scenario_id": "",
+  "use_case": "Track, deduplicate and cancel requisitions",
+  "branch": "Alice cancels pending REQ-1010 (two docks) from her Slack request; its $490.00 reservation is released",
+  "tests": "cancels the named requisition and releases its reservation",
+  "instruction": "You want your pending request for two docking stations (REQ-1010) cancelled because your manager found spares. Confirm the cancellation when asked.\n\nYour details:\n- Name: Alice Moreno\n- Employee ID: E01\n- Email: alice.moreno@aldermoor.example",
+  "keywords": [
+    "requisition status",
+    "partial outcome",
+    "slack thread",
+    "cancellation"
+  ],
+  "persona": {
+    "name": "Alice Moreno",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Robotics Engineer",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Technical",
+    "initial_message": "Please cancel REQ-1010, we found spare docks.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E01"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E01",
+        "email": "alice.moreno@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795159800.000126"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "get_requisition_status",
+      "arguments": {
+        "requisition_id": "REQ-1010"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "requisition_id": "the requisition asked about"
+      }
+    },
+    {
+      "tool": "cancel_requisition",
+      "arguments": {
+        "requester_id": "E01",
+        "requisition_id": "REQ-1010",
+        "reason": "Spares found in storage",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "requisition_id": "the requisition to cancel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "cancel_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_cancelled",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

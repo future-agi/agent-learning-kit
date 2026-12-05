@@ -96,8 +96,17 @@ class Proposal(BaseModel):
     rules: list[str] = Field(default_factory=list, max_length=100)
     people: list[str] = Field(default_factory=list, max_length=100)
     dependencies: list[str] = Field(default_factory=list, max_length=100)
+    # How people reach the agent; None until the builder has settled it with the person.
+    modality: Modality | None = None
+    modality_reason: str = ""
     # Each scenario's `use_case` is one of these, and each has a scenario.
     use_cases: list[str] = Field(min_length=1)
+
+
+Modality = Literal["chat", "voice"]
+
+# Heard by the person, not read by the builder: audio proposes a voice agent and is never reviewed.
+AUDIO_SUFFIXES = (".wav", ".mp3", ".m4a")
 
 
 class DocumentRecord(BaseModel):
@@ -115,6 +124,10 @@ class DocumentRecord(BaseModel):
     parts: list[dict[str, JsonValue]] = Field(default_factory=list)
     # Why it could not be read; a document with an error has no parts.
     error: str = ""
+
+    @property
+    def is_audio(self) -> bool:
+        return Path(self.file).suffix.lower() in AUDIO_SUFFIXES
 
 
 class Provenance(BaseModel):
@@ -151,7 +164,8 @@ class Design(BaseModel):
     schema_version: Literal["futureagi.environment-design.v1"] = DESIGN_SCHEMA
     name: str = Field(pattern=_SLUG_PATTERN)
     requirements: str = ""
-    modality: Literal["chat", "voice"] = "chat"
+    # None: not decided yet; approving the proposal sets it.
+    modality: Modality | None = None
     template: DesignTemplate | None = None
     policy_profile: PolicyProfile = Field(default_factory=PolicyProfile)
     # The template world's schema that PostgreSQL seeds do not enforce; listed, not refused.
@@ -171,6 +185,11 @@ class Design(BaseModel):
     provenance: list[Provenance] = Field(default_factory=list)
     scenario_count: int = Field(default=10, ge=1, le=1000)
     reviewed_source: ReviewedSourcePin | None = None
+
+    @property
+    def reviewable_documents(self) -> list[DocumentRecord]:
+        """The documents a person reviews before the design goes on; audio is not read."""
+        return [one for one in self.documents if not one.is_audio]
 
 
 def load_design(workspace: str | Path) -> Design:
@@ -205,7 +224,7 @@ def open_design(
     *,
     name: str,
     requirements: str = "",
-    modality: str = "chat",
+    modality: str | None = None,
     template: tuple[Path, Path] | None = None,
     documents: list[DocumentRecord] | None = None,
     scenario_count: int = 10,

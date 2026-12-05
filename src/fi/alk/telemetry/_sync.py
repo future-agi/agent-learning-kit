@@ -163,6 +163,7 @@ def sync_run(
     # raising), so the old register(...) path reported `synced` while a 401'd span
     # never landed. `keyed_emit` reports `synced` only on an OBSERVED export
     # success — anything else degrades to local with the cursor UNMOVED (R§3.5).
+    from .._user_agent import with_alk_user_agent
     from . import _emit  # lazy: network-capable import after every gate
 
     emit = _emit.keyed_emit(
@@ -173,10 +174,12 @@ def sync_run(
             )
         },
         project_name=SYNC_PROJECT_NAME,
-        headers={
-            "X-Api-Key": config.api_key,
-            "X-Secret-Key": config.secret_key,
-        },
+        headers=with_alk_user_agent(
+            {
+                "X-Api-Key": config.api_key,
+                "X-Secret-Key": config.secret_key,
+            }
+        ),
         run_id=run_id,
         phase=str(row.get("phase") or ""),
         world=world,

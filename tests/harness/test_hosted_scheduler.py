@@ -5753,3 +5753,502 @@ def test_a_door_failure_leaves_the_trial_unmeasured_unless_the_world_committed_a
     twice = replace(ours, duplicates=({"action": "orders.issue_refund", "name": "issue_refund"},))
     receipt, _ = _two_judged(monkeypatch, _all, goals=passing, outcome=twice)
     assert receipt.status == "failed"
+
+
+def test_a_path_b_receipt_counts_the_model_calls_the_relay_forwarded_for_its_episode(tmp_path: Path) -> None:
+    """The agent's calls go through its world's relay to the trainer during the scenario; the receipt says how many
+    the relay forwarded for that episode, and a scenario whose agent never called says zero."""
+    import http.client
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fi.alk.harness.policy_relay import EPISODE_HEADER, PolicyRelay
+
+    labels: list[str] = []
+
+    class Trainer(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            labels.append(self.headers[EPISODE_HEADER])
+            self.send_response(200)
+            self.send_header("content-length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    trainer = ThreadingHTTPServer(("127.0.0.1", 0), Trainer)
+    threading.Thread(target=trainer.serve_forever, daemon=True).start()
+    for index in (0, 1):
+        (tmp_path / "worlds" / f"w{index}").mkdir(parents=True)
+    relays = {
+        index: PolicyRelay(
+            f"http://127.0.0.1:{trainer.server_address[1]}/v1",
+            "sk-trainer",
+            hs.simulation_call_file(tmp_path, index),
+            timeout=5,
+        )
+        for index in (0, 1)
+    }
+
+    class Provisioner(FakeProvisioner):
+        def policy_calls(self, episode: str) -> int:
+            return sum(relay.calls(episode) for relay in relays.values())
+
+    def call_model(relay: PolicyRelay) -> None:
+        environment = relay.environment()
+        port = int(environment["OPENAI_BASE_URL"].split(":")[2].split("/")[0])
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.request(
+            "POST",
+            "/v1/chat/completions",
+            body=json.dumps({"messages": []}),
+            headers={"Authorization": f"Bearer {environment['OPENAI_API_KEY']}"},
+        )
+        assert connection.getresponse().status == 200
+        connection.close()
+
+    class Runner:
+        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+            for _ in range({"s1": 3, "s2": 0}[scenario.scenario_key]):
+                await asyncio.to_thread(call_model, relays[runtime.world_index])
+            return _call_outcome(calls=(hs.Call(name="x", arguments={}),))
+
+    async def scenario() -> hs.RunResult:
+        outbound = FakeOutbound()
+        pool = hs.WorldPool(
+            Provisioner(2),
+            bundle=object(),
+            source=tmp_path / "source",
+            bundle_dir=tmp_path / "bundle",
+            work_directory=tmp_path,
+            instances=2,
+            outbound=outbound,
+        )
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool, world_factory=FakeWorldFactory(), call_runner=Runner(), outbound=outbound, job_seed=1
+        )
+        scenarios = [
+            FakeScenario(key, f"id-{key}", sub_goals=[FakeSubGoal("g", lambda w, c: None)], call_execution_id=f"call-{key}")
+            for key in ("s1", "s2")
+        ]
+        return await asyncio.wait_for(scheduler.run(scenarios), timeout=10.0)
+
+    try:
+        result = asyncio.run(scenario())
+    finally:
+        for relay in relays.values():
+            relay.close()
+        trainer.shutdown()
+
+    by_key = {receipt.scenario_key: receipt for receipt in result.receipts}
+    assert (by_key["s1"].call.policy_calls, by_key["s2"].call.policy_calls) == (3, 0)
+    assert labels == ["call-s1"] * 3
+
+
+def test_a_retried_scenario_reports_only_its_last_attempts_model_calls() -> None:
+    made = {"calls": 0}
+
+    class Provisioner(FakeProvisioner):
+        def policy_calls(self, episode: str) -> int:
+            return made["calls"]
+
+    class Runner(FakeCallRunner):
+        async def run(self, scenario, runtime):
+            made["calls"] += 2  # each attempt's agent calls the trainer's model twice
+            return await super().run(scenario, runtime)
+
+    attempts = {"n": 0}
+
+    def check(world: Any, calls: Any) -> None:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise WorldUnavailable("world 0 lost its schema")
+
+    async def scenario() -> hs.RunResult:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, provisioner=Provisioner(2), outbound=outbound)
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner({"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))}),
+            outbound=outbound,
+            job_seed=1,
+        )
+        scenarios = [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", check)], call_execution_id="c")]
+        return await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
+
+    [receipt] = asyncio.run(scenario()).receipts
+    assert (receipt.scenario_attempt, receipt.call.policy_calls) == (2, 2)
+
+
+def test_a_receipt_off_path_b_carries_no_policy_call_count() -> None:
+    async def scenario() -> hs.RunResult:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=FakeCallRunner({"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))}),
+            outbound=outbound,
+            job_seed=1,
+        )
+        scenarios = [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)], call_execution_id="c")]
+        return await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
+
+    [receipt] = asyncio.run(scenario()).receipts
+    assert receipt.call.policy_calls is None
+
+
+def test_a_call_s_text_rehearsal_mode_is_on_its_summary() -> None:
+    rehearsed = hs.HostedScheduler._call_summary(
+        replace(_call_outcome(), mode="text_rehearsal")
+    )
+    spoken = hs.HostedScheduler._call_summary(_call_outcome())
+    assert rehearsed.mode == "text_rehearsal"
+    assert spoken.mode is None
+
+
+@pytest.mark.parametrize(
+    "code, ran, attempts, domain",
+    [
+        ("text_rehearsal_no_reply", True, 1, "environment"),
+        ("text_rehearsal_unsupported_transport", False, 1, "environment"),
+        ("text_rehearsal_call_actors_unsupported", False, 1, "environment"),
+        # A line of ours that failed to send stays a call failure of ours, retried once as today.
+        ("call_failed", True, 2, "infrastructure"),
+    ],
+)
+def test_a_text_rehearsal_ending_is_not_run_again_and_a_refused_one_has_no_call(
+    code: str, ran: bool, attempts: int, domain: str
+) -> None:
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            def __init__(self) -> None:
+                self.attempts = 0
+
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                self.attempts += 1
+                raise hs.CallAborted(
+                    "words", code=code, partial=_call_outcome() if ran else None
+                )
+
+        runner = Runner()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
+        )
+        result = await scheduler.run(
+            [
+                FakeScenario(
+                    "s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)]
+                )
+            ]
+        )
+        receipt = result.receipts[0]
+        assert receipt.failure is not None
+        assert receipt.failure.code == code
+        assert receipt.failure.domain == domain
+        assert runner.attempts == attempts
+        assert (receipt.call is not None) is ran
+        await pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_site_job_differs_on_world_0_retries_on_fresh_world_1_and_passes() -> None:
+    """When world 0 starts dirty (`differs`), a simulated-site job marks world 0 unhealthy and
+    retries once on fresh world 1, passing without running setup/agent on the dirty world."""
+
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, outbound=outbound)
+        await pool.start()
+
+        seen_worlds: list[int] = []
+        setup_worlds: list[int] = []
+        call_worlds: list[int] = []
+
+        class Runner:
+            async def before_setup(
+                self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+            ) -> dict[str, Any]:
+                assert isinstance(reset_ms, int) and reset_ms >= 0
+                seen_worlds.append(runtime.world_index)
+                if len(seen_worlds) == 1:
+                    return {
+                        "state": "differs",
+                        "tables": ["taskly_todo_items"],
+                        "against": "sealed_seed",
+                    }
+                return {"state": "seeded", "tables": [], "against": "sealed_seed"}
+
+            async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+                call_worlds.append(runtime.world_index)
+                return _call_outcome(turns=1)
+
+        def setup_fn(_world):
+            setup_worlds.append(seen_worlds[-1])
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+            simulated_sites=[{"host": "app.taskly.test", "version": "1.0"}],
+        )
+        result = await scheduler.run(
+            [
+                FakeScenario(
+                    "s1",
+                    "id-1",
+                    setup_fn=setup_fn,
+                    sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                    requires_tool_evidence=False,
+                )
+            ]
+        )
+        assert len(seen_worlds) == 2 and seen_worlds[0] != seen_worlds[1]
+        assert setup_worlds == [seen_worlds[1]]
+        assert call_worlds == [seen_worlds[1]]
+        assert any(kind == "world_unhealthy" and data["world_index"] == seen_worlds[0] for kind, data in outbound.events)
+        assert any(
+            kind == "scenario_retried"
+            and data["from_world"] == seen_worlds[0]
+            and data["to_world"] == seen_worlds[1]
+            for kind, data in outbound.events
+        )
+        assert len(outbound.receipts) == 1
+        assert result.receipts[0].status == "passed"
+        assert result.receipts[0].scenario_attempt == 2
+        assert result.receipts[0].world_index == seen_worlds[1]
+        await pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_site_job_differs_start_retries_fresh_world_then_errors_without_calling_agent(tmp_path: Path) -> None:
+    """When both worlds start dirty (`differs`), a simulated-site job emits one errored environment
+    receipt `site_reset_failed` with `details={tables, site, version}` through the real OutboundAdapter
+    wire serializer without ever running setup or calling the agent."""
+    from fi.alk.harness import hosted_entrypoint as he
+    from fi.alk.harness import outbound as ob
+
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, outbound=outbound)
+        await pool.start()
+
+        seen_worlds: list[int] = []
+        seen_reset_ms: list[int | None] = []
+        setup_called = 0
+        call_called = 0
+
+        class Runner:
+            async def before_setup(
+                self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+            ) -> dict[str, Any]:
+                seen_worlds.append(runtime.world_index)
+                seen_reset_ms.append(reset_ms)
+                return {
+                    "state": "differs",
+                    "tables": ["taskly_todo_items"],
+                    "against": "sealed_seed",
+                }
+
+            async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+                nonlocal call_called
+                call_called += 1
+                return _call_outcome(turns=1)
+
+        def setup_fn(_world):
+            nonlocal setup_called
+            setup_called += 1
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+            simulated_sites=[{"host": "app.taskly.test", "version": "1.0"}],
+        )
+        result = await scheduler.run(
+            [
+                FakeScenario(
+                    "s1",
+                    "id-1",
+                    setup_fn=setup_fn,
+                    sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                )
+            ]
+        )
+        assert len(seen_worlds) == 2 and seen_worlds[0] != seen_worlds[1]
+        assert len(outbound.receipts) == 1
+        receipt = outbound.receipts[0]
+        assert receipt == result.receipts[0]
+        assert receipt.status == "errored"
+        assert receipt.scenario_attempt == 2
+        assert receipt.call is None
+        assert setup_called == 0
+        assert call_called == 0
+        assert len(seen_reset_ms) == 2
+        assert all(isinstance(ms, int) and ms >= 0 for ms in seen_reset_ms)
+        assert any(kind == "world_unhealthy" and data["world_index"] == seen_worlds[0] for kind, data in outbound.events)
+        assert any(kind == "scenario_retried" for kind, _ in outbound.events)
+        assert receipt.failure is not None
+        assert receipt.failure.domain == "environment"
+        assert receipt.failure.code == "site_reset_failed"
+        assert receipt.failure.details == {
+            "tables": ["taskly_todo_items"],
+            "site": "app.taskly.test",
+            "version": "1.0",
+        }
+
+        # Feed the actual scheduler-emitted ResultReceipt through OutboundAdapter.receipt() to prove wire JSON.
+        sent_payloads: list[dict[str, Any]] = []
+
+        class _RecordingTransport:
+            def request(
+                self,
+                method: str,
+                url: str,
+                *,
+                headers: dict[str, str],
+                json_body: dict[str, Any] | None = None,
+                data: Any = None,
+                timeout: float = 30.0,
+            ) -> ob.TransportResponse:
+                del method, url, headers, data, timeout
+                if json_body is not None:
+                    sent_payloads.append(json_body)
+                return ob.TransportResponse(status_code=200, body={"ok": True}, headers={})
+
+        base = "https://platform.example/simulate/api/harness/attempts/att-1"
+        caps = ob.HostedCapabilities.model_validate(
+            {
+                "schema_version": ob.CAPABILITIES_SCHEMA_VERSION,
+                "job_id": "job-1",
+                "attempt_id": "att-1",
+                "attempt_number": 1,
+                "fence": "fence-1",
+                "expires_at": "2999-01-01T00:00:00.000Z",
+                "token": "bearer-token",
+                "endpoints": {
+                    "events": f"{base}/events/",
+                    "results": f"{base}/results/",
+                    "artifacts": f"{base}/artifacts/",
+                    "scenarios": f"{base}/scenarios/",
+                },
+            }
+        )
+        transport = _RecordingTransport()
+        channel_state = ob.ChannelState()
+        retry_policy = ob.RetryPolicy()
+        events_spool = ob.OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+        adapter = he.OutboundAdapter(
+            caps,
+            events_spool=events_spool,
+            events_client=ob.EventsClient(
+                caps, events_spool, transport, retry_policy=retry_policy, channel_state=channel_state
+            ),
+            results_client=ob.ResultsClient(
+                caps, transport, retry_policy=retry_policy, channel_state=channel_state
+            ),
+            artifacts_client=ob.ArtifactsClient(
+                caps, transport, retry_policy=retry_policy, channel_state=channel_state
+            ),
+            channel_state=channel_state,
+        )
+        await adapter.receipt(receipt)
+        assert len(sent_payloads) == 1
+        assert sent_payloads[0]["failure"]["code"] == "site_reset_failed"
+        assert sent_payloads[0]["failure"]["domain"] == "environment"
+        assert sent_payloads[0]["failure"]["details"] == {
+            "tables": ["taskly_todo_items"],
+            "site": "app.taskly.test",
+            "version": "1.0",
+        }
+
+        # Non-detail failure receipts stay untouched (no `details` key emitted).
+        plain_receipt = hs.ResultReceipt(
+            scenario_key="s2",
+            scenario_id="id-2",
+            scenario_attempt=1,
+            world_index=0,
+            status="errored",
+            sub_goals=(),
+            evaluations=(),
+            call=None,
+            failure=hs.ReceiptFailure(
+                domain="environment",
+                stage="running",
+                code="world_unavailable",
+                message="down",
+            ),
+        )
+        await adapter.receipt(plain_receipt)
+        assert len(sent_payloads) == 2
+        assert "details" not in sent_payloads[1]["failure"]
+        await pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_non_site_job_still_runs_when_start_differs() -> None:
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+
+        ran = 0
+
+        class Runner:
+            async def before_setup(
+                self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+            ) -> dict[str, Any]:
+                assert isinstance(reset_ms, int) and reset_ms >= 0
+                return {"state": "differs", "tables": ["orders"], "against": "sealed_seed"}
+
+            async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+                nonlocal ran
+                ran += 1
+                return _call_outcome(turns=1)
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+        )
+        result = await scheduler.run(
+            [
+                FakeScenario(
+                    "s1",
+                    "id-1",
+                    sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                    requires_tool_evidence=False,
+                )
+            ]
+        )
+        assert ran == 1
+        assert result.receipts[0].status == "passed"
+        await pool.close()
+
+    asyncio.run(scenario())

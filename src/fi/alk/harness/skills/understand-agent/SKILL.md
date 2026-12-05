@@ -268,6 +268,38 @@ Find, in roughly this order:
    Agents SDK's `@function_tool` (imported from `agents`) turns the def into a `FunctionTool`.
    Record that one as `unreachable`, but still fill in `module` and `callable` with the def's own
    name: the kit can't call it, but watches it when it knows where it is, and records its calls.
+   A tool a library builds at runtime is not that exception: LangChain's
+   `SQLDatabaseToolkit(db=..., llm=...).get_tools()` returns `BaseTool` objects the kit calls
+   through their invoke method. Record each as `construct`, with `factory` set to the expression that
+   builds the toolkit and picks that tool, for example
+   `SQLDatabaseToolkit(db=db, llm=llm).get_tools()[0]`.
+
+   A class the agent builds in its entrypoint needs the same: a LiveKit `Agent` constructed as
+   `IntakeAgent(state, client, context)` after the entrypoint looks up the caller and starts a
+   session with its tools service. Leaving `factory` empty gives the kit nothing to build it
+   with, and the contract is turned back. Write `factory` as the entrypoint's own steps up to
+   that constructor, without the room, the media or the session, ending in a `return`; `await`
+   is allowed and each name it uses is imported in it (its imports run when the tool is loaded). Where the entrypoint reads the caller
+   from the job's metadata, use the fallback it uses on a console run. For example:
+
+       import os
+       from agent.agent import resolve_lead
+       from agent.state import IntakeState
+       from agent.tools_client import ToolsClient
+       client = ToolsClient(os.environ.get("TOOLS_API_URL", "http://localhost:18092"), session_id="episode",
+                            timeout=float(os.environ.get("TOOLS_TIMEOUT_SECONDS", "5")))
+       lead = await resolve_lead(client, os.environ.get("DEMO_LEAD_PHONE", "+16145550118"))
+       started = await client.call("start_call", lead_id=lead["lead_id"], room_name="")
+       state = IntakeState(lead_id=lead["lead_id"], phone=lead["phone"], session_id=started["session_id"],
+                           call_id=started["call_id"])
+       return IntakeAgent(state, client, {"agent_name": "Avery", "company": "Alderway Insurance Services"})
+
+   It runs once per episode, and every tool of that class is called on what it returns. When the
+   tools read `ctx.userdata` and the entrypoint gives its session a userdata it builds (a
+   calendar, a client), return the pair: `return FrontDeskAgent(timezone="UTC"), Userdata(cal=cal)`.
+   A class built with no arguments, or only the session's userdata, needs no factory. Any service
+   these steps or the tools call (the tools API) must run in the environment, so record it as the
+   dependency it is.
 
    Record each entry's effect: "read" when the code only reads (a lookup, a search, a list),
    "write" when it creates, changes or deletes anything. Leave it empty only when you cannot tell;
@@ -391,7 +423,10 @@ Find, in roughly this order:
     line the call starts on; when the variable's name is held in a constant (`MODEL_VAR =
     "OPENAI_MODEL"`), cite the line the constant is written on. Give as `name` the default written
     for that setting (`gpt-4o` here),
-    and no `name` when it has none; never a model named elsewhere on the line. A setting is the
+    and no `name` when it has none; never a model named elsewhere on the line. A word that a Python
+    call only shows to people, given as `metavar=`, is not a setting. For
+    `p.add_argument("--model", metavar="MODEL", default="gpt-4o")`, give `gpt-4o` as `name` and no
+    `setting`. A setting is the
     variable's name exactly as the code writes it, in capitals, digits and _, and it names a model
     (MODEL, DEPLOYMENT or LLM in it); a setting read beside the model, such as a region or a
     temperature, is not where the model comes from. Never give a credential's variable (a name

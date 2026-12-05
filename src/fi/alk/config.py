@@ -112,6 +112,14 @@ def get_api_key(required: bool = False) -> Optional[str]:
     return key
 
 
+def get_secret_key(required: bool = False) -> Optional[str]:
+    key = _CONFIG.secret_key or AgentLearningConfig.from_env().secret_key
+    if required and not key:
+        names = ", ".join(SECRET_KEY_ENV_NAMES)
+        raise RuntimeError(f"Missing Future AGI secret key. Set one of: {names}.")
+    return key
+
+
 def _sync_env(config: AgentLearningConfig) -> None:
     if config.api_key:
         os.environ["AGENT_LEARNING_API_KEY"] = config.api_key

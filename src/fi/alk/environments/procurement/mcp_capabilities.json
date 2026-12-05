@@ -1,0 +1,47 @@
+{
+  "slack_channel_digest": {
+    "server": "Slack MCP server (official, hosted)",
+    "recorded": "2026-11-04",
+    "tools": [
+      "slack_search_channels",
+      "slack_read_channel",
+      "slack_read_thread",
+      "slack_search_public_and_private",
+      "slack_get_approval",
+      "slack_send_message",
+      "slack_check_message_status"
+    ],
+    "tables": [
+      "slack_approvals",
+      "slack_channel_members",
+      "slack_channels",
+      "slack_message_ledger",
+      "slack_messages",
+      "slack_users",
+      "current_actor"
+    ]
+  },
+  "sheets_expense_reconciliation": {
+    "server": "Google Sheets MCP server (Developer Preview)",
+    "recorded": "2026-12-03",
+    "tools": [
+      "get_spreadsheet",
+      "get_values",
+      "update_values",
+      "append_values",
+      "get_sheet_approval"
+    ],
+    "tables": [
+      "current_actor",
+      "sheets_users",
+      "sheets_spreadsheets",
+      "sheets_tabs",
+      "sheets_cells",
+      "sheets_protected_ranges",
+      "sheets_write_ranges",
+      "sheets_permissions",
+      "sheets_approvals",
+      "sheets_write_ledger"
+    ]
+  }
+}

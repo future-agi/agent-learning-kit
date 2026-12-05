@@ -16,12 +16,14 @@ Three habits throughout, for the same reason:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
 import json
 import logging
 import re
 import sqlite3
+import textwrap
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -359,6 +361,34 @@ def _stores_here(source_root: str, folder: str = "") -> str:
     )
 
 
+def _setup_factory(factory: str) -> bool:
+    """Whether a construct entry's factory is steps ending in `return`, not one expression."""
+    if not factory.strip():
+        return False
+    try:
+        ast.parse(factory.strip(), mode="eval")
+    except SyntaxError:
+        return True
+    return "await" in factory
+
+
+def _hoisted_imports(steps: str) -> tuple[str, str]:
+    """A setup factory's own top-level import statements, and the rest of its steps."""
+    try:
+        body = ast.parse(f"async def _f():\n{textwrap.indent(steps, '    ')}").body[0].body
+    except SyntaxError:
+        return "", steps  # compiled with the handler, where the error is reported
+    lines = steps.splitlines()
+    taken = {
+        number
+        for node in body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for number in range(node.lineno - 2, node.end_lineno - 1)
+    }
+    imports = "".join(line.strip() + "\n" for number, line in enumerate(lines) if number in taken)
+    return imports, "\n".join(line for number, line in enumerate(lines) if number not in taken) or "pass"
+
+
 def _binding(
     *, module: str, called: str, style: str, first_arg: str, factory: str
 ) -> str:
@@ -372,14 +402,33 @@ def _binding(
     segment is imported.
     """
     root = called.split(".")[0]
-    reach = f"from {module} import {root}" if module else ""
+    # With a factory, an undotted name is the method of the object the factory builds (a LangChain toolkit's tool and
+    # its `invoke`), not a name the module holds: there is nothing to import.
+    on_built = style == "method" and bool(factory.strip()) and "." not in called
+    reach = f"from {module} import {root}" if module and not on_built else ""
     state = "True" if first_arg else "False"
     # Their code may be async, which is true of every framework-decorated tool. The result is
     # settled here rather than by the caller so that a handler stays synchronous, which is what
     # every other part of the world already assumes.
     if style == "method":
+        attr = called if on_built else called.split(".", 1)[1] if "." in called else "__call__"
+        if _setup_factory(factory):
+            # Steps an agent's entrypoint takes before its session starts (start a session with its tools service,
+            # build its state), run once per episode by `agent_instance`; the body may await. Its imports run when the
+            # handler is loaded, on the main thread: an awaited body runs on a worker thread, where LiveKit's plugins
+            # refuse to register as the entrypoint's module is imported.
+            imports, steps = _hoisted_imports(factory.strip())
+            return (
+                f"{reach}\n"
+                f"{imports}"
+                "from fi.alk.harness.world.runtime import agent_instance, call_agent_tool, settled\n\n"
+                "async def _factory():\n"
+                f"{textwrap.indent(steps, '    ')}\n\n"
+                "def handle(args, db):\n"
+                f"    instance = agent_instance({'None' if on_built else root}, _factory)\n"
+                f"    return settled(call_agent_tool(instance.{attr}, args, db, state={state}))\n"
+            )
         built = factory or f"{root}()"
-        attr = called.split(".", 1)[1] if "." in called else "__call__"
         return (
             f"{reach}\n"
             "from fi.alk.harness.world.runtime import call_agent_tool, settled\n\n"
@@ -1148,15 +1197,29 @@ def _digest(value: Any) -> str:
 
 
 def _blind_checks(
-    root: Path, world_checks: dict[str, str]
+    root: Path, world_checks: dict[str, str], *, isolated: bool
 ) -> tuple[list[str], dict[str, list[str]]]:
     """Which of these checks cannot fail on the world saved at `root`, and what each kind of
-    damage left green."""
+    damage left green.
+
+    ``isolated`` is whether the world the copy was taken from runs its model-written code in
+    the isolated child. Every damaged copy keeps that, whatever the copy's manifest says: a
+    restored copy takes it from ``tool_implementation``, and a copy saved without it would
+    otherwise run the checks and handlers in this process.
+    """
+
+    def _copy(path: Path) -> GeneratedWorld:
+        broken = restore(path)
+        if isolated:
+            # Only ever raised: a copy whose manifest already says isolated stays isolated.
+            broken.isolated = True
+        return broken
+
     survived = unnoticed(
         root,
         sorted(world_checks.items()),
         run=lambda source, broken: run_world_check(source, broken, name="check"),
-        restore=restore,
+        restore=_copy,
     )
     return blind(survived), survived
 
@@ -1174,7 +1237,10 @@ def template_gaps(contract: AgentContract, root: Path) -> dict[str, Any]:
         handlers, state = _digest(world.handlers), _digest(world.state())
     finally:
         world.close()
-    blinded, _survived = _blind_checks(root, world_checks) if world_checks else ([], {})
+    # A template's world is probed isolated above, so its damaged copies are too.
+    blinded, _survived = (
+        _blind_checks(root, world_checks, isolated=True) if world_checks else ([], {})
+    )
     return {
         "probes": sorted(f"{one.name}: {one.detail}" for one in report.failures),
         "world_checks": {name: world_checks[name] for name in blinded},
@@ -1398,10 +1464,20 @@ def world_tools(
             )
         else:
             # Snapshotted first so each mutation gets its own copy and none inherits another's
-            # damage. The world being built is never touched.
+            # damage. The world being built is never touched. Saved as the main save records
+            # it, and the copies kept isolated whatever that records: a designed world's checks
+            # and handlers are model-written, and a damaged copy must not run them in process.
             held = Path(tempfile.mkdtemp())
-            save(world, held, notes="mutation", sequences=sequences)
-            _blinded, survived = _blind_checks(held, world_checks)
+            save(
+                world,
+                held,
+                notes="mutation",
+                sequences=sequences,
+                implementation=implementation,
+            )
+            _blinded, survived = _blind_checks(
+                held, world_checks, isolated=bool(getattr(world, "isolated", False))
+            )
         inherited = gaps.get("world_checks") or {}
         cannot_fail = [
             name

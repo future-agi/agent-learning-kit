@@ -28,7 +28,8 @@ describe('Local Evaluation Integration Tests', () => {
           { response: 'Hello World', keyword: 'world', caseSensitive: true, expected: 0 }, // case-sensitive
           { response: 'Hello World', keyword: 'world', caseSensitive: false, expected: 1 }, // case-insensitive
           { response: 'Hello World', keyword: 'xyz', caseSensitive: false, expected: 0 },
-          { response: '', keyword: 'test', caseSensitive: false, expected: 0 },
+          // An empty response is a NO_EVIDENCE error row, not a zero score.
+          { response: '', keyword: 'test', caseSensitive: false, expected: null },
         ];
 
         for (const tc of testCases) {
@@ -453,7 +454,9 @@ describe('Local Evaluation Integration Tests', () => {
 
     it('should handle empty input gracefully', () => {
       const result = evaluator.evaluate('contains', [{ response: '' }], { keyword: 'test' });
-      expect(result.results.eval_results[0]?.output).toBe(0);
+      expect(result.results.eval_results[0]?.output).toBeNull();
+      expect(result.errors).toEqual([{ metric: 'contains', error: 'NO_EVIDENCE' }]);
+      expect(result.results.status).toBe('incomplete');
     });
 
     it('should handle special characters in input', () => {

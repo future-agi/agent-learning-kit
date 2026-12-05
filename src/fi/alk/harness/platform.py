@@ -30,6 +30,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ._links import run_link, safe_dashboard_path
+
 # Where runs are reported. Its own variables, because reporting and evaluating go to different
 # places: the eval templates a run is scored against live on the hosted platform, while the runs
 # themselves belong wherever the person is looking at them -- usually the backend beside this
@@ -85,17 +87,24 @@ class Reported:
     test_execution_id: str = ""
     calls: dict[str, str] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
+    agent_definition_id: str = ""
+    ui_url: str = ""
 
     @property
     def url(self) -> str:
-        """Where this exact execution is on the platform."""
+        """Where this run is on the platform, relative to the app root.
+
+        The platform's own link when it sends one, else the connected agent's overview. The old
+        simulation view is only a fallback for a backend that returns no agent id.
+        """
         if not self.run_test_id:
             return ""
-        if self.test_execution_id:
-            return (
-                f"/dashboard/simulate/test/{self.run_test_id}/{self.test_execution_id}"
-            )
-        return f"/dashboard/simulate/test/{self.run_test_id}/runs"
+        return run_link(
+            run_test_id=self.run_test_id,
+            test_execution_id=self.test_execution_id,
+            agent_definition_id=self.agent_definition_id,
+            ui_url=self.ui_url,
+        )
 
 
 def display_run_name(agent: str, *, now: datetime | None = None) -> str:
@@ -148,6 +157,8 @@ class Platform:
         self.secret = secret or _setting(SECRET_KEY)
 
     def _headers(self) -> dict[str, str]:
+        from .._user_agent import with_alk_user_agent
+
         headers = {
             "X-Api-Key": self.key,
             "X-Secret-Key": self.secret,
@@ -155,7 +166,7 @@ class Platform:
         workspace_id = os.environ.get(WORKSPACE_ID, "").strip()
         if workspace_id:
             headers["X-Workspace-Id"] = workspace_id
-        return headers
+        return with_alk_user_agent(headers)
 
     def _call(
         self, path: str, payload: dict[str, Any], method: str = "POST"
@@ -323,6 +334,8 @@ def segments_of(result: Any) -> list[dict[str, Any]]:
     turn the runner timed carries those times through, because the platform derives duration,
     silence, talk ratio and latency from them and can derive none of it from zeros.
     """
+    from .artifact_masking import mask_call_content
+
     rows: list[dict[str, Any]] = []
     for turn in getattr(result, "exchanges", None) or []:
         said = str(turn.get("text") or "").strip()
@@ -337,13 +350,15 @@ def segments_of(result: Any) -> list[dict[str, Any]]:
                 row[when] = int(turn[when])
         rows.append(row)
     for call in getattr(result, "calls_detail", None) or []:
+        # Tool content is masked before it is written, and the result row is cut after.
+        arguments = mask_call_content(call.get("arguments", {}))
         rows.append(
             {
                 "speaker_role": "tool_calls",
-                "content": f"{call.get('name', '')}({json.dumps(call.get('arguments', {}), default=str)})",
+                "content": f"{call.get('name', '')}({json.dumps(arguments, default=str)})",
             }
         )
-        outcome = call.get("error") or call.get("result") or ""
+        outcome = mask_call_content(call.get("error") or call.get("result") or "")
         rows.append(
             {
                 "speaker_role": "tool_call_result",
@@ -514,6 +529,7 @@ def report(
     run_test_id: str = "",
     modality: str = "text",
     platform: Platform | None = None,
+    agent_definition_id: str = "",
 ) -> Reported:
     """Report one suite run, and say where it landed.
 
@@ -530,6 +546,7 @@ def report(
         run_test_id=run_test_id,
         modality=modality,
         platform=api,
+        agent_definition_id=agent_definition_id,
     )
 
     # Calls come back in the order the scenarios were attached, which is the order they were run
@@ -551,16 +568,27 @@ def begin(
     run_test_id: str = "",
     modality: str = "text",
     platform: Platform | None = None,
+    agent_definition_id: str = "",
 ) -> tuple[Reported, list[str]]:
-    """Create the platform rows before a suite starts, so the run is visible while it runs."""
+    """Create the platform rows before a suite starts, so the run is visible while it runs.
+
+    ``agent_definition_id`` is the connected agent a reused session already reported to; a new
+    test takes it from the provision answer instead.
+    """
     api = platform or Platform()
-    reported = Reported(run_test_id=run_test_id)
+    reported = Reported(
+        run_test_id=run_test_id, agent_definition_id=str(agent_definition_id or "")
+    )
     provisioned_scenario_ids: list[str] = []
     if not reported.run_test_id:
         provisioned = api.provision(
             name, [persona_of(one) for one in scenarios], modality=modality
         )
         reported.run_test_id = str(provisioned.get("run_test_id", ""))
+        reported.agent_definition_id = str(
+            provisioned.get("agent_definition_id") or reported.agent_definition_id
+        )
+        reported.ui_url = safe_dashboard_path(provisioned.get("ui_url"))
         # The provision endpoint returns IDs in the submitted persona order.
         # Pass that order into execution creation; relying on a many-to-many
         # queryset's database order can attach the right result to the wrong
@@ -599,6 +627,9 @@ def begin(
     reported.test_execution_id = str(started.get("test_execution_id", ""))
     if not reported.test_execution_id:
         raise PlatformError("the platform returned no test execution for this run")
+    # A link the platform gives for this execution is more specific than the provision one;
+    # one that is not a plain dashboard path is ignored rather than replacing a good one.
+    reported.ui_url = safe_dashboard_path(started.get("ui_url")) or reported.ui_url
     claimed = api.batch(reported.test_execution_id, max(1, len(scenarios)))
     return reported, [str(one) for one in claimed.get("call_execution_ids", [])]
 
@@ -672,6 +703,7 @@ def deliver(
             name=(destination.name if destination else "harness run"),
             run_test_id=remembered(destination) if destination else "",
             modality=modality,
+            agent_definition_id=remembered_agent(destination) if destination else "",
         )
     except PlatformError as failed:
         return None, [
@@ -691,6 +723,7 @@ def remember(destination: Path, reported: Reported) -> None:
             {
                 "run_test_id": reported.run_test_id,
                 "test_execution_id": reported.test_execution_id,
+                "agent_definition_id": reported.agent_definition_id,
                 "url": reported.url,
             },
             indent=2,
@@ -718,3 +751,11 @@ def reported_to(destination: Path | None) -> dict[str, str]:
 def remembered(destination: Path) -> str:
     """The run test this session already has, or an empty string."""
     return str(reported_to(destination).get("run_test_id", ""))
+
+
+def remembered_agent(destination: Path) -> str:
+    """The connected agent this session reports to, or an empty string.
+
+    Sessions saved before this was kept have none; their link falls back to the old view.
+    """
+    return str(reported_to(destination).get("agent_definition_id") or "")
