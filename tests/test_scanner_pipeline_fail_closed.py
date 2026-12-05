@@ -14,7 +14,12 @@ import pytest
 from fi.evals.guardrails.backends.base import BaseBackend
 from fi.evals.guardrails.base import Guardrails
 from fi.evals.guardrails.config import GuardrailModel, GuardrailsConfig, ScannerConfig
-from fi.evals.guardrails.scanners import JailbreakScanner, ScannerPipeline
+from fi.evals.guardrails.scanners import (
+    JailbreakScanner,
+    RegexPattern,
+    RegexScanner,
+    ScannerPipeline,
+)
 from fi.evals.guardrails.scanners.base import BaseScanner, ScannerAction
 from fi.evals.guardrails.types import GuardrailResult
 
@@ -86,6 +91,35 @@ def test_scanner_exception_fail_open_true_passes(mode):
     assert scan.score == 0.0
     assert scan.reason == "raiser: RuntimeError"
     assert scan.metadata == {"status": "error"}
+
+
+@pytest.mark.parametrize("patterns", [["emali"], ["email", "unknown\npattern"]])
+def test_regex_scanner_rejects_unknown_predefined_pattern(patterns):
+    with pytest.raises(ValueError, match="Unknown predefined regex pattern") as exc:
+        RegexScanner(patterns=patterns)
+
+    assert repr(patterns[-1]) in str(exc.value)
+
+
+def test_regex_scanner_uses_selected_predefined_pattern():
+    scanner = RegexScanner.from_patterns(["email"])
+
+    assert scanner.scan("Write to user@example.org").passed is False
+    assert scanner.scan(SAFE_TEXT).passed is True
+
+
+@pytest.mark.parametrize("make_scanner", [RegexScanner, lambda: RegexScanner.from_patterns([])])
+def test_regex_scanner_requires_a_pattern_at_scan_time(make_scanner):
+    scanner = make_scanner()
+    with pytest.raises(ValueError, match="at least one pattern"):
+        scanner.scan(SAFE_TEXT)
+
+    scanner.add_pattern(RegexPattern(name="greeting", pattern="Hello"))
+    assert scanner.scan(SAFE_TEXT).passed is False
+
+    scanner.remove_pattern("greeting")
+    with pytest.raises(ValueError, match="at least one pattern"):
+        scanner.scan(SAFE_TEXT)
 
 
 def test_sequential_fail_fast_stops_after_scanner_error():
