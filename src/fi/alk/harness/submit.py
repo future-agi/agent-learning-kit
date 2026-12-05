@@ -24,6 +24,7 @@ from .source_files import source_files as _source_files
 
 WAIT_TIMEOUT = 3600.0
 POLL_INTERVAL = 5.0
+POLL_RETRIES = 3
 
 
 class SubmitError(RuntimeError):
@@ -168,13 +169,26 @@ async def _until_terminal(jobs: Any, job_id: str) -> dict | None:
     """Poll a job until it ends; None when WAIT_TIMEOUT passes first."""
     deadline = time.monotonic() + WAIT_TIMEOUT
     while True:
-        document = jobs.get(job_id)
+        for attempt in range(POLL_RETRIES + 1):
+            try:
+                document = jobs.get(job_id)
+                break
+            except Exception:
+                # A dropped connection or a 5xx must not abandon a job that keeps running.
+                if attempt == POLL_RETRIES:
+                    raise
+                await asyncio.sleep(POLL_INTERVAL * 2 ** attempt)
         if document['status']['state'] in {'completed', 'failed', 'canceled', 'cancelled'}:
             return document
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
         await asyncio.sleep(min(POLL_INTERVAL, remaining))
+
+
+def _job_url(job_id: str) -> str:
+    host = os.environ.get('HARNESS_PLATFORM_URL') or os.environ.get('FI_BASE_URL') or 'https://api.futureagi.com'
+    return f'{host.rstrip("/")}/simulate/api/harness-jobs/{job_id}/'
 
 
 def _component(value: Any) -> str:
@@ -394,7 +408,9 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 if await _until_terminal(jobs, check) is None:
                     raise SubmitError('create_job')
                 created = run_environment()
-            return _component(_get(created, 'job_id'))
+            started = _component(_get(created, 'job_id'))
+            print(f'Platform job {started}: {_job_url(started)}', flush=True)
+            return started
 
         if existing:
             # An uploaded bundle's environment refuses version picks: its new default is run.
@@ -424,6 +440,7 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 payload['source'] = {'kind': 'archive', 'archive_artifact_id': source_id}
                 created = create_job()
             job_id = _component(created['job']['job_id'])
+            print(f'Platform job {job_id}: {_job_url(job_id)}', flush=True)
         step = 'wait'
         document = await _until_terminal(jobs, job_id)
         if document is None:
@@ -452,8 +469,7 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
             out = out / 'platform-runs' / job_id
         from .sessions import record_run
 
-        host = os.environ.get('HARNESS_PLATFORM_URL') or os.environ.get('FI_BASE_URL') or 'https://api.futureagi.com'
-        url = f'{host.rstrip("/")}/simulate/api/harness-jobs/{job_id}/'
+        url = _job_url(job_id)
         bundle_digest = bundle.digest if selected else _get(_get(document.get('job', {}), 'metadata', {}), 'bundle_digest')
         if not isinstance(bundle_digest, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', bundle_digest):
             bundle_digest = None
@@ -470,6 +486,12 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         print(f'Platform run: {url} · local record: {out}')
         errored = any(r.get('status') == 'errored' for r in document['receipts'])
         return 2 if document['status'].get('failed_scenarios') or errored else 0
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        if not job_id:
+            raise
+        print(f'\njob {job_id} is still running on the platform: {_job_url(job_id)}\n'
+              f'fetch it later with fi.platform: Client().simulation.jobs.get("{job_id}")', file=sys.stderr)
+        return 130
     except Exception as exc:
         failure = exc if isinstance(exc, SubmitError) else SubmitError(step)
         suffix = f' (job {job_id})' if job_id else ''

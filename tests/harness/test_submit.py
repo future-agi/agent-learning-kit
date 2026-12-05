@@ -271,7 +271,7 @@ def test_wait_timeout_names_job_url(source, tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize('method, step', [('upload_sources', 'upload_source'),
                                          ('environments', 'secrets'), ('get', 'wait'),
                                          ('call', 'download')])
-def test_failures_report_only_step(source, tmp_path, capsys, method, step):
+def test_failures_report_only_step(source, tmp_path, capsys, monkeypatch, method, step):
     fake = Fake()
     def fail(*args, **kwargs):
         raise RuntimeError('private-provider-key private-file-content')
@@ -281,6 +281,7 @@ def test_failures_report_only_step(source, tmp_path, capsys, method, step):
         fake.simulation.calls.get = fail
     else:
         setattr(fake, method, fail)
+    monkeypatch.setattr(module, 'POLL_INTERVAL', 0.001)
     assert run(source, tmp_path, fake) == 1
     output = str(capsys.readouterr())
     assert step in output
@@ -767,3 +768,37 @@ def test_agent_version_refusal_is_named_and_readable(source, tmp_path, capsys):
     assert 'agent_version' in err
     assert "doesn't take a new agent version" in err
     assert 'private-provider-key' not in err
+
+
+def test_a_transient_poll_failure_is_retried(source, tmp_path, monkeypatch):
+    fake = Fake()
+    answer, failures = fake.get, []
+
+    def flaky(id):
+        if len(failures) < 2:
+            failures.append(id)
+            raise ConnectionError('private-provider-key')
+        return answer(id)
+
+    fake.get = flaky
+    monkeypatch.setattr(module, 'POLL_INTERVAL', 0.001)
+    assert run(source, tmp_path, fake) == 0
+    assert len(failures) == 2
+
+
+@pytest.mark.parametrize('interrupt', [KeyboardInterrupt, asyncio.CancelledError])
+def test_ctrl_c_while_waiting_names_the_job_and_how_to_fetch_it(source, tmp_path, capsys, interrupt):
+    fake = Fake()
+
+    def stopped(id):
+        raise interrupt()
+
+    fake.get = stopped
+    assert asyncio.run(module.submit(source=source, out=tmp_path / 'out', name='agent', count=2,
+                                     interactive=False, client=fake)) == 130
+    output = capsys.readouterr()
+    # The link is shown as soon as the job exists, before any wait.
+    assert 'harness-jobs/job-1/' in output.out
+    assert 'job job-1 is still running' in output.err
+    assert 'jobs.get("job-1")' in output.err
+    assert 'private-provider-key' not in output.out + output.err
