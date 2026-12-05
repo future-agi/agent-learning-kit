@@ -225,8 +225,24 @@ def test_p0_cdp_proxy_blocks_cookies_fulfill_and_context_escape() -> None:
             )
             is None
         )
+        # Agents may attach their own CDP session to the primary page target (needed by Playwright /
+        # browser-use), while closing/detaching that target or touching the harness's session is blocked.
         assert (
             proxy._blocked_reason({"method": "Target.attachToTarget", "params": {"targetId": "tid-harness"}})
+            is None
+        )
+        assert (
+            proxy._blocked_reason({"method": "Target.closeTarget", "params": {"targetId": "tid-harness"}})
+            is not None
+        )
+        assert (
+            proxy._blocked_reason({"method": "Target.detachFromTarget", "params": {"targetId": "tid-harness"}})
+            is not None
+        )
+        assert (
+            proxy._blocked_reason(
+                {"method": "Runtime.evaluate", "sessionId": "sid-harness", "params": {"expression": "1"}}
+            )
             is not None
         )
     finally:

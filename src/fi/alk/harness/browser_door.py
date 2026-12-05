@@ -1273,10 +1273,6 @@ class CdpProxy:
             protected_tid = self._protected_target_id()
             if protected_tid and str(params.get("targetId") or "") == str(protected_tid):
                 return "cannot detach harness CDP target"
-        if method == "Target.attachToTarget" and callable(self._protected_target_id):
-            protected_tid = self._protected_target_id()
-            if protected_tid and str(params.get("targetId") or "") == str(protected_tid):
-                return "cannot attach to harness CDP target"
         if method == "Target.createTarget" and callable(self._active_context_id):
             active_ctx = self._active_context_id()
             req_ctx = str(params.get("browserContextId") or "").strip()

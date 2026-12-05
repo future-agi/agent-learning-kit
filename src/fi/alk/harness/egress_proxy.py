@@ -365,6 +365,7 @@ class EgressProxy:
     # so zero traffic leaves the sandbox, without attributing browser background pings to the agent.
     _BROWSER_INTERNAL_TELEMETRY_HOSTS = frozenset(
         {
+            "kit-browser.invalid",
             "clients2.google.com",
             "redirector.gvt1.com",
             "update.googleapis.com",
