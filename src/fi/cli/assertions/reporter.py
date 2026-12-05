@@ -9,6 +9,8 @@ from rich.table import Table
 from rich.panel import Panel
 from rich.text import Text
 
+from fi.cli.utils.console import terminal_safe
+
 from .evaluator import AssertionReport, AssertionResult
 
 
@@ -95,9 +97,9 @@ class AssertionReporter:
 
         for outcome in report.outcomes:
             table.add_row(
-                outcome.template or "[global]",
-                outcome.condition,
-                outcome.expected,
+                Text(terminal_safe(outcome.template or "[global]", multiline=False)),
+                Text(terminal_safe(outcome.condition, multiline=False)),
+                Text(terminal_safe(outcome.expected, multiline=False)),
                 f"{outcome.actual:.4f}",
                 result_style[outcome.result]
             )

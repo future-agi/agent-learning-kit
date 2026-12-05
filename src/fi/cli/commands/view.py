@@ -7,9 +7,16 @@ from typing import Optional
 import typer
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from fi.cli.storage import RunHistory, RunRecord
-from fi.cli.utils.console import console, print_error, print_success, print_warning
+from fi.cli.utils.console import (
+    console,
+    print_error,
+    print_success,
+    print_warning,
+    terminal_safe,
+)
 
 
 def view(
@@ -115,10 +122,10 @@ def _list_runs(history: RunHistory, limit: int) -> None:
         pass_rate_str = f"{run.pass_rate:.1f}%" if run.pass_rate is not None else "-"
 
         table.add_row(
-            run.run_id,
-            run.timestamp[:19],  # Truncate to seconds
-            templates_str,
-            str(run.total_evaluations),
+            Text(terminal_safe(run.run_id, multiline=False)),
+            Text(terminal_safe(run.timestamp[:19], multiline=False)),  # Truncate to seconds
+            Text(terminal_safe(templates_str, multiline=False)),
+            Text(terminal_safe(run.total_evaluations, multiline=False)),
             pass_rate_str,
         )
 
@@ -129,25 +136,27 @@ def _list_runs(history: RunHistory, limit: int) -> None:
 def _display_terminal(record: RunRecord, results: dict, detailed: bool) -> None:
     """Display results in terminal."""
     # Summary panel
-    summary_parts = [
-        f"[bold]Run ID:[/bold] {record.run_id}",
-        f"[bold]Timestamp:[/bold] {record.timestamp}",
-        f"[bold]Templates:[/bold] {', '.join(record.templates)}",
-        f"[bold]Total:[/bold] {record.total_evaluations}",
-        f"[bold]Successful:[/bold] [green]{record.successful}[/green]",
-    ]
+    summary_parts = []
 
+    def add_field(label: str, value: object, style: str = "") -> None:
+        summary_parts.append(
+            Text.assemble((f"{label}: ", "bold"), (terminal_safe(value, multiline=False), style))
+        )
+
+    add_field("Run ID", record.run_id)
+    add_field("Timestamp", record.timestamp)
+    add_field("Templates", ", ".join(record.templates))
+    add_field("Total", record.total_evaluations)
+    add_field("Successful", record.successful, "green")
     if record.failed > 0:
-        summary_parts.append(f"[bold]Failed:[/bold] [red]{record.failed}[/red]")
-
+        add_field("Failed", record.failed, "red")
     if record.pass_rate is not None:
-        summary_parts.append(f"[bold]Pass Rate:[/bold] {record.pass_rate:.1f}%")
-
+        add_field("Pass Rate", f"{record.pass_rate:.1f}%")
     if record.avg_score is not None:
-        summary_parts.append(f"[bold]Avg Score:[/bold] {record.avg_score:.3f}")
+        add_field("Avg Score", f"{record.avg_score:.3f}")
 
     panel = Panel(
-        "\n".join(summary_parts),
+        Text("\n").join(summary_parts),
         title="Run Summary",
         border_style="blue",
     )
@@ -175,10 +184,10 @@ def _display_terminal(record: RunRecord, results: dict, detailed: bool) -> None:
                 reason_str = reason_str[:47] + "..."
 
             table.add_row(
-                result.get("name", "Unknown"),
-                output_str,
-                reason_str,
-                str(result.get("runtime", "N/A")),
+                Text(terminal_safe(result.get("name", "Unknown"), multiline=False)),
+                Text(terminal_safe(output_str)),
+                Text(terminal_safe(reason_str)),
+                Text(terminal_safe(result.get("runtime", "N/A"), multiline=False)),
             )
 
         console.print(table)
@@ -201,7 +210,8 @@ def _display_browser(record: RunRecord, results: dict) -> None:
         temp_path = f.name
 
     # Open in browser
-    console.print(f"[dim]Opening results in browser: {temp_path}[/dim]")
+    shown_path = terminal_safe(temp_path, multiline=False)
+    console.print(Text(f"Opening results in browser: {shown_path}", style="dim"))
     webbrowser.open(f"file://{temp_path}")
     print_success(f"Opened run {record.run_id} in browser")
 
