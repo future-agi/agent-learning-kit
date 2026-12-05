@@ -160,6 +160,7 @@ class AutoEvalPipeline:
         self.config = config
         self.analysis = analysis
         self._evaluator = None
+        self._built_class_specs: Optional[list[tuple[str, dict[str, Any]]]] = None
         self._scanner_pipeline = None
         self._eval_instances: List[Any] = []
         self._scanner_instances: List[Any] = []
@@ -322,29 +323,43 @@ class AutoEvalPipeline:
                 )
                 results.append(result)
             except Exception as e:
-                logger.warning(f"Core metric '{eval_config.name}' failed: {e}")
+                # Local metrics are built on first use; do not score a partial set.
+                raise ValueError(
+                    f"Core metric {eval_config.name!r} could not run: {type(e).__name__}"
+                ) from e
         return results
 
     def _build_evaluator(self) -> None:
         """Build the evaluator with framework-class evaluations only."""
+        # The public config can change without going through this pipeline's add/remove
+        # (another pipeline may share it), so compare it with what was built last time.
+        class_configs = self._get_class_configs()
+        class_specs = [(c.name, c.params) for c in class_configs]
         if self._evaluator is not None:
-            return
+            try:
+                if class_specs == self._built_class_specs:
+                    return
+            except Exception:
+                pass  # A value that cannot be compared counts as changed.
 
         from fi.evals.framework import Evaluator, ExecutionMode
 
-        # Only build for non-metric (framework class) evals
+        self._evaluator = None
         self._eval_instances = []
-        for eval_config in self._get_class_configs():
+        for eval_config in class_configs:
             eval_class = _get_eval_class(eval_config.name)
             if eval_class is None:
-                logger.warning(f"Evaluation class not found: {eval_config.name}")
-                continue
+                raise ValueError(f"unknown evaluation {eval_config.name!r}")
 
             try:
                 instance = eval_class(**eval_config.params)
-                self._eval_instances.append(instance)
+                if not callable(getattr(instance, "evaluate", None)):
+                    raise TypeError("expected an evaluation with an evaluate method")
             except Exception as e:
-                logger.warning(f"Failed to instantiate {eval_config.name}: {e}")
+                raise ValueError(
+                    f"Evaluation {eval_config.name!r} could not be built: {type(e).__name__}"
+                ) from e
+            self._eval_instances.append(instance)
 
         if self._eval_instances:
             mode = (
@@ -358,6 +373,12 @@ class AutoEvalPipeline:
                 max_workers=self.config.parallel_workers,
                 fail_fast=self.config.fail_fast,
             )
+            # Copy only the outer params dicts: values are compared by identity first,
+            # so an uncopyable or heavy constructor argument does not force a rebuild.
+            self._built_class_specs = [
+                (name, dict(params) if isinstance(params, dict) else params)
+                for name, params in class_specs
+            ]
 
     def _build_scanner_pipeline(self) -> None:
         """Build the scanner pipeline with configured scanners."""
@@ -476,6 +497,10 @@ class AutoEvalPipeline:
             failed_count = 0
             total_count = len(metric_results)
             for r in metric_results:
+                # A failed lookup can also arrive as a result instead of an exception.
+                if r.status != "completed":
+                    passed = False
+                    continue
                 config = metric_configs.get(getattr(r, "eval_name", ""))
                 threshold = config.threshold if config else 0.5
                 score = getattr(r, "score", None)

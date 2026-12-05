@@ -878,6 +878,136 @@ def test_a_refused_row_after_a_completed_row_still_blocks(server, status):
     assert _cat(result, "toxicity") == REFUSED
 
 
+@pytest.mark.parametrize(
+    ("name", "params", "message"),
+    [
+        ("Missing\nEval", {}, "unknown evaluation 'Missing\\nEval'"),
+        ("BadParams", {"unexpected": True}, "Evaluation 'BadParams' could not be built: TypeError"),
+        ("NotAnEval", {}, "Evaluation 'NotAnEval' could not be built: TypeError"),
+    ],
+)
+def test_enabled_evaluation_must_build_before_any_evaluation_runs(monkeypatch, name, params, message):
+    from fi.evals.autoeval import AutoEvalConfig, AutoEvalPipeline, EvalConfig
+    from fi.evals.autoeval.pipeline import _EVAL_CLASS_REGISTRY
+
+    calls = []
+
+    class WorkingEval:
+        def evaluate(self, inputs):
+            calls.append(inputs)
+            return SimpleNamespace(score=1.0, passed=True)
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "WorkingEval", WorkingEval)
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "BadParams", WorkingEval)
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "NotAnEval", object)
+    pipeline = AutoEvalPipeline.from_config(
+        AutoEvalConfig(
+            name="build",
+            execution_mode="blocking",
+            evaluations=[EvalConfig("WorkingEval"), EvalConfig(name, params=params)],
+        )
+    )
+
+    with pytest.raises(ValueError) as excinfo:
+        pipeline.evaluate({})
+    assert str(excinfo.value) == message
+    assert not calls
+
+    pipeline.disable(name)
+    assert pipeline.evaluate({}).passed
+    assert calls == [{}]
+
+
+def test_cached_evaluator_rechecks_shared_config(monkeypatch):
+    from fi.evals.autoeval import AutoEvalConfig, AutoEvalPipeline, EvalConfig
+    from fi.evals.autoeval.pipeline import _EVAL_CLASS_REGISTRY
+
+    calls = []
+
+    class WorkingEval:
+        def evaluate(self, inputs):
+            calls.append(inputs)
+            return SimpleNamespace(score=1.0, passed=True)
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "WorkingEval", WorkingEval)
+    config = AutoEvalConfig(
+        name="shared", execution_mode="blocking", evaluations=[EvalConfig("WorkingEval")]
+    )
+    first = AutoEvalPipeline.from_config(config)
+    second = AutoEvalPipeline.from_config(config)
+    assert first.evaluate({}).passed
+
+    # Added through the other pipeline: the first one's cached evaluator must not skip it.
+    second.add(EvalConfig("MissingEval"))
+    with pytest.raises(ValueError, match="unknown evaluation 'MissingEval'"):
+        first.evaluate({})
+    assert calls == [{}]
+
+
+def test_unchanged_config_reuses_evaluator_with_an_uncopyable_param(monkeypatch):
+    from fi.evals.autoeval import AutoEvalConfig, AutoEvalPipeline, EvalConfig
+    from fi.evals.autoeval.pipeline import _EVAL_CLASS_REGISTRY
+
+    builds = []
+
+    class LockedEval:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def evaluate(self, inputs):
+            return SimpleNamespace(score=1.0, passed=True)
+
+    class CountedEval:
+        def __init__(self):
+            builds.append(self)
+
+        def evaluate(self, inputs):
+            return SimpleNamespace(score=1.0, passed=True)
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "LockedEval", LockedEval)
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "CountedEval", CountedEval)
+    pipeline = AutoEvalPipeline.from_config(
+        AutoEvalConfig(
+            name="reuse",
+            execution_mode="blocking",
+            evaluations=[
+                EvalConfig("LockedEval", params={"lock": threading.Lock()}),
+                EvalConfig("CountedEval"),
+            ],
+        )
+    )
+
+    assert pipeline.evaluate({}).passed
+    assert pipeline.evaluate({}).passed
+    assert len(builds) == 1
+
+
+@pytest.mark.parametrize("raises", [True, False], ids=["loader_raises", "no_metric"])
+def test_a_local_metric_that_cannot_be_loaded_is_not_skipped(monkeypatch, raises):
+    from fi.evals.autoeval import AutoEvalConfig, AutoEvalPipeline, EvalConfig
+    from fi.evals.local import registry
+
+    def unavailable():
+        if raises:
+            raise ImportError("missing optional dependency")
+        return None
+
+    metrics = registry.LocalMetricRegistry()
+    metrics.register_lazy("lazy_metric", unavailable)
+    monkeypatch.setattr(registry, "_registry", metrics)
+    pipeline = AutoEvalPipeline.from_config(
+        AutoEvalConfig(name="lazy", evaluations=[EvalConfig("lazy_metric")], global_pass_rate=0.0)
+    )
+
+    if raises:
+        with pytest.raises(ValueError, match="Core metric 'lazy_metric' could not run: ImportError"):
+            pipeline.evaluate({})
+    else:
+        result = pipeline.evaluate({})
+        assert not result.passed
+        assert result.metric_results[0].status == "failed"
+
+
 def test_every_advertised_scanner_name_builds_a_scanner():
     from fi.evals.autoeval.pipeline import _get_scanner_class, _scanner_names
     from fi.evals.guardrails.scanners.base import BaseScanner
