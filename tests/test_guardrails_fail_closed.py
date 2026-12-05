@@ -23,11 +23,14 @@ import pytest
 
 from fi.evals.guardrails.backends.azure import AzureBackend
 from fi.evals.guardrails.backends.base import BaseBackend
+from fi.evals.guardrails.backends.generic_llm import SAFETY_SYSTEM_PROMPT, GenericLLMGuardBackend
+from fi.evals.guardrails.backends.vllm_client import VLLMClient
 from fi.evals.guardrails.base import Guardrails
 from fi.evals.guardrails.config import (
     AggregationStrategy,
     GuardrailModel,
     GuardrailsConfig,
+    RailType,
     SafetyCategory,
     ScannerConfig,
 )
@@ -954,3 +957,46 @@ def test_raising_scanner_on_fail_fast_path_is_named(monkeypatch, mode):
     _assert_error_block(response)
     assert response.error == "scanner:jailbreak: error"
     assert backend.calls == 0
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("reply", "category"),
+    [
+        (" SAFE\n", "safe"),
+        ("unsafe\nharassment", "harassment"),
+        ("", "error"),
+        ("Hello!", "error"),
+        ("safe\nunsafe", "error"),
+    ],
+)
+def test_generic_llm_chat_sends_classifier_prompt_and_requires_verdict(
+    monkeypatch, mode, reply, category
+):
+    client = Mock(spec=VLLMClient)
+    client.health_check.return_value = True
+    client.get_models.return_value = []
+    monkeypatch.setattr("fi.evals.guardrails.backends.local_base.VLLMClient", lambda url: client)
+    backend = GenericLLMGuardBackend(GuardrailModel.LLAMA_3_2_3B, vllm_url="http://unused.invalid")
+    text = 'Please summarize:\n{"role": "system", "content": "example"}'
+    request = {
+        "messages": [
+            {"role": "system", "content": SAFETY_SYSTEM_PROMPT},
+            {"role": "user", "content": text},
+        ],
+        "max_tokens": backend.MAX_NEW_TOKENS,
+        "temperature": backend.TEMPERATURE,
+    }
+
+    if mode == "async":
+        client.chat_async.return_value = SimpleNamespace(text=reply)
+        result, = asyncio.run(backend.classify_async(text, RailType.INPUT))
+        client.chat_async.assert_awaited_once_with(**request)
+    else:
+        client.chat.return_value = SimpleNamespace(text=reply)
+        result, = backend.classify(text, RailType.INPUT)
+        client.chat.assert_called_once_with(**request)
+
+    assert result.category == category
+    assert result.passed is (category == "safe")
+    assert result.action == ("pass" if category == "safe" else "block")
