@@ -155,11 +155,11 @@ def load_results(destination: Path) -> list[dict[str, Any]]:
 
 
 def as_record(run: LiveRun) -> dict[str, Any]:
+    verdict = run.verdict
     return {
         "scenario": run.scenario,
-        "passed": bool(run.settled)
-        and run.met == len(run.settled)
-        and not run.problems,
+        "passed": verdict == "PASS",
+        "verdict": verdict,
         "met": run.met,
         "of": len(run.settled),
         "settled": [
@@ -170,6 +170,11 @@ def as_record(run: LiveRun) -> dict[str, Any]:
         "calls": list(run.calls),
         "problems": list(run.problems),
     }
+
+
+def _record_verdict(record: dict[str, Any]) -> str:
+    # Suite results and older live records only have the pass flag.
+    return record.get("verdict") or ("PASS" if record.get("passed") else "FAIL")
 
 
 def transcript_since(started: float) -> str:
@@ -205,7 +210,7 @@ def report(run: LiveRun) -> str:
     """One run, as something worth reading rather than a score."""
     lines = [run.line()]
     lines += [one.line() for one in run.settled]
-    lines += [f"  [?] {name} — judged, not settled by code" for name in run.judged]
+    lines += [f"  [?] {name} — judgment pending" for name in run.judged]
     if run.problems:
         lines += [f"  !!  {problem}" for problem in run.problems]
     lines.append("")
@@ -255,20 +260,16 @@ def run_tools(
             return _err("no scenarios have been written for this agent yet")
         lines: list[str] = []
         for one in written:
-            settled = [
-                name
-                for name in one.sub_goals
-                if (found := catalogue.named(name)) and found.deterministic()
-            ]
-            judged = [name for name in one.sub_goals if name not in settled]
+            settled, judged = [], []
+            for name in one.sub_goals:
+                goal = catalogue.named(name)
+                if goal and goal.deterministic():
+                    settled.append(name)
+                    if not goal.judged.strip():
+                        continue
+                judged.append(name)
             ran = next((r for r in results if r["scenario"] == one.name), None)
-            mark = (
-                ""
-                if ran is None
-                else (
-                    "  [last run: PASS]" if ran.get("passed") else "  [last run: FAIL]"
-                )
-            )
+            mark = "" if ran is None else f"  [last run: {_record_verdict(ran)}]"
             lines.append(
                 f"{one.name}{mark}\n  passes when: {one.tests or one.use_case or '—'}\n"
                 f"  settled by code: {', '.join(settled) or 'none'}\n"
@@ -533,7 +534,7 @@ def run_tools(
             return _ok("nothing has been run yet")
         lines = []
         for record in results:
-            mark = "PASS" if record.get("passed") else "FAIL"
+            mark = _record_verdict(record)
             # Two record shapes share this file: live runs carry settled/judged, local runs
             # carry checkpoints. Both say what failed, and both deserve to be read.
             failed = [
