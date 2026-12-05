@@ -150,6 +150,13 @@ def test_retry_budget_and_pending_decision_survive_reload(bench):
     assert not bench.run_proof()[0]
 
 
+def test_help_before_proof_does_not_report_zero_as_a_measured_result(bench):
+    bench.pause_for_help("The revised combined tool cannot lock only.")
+    assert bench.recovery["proof_checked"] is False
+    assert "This binding has no completed proof yet." in bench.recovery_question()
+    assert "0 proved; 0 failed" not in bench.recovery_question()
+
+
 def test_tool_pauses_automatically_without_relying_on_model_to_ask(bench, monkeypatch):
     from fi.alk.harness import backends
 

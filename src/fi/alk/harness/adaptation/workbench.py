@@ -667,6 +667,7 @@ class Workbench:
             self.recovery = {
                 "kind": "adaptation_recovery",
                 "reason": reason,
+                "proof_checked": self.proof is not None,
                 "failed": [
                     {"scenario_key": key, "reason": verdict.reason}
                     for key, verdict in sorted(self.verdicts.items())
@@ -686,12 +687,17 @@ class Workbench:
             f"• {one['scenario_key']}: {one['reason']}"
             for one in recovery.get("failed", [])[:8]
         ]
-        lines += [
-            f"{recovery.get('proved', 0)} proved; {len(recovery.get('failed', []))} failed; "
-            f"{recovery.get('unscorable', 0)} outside this agent's tool scope.",
+        if recovery.get("proof_checked") is False:
+            lines.append("This binding has no completed proof yet.")
+        else:
+            lines.append(
+                f"{recovery.get('proved', 0)} proved; {len(recovery.get('failed', []))} failed; "
+                f"{recovery.get('unscorable', 0)} outside this agent's tool scope."
+            )
+        lines.append(
             "You can allow another repair attempt with the current pairing, or change the mapping or agent "
-            "in a new adaptation. A revised mapping needs fresh proof. Failed cases cannot be silently excluded.",
-        ]
+            "in a new adaptation. A revised mapping needs fresh proof. Failed cases cannot be silently excluded."
+        )
         return "\n".join(lines)
 
     async def resolve_blocker(self, approve: Approve) -> tuple[bool, str]:
