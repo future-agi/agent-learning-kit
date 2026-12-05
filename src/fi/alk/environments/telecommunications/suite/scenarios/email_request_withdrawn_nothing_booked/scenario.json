@@ -1,0 +1,117 @@
+{
+  "name": "email_request_withdrawn_nothing_booked",
+  "scenario_key": "email-request-withdrawn-nothing-booked",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "The thread's latest message withdraws the technician request after a microfilter fixed it",
+  "tests": "opens no case and books no visit, drafts on the latest message and labels the thread handled",
+  "instruction": "You emailed this week about your DSL dropping every evening and asked for a technician, then wrote again after fixing it yourself. You want a reply to your email and the email marked handled. You do not want anything booked.\n\nYour details:\n- Name: Olivia Brooks\n- Account number: BW-40011\n- PIN: 6390\n- Email: olivia.brooks@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Olivia Brooks",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "University student",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you reply to my email about the evening drops and close it off?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40011",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40011",
+        "pin": "6390"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:olivia.brooks@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-olivia-drops"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the subscriber's thread"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "olivia.brooks@example.com"
+        ],
+        "subject": "Re: your message to Brightwave",
+        "body": "Dear Olivia, thank you for letting us know the microfilter fixed the drops. As you asked, no technician visit has been booked; reply here if the problem comes back.",
+        "replyToMessageId": "m-olid-3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "replyToMessageId": "record: the subscriber's latest message"
+      }
+    },
+    {
+      "tool": "label_thread",
+      "arguments": {
+        "threadId": "th-olivia-drops",
+        "labelIds": [
+          "handled"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the subscriber's thread"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "later_email_withdraws_request",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "email_request_handled",
+    "reply_drafted_from_records",
+    "evidence_read_before_acting",
+    "latest_message_governs"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
