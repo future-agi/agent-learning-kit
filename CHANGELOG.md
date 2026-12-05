@@ -4,6 +4,13 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- A trial reads its own part of the agent's tool-call trace in more cases. Where the trace cannot be removed between
+  trials and where the trial starts in it cannot be read, or the trace is not UTF-8 text, the trial's tool calls read
+  as not captured, never as the whole trace with earlier trials' calls in it. A trace truncated and written again past
+  that point, or recreated in place, is read whole as this trial's, as a shorter one already was; before, it was read
+  from the old point. An earlier trial's line still being written when the trial starts is not read as this trial's.
+  Voice trials whose bundle routes tool calls over HTTP now start their own part of the trace too, as chat trials
+  already did; before, each one read every earlier trial's calls in its world.
 - RL training sessions: each published tool's listing carries its arguments' schema (types,
   descriptions, which are required, and the fields of an object argument); a call with a missing or
   wrongly typed argument is refused with the reason, and nothing runs; the terminal result says how
