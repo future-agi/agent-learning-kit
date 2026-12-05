@@ -422,6 +422,7 @@ class _FileScan:
         self._alias_count = 0
         self.found: dict[tuple[str, str], int] = {}
         self.has_row_import = False
+        self.ignored_builders: frozenset[str] = frozenset()
         self.imports_outside = False
 
     def read_imports(self, tokens: Iterator[tokenize.TokenInfo]) -> None:
@@ -577,7 +578,10 @@ class _FileScan:
                 # decorator alone says too little about what the agent runs on.
                 if kind == "call":
                     self.found.setdefault((row.framework, "builds"), line)
-            elif any(part in row.builders for part in full[taken:]):
+            elif any(
+                part in row.builders and part not in self.ignored_builders
+                for part in full[taken:]
+            ):
                 self.found.setdefault((row.framework, "builds"), line)
             if (
                 row.result == "langchain"
@@ -703,13 +707,16 @@ def _is_side_part(part: str) -> bool:
     return part in _SIDE_FOLDERS or part.startswith(".")
 
 
-def _is_side_file(name: str) -> bool:
+def _is_test_file(name: str) -> bool:
     return (
         name == "conftest.py"
         or (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
-        or name.startswith(".")
     )
+
+
+def _is_side_file(name: str) -> bool:
+    return name.startswith(".") or _is_test_file(name)
 
 
 def _folder_bytes(top: str, below: str) -> int:
