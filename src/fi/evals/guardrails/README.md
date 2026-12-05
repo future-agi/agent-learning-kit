@@ -358,6 +358,10 @@ A score below a category threshold does not undo a backend's own failed verdict.
 | `redact` | Fail the screening, add to `blocked_categories`: no redacted text is produced, so the original content is not passed |
 | `warn` | Log a warning naming the category and add to `flagged_categories`, but still pass |
 
+Scanner findings use the scanner's own action in this table, not the category's configured action.
+Aggregation strategies apply only to backend votes: safe backends cannot override a scanner block,
+though a backend can independently block a category that a scanner only flagged.
+
 ## Response Structure
 
 ```python

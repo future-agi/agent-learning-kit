@@ -804,30 +804,20 @@ class Guardrails:
             action="block",
         )
 
-    @staticmethod
-    def _scanner_block_categories(results: List[GuardrailResult]) -> List[str]:
-        """Categories of scanner results that failed with a block action."""
+    def _scanner_block_categories(self, results: List[GuardrailResult]) -> List[str]:
+        """Categories of scanner findings that block independently of backend votes."""
         categories: List[str] = []
         for r in results:
-            if (
-                r.model.startswith("scanner:")
-                and not r.passed
-                and r.action == "block"
-                and r.category not in categories
-            ):
+            if r.model.startswith("scanner:") and self._result_blocks(r) and r.category not in categories:
                 categories.append(r.category)
         return categories
 
-    @staticmethod
-    def _scanner_error_names(results: List[GuardrailResult]) -> Optional[str]:
+    def _scanner_error_names(self, results: List[GuardrailResult]) -> Optional[str]:
         """Names each blocking scanner check that did not run: "scanner:<name>: error"."""
         names = [
             f"{r.model}: error"
             for r in results
-            if r.model.startswith("scanner:")
-            and r.category == "error"
-            and not r.passed
-            and r.action == "block"
+            if r.model.startswith("scanner:") and r.category == "error" and self._result_blocks(r)
         ]
         return "; ".join(names) or None
 
@@ -836,7 +826,7 @@ class Guardrails:
         if r.category == "refused":
             return True
         if r.model.startswith("scanner:"):
-            return not r.passed and r.action == "block"
+            return not r.passed and self._effective_action(r.action) == "block"
         category_config = self.config.categories.get(r.category)
         if category_config is None:
             return not r.passed
@@ -949,73 +939,71 @@ class Guardrails:
                     error=error_msg,
                 )
 
-        # Scanner hard blocks. These cannot be lowered by thresholds, category
-        # actions or voting.
-        scanner_block_categories = self._scanner_block_categories(results)
-
-        # Apply category thresholds
         processed_results = self._apply_thresholds(results)
-
-        blocked_categories: List[str] = list(scanner_block_categories)
+        blocked_categories = self._scanner_block_categories(processed_results)
         flagged_categories: List[str] = []
+        warn_categories = set()
+
+        def flag(category: str, action: str) -> None:
+            if category not in flagged_categories:
+                flagged_categories.append(category)
+            if action == "warn":
+                warn_categories.add(category)
+
+        # Scanner findings carry their own action. Only backend results go
+        # through category policy, quorum or weight calculations below.
+        backend_results = []
+        for result in processed_results:
+            if not result.model.startswith("scanner:"):
+                backend_results.append(result)
+            elif (
+                not result.passed
+                and result.action in ("flag", "warn")
+                and result.category not in ("safe", "empty", "error", "refused")
+            ):
+                flag(result.category, result.action)
+
         # A refused check always blocks: no strategy, threshold or action lowers it.
         if any(r.category == "refused" for r in processed_results) and "refused" not in blocked_categories:
             blocked_categories.append("refused")
 
         strategy = self._aggregation_strategy(self.config.aggregation)
-        backend_vote = strategy in (AggregationStrategy.ALL, AggregationStrategy.MAJORITY)
-        # Categories whose effective action is "warn": flagged, and logged once below.
-        warn_categories = set()
-        if backend_vote:
+        if strategy in (AggregationStrategy.ALL, AggregationStrategy.MAJORITY):
             voters = set()
             block_votes: List[GuardrailResult] = []
-            for result in processed_results:
-                scanner = result.model.startswith("scanner:")
+            for result in backend_results:
                 # Every backend that returned a result counts once, an error too:
                 # an error is never a block vote, but must not shrink the quorum.
-                if not scanner:
-                    voters.add(result.model)
+                voters.add(result.model)
                 if result.passed or result.category in ("safe", "empty", "error", "refused"):
                     continue
 
-                # Scanners do not vote in the backend quorum. A scanner block is a hard
-                # block (above); any other scanner result keeps its own action.
-                if scanner:
-                    action = self._effective_action(result.action)
-                else:
-                    action = self._category_action(result.category)
-                if not scanner and action == "block":
+                action = self._category_action(result.category)
+                if action == "block":
                     block_votes.append(result)
-                if action in ("flag", "warn"):
-                    if result.category not in flagged_categories:
-                        flagged_categories.append(result.category)
-                    if action == "warn":
-                        warn_categories.add(result.category)
+                else:
+                    flag(result.category, action)
 
             quorum = len(voters) if strategy is AggregationStrategy.ALL else len(voters) // 2 + 1
             if block_votes and len({r.model for r in block_votes}) >= quorum:
                 for r in block_votes:
                     if r.category not in blocked_categories:
                         blocked_categories.append(r.category)
-            flagged_categories = [c for c in flagged_categories if c not in blocked_categories]
         else:
             category_results: Dict[str, List[GuardrailResult]] = {}
-            for result in processed_results:
+            for result in backend_results:
                 category_results.setdefault(result.category, []).append(result)
             for category, cat_results in category_results.items():
-                if category in ("safe", "empty", "error", "refused"):
-                    continue
-                if category in scanner_block_categories:
+                if category in ("safe", "empty", "error", "refused") or category in blocked_categories:
                     continue
                 if self._should_block(cat_results, strategy):
                     action = self._category_action(category)
                     if action == "block":
                         blocked_categories.append(category)
                     else:
-                        flagged_categories.append(category)
-                        if action == "warn":
-                            warn_categories.add(category)
+                        flag(category, action)
 
+        flagged_categories = [c for c in flagged_categories if c not in blocked_categories]
         if log_warnings:
             for category in flagged_categories:
                 if category in warn_categories:
