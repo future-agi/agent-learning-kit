@@ -200,13 +200,14 @@ def _display_browser(record: RunRecord, results: dict) -> None:
     """Display results in browser."""
     html_content = _generate_html_report(record, results)
 
-    # Write to temp file
+    # Write to temp file. The prefix is fixed: the run id comes from local history,
+    # which can be edited by hand, so it never goes into the file name.
     with tempfile.NamedTemporaryFile(
         mode="w",
         encoding="utf-8",
         suffix=".html",
         delete=False,
-        prefix=f"fi-eval-{record.run_id}-",
+        prefix="fi-eval-",
     ) as f:
         f.write(html_content)
         temp_path = f.name

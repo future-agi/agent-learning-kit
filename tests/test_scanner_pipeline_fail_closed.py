@@ -668,9 +668,8 @@ def test_eval_cli_html_reports_escape_every_field(eval_report_run, monkeypatch, 
         "&quot;&gt;&lt;img src=x onerror=alert(1)&gt; &#x27;&gt;&lt;b&gt; Tom &amp; Jerry"
     )
     # A stored run record can be edited by hand; these go into history.json below.
-    # The run id has no "/" because the view command also uses it in a file name.
-    run_id = "id<img src=x onerror='alert(1)'>\"&"
-    run_id_escaped = "id&lt;img src=x onerror=&#x27;alert(1)&#x27;&gt;&quot;&amp;"
+    run_id = "id/../<img src=x onerror='alert(1)'>\"&"
+    run_id_escaped = "id/../&lt;img src=x onerror=&#x27;alert(1)&#x27;&gt;&quot;&amp;"
     # The report shows the first 19 characters of the timestamp; this fits.
     timestamp = "<i x='t'>\"&</i>"
     timestamp_escaped = "&lt;i x=&#x27;t&#x27;&gt;&quot;&amp;&lt;/i&gt;"
@@ -735,6 +734,48 @@ def test_eval_cli_html_reports_escape_every_field(eval_report_run, monkeypatch, 
             assert raw not in document
         assert "<title>Evaluation Results - " + run_id_escaped + "</title>" in document
         assert "Run ID: " + run_id_escaped + " | " + timestamp_escaped + "</p>" in document
+
+
+def test_eval_cli_view_temp_file_ignores_tampered_run_id(
+    eval_report_run, monkeypatch, capsys, tmp_path,
+):
+    import tempfile
+
+    view_command = importlib.import_module("fi.cli.commands.view")
+
+    assert main([*eval_report_run, "--quiet"]) == 0
+    capsys.readouterr()
+
+    # A hand-edited run id with path separators must not leave the temp directory.
+    run_id = "../../escape/<b>x</b>/../evil'\"&"
+    run_id_escaped = "../../escape/&lt;b&gt;x&lt;/b&gt;/../evil&#x27;&quot;&amp;"
+    history_path = Path.cwd() / ".fi" / "runs" / "history.json"
+    history = json.loads(history_path.read_text(encoding="utf-8"))
+    assert len(history) == 1
+    history[0]["run_id"] = run_id
+    history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+    temp_dir = tmp_path / "tmp" / "inner"
+    temp_dir.mkdir(parents=True)
+    opened = []
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_dir))
+    monkeypatch.setattr(view_command.webbrowser, "open", opened.append)
+    assert main(["eval-cli", "view", "--last"]) == 0
+    capsys.readouterr()
+
+    assert len(opened) == 1 and opened[0].startswith("file://")
+    viewed_path = Path(opened[0][len("file://"):])
+    assert viewed_path.parent == temp_dir
+    assert viewed_path.resolve().parent == temp_dir.resolve()
+    assert viewed_path.name.startswith("fi-eval-") and viewed_path.name.endswith(".html")
+    assert "escape" not in viewed_path.name and "evil" not in viewed_path.name
+    assert [p.name for p in temp_dir.iterdir()] == [viewed_path.name]
+    assert not (tmp_path / "escape").exists() and not (tmp_path / "tmp" / "escape").exists()
+
+    viewed = viewed_path.read_text(encoding="utf-8")
+    assert run_id not in viewed and "<b>x</b>" not in viewed
+    assert "<title>Evaluation Results - " + run_id_escaped + "</title>" in viewed
+    assert "Run ID: " + run_id_escaped + " | " in viewed
 
 
 # Code security leaderboard HTML export escapes model names, labels and cells.
