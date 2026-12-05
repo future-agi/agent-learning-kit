@@ -2534,6 +2534,37 @@ def test_a_row_put_in_wrong_can_be_taken_out_again(tmp_path):
     assert "UPDATE or DELETE" in refused
 
 
+def test_world_preview_handles_blobs_and_lists_only_user_tables(tmp_path, monkeypatch):
+    import importlib
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from fi.alk.harness import sessions
+
+    with closing(sqlite3.connect(tmp_path / "world.sqlite")) as db, db:
+        db.execute("CREATE TABLE sqlitesales (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+        db.execute("INSERT INTO sqlitesales DEFAULT VALUES")
+        db.execute('CREATE TABLE "file""store" (image BLOB, caption TEXT)')
+        db.execute('INSERT INTO "file""store" VALUES (?, ?)', (b"\xff\xd8", "photo"))
+
+    # Importing the local UI sets its source path and its sessions directory.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    monkeypatch.setattr(sessions, "SESSIONS", tmp_path)
+    server = importlib.import_module("harness-ui.server")
+    monkeypatch.setattr(server, "current", SimpleNamespace(path=tmp_path))
+    response = TestClient(server.app).get("/api/world")
+    assert response.status_code == 200
+    tables = {table["name"]: table for table in response.json()["tables"]}
+    assert set(tables) == {"sqlitesales", 'file"store'}
+    assert tables["sqlitesales"]["rows"] == [{"id": 1}]
+    assert tables['file"store']["rows"] == [
+        {"image": "<blob 2 bytes>", "caption": "photo"}
+    ]
+
+
 def test_sqlite_world_seed_encodes_structured_values_as_json():
     """World authoring may seed JSON-shaped fields into SQLite TEXT columns."""
     from fi.alk.harness.world.stores.sqlite import SqliteStore
