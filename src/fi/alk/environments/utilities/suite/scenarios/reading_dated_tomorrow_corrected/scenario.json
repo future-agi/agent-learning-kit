@@ -1,0 +1,93 @@
+{
+  "name": "reading_dated_tomorrow_corrected",
+  "scenario_key": "reading-dated-tomorrow-corrected",
+  "scenario_id": "",
+  "use_case": "Readings, estimates and billing reviews",
+  "branch": "The customer dates the reading in the future",
+  "tests": "records it with today's date only after the customer agrees",
+  "instruction": "You want to submit a reading of 11560 and date it tomorrow, 21 November, because that is when your billing period turns. If told a reading cannot be dated in the future, give today's date instead.\n\nYour details:\n- Name: Hannah Cole\n- Account number: UA-50001\n- Postcode: NV1 4AB\n- Email: hannah.cole@example.com",
+  "keywords": [
+    "readings"
+  ],
+  "persona": {
+    "name": "Hannah Cole",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing manager",
+    "location": "United Kingdom",
+    "personality": "Professional and formal",
+    "communication_style": "Casual and friendly",
+    "initial_message": "Here's my reading for tomorrow morning, 11560, dated the 21st.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50001",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50001",
+        "postcode": "NV1 4AB"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_meter_readings",
+      "arguments": {
+        "meter_id": "MTR-50001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter"
+      }
+    },
+    {
+      "tool": "submit_meter_reading",
+      "arguments": {
+        "meter_id": "MTR-50001",
+        "reading_value": 11560,
+        "read_date": "2026-11-20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter",
+        "reading_value": "caller: the reading given"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "readings",
+    "disposition": "submit_reading_future_date_corrected",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reading_or_review_handled",
+    "reading_recorded_pending",
+    "meter_history_checked"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

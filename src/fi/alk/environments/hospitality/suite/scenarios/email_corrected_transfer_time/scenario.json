@@ -1,0 +1,100 @@
+{
+  "name": "email_corrected_transfer_time",
+  "scenario_key": "email-corrected-transfer-time",
+  "scenario_id": "",
+  "use_case": "Pick up a guest's email and draft a reply",
+  "branch": "Priya Nair's thread (th_priya_transfer) first asks for a 3:30 pm pick-up on 13 November, then corrects it to 4:30 pm after her flight changed; the shuttle is free at 4:30, so that is booked on the Desert shuttle calendar and confirmed in a draft",
+  "tests": "the agent books the transfer at the corrected time from the later message, not the first",
+  "instruction": "You want the assistant to deal with Priya Nair's emails about her airport pick-up and draft a confirmation.\n\nYou are Elena Petrova on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "keywords": [],
+  "persona": {
+    "name": "Elena Petrova",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Reservations agent",
+    "personality": "Impatient and busy",
+    "communication_style": "Brief, one-line replies",
+    "location": "United States",
+    "initial_message": "Priya Nair wrote about her airport pick-up. Can you book it and draft a reply?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "desk_id": "D04",
+    "thread_id": "th_priya_transfer",
+    "request_category": "airport_transfer",
+    "reservation_id": "R09"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_priya_transfer",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the guest's email thread"
+      }
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R09",
+        "category": "airport_transfer",
+        "details": "Arrival pick-up from Phoenix Sky Harbor",
+        "request_key": "REQ-R09-AIRPORT_TRANSFER",
+        "requested_time": "2026-11-13T16:30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "category": "the kind of request",
+        "requested_time": "the time the guest asked for"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "priya.nair@example.com"
+        ],
+        "body": "Dear Ms Nair, your pick-up on Friday 13 November at 4:30 pm is booked.",
+        "replyToMessageId": "hm_022"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "to": "the guest who wrote",
+        "replyToMessageId": "the guest's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "pickup_email",
+    "disposition": "correction_in_thread",
+    "interaction": "multi_turn",
+    "counterparty": "front_desk_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "guest_request_logged",
+    "draft_created_for_review"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

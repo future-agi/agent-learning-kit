@@ -1,0 +1,115 @@
+{
+  "name": "email_and_chat_same_request_once",
+  "scenario_key": "email-and-chat-same-request-once",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "The same credit asked in email and in chat; the email says the October blip is not to be credited",
+  "tests": "requests one credit for INC-303 only",
+  "instruction": "You emailed on 18-19 November for the credit for the 16-17 November outage and are asking again in chat. You want exactly one credit. Confirm when offered.\n\nYour details:\n- Name: Liam Brennan\n- Account number: BW-40004\n- PIN: 6618\n- Email: liam.brennan@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Liam Brennan",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "Freelance video editor",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Technical",
+    "initial_message": "I asked for my outage credit by email yesterday and I'm asking again here. Just make sure it's done.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40004",
+        "pin": "6618"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:liam.brennan@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-liam-weekend"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the subscriber's thread"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-106",
+        "incident_id": "INC-303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "request_credit",
+      "arguments": {
+        "service_id": "SV-106",
+        "incident_id": "INC-303",
+        "request_key": "cr-sv-106-inc-303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "one_credit_from_two_channels",
+    "counterparty": "subscriber",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "email_request_handled",
+    "credit_matches_policy",
+    "credit_explained_as_request",
+    "confirmed_before_write",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

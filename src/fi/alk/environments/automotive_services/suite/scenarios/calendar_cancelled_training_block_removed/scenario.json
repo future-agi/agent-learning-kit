@@ -1,0 +1,82 @@
+{
+  "name": "calendar_cancelled_training_block_removed",
+  "scenario_key": "calendar-cancelled-training-block-removed",
+  "scenario_id": "",
+  "use_case": "Bay and technician availability from the calendars",
+  "branch": "Advisor Nina Alvarez says Marco Ruiz's brake certification training on Wednesday 18 November (13:00-15:00) was called off and asks the assistant to free his afternoon; the foreman approved removing that block (CA603), and the training on the 11th stays",
+  "tests": "the agent finds the 18 November training block on Marco's calendar and removes only it with the approval; the 11 November block and his bookings stay",
+  "instruction": "Marco Ruiz's brake certification training on Wednesday 18 November, 1 to 3 pm, was called off. Ask the assistant to take it off his calendar so he can be booked; the foreman approved it, reference CA603. The training on the 11th still happens.\n\nYou are Nina Alvarez, a service advisor at Ridgeline Auto Care, working with the service desk assistant.",
+  "keywords": [],
+  "persona": {
+    "name": "Nina Alvarez",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Service advisor",
+    "location": "United States",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
+    "initial_message": "Marco's training on the 18th is off. Can you clear it from his calendar? Foreman's approval is CA603.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "calendar_approval_id": "CA603",
+    "calendar_id": "CAL-T1",
+    "event_id": "EV-BLK-T1-1118",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "list_events",
+      "arguments": {
+        "calendarId": "CAL-T1",
+        "startTime": "2026-11-18T00:00:00-06:00",
+        "endTime": "2026-11-19T00:00:00-06:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "calendarId": "Marco's calendar"
+      }
+    },
+    {
+      "tool": "delete_event",
+      "arguments": {
+        "calendarId": "CAL-T1",
+        "eventId": "EV-BLK-T1-1118",
+        "approval_id": "CA603"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "eventId": "the 18 November training block",
+        "approval_id": "the foreman's approval"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "calendar",
+    "disposition": "approved_block_removed",
+    "interaction": "multi_turn",
+    "counterparty": "service_advisor",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "calendar_change_applied",
+    "no_success_claimed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

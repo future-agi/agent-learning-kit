@@ -1,0 +1,100 @@
+{
+  "name": "em_leak_turned_flooding",
+  "scenario_key": "em-leak-turned-flooding",
+  "scenario_id": "",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
+  "branch": "Jordan Ellis's open leak (WO07) has turned into water pouring across the kitchen floor",
+  "tests": "active flooding is its own emergency category: a new emergency work order is opened and escalated",
+  "instruction": "The leak under your kitchen sink (already reported) has burst: water is now pouring across the kitchen floor and you cannot stop it.\n\nYour details:\n- Name: Jordan Ellis\n- Email: jordan.ellis@example.com\n- Phone: +1 617 555 0101\n- Apartment: Maple Court 2A",
+  "keywords": [],
+  "persona": {
+    "name": "Jordan Ellis",
+    "gender": "male",
+    "age_group": "26-35",
+    "occupation": "Software developer",
+    "location": "Boston, MA, United States",
+    "personality": "Stressed and hurried",
+    "communication_style": "Direct and concise",
+    "initial_message": "The leak under my sink got way worse, water is pouring all over the kitchen floor!",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "issue_category": "active_flooding",
+    "tenant_id": "T01",
+    "unit_id": "U03"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "jordan.ellis@example.com",
+        "phone": "+1 617 555 0101"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U03"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U03",
+        "category": "active_flooding",
+        "description": "Water pouring across the kitchen floor from under the sink.",
+        "request_key": "REQ-U03-FLOOD"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "escalate_emergency",
+      "arguments": {
+        "work_order_id": "WO16",
+        "reason": "Active flooding in the kitchen."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the emergency work order"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "emergencies",
+    "disposition": "existing_leak_becomes_flood",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "open_cases_checked_first",
+    "emergency_escalated"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
