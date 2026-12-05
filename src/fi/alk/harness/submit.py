@@ -28,7 +28,7 @@ POLL_RETRIES = 3
 
 
 class SubmitError(RuntimeError):
-    def __init__(self, step: Literal['upload_bundle', 'upload_source', 'secrets', 'agent_version',
+    def __init__(self, step: Literal['connect', 'upload_bundle', 'upload_source', 'secrets', 'agent_version',
                                      'create_job', 'wait', 'download'],
                  message: str | None = None):
         self.step = step
@@ -186,9 +186,21 @@ async def _until_terminal(jobs: Any, job_id: str) -> dict | None:
         await asyncio.sleep(min(POLL_INTERVAL, remaining))
 
 
+def _base_url() -> str:
+    return os.environ.get('HARNESS_PLATFORM_URL') or os.environ.get('FI_BASE_URL') or 'https://api.futureagi.com'
+
+
+def _host() -> str:
+    from urllib.parse import urlsplit
+
+    try:
+        return urlsplit(_base_url()).hostname or 'the platform'
+    except ValueError:
+        return 'the platform'
+
+
 def _job_url(job_id: str) -> str:
-    host = os.environ.get('HARNESS_PLATFORM_URL') or os.environ.get('FI_BASE_URL') or 'https://api.futureagi.com'
-    return f'{host.rstrip("/")}/simulate/api/harness-jobs/{job_id}/'
+    return f'{_base_url().rstrip("/")}/simulate/api/harness-jobs/{job_id}/'
 
 
 def _component(value: Any) -> str:
@@ -255,9 +267,16 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         _load_connection_env(source)
         plan = plan_secrets(source, os.environ)
         jobs = client.simulation.jobs
-        step = 'secrets'
         environments = client.simulation.environments
-        matches = [env for env in environments.list() if _get(env, 'name') == name]
+        step = 'connect'
+        try:
+            listed = environments.list()
+        except Exception as exc:
+            if isinstance(exc, OSError) or type(exc).__name__ in {'APIConnectionError', 'ConnectError', 'ConnectTimeout'}:
+                raise SubmitError(step, f'platform submission failed at {step}: could not reach {_host()}') from None
+            raise
+        step = 'secrets'
+        matches = [env for env in listed if _get(env, 'name') == name]
         if len(matches) > 1:
             ids = ', '.join(str(_get(env, 'id')) for env in matches)
             print(f'Multiple environments named "{name}" found: {ids}. '

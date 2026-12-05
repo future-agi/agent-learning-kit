@@ -269,7 +269,7 @@ def test_wait_timeout_names_job_url(source, tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize('method, step', [('upload_sources', 'upload_source'),
-                                         ('environments', 'secrets'), ('get', 'wait'),
+                                         ('environments', 'connect'), ('get', 'wait'),
                                          ('call', 'download')])
 def test_failures_report_only_step(source, tmp_path, capsys, monkeypatch, method, step):
     fake = Fake()
@@ -802,3 +802,18 @@ def test_ctrl_c_while_waiting_names_the_job_and_how_to_fetch_it(source, tmp_path
     assert 'job job-1 is still running' in output.err
     assert 'jobs.get("job-1")' in output.err
     assert 'private-provider-key' not in output.out + output.err
+
+
+def test_an_unreachable_platform_names_the_host_at_connect(source, tmp_path, monkeypatch, capsys):
+    fake = Fake()
+
+    def offline():
+        raise ConnectionError('private-provider-key')
+
+    fake.simulation.environments.list = offline
+    monkeypatch.setitem(os.environ, 'FI_BASE_URL', 'https://report.example:8443/base')
+    assert run(source, tmp_path, fake) == 1
+    output = capsys.readouterr().err
+    assert 'platform submission failed at connect: could not reach report.example' in output
+    assert 'private-provider-key' not in output
+    assert fake.calls == []
