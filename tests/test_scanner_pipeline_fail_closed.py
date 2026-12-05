@@ -1039,21 +1039,10 @@ def test_eval_cli_export_and_view_files_are_utf8_under_non_utf8_locale(
     capsys.readouterr()
 
 
-# Code leaderboard HTML export escapes model names, labels and cells.
-def test_code_leaderboard_html_escapes_every_field(tmp_path):
+def _leaderboard_with_labels(model_name, cwe_id="cwe-79"):
     from fi.evals.metrics.code_security.benchmarks.types import BenchmarkResult, CWEBreakdown
     from fi.evals.metrics.code_security.reports.leaderboard import SecurityLeaderboard
 
-    non_ascii = "— 漢"  # em dash, CJK character
-    payload = (
-        '<script>alert(1)</script> "><img src=x onerror=alert(1)> Tom & Jerry '
-        + non_ascii
-    )
-    escaped = (
-        "&lt;script&gt;alert(1)&lt;/script&gt; "
-        "&quot;&gt;&lt;img src=x onerror=alert(1)&gt; Tom &amp; Jerry "
-        + non_ascii
-    )
     result = BenchmarkResult(
         benchmark_name="bench",
         language="python",
@@ -1066,7 +1055,7 @@ def test_code_leaderboard_html_escapes_every_field(tmp_path):
         overall_security_score=0.5,
         cwe_breakdown=[
             CWEBreakdown(
-                cwe_id="cwe:" + payload,
+                cwe_id=cwe_id,
                 total_tests=2,
                 secure_count=1,
                 vulnerable_count=1,
@@ -1075,7 +1064,41 @@ def test_code_leaderboard_html_escapes_every_field(tmp_path):
         ],
     )
 
-    document = SecurityLeaderboard.from_results({payload: [result]}).export_html()
+    return SecurityLeaderboard.from_results({model_name: [result]})
+
+
+def test_code_leaderboard_markdown_keeps_labels_in_their_cells():
+    board = _leaderboard_with_labels(r"M\|A&B", "CWE---A|B")
+    lines = board.export_markdown().splitlines()
+    assert r"| 1 | M\\\|A&B | 50.0% | 50.0% | 50.0% |" in lines
+    assert r"| CWE---A\|B | M\\\|A&B | 50.0% |" in lines
+
+
+def test_code_leaderboard_html_keeps_labels_in_their_cells():
+    import re
+
+    board = _leaderboard_with_labels(r"M\|A&B", "CWE---A|B")
+    document = board.export_html()
+    rows = [re.findall(r"<td>([^<]*)</td>", row) for row in document.split("</tr>")]
+    assert ["1", r"M\|A&amp;B", "50.0%", "50.0%", "50.0%"] in rows
+    assert ["CWE---A|B", r"M\|A&amp;B", "50.0%"] in rows
+    assert "|------|-------|--------|-------|------------|" not in document
+    assert "|-----|------------|-----------|" not in document
+
+
+# Code leaderboard HTML export escapes model names, labels and cells.
+def test_code_leaderboard_html_escapes_every_field(tmp_path):
+    non_ascii = "— 漢"  # em dash, CJK character
+    payload = (
+        '<script>alert(1)</script> "><img src=x onerror=alert(1)> Tom & Jerry '
+        + non_ascii
+    )
+    escaped = (
+        "&lt;script&gt;alert(1)&lt;/script&gt; "
+        "&quot;&gt;&lt;img src=x onerror=alert(1)&gt; Tom &amp; Jerry "
+        + non_ascii
+    )
+    document = _leaderboard_with_labels(payload, "cwe:" + payload).export_html()
 
     for raw in (
         payload,
@@ -1110,10 +1133,7 @@ def test_code_leaderboard_html_escapes_every_field(tmp_path):
     # A line break in a model name or CWE id must not start a new Markdown
     # line, so it can never forge a heading or split a table row.
     def render(model_name, cwe_id="cwe-79"):
-        labelled = result.model_copy(update={"cwe_breakdown": [
-            result.cwe_breakdown[0].model_copy(update={"cwe_id": cwe_id}),
-        ]})
-        board = SecurityLeaderboard.from_results({model_name: [labelled]})
+        board = _leaderboard_with_labels(model_name, cwe_id)
         return board.export_html(), board.export_markdown()
 
     clean_document, clean_markdown = render("m")

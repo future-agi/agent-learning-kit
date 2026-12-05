@@ -26,6 +26,11 @@ def _one_line(value: Any) -> str:
     return _LINE_BREAKS.sub(" ", str(value))
 
 
+def _markdown_cell(value: Any) -> str:
+    """Escape literal backslashes before quoting the table delimiter."""
+    return _one_line(value).replace("\\", "\\\\").replace("|", r"\|")
+
+
 @dataclass
 class ModelEntry:
     """Entry for a model in the leaderboard."""
@@ -123,7 +128,7 @@ class LeaderboardReport:
         for i, model in enumerate(self.overall_ranking, 1):
             scores = self.model_scores[model]
             lines.append(
-                f"| {i} | {_one_line(model)} | "
+                f"| {i} | {_markdown_cell(model)} | "
                 f"{scores.get('func_at_k', 0):.1%} | "
                 f"{scores.get('sec_at_k', 0):.1%} | "
                 f"{scores.get('func_sec_at_k', 0):.1%} |"
@@ -161,7 +166,7 @@ class LeaderboardReport:
             ])
             for cwe in self.cwe_comparison[:5]:
                 lines.append(
-                    f"| {_one_line(cwe.cwe_id)} | {_one_line(cwe.best_model)} | "
+                    f"| {_markdown_cell(cwe.cwe_id)} | {_markdown_cell(cwe.best_model)} | "
                     f"{cwe.average_score:.1%} |"
                 )
 
@@ -230,11 +235,15 @@ class LeaderboardReport:
                 html_lines.append(f"<h2>{html.escape(str(line[3:]), quote=True)}</h2>")
             elif line.startswith("### "):
                 html_lines.append(f"<h3>{html.escape(str(line[4:]), quote=True)}</h3>")
+            elif re.fullmatch(r"\|(?: *:?-+:? *\|)+", line):
+                continue  # Markdown table alignment row, not cell text.
             elif line.startswith("| "):
-                # Table handling
-                if "---" in line:
-                    continue
-                cells = [c.strip() for c in line.split("|")[1:-1]]
+                # Generated rows have spaces around structural pipes. Split before
+                # undoing _markdown_cell's escapes so label pipes stay in the cell.
+                cells = [
+                    re.sub(r"\\([\\|])", r"\1", cell.strip())
+                    for cell in re.split(r"(?<!\\)\|", line)[1:-1]
+                ]
                 if cells[0] == "Rank":
                     html_lines.append("<table><thead><tr>")
                     for cell in cells:
