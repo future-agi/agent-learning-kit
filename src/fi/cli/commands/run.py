@@ -289,6 +289,8 @@ def run(
     # Templates whose test cases the evaluator refused to send as one batch.
     # Nothing ran for them, so the run fails instead of passing with no rows.
     unbatchable_templates = []
+    # Templates whose evaluation raised under -q; the run exits non-zero for them.
+    failed_templates = []
 
     def evaluate_in_cloud(template: str, data: Any):
         try:
@@ -383,8 +385,21 @@ def run(
 
                 progress.remove_task(task)
     else:
+        # No progress display under -q: print each evaluation error to stderr
+        # (stdout may carry the report) and fail the run once all have been tried.
+        errors = Console(stderr=True)
         for eval_def in evaluations:
-            run_evaluation(eval_def)  # The CLI reports exceptions on stderr.
+            refused = len(unbatchable_templates)
+            try:
+                run_evaluation(eval_def)
+            except Exception as e:
+                failed_templates.append(eval_def["template"])
+                if len(unbatchable_templates) > refused:
+                    continue  # Reported once, in the error panel below.
+                shown_template = terminal_safe(eval_def["template"], multiline=False)
+                errors.print(
+                    Text(f"Error running {shown_template}: {terminal_safe(e)}", style="red")
+                )
 
     # Show execution summary in hybrid mode
     if not quiet and effective_mode == ExecutionModeOption.hybrid:
@@ -419,13 +434,22 @@ def run(
     # A case set that could not be batched produced no rows; fail the run so it
     # is not saved or checked as a pass.
     if unbatchable_templates:
-        print_error(
+        message = (
             "Evaluation not run for "
             + ", ".join(terminal_safe(t, multiline=False) for t in unbatchable_templates)
             + ": the test cases cannot be sent as one batch. Every test case "
             "needs the same inputs, and each input must be a string in every "
             "case or a list of strings in every case."
         )
+        if diagnostics is console:
+            print_error(message)  # The shared console is print_error's default.
+        else:
+            print_error(message, console=diagnostics)  # Keep stdout for the report.
+        raise typer.Exit(ExitCode.EVALUATION_ERROR)
+
+    # An evaluation that raised under -q was reported on stderr above; fail the
+    # run so it is not saved or checked as a pass.
+    if failed_templates:
         raise typer.Exit(ExitCode.EVALUATION_ERROR)
 
     # Save run to history

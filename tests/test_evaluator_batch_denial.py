@@ -727,7 +727,7 @@ def test_a_partial_denial_of_a_list_keeps_one_row_per_case():
 CASE_SENTINEL = "case-value-sentinel-7f3a"
 
 
-def _run_cli(monkeypatch, tmp_path, backend: _FakeBackend, cases: list, *flags: str):
+def _run_cli(monkeypatch, tmp_path, backend: _FakeBackend, cases: list, *flags: str, runner=None):
     import fi.evals.core.cloud_registry as cloud_registry
     import typer
     from typer.testing import CliRunner
@@ -744,7 +744,7 @@ def _run_cli(monkeypatch, tmp_path, backend: _FakeBackend, cases: list, *flags: 
     data.write_text(json.dumps(cases))
     app = typer.Typer()
     app.command()(run)
-    return CliRunner().invoke(
+    return (runner or CliRunner()).invoke(
         app,
         ["-e", EVAL_NAME, "-d", str(data), "--no-save", *flags],
         catch_exceptions=False,
@@ -785,3 +785,90 @@ def test_cli_run_posts_a_batchable_case_set_once_and_exits_zero(monkeypatch, tmp
     assert result.exit_code == 0
     assert len(backend.posts) == 1
     assert backend.posts[0]["inputs"] == {"text": ["a", "b"]}
+
+
+def _separate_stderr_runner():
+    """A CliRunner that keeps stderr apart from stdout on every Click version."""
+    from typer.testing import CliRunner
+
+    try:
+        return CliRunner(mix_stderr=False)  # Click < 8.2 mixes by default.
+    except TypeError:
+        return CliRunner()  # Click >= 8.2 always keeps them apart.
+
+
+def test_cli_run_quiet_reports_an_evaluation_error_on_stderr_and_fails(monkeypatch, tmp_path):
+    from fi.cli.assertions import ExitCode
+
+    failure = "synthetic-evaluation-failure-5c1e"  # One token: Rich wraps on spaces.
+
+    def raising_evaluate(self, *args, **kwargs):
+        raise RuntimeError(failure)
+
+    monkeypatch.setattr(Evaluator, "evaluate", raising_evaluate)
+    cases = [{"text": "a"}, {"text": "b"}]
+    with _FakeBackend([_success(len(cases))]) as backend:
+        result = _run_cli(
+            monkeypatch, tmp_path, backend, cases, "-q", runner=_separate_stderr_runner()
+        )
+
+    assert result.exit_code == ExitCode.EVALUATION_ERROR
+    assert failure in result.stderr
+    assert EVAL_NAME in result.stderr
+    assert failure not in result.stdout
+    assert "Traceback" not in result.stdout
+    assert "Traceback" not in result.stderr
+    assert backend.posts == []
+
+
+def test_cli_run_quiet_json_reports_an_unbatchable_case_set_once_on_stderr(monkeypatch, tmp_path):
+    from fi.cli.assertions import ExitCode
+
+    cases = [{"text": CASE_SENTINEL}, {"output": "b"}]
+    with _FakeBackend([_success(len(cases))]) as backend:
+        result = _run_cli(
+            monkeypatch, tmp_path, backend, cases, "-q", "-o", "json",
+            runner=_separate_stderr_runner(),
+        )
+
+    assert backend.posts == []
+    assert result.exit_code == ExitCode.EVALUATION_ERROR
+    # stdout carries only the (empty) report; the error panel is on stderr, once.
+    assert json.loads(result.stdout) == []
+    assert "Evaluation" in result.stderr
+    assert "batch" in result.stderr
+    assert result.stderr.count(EVAL_NAME) == 1
+    assert CASE_SENTINEL not in result.stdout + result.stderr
+
+
+def test_agent_learn_eval_cli_run_quiet_exits_one_when_an_evaluation_raises(
+    monkeypatch, tmp_path, capsys
+):
+    # Through the agent-learn console script's main(), not only the Typer command.
+    import fi.evals.core.cloud_registry as cloud_registry
+    from fi.alk.cli import main
+
+    failure = "synthetic-evaluation-failure-9d2b"  # One token: Rich wraps on spaces.
+
+    def raising_evaluate(self, *args, **kwargs):
+        raise RuntimeError(failure)
+
+    monkeypatch.setattr(Evaluator, "evaluate", raising_evaluate)
+    monkeypatch.setattr(
+        cloud_registry, "map_inputs_to_backend", lambda name, user_inputs, **_: user_inputs
+    )
+    monkeypatch.setenv("FI_API_KEY", "synthetic-api-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "synthetic-secret-key")
+    data = tmp_path / "cases.json"
+    data.write_text(json.dumps([{"text": "a"}, {"text": "b"}]))
+    with _FakeBackend([_success(2)]) as backend:
+        monkeypatch.setenv("FI_BASE_URL", backend.url)
+        exit_code = main(
+            ["eval-cli", "run", "-e", EVAL_NAME, "-d", str(data), "--no-save", "--quiet"]
+        )
+
+    assert exit_code == 1
+    streams = capsys.readouterr()
+    assert failure in streams.err
+    assert failure not in streams.out
+    assert backend.posts == []
