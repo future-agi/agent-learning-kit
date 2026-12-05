@@ -20,6 +20,57 @@ All notable release changes for Agent Learning Kit are tracked here.
   `heartbeat` placeholders to `events.spool.jsonl` so offline replay and trial completion never create sequence
   holes, and capability URLs are stripped from logs and rejected-event diagnostic artifacts (see
   `docs/reference/hosted-outbound-channels.md`).
+- `Protect.protect` reports a check that did not run as `"failed"` with a `refusals` entry instead of `"passed"`:
+  a rule check that times out, runs out of the time budget (`timeout=0` included), raises, or gets no readable
+  verdict. New refusal codes: `timeout`, `budget_exhausted`, `no_verdict`, `check_error`, `transport` and
+  `invalid_input`. The input is echoed in `messages` only on a real pass. With `use_flash=True`, every input in a
+  list is checked, a flash request error or rejected input returns a `"failed"` result instead of raising, a
+  missing or unrecognised verdict is `"failed"` instead of `"error"`, `timeout=0` returns `budget_exhausted`
+  without a request, and a server refusal keeps the server's code (for example a 402 or 429 limit) instead of
+  `transport`, as without flash. A 408 response is `transport`. A server refusal is not retried (a failed request or
+  5xx still is), and without flash Protect returns on it without waiting for rules still running, so it is reported
+  as a refusal within the default `GuardrailsConfig` timeout. A rule, and a flash check, reads every evaluation
+  entry: any `"Failed"` (or flash `0.0`) fails it, any other entry that is not `"Passed"` (or flash `1.0`),
+  including one that is not an object or an `evaluations` value that is empty or null, is `no_verdict`.
+  `TuringBackend` maps a check that did not run to an `error` result, also next to the categories of rules that
+  failed or were refused in the same call (a rule left unfinished when the call stopped included). Input
+  that Protect rejects (`invalid_input`, such as a `data:text/plain` URI or a GitHub, Drive, Dropbox or OneDrive
+  preview link) and a server refusal (for example a 401, 402, 403 or 429, with or without flash)
+  are reported as category `"refused"`, which always blocks, even with `fail_open=True`. A real `"Failed"` verdict
+  is still reported as `harmful_content` or its rule's category. A 4xx response without a usable code is a server
+  refusal with code `rejected` (it can be the input itself being refused), never a check that did not run.
+- Guardrails now block where they used to pass. With `fail_open=False` (the default), `Guardrails` blocks on any
+  backend or scanner error, timeout or empty result, even when other checks pass; before, an error only blocked
+  when every check had failed. A scanner that raises now blocks (`ScannerPipeline` takes a new `fail_open`
+  argument), and a scanner block can no longer be undone by category thresholds, category actions or voting.
+  A scanner that raises is reported as category `"error"`, not as the scanner's category; so is, in a
+  `Guardrails` response, an `EvalDelegateScanner` whose only failed checks are ones that did not run. A result
+  with category `"refused"` always blocks once received, whatever the aggregation strategy, category threshold or
+  category action, even with `fail_open=True`. With `WEIGHTED` aggregation the sync API no longer passes early
+  while a backend is still running, and stops early only once the results so far block (a detection whose
+  category action is not `"block"`, or that is below its category threshold, does not), so, as in the async API,
+  a refusal or error that arrives last within `timeout_ms` still blocks. `Guardrails` validates the `aggregation`
+  value: an `AggregationStrategy` member or its string value is accepted, anything else raises `ValueError`
+  (before, a string value was applied as `ANY`, whatever it named). A blocked response keeps, alongside
+  `"error"`, the categories of results that block on their own in the same run (for example
+  `["error", "jailbreak"]`; a scanner flag or warning, a category action other than `"block"` or a detection below
+  its category threshold is not one), and `GuardrailsResponse.create_error(fail_open=False)` now reports
+  `blocked_categories` `["error"]`. `EvalDelegateScanner` (and the PII, toxicity and prompt-injection scanners
+  built on it) now sends the request shape the evaluation endpoint accepts, and blocks on missing keys, errors,
+  timeouts or an unreadable verdict, whatever its configured action (`FLAG` or `WARN` included); it takes new
+  `fail_open` and `api_secret` arguments. Scanner reasons and the response `error` name the check, never the
+  error's message text or the checked content; a blocking scanner check that did not run is named as
+  `scanner:<name>: error`, also when its block skips the backends. `EvalDelegateScanner` also blocks a server
+  refusal or rejection (any 4xx response but a 408, as for `Protect`) even with `fail_open=True`, decided by the
+  HTTP status, not the message; the evaluation client no longer retries such a response. Its NSFW category now uses the platform's
+  `content_moderation` evaluation (the template it named is not served), which also covers violence and
+  harassment; and it accepts `"any"` or `"all"` (or an `AggregationStrategy` member) for `aggregation` and raises
+  `ValueError` for anything else. Set `fail_open=True` to keep passing checks that did not run.
+  `AutoEvalPipeline` now raises `ValueError` when it builds a configured scanner it cannot construct or whose
+  name is not a scanner class it knows (the error lists the valid names), instead of skipping that scanner, and
+  `AutoEvalPipeline.add` raises `TypeError` for anything but an autoeval `EvalConfig` or `ScannerConfig`.
+- Known issue: `ALL` and `MAJORITY` aggregation currently count passing scanner results as votes, so a single
+  backend detection can be outvoted. Use `ANY` (the default) for blocking decisions until this is fixed.
 - TypeScript scanner presets now fail on medium findings. `securityScan`, `privacyScan`, `quickScan` and the
   `Scanner` methods `scanSecurity`, `scanPrivacy`, `scanQuality` and `scanRAG` used the Scanner-wide `'high'`
   threshold and passed content that the standalone metrics fail: a JWT, a raw `.query("SELECT ...")`,

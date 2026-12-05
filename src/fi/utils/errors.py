@@ -200,6 +200,14 @@ class UnsupportedFileType(SDKException):
         return "UNSUPPORTED_FILE_TYPE"
 
 
+class EvaluationRefused(SDKException):
+    """The server refused or rejected an evaluation (a 4xx other than 408)."""
+
+    def __init__(self, message: str, status_code: int) -> None:
+        self.status_code = status_code
+        super().__init__(message=message)
+
+
 class EvaluationBatchDenied(SDKException):
     """The server refused a batch partway through (rate or usage limit).
 
