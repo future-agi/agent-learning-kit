@@ -5329,6 +5329,9 @@ class CallRunnerImpl:
     """Satisfies `hosted_scheduler.CallRunner`. See the module docstring for the three
     sub-systems this class implements."""
 
+    # Only caller facts and the selected phone are sent from the voice fixture.
+    projects_voice_fixture = True
+
     def __init__(
         self,
         adapter: ArtifactUploader,

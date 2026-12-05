@@ -1606,10 +1606,52 @@ def test_a_date_the_run_sends_as_written_holds_the_trial_as_before_and_moves_not
     assert ("mark_unhealthy", 0) not in moved.seen
 
 
+@pytest.mark.parametrize("dated_field,held", [("starts_with", True), ("pre_run", False)])
+def test_direct_chat_holds_only_for_a_dated_legacy_opening(tmp_path: Path, dated_field: str, held: bool) -> None:
+    @dataclass
+    class LegacyScenario(FakeScenario):
+        solution: list[dict[str, Any]] = field(default_factory=list)
+        sent_as_written: tuple[Any, ...] = ()
+
+    given = LegacyScenario(
+        "s1", "id-s1", sub_goals=[FakeSubGoal("booked", lambda w, c: None)],
+        solution=_booking("2026-11-06"), sent_as_written=_SENT_WITH_A_DATE[dated_field][:2],
+    )
+    moved = _moving(scenarios=[given], runner=_chat_runner(tmp_path, "retell_chat", False))
+
+    if held:
+        assert moved.receipt.failure is not None
+        assert moved.receipt.failure.code == hs.SCENARIO_DATES_PASSED
+        assert moved.schema.writes == []
+        assert moved.runner.calls == []
+    else:
+        assert moved.receipt.status == "passed"
+        assert moved.runner.calls == [("s1", 0)]
+
+
+def test_a_fixture_control_date_holds_a_runner_with_no_declared_projection() -> None:
+    fixture = {"origin": {"day": "2026-11-20"}, "account_state": "active"}
+    moved = _moving(scenarios=[_dated(sent=(None, None, fixture))])
+
+    assert moved.receipt.failure is not None
+    assert moved.receipt.failure.code == hs.SCENARIO_DATES_PASSED
+    assert moved.schema.writes == []
+    assert moved.runner.calls == []
+
+
+def _voice_runner() -> _DatedRunner:
+    from fi.alk.harness.call_runner import CallRunnerImpl
+
+    class VoiceRunner(_DatedRunner):
+        projects_voice_fixture = CallRunnerImpl.projects_voice_fixture
+
+    return VoiceRunner()
+
+
 @pytest.mark.parametrize("field", ["origin", "reviewed_source", "booking_case"])
 def test_a_voice_fixture_date_only_in_control_data_allows_the_trial(field: str) -> None:
     fixture = {field: {"day": "2026-11-20"}, "account_state": "active"}
-    moved = _moving(scenarios=[_dated(sent=(None, None, fixture))])
+    moved = _moving(scenarios=[_dated(sent=(None, None, fixture))], runner=_voice_runner())
 
     assert moved.receipt.status == "passed"
     assert moved.runner.calls == [("s1", 0)]
@@ -1622,7 +1664,7 @@ def test_a_voice_fixture_date_only_in_control_data_allows_the_trial(field: str) 
     ids=["nested_fact", "phone_metadata"],
 )
 def test_a_voice_fixture_date_in_caller_knowledge_or_metadata_holds_the_trial(fixture: dict[str, Any]) -> None:
-    moved = _moving(scenarios=[_dated(sent=(None, None, fixture))])
+    moved = _moving(scenarios=[_dated(sent=(None, None, fixture))], runner=_voice_runner())
 
     assert moved.receipt.failure is not None
     assert moved.receipt.failure.code == hs.SCENARIO_DATES_PASSED

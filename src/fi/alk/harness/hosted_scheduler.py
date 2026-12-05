@@ -3666,6 +3666,7 @@ class HostedScheduler:
         if sends_dates(
             scenario,
             sends_fixture=getattr(self._call_runner, "sends_fixture", True),
+            projects_voice_fixture=getattr(self._call_runner, "projects_voice_fixture", False) is True,
             sends_starts_with=getattr(self._call_runner, "sends_starts_with", True),
             replays_pre_run=getattr(self._call_runner, "replays_pre_run", True),
         ):

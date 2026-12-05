@@ -192,13 +192,25 @@ def checks_fix_dates(scenario: Any) -> bool:
 
 
 def sends_dates(
-    scenario: Any, *, sends_fixture: bool = True, sends_starts_with: bool = True, replays_pre_run: bool = True
+    scenario: Any,
+    *,
+    sends_fixture: bool = True,
+    projects_voice_fixture: bool = False,
+    sends_starts_with: bool = True,
+    replays_pre_run: bool = True,
 ) -> bool:
     """Whether a date or `{date:...}` occurs in fields this runner sends unmoved."""
-    if sends_fixture and _fixture_names_date(getattr(scenario, "voice_fixture", None)):
-        return True
-    return (sends_starts_with and _names_date(getattr(scenario, "starts_with", None))) or (
-        replays_pre_run and _names_date(getattr(scenario, "pre_run", None))
+    # Older sources store (starts_with, pre_run), with fixture in slot 2 before it was split out.
+    legacy = getattr(scenario, "sent_as_written", ()) or ()
+
+    def authored(name: str, slot: int) -> Any:
+        return getattr(scenario, name, legacy[slot] if slot < len(legacy) else None)
+
+    scan_fixture = _fixture_names_date if projects_voice_fixture else _names_date
+    return (
+        (sends_fixture and scan_fixture(authored("voice_fixture", 2)))
+        or (sends_starts_with and _names_date(authored("starts_with", 0)))
+        or (replays_pre_run and _names_date(authored("pre_run", 1)))
     )
 
 
