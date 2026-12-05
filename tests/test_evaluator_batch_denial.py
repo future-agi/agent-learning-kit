@@ -27,6 +27,11 @@ from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnection
 from fi.api.auth import HttpClient, ResponseHandler
 from fi.api.types import HttpMethod, RequestConfig
 from fi.evals.evaluator import EvalResponseHandler, Evaluator
+from fi.evals.streaming import (
+    EarlyStopReason,
+    StreamingConfig,
+    StreamingEvaluator,
+)
 from fi.utils.errors import DatasetNotFoundError, EvaluationBatchDenied, MissingAuthError
 
 EVAL_NAME = "synthetic_eval"
@@ -545,3 +550,64 @@ def test_idempotent_batch_denied_is_sent_once(no_sleep, method):
     with pytest.raises(EvaluationBatchDenied):
         _client(session).request(_config(method), response_handler=_BatchDeniedHandler)
     assert len(session.sends) == 1
+
+
+# Streaming evaluator: a pass needs scoring evidence.
+
+
+def test_stream_without_evaluations_does_not_pass():
+    result = StreamingEvaluator().evaluate_stream(iter(["answer"]))
+
+    assert not result.passed
+    assert result.final_scores == {}
+
+
+@pytest.mark.parametrize("tokens", [[], [""]], ids=["no_tokens", "empty_token"])
+def test_empty_stream_does_not_pass(tokens):
+    evaluator = StreamingEvaluator(StreamingConfig(min_chunk_size=0, eval_interval_ms=0))
+    evaluator.add_eval("quality", lambda chunk, cumulative: 0.7, threshold=0.7)
+    # The same evaluator passes when it has text to score.
+    assert evaluator.evaluate_stream(iter(["answer"])).passed
+
+    result = evaluator.evaluate_stream(iter(tokens))
+
+    assert not result.passed
+    assert result.chunk_results == []
+    assert result.final_scores == {}
+
+
+@pytest.mark.parametrize("failure", ["exception", "nan"])
+def test_a_check_without_a_score_cannot_pass(failure):
+    def risk(chunk, cumulative):
+        if chunk == "first":
+            return 0.0
+        if failure == "exception":
+            raise RuntimeError("no result")
+        return float("nan")
+
+    evaluator = StreamingEvaluator(StreamingConfig(max_chunk_size=1))
+    evaluator.add_eval("risk", risk, threshold=0.0, pass_above=False)
+    evaluator.add_eval("quality", lambda chunk, cumulative: 1.0)
+    result = evaluator.evaluate_stream(iter(["first", "second"]))
+
+    first, second = result.chunk_results
+    assert first.all_passed
+    assert not second.flags["risk"]
+    assert not result.passed
+
+    # The next run starts clean and can pass on genuine scores.
+    assert evaluator.evaluate_stream(iter(["first"])).passed
+
+
+def test_a_raising_safety_check_still_stops_the_default_policy():
+    def safety(chunk, cumulative):
+        raise RuntimeError("no result")
+
+    evaluator = StreamingEvaluator(StreamingConfig(max_chunk_size=1))
+    evaluator.add_eval("safety", safety)
+    result = evaluator.evaluate_stream(iter(["first", "second"]))
+
+    assert result.early_stopped
+    assert result.stop_reason == EarlyStopReason.SAFETY
+    assert result.final_text == "first"
+    assert not result.passed
