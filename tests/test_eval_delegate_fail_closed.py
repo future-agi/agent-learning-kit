@@ -863,26 +863,16 @@ def test_unknown_scanner_name_fails_pipeline_build(name):
 def test_a_refused_row_after_a_completed_row_still_blocks(server, status):
     # A batch denial lists the items that already ran first. A refused row decides
     # even when it is not the first result, whatever fail_open and the action say.
-    completed = {
-        "name": "toxicity",
-        "reason": "finished",
-        "runtime": 10,
-        "output": "Passed",
-        "output_type": "Pass/Fail",
-        "eval_id": "eval-0",
-    }
-    server["status"], server["body"] = status, {
-        "status": False,
-        "code": "rate_limited" if status == 429 else "BUDGET_PAUSED",
-        "message": "quota hit",
-        "completed_results": [completed],
-        "failed_index": 1,
-    }
+    passed = SimpleNamespace(output="Passed", reason="finished", status_code=None)
+    refused = SimpleNamespace(output=None, reason="quota hit", status_code=status)
     scanner = _scanner(fail_open=True, action=ScannerAction.FLAG)
+    scanner._cloud_evaluator = SimpleNamespace(
+        evaluate=lambda *args, **kwargs: SimpleNamespace(eval_results=[passed, refused])
+    )
 
     result = scanner.scan(CONTENT)
 
-    assert len(server["posts"]) == 1
+    assert server["posts"] == []
     assert not result.passed
     assert result.action == ScannerAction.BLOCK
     assert _cat(result, "toxicity") == REFUSED
@@ -963,19 +953,31 @@ def test_add_refuses_what_it_cannot_use(item):
 @pytest.mark.parametrize("bad", [{"name": None}, {"runtime": None}], ids=["null_name", "null_runtime"])
 def test_a_malformed_completed_row_does_not_turn_a_refusal_into_an_error(server, bad):
     # A completed row that does not parse must not make the refused batch an error,
-    # which fail_open would pass.
-    completed = {"name": "toxicity", "reason": "finished", "runtime": 10, "output": "Passed", **bad}
+    # which fail_open would pass. The batch has three inputs, so the malformed row
+    # sits inside the trusted prefix and reaches the parser.
+    from fi.evals.evaluator import Evaluator
+
+    valid = {"name": "toxicity", "reason": "finished", "runtime": 10, "output": "Passed"}
     server["status"], server["body"] = 429, {
         "status": False,
         "code": "rate_limited",
         "message": "quota hit",
-        "completed_results": [completed],
-        "failed_index": 1,
+        "completed_results": [{**valid, **bad}, valid],
+        "failed_index": 2,
     }
-    scanner = _scanner(fail_open=True, action=ScannerAction.FLAG)
+    evaluator = Evaluator(fi_api_key="k", fi_secret_key="s", fi_base_url=server["url"])
 
-    result = scanner.scan(CONTENT)
+    result = evaluator.evaluate(
+        eval_templates="toxicity",
+        inputs={"output": [CONTENT, CONTENT, CONTENT]},
+        skip_input_mapping=True,
+    )
 
-    assert not result.passed
-    assert result.action == ScannerAction.BLOCK
-    assert _cat(result, "toxicity") == REFUSED
+    assert len(server["posts"]) == 1
+    malformed, completed, unrun = result.eval_results
+    assert completed.output == "Passed"
+    for refused in (malformed, unrun):
+        assert refused.output is None
+        assert refused.status_code == 429
+        assert "quota hit" in refused.reason
+        assert EvalDelegateScanner._is_refusal(refused)

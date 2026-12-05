@@ -202,6 +202,24 @@ def test_partial_batch_denial_keeps_finished_results_and_is_not_resent(status):
     assert "Retry only items at or after failed_index" in refused.reason
 
 
+@pytest.mark.parametrize("status", [429, 402])
+def test_non_object_completed_row_is_refused_in_place(status):
+    _, body = _denial(status, completed=3)
+    body["completed_results"][1] = None
+    with _FakeBackend([(status, body)]) as backend:
+        result = _evaluate(backend, ["a", "b", "c", "d"])
+
+    assert len(backend.posts) == 1
+    first, malformed, third, unrun = result.eval_results
+    assert (first.eval_id, first.output) == ("eval-0", "Passed")
+    assert (third.eval_id, third.output) == ("eval-2", "Passed")
+    for refused in (malformed, unrun):
+        assert refused.name == EVAL_NAME
+        assert refused.output is None
+        assert refused.status_code == status
+        assert body["message"] in refused.reason
+
+
 def test_batch_denied_at_first_item_marks_every_item_refused_without_resending():
     with _FakeBackend([_denial(429, completed=0)]) as backend:
         result = _evaluate(backend, ["a", "b", "c"])
@@ -236,18 +254,24 @@ def test_rate_limit_without_batch_progress_is_a_refusal_sent_once():
     assert result.eval_results[0].status_code == 429
 
 
-@pytest.mark.parametrize("failed_index, refused", [(-1_000_000_000, 2), (1_000_000_000, 1)])
-def test_an_out_of_range_failed_index_refuses_at_most_the_batch(failed_index, refused):
-    # The server's index is clamped to the batch, so it cannot ask for more rows.
-    status, body = _denial(429, 0)
+@pytest.mark.parametrize(
+    "completed, failed_index, trusted",
+    [(2, 1, 1), (1, 2, 1), (2, -1_000_000_000, 0), (0, 1_000_000_000, 0), (3, 3, 2)],
+)
+def test_inconsistent_batch_progress_refuses_ambiguous_positions(completed, failed_index, trusted):
+    status, body = _denial(429, completed)
     body["failed_index"] = failed_index
     with _FakeBackend([(status, body)]) as backend:
-        result = _evaluate(backend, ["a", "b"])
+        result = _evaluate(backend, ["a", "b", "c"])
 
     assert len(backend.posts) == 1
-    # Clamped to the batch: a negative index refuses every item, a huge one refuses one.
-    assert len(result.eval_results) == refused
-    assert all(r.output is None and r.status_code == 429 for r in result.eval_results)
+    assert len(result.eval_results) == 3
+    for i, row in enumerate(result.eval_results):
+        if i < trusted:
+            assert (row.eval_id, row.output) == (f"eval-{i}", "Passed")
+        else:
+            assert row.output is None and row.status_code == status
+            assert body["message"] in row.reason
 
 
 def _closed_port() -> int:
