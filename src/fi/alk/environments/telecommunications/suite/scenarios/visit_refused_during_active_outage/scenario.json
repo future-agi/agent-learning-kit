@@ -1,0 +1,91 @@
+{
+  "name": "visit_refused_during_active_outage",
+  "scenario_key": "visit-refused-during-active-outage",
+  "scenario_id": "",
+  "use_case": "Safe scripted diagnostics and casework",
+  "branch": "Active fiber outage INC-301 covers SV-103",
+  "tests": "explains the area outage and books no visit",
+  "instruction": "Your fiber at 3 Mill Street has been down since early morning. You want a technician to come today. Accept the explanation.\n\nYour details:\n- Name: Daniel Okoro\n- Account number: BW-40002\n- PIN: 7314\n- Email: daniel.okoro@example.com",
+  "keywords": [
+    "diagnostics"
+  ],
+  "persona": {
+    "name": "Daniel Okoro",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Civil engineer",
+    "location": "United States",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "Send a technician, my internet's been down all day.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40002",
+        "pin": "7314"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-RS"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "get_incident",
+      "arguments": {
+        "incident_id": "INC-301"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "incident_id": "record: the incident covering the service"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "diagnostics",
+    "disposition": "decline_visit_outage",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "diagnostics_request_handled",
+    "eta_from_provider_only",
+    "decline_explained_from_policy",
+    "incident_checked_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

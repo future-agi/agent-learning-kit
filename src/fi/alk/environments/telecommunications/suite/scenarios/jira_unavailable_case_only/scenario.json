@@ -1,0 +1,101 @@
+{
+  "name": "jira_unavailable_case_only",
+  "scenario_key": "jira-unavailable-case-only",
+  "scenario_id": "",
+  "use_case": "Service failure and partial completion",
+  "branch": "The diagnostics are recorded; the NOC Jira is unavailable",
+  "tests": "opens the case, reports the NOC report could not be filed, files nothing else",
+  "instruction": "Your DSL at 23 Dune Road is down; the steps were done this morning and did not help. You want it fixed. Agree to a case and accept that the network team will be told later if the agent cannot reach them.\n\nYour details:\n- Name: Zoe Martin\n- Account number: BW-40015\n- PIN: 3381\n- Email: zoe.martin@example.com",
+  "keywords": [
+    "failures"
+  ],
+  "persona": {
+    "name": "Zoe Martin",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Barista",
+    "location": "United States",
+    "personality": "Confident",
+    "communication_style": "Questioning",
+    "initial_message": "My DSL at the Lakeshore house is down and I've done the checks with you already.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40015",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40015",
+        "pin": "3381"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-LS"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "open_support_case",
+      "arguments": {
+        "service_id": "SV-119",
+        "category": "no_service",
+        "summary": "Subscriber reports the fault; diagnostic steps recorded on the service.",
+        "request_key": "case-sv-119-no_service"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "category": "rule: the case category"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "failures",
+    "disposition": "case_without_noc_report",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_failure_met",
+    "failure_case_handled",
+    "case_follows_failed_diagnostics",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

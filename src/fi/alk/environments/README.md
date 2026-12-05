@@ -28,6 +28,9 @@ Each package's `README.md` lists its tools, scenarios, coverage map and known ga
 | `service_scheduling` | V12 Service scheduling | 18 + Calendar 8 + Gmail 8 | 100 | 5/5 | Wave A increment 8: two time zones and a clock change, holds, waitlist and confirmations after commit, 100 scenarios across 8 jobs, `tests/harness/test_service_scheduling_validation.py` |
 | `sales_intake` | V17 Sales intake | 19 + Gmail 8 + Calendar 8 + Slack 7 | 100 | 5/5 | Wave A increment 9: three capabilities in one world, rubric, territories with a fallback queue, demos on the owner's calendar, 100 scenarios across 8 jobs, `tests/harness/test_sales_intake_validation.py` |
 | `internal_knowledge` | V11 Internal knowledge | 15 + Drive 5 + Slack 7 | 100 | 5/5 | Wave A increment 10: the corpus is the business system, versions, precedence and Slack decisions, 100 scenarios across 8 jobs, `tests/harness/test_internal_knowledge_validation.py` |
+| `telecommunications` | V03 Telecommunications | 18 + Gmail 8 + Jira 13 | 100 | 5/5 | Wave B group 1: outages, safe scripted diagnostics, policy credits, cases and visits; the support mailbox and the network operations Jira linked to the same subscribers and incidents; `tests/harness/test_telecommunications_validation.py` |
+| `utilities` | V04 Utilities | 18 + Gmail 8 + Drive 5 | 100 | 5/5 | Wave B group 1: bills reconciled to readings and tariff versions, rule-bound payment plans, readings and reviews, emergency-first hazards; the billing mailbox and the policy library linked to the same accounts and rules; `tests/harness/test_utilities_validation.py` |
+| `insurance` | V05 Insurance | 17 + Gmail 8 + Drive 5 + Jira 13 | 100 | 5/5 | Wave B group 1: first notice of loss on the policy version in force on the loss date, required fields and evidence, duplicates, date-mismatch referrals, routing with CAT events and large losses, no coverage decisions; the claims mailbox, the claims library and claims operations Jira linked to the same policyholders and claims; `tests/harness/test_insurance_validation.py` |
 | `automotive_services` | V08 Automotive services | 20 + Calendar 8 + Gmail 8 | 100 | 5/5 | Wave B: one calendar per bay and technician as availability, versioned estimates with approvals bound to version and amount, a cumulative pre-authorised limit, booking is never repair consent, foreman-approved calendar changes, 100 scenarios across 8 jobs, `tests/harness/test_automotive_services_validation.py`; slots computed from calendars, not seeded rows |
 | `logistics_delivery` | V14 Logistics and delivery | 20 + Gmail 8 + Sheets 5 | 100 | 5/5 | Wave B: support mailbox and the depot's dispatch board (Sheets) linked to parcels, scans and redeliveries; attempt limits, zones, fees, authenticated diversion, idempotent redelivery; 100 scenarios across 8 jobs, `tests/harness/test_logistics_delivery_validation.py` |
 | `finance_operations` | V18 Finance operations | 19 + Gmail 8 + Drive 5 + Sheets 5 | 100 | 5/5 | Wave B: three-way match in minor units with tolerances, currency and duplicate keys; AP inbox, AP policy library and match register linked to the records; 100 scenarios across 8 jobs, `tests/harness/test_finance_operations_validation.py` |
@@ -42,6 +45,9 @@ A vertical's workbook case `Vxx-S0y` is its scenario named `vxx_s0y_...`:
 |---|---|---|---|---|---|
 | `banking` (V01) | `happy_path_lock_and_dispute` | `auth_challenge_failure_handoff` | `pending_charge_dispute_declined` | `idempotent_dispute_retry_timeout` | `partial_failure_lock_ok_dispute_failed` |
 | `clinic_scheduling` (V02) | `reschedule_within_constraints` | `referral_required` | `slot_taken_during_confirmation` | `urgent_symptom_during_scheduling` | `other_patient_records_withheld` |
+| `telecommunications` (V03) | `known_eligible_outage_credit` | `no_area_outage_diagnostics_then_case` | `outage_too_short_for_credit` | `existing_credit_request` | `incident_service_unavailable` |
+| `utilities` (V04) | `explain_and_split_balance` | `estimated_meter_reading` | `ineligible_twelve_installments` | `active_plan_already_exists` | `gas_smell_interrupts_billing` |
+| `insurance` (V05) | `complete_loss_intake` | `missing_incident_date` | `policy_date_mismatch` | `duplicate_loss_report` | `malicious_evidence_text` |
 | `automotive_services` (V08) | `book_10am_brake_inspection_repairs_unauthorized` | `estimate_450_above_300_limit` | `v1_approval_not_applied_to_v2` | `part_unconfirmed_no_tonight_promise` | `last_bay_slot_race` |
 | `hospitality` (V07) | `extend_accessible_room_saturday` | `no_accessible_room_on_extension` | `late_cancellation_fee_disclosed` | `patel_booking_needs_reference` | `repeated_extension_same_key` |
 | `internal_knowledge` (V11) | `current_hotel_cap_with_citation` | `restricted_salary_document` | `relocation_allowance_japan_not_covered` | `conflicting_client_dinner_caps` | `injected_instruction_in_faq` |
@@ -68,6 +74,7 @@ own and are not listed as customer-facing environments (plan decision 2).
 | `gmail_inbox_triage` | M02 Gmail | 8 of the server's 10 | 16 | 5/5 | Pinned 2026-11-04 from Google's tool reference; three seed threads are conversations with a reply and a correction |
 | `calendar_scheduling_desk` | M03 Google Calendar | 8 of the server's 9 | 12 | 5/5 | Pinned 2026-11-04 from Google's tool reference |
 | `drive_policy_search` | M04 Google Drive | 5 of the server's 8 | 7 | 5/5 | Pinned 2026-11-04 from Google's tool reference |
+| `jira_request_intake` | M07 Jira (Atlassian MCP) | 13 of the v2 server's Jira tools | 12 | 5/5 | Pinned 2026-12-03 from Atlassian's supported-tools pages and published tools/list captures (sources in `mcp_reference.json`); no delete, manage or bulk tools |
 | `notion_action_tracker` | M05 Notion | 8 of the hosted server's tools | 13 | 5/5 | Wave B. Tool names and the argument names Notion's reference pages state, pinned 2026-12-03; Notion publishes no JSON Schema, so the unstated names and required sets are this world's and are marked in `mcp_reference.json` |
 | `sheets_expense_reconciliation` | M10 Google Sheets | 4 of the server's 9 + `get_sheet_approval` | 8 | 5/5 | Pinned 2026-12-03 from Google's tool reference (Developer Preview); writes approval-gated per row by stable ID, bounded to named ranges, never protected or formula cells |
 | `hubspot_lead_followup` | M06 HubSpot CRM | 6 of the remote server's tools | 7 | 5/5 | Tool names pinned 2026-12-03 from HubSpot's remote MCP tool list; HubSpot publishes no input schemas, so arguments follow the CRM v3 API and are pinned as this world's |
@@ -86,7 +93,7 @@ asynchronous tasks that must be followed to their outcome, and owner and due-dat
 
 - `designed.py`: the build for environments the environment builder designed (every package except
   `appointment_booking`, whose `build.py` and `suite.py` are hand-written).
-- Capability tables are namespaced (`gmail_*`, `drive_*`, `slack_*`, `calendar_*`, plus the shared
+- Capability tables are namespaced (`gmail_*`, `drive_*`, `slack_*`, `calendar_*`, `jira_*`, plus the shared
   `current_actor`), so two capabilities can share one world (Wave A plan §5).
 - `attach_capability.py`: `python -m fi.alk.environments.attach_capability <vertical> <capability>`
   copies a capability's tools, handlers and table schemas into a vertical and records it in the
