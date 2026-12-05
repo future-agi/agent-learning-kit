@@ -84,6 +84,9 @@ def test_a_vapi_transfer_is_a_tool_with_its_destinations_and_hand_off():
     assert list(tools) == ["book_room", "transferCall", "endCall"]
     transfer = tools["transferCall"]
     assert transfer["type"] == "transferCall"
+    # Per-tool admission would name its replacement this; the agent here calls transferCall.
+    assert transfer["admitted_as"] == "transfer_call"
+    assert "admitted_as" not in tools["book_room"]
     assert transfer["destinations"] == TRANSFER["destinations"]
     assert "+14155550199" in transfer["description"]
     assert "+14155550199" in transfer["effects"]

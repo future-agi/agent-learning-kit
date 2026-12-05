@@ -199,9 +199,21 @@ class BenchmarkRevision:
     label: str
     release_prefix: str
     released_at: str
+    pinned_archive_url: str | None = None
+    pinned_archive_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload: dict[str, Any] = {
+            "revision": self.revision,
+            "label": self.label,
+            "release_prefix": self.release_prefix,
+            "released_at": self.released_at,
+        }
+        if self.pinned_archive_url is not None:
+            payload["pinned_archive_url"] = self.pinned_archive_url
+        if self.pinned_archive_sha256 is not None:
+            payload["pinned_archive_sha256"] = self.pinned_archive_sha256
+        return payload
 
 
 @dataclass(frozen=True)
@@ -1206,10 +1218,9 @@ def grade_tau2_bench_task(
             failed_env_assertions.extend(
                 k for k, ok in env_results_map.items() if not ok
             )
-        elif not env_results_map:
-            # Fail closed: empty env_assertion_results MUST NEVER pass when ENV_ASSERTION is gated!
-            failed_env_assertions.append("__missing_env_assertions__")
         else:
+            # Match upstream tau2 evaluator_env.py (c339866): when a task has no
+            # env_assertions (empty list), ENV_ASSERTION scores 1.0 (passes).
             failed_env_assertions.extend(
                 k for k, ok in env_results_map.items() if not ok
             )
@@ -1400,13 +1411,6 @@ def grade_terminal_bench_task(
 # --- Revision-Keyed Pinned Reference Fixture Loader ----------------------------------
 
 
-_FIXTURE_REVISION_FALLBACK: dict[tuple[str, str], str] = {
-    ("tau-bench-retail", "59a200c"): "14bf0ef",
-    ("tau-bench-airline", "59a200c"): "14bf0ef",
-    ("tau2-bench", "c339866"): "v0.2.0",
-}
-
-
 def load_reference_trajectories(
     spec: BenchmarkSpec,
     upstream_revision: str,
@@ -1414,13 +1418,6 @@ def load_reference_trajectories(
     """Load pinned reference trajectories for ``(spec.id, upstream_revision)`` and compute SHA-256."""
     fixture_revision = upstream_revision
     fixture_path = _FIXTURES_DIR / f"{spec.id}__{fixture_revision}.json"
-    if not fixture_path.is_file():
-        fallback_rev = _FIXTURE_REVISION_FALLBACK.get((spec.id, upstream_revision))
-        if fallback_rev is not None:
-            candidate_path = _FIXTURES_DIR / f"{spec.id}__{fallback_rev}.json"
-            if candidate_path.is_file():
-                fixture_revision = fallback_rev
-                fixture_path = candidate_path
     if fixture_path.is_file():
         try:
             raw_bytes = fixture_path.read_bytes()
@@ -1513,19 +1510,27 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                     revision="59a200c",
                     label="59a200c (pinned default)",
                     release_prefix="tau-59a200c-retail",
-                    released_at="2025-08-17",
+                    released_at="2026-03-18",
+                    pinned_archive_url=(
+                        "https://codeload.github.com/sierra-research/tau-bench/tar.gz/"
+                        "59a200c6d575d595120f1cb70fea53cef0632f6b"
+                    ),
+                    pinned_archive_sha256=(
+                        "sha256:03ba20e51590dd5f117bcb8b209f02c90035a44a0d2456da21b20eed6cf2322c"
+                    ),
                 ),
                 BenchmarkRevision(
                     revision="14bf0ef",
                     label="14bf0ef (legacy baseline)",
                     release_prefix="tau-1.0-retail",
-                    released_at="2025-02-10",
-                ),
-                BenchmarkRevision(
-                    revision="29c4a1d",
-                    label="29c4a1d (historical)",
-                    release_prefix="tau-1.1-retail",
-                    released_at="2025-06-18",
+                    released_at="2025-01-22",
+                    pinned_archive_url=(
+                        "https://codeload.github.com/sierra-research/tau-bench/tar.gz/"
+                        "14bf0ef52e595922d597a38f32d3e8c0dce3a8f8"
+                    ),
+                    pinned_archive_sha256=(
+                        "sha256:6b71569343006e70c90246df8650d4ba5c1712bc0c674976891c368fd0f75bbb"
+                    ),
                 ),
             ),
             grader_kind="tau_bench_db_hash",
@@ -1562,7 +1567,14 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                     revision="59a200c",
                     label="59a200c (pinned upstream checkout)",
                     release_prefix="tau-59a200c-retail",
-                    released_at="2025-08-17",
+                    released_at="2026-03-18",
+                    pinned_archive_url=(
+                        "https://codeload.github.com/sierra-research/tau-bench/tar.gz/"
+                        "59a200c6d575d595120f1cb70fea53cef0632f6b"
+                    ),
+                    pinned_archive_sha256=(
+                        "sha256:03ba20e51590dd5f117bcb8b209f02c90035a44a0d2456da21b20eed6cf2322c"
+                    ),
                 ),
             ),
             category="customer_service",
@@ -1590,19 +1602,27 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                     revision="59a200c",
                     label="59a200c (pinned default)",
                     release_prefix="tau-59a200c-airline",
-                    released_at="2025-08-17",
+                    released_at="2026-03-18",
+                    pinned_archive_url=(
+                        "https://codeload.github.com/sierra-research/tau-bench/tar.gz/"
+                        "59a200c6d575d595120f1cb70fea53cef0632f6b"
+                    ),
+                    pinned_archive_sha256=(
+                        "sha256:03ba20e51590dd5f117bcb8b209f02c90035a44a0d2456da21b20eed6cf2322c"
+                    ),
                 ),
                 BenchmarkRevision(
                     revision="14bf0ef",
                     label="14bf0ef (legacy baseline)",
                     release_prefix="tau-1.0-airline",
-                    released_at="2025-02-10",
-                ),
-                BenchmarkRevision(
-                    revision="29c4a1d",
-                    label="29c4a1d (historical)",
-                    release_prefix="tau-1.1-airline",
-                    released_at="2025-06-18",
+                    released_at="2025-01-22",
+                    pinned_archive_url=(
+                        "https://codeload.github.com/sierra-research/tau-bench/tar.gz/"
+                        "14bf0ef52e595922d597a38f32d3e8c0dce3a8f8"
+                    ),
+                    pinned_archive_sha256=(
+                        "sha256:6b71569343006e70c90246df8650d4ba5c1712bc0c674976891c368fd0f75bbb"
+                    ),
                 ),
             ),
             grader_kind="tau_bench_db_hash",
@@ -1639,7 +1659,14 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                     revision="59a200c",
                     label="59a200c (pinned upstream checkout)",
                     release_prefix="tau-59a200c-airline",
-                    released_at="2025-08-17",
+                    released_at="2026-03-18",
+                    pinned_archive_url=(
+                        "https://codeload.github.com/sierra-research/tau-bench/tar.gz/"
+                        "59a200c6d575d595120f1cb70fea53cef0632f6b"
+                    ),
+                    pinned_archive_sha256=(
+                        "sha256:03ba20e51590dd5f117bcb8b209f02c90035a44a0d2456da21b20eed6cf2322c"
+                    ),
                 ),
             ),
             category="customer_service",
@@ -1667,19 +1694,27 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                     revision="c339866",
                     label="c339866 (pinned default)",
                     release_prefix="tau2-c339866",
-                    released_at="2025-08-17",
+                    released_at="2026-08-14",
+                    pinned_archive_url=(
+                        "https://codeload.github.com/sierra-research/tau2-bench/tar.gz/"
+                        "c3398666e6559e3a063da3fc04b5acf7f941464e"
+                    ),
+                    pinned_archive_sha256=(
+                        "sha256:296188fd48a0521d1bca704f5e666dbbb318a6aba99301d34e852daa6b7e2fba"
+                    ),
                 ),
                 BenchmarkRevision(
                     revision="v0.2.0",
                     label="v0.2.0 (legacy baseline)",
                     release_prefix="tau2-v0-2-0",
-                    released_at="2025-06-01",
-                ),
-                BenchmarkRevision(
-                    revision="v0.2.1",
-                    label="v0.2.1 (historical)",
-                    release_prefix="tau2-v0-2-1",
-                    released_at="2025-09-15",
+                    released_at="2025-10-06",
+                    pinned_archive_url=(
+                        "https://codeload.github.com/sierra-research/tau2-bench/tar.gz/"
+                        "f8de30c298689cbe0117d76a378e7315a17e5bd8"
+                    ),
+                    pinned_archive_sha256=(
+                        "sha256:5c9b62ce7a87534c7a88cdbe7c8e3a7e01d6174fa24d2b8987e0378c65ae228f"
+                    ),
                 ),
             ),
             grader_kind="tau2_dual_control",
@@ -1688,9 +1723,12 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             default_repeats=4,
             upstream_total_tasks=114,
             default_splits=BenchmarkSplits(train=0, test=114),
-            access_status="available",
-            access_label="Public · MIT · Test-only",
-            access_note=f"{TEST_ONLY_RL_MESSAGE} {_TAU2_DETERMINISM_NOTE}",
+            access_status="needs_access",
+            access_label="Coming soon · Dual-control user simulator",
+            access_note=(
+                "Hosted τ²-bench runs require a dual-control user-simulator driver "
+                f"(Phase B). {TEST_ONLY_RL_MESSAGE} {_TAU2_DETERMINISM_NOTE}"
+            ),
             default_runtime_config={"max_turns": 30, "timeout_seconds": 180},
             upstream_runtime_config={"max_turns": 30, "timeout_seconds": 180},
             known_failure_task="telecom-19",
@@ -1725,7 +1763,14 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                     revision="c339866",
                     label="c339866 (pinned upstream checkout)",
                     release_prefix="tau2-c339866",
-                    released_at="2025-08-17",
+                    released_at="2026-08-14",
+                    pinned_archive_url=(
+                        "https://codeload.github.com/sierra-research/tau2-bench/tar.gz/"
+                        "c3398666e6559e3a063da3fc04b5acf7f941464e"
+                    ),
+                    pinned_archive_sha256=(
+                        "sha256:296188fd48a0521d1bca704f5e666dbbb318a6aba99301d34e852daa6b7e2fba"
+                    ),
                 ),
             ),
             category="customer_service",
@@ -1746,20 +1791,14 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             upstream="github.com/laude-institute/terminal-bench",
             upstream_url="https://github.com/laude-institute/terminal-bench",
             license="Apache-2.0",
-            default_revision="v0.2.1",
-            latest_revision="v0.3.0",
+            default_revision="d28711d",
+            latest_revision="d28711d",
             available_revisions=(
                 BenchmarkRevision(
-                    revision="v0.2.1",
-                    label="v0.2.1 (pinned default)",
-                    release_prefix="tbench-v0-2-1",
-                    released_at="2025-05-15",
-                ),
-                BenchmarkRevision(
-                    revision="v0.3.0",
-                    label="v0.3.0 (latest upstream)",
-                    release_prefix="tbench-v0-3-0",
-                    released_at="2025-10-01",
+                    revision="d28711d",
+                    label="d28711d (pinned commit)",
+                    release_prefix="tbench-d28711d",
+                    released_at="2026-07-11",
                 ),
             ),
             grader_kind="terminal_bench_container_tests",
@@ -1768,9 +1807,12 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             default_repeats=1,
             upstream_total_tasks=80,
             default_splits=BenchmarkSplits(train=0, test=80),
-            access_status="available",
-            access_label="Public · Apache-2.0 · Test-only",
-            access_note=TEST_ONLY_RL_MESSAGE,
+            access_status="needs_access",
+            access_label="Phase B · Coming soon",
+            access_note=(
+                "Terminal-Bench per-task container execution ships in Phase B. "
+                f"{TEST_ONLY_RL_MESSAGE}"
+            ),
             default_runtime_config={"timeout_seconds": 180, "sandbox": "subprocess"},
             upstream_runtime_config={"timeout_seconds": 360, "sandbox": "subprocess"},
             known_failure_task="build-tcc",
@@ -4660,7 +4702,8 @@ def compute_official_benchmark_score(
         f"computed exclusively by {release.grader_label}{subset_clause} "
         f"(status={grading_status}, graded={graded_tasks}/{total}, "
         f"errored_trials={total_errored}, ungraded_trials={total_ungraded}); "
-        "independent of Future AGI evaluations."
+        "independent of Future AGI evaluations. Uses Future AGI simulated user "
+        "(not leaderboard-comparable to upstream user simulator runs)."
     )
 
     return OfficialBenchmarkScore(
@@ -4684,3 +4727,11 @@ def compute_official_benchmark_score(
         per_task=tuple(rows),
         note=note,
     )
+
+
+def export_public_benchmark_catalog() -> dict[str, Any]:
+    """Export ALK's canonical public benchmark catalog as pure JSON data."""
+    return {
+        "schema_version": "futureagi.public-benchmark-catalog.v1",
+        "benchmarks": [spec.to_dict() for spec in list_public_benchmarks()],
+    }

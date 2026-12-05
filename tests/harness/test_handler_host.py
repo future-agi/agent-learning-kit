@@ -373,3 +373,10 @@ def test_the_hosted_image_gives_every_user_that_runs_handlers_a_range_of_its_own
         # image's one.
         handed_out = range(100000, 100000 + 65536 * (1 + image.count("useradd --uid")))
         assert not set(ranges[ProcessUser.SVC_TOOLS.value]) & set(handed_out)
+
+
+def test_the_handler_process_failing_is_never_a_refusal_whatever_the_signature_names():
+    from fi.alk.harness.world.handler_host import HandlerHostError
+    from fi.alk.harness.world.runtime import _is_refusal
+
+    assert not _is_refusal(HandlerHostError("the isolated handler process exited"), "raises RuntimeError when not found")

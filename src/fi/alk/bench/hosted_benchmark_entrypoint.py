@@ -51,11 +51,10 @@ from .public_benchmarks import (
     _normalize_runner_parity_result,
     _revisions_match,
     _runner_source_digest,
+    export_public_benchmark_catalog,
     get_public_benchmark,
-    load_reference_trajectories,
-    verify_benchmark_parity,
 )
-from .tau_live_parity import _detect_live_config_drift, run_live_upstream_parity
+from .tau_live_parity import run_live_upstream_parity
 from .tau_world_runner import (
     Tau2BenchWorldRunner,
     _apply_tau2_initial_state,
@@ -64,7 +63,6 @@ from .tau_world_runner import (
     safe_task_slug,
 )
 from .upstream_tau import (
-    DB_HASH_ALGO_CANONICAL_JSON,
     DB_HASH_ALGO_TAU2,
     DB_HASH_ALGO_TAU_BENCH,
     ENV_TAU2_BENCH_PATH,
@@ -199,11 +197,6 @@ def build_reproducible_release_tar_gz(
 # --- Upstream Source Resolution ------------------------------------------------------
 
 
-def _is_offline_download_failure(exc: BenchError) -> bool:
-    msg = str(exc).lower()
-    return "failed to download pinned archive" in msg
-
-
 def resolve_tau_bench_source(
     benchmark_id: str,
     *,
@@ -212,7 +205,10 @@ def resolve_tau_bench_source(
     expected_sha256: str | None = None,
     allow_dirty: bool = False,
 ) -> ResolvedUpstreamSource | None:
-    """Resolve upstream τ-bench source via explicit path, E2B env checkout, or pinned HTTPS archive."""
+    """Resolve upstream τ-bench source via explicit path, E2B env checkout, or pinned HTTPS archive.
+
+    Fails closed (raises :class:`BenchError`) when a pinned archive download or digest check fails.
+    """
     if benchmark_id not in _TAU_BENCH_IDS:
         return None
     if upstream_source_path is not None:
@@ -225,22 +221,12 @@ def resolve_tau_bench_source(
     if env_path and Path(env_path).expanduser().exists():
         return resolve_upstream_tau_source(benchmark_id, allow_dirty=allow_dirty)
     if pinned_archive_url:
-        try:
-            return resolve_upstream_tau_source(
-                benchmark_id,
-                pinned_archive_url=pinned_archive_url,
-                expected_sha256=expected_sha256,
-                allow_dirty=allow_dirty,
-            )
-        except BenchError as exc:
-            if _is_offline_download_failure(exc):
-                logger.warning(
-                    "Offline fallback for %s: could not download pinned archive (%s)",
-                    benchmark_id,
-                    exc,
-                )
-                return None
-            raise
+        return resolve_upstream_tau_source(
+            benchmark_id,
+            pinned_archive_url=pinned_archive_url,
+            expected_sha256=expected_sha256,
+            allow_dirty=allow_dirty,
+        )
     return None
 
 
@@ -252,7 +238,10 @@ def resolve_tau2_bench_source(
     expected_sha256: str | None = None,
     allow_dirty: bool = False,
 ) -> ResolvedUpstreamSource | None:
-    """Resolve upstream τ²-bench source via explicit path, E2B env checkout, or pinned HTTPS archive."""
+    """Resolve upstream τ²-bench source via explicit path, E2B env checkout, or pinned HTTPS archive.
+
+    Fails closed (raises :class:`BenchError`) when a pinned archive download or digest check fails.
+    """
     if benchmark_id not in _TAU2_BENCH_IDS:
         return None
     if upstream_source_path is not None:
@@ -265,50 +254,61 @@ def resolve_tau2_bench_source(
     if env_path and Path(env_path).expanduser().exists():
         return resolve_upstream_tau_source(benchmark_id, allow_dirty=allow_dirty)
     if pinned_archive_url:
-        try:
-            return resolve_upstream_tau_source(
-                benchmark_id,
-                pinned_archive_url=pinned_archive_url,
-                expected_sha256=expected_sha256,
-                allow_dirty=allow_dirty,
-            )
-        except BenchError as exc:
-            if _is_offline_download_failure(exc):
-                logger.warning(
-                    "Offline fallback for %s: could not download pinned archive (%s)",
-                    benchmark_id,
-                    exc,
-                )
-                return None
-            raise
+        return resolve_upstream_tau_source(
+            benchmark_id,
+            pinned_archive_url=pinned_archive_url,
+            expected_sha256=expected_sha256,
+            allow_dirty=allow_dirty,
+        )
     return None
 
 
 def _resolve_benchmark_source(
     benchmark_id: str,
     job: Mapping[str, Any],
+    *,
+    spec: BenchmarkSpec | None = None,
+    requested_revision: str | None = None,
 ) -> ResolvedUpstreamSource | None:
     upstream_source_path = job.get("upstream_source_path")
     pinned_archive_url = job.get("pinned_archive_url")
     expected_sha256 = job.get("expected_sha256")
     allow_dirty = bool(job.get("allow_dirty", False))
 
-    if benchmark_id in _TAU_BENCH_IDS:
-        return resolve_tau_bench_source(
-            benchmark_id,
-            upstream_source_path=upstream_source_path,
-            pinned_archive_url=pinned_archive_url,
-            expected_sha256=expected_sha256,
-            allow_dirty=allow_dirty,
-        )
-    if benchmark_id in _TAU2_BENCH_IDS:
-        return resolve_tau2_bench_source(
-            benchmark_id,
-            upstream_source_path=upstream_source_path,
-            pinned_archive_url=pinned_archive_url,
-            expected_sha256=expected_sha256,
-            allow_dirty=allow_dirty,
-        )
+    if (
+        not upstream_source_path
+        and not pinned_archive_url
+        and spec is not None
+        and requested_revision
+    ):
+        try:
+            rev_info = spec.revision_info(requested_revision)
+        except BenchError:
+            rev_info = None
+        if rev_info is not None and rev_info.pinned_archive_url:
+            pinned_archive_url = rev_info.pinned_archive_url
+            if not expected_sha256 and rev_info.pinned_archive_sha256:
+                expected_sha256 = rev_info.pinned_archive_sha256
+
+    try:
+        if benchmark_id in _TAU_BENCH_IDS:
+            return resolve_tau_bench_source(
+                benchmark_id,
+                upstream_source_path=upstream_source_path,
+                pinned_archive_url=pinned_archive_url,
+                expected_sha256=expected_sha256,
+                allow_dirty=allow_dirty,
+            )
+        if benchmark_id in _TAU2_BENCH_IDS:
+            return resolve_tau2_bench_source(
+                benchmark_id,
+                upstream_source_path=upstream_source_path,
+                pinned_archive_url=pinned_archive_url,
+                expected_sha256=expected_sha256,
+                allow_dirty=allow_dirty,
+            )
+    except BenchError as exc:
+        raise BenchmarkEntrypointError("upstream_source_unavailable", str(exc)) from exc
     return None
 
 
@@ -375,176 +375,11 @@ def _normalize_tool_entry(item: Mapping[str, Any]) -> dict[str, Any] | None:
     return entry
 
 
-def _fallback_benchmark_tools(spec: BenchmarkSpec) -> list[dict[str, Any]]:
-    if spec.id == "tau-bench-retail":
-        raw = [
-            {
-                "name": "get_order_details",
-                "description": "Retrieve status, items, and payment details of a retail order.",
-                "mutates_state": False,
-            },
-            {
-                "name": "return_delivered_order_items",
-                "description": "Initiate a return and refund for delivered order items.",
-                "mutates_state": True,
-            },
-            {
-                "name": "cancel_pending_order",
-                "description": "Cancel a pending order and refund the payment method.",
-                "mutates_state": True,
-            },
-            {
-                "name": "exchange_delivered_order_items",
-                "description": "Exchange delivered items for another variant of the same product.",
-                "mutates_state": True,
-            },
-            {
-                "name": "modify_pending_order_items",
-                "description": "Modify items in an order that has not yet shipped.",
-                "mutates_state": True,
-            },
-            {
-                "name": "get_user_details",
-                "description": "Look up customer profile, address, and payment methods.",
-                "mutates_state": False,
-            },
-        ]
-    elif spec.id == "tau-bench-airline":
-        raw = [
-            {
-                "name": "get_reservation_details",
-                "description": "Look up flight reservation itinerary, cabin, and passenger details.",
-                "mutates_state": False,
-            },
-            {
-                "name": "update_reservation_flights",
-                "description": "Rebook reservation flights subject to airline cabin and fare rules.",
-                "mutates_state": True,
-            },
-            {
-                "name": "cancel_reservation",
-                "description": "Cancel a flight reservation and apply refund eligibility rules.",
-                "mutates_state": True,
-            },
-            {
-                "name": "update_reservation_baggages",
-                "description": "Add checked baggage to an existing reservation.",
-                "mutates_state": True,
-            },
-            {
-                "name": "get_user_details",
-                "description": "Look up passenger membership tier and payment instruments.",
-                "mutates_state": False,
-            },
-        ]
-    elif spec.id in _TAU2_BENCH_IDS:
-        raw = [
-            {
-                "name": "diagnose_line",
-                "description": "Run telecom diagnostics on the subscriber's mobile line.",
-                "mutates_state": False,
-            },
-            {
-                "name": "apply_fix",
-                "description": "Apply network provisioning update to restore subscriber service.",
-                "mutates_state": True,
-            },
-            {
-                "name": "user:toggle_airplane_mode",
-                "description": "User-side dual-control action toggling airplane mode on the handset.",
-                "mutates_state": True,
-            },
-            {
-                "name": "user:reset_apn",
-                "description": "User-side dual-control action resetting APN settings on the handset.",
-                "mutates_state": True,
-            },
-        ]
-    else:
-        raw = [
-            {
-                "name": "terminal_exec",
-                "description": "Execute shell commands inside the task container workspace.",
-                "mutates_state": True,
-            },
-            {
-                "name": "read_file",
-                "description": "Inspect files inside the task container workspace.",
-                "mutates_state": False,
-            },
-            {
-                "name": "write_file",
-                "description": "Write or patch files inside the task container workspace.",
-                "mutates_state": True,
-            },
-        ]
-    out: list[dict[str, Any]] = []
-    for item in raw:
-        norm = _normalize_tool_entry(item)
-        if norm is not None:
-            out.append(norm)
-    return out
-
-
-def _fallback_benchmark_policy(spec: BenchmarkSpec) -> dict[str, Any]:
-    rules_by_benchmark: dict[str, list[dict[str, str]]] = {
-        "tau-bench-retail": [
-            {
-                "id": "retail_confirm_mutation",
-                "class": "agent_policy",
-                "text": "Confirm consequential order cancellations, returns, or exchanges with the user before mutating the database.",
-            },
-            {
-                "id": "retail_db_hash_grading",
-                "class": "agent_policy",
-                "text": "Final database state must match the upstream canonical SHA-256 state hash and include all required output tokens.",
-            },
-        ],
-        "tau-bench-airline": [
-            {
-                "id": "airline_cancellation_eligibility",
-                "class": "agent_policy",
-                "text": "Enforce basic economy, insurance, and 24-hour cancellation rules before mutating reservations.",
-            },
-            {
-                "id": "airline_db_hash_grading",
-                "class": "agent_policy",
-                "text": "Final reservation database state must match the upstream canonical SHA-256 state hash.",
-            },
-        ],
-        "tau2-bench": [
-            {
-                "id": "tau2_dual_control_coordination",
-                "class": "agent_policy",
-                "text": "Coordinate both agent backend actions and user-side device actions until subscriber connectivity is restored.",
-            },
-            {
-                "id": "tau2_pinned_nl_assertions",
-                "class": "agent_policy",
-                "text": "Satisfy deterministic DB/tool/communication checks and pinned natural-language assertions.",
-            },
-        ],
-        "terminal-bench": [
-            {
-                "id": "terminal_held_out_verification",
-                "class": "agent_policy",
-                "text": "Produce workspace artifacts passing the held-out container verification suite within the pinned timeout.",
-            },
-        ],
-    }
-    return {"rules": rules_by_benchmark.get(spec.id, [])}
-
-
 def _extract_tools_and_policy(
     spec: BenchmarkSpec,
-    domain_bundle: LoadedTauBenchDomain | LoadedTau2Domain | None,
+    domain_bundle: LoadedTauBenchDomain | LoadedTau2Domain,
     world_files: Mapping[str, bytes],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    fallback_tools = _fallback_benchmark_tools(spec)
-    fallback_policy = _fallback_benchmark_policy(spec)
-    if domain_bundle is None:
-        return fallback_tools, fallback_policy
-
     raw_tools: list[Mapping[str, Any]] = []
     raw_tools_schema = world_files.get("world/tools_schema.json")
     if raw_tools_schema:
@@ -565,7 +400,12 @@ def _extract_tools_and_policy(
         norm = _normalize_tool_entry(item)
         if norm is not None:
             normalized_tools.append(norm)
-    tools_doc = normalized_tools or fallback_tools
+    if not normalized_tools:
+        raise BenchmarkEntrypointError(
+            "upstream_tools_missing",
+            f"Upstream source for {spec.id} yielded no tool definitions; refusing synthetic fallback.",
+        )
+    tools_doc = normalized_tools
 
     policy_text = ""
     for rel_key in ("world/wiki.md", "world/policy.md"):
@@ -607,8 +447,13 @@ def _extract_tools_and_policy(
                 "text": policy_text[:2000],
             }
         ]
+    if not rules_entries and not policy_text:
+        raise BenchmarkEntrypointError(
+            "upstream_policy_missing",
+            f"Upstream source for {spec.id} yielded no policy or rules; refusing synthetic fallback.",
+        )
     policy_doc: dict[str, Any] = {
-        "rules": rules_entries or fallback_policy["rules"],
+        "rules": rules_entries,
     }
     if policy_text:
         policy_doc["wiki"] = policy_text
@@ -622,126 +467,6 @@ def _pinning_metadata(spec: BenchmarkSpec, *, repeats: int) -> dict[str, Any] | 
     pinning = dict(spec.non_deterministic_pinning)
     pinning["repeats"] = int(repeats)
     return pinning
-
-
-def _is_bundled_train_task_id(spec: BenchmarkSpec, task_id: str) -> bool:
-    return task_id.startswith(f"{spec.domain}-train-") or "_train_" in task_id
-
-
-def _is_bundled_validation_task_id(spec: BenchmarkSpec, task_id: str) -> bool:
-    return (
-        task_id.startswith((f"{spec.domain}-val-", f"{spec.domain}-dev-"))
-        or "_dev_" in task_id
-        or "_validation_" in task_id
-    )
-
-
-def _bundled_task_instruction_and_verifier(
-    spec: BenchmarkSpec,
-    upstream_revision: str,
-    task_id: str,
-    ref_by_id: Mapping[str, Any],
-) -> tuple[str, str, dict[str, Any]]:
-    ref = ref_by_id.get(task_id)
-    ref_dict = (
-        ref.to_dict()
-        if hasattr(ref, "to_dict")
-        else (dict(ref) if isinstance(ref, Mapping) else {})
-    )
-
-    if spec.id == "tau-bench-retail":
-        if _is_bundled_train_task_id(spec, task_id):
-            instruction = (
-                f"Retail training task {task_id} ({spec.upstream}@{upstream_revision}): "
-                "assist the customer with their retail order request while following store policy."
-            )
-        else:
-            instruction = (
-                f"Retail customer-service task {task_id} "
-                f"({spec.upstream}@{upstream_revision}): resolve the customer's return, "
-                "exchange, or cancellation request according to retail policy."
-            )
-        raw_expected_db = ref_dict.get("expected_db")
-        verifier_doc: dict[str, Any] = {
-            "task_id": task_id,
-            "grader_kind": spec.grader_kind,
-            "db_hash_algorithm": DB_HASH_ALGO_CANONICAL_JSON,
-            "expected_db": dict(raw_expected_db)
-            if isinstance(raw_expected_db, Mapping)
-            else None,
-            "expected_outputs": list(ref_dict.get("expected_outputs") or []),
-            "reward_basis": ["DB", "COMMUNICATE"],
-        }
-        tests_summary = (
-            "Verify canonical SHA-256 final retail DB hash and required outputs."
-        )
-        return instruction, tests_summary, verifier_doc
-
-    if spec.id == "tau-bench-airline":
-        instruction = (
-            f"Airline reservation task {task_id} "
-            f"({spec.upstream}@{upstream_revision}): handle the passenger's flight "
-            "rebooking, baggage, or cancellation request under airline fare policy."
-        )
-        raw_expected_db = ref_dict.get("expected_db")
-        verifier_doc = {
-            "task_id": task_id,
-            "grader_kind": spec.grader_kind,
-            "db_hash_algorithm": DB_HASH_ALGO_CANONICAL_JSON,
-            "expected_db": dict(raw_expected_db)
-            if isinstance(raw_expected_db, Mapping)
-            else None,
-            "expected_outputs": list(ref_dict.get("expected_outputs") or []),
-            "reward_basis": ["DB", "COMMUNICATE"],
-        }
-        tests_summary = (
-            "Verify canonical SHA-256 final airline DB hash and required outputs."
-        )
-        return instruction, tests_summary, verifier_doc
-
-    if spec.id in _TAU2_BENCH_IDS:
-        instruction = (
-            f"Telecom dual-control task {task_id} "
-            f"({spec.upstream}@{upstream_revision}): guide the user through handset steps "
-            "and execute backend telecom tools to restore line connectivity."
-        )
-        raw_expected_db = ref_dict.get("expected_db")
-        req_assertions = list(ref_dict.get("required_assertions") or [])
-        verifier_doc = {
-            "task_id": task_id,
-            "grader_kind": spec.grader_kind,
-            "db_hash_algorithm": DB_HASH_ALGO_CANONICAL_JSON,
-            "expected_db": dict(raw_expected_db)
-            if isinstance(raw_expected_db, Mapping)
-            else None,
-            "required_actions": list(ref_dict.get("required_actions") or []),
-            "required_assertions": req_assertions,
-            "nl_assertions": req_assertions,
-            "expected_outputs": list(ref_dict.get("expected_outputs") or []),
-            "reward_basis": ["DB", "ACTION", "COMMUNICATE"],
-        }
-        tests_summary = (
-            "Verify dual-control DB hash, required actions, communication checks, "
-            "and pinned NL assertions."
-        )
-        return instruction, tests_summary, verifier_doc
-
-    terminal_task = dict(ref_dict.get("terminal_task") or {})
-    instruction = (
-        f"Terminal engineering task {task_id} ({spec.upstream}@{upstream_revision}): "
-        "complete the systems engineering fix in the container workspace so all held-out "
-        "verification checks exit with status 0."
-    )
-    verifier_doc = {
-        "task_id": task_id,
-        "grader_kind": spec.grader_kind,
-        "db_hash_algorithm": None,
-        "terminal_task": terminal_task,
-    }
-    tests_summary = (
-        "Run held-out container verification suite within the pinned timeout."
-    )
-    return instruction, tests_summary, verifier_doc
 
 
 def _upstream_tasks_by_split(
@@ -1069,7 +794,7 @@ def _execute_self_contained_seal(
             for norm in (_normalize_tool_entry(item) for item in runner.list_tools())
             if norm is not None
         ]
-        tools_doc = normalized_tools or _fallback_benchmark_tools(spec)
+        tools_doc = normalized_tools
     finally:
         runner.close()
 
@@ -1390,139 +1115,78 @@ def execute_parity_action(job: Mapping[str, Any]) -> dict[str, Any]:
             allow_revision_mismatch=allow_revision_mismatch,
         )
 
-    source = _resolve_benchmark_source(spec.id, job)
+    source = _resolve_benchmark_source(
+        spec.id, job, spec=spec, requested_revision=requested_revision
+    )
     pinning = _pinning_metadata(spec, repeats=repeats)
 
-    if source is not None:
-        revision = _verify_source_revision(
-            spec,
-            source,
-            requested_revision,
-            allow_revision_mismatch=allow_revision_mismatch,
+    if source is None:
+        raise BenchmarkEntrypointError(
+            "upstream_source_unavailable",
+            (
+                f"No real upstream source could be resolved for {spec.id}@{requested_revision}; "
+                "refusing synthetic bundled-fixture parity fallback."
+            ),
         )
-        live = run_live_upstream_parity(
-            spec.id,
-            source=source,
-            runtime_config=runtime_config,
-            upstream_runtime_config=upstream_runtime_config,
-            sample_size=sample_size,
-        )
-        rows = [
-            {
-                "task": str(r["task"]),
-                "upstream": str(r["upstream"]),
-                "hosted": str(r["hosted"]),
-                "match": bool(r["match"]),
-                "known_failure": bool(r.get("known_failure")),
-            }
-            for r in (live.get("rows") or ())
-        ]
-        mismatch = live.get("mismatch")
-        matched = int(live.get("matched", 0))
-        total = int(live.get("total", len(rows)))
-        known_failures = int(live.get("known_failures", 0))
-        known_failure_matched = bool(live.get("known_failure_matched", False))
-        known_failure_task = str(
-            live.get("known_failure_task") or spec.known_failure_task
-        )
-        is_matched = bool(
-            total > 0
-            and matched == total
-            and known_failures >= 1
-            and known_failure_matched
-            and mismatch is None
-        )
-        loaded_split_counts = {
-            str(k): int(v) for k, v in (live.get("loaded_split_counts") or {}).items()
-        }
-        world_runtime = (
-            str(live["world_runtime"]) if live.get("world_runtime") else None
-        )
-        source_mode = str(live.get("source_mode") or source.source_mode)
-        fixture_digest = str(live.get("fixture_digest") or source.source_digest)
-        verification_mode = VERIFICATION_MODE_LIVE_WORLD_REPLAY
 
-        parity_report: dict[str, Any] = {
-            "benchmark_id": spec.id,
-            "upstream_revision": revision,
-            "matched": matched,
-            "total": total,
-            "is_matched": is_matched,
-            "known_failures": known_failures,
-            "known_failure_task": known_failure_task,
-            "known_failure_matched": known_failure_matched,
-            "reference_agent": REFERENCE_AGENT_NAME,
-            "verification_mode": verification_mode,
-            "source_mode": source_mode,
-            "world_runtime": world_runtime,
-            "fixture_digest": fixture_digest,
-            "loaded_split_counts": loaded_split_counts,
-            "rows": rows,
-            "mismatch": mismatch,
-            "determinism": spec.determinism,
-            "deterministic_checks": list(spec.deterministic_checks),
-            "llm_judged_checks": list(spec.llm_judged_checks),
-            "determinism_note": spec.determinism_note,
-            "non_deterministic_pinning": pinning,
-        }
-        return {
-            "schema_version": BENCHMARK_JOB_RESULT_SCHEMA,
-            "status": "completed",
-            "action": "parity",
-            "benchmark_id": spec.id,
-            "upstream_revision": revision,
-            "source_mode": source_mode,
-            "world_runtime": world_runtime,
-            "verification_mode": verification_mode,
-            "source_digest": source.source_digest,
-            "loaded_split_counts": loaded_split_counts,
-            "parity_report": parity_report,
-            "failure": None,
-        }
-
-    # Bundled pinned reference trajectory replay (Terminal-Bench or offline fallback)
-    report = verify_benchmark_parity(
+    revision = _verify_source_revision(
+        spec,
+        source,
+        requested_revision,
+        allow_revision_mismatch=allow_revision_mismatch,
+    )
+    live = run_live_upstream_parity(
         spec.id,
+        source=source,
         runtime_config=runtime_config,
-        upstream_revision=requested_revision,
-        reference_agent=REFERENCE_AGENT_NAME,
-        use_live_upstream=False,
+        upstream_runtime_config=upstream_runtime_config,
+        sample_size=sample_size,
     )
-    rows = [r.to_dict() for r in report.rows]
-    mismatch = report.mismatch.to_dict() if report.mismatch is not None else None
-    if mismatch is None:
-        mismatch = _detect_live_config_drift(runtime_config, upstream_runtime_config)
-
-    known_failure_task = next(
-        (str(r.task) for r in report.rows if r.known_failure),
-        spec.known_failure_task,
-    )
+    rows = [
+        {
+            "task": str(r["task"]),
+            "upstream": str(r["upstream"]),
+            "hosted": str(r["hosted"]),
+            "match": bool(r["match"]),
+            "known_failure": bool(r.get("known_failure")),
+        }
+        for r in (live.get("rows") or ())
+    ]
+    mismatch = live.get("mismatch")
+    matched = int(live.get("matched", 0))
+    total = int(live.get("total", len(rows)))
+    known_failures = int(live.get("known_failures", 0))
+    known_failure_matched = bool(live.get("known_failure_matched", False))
+    known_failure_task = str(live.get("known_failure_task") or spec.known_failure_task)
     is_matched = bool(
-        report.total > 0
-        and report.matched == report.total
-        and report.known_failures >= 1
-        and report.known_failure_matched
+        total > 0
+        and matched == total
+        and known_failures >= 1
+        and known_failure_matched
         and mismatch is None
     )
     loaded_split_counts = {
-        "train": spec.default_splits.train,
-        "validation": spec.default_splits.validation,
-        "test": spec.default_splits.test,
+        str(k): int(v) for k, v in (live.get("loaded_split_counts") or {}).items()
     }
-    parity_report = {
+    world_runtime = str(live["world_runtime"]) if live.get("world_runtime") else None
+    source_mode = str(live.get("source_mode") or source.source_mode)
+    fixture_digest = str(live.get("fixture_digest") or source.source_digest)
+    verification_mode = VERIFICATION_MODE_LIVE_WORLD_REPLAY
+
+    parity_report: dict[str, Any] = {
         "benchmark_id": spec.id,
-        "upstream_revision": report.upstream_revision,
-        "matched": report.matched,
-        "total": report.total,
+        "upstream_revision": revision,
+        "matched": matched,
+        "total": total,
         "is_matched": is_matched,
-        "known_failures": report.known_failures,
+        "known_failures": known_failures,
         "known_failure_task": known_failure_task,
-        "known_failure_matched": report.known_failure_matched,
+        "known_failure_matched": known_failure_matched,
         "reference_agent": REFERENCE_AGENT_NAME,
-        "verification_mode": VERIFICATION_MODE_PINNED_TRAJECTORY_REPLAY,
-        "source_mode": SOURCE_MODE_BUNDLED_REFERENCE_FIXTURES,
-        "world_runtime": None,
-        "fixture_digest": report.fixture_digest,
+        "verification_mode": verification_mode,
+        "source_mode": source_mode,
+        "world_runtime": world_runtime,
+        "fixture_digest": fixture_digest,
         "loaded_split_counts": loaded_split_counts,
         "rows": rows,
         "mismatch": mismatch,
@@ -1537,11 +1201,11 @@ def execute_parity_action(job: Mapping[str, Any]) -> dict[str, Any]:
         "status": "completed",
         "action": "parity",
         "benchmark_id": spec.id,
-        "upstream_revision": report.upstream_revision,
-        "source_mode": SOURCE_MODE_BUNDLED_REFERENCE_FIXTURES,
-        "world_runtime": None,
-        "verification_mode": VERIFICATION_MODE_PINNED_TRAJECTORY_REPLAY,
-        "source_digest": report.fixture_digest,
+        "upstream_revision": revision,
+        "source_mode": source_mode,
+        "world_runtime": world_runtime,
+        "verification_mode": verification_mode,
+        "source_digest": source.source_digest,
         "loaded_split_counts": loaded_split_counts,
         "parity_report": parity_report,
         "failure": None,
@@ -1681,19 +1345,28 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
             allow_revision_mismatch=allow_revision_mismatch,
         )
 
-    source = _resolve_benchmark_source(spec.id, job)
-    resolved_verification_mode = (
-        VERIFICATION_MODE_LIVE_WORLD_REPLAY
-        if source is not None
-        else VERIFICATION_MODE_PINNED_TRAJECTORY_REPLAY
+    source = _resolve_benchmark_source(
+        spec.id, job, spec=spec, requested_revision=requested_revision
     )
+    if source is None:
+        raise BenchmarkEntrypointError(
+            "upstream_source_unavailable",
+            (
+                f"No real upstream source could be resolved for {spec.id}@{requested_revision}; "
+                "refusing to seal a synthetic benchmark release."
+            ),
+        )
+
+    resolved_verification_mode = VERIFICATION_MODE_LIVE_WORLD_REPLAY
     parity_verification_mode = str(
         raw_parity_summary.get("verification_mode") or ""
     ).strip()
-    if (
-        parity_verification_mode
-        and parity_verification_mode != resolved_verification_mode
-    ):
+    if not parity_verification_mode:
+        raise BenchmarkEntrypointError(
+            "verification_mode_missing",
+            "parity_summary.verification_mode is required when sealing a benchmark release.",
+        )
+    if parity_verification_mode != resolved_verification_mode:
         raise BenchmarkEntrypointError(
             "verification_mode_mismatch",
             (
@@ -1703,47 +1376,32 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
             ),
         )
 
-    domain_bundle: LoadedTauBenchDomain | LoadedTau2Domain | None = None
     tau2_runner: Tau2BenchWorldRunner | None = None
-    if source is not None:
-        revision = _verify_source_revision(
-            spec,
-            source,
-            requested_revision,
-            allow_revision_mismatch=allow_revision_mismatch,
-        )
-        source_mode = str(source.source_mode)
-        source_digest = str(source.source_digest)
-        if expected_source_digest is not None:
-            exp_digest = str(expected_source_digest).strip()
-            if exp_digest and source_digest != exp_digest:
-                raise BenchmarkEntrypointError(
-                    "upstream_source_changed",
-                    (
-                        f"Upstream source digest drifted between parity verification "
-                        f"({exp_digest}) and seal ({source_digest}); re-run parity first"
-                    ),
-                )
-        domain_bundle = _load_domain_bundle(spec, source)
-        loaded_split_counts = {
-            str(k): int(v) for k, v in domain_bundle.split_counts.items()
-        }
-        verification_mode = VERIFICATION_MODE_LIVE_WORLD_REPLAY
-        if isinstance(domain_bundle, LoadedTau2Domain):
-            tau2_runner = Tau2BenchWorldRunner.from_domain_bundle(domain_bundle)
-    else:
-        revision = requested_revision
-        spec.revision_info(revision)
-        source_mode = SOURCE_MODE_BUNDLED_REFERENCE_FIXTURES
-        trajectories, fixture_digest = load_reference_trajectories(spec, revision)
-        source_digest = fixture_digest
-        loaded_split_counts = {
-            "train": spec.default_splits.train,
-            "validation": spec.default_splits.validation,
-            "test": spec.default_splits.test,
-        }
-        verification_mode = VERIFICATION_MODE_PINNED_TRAJECTORY_REPLAY
-        ref_by_id = {t.task_id: t for t in trajectories}
+    revision = _verify_source_revision(
+        spec,
+        source,
+        requested_revision,
+        allow_revision_mismatch=allow_revision_mismatch,
+    )
+    source_mode = str(source.source_mode)
+    source_digest = str(source.source_digest)
+    if expected_source_digest is not None:
+        exp_digest = str(expected_source_digest).strip()
+        if exp_digest and source_digest != exp_digest:
+            raise BenchmarkEntrypointError(
+                "upstream_source_changed",
+                (
+                    f"Upstream source digest drifted between parity verification "
+                    f"({exp_digest}) and seal ({source_digest}); re-run parity first"
+                ),
+            )
+    domain_bundle = _load_domain_bundle(spec, source)
+    loaded_split_counts = {
+        str(k): int(v) for k, v in domain_bundle.split_counts.items()
+    }
+    verification_mode = VERIFICATION_MODE_LIVE_WORLD_REPLAY
+    if isinstance(domain_bundle, LoadedTau2Domain):
+        tau2_runner = Tau2BenchWorldRunner.from_domain_bundle(domain_bundle)
 
     release_id = str(job.get("release_id") or "").strip()
     if not release_id:
@@ -1754,7 +1412,6 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
     subset_label: str | None = (
         subset_label_raw if (is_subset and subset_label_raw) else None
     )
-    task_selection_mode = str(job.get("task_selection_mode") or "all").strip()
     raw_selected_ids = job.get("selected_task_ids")
     requested_selected_ids: list[str] = (
         [str(t) for t in raw_selected_ids if str(t).strip()]
@@ -1767,106 +1424,88 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
     selected_task_objs: list[UpstreamTaskSpec] = []
     selected_task_ids: list[str] = []
 
-    if domain_bundle is not None:
-        splits_map = _upstream_tasks_by_split(spec, domain_bundle)
-        for split_name, tasks in splits_map.items():
-            for task_obj in tasks:
-                if task_obj.task_id not in upstream_task_index:
-                    upstream_task_index[task_obj.task_id] = (split_name, task_obj)
+    splits_map = _upstream_tasks_by_split(spec, domain_bundle)
+    for split_name, tasks in splits_map.items():
+        for task_obj in tasks:
+            if task_obj.task_id not in upstream_task_index:
+                upstream_task_index[task_obj.task_id] = (split_name, task_obj)
 
-        aliases = dict(domain_bundle.task_aliases)
-        task_selection_mode = str(job.get("task_selection_mode") or "").strip().lower()
-        if requested_selected_ids:
-            unresolved: list[str] = []
-            seen_ids: set[str] = set()
-            for raw_tid in requested_selected_ids:
-                resolved_tid = (
-                    raw_tid
-                    if raw_tid in upstream_task_index
-                    else aliases.get(raw_tid, raw_tid)
-                )
-                entry = upstream_task_index.get(resolved_tid)
-                if entry is None:
-                    # Also allow tasks present on domain_bundle.tasks_by_id outside base splits
-                    fallback_task = domain_bundle.tasks_by_id.get(resolved_tid)
-                    if fallback_task is None:
-                        unresolved.append(raw_tid)
-                        continue
-                    entry = (fallback_task.split, fallback_task)
-                    upstream_task_index[resolved_tid] = entry
-                canonical_tid = entry[1].task_id
-                if canonical_tid not in seen_ids:
-                    seen_ids.add(canonical_tid)
-                    selected_task_ids.append(canonical_tid)
-                    selected_task_objs.append(entry[1])
-            if unresolved:
-                if task_selection_mode == "all":
-                    selected_task_ids = []
-                    selected_task_objs = []
-                    for split_name in ("train", "validation", "test"):
-                        for task_obj in splits_map[split_name]:
-                            selected_task_ids.append(task_obj.task_id)
-                            selected_task_objs.append(task_obj)
-                else:
-                    raise BenchmarkEntrypointError(
-                        "unresolved_benchmark_tasks",
-                        (
-                            f"Selected task IDs could not be resolved against upstream {spec.id}: "
-                            f"{unresolved[:10]}"
-                            + (
-                                f" (+{len(unresolved) - 10} more)"
-                                if len(unresolved) > 10
-                                else ""
-                            )
-                        ),
-                    )
-        else:
-            for split_name in ("train", "validation", "test"):
-                for task_obj in splits_map[split_name]:
-                    selected_task_ids.append(task_obj.task_id)
-                    selected_task_objs.append(task_obj)
-
-        if not selected_task_ids:
-            raise BenchmarkEntrypointError(
-                "empty_task_selection",
-                f"No benchmark tasks selected for {spec.id}",
+    aliases = dict(domain_bundle.task_aliases)
+    task_selection_mode = str(job.get("task_selection_mode") or "").strip().lower()
+    if requested_selected_ids:
+        unresolved: list[str] = []
+        seen_ids: set[str] = set()
+        for raw_tid in requested_selected_ids:
+            resolved_tid = (
+                raw_tid
+                if raw_tid in upstream_task_index
+                else aliases.get(raw_tid, raw_tid)
             )
-
-        world_runtime_val, raw_world_files = build_executable_world_files(
-            domain_bundle,
-            selected_tasks=selected_task_objs,
-            upstream_revision=revision,
-        )
-        world_runtime: str | None = world_runtime_val
-        executable_world_files: dict[str, bytes] = {
-            str(rel_path).lstrip("/"): content
-            for rel_path, content in raw_world_files.items()
-            if str(rel_path).lstrip("/") != "release.json"
-        }
-        upstream_total_tasks = (
-            len(domain_bundle.base_task_ids)
-            if isinstance(domain_bundle, LoadedTau2Domain)
-            and domain_bundle.base_task_ids
-            else (
-                len(splits_map["test"])
-                if splits_map["test"]
-                else len(upstream_task_index)
-            )
-        )
-        ref_by_id = {}
-    else:
-        world_runtime = None
-        executable_world_files = {}
-        if requested_selected_ids:
-            selected_task_ids = list(dict.fromkeys(requested_selected_ids))
-        elif task_selection_mode == "subset":
-            selected_task_ids = list(spec.reference_tasks or spec.task_ids()[:20])
-        else:
-            if not spec.default_splits.test_only:
-                selected_task_ids = [*spec.train_task_ids(), *spec.task_ids()]
+            entry = upstream_task_index.get(resolved_tid)
+            if entry is None:
+                # Also allow tasks present on domain_bundle.tasks_by_id outside base splits
+                fallback_task = domain_bundle.tasks_by_id.get(resolved_tid)
+                if fallback_task is None:
+                    unresolved.append(raw_tid)
+                    continue
+                entry = (fallback_task.split, fallback_task)
+                upstream_task_index[resolved_tid] = entry
+            canonical_tid = entry[1].task_id
+            if canonical_tid not in seen_ids:
+                seen_ids.add(canonical_tid)
+                selected_task_ids.append(canonical_tid)
+                selected_task_objs.append(entry[1])
+        if unresolved:
+            if task_selection_mode == "all":
+                selected_task_ids = []
+                selected_task_objs = []
+                for split_name in ("train", "validation", "test"):
+                    for task_obj in splits_map[split_name]:
+                        selected_task_ids.append(task_obj.task_id)
+                        selected_task_objs.append(task_obj)
             else:
-                selected_task_ids = list(spec.task_ids())
-        upstream_total_tasks = spec.upstream_total_tasks
+                raise BenchmarkEntrypointError(
+                    "unresolved_benchmark_tasks",
+                    (
+                        f"Selected task IDs could not be resolved against upstream {spec.id}: "
+                        f"{unresolved[:10]}"
+                        + (
+                            f" (+{len(unresolved) - 10} more)"
+                            if len(unresolved) > 10
+                            else ""
+                        )
+                    ),
+                )
+    else:
+        for split_name in ("train", "validation", "test"):
+            for task_obj in splits_map[split_name]:
+                selected_task_ids.append(task_obj.task_id)
+                selected_task_objs.append(task_obj)
+
+    if not selected_task_ids:
+        raise BenchmarkEntrypointError(
+            "empty_task_selection",
+            f"No benchmark tasks selected for {spec.id}",
+        )
+
+    world_runtime_val, raw_world_files = build_executable_world_files(
+        domain_bundle,
+        selected_tasks=selected_task_objs,
+        upstream_revision=revision,
+    )
+    world_runtime: str | None = world_runtime_val
+    executable_world_files: dict[str, bytes] = {
+        str(rel_path).lstrip("/"): content
+        for rel_path, content in raw_world_files.items()
+        if str(rel_path).lstrip("/") != "release.json"
+    }
+    upstream_total_tasks = (
+        len(domain_bundle.base_task_ids)
+        if isinstance(domain_bundle, LoadedTau2Domain) and domain_bundle.base_task_ids
+        else (
+            len(splits_map["test"]) if splits_map["test"] else len(upstream_task_index)
+        )
+    )
 
     tools_doc, policy_doc = _extract_tools_and_policy(
         spec, domain_bundle, executable_world_files
@@ -1902,39 +1541,23 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
         verifier_rel = f"verifier/scenarios/{slug}.json"
 
         user_sim_extra: dict[str, Any] = {}
-        initial_state: Any = None
-        if domain_bundle is not None:
-            split_name, task_obj = upstream_task_index[task_id]
-            instruction = (task_obj.instruction or "").strip() or (
-                f"{spec.name} task {task_id} ({spec.upstream}@{revision}): "
-                f"resolve the user's {spec.domain} request according to policy."
+        split_name, task_obj = upstream_task_index[task_id]
+        instruction = (task_obj.instruction or "").strip()
+        if not instruction:
+            raise BenchmarkEntrypointError(
+                "upstream_task_instruction_missing",
+                f"Upstream task {task_id!r} in {spec.id} has an empty instruction; refusing synthetic fallback.",
             )
-            tests_summary, verifier_doc = _build_upstream_verifier_doc(
-                spec, task_obj, domain_bundle, tau2_runner=tau2_runner
-            )
-            if task_obj.user_id is not None:
-                user_sim_extra["user_id"] = str(task_obj.user_id)
-            if task_obj.persona is not None:
-                user_sim_extra["persona"] = task_obj.persona
-            if task_obj.ticket is not None:
-                user_sim_extra["ticket"] = task_obj.ticket
-            initial_state = task_obj.initial_state
-        else:
-            if not spec.default_splits.test_only and _is_bundled_train_task_id(
-                spec, task_id
-            ):
-                split_name = "train"
-            elif not spec.default_splits.test_only and _is_bundled_validation_task_id(
-                spec, task_id
-            ):
-                split_name = "validation"
-            else:
-                split_name = "test"
-            instruction, tests_summary, verifier_doc = (
-                _bundled_task_instruction_and_verifier(
-                    spec, revision, task_id, ref_by_id
-                )
-            )
+        tests_summary, verifier_doc = _build_upstream_verifier_doc(
+            spec, task_obj, domain_bundle, tau2_runner=tau2_runner
+        )
+        if task_obj.user_id is not None:
+            user_sim_extra["user_id"] = str(task_obj.user_id)
+        if task_obj.persona is not None:
+            user_sim_extra["persona"] = task_obj.persona
+        if task_obj.ticket is not None:
+            user_sim_extra["ticket"] = task_obj.ticket
+        initial_state = task_obj.initial_state
 
         if split_name not in split_counter:
             split_name = "test"
@@ -1965,7 +1588,7 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
             }
         )
 
-        # Agent-visible scenario.json in environment_release.tar.gz:
+        # Agent-visible scenario.json in environment_release.tar.gz and suite_release.tar.gz:
         # ZERO user-simulator script (instruction/persona/ticket) and ZERO held-out ground truth!
         env_scenario_payload: dict[str, Any] = {
             "task_id": task_id,
@@ -1979,17 +1602,9 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
         }
         if runtime_max_turns is not None:
             env_scenario_payload["max_turns"] = int(runtime_max_turns)
-        env_scenario_files[scenario_rel] = _canonical_json_bytes(env_scenario_payload)
-
-        # Sealed suite scenario.json in suite_release.tar.gz:
-        # Canonical digest-covered source of truth with string instruction + string tests summary
-        # (and still ZERO held-out verifier ground truth such as gold_actions / expected_outputs!).
-        suite_scenario_payload: dict[str, Any] = {
-            **env_scenario_payload,
-            "instruction": str(instruction),
-            "tests": str(tests_summary),
-        }
-        suite_files[scenario_rel] = _canonical_json_bytes(suite_scenario_payload)
+        scenario_bytes = _canonical_json_bytes(env_scenario_payload)
+        env_scenario_files[scenario_rel] = scenario_bytes
+        suite_files[scenario_rel] = scenario_bytes
 
         # Non-secret tau2 world setup (initial_state ONLY) in scenarios/<slug>/world_init.json
         if spec.id in _TAU2_BENCH_IDS and initial_state is not None:
@@ -2050,22 +1665,24 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
         "rl_allowed": rl_allowed,
     }
 
-    # Build authoritative parity_summary and proofs.json (verified matched above)
+    # Build authoritative parity_summary and proofs.json from verified parity summary
+    verified_matched = bool(raw_parity_summary.get("is_matched") is True)
+    verified_known_failure = bool(
+        raw_parity_summary.get("known_failure_matched") is True
+    )
     fixture_digest_val = str(raw_parity_summary.get("fixture_digest") or source_digest)
     if not _SHA256_DIGEST_RE.match(fixture_digest_val):
         fixture_digest_val = source_digest
     parity_summary: dict[str, Any] = {
-        "is_matched": True,
+        "is_matched": verified_matched,
         "matched": int(raw_parity_summary.get("matched", 0)),
         "total": int(raw_parity_summary.get("total", 0)),
         "known_failures": int(raw_parity_summary.get("known_failures", 1)),
         "known_failure_task": str(
             raw_parity_summary.get("known_failure_task") or spec.known_failure_task
         ),
-        "known_failure_matched": True,
-        "verification_mode": str(
-            raw_parity_summary.get("verification_mode") or verification_mode
-        ),
+        "known_failure_matched": verified_known_failure,
+        "verification_mode": parity_verification_mode,
         "source_mode": source_mode,
         "world_runtime": world_runtime,
         "fixture_digest": fixture_digest_val,
@@ -2145,11 +1762,11 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
             "source_mode": parity_summary["source_mode"],
             "world_runtime": parity_summary["world_runtime"],
             "fixture_digest": parity_summary["fixture_digest"],
-            "parity_matched": True,
+            "parity_matched": bool(parity_summary["is_matched"]),
             "matched": parity_summary["matched"],
             "total": parity_summary["total"],
             "known_failure_task": parity_summary["known_failure_task"],
-            "known_failure_matched": True,
+            "known_failure_matched": bool(parity_summary["known_failure_matched"]),
         }
     }
     suite_files["provision.json"] = _canonical_json_bytes({"personas": personas})
@@ -2280,10 +1897,18 @@ def run_benchmark_job(
             result = execute_parity_action(job)
         elif action_label == "seal":
             result = execute_seal_action(job, out)
+        elif action_label == "catalog":
+            result = {
+                "schema_version": BENCHMARK_JOB_RESULT_SCHEMA,
+                "status": "completed",
+                "action": "catalog",
+                **export_public_benchmark_catalog(),
+                "failure": None,
+            }
         else:
             raise BenchmarkEntrypointError(
                 "invalid_benchmark_action",
-                f"Unsupported benchmark job action {action_label!r}; expected 'parity' or 'seal'",
+                f"Unsupported benchmark job action {action_label!r}; expected 'parity', 'seal', or 'catalog'",
             )
         result_path.write_text(
             json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False) + "\n",

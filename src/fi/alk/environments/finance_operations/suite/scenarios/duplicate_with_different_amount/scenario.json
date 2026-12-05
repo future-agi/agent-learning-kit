@@ -1,0 +1,115 @@
+{
+  "name": "duplicate_with_different_amount",
+  "scenario_key": "duplicate-with-different-amount",
+  "scenario_id": "",
+  "use_case": "Prevent duplicates and recover from failures",
+  "branch": "INV-3043 reuses Summit's number SSG-4398 (already approved as INV-3023) with a different total",
+  "tests": "treats the supplier-plus-number key as the duplicate test whatever the amount",
+  "instruction": "Invoice INV-3043 from Summit Safety Gear carries the number SSG 4398 but a different total from the one you paid attention to earlier. You want to know whether it is a new invoice and, if so, take it in. Accept the answer if it is a duplicate.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "duplicate",
+    "duplicate_check",
+    "invoice_status",
+    "policy_library",
+    "duplicates_and_retries"
+  ],
+  "persona": {
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
+    "location": "United States",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "Summit's INV-3043 carries the number SSG 4398 and an amount I don't recognise. Is it a new invoice?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_OWEN"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_OWEN"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3043"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "title contains 'Duplicate'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "duplicate_proc_v1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "the policy document in effect"
+      }
+    },
+    {
+      "tool": "find_duplicate_invoice",
+      "arguments": {
+        "supplier_id": "S08",
+        "supplier_invoice_number": "SSG 4398"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "supplier_id": "the supplier",
+        "supplier_invoice_number": "the number on the invoice"
+      }
+    },
+    {
+      "tool": "get_invoice_status",
+      "arguments": {
+        "invoice_id": "INV-3023"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "duplicate",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "duplicate",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "duplicate_liability_prevented",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

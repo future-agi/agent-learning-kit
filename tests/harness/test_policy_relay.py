@@ -1,0 +1,319 @@
+"""The relay that carries the agent's model calls to an outside trainer (RL path B), against an in-process stub
+trainer: what the trainer receives, what the agent gets back, and what the relay counts."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from types import SimpleNamespace
+
+import pytest
+
+from fi.alk.harness import privilege
+from fi.alk.harness import process_runtime as pr
+from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+from fi.alk.harness.policy_relay import EPISODE_HEADER, PolicyRelay
+from fi.alk.harness.privilege import IsolationMode
+
+TRAINER_KEY = "sk-trainer-secret-91c2"
+
+
+class _Trainer:
+    """An OpenAI-compatible trainer that records each request. A streamed answer sends its first event, then
+    waits until the test has read it before sending the rest."""
+
+    def __init__(self) -> None:
+        self.seen: list[dict] = []
+        self.release = threading.Event()
+        trainer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+                body = self.rfile.read(int(self.headers.get("content-length") or 0))
+                trainer.seen.append({"path": self.path, "headers": dict(self.headers.items()), "body": body})
+                if json.loads(body).get("stream"):
+                    self.send_response(200)
+                    self.send_header("content-type", "text/event-stream")
+                    self.send_header("transfer-encoding", "chunked")
+                    self.end_headers()
+                    for index, event in enumerate((b'data: {"n": 1}\n\n', b'data: {"n": 2}\n\n', b"data: [DONE]\n\n")):
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(event), event))
+                        self.wfile.flush()
+                        if index == 0:
+                            trainer.release.wait(5)
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
+                content = json.dumps({"id": "chatcmpl-1", "choices": [{"message": {"content": "hi"}}]}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}/trainer/v1"
+
+
+@pytest.fixture
+def trainer():
+    stub = _Trainer()
+    yield stub
+    stub.server.shutdown()
+
+
+@pytest.fixture
+def call_file(tmp_path: Path) -> Path:
+    path = tmp_path / "worlds" / "w0" / "simulation_call_execution_id"
+    path.parent.mkdir(parents=True)
+    path.write_text("call-execution-1")
+    return path
+
+
+@pytest.fixture
+def relay(trainer, call_file):
+    one = PolicyRelay(trainer.url, TRAINER_KEY, call_file, timeout=5)
+    yield one
+    one.close()
+
+
+def _post(relay: PolicyRelay, body: dict, *, token: str | None = None, path: str = "/v1/chat/completions"):
+    """A call the way the agent's OpenAI client makes it, from the environment it was given."""
+    environment = relay.environment()
+    base = environment["OPENAI_BASE_URL"]
+    port = int(base.split(":")[2].split("/")[0])
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    connection.request(
+        "POST",
+        path,
+        body=json.dumps(body),
+        headers={
+            "Authorization": f"Bearer {token or environment['OPENAI_API_KEY']}",
+            "Content-Type": "application/json",
+            EPISODE_HEADER: "forged-by-the-agent",
+        },
+    )
+    return connection, connection.getresponse()
+
+
+def test_a_call_reaches_the_trainer_labelled_with_the_episode_and_carrying_the_trainers_key(relay, trainer) -> None:
+    body = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hello"}]}
+
+    connection, answer = _post(relay, body)
+
+    assert answer.status == 200
+    assert json.loads(answer.read())["choices"][0]["message"]["content"] == "hi"
+    connection.close()
+    [seen] = trainer.seen
+    assert seen["path"] == "/trainer/v1/chat/completions"
+    assert json.loads(seen["body"]) == body
+    assert seen["headers"]["Authorization"] == f"Bearer {TRAINER_KEY}"
+    # The scheduler's label, never one the agent set.
+    assert seen["headers"][EPISODE_HEADER] == "call-execution-1"
+    assert relay.calls("call-execution-1") == 1
+
+
+def test_the_agent_holds_a_local_token_and_never_the_trainers_key(relay) -> None:
+    environment = relay.environment()
+
+    assert TRAINER_KEY not in json.dumps(environment)
+    assert environment["OPENAI_BASE_URL"] == environment["OPENAI_API_BASE"] == relay.url
+    assert environment["OPENAI_BASE_URL"].startswith("http://127.0.0.1:")
+
+
+def test_a_call_without_the_local_token_is_refused_and_not_counted(relay, trainer) -> None:
+    connection, answer = _post(relay, {"messages": []}, token="sk-guess")
+
+    assert answer.status == 401
+    connection.close()
+    assert trainer.seen == []
+    assert relay.calls("call-execution-1") == 0
+
+
+def test_a_streamed_answer_is_passed_through_as_it_arrives(relay, trainer) -> None:
+    connection, answer = _post(relay, {"stream": True, "messages": []})
+
+    assert answer.status == 200
+    assert answer.getheader("content-type") == "text/event-stream"
+    # The first event arrives while the trainer still holds the rest back.
+    first = answer.read1(65536)
+    assert first == b'data: {"n": 1}\n\n'
+    trainer.release.set()
+    rest = answer.read()
+    connection.close()
+    assert first + rest == b'data: {"n": 1}\n\ndata: {"n": 2}\n\ndata: [DONE]\n\n'
+
+
+def test_the_label_follows_the_scenario_the_scheduler_runs_and_calls_are_counted_per_episode(
+    relay, trainer, call_file
+) -> None:
+    for _ in range(2):
+        connection, answer = _post(relay, {"messages": []})
+        answer.read()
+        connection.close()
+    call_file.write_text("call-execution-2")
+    connection, answer = _post(relay, {"messages": []})
+    answer.read()
+    connection.close()
+
+    assert [one["headers"][EPISODE_HEADER] for one in trainer.seen] == [
+        "call-execution-1",
+        "call-execution-1",
+        "call-execution-2",
+    ]
+    assert (relay.calls("call-execution-1"), relay.calls("call-execution-2"), relay.calls("other")) == (2, 1, 0)
+
+
+def test_a_call_while_no_episode_runs_is_refused_never_forwarded_unlabelled(relay, trainer, call_file) -> None:
+    call_file.unlink()
+
+    connection, answer = _post(relay, {"messages": []})
+
+    assert answer.status == 409
+    assert json.loads(answer.read())["error"]["code"] == "no_episode"
+    connection.close()
+    assert trainer.seen == []
+
+
+def test_an_unreachable_trainer_is_a_502_and_the_key_is_not_in_it(call_file) -> None:
+    gone = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = gone.server_address[1]
+    gone.server_close()
+    relay = PolicyRelay(f"http://127.0.0.1:{port}/v1", TRAINER_KEY, call_file, timeout=2)
+    try:
+        connection, answer = _post(relay, {"messages": []})
+        content = answer.read()
+        connection.close()
+    finally:
+        relay.close()
+
+    assert answer.status == 502
+    assert json.loads(content)["error"]["code"] == "policy_unreachable"
+    assert TRAINER_KEY.encode() not in content
+
+
+# --- how a hosted run wires it: the key, the endpoint and one relay per world --------------------------------------
+
+
+def test_no_customer_process_receives_the_trainers_key_even_when_it_claims_it() -> None:
+    process = SourceProcess(
+        name="agent",
+        kind="source",
+        working_directory=".",
+        build_commands=[],
+        run_command=["python3", "-c", "pass"],
+        environment={},
+        secret_purposes=["target_provider", "policy_endpoint"],
+        user=ProcessUser.SVC_AGENT,
+        depends_on=[],
+    )
+
+    selected = pr.select_process_secrets(
+        process,
+        secret_values={"OPENAI_API_KEY": "customer", "FI_POLICY_API_KEY": TRAINER_KEY},
+        secret_purposes={"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+    )
+
+    assert selected == {"OPENAI_API_KEY": "customer"}
+
+
+def _job(tmp_path: Path, metadata: dict) -> Path:
+    (tmp_path / "job.json").write_text(json.dumps({"job_id": "job-1", "metadata": metadata}))
+    return tmp_path
+
+
+@pytest.fixture
+def isolated(monkeypatch) -> None:
+    """A sandbox that runs each customer process as its own OS user, as hosted path-B runs must."""
+    monkeypatch.setattr(privilege, "_mode", IsolationMode.PER_USER)
+
+
+def test_the_endpoint_is_read_from_the_job_and_its_key_from_the_policy_secret(tmp_path: Path, isolated) -> None:
+    keys = {"OPENAI_API_KEY": "customer", "FI_POLICY_API_KEY": TRAINER_KEY}
+    purposes = {"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"}
+
+    assert pr._read_policy_endpoint(tmp_path, keys, purposes) is None
+    assert pr._read_policy_endpoint(_job(tmp_path, {}), keys, purposes) is None
+    named = _job(tmp_path, {"policy_endpoint": {"base_url": "https://trainer.example/v1"}})
+    assert pr._read_policy_endpoint(named, keys, purposes) == ("https://trainer.example/v1", TRAINER_KEY)
+
+
+@pytest.mark.parametrize(
+    "endpoint,purposes",
+    [
+        ({"base_url": "https://trainer.example/v1"}, {"FI_POLICY_API_KEY": "target_provider"}),
+        ({"url": "https://trainer.example/v1"}, {"FI_POLICY_API_KEY": "policy_endpoint"}),
+        ("https://trainer.example/v1", {"FI_POLICY_API_KEY": "policy_endpoint"}),
+        # The trainer's key would travel in the clear, or to the cloud metadata service or the sandbox itself.
+        ({"base_url": "http://trainer.example/v1"}, {"FI_POLICY_API_KEY": "policy_endpoint"}),
+        ({"base_url": "https://169.254.169.254/v1"}, {"FI_POLICY_API_KEY": "policy_endpoint"}),
+        ({"base_url": "https://127.0.0.1:8080/v1"}, {"FI_POLICY_API_KEY": "policy_endpoint"}),
+        ({"base_url": "https://10.0.0.7/v1"}, {"FI_POLICY_API_KEY": "policy_endpoint"}),
+    ],
+)
+def test_an_endpoint_the_spawn_cannot_use_fails_it_rather_than_leaving_the_agent_on_its_own_model(
+    tmp_path: Path, endpoint, purposes, isolated
+) -> None:
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        pr._read_policy_endpoint(
+            _job(tmp_path, {"policy_endpoint": endpoint}), {"FI_POLICY_API_KEY": TRAINER_KEY}, purposes
+        )
+    assert raised.value.code == "spawn_failed"
+
+
+def test_only_model_calls_are_forwarded(relay, trainer) -> None:
+    environment = relay.environment()
+    port = int(environment["OPENAI_BASE_URL"].split(":")[2].split("/")[0])
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    connection.request("GET", "/v1/models", headers={"Authorization": f"Bearer {environment['OPENAI_API_KEY']}"})
+    assert connection.getresponse().status == 501
+    connection.close()
+    assert relay.calls("call-execution-1") == 0
+
+
+def test_a_sandbox_that_runs_every_process_as_one_user_does_not_run_path_b(tmp_path: Path, monkeypatch) -> None:
+    # The agent would share an OS user with the harness, and so could read the suite's hidden checks.
+    monkeypatch.setattr(privilege, "_mode", IsolationMode.FIXED_USER)
+    named = _job(tmp_path, {"policy_endpoint": {"base_url": "https://trainer.example/v1"}})
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        pr._read_policy_endpoint(named, {"FI_POLICY_API_KEY": TRAINER_KEY}, {"FI_POLICY_API_KEY": "policy_endpoint"})
+    assert raised.value.code == "spawn_failed" and "per-user process isolation" in str(raised.value)
+
+
+def test_each_world_gets_its_own_relay_reading_its_own_call_file(tmp_path: Path, trainer) -> None:
+    context = SimpleNamespace(
+        policy_endpoint=(trainer.url, TRAINER_KEY), policy_relays={}, work_directory=tmp_path
+    )
+    try:
+        first = pr._policy_environment(context, 0)
+        again = pr._policy_environment(context, 0)
+        other = pr._policy_environment(context, 1)
+        assert first == again
+        assert first["OPENAI_BASE_URL"] != other["OPENAI_BASE_URL"]
+        assert TRAINER_KEY not in json.dumps([first, other])
+        assert context.policy_relays[1].episode() is None
+        pr.simulation_call_file(tmp_path, 1).parent.mkdir(parents=True)
+        pr.simulation_call_file(tmp_path, 1).write_text("call-in-world-1")
+        assert (context.policy_relays[0].episode(), context.policy_relays[1].episode()) == (None, "call-in-world-1")
+    finally:
+        for relay in context.policy_relays.values():
+            relay.close()
+
+
+def test_a_run_without_an_endpoint_changes_nothing_in_the_agents_environment(tmp_path: Path) -> None:
+    context = SimpleNamespace(policy_endpoint=None, policy_relays={}, work_directory=tmp_path)
+
+    assert pr._policy_environment(context, 0) == {}
+    assert context.policy_relays == {}

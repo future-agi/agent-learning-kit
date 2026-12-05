@@ -74,13 +74,16 @@ class CertificationRuntime(BaseModel):
     # `per_user`). Recorded only when known.
     process_isolation: str | None = None
     door_user: str | None = None
+    # The check ran one world at a time (asked for, or enforced by a fixed port), so concurrent world isolation was
+    # not applicable. Readers use this, not the limitation sentence that says the same in words.
+    one_world_at_a_time: bool = False
 
     @model_serializer(mode="wrap")
     def _without_unrecorded_versions(self, handler: Any) -> Any:
         # A certificate made before these were recorded keeps its fingerprint and format.
         data = handler(self)
         if isinstance(data, dict):
-            for name in ("harness_version", "frameworks", "process_isolation", "door_user"):
+            for name in ("harness_version", "frameworks", "process_isolation", "door_user", "one_world_at_a_time"):
                 if not getattr(self, name):
                     data.pop(name, None)
         return data
@@ -141,6 +144,7 @@ class RuntimeValidationEvidence(BaseModel):
     # in evidence written before they were recorded.
     process_isolation: str | None = None
     door_user: str | None = None
+    one_world_at_a_time: bool = False
 
 
 class HarnessCertification(BaseModel):

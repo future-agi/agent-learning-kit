@@ -290,6 +290,12 @@ class TauWorldToolServer:
         class _AgentDoorHandler(_BaseJsonHandler):
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/mcp":
+                    self.send_response(405)
+                    self.send_header("Allow", "POST")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if parsed.path == "/health":
                     self._send_json(
                         200,
@@ -306,6 +312,16 @@ class TauWorldToolServer:
                     with lock:
                         tools = facade.list_tools()
                     self._send_json(200, {"tools": tools})
+                    return
+                self._send_json(404, {"error": f"unknown agent path {parsed.path}"})
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/mcp":
+                    self.send_response(405)
+                    self.send_header("Allow", "POST")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
                     return
                 self._send_json(404, {"error": f"unknown agent path {parsed.path}"})
 
@@ -387,6 +403,13 @@ class TauWorldToolServer:
                 if parsed.path == "/mcp":
                     req_id = body.get("id")
                     method = body.get("method")
+                    if "id" not in body or (
+                        isinstance(method, str) and method.startswith("notifications/")
+                    ):
+                        self.send_response(202)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     raw_params = body.get("params")
                     if raw_params is not None and not isinstance(raw_params, Mapping):
                         self._send_json(
@@ -403,13 +426,16 @@ class TauWorldToolServer:
                         return
                     params = raw_params or {}
                     if method == "initialize":
+                        protocol_version = str(
+                            params.get("protocolVersion") or "2024-11-05"
+                        )
                         self._send_json(
                             200,
                             {
                                 "jsonrpc": "2.0",
                                 "id": req_id,
                                 "result": {
-                                    "protocolVersion": "2024-11-05",
+                                    "protocolVersion": protocol_version,
                                     "capabilities": {"tools": {}},
                                     "serverInfo": {
                                         "name": f"fi-alk-{facade.world_runtime}",
@@ -425,11 +451,18 @@ class TauWorldToolServer:
                         mcp_tools = []
                         for t in raw_tools:
                             fn = t.get("function") or {}
+                            raw_schema = fn.get("parameters")
+                            input_schema = (
+                                dict(raw_schema)
+                                if isinstance(raw_schema, Mapping) and raw_schema
+                                else {"type": "object", "properties": {}}
+                            )
+                            input_schema.setdefault("type", "object")
                             mcp_tools.append(
                                 {
                                     "name": fn.get("name", ""),
                                     "description": fn.get("description", ""),
-                                    "inputSchema": fn.get("parameters", {}),
+                                    "inputSchema": input_schema,
                                 }
                             )
                         self._send_json(

@@ -124,7 +124,7 @@ def test_catalog_contains_four_authentic_public_benchmarks_and_canonical_fields(
     assert retail_dict["known_failure_task"] == "retail-17"
     assert retail_dict["determinism"] == "deterministic"
     assert retail_dict["llm_judged_checks"] == []
-    assert len(retail_dict["available_revisions"]) == 3
+    assert len(retail_dict["available_revisions"]) == 2
     assert len(retail_dict["subset_presets"]) == 1
 
     airline = specs["tau-bench-airline"]
@@ -156,8 +156,9 @@ def test_catalog_contains_four_authentic_public_benchmarks_and_canonical_fields(
     assert terminal.name == "Terminal-Bench"
     assert terminal.upstream == "github.com/laude-institute/terminal-bench"
     assert terminal.license == "Apache-2.0"
-    assert terminal.default_revision == "v0.2.1"
-    assert terminal.latest_revision == "v0.3.0"
+    assert terminal.default_revision == "d28711d"
+    assert terminal.latest_revision == "d28711d"
+    assert terminal.access_status == "needs_access"
     assert terminal.grader_kind == "terminal_bench_container_tests"
     assert terminal.metric_name == "pass@1"
     assert terminal.default_repeats == 1
@@ -166,37 +167,46 @@ def test_catalog_contains_four_authentic_public_benchmarks_and_canonical_fields(
     assert terminal.default_runtime_config["timeout_seconds"] == 180
     assert terminal.upstream_runtime_config["timeout_seconds"] == 360
     assert terminal.known_failure_task == "build-tcc"
+    assert tau2.access_status == "needs_access"
 
-    # Verify synced canonical release_prefix and released_at across all 4 benchmarks
+    # Verify synced canonical release_prefix, real commit dates, and pinned archives across all 4 benchmarks
     assert [
         (r.revision, r.release_prefix, r.released_at)
         for r in retail.available_revisions
     ] == [
-        ("59a200c", "tau-59a200c-retail", "2025-08-17"),
-        ("14bf0ef", "tau-1.0-retail", "2025-02-10"),
-        ("29c4a1d", "tau-1.1-retail", "2025-06-18"),
+        ("59a200c", "tau-59a200c-retail", "2026-03-18"),
+        ("14bf0ef", "tau-1.0-retail", "2025-01-22"),
     ]
+    assert all(
+        r.pinned_archive_url and r.pinned_archive_sha256
+        for r in retail.available_revisions
+    )
     assert [
         (r.revision, r.release_prefix, r.released_at)
         for r in airline.available_revisions
     ] == [
-        ("59a200c", "tau-59a200c-airline", "2025-08-17"),
-        ("14bf0ef", "tau-1.0-airline", "2025-02-10"),
-        ("29c4a1d", "tau-1.1-airline", "2025-06-18"),
+        ("59a200c", "tau-59a200c-airline", "2026-03-18"),
+        ("14bf0ef", "tau-1.0-airline", "2025-01-22"),
     ]
+    assert all(
+        r.pinned_archive_url and r.pinned_archive_sha256
+        for r in airline.available_revisions
+    )
     assert [
         (r.revision, r.release_prefix, r.released_at) for r in tau2.available_revisions
     ] == [
-        ("c339866", "tau2-c339866", "2025-08-17"),
-        ("v0.2.0", "tau2-v0-2-0", "2025-06-01"),
-        ("v0.2.1", "tau2-v0-2-1", "2025-09-15"),
+        ("c339866", "tau2-c339866", "2026-08-14"),
+        ("v0.2.0", "tau2-v0-2-0", "2025-10-06"),
     ]
+    assert all(
+        r.pinned_archive_url and r.pinned_archive_sha256
+        for r in tau2.available_revisions
+    )
     assert [
         (r.revision, r.release_prefix, r.released_at)
         for r in terminal.available_revisions
     ] == [
-        ("v0.2.1", "tbench-v0-2-1", "2025-05-15"),
-        ("v0.3.0", "tbench-v0-3-0", "2025-10-01"),
+        ("d28711d", "tbench-d28711d", "2026-07-11"),
     ]
 
 
@@ -569,62 +579,27 @@ def test_task_selection_all_vs_subset_and_validation() -> None:
 
 def test_revision_keyed_fixtures_have_distinct_real_sha256_digests() -> None:
     retail = get_public_benchmark("tau-bench-retail")
-    trajs_old, digest_old = load_reference_trajectories(retail, "14bf0ef")
-    trajs_new, digest_new = load_reference_trajectories(retail, "29c4a1d")
-    assert len(trajs_old) == 20
-    assert len(trajs_new) == 20
-    assert _SHA256_RE.match(digest_old)
-    assert _SHA256_RE.match(digest_new)
-    assert digest_old != digest_new
+    airline = get_public_benchmark("tau-bench-airline")
+    trajs_retail, digest_retail = load_reference_trajectories(retail, "14bf0ef")
+    trajs_airline, digest_airline = load_reference_trajectories(airline, "14bf0ef")
+    assert len(trajs_retail) == 20
+    assert len(trajs_airline) == 20
+    assert _SHA256_RE.match(digest_retail)
+    assert _SHA256_RE.match(digest_airline)
+    assert digest_retail != digest_airline
+    # No silent revision fallback from 59a200c -> 14bf0ef
+    with pytest.raises(BenchError, match="no pinned reference trajectory fixture"):
+        load_reference_trajectories(retail, "59a200c")
 
 
-def test_terminal_bench_parity_mismatch_fix_and_reverify() -> None:
-    report = verify_benchmark_parity("terminal-bench")
-    assert report.total == 20
-    assert report.matched == 19
-    assert report.is_matched is False
-    assert report.known_failures == 1
-    assert report.known_failure_matched is True
-    assert report.verification_mode == VERIFICATION_MODE_PINNED_REPLAY
-    assert _SHA256_RE.match(report.fixture_digest)
-
-    build_tcc = next(r for r in report.rows if r.task == "build-tcc")
-    assert build_tcc.known_failure is True
-    assert build_tcc.upstream == "fail"
-    assert build_tcc.hosted == "fail"
-    assert build_tcc.match is True
-
-    assert report.mismatch is not None
-    assert report.mismatch.task == "sqlite-recover"
-    assert report.mismatch.fix_action == "raise_limit_to_match"
-    assert report.mismatch.fix_label == "Raise limit to match"
-    assert report.mismatch.config_key == "timeout_seconds"
-    assert report.mismatch.current_value == 180
-    assert report.mismatch.upstream_value == 360
-
-    with pytest.raises(BenchError, match="unsupported parity fix action"):
-        apply_parity_fix(
-            "terminal-bench",
-            {"timeout_seconds": 180},
-            report.mismatch,
-            action="ignore_mismatch",
-        )
-
-    fixed_cfg = apply_parity_fix(
-        "terminal-bench",
-        {"timeout_seconds": 180},
-        report.mismatch,
-        action="raise_limit_to_match",
-    )
-    assert fixed_cfg["timeout_seconds"] == 360
-
-    reverified = verify_benchmark_parity("terminal-bench", runtime_config=fixed_cfg)
-    assert reverified.total == 20
-    assert reverified.matched == 20
-    assert reverified.is_matched is True
-    assert reverified.known_failures == 1
-    assert reverified.known_failure_matched is True
-    assert reverified.mismatch is None
+def test_terminal_bench_and_tau2_bench_are_gated_until_phase_b() -> None:
+    for gated_id in ("terminal-bench", "tau2-bench"):
+        spec = get_public_benchmark(gated_id)
+        assert spec.access_status == "needs_access"
+        with pytest.raises(BenchError, match="requires repository access"):
+            verify_benchmark_parity(gated_id)
+        with pytest.raises(BenchError, match="requires repository access"):
+            select_benchmark_tasks(gated_id)
 
 
 def test_parity_fails_on_bidirectional_runtime_config_drift_and_bad_types() -> None:
@@ -637,11 +612,17 @@ def test_parity_fails_on_bidirectional_runtime_config_drift_and_bad_types() -> N
         {"timeout_seconds": "fast"},
     ):
         with pytest.raises(BenchError, match="runtime_config"):
-            verify_benchmark_parity("tau-bench-retail", runtime_config=bad_cfg)
+            verify_benchmark_parity(
+                "tau-bench-retail",
+                upstream_revision="14bf0ef",
+                runtime_config=bad_cfg,
+            )
 
     # 2. Over-limit max_turns (1000 vs upstream 30) MUST fail parity
     over_turns = verify_benchmark_parity(
-        "tau-bench-retail", runtime_config={"max_turns": 1000}
+        "tau-bench-retail",
+        upstream_revision="14bf0ef",
+        runtime_config={"max_turns": 1000},
     )
     assert over_turns.matched == 20
     assert over_turns.is_matched is False
@@ -653,6 +634,7 @@ def test_parity_fails_on_bidirectional_runtime_config_drift_and_bad_types() -> N
     with pytest.raises(BenchError, match="parity not matched"):
         seal_public_benchmark_release(
             "tau-bench-retail",
+            upstream_revision="14bf0ef",
             parity_report=over_turns,
             runtime_config={"max_turns": 1000},
         )
@@ -664,22 +646,18 @@ def test_parity_fails_on_bidirectional_runtime_config_drift_and_bad_types() -> N
         action="match_upstream_config",
     )
     assert fixed["max_turns"] == 30
-    assert verify_benchmark_parity("tau-bench-retail", runtime_config=fixed).is_matched
-
-    # 3. Over-limit timeout_seconds (900 vs upstream 360) MUST fail parity
-    over_timeout = verify_benchmark_parity(
-        "terminal-bench", runtime_config={"timeout_seconds": 900}
-    )
-    assert over_timeout.matched == 20
-    assert over_timeout.is_matched is False
-    assert over_timeout.mismatch is not None
-    assert over_timeout.mismatch.config_key == "timeout_seconds"
-    assert over_timeout.mismatch.fix_action == "match_upstream_config"
+    assert verify_benchmark_parity(
+        "tau-bench-retail",
+        upstream_revision="14bf0ef",
+        runtime_config=fixed,
+    ).is_matched
 
 
 def test_tau_bench_retail_max_turns_mismatch_fix_and_other_benchmarks_match() -> None:
     low_turns = verify_benchmark_parity(
-        "tau-bench-retail", runtime_config={"max_turns": 20}
+        "tau-bench-retail",
+        upstream_revision="14bf0ef",
+        runtime_config={"max_turns": 20},
     )
     assert low_turns.matched == 19
     assert low_turns.total == 20
@@ -690,21 +668,28 @@ def test_tau_bench_retail_max_turns_mismatch_fix_and_other_benchmarks_match() ->
     assert low_turns.mismatch.current_value == 20
     assert low_turns.mismatch.upstream_value == 30
 
+    with pytest.raises(BenchError, match="unsupported parity fix action"):
+        apply_parity_fix(
+            "tau-bench-retail",
+            {"max_turns": 20},
+            low_turns.mismatch,
+            action="ignore_mismatch",
+        )
+
     fixed = apply_parity_fix("tau-bench-retail", {"max_turns": 20}, low_turns.mismatch)
     assert fixed["max_turns"] == 30
-    matched = verify_benchmark_parity("tau-bench-retail", runtime_config=fixed)
+    matched = verify_benchmark_parity(
+        "tau-bench-retail",
+        upstream_revision="14bf0ef",
+        runtime_config=fixed,
+    )
     assert matched.is_matched is True
     assert matched.matched == 20
 
-    airline = verify_benchmark_parity("tau-bench-airline")
+    airline = verify_benchmark_parity("tau-bench-airline", upstream_revision="14bf0ef")
     assert airline.is_matched is True
     assert airline.matched == 20
     assert airline.known_failure_matched is True
-
-    tau2 = verify_benchmark_parity("tau2-bench")
-    assert tau2.is_matched is True
-    assert tau2.matched == 20
-    assert tau2.known_failure_matched is True
 
 
 # --- 5. Fail-Closed Sealing, RL Guard & Upstream Updates -----------------------------
@@ -714,10 +699,19 @@ def test_fail_closed_sealing_rejects_unverified_partial_or_mismatched_parity() -
     with pytest.raises(BenchError, match="parity_report is required"):
         seal_public_benchmark_release("tau-bench-retail", parity_report=None)
 
-    partial = verify_benchmark_parity("terminal-bench")
+    partial = verify_benchmark_parity(
+        "tau-bench-retail",
+        upstream_revision="14bf0ef",
+        runtime_config={"max_turns": 20},
+    )
     assert partial.matched == 19
     with pytest.raises(BenchError, match="parity not matched"):
-        seal_public_benchmark_release("terminal-bench", parity_report=partial)
+        seal_public_benchmark_release(
+            "tau-bench-retail",
+            upstream_revision="14bf0ef",
+            parity_report=partial,
+            runtime_config={"max_turns": 20},
+        )
 
     no_known_failure = ParityReport(
         benchmark_id="tau-bench-retail",
@@ -745,18 +739,23 @@ def test_fail_closed_sealing_rejects_unverified_partial_or_mismatched_parity() -
         seal_public_benchmark_release(
             "tau-bench-retail",
             parity_report=retail_default_parity,
-            upstream_revision="29c4a1d",
+            upstream_revision="59a200c",
         )
 
     with pytest.raises(BenchError, match="benchmark_id"):
         seal_public_benchmark_release(
-            "tau-bench-airline", parity_report=retail_default_parity
+            "tau-bench-airline",
+            upstream_revision="14bf0ef",
+            parity_report=retail_default_parity,
         )
 
-    airline_parity = verify_benchmark_parity("tau-bench-airline")
+    airline_parity = verify_benchmark_parity(
+        "tau-bench-airline", upstream_revision="14bf0ef"
+    )
     with pytest.raises(BenchError, match="test-only upstream"):
         seal_public_benchmark_release(
             "tau-bench-airline",
+            upstream_revision="14bf0ef",
             parity_report=airline_parity,
             splits=BenchmarkSplits(train=10, test=40),
         )
@@ -765,12 +764,14 @@ def test_fail_closed_sealing_rejects_unverified_partial_or_mismatched_parity() -
 def test_locked_release_sealing_rl_guards_digest_roundtrip_and_updates(
     tmp_path: Path,
 ) -> None:
-    retail_parity = verify_benchmark_parity("tau-bench-retail")
+    retail_parity = verify_benchmark_parity(
+        "tau-bench-retail", upstream_revision="14bf0ef"
+    )
 
     # 1. Default selection contains ONLY test tasks -> MUST seal as test_only=True,
     # rl_allowed=False, and fail closed on assert_rl_training_allowed!
     retail_test_only_release = seal_public_benchmark_release(
-        "tau-bench-retail", parity_report=retail_parity
+        "tau-bench-retail", upstream_revision="14bf0ef", parity_report=retail_parity
     )
     assert retail_test_only_release.is_locked is True
     assert retail_test_only_release.source == "public_benchmark"
@@ -788,6 +789,7 @@ def test_locked_release_sealing_rl_guards_digest_roundtrip_and_updates(
     with pytest.raises(BenchError, match="do not match selected tasks"):
         seal_public_benchmark_release(
             "tau-bench-retail",
+            upstream_revision="14bf0ef",
             parity_report=retail_parity,
             splits=BenchmarkSplits(train=500, test=115),
         )
@@ -798,6 +800,7 @@ def test_locked_release_sealing_rl_guards_digest_roundtrip_and_updates(
     )
     retail_release = seal_public_benchmark_release(
         "tau-bench-retail",
+        upstream_revision="14bf0ef",
         parity_report=retail_parity,
         task_selection=retail_with_train_sel,
     )
@@ -818,6 +821,7 @@ def test_locked_release_sealing_rl_guards_digest_roundtrip_and_updates(
     )
     retail_sub_train_release = seal_public_benchmark_release(
         "tau-bench-retail",
+        upstream_revision="14bf0ef",
         parity_report=retail_parity,
         task_selection=retail_sub_train_sel,
     )
@@ -838,9 +842,11 @@ def test_locked_release_sealing_rl_guards_digest_roundtrip_and_updates(
     with pytest.raises(BenchError, match="digest mismatch"):
         LockedBenchmarkRelease.from_dict(tampered)
 
-    airline_parity = verify_benchmark_parity("tau-bench-airline")
+    airline_parity = verify_benchmark_parity(
+        "tau-bench-airline", upstream_revision="14bf0ef"
+    )
     airline_release = seal_public_benchmark_release(
-        "tau-bench-airline", parity_report=airline_parity
+        "tau-bench-airline", upstream_revision="14bf0ef", parity_report=airline_parity
     )
     assert airline_release.test_only is True
     assert airline_release.rl_allowed is False
@@ -849,16 +855,6 @@ def test_locked_release_sealing_rl_guards_digest_roundtrip_and_updates(
         match=re.escape("Test-only benchmark: scores agents, never trains them."),
     ):
         assert_rl_training_allowed(airline_release)
-
-    tau2_parity = verify_benchmark_parity("tau2-bench")
-    tau2_release = seal_public_benchmark_release(
-        "tau2-bench", parity_report=tau2_parity
-    )
-    assert tau2_release.non_deterministic_pinning is not None
-    assert tau2_release.non_deterministic_pinning["temperature"] == 0.0
-    assert tau2_release.non_deterministic_pinning["seed"] == 42
-    with pytest.raises(BenchError, match="scores agents, never trains them"):
-        assert_rl_training_allowed(tau2_release)
 
     update = check_upstream_update(
         "tau-bench-retail",
@@ -882,14 +878,19 @@ def test_locked_release_sealing_rl_guards_digest_roundtrip_and_updates(
 
 
 def test_official_benchmark_score_pass_k_pass_at_1_subset_and_isolation() -> None:
-    retail_parity = verify_benchmark_parity("tau-bench-retail")
+    retail_parity = verify_benchmark_parity(
+        "tau-bench-retail", upstream_revision="14bf0ef"
+    )
     subset = select_benchmark_tasks(
         "tau-bench-retail",
         mode="subset",
         selected_task_ids=["retail-1", "retail-2", "retail-3", "retail-4"],
     )
     retail_release = seal_public_benchmark_release(
-        "tau-bench-retail", parity_report=retail_parity, task_selection=subset
+        "tau-bench-retail",
+        upstream_revision="14bf0ef",
+        parity_report=retail_parity,
+        task_selection=subset,
     )
 
     # pass^4 across 4 tasks: 4/4 (1.0), 3/4 (0.0), 4/4 (1.0), 0/4 (0.0) -> 0.5
@@ -937,11 +938,64 @@ def test_official_benchmark_score_pass_k_pass_at_1_subset_and_isolation() -> Non
             {"retail-99": [True] * 4},
         )
 
+    # pass@1 metric & empty outcomes check on a synthetic available pass@1 spec
+    pass_at_1_spec = BenchmarkSpec(
+        id="pass-at-1-sample",
+        name="Pass@1 Sample",
+        family="terminal-bench",
+        domain="terminal",
+        modality="coding",
+        agent_type="coding_agent",
+        description="Sample pass@1 benchmark for scorer verification.",
+        upstream="github.com/laude-institute/terminal-bench",
+        upstream_url="https://github.com/laude-institute/terminal-bench",
+        license="Apache-2.0",
+        default_revision="d28711d",
+        latest_revision="d28711d",
+        available_revisions=(
+            BenchmarkRevision("d28711d", "d28711d", "sample-d28711d", "2026-07-11"),
+        ),
+        grader_kind="tau_bench_db_hash",
+        grader_label="Sample pass@1 grader",
+        metric_name="pass@1",
+        default_repeats=1,
+        upstream_total_tasks=3,
+        default_splits=BenchmarkSplits(train=0, test=3),
+        access_status="available",
+        access_label="Public",
+        access_note=None,
+        default_runtime_config={"max_turns": 30, "timeout_seconds": 120},
+        upstream_runtime_config={"max_turns": 30, "timeout_seconds": 120},
+        known_failure_task="build-tcc",
+        reference_tasks=("git-bisect-fix", "sqlite-recover", "build-tcc"),
+        reference_trajectories=(
+            ReferenceTaskTrajectory(
+                task_id="git-bisect-fix",
+                upstream_verdict="pass",
+                expected_db={"status": "fixed"},
+                final_db={"status": "fixed"},
+                turns_used=3,
+            ),
+            ReferenceTaskTrajectory(
+                task_id="build-tcc",
+                upstream_verdict="fail",
+                known_failure=True,
+                expected_db={"status": "fixed"},
+                final_db={"status": "broken"},
+                turns_used=3,
+            ),
+        ),
+    )
     term_fixed = verify_benchmark_parity(
-        "terminal-bench", runtime_config={"timeout_seconds": 360}
+        "pass-at-1-sample",
+        runtime_config={"max_turns": 30, "timeout_seconds": 120},
+        extra_benchmarks=(pass_at_1_spec,),
     )
     term_release = seal_public_benchmark_release(
-        "terminal-bench", parity_report=term_fixed
+        "pass-at-1-sample",
+        parity_report=term_fixed,
+        runtime_config={"max_turns": 30, "timeout_seconds": 120},
+        extra_benchmarks=(pass_at_1_spec,),
     )
     term_score = compute_official_benchmark_score(
         term_release,
@@ -988,19 +1042,17 @@ def test_official_benchmark_score_pass_k_pass_at_1_subset_and_isolation() -> Non
     infra_err = GraderOutcome(
         False,
         0.0,
-        "terminal_bench_container_tests",
+        "tau_bench_db_hash",
         "infra error: docker unavailable",
         details={"infra_error": True},
     )
-    term_pass = GraderOutcome(True, 1.0, "terminal_bench_container_tests", "ok")
+    term_pass = GraderOutcome(True, 1.0, "tau_bench_db_hash", "ok")
     partial_score = compute_official_benchmark_score(
         term_release,
         {
             "git-bisect-fix": [term_pass, infra_err],
             "sqlite-recover": [infra_err],
-            "build-tcc": [
-                {"grader_kind": "terminal_bench_container_tests", "errored": True}
-            ],
+            "build-tcc": [{"grader_kind": "tau_bench_db_hash", "errored": True}],
         },
     )
     assert partial_score.grading_status == "partial"
@@ -1056,15 +1108,36 @@ def test_cli_public_benchmarks_end_to_end(
     alias_listed = json.loads(capsys.readouterr().out)
     assert len(alias_listed["benchmarks"]) == 22
 
-    rc = cli_main(["public-benchmarks", "check-parity", "terminal-bench", "--json"])
+    rc = cli_main(
+        [
+            "public-benchmarks",
+            "check-parity",
+            "tau-bench-retail",
+            "--revision",
+            "14bf0ef",
+            "--max-turns",
+            "20",
+            "--json",
+        ]
+    )
     assert rc == 1
     mismatch_payload = json.loads(capsys.readouterr().out)
     assert mismatch_payload["matched"] == 19
-    assert mismatch_payload["mismatch"]["task"] == "sqlite-recover"
+    assert mismatch_payload["mismatch"]["task"] == "retail-24"
 
     assert (
         cli_main(
-            ["public-benchmarks", "check-parity", "terminal-bench", "--fix", "--json"]
+            [
+                "public-benchmarks",
+                "check-parity",
+                "tau-bench-retail",
+                "--revision",
+                "14bf0ef",
+                "--max-turns",
+                "20",
+                "--fix",
+                "--json",
+            ]
         )
         == 0
     )
@@ -1076,14 +1149,15 @@ def test_cli_public_benchmarks_end_to_end(
     assert cli_main(["public-benchmarks", "seal", "unknown-bench"]) == 1
     capsys.readouterr()
 
-    release_path = tmp_path / "tbench_subset_release.json"
+    release_path = tmp_path / "airline_subset_release.json"
     assert (
         cli_main(
             [
                 "public-benchmarks",
                 "seal",
-                "terminal-bench",
-                "--fix-parity",
+                "tau-bench-airline",
+                "--revision",
+                "14bf0ef",
                 "--mode",
                 "subset",
                 "--subset-size",
@@ -1100,14 +1174,14 @@ def test_cli_public_benchmarks_end_to_end(
     assert sealed_payload["test_only"] is True
     assert sealed_payload["rl_allowed"] is False
     assert sealed_payload["task_selection"]["subset_label"] == (
-        "Subset · 20 of 80 terminal test tasks"
+        "Subset · 20 of 50 airline test tasks"
     )
     assert release_path.exists()
 
     # Outcome object missing grader_kind MUST fail closed (never silently backfilled)
     missing_grader_outcomes = tmp_path / "missing_grader.json"
     missing_grader_outcomes.write_text(
-        json.dumps({"git-bisect-fix": [{"passed": True}]}),
+        json.dumps({"airline-1": [{"passed": True}]}),
         encoding="utf-8",
     )
     assert (
@@ -1129,15 +1203,10 @@ def test_cli_public_benchmarks_end_to_end(
     outcomes_path.write_text(
         json.dumps(
             {
-                "git-bisect-fix": [
-                    {
-                        "passed": True,
-                        "grader_kind": "terminal_bench_container_tests",
-                    }
-                ],
-                "sqlite-recover": [True],
-                "build-tcc": [False],
-                "nginx-tls-config": [True],
+                "airline-1": [{"passed": True, "grader_kind": "tau_bench_db_hash"}] * 4,
+                "airline-2": [True, True, True, True],
+                "airline-3": [False, False, False, False],
+                "airline-4": [True, True, True, True],
             }
         ),
         encoding="utf-8",
@@ -1160,7 +1229,7 @@ def test_cli_public_benchmarks_end_to_end(
     assert score_payload["passed"] == 3
     assert score_payload["total"] == 4
     assert score_payload["is_subset"] is True
-    assert score_payload["subset_label"] == "Subset · 20 of 80 terminal test tasks"
+    assert score_payload["subset_label"] == "Subset · 20 of 50 airline test tasks"
 
 
 # --- 8. Determinism Metadata & Parity-Config/Revision Drift Guards -------------------
@@ -1175,6 +1244,7 @@ def test_tau2_determinism_metadata_and_judge_prompt_digest_across_lifecycle() ->
 
     tau2_spec = get_public_benchmark("tau2-bench")
     assert tau2_spec.determinism == "pinned_nondeterministic"
+    assert tau2_spec.access_status == "needs_access"
     assert tau2_spec.deterministic_checks == (
         "database_state_hash",
         "required_tool_actions",
@@ -1199,62 +1269,31 @@ def test_tau2_determinism_metadata_and_judge_prompt_digest_across_lifecycle() ->
         assert det_spec.llm_judged_checks == ()
         assert len(det_spec.deterministic_checks) >= 1
 
-    parity = verify_benchmark_parity("tau2-bench")
-    assert parity.determinism == "pinned_nondeterministic"
-    assert parity.deterministic_checks == tau2_spec.deterministic_checks
-    assert parity.llm_judged_checks == ("natural_language_assertions",)
-    assert parity.determinism_note == tau2_spec.determinism_note
-    assert _SHA256_RE.match(parity.runtime_config_digest)
-    assert _SHA256_RE.match(parity.fixture_digest)
-
-    release = seal_public_benchmark_release(
-        "tau2-bench", parity_report=parity, repeats=2
-    )
-    assert release.determinism == "pinned_nondeterministic"
-    assert release.deterministic_checks == tau2_spec.deterministic_checks
-    assert release.llm_judged_checks == ("natural_language_assertions",)
-    assert release.determinism_note == tau2_spec.determinism_note
-    rel_pin = release.non_deterministic_pinning
-    assert rel_pin is not None
-    assert rel_pin["judge_model_id"] == "gpt-4.1-2025-04-14"
-    assert rel_pin["judge_prompt_digest"] == TAU2_NL_JUDGE_PROMPT_DIGEST
-    assert rel_pin["repeats"] == 2
-    assert release.parity_summary.runtime_config_digest == parity.runtime_config_digest
-    assert release.parity_summary.fixture_digest == parity.fixture_digest
-
-    roundtripped = LockedBenchmarkRelease.from_dict(release.to_dict())
-    assert roundtripped.determinism == "pinned_nondeterministic"
-    assert roundtripped.llm_judged_checks == ("natural_language_assertions",)
-    tampered = release.to_dict()
-    tampered["determinism"] = "deterministic"
-    with pytest.raises(BenchError, match="digest mismatch"):
-        LockedBenchmarkRelease.from_dict(tampered)
-
 
 def test_sealing_refuses_runtime_config_or_revision_drift_since_parity() -> None:
-    verified_360 = verify_benchmark_parity(
-        "terminal-bench", runtime_config={"timeout_seconds": 360}
+    verified_30 = verify_benchmark_parity(
+        "tau-bench-retail",
+        upstream_revision="14bf0ef",
+        runtime_config={"max_turns": 30},
     )
-    assert verified_360.is_matched is True
-    assert _SHA256_RE.match(verified_360.runtime_config_digest)
+    assert verified_30.is_matched is True
+    assert _SHA256_RE.match(verified_30.runtime_config_digest)
 
     with pytest.raises(
         BenchError, match="runtime_config changed since parity verification"
     ):
         seal_public_benchmark_release(
-            "terminal-bench",
-            parity_report=verified_360,
-            runtime_config={"timeout_seconds": 180},
+            "tau-bench-retail",
+            upstream_revision="14bf0ef",
+            parity_report=verified_30,
+            runtime_config={"max_turns": 20},
         )
 
-    retail_old = verify_benchmark_parity(
-        "tau-bench-retail", upstream_revision="14bf0ef"
-    )
     with pytest.raises(BenchError, match="upstream_revision"):
         seal_public_benchmark_release(
             "tau-bench-retail",
-            parity_report=retail_old,
-            upstream_revision="29c4a1d",
+            parity_report=verified_30,
+            upstream_revision="59a200c",
         )
 
     missing_digest_report = ParityReport(
@@ -1278,17 +1317,13 @@ def test_sealing_refuses_runtime_config_or_revision_drift_since_parity() -> None
             upstream_revision="14bf0ef",
         )
 
-    retail_new = verify_benchmark_parity(
-        "tau-bench-retail", upstream_revision="29c4a1d"
-    )
-    sealed_new = seal_public_benchmark_release(
+    sealed = seal_public_benchmark_release(
         "tau-bench-retail",
-        parity_report=retail_new,
-        upstream_revision="29c4a1d",
+        parity_report=verified_30,
+        upstream_revision="14bf0ef",
     )
-    assert sealed_new.upstream_revision == "29c4a1d"
-    assert sealed_new.parity_summary.runtime_config_digest == (
-        retail_new.runtime_config_digest
+    assert sealed.upstream_revision == "14bf0ef"
+    assert sealed.parity_summary.runtime_config_digest == (
+        verified_30.runtime_config_digest
     )
-    assert sealed_new.parity_summary.fixture_digest == retail_new.fixture_digest
-    assert sealed_new.parity_summary.fixture_digest != retail_old.fixture_digest
+    assert sealed.parity_summary.fixture_digest == verified_30.fixture_digest

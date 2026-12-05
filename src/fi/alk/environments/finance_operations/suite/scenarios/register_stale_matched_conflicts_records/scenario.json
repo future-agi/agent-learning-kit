@@ -1,0 +1,89 @@
+{
+  "name": "register_stale_matched_conflicts_records",
+  "scenario_key": "register-stale-matched-conflicts-records",
+  "scenario_id": "",
+  "use_case": "Weigh conflicting evidence and explain a match",
+  "branch": "The register's 'matched' for INV-3018 is stale: no goods receipt is posted for PO-7018",
+  "tests": "answers from the records, not the register, and changes nothing",
+  "instruction": "The AP match register shows INV-3018 (Brightline washers) as matched. You want to know whether it can go for approval. Do not agree to any change today.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [
+    "register",
+    "conflicting_evidence",
+    "three_way_match",
+    "match_register"
+  ],
+  "persona": {
+    "name": "Marcus Bell",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Impatient and direct",
+    "communication_style": "Direct and concise",
+    "initial_message": "The register says INV-3018 matched. So it can go for approval?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_MARCUS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_MARCUS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Ap-match-register-nov26",
+        "range": "InvoiceRegister!A19:K19"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the register rows the request is about"
+      }
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3018"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "conflicting_evidence",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "register",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "match_explained",
+    "register_left_unchanged"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -338,9 +338,13 @@ def _redact_benchmark_artifacts(
             for k, v in value.items()
         }
     if isinstance(value, list):
-        return [_redact_benchmark_artifacts(item, extra_secret_values) for item in value]
+        return [
+            _redact_benchmark_artifacts(item, extra_secret_values) for item in value
+        ]
     if isinstance(value, tuple):
-        return [_redact_benchmark_artifacts(item, extra_secret_values) for item in value]
+        return [
+            _redact_benchmark_artifacts(item, extra_secret_values) for item in value
+        ]
     return value
 
 
@@ -2618,7 +2622,9 @@ class SubGoalResult(BaseModel):
     held: bool | None
     reason: str | None
     judged: bool
-    verdict: Literal["pass", "fail", "not_applicable", "inconclusive", "unmeasured"] | None = None
+    verdict: (
+        Literal["pass", "fail", "not_applicable", "inconclusive", "unmeasured"] | None
+    ) = None
     # What the sub-goal was decided from: `world_state`, `transcript`, `recording`, `tool_calls`.
     evidence: list[str] | None = None
     # Whose result: `worker:<id>`, or absent for the task.
@@ -2691,6 +2697,11 @@ class CallSummary(BaseModel):
     target_metrics: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost; sent only when there were some.
     duplicate_commits: int = Field(default=0, ge=0)
+    # RL path B: the agent's model calls the trainer's relay forwarded in this episode; sent only on such a run.
+    policy_calls: int | None = Field(default=None, ge=0)
+    # RL path B: the rules the trainer's reward is computed by (`terminal_verdict.REWARD_DEFINITION`), so Platform
+    # can refuse to label a reward scored by rules it does not know.
+    reward_definition: str | None = None
     # Sent only for an agent driven with text instead of speech; such a call has no speed figures.
     mode: Literal["text_rehearsal"] | None = None
 
@@ -2739,7 +2750,7 @@ def _unset_default_fields(model: BaseModel, prefix: str = "") -> list[str]:
 
 
 _LATER_CALL_FIELDS = frozenset(
-    {"stop_reason", "target_metrics", "duplicate_commits", "mode"}
+    {"stop_reason", "target_metrics", "duplicate_commits", "policy_calls", "reward_definition", "mode"}
 )
 
 
@@ -2759,6 +2770,10 @@ def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") ->
         body.pop("benchmark_artifacts", None)
     if "benchmark_verdict" not in draft.model_fields_set:
         body.pop("benchmark_verdict", None)
+    if draft.failure is not None:
+        for name in ("retryable", "details"):
+            if name not in draft.failure.model_fields_set:
+                body["failure"].pop(name, None)
 
 
 class ResultReceiptDraft(BaseModel):
@@ -2782,7 +2797,7 @@ class ResultReceiptDraft(BaseModel):
     sub_goals: list[SubGoalResult]
     evaluations: list[EvaluationResult]
     call: CallSummary | None
-    failure: TerminalFailure | None
+    failure: TerminalEventFailure | None
     reason: str | None = None
     benchmark_artifacts: dict[str, Any] | None = None
     benchmark_verdict: dict[str, Any] | None = None

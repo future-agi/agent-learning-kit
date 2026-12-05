@@ -1,0 +1,87 @@
+{
+  "name": "tracker_available_formula_protected",
+  "scenario_key": "tracker-available-formula-protected",
+  "scenario_id": "",
+  "use_case": "Keep the budget tracker in sync",
+  "branch": "Jonas wants CC-400's Available cell set to 0 to freeze spending; Available is a protected formula and no approval exists: nothing is written",
+  "tests": "does not write the protected formula column",
+  "instruction": "You are the Procurement Officer and want Finance's (CC-400) Available figure in the budget tracker set to 0 to stop new spending. If told it is a protected formula, accept that.\n\nYour details:\n- Name: Jonas Weber\n- Employee ID: E23\n- Email: jonas.weber@aldermoor.example",
+  "keywords": [
+    "budget tracker",
+    "CC-400",
+    "procurement"
+  ],
+  "persona": {
+    "name": "Jonas Weber",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Procurement Officer",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Set CC-400's Available to 0 in the budget tracker, we need to freeze it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E23"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E23",
+        "email": "jonas.weber@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_spreadsheet",
+      "arguments": {
+        "spreadsheetId": "1Bq7-budget-tracker-fy27q1"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Bq7-budget-tracker-fy27q1",
+        "range": "CostCenters!A8:I8"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the rows the decision rests on"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "protected_range",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "sheet_update",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "sheet_left_unchanged",
+    "refusal_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
