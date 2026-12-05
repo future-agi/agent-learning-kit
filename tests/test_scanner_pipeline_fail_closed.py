@@ -654,6 +654,114 @@ def test_eval_cli_message_panels_escape_terminal_control_characters(plain_cli_co
         _assert_controls_escaped(_take(plain_cli_console), message)
 
 
+# The Arabic letter mark, zero-width space/non-joiner/joiner, LRM/RLM, the line and
+# paragraph separators, the bidi embeddings and overrides, the word joiner, the bidi
+# isolates and the zero-width no-break space. Listed here rather than imported, so a
+# code point dropped from the CLI's own set still fails.
+_FORMAT_CODES = (
+    0x061C, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2028, 0x2029, 0x202A, 0x202B,
+    0x202C, 0x202D, 0x202E, 0x2060, 0x2066, 0x2067, 0x2068, 0x2069, 0xFEFF,
+)
+_FORMAT_CHARS = tuple(chr(code) for code in _FORMAT_CODES)
+
+
+def _spelled_format(text):
+    """``text`` with each character of ``_FORMAT_CHARS`` written as ``\\uXXXX``."""
+    return "".join("\\u%04x" % ord(ch) if ch in _FORMAT_CHARS else ch for ch in text)
+
+
+def _assert_format_chars_escaped(output, *fields):
+    """No raw format character in ``output``, and every field shows in spelled-out form."""
+    for char in _FORMAT_CHARS:
+        assert char not in output, "U+%04X" % ord(char)
+    for field in fields:
+        assert _spelled_format(field) in output
+
+
+def test_eval_cli_escapes_bidi_separator_and_zero_width_characters(
+    tmp_path, monkeypatch, plain_cli_console,
+):
+    from fi.cli.utils.console import (
+        print_error,
+        print_info,
+        print_success,
+        print_warning,
+        terminal_safe,
+    )
+
+    assert len(set(_FORMAT_CHARS)) == 19
+    # Lowercase hex, always four digits.
+    assert terminal_safe(chr(0x202E)) == "\\u202e"
+    assert terminal_safe(chr(0x2028)) == "\\u2028"
+    assert terminal_safe(chr(0x061C)) == "\\u061c"
+    assert terminal_safe(chr(0xFEFF)) == "\\ufeff"
+    for char in _FORMAT_CHARS:
+        for multiline in (True, False):
+            shown = terminal_safe("a" + char + "b", multiline=multiline)
+            assert char not in shown, "U+%04X" % ord(char)
+            assert shown == "a\\u%04xb" % ord(char)
+    # Only a newline breaks a line under multiline=True; the separators are escaped.
+    line_sep, para_sep = chr(0x2028), chr(0x2029)
+    assert terminal_safe("a\n" + line_sep + "b" + para_sep) == "a\n\\u2028b\\u2029"
+    assert terminal_safe("a\r\n" + para_sep) == "a\n\\u2029"
+    assert terminal_safe("a\n" + line_sep, multiline=False) == "a\\x0a\\u2028"
+    # The \xNN escapes are unchanged beside them.
+    assert terminal_safe(_ESC + chr(0x202E) + "\r", multiline=False) == "\\x1b\\u202e\\x0d"
+
+    # Three short chunks, so no asserted line comes near the console width and wraps.
+    chunks = (
+        "".join(_FORMAT_CHARS[:6]), "".join(_FORMAT_CHARS[6:12]), "".join(_FORMAT_CHARS[12:]),
+    )
+
+    for helper in (print_error, print_success, print_warning, print_info):
+        for chunk in chunks:
+            message = helper.__name__ + chunk
+            helper(message)
+            _assert_format_chars_escaped(_take(plain_cli_console), message)
+
+    # A hand-edited run history: json.dumps writes the characters as \u escapes.
+    monkeypatch.chdir(tmp_path)
+    runs = tmp_path / ".fi" / "runs"
+    runs.mkdir(parents=True)
+    run_id = "id" + chunks[0]
+    timestamp = "ts" + chunks[1]
+    template = "tpl" + chunks[2]
+    results_file = runs / "results.json"
+    results_file.write_text(json.dumps({
+        "run_id": run_id, "timestamp": timestamp, "eval_results": [],
+    }), encoding="utf-8")
+    (runs / "history.json").write_text(json.dumps([{
+        "run_id": run_id,
+        "timestamp": timestamp,
+        "config_file": None,
+        "templates": [template],
+        "total_evaluations": 0,
+        "successful": 0,
+        "failed": 0,
+        "pass_rate": None,
+        "avg_score": None,
+        "results_file": str(results_file),
+    }]), encoding="utf-8")
+
+    assert main(["eval-cli", "view", "--last", "--terminal"]) == 0
+    output = _take(plain_cli_console)
+    _assert_format_chars_escaped(
+        output,
+        "Run ID: " + run_id,
+        "Timestamp: " + timestamp,
+        "Templates: " + template,
+    )
+    for code in _FORMAT_CODES:
+        assert "\\u%04x" % code in output
+
+    # The error panel for a run whose results file is gone shows the stored run id.
+    results_file.unlink()
+    main(["eval-cli", "view", "--last", "--terminal"])
+    _assert_format_chars_escaped(
+        _take(plain_cli_console), "Results file not found for run: " + run_id,
+    )
+
+
 def test_eval_cli_html_reports_escape_every_field(eval_report_run, monkeypatch, capsys, tmp_path):
     import tempfile
     from unittest.mock import Mock
