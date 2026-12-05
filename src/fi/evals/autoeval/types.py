@@ -1,8 +1,13 @@
 """Type definitions for AutoEval."""
 
+import math
+from collections.abc import Mapping
 from enum import Enum
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional
+from typing import TYPE_CHECKING, List, Dict, Any, NamedTuple, Optional
+
+if TYPE_CHECKING:
+    from fi.evals.framework.types import FrameworkEvalResult
 
 
 class AppCategory(Enum):
@@ -134,6 +139,45 @@ class AppAnalysis:
         )
 
 
+class _FrameworkOutcome(NamedTuple):
+    eval_name: str
+    score: Optional[float]
+    passed: Optional[bool]
+
+
+def _framework_outcome(result: "FrameworkEvalResult", threshold: Optional[float]) -> _FrameworkOutcome:
+    from fi.evals.core.result import EvalResult
+
+    value = result.value
+    if isinstance(value, Mapping):
+        score, verdict = value.get("score"), value.get("passed")
+        status = value.get("status", "completed")
+    elif isinstance(value, bool):  # A bare verdict.
+        score, verdict, status = None, value, "completed"
+    elif type(value) is int or isinstance(value, float):  # A bare score.
+        score, verdict, status = value, None, "completed"
+    else:
+        score = getattr(value, "score", None)
+        verdict = value.explicit_passed if isinstance(value, EvalResult) else getattr(value, "passed", None)
+        status = getattr(value, "status", "completed")
+
+    passed = None
+    if result.succeeded and status == "completed":
+        if isinstance(verdict, bool):
+            passed = verdict
+        elif verdict is None and threshold is not None:
+            if type(score) is int or (isinstance(score, float) and math.isfinite(score)):
+                passed = score >= threshold
+    return _FrameworkOutcome(result.eval_name, score, passed)
+
+
+def _framework_pass_rate(outcomes: List[_FrameworkOutcome]) -> Optional[float]:
+    """Count all attempts, but distinguish no verdict from a measured zero."""
+    if not any(row.passed is not None for row in outcomes):
+        return None
+    return sum(row.passed is True for row in outcomes) / len(outcomes)
+
+
 @dataclass
 class AutoEvalResult:
     """Result of running an AutoEval pipeline."""
@@ -144,6 +188,21 @@ class AutoEvalResult:
     metric_results: List[Any] = field(default_factory=list)  # Core EvalResults
     blocked_by_scanner: bool = False
     total_latency_ms: float = 0.0
+    _framework_thresholds: tuple[float, ...] = field(default=(), repr=False)
+
+    def _framework_outcomes(self) -> List[_FrameworkOutcome]:
+        batch = (
+            self.eval_result.wait()
+            if hasattr(self.eval_result, "wait") and self.eval_result.is_future
+            else getattr(self.eval_result, "batch", None)
+        )
+        if batch is None:
+            return []
+        # Both evaluators return results in submission order, even for repeated names.
+        return [
+            _framework_outcome(r, self._framework_thresholds[i] if i < len(self._framework_thresholds) else None)
+            for i, r in enumerate(batch.results)
+        ]
 
     @property
     def summary(self) -> Dict[str, Any]:
@@ -172,20 +231,11 @@ class AutoEvalResult:
             }
 
         if self.eval_result:
-            batch = (
-                self.eval_result.wait()
-                if hasattr(self.eval_result, "wait") and self.eval_result.is_future
-                else getattr(self.eval_result, "batch", None)
-            )
-            if batch:
-                summary["eval_success_rate"] = batch.success_rate
-                summary["eval_results"] = {
-                    r.eval_name: {
-                        "score": getattr(r.value, "score", None),
-                        "passed": getattr(r.value, "passed", None),
-                    }
-                    for r in batch.results
-                }
+            outcomes = self._framework_outcomes()
+            summary["eval_success_rate"] = _framework_pass_rate(outcomes) or 0.0
+            summary["eval_results"] = {
+                row.eval_name: {"score": row.score, "passed": row.passed} for row in outcomes
+            }
 
         return summary
 
@@ -215,18 +265,12 @@ class AutoEvalResult:
                 lines.append(f"  {name}: {status} (score: {score})")
 
         if self.eval_result:
-            batch = (
-                self.eval_result.wait()
-                if hasattr(self.eval_result, "wait") and self.eval_result.is_future
-                else getattr(self.eval_result, "batch", None)
-            )
-            if batch:
-                lines.append(f"\nFramework Evaluation Result: {batch.success_rate:.0%} passed")
-                for r in batch.results:
-                    status = "PASSED" if getattr(r.value, "passed", False) else "FAILED"
-                    score = getattr(r.value, "score", "N/A")
-                    if isinstance(score, float):
-                        score = f"{score:.2f}"
-                    lines.append(f"  {r.eval_name}: {status} (score: {score})")
+            outcomes = self._framework_outcomes()
+            rate = _framework_pass_rate(outcomes) or 0.0
+            lines.append(f"\nFramework Evaluation Result: {rate:.0%} passed")
+            for row in outcomes:
+                status = "PASSED" if row.passed is True else "FAILED"
+                score = f"{row.score:.2f}" if isinstance(row.score, float) else row.score
+                lines.append(f"  {row.eval_name}: {status} (score: {score})")
 
         return "\n".join(lines)
