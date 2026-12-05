@@ -671,3 +671,26 @@ def test_existing_environment_still_takes_one_job(source, tmp_path):
 
     assert fake.calls.count('run') == 1
     assert 'create' not in fake.calls
+
+
+def test_agent_version_refusal_is_named_and_readable(source, tmp_path, capsys):
+    class Refused(Exception):
+        status_code = 422
+        code = 'agent_change_unsupported'
+
+    fake = Fake(existing=True)
+
+    def refuse(id, *, archive_artifact_id):
+        fake.calls.append('create_agent')
+        raise Refused('body with private-provider-key')
+
+    fake.create_agent = refuse
+    fake.simulation.environments.versions.create_agent = refuse
+
+    assert run(source, tmp_path, fake) == 1
+
+    err = capsys.readouterr().err
+    assert 'failed at secrets' not in err
+    assert 'agent_version' in err
+    assert "doesn't take a new agent version" in err
+    assert 'private-provider-key' not in err

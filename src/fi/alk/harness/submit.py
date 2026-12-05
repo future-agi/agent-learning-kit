@@ -26,7 +26,8 @@ POLL_INTERVAL = 5.0
 
 
 class SubmitError(RuntimeError):
-    def __init__(self, step: Literal['upload_bundle', 'upload_source', 'secrets', 'create_job', 'wait', 'download'],
+    def __init__(self, step: Literal['upload_bundle', 'upload_source', 'secrets', 'agent_version',
+                                     'create_job', 'wait', 'download'],
                  message: str | None = None):
         self.step = step
         super().__init__(message or f'platform submission failed at {step}')
@@ -256,7 +257,16 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         if existing:
             env_id = _get(existing, 'id')
             # Bind the fresh source to a version so kept secrets remain server-side.
-            version = environments.versions.create_agent(env_id, archive_artifact_id=source_id)
+            step = 'agent_version'
+            try:
+                version = environments.versions.create_agent(env_id, archive_artifact_id=source_id)
+            except Exception as exc:
+                if getattr(exc, 'code', None) == 'agent_change_unsupported':
+                    raise SubmitError(step, f'platform submission failed at {step}: environment '
+                                      f"{name} doesn't take a new agent version from uploaded "
+                                      'code; use a new --name') from None
+                raise
+            step = 'secrets'
             version_id = _get(_get(version, 'agent_version'), 'id')
             number = re.fullmatch(r'v([0-9]+)', _get(_get(version, 'agent_version'), 'label', '') or '')
             # A replacement adds one version on top of the source version just created.
