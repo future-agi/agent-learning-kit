@@ -475,6 +475,9 @@ class AutoEvalPipeline:
         if not 0 <= required_rate <= 1:
             raise ValueError("global_pass_rate must be between 0 and 1 inclusive")
 
+        if not isinstance(inputs, dict):
+            raise TypeError("evaluate() expects one input dictionary; evaluate each case separately")
+
         # Build components lazily
         self._build_evaluator()
         # The evaluator was just checked against (or rebuilt from) these configs, in
@@ -490,7 +493,7 @@ class AutoEvalPipeline:
 
         # Run scanners first (fast)
         if self._scanner_pipeline:
-            content = scan_content or inputs.get("response", "")
+            content = inputs.get("response") if scan_content is None else scan_content
             context = inputs.get("context")
             scan_result = self._scanner_pipeline.scan(content, context)
             blocked_by_scanner = not scan_result.passed

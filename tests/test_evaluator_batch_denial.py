@@ -611,3 +611,177 @@ def test_a_raising_safety_check_still_stops_the_default_policy():
     assert result.stop_reason == EarlyStopReason.SAFETY
     assert result.final_text == "first"
     assert not result.passed
+
+
+# A list of test cases is sent as one batch of per-input columns, with the same key
+# mapping and value conversion as a dict; a list that cannot be batched is refused
+# before anything is posted.
+
+
+def _success(count: int) -> tuple[int, dict]:
+    return 200, {
+        "status": True,
+        "result": [{"evaluations": [_completed(i) for i in range(count)]}],
+    }
+
+
+def _evaluator(backend: _FakeBackend) -> Evaluator:
+    return Evaluator(
+        fi_api_key="synthetic-api-key",
+        fi_secret_key="synthetic-secret-key",
+        fi_base_url=backend.url,
+        timeout=10,
+    )
+
+
+@pytest.mark.parametrize(
+    "cases, columns",
+    [
+        ([{"text": "a"}], {"text": ["a"]}),
+        (
+            [{"text": "a", "context": ["x", "y"]}, {"text": "b", "context": ["z"]}],
+            {"text": ["a", "b"], "context": [["x", "y"], ["z"]]},
+        ),
+    ],
+)
+def test_a_list_of_test_cases_is_posted_once_as_columns(cases, columns):
+    with _FakeBackend([_success(len(cases))]) as backend:
+        result = _evaluator(backend).evaluate(
+            eval_templates=EVAL_NAME, inputs=cases, skip_input_mapping=True
+        )
+
+    assert len(backend.posts) == 1
+    assert backend.posts[0]["inputs"] == columns
+    assert len(result.eval_results) == len(cases)
+
+
+def test_list_case_values_are_serialized_per_case():
+    messages = [{"role": "user", "content": "hi"}]
+    cases = [{"messages": messages}, {"messages": {"role": "user"}}]
+    with _FakeBackend([_success(2)]) as backend:
+        _evaluator(backend).evaluate(
+            eval_templates=EVAL_NAME, inputs=cases, skip_input_mapping=True
+        )
+
+    assert backend.posts[0]["inputs"] == {
+        "messages": [json.dumps(messages), json.dumps({"role": "user"})]
+    }
+
+
+def test_a_list_of_test_cases_gets_registry_key_mapping(monkeypatch):
+    import fi.evals.core.cloud_registry as cloud_registry
+
+    seen = []
+
+    def fake_map(name, user_inputs, **_kwargs):
+        seen.append((name, user_inputs))
+        return {"response": user_inputs["output"]}
+
+    monkeypatch.setattr(cloud_registry, "map_inputs_to_backend", fake_map)
+    cases = [{"output": "a", "extra": "x"}, {"output": "b", "extra": "y"}]
+    with _FakeBackend([_success(2)]) as backend:
+        _evaluator(backend).evaluate(eval_templates=EVAL_NAME, inputs=cases)
+
+    assert seen == [(EVAL_NAME, {"output": ["a", "b"], "extra": ["x", "y"]})]
+    assert backend.posts[0]["inputs"] == {"response": ["a", "b"]}
+
+
+@pytest.mark.parametrize(
+    "cases, error",
+    [
+        ([], ValueError),
+        ([{}], ValueError),
+        ([{"text": "a"}, "b"], TypeError),
+        ([{"text": "a"}, {"output": "b"}], ValueError),
+        ([{"text": "a"}, {"text": ["b"]}], TypeError),
+        ([{"text": "a"}, {"text": None}], TypeError),
+    ],
+)
+def test_a_list_that_cannot_be_batched_is_refused_before_posting(cases, error):
+    with _FakeBackend([_success(1)]) as backend:
+        with pytest.raises(error):
+            _evaluator(backend).evaluate(
+                eval_templates=EVAL_NAME, inputs=cases, skip_input_mapping=True
+            )
+
+    assert backend.posts == []
+
+
+def test_a_partial_denial_of_a_list_keeps_one_row_per_case():
+    cases = [{"text": "a"}, {"text": "b"}, {"text": "c"}]
+    with _FakeBackend([_denial(429, completed=2)]) as backend:
+        result = _evaluator(backend).evaluate(
+            eval_templates=EVAL_NAME, inputs=cases, skip_input_mapping=True
+        )
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert [r.output for r in result.eval_results[:2]] == ["Passed", "Passed"]
+    assert result.eval_results[2].output is None
+    assert result.eval_results[2].status_code == 429
+
+
+# `fi run` sends a data file's test cases as one list. A case set the evaluator
+# refuses to batch produced no rows, so the run must fail rather than exit 0.
+
+CASE_SENTINEL = "case-value-sentinel-7f3a"
+
+
+def _run_cli(monkeypatch, tmp_path, backend: _FakeBackend, cases: list, *flags: str):
+    import fi.evals.core.cloud_registry as cloud_registry
+    import typer
+    from typer.testing import CliRunner
+
+    from fi.cli.commands.run import run
+
+    monkeypatch.setenv("FI_API_KEY", "synthetic-api-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "synthetic-secret-key")
+    monkeypatch.setenv("FI_BASE_URL", backend.url)
+    monkeypatch.setattr(
+        cloud_registry, "map_inputs_to_backend", lambda name, user_inputs, **_: user_inputs
+    )
+    data = tmp_path / "cases.json"
+    data.write_text(json.dumps(cases))
+    app = typer.Typer()
+    app.command()(run)
+    return CliRunner().invoke(
+        app,
+        ["-e", EVAL_NAME, "-d", str(data), "--no-save", *flags],
+        catch_exceptions=False,
+    )
+
+
+@pytest.mark.parametrize("flags", [()], ids=["default"])
+@pytest.mark.parametrize(
+    "cases",
+    [
+        [{"text": CASE_SENTINEL}, {"output": "b"}],
+        [{"text": CASE_SENTINEL}, {"text": ["b"]}],
+        [{"text": CASE_SENTINEL}, "b"],
+    ],
+    ids=["different_inputs", "mixed_value_types", "not_a_dict"],
+)
+def test_cli_run_fails_on_a_case_set_that_cannot_be_batched(monkeypatch, tmp_path, cases, flags):
+    from fi.cli.assertions import ExitCode
+
+    with _FakeBackend([_success(len(cases))]) as backend:
+        result = _run_cli(monkeypatch, tmp_path, backend, cases, *flags)
+
+    assert backend.posts == []
+    assert result.exit_code == ExitCode.EVALUATION_ERROR
+    assert EVAL_NAME in result.output
+    assert "batch" in result.output
+    assert CASE_SENTINEL not in result.output
+    assert "synthetic-api-key" not in result.output
+    assert "synthetic-secret-key" not in result.output
+
+
+def test_cli_run_posts_a_batchable_case_set_once_and_exits_zero(monkeypatch, tmp_path):
+    # Control: the same CLI path with a case set that can be batched.
+    cases = [{"text": "a"}, {"text": "b"}]
+    with _FakeBackend([_success(len(cases))]) as backend:
+        result = _run_cli(monkeypatch, tmp_path, backend, cases, "-q")
+
+    assert result.exit_code == 0
+    assert len(backend.posts) == 1
+    assert backend.posts[0]["inputs"] == {"text": ["a", "b"]}

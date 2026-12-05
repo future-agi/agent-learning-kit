@@ -140,6 +140,21 @@ _NOT_RUN_SOURCES = ("error", "none", "timeout")
 _REFUSED_SOURCE = "refused"
 
 
+def _validated_thresholds(
+    thresholds: Mapping[str, float] | Mapping[EvalCategory, float],
+) -> Dict[EvalCategory, float]:
+    """Copy per-category thresholds, rejecting unknown categories and values outside 0-1."""
+    if not isinstance(thresholds, Mapping):
+        raise ValueError("thresholds must be a mapping of eval categories to thresholds")
+    validated = {}
+    for key, value in thresholds.items():
+        category = EvalCategory(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+            raise ValueError("each threshold must be a number between 0 and 1 inclusive")
+        validated[category] = value
+    return validated
+
+
 @dataclass
 class EvalDelegateConfig:
     """Configuration for EvalDelegateScanner."""
@@ -171,6 +186,9 @@ class EvalDelegateConfig:
 
     # Secret key for cloud evaluation
     api_secret: Optional[str] = None
+
+    def __post_init__(self):
+        self.thresholds = _validated_thresholds(self.thresholds)
 
 
 @register_scanner("eval_delegate")
@@ -240,13 +258,11 @@ class EvalDelegateScanner(BaseScanner):
 
         overrides = {}
         if thresholds is not None:
-            if not isinstance(thresholds, Mapping):
-                raise ValueError("thresholds must be a mapping of eval categories to thresholds")
-            for key, value in thresholds.items():
-                category = EvalCategory(key)
+            # One check for categories and values, shared with EvalDelegateConfig.
+            overrides = _validated_thresholds(thresholds)
+            for category in overrides:
                 if category not in selected:
                     raise ValueError(f"threshold for unselected category {category.value!r}")
-                overrides[category] = value
         return selected, overrides
 
     def __init__(
@@ -580,6 +596,9 @@ class EvalDelegateScanner(BaseScanner):
         Returns:
             ScanResult with aggregated results from all categories
         """
+        # A list would make this a batch request, not a verdict on a single text.
+        if not isinstance(content, str):
+            raise TypeError("scan() expects a single string; scan each text separately")
         if not self.enabled:
             return self._create_result(
                 passed=True,

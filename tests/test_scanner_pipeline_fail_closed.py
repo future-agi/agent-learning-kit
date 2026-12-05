@@ -395,6 +395,35 @@ def test_eval_cli_report_fields_escape_terminal_control_characters():
     assert "c" + shown(esc) + "[2J" in output
 
 
+def test_eval_cli_unbatchable_error_escapes_template_names(eval_report_run, monkeypatch, tmp_path):
+    from functools import partial
+    from unittest.mock import Mock
+
+    from rich.console import Console
+
+    from fi.cli.utils.console import print_error
+
+    run_command = importlib.import_module("fi.cli.commands.run")
+    stream = io.StringIO()
+    panel_console = Console(file=stream, width=160, color_system=None, force_terminal=False)
+    monkeypatch.setattr(run_command, "print_error", partial(print_error, console=panel_console))
+    # The evaluator refuses the test cases as one batch, so nothing runs.
+    evaluator = Mock()
+    evaluator.return_value.evaluate.side_effect = ValueError("cannot batch")
+    monkeypatch.setattr("fi.evals.evaluator.Evaluator", evaluator)
+
+    esc = chr(27)
+    template = "m" + esc + "[31mred"
+    data = tmp_path / "data.json"
+    # Not --quiet: only the progress path reaches the error panel.
+    main(["eval-cli", "run", "--eval", template, "--data", str(data), "--no-save"])
+    output = stream.getvalue()
+
+    assert "Evaluation not run for" in output
+    assert esc not in output
+    assert "m" + "\\x%02x" % ord(esc) + "[31mred" in output
+
+
 def test_eval_cli_html_reports_escape_every_field(eval_report_run, monkeypatch, capsys, tmp_path):
     import tempfile
     from unittest.mock import Mock

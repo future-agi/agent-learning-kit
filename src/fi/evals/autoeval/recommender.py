@@ -139,8 +139,12 @@ class EvalRecommender:
 
             # Add suggested scanners
             for scanner_name in req.suggested_scanners:
+                # Keep unmapped required names for the builder: they may name a
+                # registered scanner, and an unknown one must fail the build.
                 mapped_name = self.scanner_mappings.get(scanner_name)
-                if mapped_name and mapped_name not in added_scanners:
+                if mapped_name is None and req.importance == "required":
+                    mapped_name = scanner_name
+                if mapped_name is not None and mapped_name not in added_scanners:
                     action = SCANNER_ACTIONS.get(req.importance, "flag")
 
                     scanners.append(

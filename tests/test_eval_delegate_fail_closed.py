@@ -167,6 +167,45 @@ def test_request_inputs_is_dict(server):
     assert _cat(result, "toxicity") == {"passed": True, "score": 0.1, "source": "cloud"}
 
 
+@pytest.mark.parametrize(
+    "threshold", [-0.01, 1.01, float("nan"), float("inf"), float("-inf"), True, "0.5", None]
+)
+def test_invalid_threshold_is_rejected_before_scanning(threshold):
+    with pytest.raises(ValueError, match="threshold.*between 0 and 1"):
+        EvalDelegateScanner.for_toxicity(threshold=threshold)
+    with pytest.raises(ValueError, match="threshold.*between 0 and 1"):
+        EvalDelegateConfig(thresholds={EvalCategory.TOXICITY: threshold})
+
+
+@pytest.mark.parametrize("threshold, passed", [(0, False), (1, True)])
+def test_threshold_endpoints_are_applied(server, threshold, passed):
+    server["output"] = 0.5
+    thresholds = {EvalCategory.TOXICITY: threshold}
+    scanner = _scanner(thresholds=thresholds)
+    thresholds[EvalCategory.TOXICITY] = 2  # Changing the caller's dict must not bypass validation.
+
+    assert scanner.scan(CONTENT).passed is passed
+
+
+def test_delegate_rejects_list_content_before_evaluation(server):
+    with pytest.raises(TypeError, match="single string"):
+        _scanner(fail_open=True).scan([CONTENT, "another text"])
+    assert server["posts"] == []
+
+
+@pytest.mark.parametrize("mode", ["sequential", "parallel", "async"])
+def test_scanner_pipeline_rejects_list_even_when_failing_open(server, mode):
+    import asyncio
+
+    pipeline = ScannerPipeline(scanners=[_scanner()], parallel=mode == "parallel", fail_open=True)
+    with pytest.raises(TypeError, match="single string"):
+        if mode == "async":
+            asyncio.run(pipeline.scan_async([CONTENT]))
+        else:
+            pipeline.scan([CONTENT])
+    assert server["posts"] == []
+
+
 def test_prompt_injection_sends_input_key(server):
     result = _scanner(categories=[EvalCategory.PROMPT_INJECTION]).scan(CONTENT)
 
@@ -1032,13 +1071,22 @@ def test_autoeval_rejects_invalid_global_pass_rates(rate):
 # scanner that fails to instantiate fails the pipeline build instead of being
 # skipped, so content never passes unscanned. Only the build step runs.
 
-def _autoeval_pipeline(**params) -> "AutoEvalPipeline":
+def _autoeval_pipeline(
+    aggregation=None, *, threshold=0.7, scanner_name="EvalDelegateScanner", **params
+) -> "AutoEvalPipeline":
     from fi.evals.autoeval import AutoEvalPipeline
     from fi.evals.autoeval.config import AutoEvalConfig
 
+    if aggregation is not None:
+        params = {"aggregation": aggregation, **params}
     config = AutoEvalConfig.from_dict({
         "name": "scanner_build",
-        "scanners": [{"name": "EvalDelegateScanner", "action": "block", "params": params}],
+        "scanners": [{
+            "name": scanner_name,
+            "threshold": threshold,
+            "action": "block",
+            "params": params,
+        }],
     })
     return AutoEvalPipeline.from_config(config)
 
@@ -1147,6 +1195,67 @@ def test_known_category_from_dict_scans_with_its_threshold(server):
 def test_invalid_category_lists_fail_at_construction(categories):
     with pytest.raises(ValueError, match="categories"):
         EvalDelegateScanner(categories=categories)
+
+
+def test_invalid_delegate_threshold_fails_pipeline_build():
+    # The threshold is validated when the pipeline is created, before any build.
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        _autoeval_pipeline("any", thresholds={"toxicity": 2})
+
+
+def test_delegate_rejects_an_unknown_threshold_category():
+    thresholds = {"toxicty": 0.2}
+    with pytest.raises(ValueError):
+        _scanner(thresholds=thresholds)
+    with pytest.raises(ValueError):
+        EvalDelegateConfig(thresholds=thresholds)
+    # Rejected when the pipeline is created, before any build.
+    with pytest.raises(ValueError, match="not a valid EvalCategory"):
+        _autoeval_pipeline("any", thresholds=thresholds)
+
+
+def test_risk_threshold_does_not_loosen_a_toxicity_factory(server):
+    # A higher-risk scanner threshold must not raise the toxicity cutoff: a high
+    # toxicity score means more harm, so the factory keeps its own cutoff.
+    server["output"] = 0.75
+    pipeline = _autoeval_pipeline("any", scanner_name="ToxicityScanner", threshold=0.9, prefer_local=False)
+    result = pipeline.evaluate({"response": CONTENT})
+    assert result.blocked_by_scanner
+    assert [post["body"]["eval_name"] for post in server["posts"]] == ["toxicity"]
+
+
+def test_autoeval_rejects_list_input_before_scanning(server):
+    with pytest.raises(TypeError, match="one input dictionary"):
+        _autoeval_pipeline("any").evaluate([{"response": CONTENT}])
+    assert server["posts"] == []
+
+
+@pytest.mark.parametrize("inputs,target", [({"response": CONTENT}, []), ({}, None), ({"response": [CONTENT]}, None)])
+def test_autoeval_requires_a_text_when_scanners_are_enabled(server, inputs, target):
+    with pytest.raises(TypeError, match="single string"):
+        _autoeval_pipeline("any").evaluate(inputs, scan_content=target)
+    assert server["posts"] == []
+
+
+@pytest.mark.parametrize("target,expected", [("", ""), (None, CONTENT)])
+def test_autoeval_uses_response_only_when_no_scan_target_is_supplied(server, target, expected):
+    result = _autoeval_pipeline("any", prefer_local=False).evaluate({"response": CONTENT}, scan_content=target)
+    assert result.passed
+    assert [post["body"]["inputs"] for post in server["posts"]] == [{"output": expected}]
+
+
+def test_required_scanner_from_description_cannot_disappear(monkeypatch):
+    from fi.evals.autoeval import AutoEvalPipeline
+    from fi.evals.autoeval.analyzer import AppAnalyzer
+    from fi.evals.autoeval.types import AppAnalysis
+
+    analysis = AppAnalysis.from_dict({"requirements": [
+        {"importance": "required", "suggested_scanners": ["MissingScanner"]},
+    ]})
+    monkeypatch.setattr(AppAnalyzer, "analyze", lambda self, description: analysis)
+    pipeline = AutoEvalPipeline.from_description("application with a required scanner")
+    with pytest.raises(ValueError, match="unknown scanner 'MissingScanner'"):
+        pipeline.evaluate({"response": CONTENT})
 
 
 def test_padded_mixed_case_aggregation_builds():

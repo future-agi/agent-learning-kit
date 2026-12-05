@@ -286,6 +286,22 @@ def run(
     all_results = []
     local_metrics_run = 0
     cloud_metrics_run = 0
+    # Templates whose test cases the evaluator refused to send as one batch.
+    # Nothing ran for them, so the run fails instead of passing with no rows.
+    unbatchable_templates = []
+
+    def evaluate_in_cloud(template: str, data: Any):
+        try:
+            return cloud_evaluator.evaluate(
+                eval_templates=template,
+                inputs=data,
+                timeout=defaults["timeout"],
+                model_name=defaults.get("model"),
+            )
+        except (TypeError, ValueError):
+            if isinstance(data, list):
+                unbatchable_templates.append(template)
+            raise
 
     # Helper function to run single evaluation
     def run_evaluation(eval_def: Dict[str, Any]) -> None:
@@ -296,12 +312,7 @@ def run(
 
         if effective_mode == ExecutionModeOption.cloud:
             # Pure cloud mode
-            results = cloud_evaluator.evaluate(
-                eval_templates=template,
-                inputs=data,
-                timeout=defaults["timeout"],
-                model_name=defaults.get("model"),
-            )
+            results = evaluate_in_cloud(template, data)
             all_results.extend(results.eval_results)
             cloud_metrics_run += 1
 
@@ -330,12 +341,7 @@ def run(
                 local_metrics_run += len(result.executed_locally)
             elif cloud_evaluator:
                 # Run in cloud
-                results = cloud_evaluator.evaluate(
-                    eval_templates=template,
-                    inputs=data,
-                    timeout=defaults["timeout"],
-                    model_name=defaults.get("model"),
-                )
+                results = evaluate_in_cloud(template, data)
                 all_results.extend(results.eval_results)
                 cloud_metrics_run += 1
             else:
@@ -409,6 +415,18 @@ def run(
     if output == "table" and not quiet:
         reporter = ResultReporter(console)
         reporter.report_summary(combined_results)
+
+    # A case set that could not be batched produced no rows; fail the run so it
+    # is not saved or checked as a pass.
+    if unbatchable_templates:
+        print_error(
+            "Evaluation not run for "
+            + ", ".join(terminal_safe(t, multiline=False) for t in unbatchable_templates)
+            + ": the test cases cannot be sent as one batch. Every test case "
+            "needs the same inputs, and each input must be a string in every "
+            "case or a list of strings in every case."
+        )
+        raise typer.Exit(ExitCode.EVALUATION_ERROR)
 
     # Save run to history
     if not no_save and all_results:
