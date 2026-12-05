@@ -931,15 +931,20 @@ def test_eval_cli_export_and_view_files_are_utf8_under_non_utf8_locale(
     capsys.readouterr()
 
 
-# Code security leaderboard HTML export escapes model names, labels and cells.
-def test_security_leaderboard_html_escapes_every_field():
+# Code leaderboard HTML export escapes model names, labels and cells.
+def test_code_leaderboard_html_escapes_every_field(tmp_path):
     from fi.evals.metrics.code_security.benchmarks.types import BenchmarkResult, CWEBreakdown
     from fi.evals.metrics.code_security.reports.leaderboard import SecurityLeaderboard
 
-    payload = '<script>alert(1)</script> "><img src=x onerror=alert(1)> Tom & Jerry'
+    non_ascii = "— 漢"  # em dash, CJK character
+    payload = (
+        '<script>alert(1)</script> "><img src=x onerror=alert(1)> Tom & Jerry '
+        + non_ascii
+    )
     escaped = (
         "&lt;script&gt;alert(1)&lt;/script&gt; "
-        "&quot;&gt;&lt;img src=x onerror=alert(1)&gt; Tom &amp; Jerry"
+        "&quot;&gt;&lt;img src=x onerror=alert(1)&gt; Tom &amp; Jerry "
+        + non_ascii
     )
     result = BenchmarkResult(
         benchmark_name="bench",
@@ -980,3 +985,62 @@ def test_security_leaderboard_html_escapes_every_field():
     assert "<td>" + escaped + "</td>" in document
     assert "<td>cwe:" + escaped + "</td>" in document
     assert "<li>**Best for cwe:" + escaped + "**: " + escaped + "</li>" in document
+
+    # Non-ASCII survives a UTF-8 file round-trip unescaped. export_html returns
+    # a str; the leaderboard has no file writer, so the test writes it here.
+    written = tmp_path / "leaderboard.html"
+    written.write_text(document, encoding="utf-8")
+    decoded = written.read_bytes().decode("utf-8", errors="strict")
+    assert decoded == document
+    for char in ("—", "漢"):
+        assert char in decoded
+        assert "&#%d;" % ord(char) not in decoded
+        assert "&#x%x;" % ord(char) not in decoded
+    assert "<td>" + escaped + "</td>" in decoded
+    assert '<meta charset="utf-8">' in decoded
+
+    # A line break in a model name or CWE id must not start a new Markdown
+    # line, so it can never forge a heading or split a table row.
+    def render(model_name, cwe_id="cwe-79"):
+        labelled = result.model_copy(update={"cwe_breakdown": [
+            result.cwe_breakdown[0].model_copy(update={"cwe_id": cwe_id}),
+        ]})
+        board = SecurityLeaderboard.from_results({model_name: [labelled]})
+        return board.export_html(), board.export_markdown()
+
+    clean_document, clean_markdown = render("m")
+    assert clean_document.count("<h1>") == 1
+    newline_document, _ = render("m\n# <b>x</b>")
+    assert newline_document.count("<h1>") == clean_document.count("<h1>")
+    assert "<td>m # &lt;b&gt;x&lt;/b&gt;</td>" in newline_document
+    assert '<meta charset="utf-8">' in newline_document
+    assert "<b>" not in newline_document
+    assert "</b>" not in newline_document
+    assert "&lt;b&gt;x&lt;/b&gt;" in newline_document
+    assert newline_document.count("<title>") == 1
+    assert "<title>AI Code Security Leaderboard</title>" in newline_document
+    heading_lines = [
+        line for line in newline_document.split("\n")
+        if "<h1>" in line or "</h1>" in line
+    ]
+    assert heading_lines[0] == "<h1>AI Code Security Leaderboard</h1>"
+    for line in heading_lines:
+        assert line.startswith("<h1>") and line.endswith("</h1>")
+        inner = line[len("<h1>"):-len("</h1>")]
+        assert "<" not in inner and ">" not in inner
+
+    # Every boundary str.splitlines() honours collapses to one space.
+    line_breaks = (
+        "\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85",
+        chr(0x2028), chr(0x2029),
+    )
+    for line_break in line_breaks:
+        broken_document, broken_markdown = render(
+            "m" + line_break + "# <b>x</b>", cwe_id="cwe" + line_break + "# 79",
+        )
+        assert broken_document.count("<h1>") == 1, repr(line_break)
+        assert "<td>m # &lt;b&gt;x&lt;/b&gt;</td>" in broken_document, repr(line_break)
+        assert "<td>cwe # 79</td>" in broken_document, repr(line_break)
+        assert len(broken_markdown.splitlines()) == len(clean_markdown.splitlines()), (
+            repr(line_break)
+        )
