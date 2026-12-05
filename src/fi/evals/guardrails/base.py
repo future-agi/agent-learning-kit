@@ -14,10 +14,12 @@ import functools
 import logging
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, wait
 from dataclasses import replace
 from typing import Any, Dict, List, Optional
 
+from fi.evals.guardrails._workers import BackendWorkers, WorkerCapacityError
 from fi.evals.guardrails.config import (
     GuardrailsConfig,
     GuardrailModel,
@@ -126,6 +128,10 @@ class Guardrails:
         self._fi_api_key = fi_api_key
         self._fi_secret_key = fi_secret_key
         self._fi_base_url = fi_base_url
+        # Sync model calls run on daemon threads, so a timeout never waits for a
+        # hung backend. Calls left running are bounded per model on each
+        # instance, so a slow model never refuses calls to another model.
+        self._workers = BackendWorkers(self.config.max_workers)
         self.backends: Dict[GuardrailModel, BaseBackend] = {}
         self.scanner_pipeline: Optional[ScannerPipeline] = None
 
@@ -526,95 +532,107 @@ class Guardrails:
             and len(self.backends) > 1
         )
 
-        if self.config.parallel and len(self.backends) > 1:
-            # Run backends in parallel
-            with ThreadPoolExecutor(max_workers=self.config.max_workers) as executor:
-                future_to_model = {}
-                for model, backend in self.backends.items():
-                    # A local refusal must not wait behind a worker and miss the deadline.
-                    try:
-                        local_result = backend.precheck_input(content)
-                    except Exception as e:
-                        errors.append(f"{model.value}: {type(e).__name__}")
-                        continue
-                    if local_result is not None:
-                        all_results.append(local_result)
-                        continue
-                    future = executor.submit(backend.classify, content, rail_type, context, metadata)
-                    future_to_model[future] = model
+        weights = self.config.model_weights
+        total_weight = sum(weights.get(m.value, 1.0) for m in self.backends)
+        failed_weight = 0.0
 
-                timeout_seconds = self.config.timeout_ms / 1000.0
-                weights = self.config.model_weights
-                total_weight = sum(
-                    weights.get(m.value, 1.0) for m in self.backends
-                )
-                failed_weight = 0.0
+        # A local verdict (such as the Azure length refusal) needs no worker and
+        # no deadline: record it before dispatch, in every mode, so a timeout,
+        # an early block or a refused worker on another model never drops it.
+        dispatch: List[GuardrailModel] = []
+        for model, backend in self.backends.items():
+            try:
+                local_result = backend.precheck_input(content)
+            except Exception as e:
+                errors.append(f"{model.value}: {type(e).__name__}")
+                continue
+            if local_result is not None:
+                all_results.append(local_result)
+                continue
+            dispatch.append(model)
 
-                try:
-                    for future in as_completed(future_to_model, timeout=timeout_seconds):
-                        model = future_to_model[future]
+        def completed_backends():
+            # timeout_ms applies to each model when sequential, and to the whole
+            # batch when parallel. Sequential: a model that times out is recorded
+            # and abandoned, and the next model still runs with its own deadline,
+            # as after a refused worker. Parallel: work not yet started is dropped
+            # on a timeout. On an early block, work not yet started is dropped in
+            # either mode. A call still running then gets the rest of the
+            # deadline to finish; after that it is abandoned, never joined.
+            models = deque(dispatch)
+            pending = {}
+            width = self.config.max_workers if self.config.parallel else 1
+            timeout = self.config.timeout_ms / 1000.0
+            deadline = time.monotonic() + timeout
+            try:
+                while models or pending:
+                    if not self.config.parallel:
+                        deadline = time.monotonic() + timeout
+                    while models and len(pending) < width and time.monotonic() < deadline:
+                        model = models.popleft()
                         try:
-                            results = future.result()
-                            if not results:
-                                errors.append(f"{model.value}: no verdict")
-                                continue
-                            all_results.extend(results)
+                            future = self._workers.submit(
+                                model,
+                                self.backends[model].classify, content, rail_type, context, metadata,
+                            )
+                        except WorkerCapacityError:
+                            errors.append(f"{model.value}: backend worker capacity exhausted")
+                            continue
+                        pending[future] = model
+                    if not pending:
+                        if models:
+                            errors.append("Timeout waiting for backends")
+                        return
+                    done, _ = wait(
+                        pending,
+                        timeout=max(0.0, deadline - time.monotonic()),
+                        return_when=FIRST_COMPLETED,
+                    )
+                    if not done:
+                        errors.append("Timeout waiting for backends")
+                        if self.config.parallel:
+                            return
+                        # Sequential: abandon this model's call; the next model
+                        # gets a fresh deadline and its verdict still counts.
+                        for future, model in pending.items():
+                            self._workers.abandon(model, future)
+                        pending.clear()
+                        continue
+                    for future in done:
+                        yield pending.pop(future), future
+            finally:
+                if pending:
+                    wait(pending, timeout=max(0.0, deadline - time.monotonic()))
+                for future, model in pending.items():
+                    if not future.done():
+                        self._workers.abandon(model, future)
 
-                            # Early exit for WEIGHTED: only to block, once the results so
-                            # far block when aggregated (a flag, a warning or a pass
-                            # below its category threshold does not). Never pass early:
-                            # an outstanding backend may refuse or error.
-                            if use_weighted_early_exit:
-                                w = weights.get(model.value, 1.0)
-                                has_fail = any(not r.passed for r in results)
-                                if has_fail:
-                                    failed_weight += w
-                                threshold = self.config.weighted_threshold
-                                if (
-                                    failed_weight > threshold * total_weight
-                                    and self._partial_blocks(content, all_results)
-                                ):
-                                    # The results so far block — cancel the rest
-                                    for f in future_to_model:
-                                        f.cancel()
-                                    break
-
-                        except Exception as e:
-                            errors.append(f"{model.value}: {type(e).__name__}")
-                except FuturesTimeoutError:
-                    errors.append("Timeout waiting for backends")
-        else:
-            # Run backends sequentially
-            weights = self.config.model_weights
-            total_weight = sum(
-                weights.get(m.value, 1.0) for m in self.backends
-            )
-            failed_weight = 0.0
-
-            for model, backend in self.backends.items():
+        backend_results = completed_backends()
+        try:
+            for model, future in backend_results:
                 try:
-                    results = backend.classify(content, rail_type, context, metadata)
+                    results = future.result()
                     if not results:
                         errors.append(f"{model.value}: no verdict")
                         continue
                     all_results.extend(results)
 
-                    # Early exit for WEIGHTED sequential: only to block (once the results
-                    # so far block when aggregated), never to pass
+                    # Early exit for WEIGHTED: only to block, once the results so
+                    # far block when aggregated (a flagged or below-threshold
+                    # detection does not). Never pass early: an outstanding
+                    # backend may refuse or error.
                     if use_weighted_early_exit:
-                        w = weights.get(model.value, 1.0)
-                        has_fail = any(not r.passed for r in results)
-                        if has_fail:
-                            failed_weight += w
-                        threshold = self.config.weighted_threshold
+                        if any(not r.passed for r in results):
+                            failed_weight += weights.get(model.value, 1.0)
                         if (
-                            failed_weight > threshold * total_weight
+                            failed_weight > self.config.weighted_threshold * total_weight
                             and self._partial_blocks(content, all_results)
                         ):
                             break
-
                 except Exception as e:
                     errors.append(f"{model.value}: {type(e).__name__}")
+        finally:
+            backend_results.close()  # Never waits past the deadline for a running call.
 
         elapsed_ms = (time.time() - start_time) * 1000
 

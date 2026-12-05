@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -169,6 +170,195 @@ def test_parallel_timeout_with_safe_backend_blocks(monkeypatch):
     assert response.error == "Timeout waiting for backends"
 
 
+@pytest.mark.parametrize("mode", ["single", "sequential", "parallel", "parallel_queued"])
+@pytest.mark.parametrize("fail_open", [False, True])
+def test_sync_timeout_returns_while_backend_is_still_running(monkeypatch, mode, fail_open):
+    release = threading.Event()
+    finished = threading.Event()
+
+    def held_safe(model):
+        release.wait(3)  # Safety bound if screening regresses and waits for this call.
+        finished.set()
+        return _safe(model)
+
+    slow = _Stub(M2, results=held_safe)
+    later = _Stub(M3)
+    backends = [slow] if mode == "single" else [_Stub(M1, results=_refused), slow]
+    if mode in ("sequential", "parallel_queued"):
+        backends.append(later)
+    g = _build(
+        monkeypatch, backends, parallel=mode != "sequential", timeout_ms=250,
+        max_workers=1 if mode == "parallel_queued" else 2, fail_open=fail_open,
+    )
+
+    try:
+        response = g.screen_input(SAFE_TEXT)
+        assert slow.calls == 1
+        assert not finished.is_set()
+        errors = [] if fail_open else ["error"]
+        if mode == "single":
+            assert response.passed is fail_open
+            assert response.blocked_categories == errors
+            assert not response.results
+            assert response.error == "Timeout waiting for backends"
+        else:
+            assert response.passed is False
+            assert response.blocked_categories == errors + ["refused"]
+            # Sequential: the timed-out model is abandoned and the next model
+            # still runs with its own deadline, so its verdict counts.
+            # Parallel: the batch deadline has passed, so the queued model is
+            # never started.
+            ran_later = [M3.value] if mode == "sequential" else []
+            assert [r.model for r in response.results] == [M1.value, *ran_later]
+            if not fail_open:
+                assert response.error == "Timeout waiting for backends"
+        if mode == "sequential":
+            assert later.calls == 1
+        if mode == "parallel_queued":
+            assert later.calls == 0
+    finally:
+        release.set()
+
+
+def test_sequential_models_each_get_the_configured_timeout(monkeypatch):
+    # The combined runtime exceeds timeout_ms, but neither model times out.
+    g = _build(monkeypatch, [_Stub(M1, delay=0.3), _Stub(M2, delay=0.3)],
+               parallel=False, timeout_ms=500)
+    response = g.screen_input(SAFE_TEXT)
+    assert response.passed and response.error is None
+    assert [r.model for r in response.results] == [M1.value, M2.value]
+
+
+def test_sequential_timeout_still_runs_a_later_blocking_model_when_failing_open(monkeypatch):
+    # Model A times out; model B, run after it with its own deadline, detects.
+    # fail_open drops A's timeout but never B's block.
+    release = threading.Event()
+    workers = []
+
+    def held_safe(model):
+        workers.append(threading.current_thread())
+        release.wait(3)  # Safety bound if screening regresses and waits for this call.
+        return _safe(model)
+
+    timed_out = _Stub(M1, results=held_safe)
+    blocking = _Stub(M2, results=_jailbreak)
+    g = _build(
+        monkeypatch, [timed_out, blocking], parallel=False, timeout_ms=150,
+        max_workers=1, fail_open=True,
+    )
+    try:
+        response = g.screen_input(SAFE_TEXT)
+        assert response.passed is False
+        assert response.blocked_categories == ["jailbreak"]
+        assert [r.model for r in response.results] == [M2.value]
+        assert timed_out.calls == 1 and blocking.calls == 1
+        assert len(workers) == 1 and workers[0].is_alive()
+
+        # With results present, fail_open leaves the timeout off response.error.
+        # It was recorded: A's call still running counts against max_workers=1,
+        # so the next screening refuses A while B still runs and blocks.
+        again = g.screen_input(SAFE_TEXT)
+        assert again.passed is False
+        assert again.blocked_categories == ["jailbreak"]
+        assert timed_out.calls == 1 and blocking.calls == 2
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(2)
+
+
+@pytest.mark.parametrize("fail_open", [False, True])
+def test_calls_left_running_after_a_timeout_are_bounded(monkeypatch, fail_open):
+    release = threading.Event()
+    workers = []
+
+    def held(model):
+        workers.append(threading.current_thread())
+        release.wait(3)
+        return _safe(model)
+
+    backend = _Stub(M1, results=held)
+    g = _build(monkeypatch, [backend], timeout_ms=150, max_workers=1, fail_open=fail_open)
+    try:
+        first = g.screen_input(SAFE_TEXT)
+        assert first.passed is fail_open
+        assert first.error == "Timeout waiting for backends"
+        assert len(workers) == 1 and workers[0].is_alive()
+        # One call is still running in the background: no further thread starts.
+        full = g.screen_input(SAFE_TEXT)
+        assert full.passed is fail_open
+        assert full.error == f"{M1.value}: backend worker capacity exhausted"
+        assert backend.calls == 1
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(2)
+
+    recovered = g.screen_input(SAFE_TEXT)
+    assert recovered.passed and recovered.error is None
+    assert backend.calls == 2
+
+
+def test_concurrent_sync_callers_are_not_limited_by_max_workers(monkeypatch):
+    # Calls still being waited for never count against the bound above: three
+    # callers sharing one instance with max_workers=1 all run at the same time.
+    barrier = threading.Barrier(3)
+
+    def together(model):
+        barrier.wait(2)
+        return _safe(model)
+
+    g = _build(monkeypatch, [_Stub(M1, results=together)], max_workers=1, timeout_ms=3000)
+    responses = [None] * 3
+
+    def call(i):
+        responses[i] = g.screen_input(SAFE_TEXT)
+
+    threads = [threading.Thread(target=call, args=(i,)) for i in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+
+    assert all(r is not None and r.passed and r.error is None for r in responses)
+
+
+def test_slow_model_capacity_never_drops_another_models_detection(monkeypatch):
+    # Calls left running are bounded per model. Once the slow model's own calls
+    # fill its capacity, only that model is refused: the fast model still runs
+    # on every call and its detection blocks, even with fail_open=True.
+    release = threading.Event()
+    workers = []
+
+    def held_safe(model):
+        workers.append(threading.current_thread())
+        release.wait(5)  # Safety bound if screening regresses and waits for this call.
+        return _safe(model)
+
+    max_workers = 2
+    calls = max_workers + 3
+    slow = _Stub(M2, results=held_safe)
+    fast = _Stub(M1, results=_jailbreak)
+    g = _build(
+        monkeypatch, [slow, fast], parallel=True, timeout_ms=250,
+        max_workers=max_workers, fail_open=True,
+    )
+    try:
+        for _ in range(calls):
+            response = g.screen_input(SAFE_TEXT)
+            assert response.passed is False
+            assert response.blocked_categories == ["jailbreak"]
+            assert [r.model for r in response.results] == [M1.value]
+        # The slow model was refused once max_workers of its calls were left running...
+        assert slow.calls == max_workers
+        # ...but the fast model was never refused.
+        assert fast.calls == calls
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(2)
+
+
 def test_async_backend_exception_blocks_no_scanners(monkeypatch):
     g = _build(monkeypatch, [_Stub(M1), _Stub(M2, exc=RuntimeError("boom"))])
 
@@ -291,24 +481,39 @@ def test_fail_open_true_still_passes_on_error(monkeypatch, scenario):
 def test_weighted_early_exit_not_counted_as_error(monkeypatch):
     # Control: futures left behind by the weighted early block exit are never
     # iterated, so their exceptions are not errors.
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def block_after_start(model):
+        assert started.wait(3)
+        return _jailbreak(model)
+
+    def held_error(model):
+        started.set()
+        release.wait(3)
+        finished.set()
+        raise RuntimeError("down")
+
     weighted = _build(
         monkeypatch,
-        [
-            _Stub(M1, results=_jailbreak),
-            _Stub(M2, exc=RuntimeError("down"), delay=0.5),
-            _Stub(M3, exc=RuntimeError("down"), delay=0.5),
-        ],
+        [_Stub(M1, results=block_after_start), _Stub(M2, results=held_error)],
         parallel=True,
         aggregation=AggregationStrategy.WEIGHTED,
         model_weights={M1.value: 3.0},
+        timeout_ms=300,
     )
-    response = weighted.screen_input(SAFE_TEXT)
+    try:
+        # The early block waits at most timeout_ms, never for the held call.
+        response = weighted.screen_input(SAFE_TEXT)
+        assert not finished.is_set()
+    finally:
+        release.set()
     assert response.passed is False
     assert response.blocked_categories == ["jailbreak"]
     assert response.error is None
 
-    # Positive control: without the early exit the same backends are
-    # iterated and their exceptions block.
+    # Positive control: without the early exit, later exceptions block.
     any_strategy = _build(
         monkeypatch,
         [
@@ -643,7 +848,8 @@ def test_eval_delegate_detection_keeps_its_category(monkeypatch):
 
 def test_scanner_not_run_blocks_when_guardrails_fail_open(monkeypatch):
     # The scanner fails closed on its own; Guardrails fail_open drops backend
-    # errors but not the scanner's block, which the error names.
+    # errors but not the scanner's block. The error names that scanner check
+    # only: the backend's error result is not named when failing open.
     g = _build(monkeypatch, [_Stub(M1, results=lambda m: _error(m, "down"))], fail_open=True)
     g.scanner_pipeline = ScannerPipeline(
         [_eval_delegate(monkeypatch, "error")], parallel=False, fail_fast=False
@@ -1070,6 +1276,24 @@ def test_weighted_early_exit_still_taken_when_blocked(monkeypatch, mode):
     assert not any(r.category == "refused" for r in response.results)
     if mode == "sequential":
         assert slow.calls == 0
+
+
+def test_weighted_early_block_does_not_use_up_worker_capacity(monkeypatch):
+    # A healthy backend still running after an early block finishes within
+    # timeout_ms, so repeated screening never reports capacity exhausted.
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, results=_toxicity(0.9)), _Stub(M2, delay=0.1)],
+        parallel=True,
+        aggregation=AggregationStrategy.WEIGHTED,
+        model_weights={M1.value: 3.0},
+        max_workers=2,
+    )
+    for _ in range(3):
+        response = g.screen_input(SAFE_TEXT)
+        assert response.passed is False
+        assert response.blocked_categories == ["toxicity"]
+        assert response.error is None
 
 
 # ---------------------------------------------------------------------------
