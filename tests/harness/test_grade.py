@@ -1550,6 +1550,17 @@ def test_a_token_with_no_clock_to_render_from_holds_the_trial() -> None:
     assert runner.calls == []
 
 
+@pytest.mark.parametrize("space", [chr(0x00A0), chr(0x202F)])
+def test_a_date_between_nonbreaking_spaces_holds_the_trial(space: str) -> None:
+    message = {"text": f"Due{space}2026-11-20{space}at noon"}
+    moved = _moving(scenarios=[_dated(sent=(message, None, None))])
+
+    assert moved.receipt.failure is not None
+    assert moved.receipt.failure.code == hs.SCENARIO_DATES_PASSED
+    assert moved.schema.writes == []
+    assert moved.runner.calls == []
+
+
 # `starts_with`, `pre_run` and `fixture` as a scenario document has them: the run sends
 # these as written, so a moved world would be described to the agent with its old dates.
 _SENT_WITH_A_DATE = {
