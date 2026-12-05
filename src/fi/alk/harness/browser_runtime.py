@@ -511,22 +511,46 @@ def browser_metadata(context: SpawnContext, world_index: int) -> dict[str, Any]:
 
 
 def reset_world_surface(context: SpawnContext, world_index: int) -> None:
-    """Reset per-world browser/desktop surface and proxy logs between scenarios."""
+    """Reset per-world browser/desktop surface and proxy logs between scenarios. Logged, never raised."""
     desktop = context.desktops.get(world_index)
     if desktop is not None:
-        desktop.reset()
+        try:
+            desktop.reset()
+        except Exception:  # noqa: BLE001 - one surface reset failure must not abort world reset
+            logger.warning(
+                "world %s: desktop reset failed; continuing world reset",
+                world_index,
+                exc_info=True,
+            )
         owned_proxy = getattr(desktop, "_owned_proxy", None)
         if owned_proxy is not None:
-            owned_proxy.clear_requests_log()
+            try:
+                owned_proxy.clear_requests_log()
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "world %s: desktop proxy log clear failed", world_index, exc_info=True
+                )
     else:
         browser = context.browsers.get(world_index)
         if browser is not None:
             reset_fn = getattr(browser, "reset", None)
             if callable(reset_fn):
-                reset_fn()
+                try:
+                    reset_fn()
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "world %s: browser reset failed; continuing world reset",
+                        world_index,
+                        exc_info=True,
+                    )
     proxy = context.egress_proxies.get(world_index)
     if proxy is not None:
-        proxy.clear_requests_log()
+        try:
+            proxy.clear_requests_log()
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "world %s: egress proxy log clear failed", world_index, exc_info=True
+            )
 
 
 def stop_browser(context: SpawnContext, world_index: int) -> None:

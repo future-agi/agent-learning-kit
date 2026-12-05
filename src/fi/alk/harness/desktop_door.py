@@ -1173,16 +1173,22 @@ class DesktopSession:
                     self._xdotool("keyup", "--", mod, timeout=2.0)
                 except Exception:  # noqa: BLE001
                     pass
-        # 2. Clear X11 clipboard and primary selections.
+        # 2. Clear X11 clipboard and primary selections without blocking on xclip's background fork.
+        # xclip -i forks to own the selection and inherits stdout/stderr pipes, so capture_output=True
+        # would hang until the full timeout on every reset.
         xclip = shutil.which("xclip")
         if xclip:
+            clip_kwargs = self._run_as_agent_kwargs(env)
+            clip_kwargs.pop("capture_output", None)
+            clip_kwargs["stdout"] = subprocess.DEVNULL
+            clip_kwargs["stderr"] = subprocess.DEVNULL
             for sel in ("clipboard", "primary"):
                 try:
                     subprocess.run(
                         [xclip, "-selection", sel, "-i"],
                         input="",
                         timeout=2.0,
-                        **self._run_as_agent_kwargs(env),
+                        **clip_kwargs,
                     )
                 except Exception:  # noqa: BLE001
                     pass

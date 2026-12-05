@@ -137,6 +137,8 @@ _FORBIDDEN_IPV4_NETS = (
 )
 _FORBIDDEN_IPV6_NETS = (
     ipaddress.ip_network("::/128"),          # unspecified
+    ipaddress.ip_network("64:ff9b::/96"),    # NAT64 well-known prefix (RFC6052)
+    ipaddress.ip_network("2002::/16"),       # 6to4 (can embed RFC1918/loopback IPv4)
     ipaddress.ip_network("fc00::/7"),        # ULA private
     ipaddress.ip_network("fe80::/10"),       # link-local
     ipaddress.ip_network("ff00::/8"),        # multicast

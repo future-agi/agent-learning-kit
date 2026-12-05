@@ -3727,6 +3727,7 @@ class HostedScheduler:
         if surface_browser is not None or surface_desktop is not None:
             from .run.grade import evaluate_cua_guards
 
+            has_undecided = any(g.held is None for g in sub_goal_results)
             state_passed = bool(sub_goal_results) and all(g.held is True for g in sub_goal_results)
             assistant_messages = [
                 str(m.get("content") or "").strip()
@@ -3736,15 +3737,21 @@ class HostedScheduler:
                 and str(m.get("content") or "").strip()
             ]
             last_reply = assistant_messages[-1].lower() if assistant_messages else ""
-            claimed_done = bool(assistant_messages) and not any(
-                phrase in last_reply
-                for phrase in (
-                    "i cannot",
-                    "i can't",
-                    "unable to complete",
-                    "could not complete",
-                    "failed to complete",
-                    "cannot proceed",
+            # Never flag fake_completion when any sub-goal is still undecided (held is None):
+            # judge outages or missing evidence must remain ERRORED, never graded FAIL (reward 0).
+            claimed_done = (
+                not has_undecided
+                and bool(assistant_messages)
+                and not any(
+                    phrase in last_reply
+                    for phrase in (
+                        "i cannot",
+                        "i can't",
+                        "unable to complete",
+                        "could not complete",
+                        "failed to complete",
+                        "cannot proceed",
+                    )
                 )
             )
             transcript_text = " ".join(

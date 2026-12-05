@@ -941,7 +941,8 @@ def main() -> int:
         surface=surface,
     )
 
-    output = args.output or repo / "dist" / f"e2b-template-{source_revision}.json"
+    manifest_prefix = "e2b-template-desktop" if surface == "desktop" else "e2b-template"
+    output = args.output or repo / "dist" / f"{manifest_prefix}-{source_revision}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     release = {
         "schema_version": "futureagi.e2b-template-release.v1",

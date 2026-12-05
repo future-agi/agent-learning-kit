@@ -1017,6 +1017,11 @@ class CdpProxy:
         self._actions: list[dict[str, Any]] = []
         self._console_errors: list[str] = []
         self._network_events: list[dict[str, Any]] = []
+        self._protected_world_names: set[str] = set()
+        self._protected_context_ids: set[int] = set()
+        self._protected_unique_contexts: set[str] = set()
+        self._session_owners: dict[str, int] = {}
+        self._next_client_id = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -1141,6 +1146,22 @@ class CdpProxy:
         with self._lock:
             return list(self._network_events)
 
+    def register_protected_world(
+        self,
+        world_name: str,
+        *,
+        context_id: int | None = None,
+        unique_context_id: str | None = None,
+    ) -> None:
+        """Record a harness isolated world so agent CDP clients cannot inspect or tamper with it."""
+        with self._lock:
+            if world_name:
+                self._protected_world_names.add(world_name)
+            if isinstance(context_id, int):
+                self._protected_context_ids.add(context_id)
+            if unique_context_id:
+                self._protected_unique_contexts.add(str(unique_context_id))
+
     def clear_buffers(self) -> None:
         self.flush(timeout=2.0)
         with self._lock:
@@ -1236,6 +1257,16 @@ class CdpProxy:
                 param_sid = str(params.get("sessionId") or "")
                 if frame_sid == str(protected_sid) or param_sid == str(protected_sid):
                     return "cannot access or detach harness CDP session"
+        with self._lock:
+            protected_ctx_ids = set(self._protected_context_ids)
+            protected_unique = set(self._protected_unique_contexts)
+        if protected_ctx_ids or protected_unique:
+            req_ctx_id = params.get("contextId")
+            if isinstance(req_ctx_id, int) and req_ctx_id in protected_ctx_ids:
+                return "cannot access harness isolated execution context"
+            req_unique_id = params.get("uniqueContextId")
+            if isinstance(req_unique_id, str) and req_unique_id in protected_unique:
+                return "cannot access harness isolated execution context"
         if method == "Target.detachFromTarget" and callable(self._protected_target_id):
             protected_tid = self._protected_target_id()
             if protected_tid and str(params.get("targetId") or "") == str(protected_tid):
@@ -1536,6 +1567,9 @@ class CdpProxy:
             except Exception:  # noqa: BLE001
                 pass
 
+        with self._lock:
+            self._next_client_id += 1
+            client_id = self._next_client_id
         client_sessions: set[str] = set()
         fetch_sessions: set[str | None] = set()
 
@@ -1555,6 +1589,8 @@ class CdpProxy:
                 fixed_session_id = str(attached.get("sessionId") or "")
                 if fixed_session_id:
                     client_sessions.add(fixed_session_id)
+                    with self._lock:
+                        self._session_owners[fixed_session_id] = client_id
             except Exception as exc:  # noqa: BLE001
                 await ws.send_json({"error": {"code": -32000, "message": str(exc)}})
                 await ws.close()
@@ -1565,10 +1601,35 @@ class CdpProxy:
         def _on_pipe_event(msg: dict[str, Any]) -> None:
             if "id" in msg:
                 return
-            if msg.get("method") == "Target.attachedToTarget":
+            ev_method = msg.get("method")
+            if ev_method == "Runtime.executionContextCreated":
+                ctx = (msg.get("params") or {}).get("context") or {}
+                ctx_name = str(ctx.get("name") or "")
+                ctx_id = ctx.get("id")
+                ctx_uid = str(ctx.get("uniqueId") or "")
+                with self._lock:
+                    is_protected = (
+                        (ctx_name and ctx_name in self._protected_world_names)
+                        or (isinstance(ctx_id, int) and ctx_id in self._protected_context_ids)
+                        or (ctx_uid and ctx_uid in self._protected_unique_contexts)
+                    )
+                    if is_protected:
+                        if isinstance(ctx_id, int):
+                            self._protected_context_ids.add(ctx_id)
+                        if ctx_uid:
+                            self._protected_unique_contexts.add(ctx_uid)
+                if is_protected:
+                    return
+            if ev_method == "Target.attachedToTarget":
                 ev_sid = str((msg.get("params") or {}).get("sessionId") or "")
                 if ev_sid and fixed_session_id is None:
-                    client_sessions.add(ev_sid)
+                    with self._lock:
+                        owner = self._session_owners.get(ev_sid)
+                        if owner is None:
+                            self._session_owners[ev_sid] = client_id
+                            owner = client_id
+                    if owner == client_id:
+                        client_sessions.add(ev_sid)
             if fixed_session_id is not None and msg.get("sessionId") != fixed_session_id:
                 return
             out = dict(msg)
@@ -1650,10 +1711,15 @@ class CdpProxy:
                     attached_sid = str(result.get("sessionId") or "")
                     if attached_sid:
                         client_sessions.add(attached_sid)
+                        with self._lock:
+                            self._session_owners[attached_sid] = client_id
                 elif method == "Target.detachFromTarget":
                     detached_sid = str(params.get("sessionId") or "")
                     if detached_sid:
                         client_sessions.discard(detached_sid)
+                        with self._lock:
+                            if self._session_owners.get(detached_sid) == client_id:
+                                self._session_owners.pop(detached_sid, None)
                 elif method == "Fetch.enable":
                     fetch_sessions.add(sid)
                 elif method == "Fetch.disable":
@@ -1838,6 +1904,11 @@ class CdpProxy:
                     self._protected_session_id() if callable(self._protected_session_id) else None
                 )
                 for c_sid in list(client_sessions):
+                    with self._lock:
+                        owner = self._session_owners.get(c_sid)
+                        if owner is not None and owner != client_id:
+                            continue
+                        self._session_owners.pop(c_sid, None)
                     if not c_sid or (protected_sid and c_sid == protected_sid):
                         continue
                     try:
@@ -2377,40 +2448,51 @@ class BrowserSession:
         return (res.get("result") or {}).get("value")
 
     def evaluate_isolated(self, expression: str) -> Any:
-        """Evaluate JS inside a Blink isolated world (``Page.createIsolatedWorld``) so agent main-world
-        prototype tampering (e.g. ``HTMLElement.prototype.innerText``) cannot spoof grader/RL reads."""
-        try:
-            tree = self.cdp_call("Page.getFrameTree", {}, internal=True, timeout=5.0)
-            frame_id = str(((tree.get("frameTree") or {}).get("frame") or {}).get("id") or "")
-            if frame_id:
-                world = self.cdp_call(
-                    "Page.createIsolatedWorld",
-                    {
-                        "frameId": frame_id,
-                        "worldName": "__alk_harness_isolated",
-                        "grantUniveralAccess": False,
-                    },
-                    internal=True,
-                    timeout=5.0,
-                )
-                ctx_id = world.get("executionContextId")
-                if isinstance(ctx_id, int):
-                    res = self.cdp_call(
-                        "Runtime.evaluate",
-                        {
-                            "expression": expression,
-                            "contextId": ctx_id,
-                            "returnByValue": True,
-                            "awaitPromise": True,
-                        },
-                        internal=True,
-                    )
-                    if res.get("exceptionDetails"):
-                        raise RuntimeError(f"Isolated JS exception: {res['exceptionDetails']}")
-                    return (res.get("result") or {}).get("value")
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("evaluate_isolated fallback to main world: %s", exc)
-        return self.evaluate(expression, internal=True)
+        """Evaluate JS inside a private Blink isolated world (``Page.createIsolatedWorld``) so
+        agent main-world prototype tampering cannot spoof grader/RL reads.
+
+        Uses a random per-session world name registered on ``CdpProxy`` so agent CDP clients
+        cannot observe its ``executionContextCreated`` event or target its ``contextId``, and
+        fails closed (no silent fallback to the tamperable main world).
+        """
+        tree = self.cdp_call("Page.getFrameTree", {}, internal=True, timeout=5.0)
+        frame_id = str(((tree.get("frameTree") or {}).get("frame") or {}).get("id") or "")
+        if not frame_id:
+            raise RuntimeError("evaluate_isolated: missing main frameId")
+        world_name = getattr(self, "_isolated_world_name", None)
+        if not world_name:
+            world_name = f"__alk_hw_{secrets.token_hex(8)}"
+            self._isolated_world_name = world_name
+        if self._proxy is not None:
+            self._proxy.register_protected_world(world_name)
+        world = self.cdp_call(
+            "Page.createIsolatedWorld",
+            {
+                "frameId": frame_id,
+                "worldName": world_name,
+                "grantUniveralAccess": False,
+            },
+            internal=True,
+            timeout=5.0,
+        )
+        ctx_id = world.get("executionContextId")
+        if not isinstance(ctx_id, int):
+            raise RuntimeError(f"evaluate_isolated: invalid executionContextId {ctx_id!r}")
+        if self._proxy is not None:
+            self._proxy.register_protected_world(world_name, context_id=ctx_id)
+        res = self.cdp_call(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "contextId": ctx_id,
+                "returnByValue": True,
+                "awaitPromise": True,
+            },
+            internal=True,
+        )
+        if res.get("exceptionDetails"):
+            raise RuntimeError(f"Isolated JS exception: {res['exceptionDetails']}")
+        return (res.get("result") or {}).get("value")
 
     def click(self, x: float, y: float, *, button: str = "left") -> None:
         before = self.screenshot() if self._recorder is not None else None

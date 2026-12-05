@@ -599,6 +599,8 @@ def test_p0_ci_workflow_runs_cua_browser_and_desktop_xvfb_jobs_without_skips() -
         ("::ffff:10.0.0.5", True),
         ("fc00::1", True),
         ("fe80::1", True),
+        ("64:ff9b::10.0.0.1", True),
+        ("2002:0a00:0001::1", True),
         ("93.184.216.34", False),
         ("203.0.113.7", False),
         ("2001:db8::1", False),
@@ -844,3 +846,83 @@ def test_p1_curriculum_rungs_cumulative_and_builtin_actors_permitted(tmp_path: P
         )
     )
     assert out_l4.status == 200
+
+
+# ---------------------------------------------------------------------------
+# 9. Quality-gate P1 follow-ups (isolated world, xclip DEVNULL, svc-browser, reset guard)
+# ---------------------------------------------------------------------------
+
+
+def test_qg_cdp_proxy_blocks_harness_isolated_world_and_fails_closed(tmp_path: Path) -> None:
+    proxy = CdpProxy(transport=None)
+    proxy.register_protected_world("__alk_hw_deadbeef", context_id=42, unique_context_id="u-42")
+
+    assert "isolated execution context" in (
+        proxy._blocked_reason({"method": "Runtime.evaluate", "params": {"expression": "1", "contextId": 42}}) or ""
+    )
+    assert "isolated execution context" in (
+        proxy._blocked_reason(
+            {"method": "Runtime.callFunctionOn", "params": {"functionDeclaration": "() => 1", "uniqueContextId": "u-42"}}
+        )
+        or ""
+    )
+    # Normal main-world contextId stays permitted.
+    assert proxy._blocked_reason({"method": "Runtime.evaluate", "params": {"expression": "1", "contextId": 1}}) is None
+
+    # evaluate_isolated must fail closed instead of falling back to tamperable main world.
+    from fi.alk.harness.browser_door import BrowserSession
+
+    sess = BrowserSession(work_dir=tmp_path)
+    sess.cdp_call = lambda method, *_a, **_kw: (_ for _ in ()).throw(RuntimeError("isolated_failed"))  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="isolated_failed"):
+        sess.evaluate_isolated("document.body.innerText")
+
+
+def test_qg_desktop_reset_xclip_uses_devnull_without_capture_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sess = DesktopSession(work_dir=tmp_path)
+    sess._display_num = 99
+    calls: list[dict[str, Any]] = []
+
+    def fake_which(cmd: str) -> str | None:
+        return "/usr/bin/xclip" if cmd == "xclip" else None
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        calls.append({"cmd": cmd, "kwargs": kwargs})
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("fi.alk.harness.desktop_door.shutil.which", fake_which)
+    monkeypatch.setattr("fi.alk.harness.desktop_door.subprocess.run", fake_run)
+    sess._clean_desktop_runtime_state()
+
+    assert len(calls) == 2
+    for call in calls:
+        assert "capture_output" not in call["kwargs"]
+        assert call["kwargs"]["stdout"] is subprocess.DEVNULL
+        assert call["kwargs"]["stderr"] is subprocess.DEVNULL
+
+
+def test_qg_reset_world_surface_catches_browser_reset_errors() -> None:
+    from fi.alk.harness.browser_runtime import reset_world_surface
+
+    cleared: list[str] = []
+
+    class _BrokenBrowser:
+        def reset(self) -> None:
+            raise RuntimeError("chromium crashed")
+
+    class _Proxy:
+        def clear_requests_log(self) -> None:
+            cleared.append("proxy")
+
+    ctx = SimpleNamespace(desktops={}, browsers={0: _BrokenBrowser()}, egress_proxies={0: _Proxy()})
+    reset_world_surface(ctx, 0)  # type: ignore[arg-type]
+    assert cleared == ["proxy"]
+
+
+def test_qg_dockerfile_hosted_provisions_svc_browser_uid() -> None:
+    repo = Path(__file__).resolve().parents[2]
+    dockerfile = (repo / "Dockerfile.hosted").read_text(encoding="utf-8")
+    assert "groupadd --gid 2005 svc-browser" in dockerfile
+    assert "useradd --uid 2005 --gid 2005" in dockerfile
