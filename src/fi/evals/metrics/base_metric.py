@@ -131,7 +131,9 @@ class BaseMetric(Generic[BaseMetricInputType], ABC):
                 output=output,
                 reason=reason,
                 runtime=runtime_ms,
-                output_type="score",  # Default, can be customized if needed
+                # Keep the legacy numeric fallback, but distinguish its diagnostic
+                # from the explanation of a measured score during span enrichment.
+                output_type="error" if isinstance(prepared_item, Exception) else "score",
             )
             eval_results.append(eval_result)
 

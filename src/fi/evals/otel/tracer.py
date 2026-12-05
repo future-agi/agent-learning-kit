@@ -15,6 +15,7 @@ from .config import (
     ExporterConfig,
     SamplingStrategy,
 )
+from . import content_policy
 from .content_policy import redaction_patterns, reset_content_policy, set_content_policy
 from .types import ExporterType, ProcessorType
 from .processors import (
@@ -402,6 +403,37 @@ def is_tracing_enabled() -> bool:
     return _is_initialized and _tracer_provider is not None
 
 
+def _record_span_error(span, error, capture_prompts=None, capture_completions=None):
+    if not OTEL_AVAILABLE:
+        return
+    from opentelemetry.trace import Status, StatusCode
+
+    # A provider error may quote either side of a conversation. Never pass the
+    # exception to record_exception: its traceback can include source and chained errors.
+    message = content_policy.apply_error(error, capture_prompts, capture_completions)
+    span.set_status(Status(StatusCode.ERROR, message))
+    attributes = {"exception.type": type(error).__qualname__}
+    if message is not None:
+        attributes["exception.message"] = message
+    span.add_event("exception", attributes=attributes)
+
+
+@contextmanager
+def _start_span(tracer, name, *, attributes=None, capture_prompts=None, capture_completions=None):
+    # Otherwise OTEL records the escaping exception again, without redaction.
+    with tracer.start_as_current_span(
+        name, attributes=attributes, record_exception=False, set_status_on_exception=False
+    ) as span:
+        try:
+            yield span
+        except BaseException as error:
+            try:
+                _record_span_error(span, error, capture_prompts, capture_completions)
+            except Exception:
+                logger.debug("Could not record the span failure")
+            raise
+
+
 @contextmanager
 def trace_llm_call(
     name: str,
@@ -443,7 +475,7 @@ def trace_llm_call(
         span_attrs[GenAIAttributes.PROVIDER_NAME] = system
     span_attrs.update(attributes)
 
-    with tracer.start_as_current_span(name, attributes=span_attrs) as span:
+    with _start_span(tracer, name, attributes=span_attrs) as span:
         yield span
 
 
