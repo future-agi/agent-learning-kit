@@ -4413,6 +4413,64 @@ def test_apply_seed_file_raises_seed_failed_on_nonzero_exit(tmp_path: Path) -> N
     assert "syntax error" in str(excinfo.value)
 
 
+def test_trigger_toggles_after_copy_rows_with_an_apostrophe_all_become_replica_switches(tmp_path: Path) -> None:
+    """A lone apostrophe in a COPY ... FROM stdin row (O'Brien) is data, not the start of a string: every toggle line
+    after its `\\.` is still rewritten, and a row that reads like a toggle line is kept as data."""
+    file = tmp_path / "seed.sql"
+    file.write_text(
+        "ALTER TABLE public.riders DISABLE TRIGGER ALL;\n"
+        "COPY public.riders (id, name) FROM stdin;\n"
+        "1\tO'Brien\n"
+        "\\.\n"
+        "ALTER TABLE public.riders ENABLE TRIGGER ALL;\n"
+        "ALTER TABLE public.trips DISABLE TRIGGER ALL;\n"
+        "COPY public.trips (note) FROM stdin;\n"
+        "ALTER TABLE public.trips ENABLE TRIGGER ALL;\n"
+        "\\.\n"
+        "ALTER TABLE public.trips ENABLE TRIGGER ALL;\n",
+        encoding="utf-8",
+    )
+
+    rewritten, changed = pr._without_trigger_toggles(file)
+
+    assert changed == 4
+    assert rewritten.read_text(encoding="utf-8").splitlines() == [
+        "SET session_replication_role = replica;  -- was: ALTER TABLE public.riders DISABLE TRIGGER ALL;",
+        "COPY public.riders (id, name) FROM stdin;",
+        "1\tO'Brien",
+        "\\.",
+        "SET session_replication_role = DEFAULT;  -- was: ALTER TABLE public.riders ENABLE TRIGGER ALL;",
+        "SET session_replication_role = replica;  -- was: ALTER TABLE public.trips DISABLE TRIGGER ALL;",
+        "COPY public.trips (note) FROM stdin;",
+        "ALTER TABLE public.trips ENABLE TRIGGER ALL;",
+        "\\.",
+        "SET session_replication_role = DEFAULT;  -- was: ALTER TABLE public.trips ENABLE TRIGGER ALL;",
+    ]
+
+
+def test_ownership_lines_after_copy_rows_with_an_apostrophe_are_still_left_out(tmp_path: Path) -> None:
+    file = tmp_path / "schema.sql"
+    file.write_text(
+        "COPY public.notes (body) FROM stdin;\n"
+        "don't\n"
+        "ALTER TABLE public.notes OWNER TO postgres;\n"
+        "\\.\n"
+        "ALTER TABLE public.notes OWNER TO postgres;\n",
+        encoding="utf-8",
+    )
+
+    filtered, skipped = pr._without_ownership(file)
+
+    assert skipped == 1
+    assert filtered.read_text(encoding="utf-8").splitlines() == [
+        "COPY public.notes (body) FROM stdin;",
+        "don't",
+        "ALTER TABLE public.notes OWNER TO postgres;",
+        "\\.",
+        "-- left out by the harness (ownership): ALTER TABLE public.notes OWNER TO postgres;",
+    ]
+
+
 def test_apply_seed_file_rabbitmq_import_failure_is_seed_failed(tmp_path: Path) -> None:
     """rabbitmq's own definitions-import failure is customer-authored seed CONTENT
     (§2f `seed_failed`, deterministic, NOT retried), never `store_statement_failed` (the
