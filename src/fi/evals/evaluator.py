@@ -12,7 +12,11 @@ from fi.api.types import HttpMethod, RequestConfig
 from fi.evals.execution import Execution, _normalize_status
 from fi.evals.templates import EvalTemplate
 from fi.evals.types import BatchRunResult, EvalResult
-from fi.utils.errors import EvaluationBatchDenied, InvalidAuthError
+from fi.utils.errors import (
+    EvaluationBadRequestError,
+    EvaluationBatchDenied,
+    InvalidAuthError,
+)
 from fi.utils.routes import Routes
 
 def _coerce_to_api_input(value: Any) -> Any:
@@ -49,43 +53,63 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
 
     @classmethod
     def _handle_error(cls, response: Response) -> None:
-        if response.status_code == 400:
-            raise Exception(
-                f"Evaluation failed with a 400 Bad Request. Please check your input data and evaluation configuration. Response: {response.text}"
-            )
-        elif response.status_code == 403:
+        if response.status_code == 403:
             raise InvalidAuthError()
-        elif response.status_code in (402, 429):
-            cls._raise_if_batch_denied(response)
+        cls._raise_if_batch_denied(response)
+        if response.status_code == 400:
+            raise EvaluationBadRequestError(
+                "Evaluation failed with a 400 Bad Request. Please check your "
+                "input data and evaluation configuration. "
+                f"Response: {response.text}"
+            )
         raise Exception(
             f"Error in evaluation: {response.status_code}, response: {response.text}"
         )
 
     @classmethod
     def _raise_if_batch_denied(cls, response: Response) -> None:
-        """Raise EvaluationBatchDenied for a batch refused partway by a usage limit.
+        """Raise EvaluationBatchDenied when the response reports a stopped batch.
 
-        The backend reports items that already ran in ``completed_results`` and the
-        first item that did not run in ``failed_index``.
+        The response reports items that already ran in ``completed_results`` and
+        the first item that did not run in ``failed_index``. For 402 and 429,
+        any ``completed_results`` list (including empty) stops retries; for any
+        other status, a non-empty list stops retries so already-run items are
+        kept and never resent.
         """
         try:
             body = response.json()
         except ValueError:
             return
-        if not isinstance(body, dict) or not isinstance(
-            body.get("completed_results"), list
-        ):
+        if not isinstance(body, dict):
+            return
+        completed_results = body.get("completed_results")
+        if not isinstance(completed_results, list):
+            return
+        if not completed_results and response.status_code not in (402, 429):
             return
         failed_index = body.get("failed_index")
+        if (
+            isinstance(failed_index, bool)
+            or not isinstance(failed_index, int)
+            or failed_index < 0
+        ):
+            failed_index = None
+        default_message = (
+            f"Evaluation refused by a usage limit ({response.status_code})"
+            if response.status_code in (402, 429)
+            else f"Evaluation stopped partway ({response.status_code})"
+        )
         raise EvaluationBatchDenied(
             message=str(
                 body.get("message")
-                or f"Evaluation refused by a usage limit ({response.status_code})"
+                or body.get("detail")
+                or body.get("result")
+                or default_message
             ),
             status_code=response.status_code,
             code=body.get("code"),
-            completed_results=body["completed_results"],
-            failed_index=failed_index if isinstance(failed_index, int) else None,
+            completed_results=completed_results,
+            failed_index=failed_index,
         )
 
     @classmethod
@@ -131,6 +155,8 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
                             "error_localizer_enabled"
                         ),
                         error_localizer=evaluation.get("error_localizer"),
+                        skipped_step=evaluation.get("skipped_step"),
+                        refusal_code=evaluation.get("error_code"),
                     )
                 )
 

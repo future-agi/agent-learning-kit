@@ -4,6 +4,7 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Evaluation calls (`Evaluator.evaluate`) now read a stopped batch directly from `completed_results` and `failed_index` in the response body regardless of HTTP status, keeping finished items without resending the batch; HTTP 400 responses are no longer retried (including `Protect.protect(..., use_flash=True)`, while ordinary Protect checks keep their own handler), while 500 responses without completed results are still retried. `EvalResult` now exposes optional `skipped_step` and `refusal_code` fields reported by the API.
 - RL training sessions: each published tool's listing carries its arguments' schema (types,
   descriptions, which are required, and the fields of an object argument); a call with a missing or
   wrongly typed argument is refused with the reason, and nothing runs; the terminal result says how
