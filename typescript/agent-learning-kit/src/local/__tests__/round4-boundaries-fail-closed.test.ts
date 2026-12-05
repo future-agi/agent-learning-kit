@@ -199,7 +199,8 @@ describe('round 4 direct-entry boundaries', () => {
             expect(() => selectMetrics(chars, input, config as any)).toThrow('EVALUATION_CONFIG_INVALID');
         }
         expect(selectMetrics(chars, input).some(metric => metric.name === 'is_json')).toBe(true);
-        expect(selectMetrics(chars, input, { maxMetrics: 0 })).toEqual([]);
+        // maxMetrics never cuts security checks; only they remain at zero.
+        expect(selectMetrics(chars, input, { maxMetrics: 0 }).map(metric => metric.name)).toEqual(['secrets_detection']);
     });
     test('R4-B16 selection captures characteristics, input and config once', () => {
         const input = { response: text, query: text, context: [text], reference: text };

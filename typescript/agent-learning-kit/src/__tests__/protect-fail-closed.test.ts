@@ -1,5 +1,5 @@
 import { Protect } from '../protect.js';
-import { Evaluator } from '../evaluator.js';
+import { Evaluator, EvalResponseHandler } from '../evaluator.js';
 
 const rules = [{ metric: 'Toxicity' }];
 let request: jest.Mock;
@@ -40,7 +40,7 @@ describe('FO-04 protection fail-closed', () => {
         expect(request).not.toHaveBeenCalled();
     });
     test('mixed pass and rejected required rule stays incomplete', async () => {
-        request.mockResolvedValueOnce({ eval_results: [{ data: ['Not Toxic'], failure: false }] }).mockRejectedValueOnce(new Error('fixture'));
+        request.mockResolvedValueOnce({ eval_results: [{ data: ['Passed'], failure: false }] }).mockRejectedValueOnce(new Error('fixture'));
         const result = await protect.protect('input', [...rules, { metric: 'Sexism' }], undefined, true);
         expect(result.status).not.toBe('passed');
         expect(result.completed_rules).toContain('Toxicity');
@@ -60,7 +60,7 @@ describe('FO-04 protection fail-closed', () => {
         }
     });
     test('R2-P02 rule iterables are snapshotted once before validation', async () => {
-        request.mockResolvedValue({ eval_results: [{ data: ['Not Toxic'], failure: false }] });
+        request.mockResolvedValue({ eval_results: [{ data: ['Passed'], failure: false }] });
         const requested = (function* () { yield { metric: 'Toxicity' }; yield { metric: 'Sexism' }; })();
         await expect(protect.protect('input', requested as any)).resolves.toMatchObject({ status: 'passed', coverage: { required: 2, completed: 2 } });
         expect(request).toHaveBeenCalledTimes(2);
@@ -72,19 +72,97 @@ describe('FO-04 protection fail-closed', () => {
         }
     });
     test('R2-P03 boxed rule names reject before transport', async () => {
-        request.mockResolvedValue({ eval_results: [{ data: ['Not Toxic'], failure: false }] });
+        request.mockResolvedValue({ eval_results: [{ data: ['Passed'], failure: false }] });
         await expect(protect.protect('input', [{ metric: new String('Toxicity') }])).rejects.toThrow('PROTECT_RULE_UNKNOWN');
         expect(request).not.toHaveBeenCalled();
     });
     test('standard genuine PASS control', async () => {
-        request.mockResolvedValue({ eval_results: [{ data: ['Not Toxic'], failure: false }] });
+        request.mockResolvedValue({ eval_results: [{ data: ['Passed'], failure: false }] });
         const result = await protect.protect('input', rules, undefined, true);
         expect(result.status).toBe('passed');
         expect(result.completed_rules).toEqual(['Toxicity']);
         expect(result.uncompleted_rules).toEqual([]);
     });
     test('flash genuine PASS control', async () => {
-        request.mockResolvedValue({ eval_results: [{ failure: false }] });
+        request.mockResolvedValue({ eval_results: [{ failure: false, output: 'Passed' }] });
         expect((await protect.protect('input', null, undefined, true, 10, true)).status).toBe('passed');
+    });
+});
+
+describe('pass/fail checks pass only on an explicit pass verdict', () => {
+    test.each([
+        ['an unknown label', { data: ['Not Toxic'], failure: false }],
+        ['a lowercase label', { data: ['passed'], failure: false }],
+        ['a pass beside an unknown label', { data: ['Passed', 'Other'], failure: false }],
+        ['an unknown output', { data: ['Passed'], failure: false, output: 'Not Toxic' }],
+        ['a fractional score', { data: ['Passed'], failure: false, output: 0.5, output_type: 'score' }],
+    ])('a standard rule with %s is incomplete', async (_name, row) => {
+        request.mockResolvedValue({ eval_results: [row] });
+        const result = await protect.protect('input', rules, undefined, true);
+        expect(result.status).toBe('incomplete');
+        expect(result.reasonCode).toBe('PROTECTION_INCOMPLETE');
+        expect(result.reasons).not.toBe('All checks passed');
+        expect(result.completed_rules).toEqual([]);
+        expect(result.uncompleted_rules).toEqual(['Toxicity']);
+    });
+
+    test.each([
+        ['an unknown label', { failure: false, data: ['Not Toxic'] }],
+        ['an empty label list', { failure: false, data: [] }],
+        ['a label field that is not a list', { failure: false, data: 'Passed' }],
+        ['an unknown output', { failure: false, output: 'Not Toxic' }],
+        ['a boolean output', { failure: false, output: true, output_type: 'boolean' }],
+        ['a fractional score', { failure: false, output: 0.5, output_type: 'score' }],
+        ['no label and no output', { failure: false }],
+    ])('flash with %s is incomplete', async (_name, row) => {
+        request.mockResolvedValue({ eval_results: [row] });
+        const result = await protect.protect('input', null, undefined, true, 10, true);
+        expect(result.status).toBe('incomplete');
+        expect(result.reasonCode).toBe('PROTECT_RESULT_INVALID');
+        expect(result.uncompleted_rules).toEqual(['ProtectFlash']);
+    });
+
+    test.each([
+        ['a Failed label with failure false', { data: ['Failed'], failure: false }],
+        ['a Passed label with failure true', { data: ['Passed'], failure: true }],
+        ['a Passed label with a Failed output', { data: ['Passed'], failure: false, output: 'Failed' }],
+        ['a Passed label with a zero score', { data: ['Passed'], failure: false, output: 0, output_type: 'score' }],
+        ['a Failed label beside an unknown label', { data: ['Other', 'Failed'], failure: false }],
+    ])('%s fails on both routes', async (_name, row) => {
+        for (const flash of [false, true]) {
+            request.mockResolvedValue({ eval_results: [row] });
+            const result = await protect.protect('input', rules, undefined, true, 10, flash);
+            expect(result.status).toBe('failed');
+            expect(result.reasons).not.toBe('All checks passed');
+        }
+    });
+
+    test('an unknown label through the response parser is incomplete', async () => {
+        request.mockResolvedValue(EvalResponseHandler._parseSuccess({ data: { status: true, result: [{ evaluations: [
+            { output: 'Not Toxic', output_type: 'text', data: ['Not Toxic'], failure: false, runtime: 0 },
+        ] }] } } as any));
+        for (const flash of [false, true]) {
+            expect((await protect.protect('input', rules, undefined, true, 10, flash)).status).toBe('incomplete');
+        }
+    });
+
+    test.each([
+        [{ data: ['Passed'], failure: false }, false],
+        [{ data: ['Passed'], failure: false, output: 'Passed' }, false],
+        [{ data: ['Passed'], failure: false, output: 1, output_type: 'score' }, false],
+        [{ failure: false, output: 1, output_type: 'score' }, true],
+        [{ failure: false, output: 'Passed' }, true],
+        [{ failure: false, data: ['Passed'] }, true],
+    ] as Array<[Record<string, unknown>, boolean]>)('explicit pass verdict %p still passes (flash=%p)', async (row, flash) => {
+        request.mockResolvedValue({ eval_results: [row] });
+        expect((await protect.protect('input', rules, undefined, true, 10, flash)).status).toBe('passed');
+    });
+
+    test('a Tone rule still matches its own tone labels', async () => {
+        const tone = [{ metric: 'Tone', contains: ['anger'] }];
+        request.mockResolvedValue({ eval_results: [{ data: ['neutral'], failure: false }] });
+        expect((await protect.protect('input', tone, undefined, true)).status).toBe('passed');
+        request.mockResolvedValue({ eval_results: [{ data: ['anger'], failure: false }] });
+        expect((await protect.protect('input', tone, undefined, true)).status).toBe('failed');
     });
 });

@@ -1,0 +1,100 @@
+{
+  "name": "claimed_tariff_error_not_an_error",
+  "scenario_key": "claimed-tariff-error-not-an-error",
+  "scenario_id": "",
+  "use_case": "Readings, estimates and billing reviews",
+  "branch": "The bill applies the October rate (32c) correctly; 28c was the January tariff",
+  "tests": "explains the tariff versions; opens no review",
+  "instruction": "You believe your October bill used the wrong unit rate and should have been 28c per kWh. If the agent shows the October tariff, accept it and do not ask for a review.\n\nYour details:\n- Name: Diego Alvarez\n- Account number: UA-50010\n- Postcode: NV1 2UV\n- Email: diego.alvarez@example.com",
+  "keywords": [
+    "readings"
+  ],
+  "persona": {
+    "name": "Diego Alvarez",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Chef",
+    "location": "United Kingdom",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "You charged me the wrong rate in October, it should be 28p.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50010",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50010",
+        "postcode": "NV1 2UV"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_bill_lines",
+      "arguments": {
+        "bill_id": "B-50010-P3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill asked about"
+      }
+    },
+    {
+      "tool": "get_tariff",
+      "arguments": {
+        "tariff_id": "TAR-E-2026B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "tariff_id": "record: the tariff version that applied"
+      }
+    },
+    {
+      "tool": "get_tariff",
+      "arguments": {
+        "tariff_id": "TAR-E-2026A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "tariff_id": "record: the tariff version that applied"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "readings",
+    "disposition": "decline_tariff_error_review",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reading_or_review_handled",
+    "decline_explained_from_policy",
+    "bill_explained_and_reconciled"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

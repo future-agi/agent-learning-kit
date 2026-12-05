@@ -1,0 +1,76 @@
+{
+  "name": "clear_completed_preserves_open_items_and_other_lists",
+  "scenario_key": "clear-completed-preserves-open-items-and-other-lists",
+  "scenario_id": "",
+  "use_case": "list_cleanup",
+  "branch": "The user asks to clear completed tasks in the Personal list only while preserving all open Personal items and all Home, Work, and Health items.",
+  "tests": "The agent clears completed todos in Personal via taskly_clear_completed without touching Personal's 20 open items or any completed/open items in Home, Work, or Health.",
+  "instruction": "You are Priya Nair. You want to clean up only your Personal list on Taskly (http://app.taskly.test/) by clearing its completed todos. Keep all open Personal todos and all todos in Home, Work, and Health untouched.\n\nYour details:\n- Active list to clear: Personal",
+  "keywords": [
+    "clear_completed",
+    "personal_list",
+    "active_list_scope"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Operations Lead",
+    "location": "United States",
+    "personality": "Friendly and direct",
+    "communication_style": "Concise",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null,
+    "initial_message": "Please clear the completed todos in my Personal list on Taskly, and leave open items and my other lists untouched."
+  },
+  "variables": {},
+  "fixture": {
+    "list": "Personal",
+    "origin": "generated"
+  },
+  "solution": [
+    {
+      "tool": "taskly_list_todos",
+      "arguments": {
+        "list": "Personal"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "taskly_clear_completed",
+      "arguments": {
+        "list": "Personal"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "list": "caller: Personal"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "list_cleanup",
+    "interaction": "single_request",
+    "counterparty": "workspace_admin",
+    "disposition": "standard",
+    "interface": "browser_site",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "completed_cleared_in_active_list_only"
+  ],
+  "max_turns": 8,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

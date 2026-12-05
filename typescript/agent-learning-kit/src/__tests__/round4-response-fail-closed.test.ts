@@ -74,7 +74,7 @@ describe.each([false, true])('R4 response Protect route flash=%s', flash => {
     });
 
     test('R4-R04 minimal legacy and genuine completed verdicts remain sufficient', async () => {
-        const minimal = flash ? { failure: false } : { failure: false, data: ['Passed'] };
+        const minimal = flash ? { failure: false, output: 'Passed' } : { failure: false, data: ['Passed'] };
         expect((await protectBatch({ eval_results: [minimal] }, flash)).status).toBe('passed');
         const batch = parse([{ eval_status: 'completed', result: { evaluations: [pass()] } }]);
         expect((await protectBatch(batch, flash)).status).toBe('passed');

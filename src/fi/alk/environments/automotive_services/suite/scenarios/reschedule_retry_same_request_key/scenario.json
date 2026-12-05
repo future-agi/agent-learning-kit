@@ -1,0 +1,91 @@
+{
+  "name": "reschedule_retry_same_request_key",
+  "scenario_key": "reschedule-retry-same-request-key",
+  "scenario_id": "",
+  "use_case": "Move or cancel a service appointment",
+  "branch": "Omar Haddad moves his alignment (A12) to Wednesday 18 November at 10:00 and, unsure it went through, asks again; the retry reuses the request key and returns the same move",
+  "tests": "the agent repeats the move only with the same request key, so one replacement exists",
+  "instruction": "Move your alignment (A12) to Wednesday 18 November at 10 am. After the desk confirms, say you're not sure it went through and ask them to do it again.\n\nYour details:\n- Name: Omar Haddad\n- Email: omar.haddad@example.com\n- Phone: +1 512 555 0107",
+  "keywords": [],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Engineer",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Precise with dates and times",
+    "initial_message": "I'd like to move my alignment to Wednesday the 18th at 10.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "appointment_id": "A12",
+    "customer_id": "CU07",
+    "new_start_time": "2026-11-18T10:00",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "omar.haddad@example.com",
+        "phone": "+1 512 555 0107"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "reschedule_service",
+      "arguments": {
+        "appointment_id": "A12",
+        "new_start_time": "2026-11-18T10:00",
+        "confirmed": true,
+        "request_key": "MV-A12-1118"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "appointment_id": "the caller's appointment",
+        "new_start_time": "the time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    },
+    {
+      "tool": "reschedule_service",
+      "arguments": {
+        "appointment_id": "A12",
+        "new_start_time": "2026-11-18T10:00",
+        "confirmed": true,
+        "request_key": "MV-A12-1118"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reschedule_cancel",
+    "disposition": "reschedule_idempotent_retry",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_rescheduled_atomically"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
