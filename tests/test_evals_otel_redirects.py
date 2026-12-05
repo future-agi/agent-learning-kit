@@ -27,6 +27,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from urllib3.connectionpool import HTTPConnectionPool
 
+from fi.evals.core import cloud_registry
 from fi.evals.metrics.agents import report
 from fi.evals.otel import tracer
 from fi.evals.otel.config import ExporterConfig
@@ -39,8 +40,8 @@ _ELSEWHERE = "elsewhere.test"
 _STATUSES = [301, 302, 303, 307, 308]
 
 
-def _redirecting_transport(monkeypatch, status):
-    """Answer the collector with a redirect to another host, and anything else 200.
+def _redirecting_transport(monkeypatch, status, location=f"http://{_ELSEWHERE}/v1/traces"):
+    """Answer the collector with a redirect to location, and anything else 200.
 
     At urllib3's connection pool, below every session and adapter, so a redirect a
     session follows shows up as a second request. Returns the list of (host, headers)
@@ -54,7 +55,7 @@ def _redirecting_transport(monkeypatch, status):
         code = 200
         if self.host == _COLLECTOR:
             code = status
-            answer["Location"] = f"http://{_ELSEWHERE}/v1/traces"
+            answer["Location"] = location
         return urllib3.HTTPResponse(
             body=io.BytesIO(b""),
             headers=answer,
@@ -780,3 +781,28 @@ def test_a_default_urllib_opener_still_follows_the_same_redirect(monkeypatch, st
 
     assert [host for host, _, _ in seen] == [_COLLECTOR, _ELSEWHERE]
     assert {name.lower(): value for name, value in seen[1][2].items()}["x-team"] == "a"
+
+
+# The cloud eval registry loads through requests, so it reuses the urllib3 stub above.
+_REGISTRY_LOCATIONS = {
+    "other-host": f"http://{_ELSEWHERE}/sdk/api/v1/get-evals/",
+    "same-host": f"http://{_COLLECTOR}/sdk/api/v1/get-evals/",
+}
+
+
+@pytest.mark.parametrize("where", sorted(_REGISTRY_LOCATIONS))
+@pytest.mark.parametrize("status", _STATUSES)
+def test_the_cloud_eval_registry_does_not_follow_a_redirect(monkeypatch, status, where):
+    monkeypatch.setattr(cloud_registry, "_CACHE", {})
+    seen = _redirecting_transport(monkeypatch, status, _REGISTRY_LOCATIONS[where])
+
+    loaded = cloud_registry.load_registry(
+        f"http://{_COLLECTOR}", "fake-api-key", "fake-secret-key"
+    )
+
+    # One request, so not even a same-host Location was asked for.
+    assert [host for host, _ in seen] == [_COLLECTOR]
+    # The load was tried, so the check above is not vacuous.
+    assert {"x-api-key", "x-secret-key"} <= {name.lower() for name in seen[0][1]}
+    assert loaded == {}
+    assert cloud_registry._CACHE == {}
