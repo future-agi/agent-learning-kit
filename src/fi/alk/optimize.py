@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import importlib
+import importlib.resources
 import importlib.util
 import inspect
 import json
@@ -11,7 +12,6 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 
 from ._facade import optional_module
-from ._paths import project_root as discover_project_root
 from ._module_alias import install_lazy_module_aliases
 from ._schema import (
     public_payload,
@@ -2170,18 +2170,23 @@ def _optimizer_config_for_backend(
     )
 
 
+def _committed_routing_table_text(path: Optional[str | Path]) -> Optional[str]:
+    if path is None:
+        data = importlib.resources.files("fi.alk.data")
+        candidate = data / "optimizer_routing_table.json"
+    else:
+        candidate = Path(path)
+    return candidate.read_text(encoding="utf-8") if candidate.is_file() else None
+
+
 def _load_committed_routing_table(
     path: Optional[str | Path] = None,
 ) -> Optional[dict[str, Any]]:
-    candidate = (
-        Path(path)
-        if path is not None
-        else discover_project_root(__file__) / OPTIMIZER_ROUTING_TABLE_FILE
-    )
-    if not candidate.is_file():
-        return None
     try:
-        loaded = json.loads(candidate.read_text(encoding="utf-8"))
+        text = _committed_routing_table_text(path)
+        if text is None:
+            return None
+        loaded = json.loads(text)
     except (OSError, ValueError):
         return None
     if (
@@ -2393,16 +2398,8 @@ def routing_table_matches_committed(
 ) -> bool:
     """Byte-compare a regenerated routing table against the committed file."""
 
-    candidate = (
-        Path(path)
-        if path is not None
-        else discover_project_root(__file__) / OPTIMIZER_ROUTING_TABLE_FILE
-    )
-    if not candidate.is_file():
-        return False
-    return candidate.read_text(encoding="utf-8") == render_optimizer_routing_table_json(
-        table
-    )
+    text = _committed_routing_table_text(path)
+    return text is not None and text == render_optimizer_routing_table_json(table)
 
 
 def _matrix_cell_strong_response(framework: str, target_kind: str) -> str:
