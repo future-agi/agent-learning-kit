@@ -876,7 +876,8 @@ class _DatedScenario(FakeScenario):
     solution: list[dict[str, Any]] = field(default_factory=list)
     source_scenario_key: str | None = None
     presented_fields: dict[str, Any] = field(default_factory=dict)
-    sent_as_written: tuple[Any, ...] = ()
+    starts_with: dict[str, Any] | None = None
+    pre_run: list[dict[str, Any]] | None = None
     voice_fixture: dict[str, Any] | None = None
 
 
@@ -1246,7 +1247,8 @@ def _dated(
         solution=_booking(day),
         source_scenario_key=source,
         presented_fields=presented_fields or {},
-        sent_as_written=(starts_with, pre_run),
+        starts_with=starts_with,
+        pre_run=pre_run,
         voice_fixture=fixture,
     )
 
@@ -1639,25 +1641,107 @@ def test_what_the_run_sends_as_written_with_no_date_still_lets_the_world_move() 
     assert moved.stores[0]["slots"][0]["day"] == "2026-12-11"
 
 
-@pytest.mark.parametrize("field", ["fixture", "starts_with", "pre_run"])
-def test_chat_holds_for_dates_in_messages_but_not_in_the_fixture(field: str) -> None:
+def _chat_runner(tmp_path: Path, connector: str, enabled: bool) -> _DatedRunner:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.chat_call_runner import HostedChatCallRunner
     from fi.alk.harness.chat_worker import IsolatedChatCallRunner
+    from fi.alk.harness.job import ExecutionMode
+
+    job = SimpleNamespace(
+        execution=ExecutionMode.HOSTED,
+        agent=SimpleNamespace(connector=connector),
+        metadata={"actors": {"enabled": enabled, "share": [0.0, 1.0]}},
+    )
+    context = SimpleNamespace(job=job, bundle_dir=tmp_path, work_directory=tmp_path)
+    chat = IsolatedChatCallRunner(None, context)
+    if connector == "http":
+        repository = HostedChatCallRunner(None, context)
+        assert chat.sends_starts_with == repository.sends_starts_with
+        assert chat.replays_pre_run == repository.replays_pre_run
 
     class ChatRunner(_DatedRunner):
-        sends_fixture = IsolatedChatCallRunner.sends_fixture
+        sends_fixture = chat.sends_fixture
+        sends_starts_with = chat.sends_starts_with
+        replays_pre_run = chat.replays_pre_run
 
+    return ChatRunner()
+
+
+@pytest.mark.parametrize(
+    "connector,enabled,field,held",
+    [
+        ("http", False, "starts_with", False),
+        ("http", False, "pre_run", False),
+        ("http", True, "starts_with", True),
+        ("http", True, "pre_run", True),
+        ("http", True, "fixture", False),
+        # These connectors pass starts_with to the conversation but never replay threads.
+        ("retell_chat", False, "starts_with", True),
+        ("retell_chat", False, "pre_run", False),
+        ("retell_chat", True, "pre_run", False),
+        ("hosted_agent", False, "starts_with", True),
+        ("hosted_agent", False, "pre_run", False),
+        ("hosted_agent", True, "pre_run", False),
+    ],
+)
+def test_chat_holds_only_for_dated_messages_the_job_plays(
+    tmp_path: Path, connector: str, enabled: bool, field: str, held: bool
+) -> None:
     moved = _moving(
-        scenarios=[_dated(sent=_SENT_WITH_A_DATE[field])], runner=ChatRunner()
+        scenarios=[_dated(sent=_SENT_WITH_A_DATE[field])], runner=_chat_runner(tmp_path, connector, enabled)
     )
 
-    if field == "fixture":
+    if not held:
         assert moved.receipt.status == "passed"
         assert moved.runner.calls == [("s1", 0)]
+        assert moved.stores[0]["slots"][0]["day"] == "2026-12-11"
     else:
         assert moved.receipt.failure is not None
         assert moved.receipt.failure.code == hs.SCENARIO_DATES_PASSED
         assert moved.schema.writes == []
         assert moved.runner.calls == []
+
+
+@pytest.mark.parametrize(
+    "connector,enabled,start,played",
+    [
+        ("http", False, "Book it on 2026-11-06", False),
+        ("http", True, "Book it", True),
+        ("retell_chat", False, "Book it", True),
+        ("hosted_agent", False, "Book it", True),
+    ],
+)
+def test_only_a_played_start_waives_the_sub_goals_tool_evidence_requirement(
+    tmp_path: Path, connector: str, enabled: bool, start: str, played: bool
+) -> None:
+    import json
+
+    from fi.alk.harness.scenario_source import load_one
+
+    (tmp_path / "scenario.json").write_text(json.dumps({
+        "scenario_key": "s1",
+        "sub_goals": ["booked"],
+        "solution": _booking("2026-11-06"),
+        "starts_with": {"text": start},
+    }))
+    checks = tmp_path / "checks"
+    checks.mkdir()
+    (checks / "booked.py").write_text('def check(world, calls):\n    return None if calls else "not booked"\n')
+    scenario = load_one(tmp_path, declared_tools={"book_appointment"})
+    runner = _chat_runner(tmp_path, connector, enabled)
+    runner.outcomes["s1"] = _call_outcome()
+    moved = _moving(copy.deepcopy(_WORLD_ROWS), copy.deepcopy(_WORLD_ROWS), scenarios=[scenario], runner=runner)
+
+    assert runner.seen[0][0].solution[0]["arguments"]["date"] == "2026-12-11"
+    if played:
+        assert moved.receipt.failure is None
+        assert moved.receipt.sub_goals[0].held is False
+    else:
+        assert len(runner.calls) == 2
+        assert moved.receipt.failure is not None
+        assert moved.receipt.failure.code == "evidence_missing"
+        assert moved.receipt.sub_goals[0].held is None
 
 
 def test_a_loaded_scenario_carries_what_the_run_sends_as_written(tmp_path: Path) -> None:
@@ -1679,7 +1763,8 @@ def test_a_loaded_scenario_carries_what_the_run_sends_as_written(tmp_path: Path)
     }
     (folder / "scenario.json").write_text(json.dumps(body))
     loaded = load_one(folder)
-    assert loaded.sent_as_written == (body["starts_with"], body["pre_run"])
+    assert loaded.starts_with == body["starts_with"]
+    assert loaded.pre_run == body["pre_run"]
     assert loaded.voice_fixture == body["fixture"]
     assert not scenario_clock.sends_dates(loaded)
 

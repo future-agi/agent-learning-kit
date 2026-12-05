@@ -3108,14 +3108,15 @@ class HostedScheduler:
         calls = graded_calls(
             call_outcome.calls
         )  # m12: `folder.py::_RUNNABLE` expects a list, not a tuple.
+        requires_tool_evidence = getattr(scenario, "requires_tool_evidence", True)
+        if getattr(scenario, "starts_with", None) and not getattr(self._call_runner, "sends_starts_with", False):
+            # Without the event this is an ordinary call: its sub-goals still need their tool evidence.
+            requires_tool_evidence = getattr(scenario, "needs_tool_action", requires_tool_evidence)
         if not calls and (
             call_outcome.tool_capture_failed
             or (
                 not call_outcome.evidence_collected
-                and (
-                    self._require_tool_workflow
-                    or getattr(scenario, "requires_tool_evidence", True)
-                )
+                and (self._require_tool_workflow or requires_tool_evidence)
             )
         ):
             # M10: unconditioned on `turns` — an empty list must never reach checks regardless of
@@ -3663,7 +3664,10 @@ class HostedScheduler:
         if checks_fix_dates(scenario):
             return rendered, [*passed, CHECKS_HELD]
         if sends_dates(
-            scenario, sends_fixture=getattr(self._call_runner, "sends_fixture", True)
+            scenario,
+            sends_fixture=getattr(self._call_runner, "sends_fixture", True),
+            sends_starts_with=getattr(self._call_runner, "sends_starts_with", True),
+            replays_pre_run=getattr(self._call_runner, "replays_pre_run", True),
         ):
             # It would tell the agent its old dates in a moved world: held as before.
             return rendered, passed

@@ -191,11 +191,15 @@ def checks_fix_dates(scenario: Any) -> bool:
     return bool(_ISO_DATE.search(_sealed(scenario)))
 
 
-def sends_dates(scenario: Any, *, sends_fixture: bool = True) -> bool:
+def sends_dates(
+    scenario: Any, *, sends_fixture: bool = True, sends_starts_with: bool = True, replays_pre_run: bool = True
+) -> bool:
     """Whether a date or `{date:...}` occurs in fields this runner sends unmoved."""
     if sends_fixture and _fixture_names_date(getattr(scenario, "voice_fixture", None)):
         return True
-    return _names_date(getattr(scenario, "sent_as_written", None))
+    return (sends_starts_with and _names_date(getattr(scenario, "starts_with", None))) or (
+        replays_pre_run and _names_date(getattr(scenario, "pre_run", None))
+    )
 
 
 def record_date_shift(
