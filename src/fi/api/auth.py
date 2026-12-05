@@ -24,6 +24,8 @@ from fi.utils.constants import (
 from fi.utils.errors import (
     DatasetNotFoundError,
     EvaluationBatchDenied,
+    EvaluationRefused,
+    InvalidAuthError,
     MissingAuthError,
 )
 from fi.utils.executor import BoundedExecutor
@@ -104,8 +106,11 @@ class HttpClient:
 
             except Exception as exc:
                 # A partially-executed batch must not be resent: the finished
-                # items would run (and be charged) again.
-                if isinstance(exc, (DatasetNotFoundError, EvaluationBatchDenied)):
+                # items would run (and be charged) again. A refusal is final.
+                if isinstance(
+                    exc,
+                    (DatasetNotFoundError, EvaluationBatchDenied, EvaluationRefused, InvalidAuthError),
+                ):
                     raise
                 if attempt == config.retry_attempts - 1:
                     raise
