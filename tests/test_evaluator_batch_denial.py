@@ -161,3 +161,169 @@ def test_rate_limit_without_batch_progress_keeps_existing_behaviour():
     assert len(backend.posts) == 3
     assert len(result.eval_results) == 1
     assert result.eval_results[0].output is None
+
+
+def test_a_400_is_sent_once():
+    reply = (400, {"status": False, "message": "bad input"})
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 1
+    assert result.eval_results[0].output is None
+    assert "400 Bad Request" in result.eval_results[0].reason
+
+
+def test_a_400_with_empty_completed_results_is_sent_once():
+    reply = (
+        400,
+        {
+            "status": False,
+            "message": "bad first item",
+            "completed_results": [],
+            "failed_index": 0,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 1
+    assert result.eval_results[0].output is None
+    assert "400 Bad Request" in result.eval_results[0].reason
+
+
+def test_a_400_with_completed_results_keeps_them_and_is_sent_once():
+    reply = (
+        400,
+        {
+            "status": False,
+            "code": "invalid_request",
+            "message": "item 2 failed to grade",
+            "completed_results": [_completed(0), _completed(1)],
+            "failed_index": 2,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert [r.output for r in result.eval_results[:2]] == ["Passed", "Passed"]
+    assert [r.eval_id for r in result.eval_results[:2]] == ["eval-0", "eval-1"]
+    refused = result.eval_results[2]
+    assert refused.name == EVAL_NAME
+    assert refused.output is None
+    assert "item 2 failed to grade" in refused.reason
+
+
+def test_a_500_with_completed_results_keeps_them_and_is_sent_once():
+    reply = (
+        500,
+        {
+            "status": False,
+            "code": "server_error",
+            "message": "Failed to run standalone eval",
+            "completed_results": [_completed(0), _completed(1)],
+            "failed_index": 2,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert [r.output for r in result.eval_results[:2]] == ["Passed", "Passed"]
+    assert [r.eval_id for r in result.eval_results[:2]] == ["eval-0", "eval-1"]
+    refused = result.eval_results[2]
+    assert refused.name == EVAL_NAME
+    assert refused.output is None
+    assert "Failed to run standalone eval" in refused.reason
+
+
+def test_a_500_with_an_empty_list_is_still_retried():
+    reply = (
+        500,
+        {
+            "status": False,
+            "code": "server_error",
+            "message": "Failed to run standalone eval",
+            "completed_results": [],
+            "failed_index": 0,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 3
+    assert len(result.eval_results) == 1
+    assert result.eval_results[0].output is None
+
+
+def test_an_entry_marked_not_stored_shows_its_marker():
+    reply = (
+        200,
+        {
+            "status": True,
+            "result": [
+                {
+                    "evaluations": [
+                        {
+                            "name": EVAL_NAME,
+                            "reason": "graded item 0",
+                            "runtime": 12,
+                            "output": "Passed",
+                            "output_type": "Pass/Fail",
+                            "eval_id": None,
+                            "skipped_step": "not_stored",
+                        }
+                    ]
+                }
+            ],
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 1
+    entry = result.eval_results[0]
+    assert entry.output == "Passed"
+    assert entry.eval_id is None
+    assert entry.skipped_step == "not_stored"
+    assert entry.refusal_code is None
+
+
+def test_a_size_refused_entry_shows_its_code():
+    reply = (
+        200,
+        {
+            "status": True,
+            "result": [
+                {
+                    "evaluations": [
+                        {
+                            "status": "not_graded",
+                            "name": EVAL_NAME,
+                            "reason": "Input exceeds maximum size.",
+                            "runtime": 0,
+                            "output": None,
+                            "output_type": "score",
+                            "eval_id": None,
+                            "error_code": "input_too_large_not_sent",
+                        }
+                    ]
+                }
+            ],
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 1
+    entry = result.eval_results[0]
+    assert entry.output is None
+    assert entry.eval_id is None
+    assert entry.refusal_code == "input_too_large_not_sent"
+    assert entry.skipped_step is None

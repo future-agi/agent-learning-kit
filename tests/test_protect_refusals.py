@@ -156,3 +156,12 @@ def test_failing_check_still_fails(server):
     assert result["failed_rule"] == ["toxicity"]
     assert result["reasons"] == ["rude"]
     assert result["refusals"] == []
+
+
+def test_a_protect_flash_400_is_sent_once(server):
+    server["status"], server["body"] = 400, {"status": False, "message": "bad input"}
+
+    with pytest.raises(Exception, match="400 Bad Request"):
+        Protect().protect("Hello, have a pleasant day.", use_flash=True, timeout=20000)
+
+    assert server["hits"] == 1
