@@ -3,6 +3,8 @@
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from fi.cli.assertions.parser import ConditionParser
+
 
 class APIConfig(BaseModel):
     """API configuration settings."""
@@ -59,7 +61,8 @@ class AssertionConfig(BaseModel):
         description="Template to assert on (mutually exclusive with 'global')"
     )
     conditions: List[str] = Field(
-        default_factory=list,
+        ...,
+        min_length=1,
         description="List of assertion conditions (e.g., 'pass_rate >= 0.85')"
     )
     on_fail: str = Field(
@@ -72,7 +75,16 @@ class AssertionConfig(BaseModel):
         description="If true, assertion applies globally across all templates"
     )
 
-    model_config = ConfigDict(populate_by_name=True)
+    # Unknown keys (such as a misspelled 'condition') are an error, not silently dropped.
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    @field_validator("conditions")
+    @classmethod
+    def validate_conditions(cls, v):
+        """Check that every condition parses (ConditionParseError is a ValueError)."""
+        for condition in v:
+            ConditionParser.parse(condition)
+        return v
 
     @field_validator("on_fail")
     @classmethod

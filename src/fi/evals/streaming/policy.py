@@ -177,12 +177,25 @@ class EarlyStopPolicy:
             if not condition.enabled:
                 continue
 
+            key = condition.name
             score = chunk_result.scores.get(condition.eval_name)
             if score is None:
+                # A watched eval whose scorer raised has no score; count the error as
+                # a failing chunk for this condition rather than let it skip it.
+                eval_errors = chunk_result.metadata.get("eval_errors", {})
+                if condition.eval_name not in eval_errors:
+                    continue
+                failures = self._state.consecutive_failures.get(key, 0) + 1
+                self._state.consecutive_failures[key] = failures
+                self._state.total_failures[key] = (
+                    self._state.total_failures.get(key, 0) + 1
+                )
+                if failures >= condition.consecutive_chunks:
+                    self._state.triggered_conditions.append(condition.name)
+                    return True, EarlyStopReason.ERROR
                 continue
 
             # Track consecutive failures
-            key = condition.name
             if self._check_threshold(score, condition.threshold, condition.comparison):
                 self._state.consecutive_failures[key] = (
                     self._state.consecutive_failures.get(key, 0) + 1

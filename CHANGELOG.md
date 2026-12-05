@@ -46,6 +46,40 @@ All notable release changes for Agent Learning Kit are tracked here.
   and a design cannot be approved until its type is set. A design waiting on its approval card from an earlier
   release is approved as the type it was started with. `--answers auto` answers the type card with its first
   option (Chat) and says so.
+- The streaming evaluator (`fi.evals.streaming.StreamingEvaluator`) now fails closed when a scorer raises.
+  Before, the error was stored as a 0.0 score, which a lower-is-better eval (`pass_above=False`, such as
+  toxicity or PII) read as clean content, so `finalize().passed` was `True`. Now an errored chunk keeps no
+  score for that eval (it is left out of `final_scores`), records the exception type in the chunk's
+  `metadata["eval_errors"]`, and `passed` is `False`; the result's `metadata["eval_errors"]` counts errored
+  chunks per eval. An errored eval is absent from that chunk's `ChunkResult.scores`, so `min_score` and
+  `score_by_eval` skip it. A stream that finishes with an error ends in state `ERROR`. An early-stop policy
+  condition that watches an errored eval counts the errored chunk as a failing chunk, and stops the stream
+  with reason `ERROR` once its `consecutive_chunks` count is reached; `stop_on_first_failure` stops it with
+  reason `ERROR` on the first errored chunk. A max-token, max-character or timeout limit no longer replaces
+  a stop that the last scored chunk already set (a policy stop such as `TOXICITY` or `SAFETY`, a
+  `stop_on_first_failure` stop, or `ERROR`). The result keeps that stop reason, and `passed` is decided as
+  for the same stop mid-stream; before, a `TOXICITY` stop on the limit chunk was reported as `MAX_TOKENS`
+  and could pass.
+- `StreamingEvaluator.for_safety(toxicity_threshold=..., safety_threshold=...)` now stops the stream at
+  the thresholds passed in. Before, it always stopped at 0.5 for both, whatever was passed. The
+  defaults (0.5 and 0.5) and the quality stop (below 0.4 for 2 consecutive chunks) are unchanged.
+- `fi run` now treats an evaluation with no result (cloud unavailable, timed out, refused, returned no rows,
+  raised, a local LLM judge error, or an input the metric rejected) as a failure: it exits 1 even without
+  assertions (assertion failures still exit 2), a score or runtime assertion on such rows fails instead of
+  being skipped or averaging the rest, any assertion on a template with no rows fails, and run history and
+  the JUnit export count those rows (`<error>`). `on_fail: warn` or `skip` downgrades only the assertion;
+  the run still exits 1. A cloud-only template in `--mode local` or keyless `--mode hybrid` now exits 1.
+  A local LLM judge error (`HybridEvaluator`) and an input a metric rejects now give no score (`output`
+  `None`, the reason kept) instead of 0.0; for a rejected input this also holds for direct callers of a
+  metric's `evaluate()` and of `fi.evals.evaluate()` (`score` and `passed` are `None`).
+- The `rag` and `safety` configs written by `fi init --template` now check their assertions: they used a
+  `condition:` key that was silently dropped, so `fi run` checked nothing and exited 0. They now use
+  `conditions:` with supported metrics. `fi-evaluation.yaml` assertions now reject unknown keys and need at
+  least one condition, and `fi validate` and `fi run` report a condition that does not parse as a configuration
+  error. Existing configs with `condition:` now fail to load; rename the key to `conditions:` (a list) and use a
+  metric such as `pass_rate >= 1.0`. Assertion metrics (`pass_rate`, `passed_count`, `failed_count` and the
+  `thresholds` shortcuts) now count `"Passed"` / `"Failed"` eval outputs as pass and fail; before, these
+  outputs never counted as a pass.
 - Text fetched from Vapi and Retell (prompts, state prompts, messages, tool descriptions and parameter
   schemas) now cleans every string containing `://`, stripping URL userinfo, query strings and
   fragments wherever a link appears in the text. Before, an inline link with a short plain query or

@@ -98,8 +98,12 @@ class RunHistory:
         timestamp = datetime.now().isoformat()
 
         # Calculate statistics
+        # A row with no result (output None) is an evaluation that errored or never ran.
         total = len(results.eval_results)
-        successful = len([r for r in results.eval_results if r is not None])
+        successful = len([
+            r for r in results.eval_results
+            if r is not None and r.output is not None
+        ])
         failed = total - successful
 
         # Calculate pass rate for boolean outputs

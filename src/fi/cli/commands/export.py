@@ -159,17 +159,16 @@ def _export_junit(record, results: dict, output: Path) -> None:
     testsuites = ET.Element("testsuites")
     testsuites.set("name", "AI Evaluation Results")
     testsuites.set("tests", str(record.total_evaluations))
-    testsuites.set("failures", str(record.failed))
     testsuites.set("time", "0")
 
     # Create testsuite for this run
     testsuite = ET.SubElement(testsuites, "testsuite")
     testsuite.set("name", f"Run {record.run_id}")
     testsuite.set("tests", str(record.total_evaluations))
-    testsuite.set("failures", str(record.failed))
     testsuite.set("timestamp", record.timestamp)
 
     # Add test cases
+    failures = errors = 0
     for result in results.get("eval_results", []):
         testcase = ET.SubElement(testsuite, "testcase")
         testcase.set("name", result.get("name", "Unknown"))
@@ -190,10 +189,21 @@ def _export_junit(record, results: dict, output: Path) -> None:
             # Consider scores below 0.5 as failures for JUnit purposes
             is_failure = True
 
-        if is_failure:
+        if result_output is None:
+            # The evaluation errored or never ran: no result is not a pass
+            errors += 1
+            error = ET.SubElement(testcase, "error")
+            error.set("message", "Evaluation produced no result")
+            error.text = reason
+        elif is_failure:
+            failures += 1
             failure = ET.SubElement(testcase, "failure")
             failure.set("message", f"Evaluation failed: {result_output}")
             failure.text = reason
+
+    for suite in (testsuites, testsuite):
+        suite.set("failures", str(failures))
+        suite.set("errors", str(errors))
 
     # Pretty print XML
     xml_str = ET.tostring(testsuites, encoding="unicode")
