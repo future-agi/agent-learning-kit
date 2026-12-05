@@ -419,12 +419,8 @@ def run(
     if output != "table" and result_str:
         if output_file:
             print_success(f"Results saved to: {output_file}", console=diagnostics)
-        elif output == "csv" and hasattr(sys.stdout, "buffer"):
-            # The CSV writer supplies CRLF; bypass stdout's newline translation.
-            payload = result_str.encode(sys.stdout.encoding or "utf-8", sys.stdout.errors or "strict")
-            typer.echo(payload, file=sys.stdout, nl=False)
         else:
-            print(result_str, end="" if result_str.endswith("\n") else "\n")
+            _write_report_to_stdout(result_str)
 
     # Print summary for table output
     if output == "table" and not quiet:
@@ -506,6 +502,28 @@ def run(
                 raise typer.Exit(ExitCode.ASSERTION_FAILED)
             elif report.warnings > 0 and strict:
                 raise typer.Exit(ExitCode.ASSERTION_WARNING)
+
+
+def _write_report_to_stdout(text: str) -> None:
+    """Write a serialized report to stdout as UTF-8, whatever stdout's own encoding is.
+
+    The HTML report declares charset utf-8 and the CSV and JSON reports are read
+    as UTF-8, so the bytes go straight to the binary buffer: a cp1252 or ASCII
+    stdout (Windows redirect, C locale) neither garbles non-ASCII text nor raises.
+    This also skips newline translation, so the CSV writer's CRLF reaches the
+    stream unchanged. Streams without a binary buffer only take text.
+    """
+    if not text.endswith("\n"):
+        text += "\n"
+    stream = sys.stdout
+    binary = getattr(stream, "buffer", None)
+    if binary is None:
+        stream.write(text)
+        stream.flush()
+        return
+    stream.flush()  # Anything already written through the text layer goes first.
+    binary.write(text.encode("utf-8"))
+    binary.flush()
 
 
 def _build_assertion_config(

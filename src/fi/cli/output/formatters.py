@@ -44,7 +44,10 @@ def format_results(
         text = _to_json(results)
 
     if output_path:
-        with open(output_path, "w", encoding="utf-8") as f:
+        # The CSV writer already ends rows with CRLF; newline="" stops text mode
+        # turning that into CR CR LF on Windows.
+        newline = "" if fmt == "csv" else None
+        with open(output_path, "w", encoding="utf-8", newline=newline) as f:
             f.write(text)
 
     return text

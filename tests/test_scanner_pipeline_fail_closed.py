@@ -778,6 +778,159 @@ def test_eval_cli_view_temp_file_ignores_tampered_run_id(
     assert "Run ID: " + run_id_escaped + " | " in viewed
 
 
+# Eval CLI reports are UTF-8 whatever the locale or stdout encoding. 'é' is in cp1252;
+# the CJK characters and the arrow are in neither ASCII nor cp1252.
+_NON_ASCII = "café 漢字 →"
+
+
+@pytest.fixture
+def non_ascii_eval_run(eval_report_run, monkeypatch):
+    """``eval_report_run`` with non-ASCII text in every result field and the template."""
+    from unittest.mock import Mock
+
+    from fi.evals.types import BatchRunResult, EvalResult
+
+    evaluator = Mock()
+    evaluator.return_value.evaluate.return_value = BatchRunResult(eval_results=[
+        EvalResult(name="name " + _NON_ASCII, output="out " + _NON_ASCII, reason="why " + _NON_ASCII),
+        # A score under 0.5 is a JUnit failure, so the reason reaches a <failure> element.
+        EvalResult(name="score " + _NON_ASCII, output=0.25, reason="low " + _NON_ASCII),
+    ])
+    monkeypatch.setattr("fi.evals.evaluator.Evaluator", evaluator)
+    config = Path(eval_report_run[-1])
+    settings = json.loads(config.read_text(encoding="utf-8"))
+    # json.dumps writes the characters as \u escapes, which YAML reads back.
+    settings["evaluations"][0]["template"] = "tpl " + _NON_ASCII
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    return eval_report_run
+
+
+_NON_ASCII_CSV_ROWS = [
+    ["name", "output", "reason", "runtime"],
+    ["name " + _NON_ASCII, "out " + _NON_ASCII, "why " + _NON_ASCII, "0"],
+    ["score " + _NON_ASCII, "0.25", "low " + _NON_ASCII, "0"],
+]
+
+
+def _non_utf8_locale_open(monkeypatch, *modules):
+    """Make ``open`` in ``modules`` behave as under a non-UTF-8 Windows locale.
+
+    A text-mode write that names no encoding gets ASCII, and one that names no
+    newline gets CRLF translation. Calls that pass both are unchanged. ``locale``
+    is not patched: which hook ``open`` consults differs between Python versions.
+    """
+    import builtins
+
+    def locale_open(file, mode="r", *args, **kwargs):
+        if not args and "b" not in mode and any(flag in mode for flag in "wax"):
+            kwargs.setdefault("encoding", "ascii")
+            kwargs.setdefault("newline", "\r\n")
+        return builtins.open(file, mode, *args, **kwargs)
+
+    for module in modules:
+        monkeypatch.setattr(module, "open", locale_open, raising=False)
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "cp1252"])
+@pytest.mark.parametrize("fmt", ["html", "csv"])
+def test_eval_cli_stdout_reports_are_utf8_on_non_utf8_stdout(
+    non_ascii_eval_run, capsys, encoding, fmt,
+):
+    import csv
+    from contextlib import redirect_stdout
+
+    # A redirected Windows console or a C-locale terminal: stdout is not UTF-8.
+    raw = io.BytesIO()
+    stdout = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+    with redirect_stdout(stdout):
+        assert main([*non_ascii_eval_run, "--output", fmt]) == 0
+    stdout.flush()
+    data = raw.getvalue()
+    assert "agent-learn eval-cli:" not in capsys.readouterr().err
+
+    text = data.decode("utf-8")  # strict: cp1252 bytes for 'é' would raise here
+    if fmt == "html":
+        assert '<meta charset="utf-8">' in text
+        for field in ("name ", "out ", "why ", "score ", "low "):
+            assert field + _NON_ASCII in text
+    else:
+        assert b"\r\r\n" not in data
+        assert list(csv.reader(io.StringIO(text, newline=""))) == _NON_ASCII_CSV_ROWS
+
+
+def test_eval_cli_run_output_files_are_utf8_under_non_utf8_locale(
+    non_ascii_eval_run, monkeypatch, capsys, tmp_path,
+):
+    import csv
+
+    _non_utf8_locale_open(monkeypatch, importlib.import_module("fi.cli.output.formatters"))
+
+    live_csv = tmp_path / "live.csv"
+    assert main([*non_ascii_eval_run, "--output", "csv", "-O", str(live_csv), "--no-save"]) == 0
+    data = live_csv.read_bytes()
+    # The CSV writer's own CRLF must not be translated again.
+    assert b"\r\r\n" not in data
+    assert list(csv.reader(io.StringIO(data.decode("utf-8"), newline=""))) == _NON_ASCII_CSV_ROWS
+
+    live_html = tmp_path / "live.html"
+    assert main([*non_ascii_eval_run, "--output", "html", "-O", str(live_html), "--no-save"]) == 0
+    document = live_html.read_bytes().decode("utf-8")
+    assert '<meta charset="utf-8">' in document
+    for field in ("name ", "out ", "why ", "score ", "low "):
+        assert field + _NON_ASCII in document
+    capsys.readouterr()
+
+
+def test_eval_cli_export_and_view_files_are_utf8_under_non_utf8_locale(
+    non_ascii_eval_run, monkeypatch, capsys, tmp_path,
+):
+    import csv
+    import tempfile
+    import xml.etree.ElementTree as ET
+
+    view_command = importlib.import_module("fi.cli.commands.view")
+    assert main([*non_ascii_eval_run, "--quiet"]) == 0
+    _non_utf8_locale_open(monkeypatch, importlib.import_module("fi.cli.commands.export"))
+
+    exported = {}
+    for fmt, suffix in (("csv", "csv"), ("junit", "xml"), ("json", "json"), ("html", "html")):
+        path = tmp_path / ("saved." + suffix)
+        assert main(["eval-cli", "export", "--last", "-o", str(path), "-f", fmt]) == 0
+        exported[fmt] = path.read_bytes()
+
+    with io.StringIO(exported["csv"].decode("utf-8"), newline="") as stream:
+        first, second = csv.DictReader(stream)
+    assert [first[key] for key in ("template", "output", "reason")] == [
+        "name " + _NON_ASCII, "out " + _NON_ASCII, "why " + _NON_ASCII,
+    ]
+    assert [second["template"], second["reason"]] == ["score " + _NON_ASCII, "low " + _NON_ASCII]
+
+    junit = exported["junit"]
+    assert b'encoding="UTF-8"' in junit.splitlines()[0]
+    root = ET.fromstring(junit)
+    cases = {case.get("name"): case for case in root.iter("testcase")}
+    assert set(cases) == {"name " + _NON_ASCII, "score " + _NON_ASCII}
+    failure = cases["score " + _NON_ASCII].find("failure")
+    assert failure is not None and failure.text == "low " + _NON_ASCII
+
+    saved = json.loads(exported["json"].decode("utf-8"))
+    assert [r["reason"] for r in saved["eval_results"]] == ["why " + _NON_ASCII, "low " + _NON_ASCII]
+    assert saved["templates"] == ["tpl " + _NON_ASCII]
+
+    opened = []
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(view_command.webbrowser, "open", opened.append)
+    assert main(["eval-cli", "view", "--last"]) == 0
+    assert len(opened) == 1 and opened[0].startswith("file://")
+    viewed = Path(opened[0][len("file://"):]).read_bytes().decode("utf-8")
+
+    for document in (exported["html"].decode("utf-8"), viewed):
+        assert '<meta charset="utf-8">' in document
+        for field in ("name ", "out ", "why ", "score ", "low ", "tpl "):
+            assert field + _NON_ASCII in document
+    capsys.readouterr()
+
+
 # Code security leaderboard HTML export escapes model names, labels and cells.
 def test_security_leaderboard_html_escapes_every_field():
     from fi.evals.metrics.code_security.benchmarks.types import BenchmarkResult, CWEBreakdown
