@@ -2,6 +2,7 @@ import inspect
 import json
 import logging
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
 from typing import Any, Dict, List, Optional, Union
 
@@ -44,6 +45,26 @@ def _batch_size(inputs: Any) -> int:
     return 1
 
 
+_TRY_AGAIN_PHRASE = re.compile(
+    r"(?i)\b(?:please\s+)?try\s+again(?:\s+later)?[.!\s]*"
+)
+
+
+def _unrun_batch_reason(denial: EvaluationBatchDenied, failed_index: int) -> str:
+    """Reason attached to items that did not run after a stopped batch."""
+    raw = str(denial).strip()
+    if "failed_index" in raw and not _TRY_AGAIN_PHRASE.search(raw):
+        return raw
+    cleaned = _TRY_AGAIN_PHRASE.sub("", raw).strip().rstrip(";,")
+    guidance = (
+        f"Batch stopped at index {failed_index}; this item did not run. "
+        f"Retry only items at or after index {failed_index}."
+    )
+    if cleaned:
+        return f"{guidance} ({cleaned})"
+    return guidance
+
+
 class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
     """Handles responses for evaluation requests"""
 
@@ -53,9 +74,9 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
 
     @classmethod
     def _handle_error(cls, response: Response) -> None:
+        cls._raise_if_batch_denied(response)
         if response.status_code == 403:
             raise InvalidAuthError()
-        cls._raise_if_batch_denied(response)
         if response.status_code == 400:
             raise EvaluationBadRequestError(
                 "Evaluation failed with a 400 Bad Request. Please check your "
@@ -396,16 +417,15 @@ class Evaluator(APIKeyAuth):
                         )
                     )
                 except EvaluationBatchDenied as denial:
-                    # Keep the items that already ran; mark the rest as refused.
-                    all_results.extend(
-                        EvalResponseHandler.convert_to_batch_results(
-                            {"result": [{"evaluations": denial.completed_results}]}
-                        ).eval_results
-                    )
-                    failed_index = denial.failed_index
-                    if failed_index is None:
-                        failed_index = len(denial.completed_results)
-                    refused = max(_batch_size(inputs) - failed_index, 1)
+                    # Keep the items that already ran; mark the rest as not run.
+                    batch_size = _batch_size(inputs)
+                    completed = EvalResponseHandler.convert_to_batch_results(
+                        {"result": [{"evaluations": denial.completed_results}]}
+                    ).eval_results[:batch_size]
+                    all_results.extend(completed)
+                    failed_index = len(completed)
+                    refused = max(batch_size - failed_index, 0)
+                    reason = _unrun_batch_reason(denial, failed_index)
                     logging.getLogger(__name__).error(
                         f"Evaluation refused for {refused} item(s) from index "
                         f"{failed_index}: {denial}"
@@ -413,7 +433,7 @@ class Evaluator(APIKeyAuth):
                     failed_inputs.append(future_to_input[future])
                     all_results.extend(
                         EvalResult(
-                            name=eval_name, output=None, reason=str(denial), runtime=0
+                            name=eval_name, output=None, reason=reason, runtime=0
                         )
                         for _ in range(refused)
                     )
