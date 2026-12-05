@@ -35,7 +35,7 @@ Each package's `README.md` lists its tools, scenarios, coverage map and known ga
 | `logistics_delivery` | V14 Logistics and delivery | 20 + Gmail 8 + Sheets 5 | 100 | 5/5 | Wave B: support mailbox and the depot's dispatch board (Sheets) linked to parcels, scans and redeliveries; attempt limits, zones, fees, authenticated diversion, idempotent redelivery; 100 scenarios across 8 jobs, `tests/harness/test_logistics_delivery_validation.py` |
 | `finance_operations` | V18 Finance operations | 19 + Gmail 8 + Drive 5 + Sheets 5 | 100 | 5/5 | Wave B: three-way match in minor units with tolerances, currency and duplicate keys; AP inbox, AP policy library and match register linked to the records; 100 scenarios across 8 jobs, `tests/harness/test_finance_operations_validation.py` |
 | `procurement` | V19 Procurement | 18 + Slack 7 + Sheets 5 | 100 | 5/5 | Wave B: catalog, budgets with atomic reservations, approval matrix with related-request (split) rule; #procurement-requests and the budget tracker linked to the records; 100 scenarios across 8 jobs, `tests/harness/test_procurement_validation.py` |
-| `taskly_site` | Simulated website (Taskly 1.0) | 6 (`site-server` `/api/*`) | 6 | — | Hosted browser-agent simulated site (`app.taskly.test`, Seed A · 120 todos, 6 pages), stateless browser sessions, `tests/harness/test_taskly_site_validation.py` |
+| `taskly_site` | Simulated website (Taskly 1.0) | 6 (`site-server` `/api/*`) | 14 | — | Hosted browser-agent simulated site (`app.taskly.test`, Seed A · 120 todos, 6 pages), stateless browser sessions, `tests/harness/test_taskly_site_validation.py` |
 
 ### Workbook cases
 
