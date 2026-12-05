@@ -65,6 +65,9 @@ def resolve(
                     break
             if value is None and source.get("AGENT_LEARNING_SYNC", "").strip().lower() == "local":
                 value, origin = "offline", "AGENT_LEARNING_SYNC"
+        if value is None and name == "execution" and source.get("ALK_HOSTED_EXECUTION", "").strip() == "1":
+            # A hosted sandbox worker runs on the platform; the sandbox server sets only this name.
+            value, origin = "platform", "ALK_HOSTED_EXECUTION"
         if value is None:
             value = "local" if name == "execution" else "auto"
             origin = "default"

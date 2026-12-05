@@ -111,3 +111,20 @@ def test_shell_keys_reach_the_run_exporter(tmp_path, monkeypatch):
     monkeypatch.setenv("FI_SECRET_KEY", "shell-secret")
     monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
     assert len(_finalize_calls(tmp_path, monkeypatch)) == 1
+
+
+def test_a_hosted_worker_is_platform_execution(monkeypatch):
+    # The sandbox server sets only ALK_HOSTED_EXECUTION for its workers, never ALK_EXECUTION.
+    shell_keys(monkeypatch)
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    assert _mode.current().execution is _mode.Execution.PLATFORM
+    assert platform_evals.configured() is True
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "0")
+    assert platform_evals.configured() is False
+
+
+def test_a_hosted_worker_keeps_an_explicit_kill_switch(monkeypatch):
+    shell_keys(monkeypatch)
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    monkeypatch.setenv("AGENT_LEARNING_TELEMETRY", "off")
+    assert platform_evals.configured() is False
