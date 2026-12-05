@@ -512,24 +512,25 @@ class AutoEvalPipeline:
         if scan_result and not scan_result.passed:
             passed = False
 
-        # Check core metric results against thresholds
+        # Count core metric verdicts, using configured thresholds for score-only results.
         if metric_results:
             metric_configs = {e.name: e for e in self._get_metric_configs()}
             passed_count = 0
-            has_score = False
+            has_verdict = False
             for r in metric_results:
                 # A failed lookup can also arrive as a result instead of an exception.
                 if r.status != "completed":
                     passed = False
                     continue
-                if r.score is None:
-                    continue
-                has_score = True
-                config = metric_configs.get(getattr(r, "eval_name", ""))
-                threshold = config.threshold if config else 0.5
-                if r.score >= threshold:
-                    passed_count += 1
-            if not has_score or passed_count / len(metric_results) < required_rate:
+                verdict = r.explicit_passed
+                if verdict is None and r.score is not None:
+                    config = metric_configs.get(getattr(r, "eval_name", ""))
+                    threshold = config.threshold if config else 0.5
+                    verdict = r.score >= threshold
+                if isinstance(verdict, bool):
+                    has_verdict = True
+                    passed_count += int(verdict)
+            if not has_verdict or passed_count / len(metric_results) < required_rate:
                 passed = False
 
         result = AutoEvalResult(

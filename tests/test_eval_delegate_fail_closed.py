@@ -790,6 +790,32 @@ def test_autoeval_scoreless_error_counts_as_a_failed_metric(
     assert result.passed is expected_pass
 
 
+@pytest.mark.parametrize(
+    "status, score, verdict, expected_pass",
+    [
+        ("failed", 1.0, True, False),
+        ("completed", 1.0, False, False),
+        ("completed", 0.1, True, True),
+        ("completed", None, True, True),
+        ("completed", 0.75, None, False),  # Above the default cutoff, below the configured one.
+        ("completed", 0.8, None, True),
+    ],
+)
+def test_autoeval_core_metric_pass_uses_status_then_verdict_then_threshold(
+    monkeypatch, status, score, verdict, expected_pass
+):
+    from fi.evals.autoeval.config import EvalConfig
+    from fi.evals.core.result import EvalResult
+
+    def evaluate_metric(name, **kwargs):
+        return EvalResult(eval_name=name, status=status, score=score, passed=verdict)
+
+    monkeypatch.setattr("fi.evals.evaluate", evaluate_metric)
+    pipeline = _metric_pipeline([EvalConfig(name="contains", threshold=0.8)], required_rate=1.0)
+
+    assert pipeline.evaluate({}).passed is expected_pass
+
+
 @pytest.mark.parametrize("scoreless_status", ["failed", "completed"])  # completed = refusal
 @pytest.mark.parametrize(
     "scores, required_rate, expected_pass, expected_rate",
