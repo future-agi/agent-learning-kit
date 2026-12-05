@@ -837,20 +837,27 @@ def test_autoeval_completed_call_returning_scoreless_error(
     [
         (0.1, None, False),
         (0.75, None, False),  # Above EvalResult's default cutoff, below the configured one.
+        (0.75, True, True),   # Same score and default boolean, but an explicit pass.
         (0.8, None, True),
         (1.0, False, False),
         (0.1, True, True),
         (None, True, True),
     ],
 )
-def test_autoeval_framework_pass_uses_verdict_then_threshold(monkeypatch, score, verdict, expected_pass):
+@pytest.mark.parametrize("copy_result", [False, True], ids=["original", "replace"])
+def test_autoeval_framework_pass_uses_verdict_then_threshold(
+    monkeypatch, score, verdict, expected_pass, copy_result
+):
+    from dataclasses import replace
+
     from fi.evals.autoeval.config import AutoEvalConfig, EvalConfig
     from fi.evals.autoeval.pipeline import AutoEvalPipeline, _EVAL_CLASS_REGISTRY
     from fi.evals.core.result import EvalResult
 
     class VerdictEval:
         def evaluate(self, inputs):
-            return EvalResult(eval_name="VerdictEval", score=score, passed=verdict)
+            result = EvalResult(eval_name="VerdictEval", score=score, passed=verdict)
+            return replace(result) if copy_result else result
 
     monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "VerdictEval", VerdictEval)
     config = AutoEvalConfig(
@@ -908,6 +915,23 @@ def test_eval_result_verdict_assigned_after_construction_is_explicit():
 
     supplied = EvalResult(eval_name="x", score=0.2, passed=True)
     assert supplied.explicit_passed is True
+
+
+def test_replace_uses_new_score_unless_passed_is_supplied():
+    from dataclasses import replace
+
+    from fi.evals.core.result import EvalResult
+
+    derived = EvalResult("x", score=0.75)
+    rescored = replace(derived, score=0.25)
+    assert rescored.passed is False
+    assert rescored.explicit_passed is None
+
+    explicit = replace(derived, passed=True)  # Same boolean as the default, but now explicit.
+    assert replace(explicit, score=0.25).explicit_passed is True
+    cleared = replace(explicit, score=0.25, passed=None)
+    assert cleared.passed is False
+    assert cleared.explicit_passed is None
 
 
 @pytest.mark.parametrize("threshold", [0.0, 0.5, 0.9, 1.0])
