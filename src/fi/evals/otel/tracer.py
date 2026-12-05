@@ -242,6 +242,7 @@ def _create_exporter(config: ExporterConfig) -> Optional[Any]:
             return ConsoleSpanExporter()
 
         elif config.type == ExporterType.OTLP_GRPC:
+            # gRPC has no HTTP redirects to follow, so this exporter is left as it is.
             from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
                 OTLPSpanExporter,
             )
@@ -253,16 +254,15 @@ def _create_exporter(config: ExporterConfig) -> Optional[Any]:
             )
 
         elif config.type == ExporterType.OTLP_HTTP:
-            from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
-                OTLPSpanExporter,
-            )
-            return OTLPSpanExporter(
+            return _otlp_http_exporter(
+                follow_redirects=config.follow_redirects is True,
                 endpoint=config.endpoint or "http://localhost:4318/v1/traces",
                 headers=config.headers or None,
                 timeout=config.timeout_ms // 1000,
             )
 
         elif config.type == ExporterType.JAEGER:
+            # The Thrift agent exporter sends over UDP, so there is no redirect to follow.
             try:
                 from opentelemetry.exporter.jaeger.thrift import JaegerExporter
                 return JaegerExporter(
@@ -275,29 +275,39 @@ def _create_exporter(config: ExporterConfig) -> Optional[Any]:
 
         elif config.type == ExporterType.ZIPKIN:
             try:
+                import requests
                 from opentelemetry.exporter.zipkin.json import ZipkinExporter
-                return ZipkinExporter(
+
+                # A session of its own, so bounding it changes no other session.
+                session = requests.Session()
+                if config.follow_redirects is not True:
+                    _refuse_redirects(session)
+                exporter = ZipkinExporter(
                     endpoint=config.endpoint or "http://localhost:9411/api/v2/spans",
+                    session=session,
                 )
+                if getattr(exporter, "session", None) is not session:
+                    raise RuntimeError("span exporter has no session to bound")
+                return exporter
             except ImportError:
                 logger.warning("Zipkin exporter not available. Install opentelemetry-exporter-zipkin")
                 return None
 
         elif config.type in (ExporterType.ARIZE, ExporterType.PHOENIX, ExporterType.LANGFUSE):
             # These platforms support OTLP
-            from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
-                OTLPSpanExporter,
-            )
-            return OTLPSpanExporter(
+            return _otlp_http_exporter(
+                follow_redirects=config.follow_redirects is True,
                 endpoint=config.endpoint,
                 headers=config.headers or None,
             )
 
         elif config.type == ExporterType.FUTUREAGI:
-            # Use OTLP HTTP for FutureAGI backend
-            from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
-                OTLPSpanExporter,
-            )
+            # Use OTLP HTTP for FutureAGI backend. Its export never follows redirects.
+            if config.follow_redirects:
+                logger.warning(
+                    "follow_redirects is ignored for the FUTUREAGI exporter: "
+                    "trace export does not follow redirects"
+                )
             if config.endpoint:
                 endpoint = config.endpoint
             else:
@@ -313,7 +323,8 @@ def _create_exporter(config: ExporterConfig) -> Optional[Any]:
                         "X-Api-Key": api_key,
                         "X-Secret-Key": secret_key,
                     }
-            return OTLPSpanExporter(
+            return _otlp_http_exporter(
+                follow_redirects=False,
                 endpoint=endpoint,
                 headers=headers or None,
             )
@@ -328,6 +339,99 @@ def _create_exporter(config: ExporterConfig) -> Optional[Any]:
     except Exception as e:
         logger.error(f"Error creating exporter {config.type}: {e}")
         return None
+
+
+def _otlp_http_exporter(follow_redirects: bool = False, **kwargs: Any) -> Any:
+    """An OTLP HTTP span exporter that keeps its configured session.
+
+    Trace export does not follow redirects. Keep it that way; see the redirect tests.
+    follow_redirects=True (ExporterConfig.follow_redirects) leaves this one exporter's
+    session unbounded. Some exporter versions (e.g. 1.45) never follow redirects and
+    report a redirect answer as delivered, so in that case no warning is logged.
+    The exporter keeps the session the environment configures for it, loaded as
+    the exporter itself loads it, and that session is bounded too; with none configured
+    it gets a new one. A configured session that cannot be loaded, or an exporter that
+    does not send through the session given here, raises, so _create_exporter builds
+    none and nothing is exported. An exporter version that keeps its session in no
+    place _exporter_session knows builds none either, and says so in a warning.
+    """
+    import requests
+    from opentelemetry.exporter.otlp.proto.http import trace_exporter
+
+    # The configured session if there is one, as the exporter would load it, else a new
+    # one per exporter.
+    session = trace_exporter._load_session_from_envvar(
+        trace_exporter._OTEL_PYTHON_EXPORTER_OTLP_HTTP_TRACES_CREDENTIAL_PROVIDER
+    ) or requests.Session()
+    if not follow_redirects:
+        _refuse_redirects(session)
+    exporter = trace_exporter.OTLPSpanExporter(session=session, **kwargs)
+    sent_through = _exporter_session(exporter)
+    if sent_through is _UNKNOWN_SHAPE:
+        logger.warning(
+            "Trace export is disabled: opentelemetry-exporter-otlp-proto-http %s is an "
+            "exporter version this SDK does not support",
+            _otlp_http_version(),
+        )
+        return None
+    if sent_through is not session:
+        raise RuntimeError("span exporter has no session to bound")
+    return exporter
+
+
+# _exporter_session's answer for an exporter that keeps its session in no known place.
+_UNKNOWN_SHAPE = object()
+
+
+def _exporter_session(exporter: Any) -> Any:
+    """The session an OTLP HTTP span exporter sends through.
+
+    Older releases (1.39.1, 1.42.1) keep it on the exporter; newer ones (1.45.2) on the
+    transport of the exporter's client. None when that place holds none, _UNKNOWN_SHAPE
+    when neither place is there.
+    """
+    if hasattr(exporter, "_session"):
+        return exporter._session
+    transport = getattr(getattr(exporter, "_client", None), "_transport", None)
+    if transport is not None and hasattr(transport, "_session"):
+        return transport._session
+    return _UNKNOWN_SHAPE
+
+
+def _otlp_http_version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("opentelemetry-exporter-otlp-proto-http")
+    except Exception:
+        return "(version unknown)"
+
+
+def _refuse_redirects(session: Any) -> None:
+    """Make this session follow no redirect.
+
+    This session only: every other session keeps its default. Without a session to
+    bound it raises. The session refuses a redirect answer with an error, so the export
+    fails on every supported exporter version. The response hook runs before that error,
+    so the first refused answer is logged, once per session.
+    """
+    if session is None or not hasattr(session, "max_redirects"):
+        raise RuntimeError("span exporter has no session to bound")
+    session.max_redirects = 0
+    warned: list = []
+
+    def warn_once_on_redirect(response: Any, *args: Any, **kwargs: Any) -> None:
+        refused = response.is_redirect or (
+            300 <= response.status_code < 400 and "location" in response.headers
+        )
+        if refused and not warned:
+            warned.append(True)
+            logger.warning(_REDIRECT_REFUSED)
+
+    session.hooks["response"].append(warn_once_on_redirect)
+
+
+_REDIRECT_REFUSED = "trace export endpoint answered a redirect; spans were not delivered"
 
 
 def _create_custom_processors(config: TraceConfig) -> Optional[CompositeSpanProcessor]:
