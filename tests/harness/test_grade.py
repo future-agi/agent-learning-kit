@@ -876,6 +876,7 @@ class _DatedScenario(FakeScenario):
     solution: list[dict[str, Any]] = field(default_factory=list)
     source_scenario_key: str | None = None
     presented_fields: dict[str, Any] = field(default_factory=dict)
+    sent_as_written: tuple[Any, ...] = ()
 
 
 def _booking(day: str) -> list[dict[str, Any]]:
@@ -1232,6 +1233,7 @@ def _dated(
     source: str | None = None,
     sub_goals: list[Any] | None = None,
     presented_fields: dict[str, Any] | None = None,
+    sent: tuple[Any, ...] = (),
 ) -> _DatedScenario:
     if sub_goals is None:
         sub_goals = [FakeSubGoal("booked", lambda w, c: None), FakeSubGoal("on_the_day", lambda w, c: None)]
@@ -1242,6 +1244,7 @@ def _dated(
         solution=_booking(day),
         source_scenario_key=source,
         presented_fields=presented_fields or {},
+        sent_as_written=sent,
     )
 
 
@@ -1545,6 +1548,87 @@ def test_a_token_with_no_clock_to_render_from_holds_the_trial() -> None:
     assert receipt.failure.code == hs.SCENARIO_DATES_PASSED
     assert scenario_clock.TOKENS_HELD in receipt.failure.message
     assert runner.calls == []
+
+
+# `starts_with`, `pre_run` and `fixture` as a scenario document has them: the run sends
+# these as written, so a moved world would be described to the agent with its old dates.
+_SENT_WITH_A_DATE = {
+    "starts_with": ({"text": "Book the follow-up on 2026-11-20"}, None, None),
+    "pre_run": (
+        None,
+        [
+            {
+                "actors": ["mia"],
+                "thread": [{"actor": "mia", "action": "slack.post", "arguments": {"text": "due 2026-11-20"}}],
+            }
+        ],
+        None,
+    ),
+    "fixture": (None, None, {"account_state": {"follow_up": "2026-11-20"}}),
+    "token": ({"text": "Book the follow-up on {date:+19}"}, None, None),
+}
+
+
+@pytest.mark.parametrize("sent", list(_SENT_WITH_A_DATE.values()), ids=list(_SENT_WITH_A_DATE))
+def test_a_date_the_run_sends_as_written_holds_the_trial_as_before_and_moves_nothing(
+    sent: tuple[Any, ...]
+) -> None:
+    moved = _moving(scenarios=[_dated(sent=sent)])
+
+    failure = moved.receipt.failure
+    assert failure is not None
+    assert failure.code == hs.SCENARIO_DATES_PASSED
+    # The base's hold: the passed reference date alone, no other reason.
+    assert failure.message.startswith("inconclusive: scenario problem, not the agent's: ")
+    assert "2026-11-06" in failure.message
+    assert scenario_clock.CHECKS_HELD not in failure.message
+    assert scenario_clock.TOKENS_HELD not in failure.message
+    assert moved.runner.calls == []
+    # Never noted as moved, and the world never written.
+    assert moved.runner.noted == [(("s1",), None, 0)]
+    assert moved.schema.writes == []
+    assert moved.stores[0] == _WORLD_ROWS
+    assert ("mark_unhealthy", 0) not in moved.seen
+
+
+def test_what_the_run_sends_as_written_with_no_date_still_lets_the_world_move() -> None:
+    sent = ({"text": "Book the follow-up"}, [{"actors": ["mia"], "about": "the follow-up"}], {"origin": "seed"})
+
+    moved = _moving(scenarios=[_dated(sent=sent)])
+
+    assert moved.receipt.failure is None
+    assert moved.receipt.status == "passed"
+    assert moved.runner.noted == [(("s1",), None, 0), (("s1",), date(2026, 11, 1), 35)]
+    assert moved.stores[0]["slots"][0]["day"] == "2026-12-11"
+
+
+def test_a_loaded_scenario_carries_what_the_run_sends_as_written(tmp_path: Path) -> None:
+    import json
+
+    from fi.alk.harness.scenario_source import load_one
+
+    folder = tmp_path / "follow_up"
+    folder.mkdir()
+    body: dict[str, Any] = {
+        "scenario_key": "s1",
+        "scenario_id": "",
+        "sub_goals": [],
+        # Moved by `dated_document`, so never a reason to hold.
+        "instruction": "Book 2026-11-20",
+        "starts_with": {"text": "Book the follow-up"},
+        "pre_run": [{"actors": ["mia"], "about": "the follow-up"}],
+        "fixture": {"origin": "seed"},
+    }
+    (folder / "scenario.json").write_text(json.dumps(body))
+    loaded = load_one(folder)
+    assert loaded.sent_as_written == (body["starts_with"], body["pre_run"], body["fixture"])
+    assert not scenario_clock.sends_dates(loaded)
+
+    fields = ("starts_with", "pre_run", "fixture")
+    for name, sent in _SENT_WITH_A_DATE.items():
+        dated = {one: value for one, value in zip(fields, sent) if value is not None}
+        (folder / "scenario.json").write_text(json.dumps({**body, **dated}))
+        assert scenario_clock.sends_dates(load_one(folder)), name
 
 
 def test_a_case_whose_dates_are_all_ahead_runs_as_before_with_its_tokens_rendered() -> None:

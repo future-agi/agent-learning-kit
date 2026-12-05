@@ -57,7 +57,7 @@ from .terminal_verdict import decide as decide_terminal
 from .world_door import LIMITS_UNREADABLE, EvidenceUnavailable, claim_worker_stop, worker_due
 from .judge import judge_sub_goal as _judge
 from .scenario_clock import CHECKS_HELD, TOKENS_HELD, anchor_of, checks_fix_dates
-from .scenario_clock import dated_scenario, has_tokens, run_offset, shift_world
+from .scenario_clock import dated_scenario, has_tokens, run_offset, sends_dates, shift_world
 from .scenario_dates import clock_date, may_have_passed, passed_dates
 from .outbound import (
     HostedAttemptSupersededError,
@@ -3662,6 +3662,9 @@ class HostedScheduler:
             return rendered, []
         if checks_fix_dates(scenario):
             return rendered, [*passed, CHECKS_HELD]
+        if sends_dates(scenario):
+            # It would tell the agent its old dates in a moved world: held as before.
+            return rendered, passed
         days = run_offset(anchor, self._run_day, pinned=False)
         dated = dated_scenario(scenario, days, anchor)
         if dated is scenario:

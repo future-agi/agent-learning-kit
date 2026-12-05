@@ -171,6 +171,12 @@ def checks_fix_dates(scenario: Any) -> bool:
     return bool(_ISO_DATE.search(_sealed(scenario)))
 
 
+def sends_dates(scenario: Any) -> bool:
+    """Whether what the run sends as written (`starts_with`, `pre_run` threads, the voice
+    fixture: `sent_as_written`) names a date or `{date:...}`, which cannot move."""
+    return bool(_EITHER.search(repr(getattr(scenario, "sent_as_written", None) or ())))
+
+
 def record_date_shift(
     metadata: dict[str, Any], keys: Sequence[str], anchor: date | None, days: int
 ) -> None:
