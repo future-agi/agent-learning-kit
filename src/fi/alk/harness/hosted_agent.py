@@ -228,6 +228,7 @@ class HostedAgentCallRunner:
                 _scenario_document(self._context.bundle_dir, source_key),
                 getattr(self._context.job, "metadata", None),
                 source_key,
+                scenario.scenario_key,
             )
         )
         mcp_url = endpoint.address.rstrip("/")

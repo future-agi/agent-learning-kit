@@ -44,7 +44,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
 
@@ -56,6 +56,8 @@ from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
 from .terminal_verdict import decide as decide_terminal
 from .world_door import LIMITS_UNREADABLE, EvidenceUnavailable, claim_worker_stop, worker_due
 from .judge import judge_sub_goal as _judge
+from .scenario_clock import CHECKS_HELD, TOKENS_HELD, anchor_of, checks_fix_dates
+from .scenario_clock import dated_scenario, has_tokens, run_offset, sends_dates, shift_world
 from .scenario_dates import clock_date, may_have_passed, passed_dates
 from .outbound import (
     HostedAttemptSupersededError,
@@ -2122,6 +2124,8 @@ class HostedScheduler:
         self._abandoned_reads: set[int] = set()
         # The run's date, injected so a test never depends on the wall clock.
         self._today = today or (lambda: datetime.now(timezone.utc).date())
+        # The date the run's dates are moved to, read once with its first trial so every scenario agrees.
+        self._run_day: date | None = None
         # Each declared worker's name as its framework spells it in spans, {worker id: name}.
         self._worker_names = dict(worker_names or {})
         # Each declared worker the app serves as its own process, {worker id: process name}: past its deadline the
@@ -2968,7 +2972,9 @@ class HostedScheduler:
             )
 
         # A stopped run never waits on the world's clock.
-        passed = [] if self._cancel_requested() else await self._passed_dates(scenario, read_only, world_index)
+        passed: list[str] = []
+        if not self._cancel_requested():
+            scenario, passed = await self._at_run_date(scenario, world, read_only, world_index)
         if self._cancel_requested():
             # Stopped before this call started: nothing ran, nothing to seal. A stop wins over a date hold, so a
             # stopped run reads as cancelled.
@@ -3575,27 +3581,7 @@ class HostedScheduler:
             if not may_have_passed(solution, run_date=run_date):
                 # No fixed date is behind the run's date: nothing to check, so the world is not read.
                 return []
-            started, finished = threading.Event(), threading.Event()
-
-            def read_clock() -> Any:
-                started.set()
-                try:
-                    return world.state("clock")
-                finally:
-                    finished.set()
-
-            loop = asyncio.get_running_loop()
-            try:
-                state = await asyncio.wait_for(
-                    loop.run_in_executor(self._executor, read_clock),
-                    timeout=CLOCK_READ_TIMEOUT_SECONDS,
-                )
-            except asyncio.TimeoutError:
-                # Only a read still running left a thread on the world: one never started was cancelled in the
-                # queue, and a timeout the read raised itself ended with it.
-                if started.is_set() and not finished.is_set():
-                    self._abandoned_reads.add(world_index)
-                raise
+            state = await self._clock_state(world, world_index)
             world_now = clock_date(state.get("clock"))
             return passed_dates(solution, run_date=run_date, world_now=world_now)
         except Exception as exc:  # noqa: BLE001 - a world with no readable clock is checked for nothing
@@ -3605,6 +3591,106 @@ class HostedScheduler:
                 type(exc).__name__,
             )
             return []
+
+    async def _clock_state(self, world: ReadOnlyWorld, world_index: int) -> Any:
+        """The world's clock table, read within `CLOCK_READ_TIMEOUT_SECONDS`; raises when it cannot be read."""
+        started, finished = threading.Event(), threading.Event()
+
+        def read_clock() -> Any:
+            started.set()
+            try:
+                return world.state("clock")
+            finally:
+                finished.set()
+
+        loop = asyncio.get_running_loop()
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(self._executor, read_clock),
+                timeout=CLOCK_READ_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            # Only a read still running left a thread on the world: one never started was cancelled in the
+            # queue, and a timeout the read raised itself ended with it.
+            if started.is_set() and not finished.is_set():
+                self._abandoned_reads.add(world_index)
+            raise
+
+    async def _at_run_date(
+        self, scenario: Scenario, world: World, read_only: ReadOnlyWorld, world_index: int
+    ) -> tuple[Scenario, list[str]]:
+        """The scenario to run, and what still holds it.
+
+        Under a runner that can tell its caller (`shift_dates`), an authored world whose
+        reference fixes a date the run has passed is moved by whole weeks to the run's date
+        (`scenario_clock`), noted for this trial alone (its execution key). Nothing moves
+        while no fixed date has passed. A move that cannot be made whole holds the trial as
+        before; one that failed after writing also discards the world. A `{date:...}` token
+        the run cannot render holds the trial."""
+        hook = getattr(self._call_runner, "shift_dates", None)
+        tokens = has_tokens(scenario)
+        if hook is None or (self._pinned_clock and not tokens):
+            passed = await self._passed_dates(scenario, read_only, world_index)
+            return scenario, passed or ([TOKENS_HELD] if tokens else [])
+        keys = (scenario.scenario_key,)
+        hook(keys, None, 0)
+        if self._run_day is None:
+            self._run_day = self._today()
+        solution = getattr(scenario, "solution", None) or ()
+        if not tokens and not may_have_passed(solution, run_date=self._run_day):
+            # No fixed date is behind the run's date: the world is not even read.
+            return scenario, []
+        try:
+            anchor = anchor_of(await self._clock_state(read_only, world_index))
+        except Exception as exc:  # noqa: BLE001 - an unreadable clock checks nothing
+            failed, anchor = type(exc).__name__, None
+            logger.info("%s: world clock not read (%s)", scenario.scenario_key, failed)
+        if anchor is None:
+            return scenario, [TOKENS_HELD] if tokens else []
+        rendered = dated_scenario(scenario, 0, anchor) if tokens else scenario
+        passed = passed_dates(
+            getattr(rendered, "solution", None) or (),
+            run_date=self._run_day,
+            world_now=None if self._pinned_clock else anchor,
+        )
+        if tokens and has_tokens(scenario, sealed_only=True):
+            # Sealed code cannot be rendered: it would use the token as written.
+            return rendered, [*passed, TOKENS_HELD]
+        if not passed:
+            if tokens:
+                hook(keys, anchor, 0)
+            return rendered, []
+        if checks_fix_dates(scenario):
+            return rendered, [*passed, CHECKS_HELD]
+        if sends_dates(scenario):
+            # It would tell the agent its old dates in a moved world: held as before.
+            return rendered, passed
+        days = run_offset(anchor, self._run_day, pinned=False)
+        dated = dated_scenario(scenario, days, anchor)
+        if dated is scenario:
+            # Not a dataclass or model: its reference cannot move with the world.
+            return rendered, passed
+        loop = asyncio.get_running_loop()
+        try:
+            moved = await asyncio.wait_for(
+                loop.run_in_executor(self._executor, shift_world, world, days),
+                timeout=SETUP_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:  # noqa: BLE001 - writes may have landed: discard
+            self._abandoned_reads.add(world_index)
+            return scenario, [
+                f"its dates could not be moved {days} days to the run date "
+                f"({type(exc).__name__}); re-author the case with dates after the "
+                "run date"
+            ]
+        if not moved:
+            return rendered, passed
+        hook(keys, anchor, days)
+        return dated, passed_dates(
+            getattr(dated, "solution", None) or (),
+            run_date=self._run_day,
+            world_now=anchor + timedelta(days=days),
+        )
 
     @staticmethod
     def _call_summary(outcome: CallOutcome | None) -> CallSummary | None:

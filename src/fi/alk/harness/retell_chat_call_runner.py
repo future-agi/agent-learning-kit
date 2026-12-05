@@ -53,6 +53,7 @@ from .hosted_scheduler import CallAborted, CallCancelled, CallOutcome, Scenario,
 from .run.conversation import Transcript
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import EnvironmentRuntime
+from .scenario_clock import dated_document
 from .usage import simulator_funding
 
 logger = logging.getLogger(__name__)
@@ -384,6 +385,9 @@ class RetellChatCallRunner:
             self._context.bundle_dir,
             getattr(scenario, "source_scenario_key", None) or scenario.scenario_key,
         )
+        # What the caller is told moves with the world when the scheduler moved this trial.
+        metadata = getattr(self._context.job, "metadata", None)
+        document = dated_document(document, metadata, scenario.scenario_key)
         conversation_scenario = _conversation_scenario(document)
         target_world = tool_world(
             self._context.bundle_dir,

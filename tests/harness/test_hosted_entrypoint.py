@@ -62,6 +62,7 @@ from fi.alk.harness.process_runtime import (
     RuntimeEndpoint,
     RuntimeState,
 )
+from fi.alk.harness import scenario_clock
 from fi.alk.harness.scenario_dates import clock_date, fixed_dates, may_have_passed, passed_dates
 from fi.alk.harness.scenario_source import SCENARIOS_DIRNAME
 from fi.simulate.runtime.spec import RuntimeIsolation, RuntimeRequirements, SecretRef
@@ -6862,3 +6863,301 @@ def test_the_clock_is_read_only_when_some_fixed_date_is_behind_the_run() -> None
     assert may_have_passed(_booking("2026-12-01"), run_date=RUN_DATE) is False
     assert may_have_passed([], run_date=RUN_DATE) is False
     assert may_have_passed(None, run_date=RUN_DATE) is False
+
+
+# --- `scenario_clock`: moving an authored scenario's dates to the run's date ---
+
+
+@pytest.mark.parametrize(
+    "run_date,days",
+    [
+        (date(2026, 11, 1), 0),
+        (date(2026, 10, 1), 0),
+        (date(2026, 11, 2), 7),
+        (date(2026, 11, 8), 7),
+        (date(2026, 11, 9), 14),
+        (date(2026, 12, 4), 35),
+    ],
+    ids=["same_day", "before", "one_day", "one_week", "week_and_a_day", "month"],
+)
+def test_the_offset_is_whole_weeks_rounded_up(run_date: date, days: int) -> None:
+    assert scenario_clock.run_offset(WORLD_NOW, run_date, pinned=False) == days
+    assert days % 7 == 0
+
+
+def test_the_offset_is_zero_when_pinned_or_the_world_has_no_clock() -> None:
+    assert scenario_clock.run_offset(WORLD_NOW, date(2026, 12, 4), pinned=True) == 0
+    assert scenario_clock.run_offset(None, date(2026, 12, 4), pinned=False) == 0
+
+
+def test_the_anchor_is_the_authored_clock() -> None:
+    assert scenario_clock.anchor_of({"clock": [{"now": "2026-11-01T09:00:00"}]}) == WORLD_NOW
+    assert scenario_clock.anchor_of({"clock": []}) is None
+    assert scenario_clock.anchor_of(None) is None
+
+
+def test_shift_moves_dates_in_nested_values_and_keeps_the_rest() -> None:
+    value = {
+        "slots": [{"start": "2026-11-06T10:00:00+05:30"}, ("2026-11-07", 3)],
+        "note": "move from 2026-11-07 please",
+        "count": 2,
+        "on": date(2026, 11, 6),
+        "at": datetime(2026, 11, 6, 9, 0, tzinfo=timezone.utc),
+    }
+
+    moved = scenario_clock.shift(value, 28)
+
+    assert moved["slots"] == [{"start": "2026-12-04T10:00:00+05:30"}, ("2026-12-05", 3)]
+    assert moved["note"] == "move from 2026-12-05 please"
+    assert moved["count"] == 2
+    assert moved["on"] == date(2026, 12, 4)
+    assert moved["at"] == datetime(2026, 12, 4, 9, 0, tzinfo=timezone.utc)
+    assert value["slots"][0] == {"start": "2026-11-06T10:00:00+05:30"}
+
+
+def test_shift_by_nothing_returns_the_input() -> None:
+    value = {"on": "2026-11-06"}
+
+    assert scenario_clock.shift(value, 0) is value
+
+
+def test_shift_ignores_text_that_only_looks_like_a_date() -> None:
+    value = {"reference": "2026-13-45", "order": "12026-11-06", "code": "2026-11-061", "phone": "555-12-3456"}
+
+    assert scenario_clock.shift(value, 7) == value
+
+
+def test_tokens_render_from_the_anchor_and_the_move() -> None:
+    text = "Book {date:+5} or {date:-1}, say {date:+5:spoken}; keep 2026-11-06."
+
+    assert scenario_clock.shift(text, 0, anchor=WORLD_NOW) == (
+        "Book 2026-11-06 or 2026-10-31, say Friday, November 6; keep 2026-11-06."
+    )
+    assert scenario_clock.shift(text, 28, anchor=WORLD_NOW) == (
+        "Book 2026-12-04 or 2026-11-28, say Friday, December 4; keep 2026-12-04."
+    )
+    # Without an anchor a token has nothing to count from and stays as written.
+    assert scenario_clock.shift("{date:+5}", 7) == "{date:+5}"
+
+
+def test_the_document_a_call_reads_moves_only_as_noted_for_its_scenario() -> None:
+    document = {
+        "instruction": "Book 2026-11-06.",
+        "persona": {"initial_message": "I need 2026-11-06 {date:+1}"},
+        "variables": {"day": "2026-11-07"},
+        "name": "2026-11-06",
+    }
+    metadata: dict[str, Any] = {}
+    scenario_clock.record_date_shift(metadata, ("a", "b"), WORLD_NOW, 28)
+
+    moved = scenario_clock.dated_document(document, metadata, "b")
+
+    assert moved["instruction"] == "Book 2026-12-04."
+    assert moved["persona"] == {"initial_message": "I need 2026-12-04 2026-11-30"}
+    assert moved["variables"] == {"day": "2026-12-05"}
+    assert moved["name"] == "2026-11-06"
+    assert scenario_clock.dated_document(document, metadata, "other") is document
+    scenario_clock.record_date_shift(metadata, ("b",), None, 0)
+    assert scenario_clock.dated_document(document, metadata, "b") is document
+
+
+def test_the_judge_s_text_and_the_presented_situation_move_with_the_reference() -> None:
+    from fi.alk.harness.scenario_source import _CompiledScenario, _CompiledSubGoal
+
+    goal = _CompiledSubGoal(
+        name="booked",
+        judged="the agent confirms the 2026-11-06 booking",
+        check=lambda world, calls: None,
+        what="books 2026-11-06",
+        compares="the booking on {date:+5}",
+    )
+    scenario = _CompiledScenario(
+        scenario_key="s1-t1",
+        scenario_id="id-1",
+        sub_goals=(goal,),
+        setup=lambda world: None,
+        ready=lambda world: None,
+        presented={"situation": "Book 2026-11-06"},
+        presented_fields={"instruction": "Book {date:+5}"},
+        source_scenario_key="s1",
+        solution=tuple(_booking("2026-11-06")),
+    )
+
+    moved = scenario_clock.dated_scenario(scenario, 35, WORLD_NOW)
+
+    assert moved.sub_goals[0].what == "books 2026-12-11"
+    assert moved.sub_goals[0].judged == "the agent confirms the 2026-12-11 booking"
+    assert moved.sub_goals[0].compares == "the booking on 2026-12-11"
+    assert moved.sub_goals[0].check is goal.check
+    assert moved.presented == {"situation": "Book 2026-12-11"}
+    assert moved.presented_fields == {"instruction": "Book 2026-12-11"}
+    assert isinstance(moved.solution, tuple)
+    assert moved.solution[0]["arguments"] == {"date": "2026-12-11", "time": "10:00"}
+    assert (moved.scenario_key, moved.source_scenario_key) == ("s1-t1", "s1")
+    # The loaded scenario is left as authored.
+    assert scenario.sub_goals[0].what == "books 2026-11-06"
+
+
+def test_tokens_and_dates_in_sealed_code_are_found_where_nothing_can_move_them() -> None:
+    from fi.alk.harness.scenario_source import _compile_entry, _CompiledSubGoal
+
+    def returning(text: str) -> SimpleNamespace:
+        source = f"def check(world, calls):\n    return {text!r}\n"
+        check = _compile_entry(source, label="checks/g.py", entry="check")
+        return SimpleNamespace(sub_goals=[_CompiledSubGoal(name="g", judged="", check=check)])
+
+    dated, tokened = returning("2026-11-06"), returning("{date:+5}")
+    referenced = SimpleNamespace(sub_goals=[], solution=_booking("{date:+1}"))
+
+    assert scenario_clock.checks_fix_dates(dated)
+    assert not scenario_clock.checks_fix_dates(tokened)
+    assert not scenario_clock.has_tokens(dated)
+    assert scenario_clock.has_tokens(tokened, sealed_only=True)
+    assert scenario_clock.has_tokens(referenced)
+    assert not scenario_clock.has_tokens(referenced, sealed_only=True)
+
+
+class _ShiftWorld:
+    """`shift_world`'s view of a world: its rows as `state()` gives them (less `hidden`), the
+    tables the catalogue lists, primary keys, and every change made, in order."""
+
+    def __init__(self, rows: dict[str, list[dict[str, Any]]], *, hidden: tuple[str, ...] = ()) -> None:
+        self.rows = rows
+        self.hidden = hidden
+        self.changes: list[tuple[str, str, dict[str, Any]]] = []
+
+    def state(self) -> dict[str, list[dict[str, Any]]]:
+        return {name: [dict(row) for row in rows] for name, rows in self.rows.items() if name not in self.hidden}
+
+    def query(self, sql: str) -> list[dict[str, Any]]:
+        if "pg_tables" in sql:
+            # As the catalogue may hand names back: bytes.
+            return [{"tablename": name.encode()} for name in self.rows]
+        return [{"index_id": "1", "table_name": b"slots", "column_name": b"day", "is_primary": True}]
+
+    def change(self, table: str, key: str, changes: dict[str, Any], *, by: str) -> int:
+        self.changes.append((table, key, changes))
+        return 1
+
+
+@pytest.mark.parametrize("hidden,moved", [("audit", False), ("_alk_actors", True)])
+def test_a_world_with_a_table_left_out_of_its_snapshot_is_not_moved_at_all(hidden: str, moved: bool) -> None:
+    world = _ShiftWorld(
+        {
+            "clock": [{"now": "2026-11-01T09:00:00"}],
+            "slots": [{"day": date(2026, 11, 6)}, {"day": date(2026, 11, 13)}],
+            hidden: [{"at": "2026-10-30"}],
+        },
+        hidden=(hidden,),
+    )
+
+    assert scenario_clock.shift_world(world, 7) is moved
+
+    if moved:
+        # A date key moves latest first, the clock last.
+        assert world.changes == [
+            ("slots", "2026-11-13", {"day": date(2026, 11, 20)}),
+            ("slots", "2026-11-06", {"day": date(2026, 11, 13)}),
+            ("clock", "2026-11-01T09:00:00", {"now": "2026-11-08T09:00:00"}),
+        ]
+    else:
+        assert world.changes == []
+
+
+def test_the_document_a_call_reads_moves_by_its_own_trial_s_note_with_or_without_edits() -> None:
+    from fi.alk.harness.call_runner import _with_scenario_edits
+
+    document = {
+        "instruction": "Book 2026-11-06.",
+        "persona": {"occupation": "nurse", "initial_message": "On {date:+5}"},
+        "max_turns": 8,
+    }
+    metadata: dict[str, Any] = {}
+    scenario_clock.record_date_shift(metadata, ("s1-t1",), WORLD_NOW, 35)
+
+    plain = _with_scenario_edits(document, metadata, "s1", "s1-t1")
+
+    assert plain["instruction"] == "Book 2026-12-11."
+    assert plain["persona"] == {"occupation": "nurse", "initial_message": "On 2026-12-11"}
+    # Another trial of the scenario, and the scenario's own key, carry no note of their own.
+    assert _with_scenario_edits(document, metadata, "s1", "s1-t2") is document
+    assert _with_scenario_edits(document, metadata, "s1") is document
+
+    metadata["scenario_edits"] = {"s1": {"max_turns": 4, "persona": {"occupation": "teacher since 2026-11-07"}}}
+    edited = _with_scenario_edits(document, metadata, "s1", "s1-t1")
+
+    assert edited["max_turns"] == 4
+    assert edited["instruction"] == "Book 2026-12-11."
+    assert edited["persona"] == {"occupation": "teacher since 2026-12-12", "initial_message": "On 2026-12-11"}
+
+
+@pytest.mark.parametrize("connector", ["vapi", "retell_chat"])
+def test_the_built_runner_notes_a_move_under_the_trial_s_own_key_in_the_job_it_sends(connector: str) -> None:
+    context = _call_runner_context(job=_job(connector=connector))
+    runner = he._default_build_call_runner(mock.Mock(), context)
+
+    runner.shift_dates(("s1-t1",), WORLD_NOW, 35)
+    runner.shift_dates(("s1-t2",), WORLD_NOW, 42)
+    runner.shift_dates(("s1-t2",), None, 0)
+
+    # What `IsolatedChatCallRunner.run` sends its worker, and what the voice runner reads.
+    sent = HarnessJob.model_validate(context.job.model_dump(mode="json"))
+    assert sent.metadata[scenario_clock.METADATA_KEY] == {"s1-t1": {"anchor": "2026-11-01", "days": 35}}
+
+
+def test_a_retell_chat_trial_s_simulated_customer_is_told_its_own_moved_dates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import retell_chat_call_runner as retell
+    from fi.alk.harness.call_runner import RETELL_API_KEY_ALIAS
+    from fi.alk.harness.chat_worker import IsolatedChatCallRunner
+    from fi.alk.harness.contract import AgentContract
+
+    folder = tmp_path / "scenarios" / "booking"
+    folder.mkdir(parents=True)
+    authored = {
+        "scenario_key": "s1",
+        "instruction": "Book 2026-11-06, say {date:+5}",
+        "persona": {"initial_message": "2026-11-06 please"},
+    }
+    (folder / "scenario.json").write_text(json.dumps(authored), encoding="utf-8")
+    contract = AgentContract(agent="booking", real_use_cases=["book"])
+    (tmp_path / "contract.json").write_text(contract.model_dump_json(), encoding="utf-8")
+    job = _job(connector="retell_chat")
+    job = job.model_copy(update={"agent": job.agent.model_copy(update={"config": {"agent_id": "agent_1"}})})
+    context = he.CallRunnerContext(
+        job=job,
+        bundle_dir=tmp_path,
+        work_directory=tmp_path / "work",
+        evidence_seam=EvidenceSeam.HTTP_TOOL,
+        target_provider_secret_values={RETELL_API_KEY_ALIAS: "retell-key"},
+        attempt_number=1,
+    )
+    # The scheduler's side: the factory's runner for this connector is told each trial's move.
+    isolated = he._default_build_call_runner(mock.Mock(), context)
+    assert isinstance(isolated, IsolatedChatCallRunner)
+    isolated.shift_dates(("s1-t1",), WORLD_NOW, 35)
+    isolated.shift_dates(("s1-t2",), WORLD_NOW, 42)
+
+    # The worker's side: the job as `run()` sends it, and the runner the worker builds for it.
+    sent = replace(context, job=HarnessJob.model_validate(context.job.model_dump(mode="json")))
+    told: list[dict[str, Any]] = []
+
+    def conversation(document: dict[str, Any]) -> Any:
+        told.append(document)
+        raise CallAborted("stopped once the document was read")
+
+    monkeypatch.setattr(retell, "_conversation_scenario", conversation)
+    runner = retell.RetellChatCallRunner(mock.Mock(), sent)
+    runtime = EnvironmentRuntime(
+        runtime_id="digest:w0", world_index=0, bundle_digest="digest", state=RuntimeState.READY
+    )
+    for key in ("s1-t1", "s1-t2"):
+        trial = SimpleNamespace(scenario_key=key, source_scenario_key="s1", scenario_id=f"id-{key}")
+        with pytest.raises(CallAborted, match="stopped once the document was read"):
+            asyncio.run(runner.run(trial, runtime))
+
+    first, second = told
+    assert first["instruction"] == "Book 2026-12-11, say 2026-12-11"
+    assert first["persona"] == {"initial_message": "2026-12-11 please"}
+    assert second["instruction"] == "Book 2026-12-18, say 2026-12-18"

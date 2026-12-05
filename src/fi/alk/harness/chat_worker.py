@@ -25,6 +25,7 @@ from .isolated_process import IsolatedWorkerError, run_json_worker, run_worker, 
 from .outbound import ArtifactKind
 from .privilege import IsolationMode, isolation_mode
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
+from .scenario_clock import record_date_shift
 from .usage import simulator_funding
 from .world.runtime import Call
 
@@ -91,6 +92,12 @@ class IsolatedChatCallRunner:
         return await record_before_setup(
             self._records, self._reset_ms, runtime, reset_ms=reset_ms
         )
+
+    def shift_dates(self, keys: Any, anchor: Any, days: int) -> None:
+        """The scheduler moved these trials' dates `days` (keys are execution keys): the
+        worker's job (sent with each call) carries it, and whichever runner the worker
+        builds moves the document it reads for that trial to match."""
+        record_date_shift(self._context.job.metadata, keys, anchor, days)
 
     async def run(
         self,
