@@ -16,6 +16,7 @@ from fi.evals.types import BatchRunResult, EvalResult
 from fi.utils.errors import (
     EvaluationBadRequestError,
     EvaluationBatchDenied,
+    EvaluationRefused,
     InvalidAuthError,
 )
 from fi.utils.routes import Routes
@@ -82,6 +83,12 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
                 "Evaluation failed with a 400 Bad Request. Please check your "
                 "input data and evaluation configuration. "
                 f"Response: {response.text}"
+            )
+        # Any other 4xx but a 408 timeout is the server refusing the request.
+        if 400 <= response.status_code < 500 and response.status_code != 408:
+            raise EvaluationRefused(
+                f"Error in evaluation: {response.status_code}, response: {response.text}",
+                status_code=response.status_code,
             )
         raise Exception(
             f"Error in evaluation: {response.status_code}, response: {response.text}"
@@ -418,13 +425,33 @@ class Evaluator(APIKeyAuth):
                     )
                 except EvaluationBatchDenied as denial:
                     # Keep the items that already ran; mark the rest as not run.
-                    batch_size = _batch_size(inputs)
-                    completed = EvalResponseHandler.convert_to_batch_results(
-                        {"result": [{"evaluations": denial.completed_results}]}
-                    ).eval_results[:batch_size]
+                    # A completed row that does not parse is marked not run too,
+                    # so the stop never becomes an error, and the result count
+                    # always matches the batch size.
+                    size = _batch_size(inputs)
+                    completed = []
+                    for row in denial.completed_results[:size]:
+                        try:
+                            parsed = EvalResponseHandler.convert_to_batch_results(
+                                {"result": [{"evaluations": [row]}]}
+                            ).eval_results
+                        except Exception:
+                            parsed = []
+                        if parsed:
+                            completed.extend(parsed)
+                        else:
+                            completed.append(
+                                EvalResult(
+                                    name=eval_name,
+                                    output=None,
+                                    reason=_unrun_batch_reason(denial, len(completed)),
+                                    runtime=0,
+                                    status_code=denial.status_code,
+                                )
+                            )
                     all_results.extend(completed)
                     failed_index = len(completed)
-                    refused = max(batch_size - failed_index, 0)
+                    refused = max(size - failed_index, 1)
                     reason = _unrun_batch_reason(denial, failed_index)
                     logging.getLogger(__name__).error(
                         f"Evaluation refused for {refused} item(s) from index "
@@ -433,7 +460,11 @@ class Evaluator(APIKeyAuth):
                     failed_inputs.append(future_to_input[future])
                     all_results.extend(
                         EvalResult(
-                            name=eval_name, output=None, reason=reason, runtime=0
+                            name=eval_name,
+                            output=None,
+                            reason=reason,
+                            runtime=0,
+                            status_code=denial.status_code,
                         )
                         for _ in range(refused)
                     )
@@ -441,12 +472,17 @@ class Evaluator(APIKeyAuth):
                     input_case = future_to_input[future]
                     logging.error(f"Evaluation failed for input {input_case}: {str(exc)}")
                     failed_inputs.append(input_case)
+                    # Only a server refusal carries its HTTP status.
+                    status = exc.status_code if isinstance(exc, EvaluationRefused) else None
+                    if isinstance(exc, InvalidAuthError):
+                        status = 403
                     all_results.append(
                         EvalResult(
                             name=eval_name,
                             output=None,
                             reason=str(exc),
                             runtime=0,
+                            status_code=status,
                         )
                     )
 

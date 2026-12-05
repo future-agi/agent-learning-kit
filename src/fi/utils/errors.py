@@ -200,6 +200,14 @@ class UnsupportedFileType(SDKException):
         return "UNSUPPORTED_FILE_TYPE"
 
 
+class EvaluationRefused(SDKException):
+    """The server refused or rejected an evaluation (a 4xx other than 408)."""
+
+    def __init__(self, message: str, status_code: int) -> None:
+        self.status_code = status_code
+        super().__init__(message=message)
+
+
 class EvaluationBatchDenied(SDKException):
     """The server stopped a batch partway through.
 
@@ -226,7 +234,7 @@ class EvaluationBatchDenied(SDKException):
         return "EVALUATION_BATCH_DENIED"
 
 
-class EvaluationBadRequestError(SDKException):
+class EvaluationBadRequestError(EvaluationRefused):
     """The server rejected an evaluation request with HTTP 400.
 
     Resending a rejected 400 request repeats the same failure, so the HTTP
@@ -234,8 +242,7 @@ class EvaluationBadRequestError(SDKException):
     """
 
     def __init__(self, message: str, status_code: int = 400) -> None:
-        self.status_code = status_code
-        super().__init__(message=message)
+        super().__init__(message=message, status_code=status_code)
 
     def get_error_code(self) -> str:
         return "EVALUATION_BAD_REQUEST"

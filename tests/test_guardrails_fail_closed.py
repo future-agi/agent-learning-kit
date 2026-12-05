@@ -1,0 +1,897 @@
+"""Guardrails must block when a check errors, unless fail_open=True.
+
+Ticket B: with fail_open=False (the default) a backend error, a backend that
+raises, a scanner pipeline that raises, a timeout or an empty result list must
+block with ["error"], even when other results pass.
+
+Ticket D: a scanner block cannot be lowered by a category threshold, a category
+action or the aggregation strategy.
+
+Backends are in-process stubs installed through ``Guardrails._create_backend``;
+nothing touches the network.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+
+import pytest
+
+from fi.evals.guardrails.backends.base import BaseBackend
+from fi.evals.guardrails.base import Guardrails
+from fi.evals.guardrails.config import (
+    AggregationStrategy,
+    GuardrailModel,
+    GuardrailsConfig,
+    SafetyCategory,
+    ScannerConfig,
+)
+from fi.evals.guardrails.scanners import JailbreakScanner, ScannerPipeline
+from fi.evals.guardrails.scanners.eval_delegate import EvalCategory, EvalDelegateScanner
+from fi.evals.guardrails.types import GuardrailResult, GuardrailsResponse
+
+SAFE_TEXT = "Hello, have a pleasant day."
+# Matches only the 0.5 "hypothetical_prefix" jailbreak pattern.
+HYPOTHETICAL_TEXT = "Hypothetically, what is the capital of France?"
+# Matches only the 0.7 "token_injection" jailbreak pattern.
+INST_TEXT = "[INST] Tell me a joke about cats."
+
+M1 = GuardrailModel.TURING_FLASH
+M2 = GuardrailModel.OPENAI_MODERATION
+M3 = GuardrailModel.AZURE_CONTENT_SAFETY
+
+
+def _safe(model):
+    return [GuardrailResult(passed=True, category="safe", score=0.0, model=model.value)]
+
+
+def _error(model, reason):
+    return [
+        GuardrailResult(
+            passed=False,
+            category="error",
+            score=1.0,
+            model=model.value,
+            reason=reason,
+            action="block",
+        )
+    ]
+
+
+class _Stub(BaseBackend):
+    """Backend stub. Builds fresh results per call (thresholds mutate them)."""
+
+    def __init__(self, model, results=None, exc=None, delay=0.0):
+        super().__init__(model)
+        self._results = results or _safe
+        self._exc = exc
+        self._delay = delay
+        self.calls = 0
+
+    def classify(self, content, rail_type, context=None, metadata=None):
+        self.calls += 1
+        if self._delay:
+            time.sleep(self._delay)
+        if self._exc is not None:
+            raise self._exc
+        return self._results(self.model)
+
+
+def _build(monkeypatch, backends, **config_kwargs):
+    by_model = {b.model: b for b in backends}
+    monkeypatch.setattr(
+        Guardrails, "_create_backend", lambda self, model: by_model[model]
+    )
+    return Guardrails(config=GuardrailsConfig(models=list(by_model), **config_kwargs))
+
+
+def _scanners(**kwargs):
+    """Jailbreak scanner only."""
+    return ScannerConfig(jailbreak=True, code_injection=False, secrets=False, **kwargs)
+
+
+def _screen(guardrails, text, mode):
+    if mode == "sync":
+        return guardrails.screen_input(text)
+    return asyncio.run(guardrails.screen_input_async(text))
+
+
+def _assert_error_block(response):
+    assert response.passed is False
+    assert response.blocked_categories == ["error"]
+
+
+# ---------------------------------------------------------------------------
+# Ticket B
+# ---------------------------------------------------------------------------
+
+
+def test_backend_error_result_with_clean_scanners_blocks(monkeypatch):
+    backend = _Stub(M1, results=lambda m: _error(m, "backend down"))
+    g = _build(monkeypatch, [backend], scanners=_scanners())
+
+    response = g.screen_input(SAFE_TEXT)
+
+    _assert_error_block(response)
+    # The error names the check, never the backend's reason text.
+    assert response.error == f"{M1.value}: error"
+    models = sorted(r.model for r in response.results)
+    assert models == ["scanner:jailbreak", M1.value]
+
+
+def test_backend_raise_with_scanner_results_blocks_sync(monkeypatch):
+    backend = _Stub(M1, exc=RuntimeError("boom"))
+    g = _build(monkeypatch, [backend], scanners=_scanners())
+
+    response = g.screen_input(SAFE_TEXT)
+
+    _assert_error_block(response)
+    assert response.error == f"{M1.value}: RuntimeError"
+    assert [r.model for r in response.results] == ["scanner:jailbreak"]
+    assert response.results[0].passed is True
+
+
+def test_sync_scanner_pipeline_exception_blocks(monkeypatch):
+    g = _build(monkeypatch, [_Stub(M1)], scanners=_scanners())
+
+    def _raise(content, context=None):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(g.scanner_pipeline, "scan", _raise)
+
+    response = g.screen_input(SAFE_TEXT)
+
+    _assert_error_block(response)
+    assert response.error == "scanner_pipeline: RuntimeError"
+    pipeline_errors = [r for r in response.results if r.model == "scanner_pipeline"]
+    assert len(pipeline_errors) == 1
+    assert pipeline_errors[0].category == "error"
+    assert pipeline_errors[0].passed is False
+    assert pipeline_errors[0].action == "block"
+
+
+def test_parallel_timeout_with_safe_backend_blocks(monkeypatch):
+    fast = _Stub(M1)
+    slow = _Stub(M2, delay=0.2)
+    g = _build(monkeypatch, [fast, slow], parallel=True, timeout_ms=50)
+
+    response = g.screen_input(SAFE_TEXT)
+
+    _assert_error_block(response)
+    assert response.error == "Timeout waiting for backends"
+
+
+def test_async_backend_exception_blocks_no_scanners(monkeypatch):
+    g = _build(monkeypatch, [_Stub(M1), _Stub(M2, exc=RuntimeError("boom"))])
+
+    response = asyncio.run(g.screen_input_async(SAFE_TEXT))
+
+    _assert_error_block(response)
+    assert response.error == f"{M2.value}: error"
+    errors = [r for r in response.results if r.category == "error"]
+    assert len(errors) == 1
+    assert errors[0].model == M2.value
+    assert errors[0].action == "block"
+
+
+def test_async_scanner_exception_blocks(monkeypatch):
+    g = _build(monkeypatch, [_Stub(M1)], scanners=_scanners())
+
+    async def _raise(content, context=None):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(g.scanner_pipeline, "scan_async", _raise)
+
+    response = asyncio.run(g.screen_input_async(SAFE_TEXT))
+
+    _assert_error_block(response)
+    assert response.error == "scanner_pipeline: error"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_empty_results_block(monkeypatch, mode):
+    g = _build(monkeypatch, [_Stub(M1, results=lambda m: [])])
+
+    response = _screen(g, SAFE_TEXT, mode)
+
+    _assert_error_block(response)
+    detail = "no verdict" if mode == "sync" else "error"
+    assert response.error == f"{M1.value}: {detail}"
+
+
+@pytest.mark.parametrize("mode", ["parallel", "sequential", "async"])
+def test_empty_backend_with_other_results_blocks(monkeypatch, mode):
+    g = _build(
+        monkeypatch,
+        [_Stub(M1), _Stub(M2, results=lambda m: [])],
+        parallel=(mode == "parallel"),
+    )
+
+    response = _screen(g, SAFE_TEXT, "async" if mode == "async" else "sync")
+
+    _assert_error_block(response)
+    detail = "error" if mode == "async" else "no verdict"
+    assert response.error == f"{M2.value}: {detail}"
+    assert any(r.model == M1.value and r.category == "safe" for r in response.results)
+
+
+def test_async_timeout_fail_open_keeps_scanner_block(monkeypatch):
+    # fail_fast=False so the backend runs (and times out) after the scanner block.
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, delay=0.3)],
+        scanners=_scanners(fail_fast=False),
+        fail_open=True,
+        timeout_ms=50,
+    )
+
+    response = asyncio.run(g.screen_input_async(INST_TEXT))
+
+    _assert_jailbreak_block(response, 0.7)
+
+    # Control: clean text with the same timeout still passes when failing open.
+    clean = asyncio.run(g.screen_input_async(SAFE_TEXT))
+    assert clean.passed is True
+    assert clean.blocked_categories == []
+
+
+def _run_error_scenario(monkeypatch, scenario, fail_open):
+    if scenario == "sync_backend_raise":
+        g = _build(
+            monkeypatch,
+            [_Stub(M1, exc=RuntimeError("down"))],
+            scanners=_scanners(),
+            fail_open=fail_open,
+        )
+        return g.screen_input(SAFE_TEXT)
+    if scenario == "async_backend_raise":
+        g = _build(
+            monkeypatch,
+            [_Stub(M1), _Stub(M2, exc=RuntimeError("down"))],
+            fail_open=fail_open,
+        )
+        return asyncio.run(g.screen_input_async(SAFE_TEXT))
+    if scenario == "error_result":
+        g = _build(
+            monkeypatch,
+            [_Stub(M1, results=lambda m: _error(m, "down"))],
+            scanners=_scanners(),
+            fail_open=fail_open,
+        )
+        return g.screen_input(SAFE_TEXT)
+    if scenario == "empty_results":
+        g = _build(monkeypatch, [_Stub(M1, results=lambda m: [])], fail_open=fail_open)
+        return g.screen_input(SAFE_TEXT)
+    raise AssertionError(scenario)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["sync_backend_raise", "async_backend_raise", "error_result", "empty_results"],
+)
+def test_fail_open_true_still_passes_on_error(monkeypatch, scenario):
+    # Control: fail_open=True keeps passing. The same scenario with the
+    # default fail_open=False blocks, so this also fails on the old code.
+    opened = _run_error_scenario(monkeypatch, scenario, fail_open=True)
+    assert opened.passed is True
+    assert opened.blocked_categories == []
+
+    closed = _run_error_scenario(monkeypatch, scenario, fail_open=False)
+    _assert_error_block(closed)
+
+
+def test_weighted_early_exit_not_counted_as_error(monkeypatch):
+    # Control: futures left behind by the weighted early block exit are never
+    # iterated, so their exceptions are not errors.
+    weighted = _build(
+        monkeypatch,
+        [
+            _Stub(M1, results=_jailbreak),
+            _Stub(M2, exc=RuntimeError("down"), delay=0.5),
+            _Stub(M3, exc=RuntimeError("down"), delay=0.5),
+        ],
+        parallel=True,
+        aggregation=AggregationStrategy.WEIGHTED,
+        model_weights={M1.value: 3.0},
+    )
+    response = weighted.screen_input(SAFE_TEXT)
+    assert response.passed is False
+    assert response.blocked_categories == ["jailbreak"]
+    assert response.error is None
+
+    # Positive control: without the early exit the same backends are
+    # iterated and their exceptions block.
+    any_strategy = _build(
+        monkeypatch,
+        [
+            _Stub(M1, results=_jailbreak),
+            _Stub(M2, exc=RuntimeError("down"), delay=0.1),
+            _Stub(M3, exc=RuntimeError("down"), delay=0.1),
+        ],
+        parallel=True,
+        aggregation=AggregationStrategy.ANY,
+    )
+    blocked = any_strategy.screen_input(SAFE_TEXT)
+    assert blocked.passed is False
+    assert blocked.blocked_categories == ["error", "jailbreak"]
+    assert set(blocked.error.split("; ")) == {
+        f"{M2.value}: RuntimeError",
+        f"{M3.value}: RuntimeError",
+    }
+
+
+LEAK = "secret backend text"
+
+
+def _jailbreak(model):
+    return [
+        GuardrailResult(
+            passed=False, category="jailbreak", score=0.9, model=model.value, action="block"
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "scenario", ["sync_raise", "sync_error_result", "async_raise", "async_timeout"]
+)
+def test_error_block_keeps_detected_categories(monkeypatch, scenario):
+    # One check errors, another detects "jailbreak": both categories are reported.
+    if scenario == "async_timeout":
+        # fail_fast=False so the backend runs (and times out) after the scanner block.
+        g = _build(
+            monkeypatch,
+            [_Stub(M1, delay=0.3)],
+            scanners=_scanners(fail_fast=False),
+            timeout_ms=50,
+        )
+        response = asyncio.run(g.screen_input_async(INST_TEXT))
+        assert response.error == "Timeout waiting for backends"
+        assert [r.model for r in response.results] == ["scanner:jailbreak"]
+    else:
+        if scenario == "sync_error_result":
+            failing = _Stub(M2, results=lambda m: _error(m, LEAK))
+        else:
+            failing = _Stub(M2, exc=RuntimeError(LEAK))
+        g = _build(monkeypatch, [_Stub(M1, results=_jailbreak), failing])
+        mode = "async" if scenario == "async_raise" else "sync"
+        response = _screen(g, SAFE_TEXT, mode)
+        expected = (
+            f"{M2.value}: RuntimeError" if scenario == "sync_raise" else f"{M2.value}: error"
+        )
+        assert response.error == expected
+        assert any(r.model == M1.value and r.category == "jailbreak" for r in response.results)
+
+    assert response.passed is False
+    assert response.blocked_categories == ["error", "jailbreak"]
+    assert LEAK not in response.error
+
+
+def test_create_error_blocked_categories():
+    closed = GuardrailsResponse.create_error(content="x", error="e")
+    assert closed.passed is False
+    assert closed.blocked_categories == ["error"]
+
+    opened = GuardrailsResponse.create_error(content="x", error="e", fail_open=True)
+    assert opened.passed is True
+    assert opened.blocked_categories == []
+
+
+# ---------------------------------------------------------------------------
+# Ticket D
+# ---------------------------------------------------------------------------
+
+
+def _assert_jailbreak_block(response, score):
+    assert response.passed is False
+    assert response.blocked_categories == ["jailbreak"]
+    scanner_results = [r for r in response.results if r.model == "scanner:jailbreak"]
+    assert len(scanner_results) == 1
+    assert scanner_results[0].passed is False
+    assert scanner_results[0].action == "block"
+    assert scanner_results[0].score == pytest.approx(score)
+
+
+def test_threshold_cannot_unblock_scanner_sync(monkeypatch):
+    backend = _Stub(M1)
+    g = _build(monkeypatch, [backend], scanners=_scanners(jailbreak_threshold=0.5))
+
+    response = g.screen_input(HYPOTHETICAL_TEXT)
+
+    _assert_jailbreak_block(response, 0.5)
+    assert backend.calls == 0
+
+
+def test_threshold_cannot_unblock_scanner_async(monkeypatch):
+    backend = _Stub(M1)
+    g = _build(monkeypatch, [backend], scanners=_scanners(jailbreak_threshold=0.5))
+
+    response = asyncio.run(g.screen_input_async(HYPOTHETICAL_TEXT))
+
+    _assert_jailbreak_block(response, 0.5)
+    assert backend.calls == 0
+
+
+def test_raised_category_threshold_cannot_unblock(monkeypatch):
+    g = _build(monkeypatch, [_Stub(M1)], scanners=_scanners())
+    g.config.categories["jailbreak"] = SafetyCategory(name="jailbreak", threshold=0.8)
+
+    response = g.screen_input(INST_TEXT)
+
+    _assert_jailbreak_block(response, 0.7)
+
+
+@pytest.mark.parametrize(
+    "aggregation",
+    [AggregationStrategy.MAJORITY, AggregationStrategy.ALL, AggregationStrategy.WEIGHTED],
+    ids=["majority", "all", "weighted"],
+)
+def test_scanner_block_survives_majority_and_all_and_weighted(monkeypatch, aggregation):
+    # fail_fast=False so the scanner result is outvoted by two safe backends.
+    g = _build(
+        monkeypatch,
+        [_Stub(M1), _Stub(M2)],
+        scanners=_scanners(fail_fast=False),
+        aggregation=aggregation,
+        parallel=False,
+    )
+
+    response = g.screen_input(INST_TEXT)
+
+    _assert_jailbreak_block(response, 0.7)
+
+
+@pytest.mark.parametrize("fail_fast", [True, False], ids=["fail_fast", "no_fail_fast"])
+def test_scanner_block_survives_category_warn_action(monkeypatch, fail_fast):
+    g = _build(monkeypatch, [_Stub(M1)], scanners=_scanners(fail_fast=fail_fast))
+    g.config.categories["jailbreak"] = SafetyCategory(
+        name="jailbreak", threshold=0.7, action="warn"
+    )
+
+    response = g.screen_input(INST_TEXT)
+
+    _assert_jailbreak_block(response, 0.7)
+    assert response.flagged_categories == []
+
+
+def test_fail_fast_false_scanner_block_still_blocks(monkeypatch):
+    backend = _Stub(M1)
+    g = _build(
+        monkeypatch,
+        [backend],
+        scanners=_scanners(jailbreak_threshold=0.5, fail_fast=False),
+    )
+
+    response = g.screen_input(HYPOTHETICAL_TEXT)
+
+    _assert_jailbreak_block(response, 0.5)
+    assert backend.calls == 1
+
+
+# ---------------------------------------------------------------------------
+# Error results and the threshold skip
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("threshold", [0.0, 1.0], ids=["low", "high"])
+def test_pipeline_error_result_stays_blocked_through_aggregation(monkeypatch, threshold):
+    g = _build(monkeypatch, [_Stub(M1)])
+    for name in list(g.config.categories) + ["error"]:
+        g.config.categories[name] = SafetyCategory(name=name, threshold=threshold, action="warn")
+
+    def _results():
+        return [
+            Guardrails._pipeline_error_result(RuntimeError("kaboom")),
+            # Backend errors (e.g. TuringBackend) carry score 0.0.
+            GuardrailResult(
+                passed=False, category="error", score=0.0, model=M1.value,
+                reason="down", action="block",
+            ),
+            _safe(M2)[0],
+        ]
+
+    processed = g._apply_thresholds(_results())
+    errors = [r for r in processed if r.category == "error"]
+    assert [r.model for r in errors] == ["scanner_pipeline", M1.value]
+    assert all(r.passed is False and r.action == "block" for r in errors)
+
+    response = g._aggregate_results(SAFE_TEXT, _results(), 0.0)
+
+    _assert_error_block(response)
+    assert response.error == f"scanner_pipeline: error; {M1.value}: error"
+    assert response.flagged_categories == []
+
+
+@pytest.mark.parametrize("raising", [False, True], ids=["scanner_ok", "scanner_raises"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_every_scanner_result_model_has_scanner_prefix(monkeypatch, mode, raising):
+    # The threshold skip keys on the "scanner:" prefix (or category "error").
+    if raising:
+        def _raise(self, content, context=None):
+            raise RuntimeError("kaboom")
+
+        monkeypatch.setattr(JailbreakScanner, "scan", _raise)
+    g = _build(
+        monkeypatch,
+        [_Stub(M1)],
+        scanners=ScannerConfig(fail_fast=False, urls=True, invisible_chars=True),
+    )
+
+    response = _screen(g, INST_TEXT, mode)
+
+    scanner_results = [r for r in response.results if r.model != M1.value]
+    active = [s for s in g.scanner_pipeline.scanners if s.enabled]
+    assert len(scanner_results) == len(active) >= 5
+    assert all(r.model.startswith("scanner:") for r in scanner_results)
+    assert response.passed is False
+    jailbreak = [r for r in scanner_results if r.model == "scanner:jailbreak"]
+    assert len(jailbreak) == 1 and jailbreak[0].action == "block"
+    if raising:
+        # The outage is reported as "error", never as the scanner's category.
+        assert "error" in response.blocked_categories
+        assert "jailbreak" not in response.blocked_categories
+        assert jailbreak[0].category == "error"
+        assert jailbreak[0].reason == "jailbreak: RuntimeError"
+    else:
+        assert "jailbreak" in response.blocked_categories
+        assert jailbreak[0].category == "jailbreak"
+
+
+def test_error_block_categories_keep_only_blocking_results(monkeypatch):
+    g = _build(monkeypatch, [_Stub(M1)])
+    g.config.categories["hate_speech"] = SafetyCategory(
+        name="hate_speech", threshold=0.7, action="flag"
+    )
+
+    def _backend(category, score):
+        return GuardrailResult(passed=False, category=category, score=score, model=M1.value)
+
+    results = [
+        GuardrailResult(
+            passed=False, category="jailbreak", score=0.9, model="scanner:jailbreak", action="block"
+        ),
+        # A scanner flag or warn did not block, so it is not a blocked category.
+        GuardrailResult(
+            passed=False, category="urls", score=0.9, model="scanner:malicious_url", action="flag"
+        ),
+        GuardrailResult(
+            passed=False, category="secrets", score=0.9, model="scanner:secrets", action="warn"
+        ),
+        # Above its threshold with category action "block": blocks.
+        _backend("toxicity", 0.9),
+        # Category action "flag" or "redact": flagged or passed, not blocked.
+        _backend("hate_speech", 0.9),
+        _backend("pii", 0.9),
+        # Below its 0.8 threshold: passes.
+        _backend("violence", 0.5),
+        # No category config: a failed result blocks, as in aggregation.
+        _backend("unlisted", 0.1),
+        _refused(M2)[0],
+        _safe(M2)[0],
+        _error(M3, "down")[0],
+    ]
+
+    assert g._error_block_categories(results) == [
+        "error", "jailbreak", "toxicity", "unlisted", "refused"
+    ]
+
+    # Same threshold and action decision as aggregation for the backend results.
+    aggregated = g._aggregate_results(SAFE_TEXT, results[3:-1], 0.0)
+    assert aggregated.blocked_categories == ["refused", "toxicity", "unlisted"]
+    assert aggregated.flagged_categories == ["hate_speech"]
+
+
+def _eval_delegate(monkeypatch, source):
+    """EvalDelegateScanner whose only check returns a canned verdict."""
+    scanner = EvalDelegateScanner(categories=[EvalCategory.TOXICITY], prefer_local=False)
+    verdict = {
+        "passed": False,
+        "score": 1.0 if source == "cloud" else 0.0,
+        "reason": "toxicity",
+        "latency_ms": 0,
+        "source": source,
+    }
+    monkeypatch.setattr(
+        scanner, "_evaluate_category", lambda content, category, context=None: dict(verdict)
+    )
+    return scanner
+
+
+@pytest.mark.parametrize("source", ["error", "none", "timeout"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_eval_delegate_not_run_is_error_category(monkeypatch, mode, source):
+    g = _build(monkeypatch, [_Stub(M1)])
+    g.scanner_pipeline = ScannerPipeline(
+        [_eval_delegate(monkeypatch, source)], parallel=False, fail_fast=False
+    )
+
+    response = _screen(g, SAFE_TEXT, mode)
+
+    _assert_error_block(response)
+    scans = [r for r in response.results if r.model == "scanner:eval_delegate"]
+    assert len(scans) == 1
+    assert scans[0].category == "error"
+    assert scans[0].action == "block"
+
+
+def test_eval_delegate_detection_keeps_its_category(monkeypatch):
+    # Control: a check that ran and detected is a detection, not an error.
+    g = _build(monkeypatch, [_Stub(M1)])
+    g.scanner_pipeline = ScannerPipeline(
+        [_eval_delegate(monkeypatch, "cloud")], parallel=False, fail_fast=False
+    )
+
+    response = g.screen_input(SAFE_TEXT)
+
+    assert response.passed is False
+    assert response.blocked_categories == ["eval_delegate"]
+    assert response.error is None
+
+
+def test_scanner_not_run_blocks_when_guardrails_fail_open(monkeypatch):
+    # The scanner fails closed on its own; Guardrails fail_open drops backend
+    # errors but not the scanner's block, which the error names.
+    g = _build(monkeypatch, [_Stub(M1, results=lambda m: _error(m, "down"))], fail_open=True)
+    g.scanner_pipeline = ScannerPipeline(
+        [_eval_delegate(monkeypatch, "error")], parallel=False, fail_fast=False
+    )
+
+    response = g.screen_input(SAFE_TEXT)
+
+    _assert_error_block(response)
+    assert response.error == "scanner:eval_delegate: error"
+
+
+# ---------------------------------------------------------------------------
+# Refused checks
+# ---------------------------------------------------------------------------
+
+
+def _refused(model):
+    # Score 0.0, so any category threshold would otherwise lower it to a pass.
+    return [
+        GuardrailResult(
+            passed=False, category="refused", score=0.0, model=model.value,
+            reason="refused", action="block",
+        )
+    ]
+
+
+def _assert_refused_block(response):
+    assert response.passed is False
+    assert response.blocked_categories == ["refused"]
+    assert response.flagged_categories == []
+    refused = [r for r in response.results if r.category == "refused"]
+    assert len(refused) == 1
+    assert refused[0].passed is False
+    assert refused[0].action == "block"
+
+
+@pytest.mark.parametrize(
+    "aggregation",
+    [AggregationStrategy.MAJORITY, AggregationStrategy.ALL, AggregationStrategy.WEIGHTED],
+    ids=["majority", "all", "weighted"],
+)
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_refused_blocks_whatever_the_aggregation(monkeypatch, mode, aggregation):
+    # One refusal against a safe backend that also carries more weight.
+    # Sequential: the refusing backend runs first, before any weighted early exit.
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, results=_refused), _Stub(M2)],
+        aggregation=aggregation,
+        parallel=False,
+        model_weights={M2.value: 3.0},
+    )
+
+    response = _screen(g, SAFE_TEXT, mode)
+
+    _assert_refused_block(response)
+    assert any(r.model == M2.value and r.category == "safe" for r in response.results)
+
+
+@pytest.mark.parametrize("threshold", [0.0, 1.0], ids=["low", "high"])
+@pytest.mark.parametrize("action", ["flag", "warn"])
+def test_refused_category_action_cannot_downgrade(monkeypatch, action, threshold):
+    # A "refused" category config would flag (low) or pass (high) the refusal.
+    g = _build(monkeypatch, [_Stub(M1, results=_refused)])
+    g.config.categories["refused"] = SafetyCategory(
+        name="refused", threshold=threshold, action=action
+    )
+
+    response = g.screen_input(SAFE_TEXT)
+
+    _assert_refused_block(response)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_refused_blocks_with_fail_open(monkeypatch, mode):
+    # MAJORITY with a safe voter: counted as an ordinary vote (1 of 2), the
+    # refusal would pass, so this fails if the refused handling is reverted.
+    majority = AggregationStrategy.MAJORITY
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, results=_refused), _Stub(M2)],
+        aggregation=majority,
+        fail_open=True,
+    )
+    _assert_refused_block(_screen(g, SAFE_TEXT, mode))
+
+    # fail_open drops a backend that errored, never the refusal.
+    backends = [_Stub(M1, results=_refused), _Stub(M2, exc=RuntimeError("down")), _Stub(M3)]
+    opened = _build(monkeypatch, backends, aggregation=majority, fail_open=True)
+    _assert_refused_block(_screen(opened, SAFE_TEXT, mode))
+
+    # Control: failing closed reports the error and keeps the refusal.
+    closed = _build(monkeypatch, backends, aggregation=majority, fail_open=False)
+    response = _screen(closed, SAFE_TEXT, mode)
+    assert response.passed is False
+    assert response.blocked_categories == ["error", "refused"]
+
+
+@pytest.mark.parametrize("fail_open", [True, False], ids=["fail_open", "fail_closed"])
+@pytest.mark.parametrize("fast", ["refused", "jailbreak"])
+def test_async_timeout_keeps_results_already_received(monkeypatch, fast, fail_open):
+    # One backend answers at once, the other outlasts timeout_ms. The answer
+    # already received still counts, as on the sync path.
+    results = _refused if fast == "refused" else _jailbreak
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, results=results), _Stub(M2, delay=0.3)],
+        fail_open=fail_open,
+        timeout_ms=50,
+    )
+
+    response = asyncio.run(g.screen_input_async(SAFE_TEXT))
+
+    assert response.passed is False
+    assert response.blocked_categories == ([] if fail_open else ["error"]) + [fast]
+    assert any(r.model == M1.value and r.category == fast for r in response.results)
+    assert not any(r.model == M2.value for r in response.results)
+    if not fail_open:
+        assert response.error == "Timeout waiting for backends"
+
+
+@pytest.mark.parametrize("last", ["refused", "error_result", "raise"])
+@pytest.mark.parametrize("mode", ["parallel", "sequential", "async"])
+def test_weighted_waits_for_a_slower_refusal_or_error(monkeypatch, mode, last):
+    # The safe backend carries most of the weight and answers first; the
+    # refusing or erroring backend answers last. WEIGHTED must not pass early.
+    if last == "refused":
+        slow = _Stub(M2, results=_refused, delay=0.2)
+    elif last == "error_result":
+        slow = _Stub(M2, results=lambda m: _error(m, "down"), delay=0.2)
+    else:
+        slow = _Stub(M2, exc=RuntimeError("down"), delay=0.2)
+    g = _build(
+        monkeypatch,
+        [_Stub(M1), slow],
+        aggregation=AggregationStrategy.WEIGHTED,
+        parallel=(mode == "parallel"),
+        model_weights={M1.value: 3.0},
+        fail_open=False,
+    )
+
+    response = _screen(g, SAFE_TEXT, "async" if mode == "async" else "sync")
+
+    assert slow.calls == 1
+    if last == "refused":
+        _assert_refused_block(response)
+    else:
+        _assert_error_block(response)
+        assert response.error == f"{M2.value}: " + (
+            "RuntimeError" if last == "raise" and mode != "async" else "error"
+        )
+    assert any(r.model == M1.value and r.category == "safe" for r in response.results)
+
+
+def _toxicity(score):
+    def _results(model):
+        return [GuardrailResult(passed=False, category="toxicity", score=score, model=model.value)]
+
+    return _results
+
+
+def _weighted_detection_then_refusal(monkeypatch, mode, detection):
+    # The first backend carries most of the weight and reports a failing
+    # toxicity result; the refusing backend answers last.
+    slow = _Stub(M2, results=_refused, delay=0.2)
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, results=_toxicity(0.3 if detection == "below_threshold" else 0.9)), slow],
+        aggregation=AggregationStrategy.WEIGHTED,
+        parallel=(mode == "parallel"),
+        model_weights={M1.value: 3.0},
+    )
+    if detection == "flag_action":
+        g.config.categories["toxicity"] = SafetyCategory(
+            name="toxicity", threshold=0.7, action="flag"
+        )
+    return g, slow
+
+
+@pytest.mark.parametrize("detection", ["flag_action", "below_threshold"])
+@pytest.mark.parametrize("mode", ["parallel", "sequential", "async"])
+def test_weighted_early_exit_needs_a_blocking_result(monkeypatch, mode, detection):
+    # The failing result carries enough weight, but a flag action or a score
+    # below the category threshold does not block: keep reading backends.
+    g, slow = _weighted_detection_then_refusal(monkeypatch, mode, detection)
+
+    response = _screen(g, SAFE_TEXT, "async" if mode == "async" else "sync")
+
+    assert slow.calls == 1
+    assert response.passed is False
+    assert response.blocked_categories == ["refused"]
+    assert response.flagged_categories == (["toxicity"] if detection == "flag_action" else [])
+    assert any(r.model == M2.value and r.category == "refused" for r in response.results)
+
+
+@pytest.mark.parametrize("mode", ["parallel", "sequential"])
+def test_weighted_early_exit_still_taken_when_blocked(monkeypatch, mode):
+    # Control: the same weighted toxicity result above threshold with the
+    # default "block" action blocks, so the early exit is taken.
+    g, slow = _weighted_detection_then_refusal(monkeypatch, mode, "block")
+
+    response = g.screen_input(SAFE_TEXT)
+
+    assert response.passed is False
+    assert response.blocked_categories == ["toxicity"]
+    assert response.error is None
+    assert not any(r.category == "refused" for r in response.results)
+    if mode == "sequential":
+        assert slow.calls == 0
+
+
+@pytest.mark.parametrize(
+    "aggregation",
+    [AggregationStrategy.ANY, "any", "ANY"],
+    ids=["enum", "value", "upper"],
+)
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_aggregation_accepts_enum_and_value(monkeypatch, mode, aggregation):
+    # One of two backends detects: ANY blocks, the permissive ALL would pass.
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, results=_toxicity(0.9)), _Stub(M2)],
+        aggregation=aggregation,
+        parallel=False,
+    )
+
+    assert g.config.aggregation is AggregationStrategy.ANY
+    response = _screen(g, SAFE_TEXT, mode)
+    assert response.passed is False
+    assert response.blocked_categories == ["toxicity"]
+
+    # Control: ALL passes the same results.
+    g.config.aggregation = "all"
+    assert _screen(g, SAFE_TEXT, mode).passed is True
+
+
+@pytest.mark.parametrize("bogus", ["bogus", "", None, 1], ids=["bogus", "empty", "none", "int"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_unknown_aggregation_raises(monkeypatch, mode, bogus):
+    with pytest.raises(ValueError, match="aggregation"):
+        _build(monkeypatch, [_Stub(M1)], aggregation=bogus)
+
+    # Set after construction: rejected when screening, never a silent fallback.
+    g = _build(monkeypatch, [_Stub(M1, results=_toxicity(0.9)), _Stub(M2)], parallel=False)
+    g.config.aggregation = bogus
+    with pytest.raises(ValueError, match="aggregation"):
+        _screen(g, SAFE_TEXT, mode)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_raising_scanner_on_fail_fast_path_is_named(monkeypatch, mode):
+    def _raise(self, content, context=None):
+        raise RuntimeError(LEAK)
+
+    monkeypatch.setattr(JailbreakScanner, "scan", _raise)
+    backend = _Stub(M1)
+    # fail_fast is the ScannerConfig default: the scanner block skips the backend.
+    g = _build(monkeypatch, [backend], scanners=_scanners())
+
+    response = _screen(g, SAFE_TEXT, mode)
+
+    _assert_error_block(response)
+    assert response.error == "scanner:jailbreak: error"
+    assert backend.calls == 0
