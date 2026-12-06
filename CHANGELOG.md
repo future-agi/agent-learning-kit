@@ -131,6 +131,14 @@ All notable release changes for Agent Learning Kit are tracked here.
   link keep running without re-adapting because the pre-run drift check also accepts fingerprints
   from the previous cleaning rule (rolling back to an older kit still refuses bindings newly adapted
   after this change).
+- A scenario fault's `on_call` now counts only the agent's calls that reached the scenario's faults. A write the
+  world's door turned away first (an approval not yet given, a keyed retry answered from its first call, an
+  idempotency conflict, a call not permitted) no longer takes call 1, so an `on_call: 1` fault beside
+  `approval_required` on the same write lands on the write made after the approval, as the proof expects. Before,
+  it never landed and the trial was left unmeasured, saying the call was made outside the world's door.
+- A `timeout_after_commit` fault on a call the world refused (a 4xx) now says the world refused that call, so
+  nothing committed for the fault to act on. Before, the trial's notice said the agent made the call outside the
+  world's door, though the door had logged it with the fault on it. The trial is still unmeasured.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`
@@ -212,6 +220,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   a key in its `Idempotency-Key` header had those writes left out of its checks, duplicate commits, its line of
   changes and actors' triggers. `is_pre_run` (in `fi.alk.harness.world_door`, and re-exported from
   `fi.alk.harness.actors`) now takes the action-log row, with its `actor_id` and `idempotency_key`, not the key.
+- A retry after a lost answer that rewords a free-text argument but writes the same record now counts as a duplicate
+  commit also when the tool's route does not end with the tool's name (`refund_order` on `/orders/{id}/refund`).
+  The reference solution's fixed arguments are looked up by the agent's own tool too, not only by the logged route.
 - In cloud chat simulations, the agent's own earlier replies reach it as `assistant` messages again. From the
   second turn on, every message in `AgentInput.messages` had the role `user`, so wrappers that forward the
   history sent the model a conversation with no assistant turns, and that conversation was the one graded.

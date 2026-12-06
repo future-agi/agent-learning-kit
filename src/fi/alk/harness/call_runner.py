@@ -107,6 +107,7 @@ from .world_door import (
     is_read,
     logged_as,
     named_alike,
+    numbered_call,
     own_tool,
     route_action,
     routed_faults,
@@ -1984,7 +1985,8 @@ def _shared_records(runtime: EnvironmentRuntime, bundle_dir: Path) -> dict[str, 
 def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] = ()) -> list[dict[str, Any]]:
     """Each write the agent made twice after a `timeout_after_commit` fault lost its answer. The same record is read
     from the arguments the reference solution fixes for that action, so a retry that rewords free text is still the
-    same write; with nothing fixed, every argument is compared."""
+    same write; with nothing fixed, every argument is compared. A step names the agent's tool, which a route need not
+    end with (`refund_order` on `orders.1043.refund`), so it is looked up by the row's own tool too."""
     rows = [
         row
         for row in log
@@ -1999,11 +2001,17 @@ def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] 
         if first.get("error") != "response_lost" or index in repeated:
             continue
         action = logged_as(first)
+        fixed, chosen = fixed_fields(solution, action), chosen_fields(solution, action)
+        tool = own_tool(first) or str(first.get("name") or "")
+        # Only a tool the route does not end with: its last part alone would match `crm.update` for `ticket.update`.
+        if tool != action.rsplit(".", 1)[-1]:
+            fixed |= fixed_fields(solution, tool)
+            chosen |= chosen_fields(solution, tool)
         for later_index in range(index + 1, len(rows)):
             later = rows[later_index]
             if later_index in repeated or logged_as(later) != action:
                 continue
-            if not same_write(first, later, fixed_fields(solution, action), chosen_fields(solution, action)):
+            if not same_write(first, later, fixed, chosen):
                 continue
             repeated.add(later_index)
             found.append(
@@ -2434,6 +2442,9 @@ def fault_notices(
         method = str(fault.get("method") or "").upper()
         if method:
             rows = [row for row in rows if not row.get("method") or str(row["method"]).upper() == method]
+        # The door numbers only the calls that reached the scenario's faults: one it refused before them (an approval
+        # not yet given) or answered from an earlier call takes no fault's number.
+        seen, rows = rows, [row for row in rows if numbered_call(row)]
         # The row the door wrote when it applied this very fault says so, wherever it sits among the action's calls.
         if any(
             isinstance(row.get("fault"), Mapping) and same_json(row["fault"], fault) and _fault_applied(row, fault)
@@ -2451,12 +2462,19 @@ def fault_notices(
                             "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
                                        "world's door could not read the trial's test conditions on that call."})
             continue
-        if (own is not None and _fault_applied(own, fault)) or (mode == APPROVAL_REQUIRED and rows):
+        if (own is not None and _fault_applied(own, fault)) or (mode == APPROVAL_REQUIRED and seen):
             continue
         if own is not None and own.get("outcome") == "faulted":
             notices.append({**base, "code": "fault_not_applied",
                             "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
                                        "world failed on that call before the fault could take effect."})
+            continue
+        # The door logged the call, so it never ran outside it: the world refused it, so nothing committed for the
+        # fault to act on (a timeout_after_commit row keeps the world's refusal under the agent's timeout).
+        if own is not None and own.get("outcome") == "refused":
+            notices.append({**base, "code": "fault_not_applied",
+                            "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
+                                       "world refused that call before the fault could take effect."})
             continue
         # A call the door logged as another action with the same last part is that action's.
         others = sum(
@@ -2464,7 +2482,9 @@ def fault_notices(
             for row in agent_rows
             if row.get("action") and row.get("action") != action and named_alike(action, str(row.get("name") or ""))
         )
-        made = max(len(rows), sum(1 for call in calls if named_alike(action, call.name)) - others)
+        # The agent's own count of its calls holds the ones the door turned away before the faults too.
+        turned_away = len(seen) - len(rows)
+        made = max(len(rows), sum(1 for call in calls if named_alike(action, call.name)) - others - turned_away)
         if made >= on_call:
             notices.append({**base, "code": "fault_not_applied",
                             "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the agent "
