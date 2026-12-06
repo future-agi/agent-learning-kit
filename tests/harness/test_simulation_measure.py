@@ -480,6 +480,67 @@ def test_an_untraced_agents_model_call_is_measured_without_its_text(
     assert (headers["x-api-key"], headers["x-secret-key"]) == INGEST
 
 
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_redirect_from_the_collector_never_carries_the_ingest_keys_elsewhere(
+    tmp_path: Path, collector: Collector, status: int
+) -> None:
+    # The collector answers with a redirect; the exporter must not follow it.
+    _needs("openai", "traceai_openai")
+    asked: list[dict[str, str]] = []
+    elsewhere: list[tuple[str, dict[str, str]]] = []
+
+    class Elsewhere(BaseHTTPRequestHandler):
+        # Any method: a 301, 302 or 303 turns the POST into a GET.
+        def _record(self):
+            elsewhere.append(
+                (self.command, {k.lower(): v for k, v in self.headers.items()})
+            )
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = _record  # noqa: N815 - the http.server hooks
+
+        def log_message(self, *_args):
+            pass
+
+    other = ThreadingHTTPServer(("127.0.0.1", 0), Elsewhere)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+    target = f"http://127.0.0.1:{other.server_port}/v1/traces"
+
+    class Redirect(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - the http.server hook
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            asked.append({k.lower(): v for k, v in self.headers.items()})
+            self.send_response(status)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_port}/v1/traces"
+        result = _run(
+            OPENAI_CALL + "print(ask())",
+            _environment(tmp_path, collector, FI_SIMULATION_TRACES_ENDPOINT=endpoint),
+        )
+    finally:
+        server.shutdown()
+        other.shutdown()
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == REPLY
+    # The export was tried, so the check below is not vacuous.
+    assert asked
+    assert (asked[0]["x-api-key"], asked[0]["x-secret-key"]) == INGEST
+    # And the redirect was never followed, by any method.
+    assert elsewhere == []
+
+
 def test_a_measured_span_carries_only_the_simulations_resource_attributes(
     tmp_path: Path, collector: Collector
 ) -> None:

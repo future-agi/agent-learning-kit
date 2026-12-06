@@ -4,6 +4,8 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- The harness trace exporter and the simulation's measuring exporter send spans through hardened HTTP sessions of
+  their own; other sessions keep their defaults.
 - `Protect.protect` reports a check that did not run as `"failed"` with a `refusals` entry instead of `"passed"`:
   a rule check that times out, runs out of the time budget (`timeout=0` included), raises, or gets no readable
   verdict. New refusal codes: `timeout`, `budget_exhausted`, `no_verdict`, `check_error`, `transport` and
