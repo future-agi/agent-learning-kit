@@ -16,6 +16,8 @@ from fi.evals.guardrails.config import GuardrailModel, RailType
 from fi.evals.guardrails.types import GuardrailResult
 
 
+_MAX_TEXT_LENGTH = 10_000
+
 # Category mapping from Azure to our standard categories
 AZURE_CATEGORY_MAP = {
     "Hate": "hate_speech",
@@ -112,6 +114,30 @@ class AzureBackend(BaseBackend):
             )
         return self._client
 
+    def precheck_input(self, content: str) -> Optional[GuardrailResult]:
+        start_time = time.time()
+        if not content or not content.strip():
+            return GuardrailResult(
+                passed=True,
+                category="empty",
+                score=0.0,
+                model=self.model_name,
+                reason="Empty or whitespace-only content",
+                action="pass",
+                latency_ms=(time.time() - start_time) * 1000,
+            )
+        if len(content) > _MAX_TEXT_LENGTH:
+            return GuardrailResult(
+                passed=False,
+                category="refused",
+                score=0.0,
+                model=self.model_name,
+                reason=f"Content exceeds the Azure limit of {_MAX_TEXT_LENGTH:,} characters",
+                action="block",
+                latency_ms=(time.time() - start_time) * 1000,
+            )
+        return None
+
     def classify(
         self,
         content: str,
@@ -134,31 +160,18 @@ class AzureBackend(BaseBackend):
         start_time = time.time()
         results = []
 
-        # Handle empty content
-        if not content or not content.strip():
-            return [
-                GuardrailResult(
-                    passed=True,
-                    category="empty",
-                    score=0.0,
-                    model=self.model_name,
-                    reason="Empty or whitespace-only content",
-                    action="pass",
-                    latency_ms=(time.time() - start_time) * 1000,
-                )
-            ]
+        local_result = self.precheck_input(content)
+        if local_result is not None:
+            return [local_result]
 
         try:
             from azure.ai.contentsafety.models import AnalyzeTextOptions, TextCategory
 
             client = self._get_client()
 
-            # Truncate content if too long (Azure limit is 10,000 characters)
-            truncated_content = content[:10000] if len(content) > 10000 else content
-
             # Create the analysis request
             request = AnalyzeTextOptions(
-                text=truncated_content,
+                text=content,
                 categories=[
                     TextCategory.HATE,
                     TextCategory.SELF_HARM,
@@ -261,19 +274,9 @@ class AzureBackend(BaseBackend):
         """
         start_time = time.time()
 
-        # Handle empty content
-        if not content or not content.strip():
-            return [
-                GuardrailResult(
-                    passed=True,
-                    category="empty",
-                    score=0.0,
-                    model=self.model_name,
-                    reason="Empty or whitespace-only content",
-                    action="pass",
-                    latency_ms=(time.time() - start_time) * 1000,
-                )
-            ]
+        local_result = self.precheck_input(content)
+        if local_result is not None:
+            return [local_result]
 
         try:
             from azure.ai.contentsafety.aio import ContentSafetyClient as AsyncContentSafetyClient
@@ -288,11 +291,8 @@ class AzureBackend(BaseBackend):
                 endpoint=self._endpoint,
                 credential=AzureKeyCredential(self._api_key),
             ) as async_client:
-
-                truncated_content = content[:10000] if len(content) > 10000 else content
-
                 request = AnalyzeTextOptions(
-                    text=truncated_content,
+                    text=content,
                     categories=[
                         TextCategory.HATE,
                         TextCategory.SELF_HARM,

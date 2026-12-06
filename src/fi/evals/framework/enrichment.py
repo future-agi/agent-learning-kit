@@ -2,7 +2,8 @@
 Span enrichment utilities.
 
 This module provides utilities for adding evaluation results to OTEL spans.
-Works with the current span or spans identified by trace context.
+Attribute and event names are schema: use fixed names, and put result text in
+values, where the completion capture, redaction and length settings apply.
 """
 
 from typing import Dict, Any, Optional, Union
@@ -10,6 +11,19 @@ from .context import EvalContext
 
 # Type alias for span attribute values
 SpanValue = Union[str, int, float, bool, None]
+
+
+def result_span_attributes(attributes: Dict[str, Any]) -> Dict[str, SpanValue]:
+    """Filter evaluator-supplied values before combining them with span metadata."""
+    from fi.evals.otel import content_policy
+
+    filtered = {}
+    for key, value in attributes.items():
+        if isinstance(value, str):
+            value = content_policy.apply(value, "completion")
+        if _is_valid_span_value(value):
+            filtered[key] = value
+    return filtered
 
 
 def enrich_current_span(
@@ -33,23 +47,7 @@ def enrich_current_span(
         # Adds: eval.faithfulness.score = 0.95
         #       eval.faithfulness.passed = True
     """
-    try:
-        from opentelemetry import trace
-
-        span = trace.get_current_span()
-        if not span or not span.is_recording():
-            return False
-
-        full_prefix = f"{prefix}.{eval_name}"
-        for key, value in attributes.items():
-            if value is not None and _is_valid_span_value(value):
-                span.set_attribute(f"{full_prefix}.{key}", value)
-
-        return True
-    except ImportError:
-        return False
-    except Exception:
-        return False
+    return enrich_span(get_current_span(), eval_name, attributes, prefix)
 
 
 def enrich_span(
@@ -70,6 +68,17 @@ def enrich_span(
     Returns:
         True if enrichment succeeded
     """
+    return _enrich_span(span, eval_name, attributes, prefix)
+
+
+def _enrich_span(
+    span: Any,
+    eval_name: str,
+    attributes: Dict[str, Any],
+    prefix: str = "eval",
+    *,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> bool:
     if span is None:
         return False
 
@@ -77,9 +86,13 @@ def enrich_span(
         if not span.is_recording():
             return False
 
+        # Only framework-generated metadata bypasses the completion policy.
+        values = result_span_attributes(attributes)
+        if metadata:
+            values.update(metadata)
         full_prefix = f"{prefix}.{eval_name}"
-        for key, value in attributes.items():
-            if value is not None and _is_valid_span_value(value):
+        for key, value in values.items():
+            if _is_valid_span_value(value):
                 span.set_attribute(f"{full_prefix}.{key}", value)
 
         return True
@@ -108,23 +121,27 @@ def add_eval_event(
     Returns:
         True if event was added
     """
-    try:
-        from opentelemetry import trace
+    return _add_eval_event(eval_name, event_name, attributes)
 
-        span = trace.get_current_span()
-        if not span or not span.is_recording():
+
+def _add_eval_event(
+    eval_name: str,
+    event_name: str,
+    attributes: Optional[Dict[str, Any]] = None,
+    *,
+    version: Optional[str] = None,
+) -> bool:
+    try:
+        span = get_current_span()
+        if span is None:
             return False
 
-        event_attrs = {"eval.name": eval_name}
-        if attributes:
-            for key, value in attributes.items():
-                if value is not None and _is_valid_span_value(value):
-                    event_attrs[key] = value
-
+        event_attrs = result_span_attributes(attributes or {})
+        event_attrs["eval.name"] = eval_name
+        if version is not None:
+            event_attrs["eval.version"] = version
         span.add_event(f"eval.{event_name}", attributes=event_attrs)
         return True
-    except ImportError:
-        return False
     except Exception:
         return False
 
@@ -142,7 +159,7 @@ def get_current_span() -> Optional[Any]:
         if span and span.is_recording():
             return span
         return None
-    except ImportError:
+    except Exception:
         return None
 
 
@@ -251,9 +268,7 @@ class SpanEnricher:
         self._start_time = time.perf_counter()
 
         # Add start event
-        add_eval_event(self.eval_name, "started", {
-            "eval.version": self.eval_version,
-        })
+        _add_eval_event(self.eval_name, "started", version=self.eval_version)
 
         return self
 
@@ -267,11 +282,11 @@ class SpanEnricher:
         # Add completion attributes
         status = "failed" if exc_type else "completed"
 
-        enrich_current_span(self.eval_name, {
+        _enrich_span(get_current_span(), self.eval_name, {}, self.prefix, metadata={
             "latency_ms": latency_ms,
             "status": status,
             "version": self.eval_version,
-        }, prefix=self.prefix)
+        })
 
         if exc_type:
             add_eval_event(self.eval_name, "failed", {
