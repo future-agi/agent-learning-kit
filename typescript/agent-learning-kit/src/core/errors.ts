@@ -148,6 +148,20 @@ export class ServerError extends SDKException {
     }
 }
 
+/**
+ * A redirect the client refused to follow: it left the client's origin (the
+ * API key headers would have gone with it), it would have sent a request body
+ * again, or there were too many hops. Never retried.
+ */
+export class UnsafeRedirectError extends SDKException {
+    constructor(message: string, public readonly status: number, public readonly location: string) {
+        super(message);
+    }
+    getErrorCode(): string {
+        return "UNSAFE_REDIRECT";
+    }
+}
+
 export class ServiceUnavailableError extends SDKException {
     constructor(message?: string, cause?: Error) {
         super(message || "Service unavailable, please try again later.", cause);

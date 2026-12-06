@@ -1,8 +1,8 @@
 import http from 'http';
 import { AddressInfo } from 'net';
 import { AxiosError } from 'axios';
-import { HttpClient, ResponseHandler } from '../core/auth.js';
-import { ServerError } from '../core/errors.js';
+import { APIKeyAuth, HttpClient, ResponseHandler } from '../core/auth.js';
+import { ServerError, UnsafeRedirectError } from '../core/errors.js';
 import { HttpMethod } from '../core/types.js';
 import { Evaluator } from '../evaluator.js';
 
@@ -192,5 +192,157 @@ describe('HttpClient write redirects against a loopback server', () => {
         expect(hits['/start']).toBe(1);
         expect(hits['/target']).toBe(1);
         await client.close();
+    });
+});
+
+describe('HttpClient redirects stay on the client origin', () => {
+    let origin: http.Server;
+    let other: http.Server;
+    let originBase: string;
+    let otherBase: string;
+    const hits: Record<string, number> = {};
+    const methods: Record<string, string[]> = {};
+    const apiKeysSeen: Array<string | undefined> = [];
+    let otherHits = 0;
+
+    beforeAll(async () => {
+        origin = http.createServer((req, res) => {
+            const path = (req.url || '').split('?')[0];
+            hits[path] = (hits[path] || 0) + 1;
+            (methods[path] = methods[path] || []).push(req.method || '');
+            apiKeysSeen.push(req.headers['x-api-key'] as string | undefined);
+            req.resume();
+            req.on('end', () => {
+                // otherBase is read here, after both servers are listening.
+                const redirects: Record<string, [number, string]> = {
+                    '/to-other': [302, `${otherBase}/landing`],
+                    '/same': [302, '/landing'],
+                    '/same-307': [307, '/landing'],
+                };
+                const redirect = redirects[path];
+                if (redirect) {
+                    res.writeHead(redirect[0], { Location: redirect[1], 'Content-Type': 'application/json' });
+                    res.end('{}');
+                } else {
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end('{"ok":true}');
+                }
+            });
+        });
+        other = http.createServer((req, res) => {
+            otherHits += 1;
+            req.resume();
+            req.on('end', () => {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end('{"ok":true}');
+            });
+        });
+        await new Promise<void>(resolve => origin.listen(0, '127.0.0.1', () => resolve()));
+        await new Promise<void>(resolve => other.listen(0, '127.0.0.1', () => resolve()));
+        originBase = `http://127.0.0.1:${(origin.address() as AddressInfo).port}`;
+        otherBase = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
+    });
+
+    afterAll(async () => {
+        for (const server of [origin, other]) {
+            const closing = new Promise<void>(resolve => server.close(() => resolve()));
+            (server as any).closeAllConnections?.();
+            await closing;
+        }
+    });
+
+    beforeEach(() => {
+        for (const key of Object.keys(hits)) delete hits[key];
+        for (const key of Object.keys(methods)) delete methods[key];
+        apiKeysSeen.length = 0;
+        otherHits = 0;
+    });
+
+    function originClient(): HttpClient {
+        const client = new HttpClient({ baseUrl: originBase, retryAttempts: 3, retryDelay: 1 });
+        (client as any)._axiosInstance.defaults.proxy = false;
+        return client;
+    }
+
+    test('GET redirected to another origin is not followed and rejects naming the target', async () => {
+        const client = originClient();
+        const result = client.request({ method: HttpMethod.GET, url: `${originBase}/to-other` });
+        await expect(result).rejects.toBeInstanceOf(UnsafeRedirectError);
+        await expect(result).rejects.toThrow(`${otherBase}/landing`);
+        await expect(result).rejects.toThrow('API keys');
+        expect(otherHits).toBe(0);
+        expect(hits['/to-other']).toBe(1);
+        await client.close();
+    });
+
+    test('GET redirected on the same origin is still followed', async () => {
+        const client = originClient();
+        await expect(client.request({ method: HttpMethod.GET, url: `${originBase}/same` })).resolves.toMatchObject({
+            status: 200,
+        });
+        expect(hits['/same']).toBe(1);
+        expect(hits['/landing']).toBe(1);
+        expect(otherHits).toBe(0);
+        await client.close();
+    });
+
+    test('PUT with a body on a same-origin 307 is sent once, not followed, and rejects', async () => {
+        const client = originClient();
+        await expect(
+            client.request({ method: HttpMethod.PUT, url: `${originBase}/same-307`, json: { a: 1 } })
+        ).rejects.toBeInstanceOf(UnsafeRedirectError);
+        expect(hits['/same-307']).toBe(1);
+        expect(hits['/landing']).toBeUndefined();
+        await client.close();
+    });
+
+    test('DELETE without a body on a same-origin 307 is followed as a DELETE', async () => {
+        const client = originClient();
+        await expect(
+            client.request({ method: HttpMethod.DELETE, url: `${originBase}/same-307` })
+        ).resolves.toMatchObject({ status: 200 });
+        expect(hits['/same-307']).toBe(1);
+        expect(methods['/landing']).toEqual(['DELETE']);
+        await client.close();
+    });
+
+    test('APIKeyAuth client redirected to another origin sends nothing there', async () => {
+        const client = new APIKeyAuth({
+            fiApiKey: 'fixture-api-key',
+            fiSecretKey: 'fixture-secret-key',
+            fiBaseUrl: originBase,
+            retryAttempts: 3,
+            retryDelay: 1,
+        });
+        (client as any)._axiosInstance.defaults.proxy = false;
+        await expect(client.request({ method: HttpMethod.GET, url: `${originBase}/to-other` })).rejects.toBeInstanceOf(
+            UnsafeRedirectError
+        );
+        expect(apiKeysSeen).toEqual(['fixture-api-key']);
+        expect(otherHits).toBe(0);
+        await client.close();
+    });
+});
+
+describe('HttpClient redirect origin check on stubbed replies', () => {
+    test('https to http downgrade on the same host is refused and sent once', async () => {
+        const { client, send } = stubbedClient();
+        send.mockResolvedValue({ ...reply(302), headers: { location: 'http://fixture.invalid/fixture' } });
+        await expect(call(client, HttpMethod.GET)).rejects.toBeInstanceOf(UnsafeRedirectError);
+        expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    test('same-origin hop drops params and a retry restarts from the original config', async () => {
+        const { client, send } = stubbedClient();
+        send.mockResolvedValueOnce({ ...reply(302), headers: { location: '/next?page=2' } })
+            .mockResolvedValueOnce(reply(504))
+            .mockResolvedValueOnce(reply(200));
+        await expect(
+            client.request({ method: HttpMethod.GET, url: `${BASE}/fixture`, params: { page: 1 } })
+        ).resolves.toMatchObject({ status: 200 });
+        expect(send).toHaveBeenCalledTimes(3);
+        expect(send.mock.calls[0][0]).toMatchObject({ url: `${BASE}/fixture`, params: { page: 1 } });
+        expect(send.mock.calls[1][0]).toMatchObject({ url: `${BASE}/next?page=2`, params: undefined });
+        expect(send.mock.calls[2][0]).toMatchObject({ url: `${BASE}/fixture`, params: { page: 1 } });
     });
 });

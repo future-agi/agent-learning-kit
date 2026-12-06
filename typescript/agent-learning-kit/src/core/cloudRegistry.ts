@@ -9,6 +9,7 @@
  */
 import axios from "axios";
 import { snapshotBoundary } from '../local/autoeval/types.js';
+import { isRedirectStatus, locationHeader, originOf, sameOriginTarget } from './redirects.js';
 import { createHmac, randomBytes } from 'node:crypto';
 
 // Per-process HMAC prevents cache identities exposing credential material.
@@ -119,11 +120,33 @@ export async function loadRegistry(
 
     // A failed refresh invalidates old metadata; never silently reuse it.
     _CACHE.delete(key);
-    let resp;
-    try {
-        resp = await axios.get(url, { headers, timeout: 30000 });
-    } catch {
-        throw new Error('REGISTRY_UNAVAILABLE');
+    // axios never follows a redirect here: it would carry the key headers to
+    // any origin. Same-origin hops are followed below; a cross-origin one
+    // rejects with UnsafeRedirectError before anything is sent to it.
+    const origin = originOf(url);
+    let current = url;
+    let resp: any;
+    for (let hops = 0; ; hops++) {
+        try {
+            resp = await axios.get(current, {
+                headers,
+                timeout: 30000,
+                maxRedirects: 0,
+                validateStatus: (s: number) => (s >= 200 && s < 300) || isRedirectStatus(s),
+            });
+        } catch {
+            throw new Error('REGISTRY_UNAVAILABLE');
+        }
+        let status: number | undefined;
+        try {
+            const s: unknown = resp?.status;
+            status = isRedirectStatus(s) ? s : undefined;
+        } catch { throw new Error('REGISTRY_UNAVAILABLE'); }
+        if (status === undefined) break;
+        let location: string | undefined;
+        try { location = locationHeader(resp); } catch { throw new Error('REGISTRY_UNAVAILABLE'); }
+        if (location === undefined) throw new Error('REGISTRY_UNAVAILABLE');
+        current = sameOriginTarget(status, location, current, origin, hops).href;
     }
     // Axios response instances carry transport internals; only data is a
     // registry record. Access failures are sanitized before metadata capture.
