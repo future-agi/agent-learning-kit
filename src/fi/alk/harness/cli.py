@@ -1962,6 +1962,8 @@ def build_parser() -> argparse.ArgumentParser:
     auto.add_argument("--model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--run-model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--keep-platform-secrets", action="store_true")
+    auto.add_argument("--yes", action="store_true",
+                      help="with --on platform, upload a new environment's secrets without asking")
     build_choice = auto.add_mutually_exclusive_group()
     build_choice.add_argument("--use-bundle", action="store_true")
     build_choice.add_argument("--fresh-build", action="store_true")
@@ -2154,7 +2156,7 @@ def main(argv: list[str] | None = None) -> int:
         out = Path(args.out).expanduser().resolve() if args.out else artifact_dir(new_id(name))
         return asyncio.run(submit(source=source, out=out, name=name, count=args.count,
                                   interactive=sys.stdin.isatty(),
-                                  keep_platform_secrets=args.keep_platform_secrets,
+                                  keep_platform_secrets=args.keep_platform_secrets, yes=args.yes,
                                   use_bundle=args.use_bundle, fresh_build=args.fresh_build))
     return asyncio.run(args.run(args))
 

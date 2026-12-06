@@ -83,7 +83,7 @@ def test_stale_bundle_prompts_and_defaults_to_fresh_in_ci_when_digest_differs(so
     fake = BundleFake()
     fake.get = lambda id: {'status': {'state': 'failed'}}
     assert asyncio.run(module.submit(source=source, out=bundle, name='agent', count=1,
-                                    interactive=True, client=fake)) == 1
+                                    interactive=True, yes=True, client=fake)) == 1
     assert any('Upload the existing bundle (built ' in p and '[B/f]' in p for p in prompts)
     assert message in capsys.readouterr().out
 

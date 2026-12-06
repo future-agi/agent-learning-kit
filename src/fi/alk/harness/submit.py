@@ -235,7 +235,7 @@ def _download(client: Any, document: dict, out: Path) -> None:
 
 async def submit(*, source: Path, out: Path, name: str, count: int,
                  client: Any | None = None, interactive: bool,
-                 keep_platform_secrets: bool = False,
+                 keep_platform_secrets: bool = False, yes: bool = False,
                  use_bundle: bool = False, fresh_build: bool = False) -> int:
     owned = client is None
     step = 'upload_source'
@@ -298,6 +298,17 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                           'Rebuild the bundle locally and use a new --name, or use --fresh-build '
                           'with a new --name so the platform builds it.', file=sys.stderr)
                     return 2
+        names = ', '.join(sorted(set(plan.values) | set(plan.files)))
+        if not existing and names and not yes:
+            # A new environment takes every declared secret: ask once, before the first upload.
+            if not interactive:
+                print(f'--on platform would upload these secrets for new environment "{name}": {names}. '
+                      'Pass --yes to confirm; nothing was uploaded.', file=sys.stderr)
+                return 2
+            print(f'These secrets from your .env will be stored on Future AGI: {names}')
+            if input(f'Upload these secrets to Future AGI for environment "{name}"? [y/N] ').strip().lower() != 'y':
+                print('Platform submission cancelled; nothing was uploaded.', file=sys.stderr)
+                return 2
         source_id = None
         if bundle_default is None:
             step = 'upload_source'

@@ -116,6 +116,7 @@ needs `FI_API_KEY` and `FI_SECRET_KEY` (exit 2 otherwise). It also takes:
 | `--use-bundle` | upload the certified bundle from a previous local `harness auto` in `--out`, even if its source fingerprint is stale |
 | `--fresh-build` | ignore any local bundle; the platform builds the environment from the uploaded source |
 | `--keep-platform-secrets` | keep a stored secret whose value differs from your local one, instead of replacing it (which creates a new agent version) |
+| `--yes` | upload a new environment's secrets without asking. Without it, an interactive run lists the secret names and asks once before any upload; a non-interactive run exits 2 and uploads nothing |
 
 `--use-bundle` and `--fresh-build` are mutually exclusive. With neither, an
 interactive run asks; a non-interactive run uploads a matching bundle and
