@@ -217,6 +217,11 @@ All notable release changes for Agent Learning Kit are tracked here.
   history sent the model a conversation with no assistant turns, and that conversation was the one graded.
   A turn where the simulated customer said nothing now ends the call with a status ("completed" after at
   least one answer, else "failed") instead of leaving it ongoing until the platform timed it out.
+- A trial whose reference fixes a calendar date that the run's date has passed (by more than a day) is held before
+  its call as inconclusive (`scenario_dates_passed`, domain simulator, every sub-goal unmeasured, no retry), instead
+  of being graded as the agent's failure. Only dates on or after the world's recorded clock count, so a deliberate
+  past-date case is still run. A world that records no clock, and a bundle composed from sealed releases (whose world
+  runs at the clock it was sealed with), are never held. The scenario still needs re-authoring to pass again.
 - Each trial now reads only its own tool calls from the agent's tool-call trace, also when per-user isolation keeps
   the harness from removing that trace between trials. Before, every trial after the first in a world read the
   earlier trials' calls too, counted them against its own door rows, and was graded unmeasured.

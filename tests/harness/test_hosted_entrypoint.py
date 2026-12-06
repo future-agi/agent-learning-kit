@@ -13,7 +13,7 @@ import stat
 import tempfile
 import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -62,6 +62,7 @@ from fi.alk.harness.process_runtime import (
     RuntimeEndpoint,
     RuntimeState,
 )
+from fi.alk.harness.scenario_dates import clock_date, fixed_dates, may_have_passed, passed_dates
 from fi.alk.harness.scenario_source import SCENARIOS_DIRNAME
 from fi.simulate.runtime.spec import RuntimeIsolation, RuntimeRequirements, SecretRef
 
@@ -141,9 +142,10 @@ def _base_manifest_body() -> dict[str, Any]:
     }
 
 
-def _write_bundle(root: Path) -> EnvironmentBundleV2:
+def _write_bundle(root: Path, *, source_kind: str = "repository") -> EnvironmentBundleV2:
     root.mkdir(parents=True, exist_ok=True)
     body = _base_manifest_body()
+    body["provenance"]["source_kind"] = source_kind
     file_contents = {"db/schema.sql": SCHEMA_SQL, "db/seed.sql": SEED_SQL}
     files: list[dict[str, Any]] = []
     for relative, content in file_contents.items():
@@ -1587,6 +1589,40 @@ def test_fenced_run_result_emits_zero_skipped_receipts() -> None:
         assert emit_calls == []
 
     asyncio.run(scenario())
+
+
+def test_a_bundle_is_composed_from_releases_only_when_its_provenance_says_so(tmp_path: Path) -> None:
+    assert he._composed_from_release(tmp_path) is False  # no manifest at all
+    _write_bundle(tmp_path / "repository")
+    assert he._composed_from_release(tmp_path / "repository") is False
+    _write_bundle(tmp_path / "release", source_kind="release")
+    assert he._composed_from_release(tmp_path / "release") is True
+
+
+@pytest.mark.parametrize("source_kind,pinned", [("release", True), ("repository", False)])
+def test_the_scheduler_is_told_a_release_bundle_runs_at_its_sealed_clock(source_kind: str, pinned: bool) -> None:
+    # A prebuilt world is composed from releases and runs at its sealed clock, so its dates are never held; any other
+    # bundle's are checked. A lost wiring here would flip that for every prebuilt suite.
+    async def scenario() -> list[bool]:
+        harness = _build_harness(
+            scenarios=[FakeScenario("first", "platform-first", [FakeSubGoal("holds", True)])],
+            bundle_writer=lambda root: _write_bundle(root, source_kind=source_kind),
+        )
+        seen: list[bool] = []
+        original_run = HostedScheduler.run
+
+        async def recording_run(self: HostedScheduler, scns: Any) -> RunResult:
+            seen.append(self._pinned_clock)
+            return await original_run(self, scns)
+
+        HostedScheduler.run = recording_run  # type: ignore[method-assign]
+        try:
+            await he.run_job(harness.job_path, harness.source, harness.output, deps=harness.deps)
+        finally:
+            HostedScheduler.run = original_run
+        return seen
+
+    assert asyncio.run(scenario()) == [pinned]
 
 
 def test_emit_skipped_receipts_failure_does_not_lose_the_terminal_or_the_exit_code() -> (
@@ -6715,3 +6751,114 @@ def test_a_path_b_receipt_s_policy_call_count_reaches_the_platform_zero_included
     assert asyncio.run(sent(0))["call"]["policy_calls"] == 0
     other = asyncio.run(sent(None))["call"]
     assert "policy_calls" not in other and "reward_definition" not in other
+
+
+# --- `scenario_dates`: which dates a scenario's reference fixes have been passed by the run's date ---
+#
+# Every run date here is injected; nothing reads the wall clock.
+
+RUN_DATE = date(2026, 11, 12)
+WORLD_NOW = date(2026, 11, 1)
+
+
+def _booking(day: str, *, fixed: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    return [
+        {
+            "tool": "book_appointment",
+            "arguments": {"date": day, "time": "10:00"},
+            "fixed": {"date": "caller"} if fixed is None else fixed,
+        }
+    ]
+
+
+def test_a_fixed_date_the_run_has_passed_is_named() -> None:
+    found = passed_dates(_booking("2026-11-06"), run_date=RUN_DATE, world_now=WORLD_NOW)
+
+    assert len(found) == 1
+    assert "2026-11-06" in found[0]
+    assert "2026-11-12" in found[0]
+
+
+def test_a_date_before_the_world_s_clock_is_a_deliberate_past_date() -> None:
+    assert passed_dates(_booking("2026-10-20"), run_date=RUN_DATE, world_now=WORLD_NOW) == []
+
+
+def test_a_date_ahead_of_a_sealed_clock_and_of_the_run_is_not_passed() -> None:
+    # A prebuilt world's shape: clock 2 March, the reference fixes 9 March, the run is on 5 March.
+    solution = [
+        {
+            "tool": "find_available_slots",
+            "arguments": {"date_from": "2026-03-09", "provider_id": "P1"},
+            "fixed": {"date_from": "rule"},
+        }
+    ]
+
+    assert passed_dates(solution, run_date=date(2026, 3, 5), world_now=date(2026, 3, 2)) == []
+
+
+def test_a_date_the_reference_does_not_fix_is_not_checked() -> None:
+    solution = _booking("2026-11-06", fixed={"time": "caller"})
+
+    assert fixed_dates(solution) == []
+    assert passed_dates(solution, run_date=RUN_DATE, world_now=WORLD_NOW) == []
+
+
+def test_a_date_one_day_behind_the_run_s_date_is_not_passed() -> None:
+    assert passed_dates(_booking("2026-11-11"), run_date=RUN_DATE, world_now=WORLD_NOW) == []
+
+
+def test_a_world_with_no_clock_flags_nothing() -> None:
+    # Without the world's clock a deliberate past date and a stale one look the same.
+    assert passed_dates(_booking("2026-11-06"), run_date=RUN_DATE, world_now=None) == []
+    assert passed_dates(_booking("2026-10-20"), run_date=RUN_DATE, world_now=None) == []
+
+
+def test_dates_inside_datetimes_and_nested_values_are_found_once_each() -> None:
+    solution = [
+        {
+            "tool": "book_many",
+            "arguments": {
+                "slots": [{"start": "2026-11-06T10:00:00"}, {"start": "2026-11-06T11:00:00"}],
+                "note": "move from 2026-11-07 please",
+                "count": 2,
+            },
+        }
+    ]
+
+    assert fixed_dates(solution) == [date(2026, 11, 6), date(2026, 11, 6), date(2026, 11, 7)]
+    found = passed_dates(solution, run_date=RUN_DATE, world_now=WORLD_NOW)
+    assert len(found) == 2
+    assert "2026-11-06" in found[0] and "2026-11-07" in found[1]
+
+
+def test_text_that_only_looks_like_a_date_is_ignored() -> None:
+    solution = [{"tool": "lookup", "arguments": {"reference": "2026-13-45", "order": "12026-11-06"}}]
+
+    assert fixed_dates(solution) == []
+
+
+@pytest.mark.parametrize(
+    "rows,expected",
+    [
+        ([{"now": "2026-03-02T09:00:00"}], date(2026, 3, 2)),
+        ([{"now": "2026-10-26T12:00:00Z"}], date(2026, 10, 26)),
+        ([{"now": datetime(2026, 3, 2, 9, 0)}], date(2026, 3, 2)),
+        ([{"now": date(2026, 3, 2)}], date(2026, 3, 2)),
+        ([], None),
+        (None, None),
+        ([{"now": "soon"}], None),
+        ([{"now": None}], None),
+        (["2026-03-02"], None),
+    ],
+    ids=["text", "utc_text", "datetime", "date", "no_row", "no_rows", "unreadable", "null", "not_a_row"],
+)
+def test_the_world_s_clock_reads_as_its_date(rows: Any, expected: date | None) -> None:
+    assert clock_date(rows) == expected
+
+
+def test_the_clock_is_read_only_when_some_fixed_date_is_behind_the_run() -> None:
+    assert may_have_passed(_booking("2026-11-06"), run_date=RUN_DATE) is True
+    assert may_have_passed(_booking("2026-11-11"), run_date=RUN_DATE) is False
+    assert may_have_passed(_booking("2026-12-01"), run_date=RUN_DATE) is False
+    assert may_have_passed([], run_date=RUN_DATE) is False
+    assert may_have_passed(None, run_date=RUN_DATE) is False
