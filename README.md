@@ -185,9 +185,9 @@ The kit is licensed under [Apache 2.0][license]; see [NOTICE][notice] for attrib
 
 The scripted manifest run records metadata in the [local ledger][ledger], by default at `~/.agent-learning/ledger/runs.jsonl`. It does **not** automatically sync that entry. There is no anonymous analytics channel.
 
-With credentials configured, `run_benchmark` and `optimize_against_dataset` **automatically attempt to export a run trace** to your account. The trace includes summary metrics and a span for each benchmark task or optimization candidate.
+With credentials configured, the helpers that report a run summary **automatically attempt to export a run trace** to your account: `run_benchmark`, `optimize_against_dataset`, `improve_agent_code` and the `agent-learn bench` suites. The trace includes summary metrics and a span for each task or candidate.
 
-- Set `AGENT_LEARNING_SYNC=local` **before running these workflows** to keep automatic telemetry reporting local and retain the ledger.
+- Set `AGENT_LEARNING_SYNC=local` **before running any of them** to keep automatic telemetry reporting local and retain the ledger.
 - Set `AGENT_LEARNING_TELEMETRY=off` to disable both the ledger and telemetry sync. These switches do not disable calls your own agent makes.
 
 [Manual ledger sync][sync] sends the stored row rather than the run trace. Its default payload includes metadata such as the verdict, scores, and artifact hashes, not prompts or transcripts. With credentials configured, run `agent-learn runs list`, then use an ID from the list in `agent-learn runs sync <run_id> --dry-run` to preview that row without sending it. Pick an ID that appears once; `agent-learn runs list --json` shows repeated rows.
