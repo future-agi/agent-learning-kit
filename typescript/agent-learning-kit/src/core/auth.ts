@@ -69,6 +69,22 @@ export abstract class ResponseHandler<T = any, U = any> {
     }
 }
 
+// A POST or PATCH that may have reached the server is never re-sent: the
+// server may already have acted on it (and charged for it).
+const NON_IDEMPOTENT_METHODS = new Set(["POST", "PATCH"]);
+
+// Failures that provably happened before any byte of the request was sent.
+const NOT_SENT_ERROR_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"]);
+
+function failedBeforeSend(error: unknown): boolean {
+    if (!error || typeof error !== "object" || (error as any).response) {
+        return false;
+    }
+    return [(error as any).code, (error as any).cause?.code].some(
+        (code) => typeof code === "string" && NOT_SENT_ERROR_CODES.has(code)
+    );
+}
+
 export interface HttpClientConfig {
     baseUrl?: string;
     defaultHeaders?: Record<string, string>;
@@ -115,6 +131,7 @@ export class HttpClient {
         config: RequestConfig,
         responseHandler?: typeof ResponseHandler
     ): Promise<T | AxiosResponse> {
+        const isWrite = NON_IDEMPOTENT_METHODS.has(String(config.method || "GET").toUpperCase());
         const requestConfig: any = {
             method: config.method,
             url: config.url,
@@ -123,6 +140,10 @@ export class HttpClient {
             data: config.json || config.data,
             timeout: config.timeout || this._defaultTimeout,
         };
+        if (isWrite) {
+            // A 307/308 would re-send the body to another URL; surface it instead.
+            requestConfig.maxRedirects = 0;
+        }
 
         if (config.files && Object.keys(config.files).length > 0) {
             const formData = new FormData();
@@ -151,7 +172,7 @@ export class HttpClient {
                     if (responseHandler) {
                         return ResponseHandler.parse(response, responseHandler);
                     }
-                    if (response.status >= 400) {
+                    if (response.status >= 400 || (isWrite && response.status >= 300)) {
                         ResponseHandler._handleError(response);
                     }
                     return response;
@@ -164,7 +185,7 @@ export class HttpClient {
                     ) {
                         throw error;
                     }
-                    if (attempt === retryAttempts - 1) {
+                    if (attempt === retryAttempts - 1 || (isWrite && !failedBeforeSend(error))) {
                         if (error instanceof AxiosError && error.response) {
                             ResponseHandler._handleError(error.response);
                         }
