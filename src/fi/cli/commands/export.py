@@ -6,6 +6,7 @@ from typing import Optional
 
 import typer
 
+from fi.cli.output.formatters import csv_safe_row
 from fi.cli.storage import RunHistory
 from fi.cli.utils.console import print_error, print_success, print_warning
 
@@ -128,16 +129,18 @@ def _export_csv(record, results: dict, output: Path) -> None:
 
         # Data rows
         for result in results.get("eval_results", []):
-            writer.writerow([
-                record.run_id,
-                record.timestamp,
-                result.get("name", ""),
-                result.get("output", ""),
-                result.get("reason", ""),
-                result.get("runtime", ""),
-                result.get("output_type", ""),
-                result.get("eval_id", ""),
-            ])
+            writer.writerow(
+                csv_safe_row(
+                    record.run_id,
+                    record.timestamp,
+                    result.get("name", ""),
+                    result.get("output", ""),
+                    result.get("reason", ""),
+                    result.get("runtime", ""),
+                    result.get("output_type", ""),
+                    result.get("eval_id", ""),
+                )
+            )
 
 
 def _export_html(record, results: dict, output: Path) -> None:
@@ -146,7 +149,7 @@ def _export_html(record, results: dict, output: Path) -> None:
 
     html_content = _generate_html_report(record, results)
 
-    with open(output, "w") as f:
+    with open(output, "w", encoding="utf-8") as f:
         f.write(html_content)
 
 

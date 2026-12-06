@@ -210,6 +210,26 @@ async def main():
 asyncio.run(main())
 ```
 
+With the sync API, `timeout_ms` applies to each model when `parallel=False`, or
+to the whole parallel model batch for one input; it does not include the scanner
+pipeline. With `parallel=False`, a model that times out counts as an error (it
+blocks unless `fail_open=True`) and the next model still runs with its own
+`timeout_ms`, so its verdict still counts; with `parallel=True`,
+models not yet started when the batch times out are skipped. Screening never
+waits for a model call past its timeout, including after a weighted early block.
+Python cannot interrupt such a call, so it keeps running in the background until
+its backend returns. This is limited per model: once `max_workers` such calls to
+one model are still running on one `Guardrails` instance, further sync calls to
+that model are reported as errors instead of starting more threads, while the
+other models still run and their results still count. The limit is checked when
+a call starts and counts only calls that nobody is waiting for any more; calls
+other callers are still waiting for are not counted. When calls to one instance
+do not overlap, at most `max_workers` calls per model are left running. It is
+not a hard cap when several threads screen on the same instance at once: calls
+that start at the same time all pass the check, so more than `max_workers` calls
+to one model can be left running if they then all time out. Reuse the
+`Guardrails` instance and configure backend request timeouts.
+
 ## Gateway API (High-Level Interface)
 
 The `GuardrailsGateway` provides a simpler, more ergonomic interface with factory methods and context managers.
@@ -327,14 +347,16 @@ config = GuardrailsConfig(
 )
 ```
 
+A score below a category threshold does not undo a backend's own failed verdict.
+
 ### Available Actions
 
 | Action | Behavior |
 |--------|----------|
 | `block` | Fail the screening, add to `blocked_categories` |
 | `flag` | Add to `flagged_categories` but still pass |
-| `redact` | Redact PII and continue |
-| `warn` | Log warning but continue |
+| `redact` | Fail the screening, add to `blocked_categories`: no redacted text is produced, so the original content is not passed |
+| `warn` | Log a warning naming the category and add to `flagged_categories`, but still pass |
 
 ## Response Structure
 

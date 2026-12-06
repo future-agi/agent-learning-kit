@@ -8,6 +8,7 @@ rankings and detailed analysis.
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass, field
 from datetime import datetime
+import html
 import json
 
 from ..benchmarks.types import BenchmarkResult
@@ -210,11 +211,11 @@ class LeaderboardReport:
         # Simple markdown to HTML conversion
         for line in md.split("\n"):
             if line.startswith("# "):
-                html_lines.append(f"<h1>{line[2:]}</h1>")
+                html_lines.append(f"<h1>{html.escape(str(line[2:]), quote=True)}</h1>")
             elif line.startswith("## "):
-                html_lines.append(f"<h2>{line[3:]}</h2>")
+                html_lines.append(f"<h2>{html.escape(str(line[3:]), quote=True)}</h2>")
             elif line.startswith("### "):
-                html_lines.append(f"<h3>{line[4:]}</h3>")
+                html_lines.append(f"<h3>{html.escape(str(line[4:]), quote=True)}</h3>")
             elif line.startswith("| "):
                 # Table handling
                 if "---" in line:
@@ -223,21 +224,21 @@ class LeaderboardReport:
                 if cells[0] == "Rank":
                     html_lines.append("<table><thead><tr>")
                     for cell in cells:
-                        html_lines.append(f"<th>{cell}</th>")
+                        html_lines.append(f"<th>{html.escape(str(cell), quote=True)}</th>")
                     html_lines.append("</tr></thead><tbody>")
                 else:
                     rank = cells[0] if cells else ""
                     rank_class = f"rank-{rank}" if rank in ["1", "2", "3"] else ""
-                    html_lines.append(f'<tr class="{rank_class}">')
+                    html_lines.append(f'<tr class="{html.escape(str(rank_class), quote=True)}">')
                     for cell in cells:
-                        html_lines.append(f"<td>{cell}</td>")
+                        html_lines.append(f"<td>{html.escape(str(cell), quote=True)}</td>")
                     html_lines.append("</tr>")
             elif line.startswith("- "):
-                html_lines.append(f"<li>{line[2:]}</li>")
+                html_lines.append(f"<li>{html.escape(str(line[2:]), quote=True)}</li>")
             elif line.startswith("*") and line.endswith("*"):
-                html_lines.append(f"<p><em>{line[1:-1]}</em></p>")
+                html_lines.append(f"<p><em>{html.escape(str(line[1:-1]), quote=True)}</em></p>")
             elif line.strip():
-                html_lines.append(f"<p>{line}</p>")
+                html_lines.append(f"<p>{html.escape(str(line), quote=True)}</p>")
 
         html_lines.append("</tbody></table></body></html>")
         return "\n".join(html_lines)
