@@ -15,6 +15,31 @@ def _scenario() -> Scenario:
     )
 
 
+def test_the_judge_sees_how_many_items_each_evidence_list_omits():
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from fi.alk.harness.judge import CallEvidence, _dump_calls
+    from fi.alk.harness.world.runtime import Call
+
+    rows = [{"id": i} for i in range(1, 26)]
+    world = SimpleNamespace(state=lambda table: rows, query=lambda sql: rows)
+    tools = {one.name: one.handler for one in CallEvidence(world, [], None, "").tools()}
+    expected = [*rows[:20], "... [5 more items]"]
+    for name, args in (
+        ("inspect_world", {"table": "tickets"}),
+        ("query_world", {"sql": "SELECT * FROM tickets"}),
+    ):
+        reply = asyncio.run(tools[name](args))
+        assert json.loads(reply["content"][0]["text"]) == expected
+
+    calls = [Call("list_tickets", {}, result=result) for result in (rows, rows[:20])]
+    long, exact = json.loads(_dump_calls(calls))
+    assert long["result"] == expected
+    assert exact["result"] == rows[:20]
+
+
 def test_a_result_that_checked_nothing_has_not_passed():
     assert Result(scenario="refund_after_shipping").passed is False
 
