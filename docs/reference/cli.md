@@ -85,7 +85,47 @@ The command surface, one row per command (aliases from the `main()` dispatch):
 | `practice` | — | practice loop: `run` / `report` / `ladder` / `replay` / `ab` / `image` / `cua` — see [practice-loop](../prove/practice-loop.md) | per subcommand |
 | `runs` | `ledger` (hidden) | local run ledger: `list` / `show` / `verify` / `sync` / `forget` — see [run-ledger](../prove/run-ledger.md) | `agent-learning.ledger-row.v1` |
 | `simulate` | — | namespace passthrough to the regression-lifecycle subcommands | per subcommand |
+| `harness` | — | build and run an agent's environment: `auto` / `author` / `chat` / … — see [Harness execution and reporting](#harness-execution-and-reporting) | per subcommand |
 | `eval-cli` | `fi` | passthrough to the vendored evaluation CLI | per subcommand |
+
+### Harness execution and reporting
+
+Every `agent-learn harness` subcommand takes these flags; each falls back to
+an environment variable:
+
+| Flag | Variable | Does |
+| --- | --- | --- |
+| `--on local\|platform` | `ALK_EXECUTION` | where the run executes; default `local`. `platform` is accepted only by `harness auto` |
+| `--telemetry auto\|on\|offline\|off` | `ALK_TELEMETRY` | `auto` reports when Future AGI keys resolve; `on` also requires them; `offline` keeps the run in the local ledger (upload later with `agent-learn runs sync`); `off` records nothing for sync |
+| `--local-only` | — | this run only: execute locally with telemetry `off`. Conflicts with `--on platform` and any `--telemetry` other than `off` |
+
+Reporting is opt-in. With no flag or variable, telemetry is `offline`: nothing
+is sent, even with `FI_API_KEY` / `FI_SECRET_KEY` in your shell, and a keyed
+run prints `This run stays local · use --telemetry auto to report it to Future
+AGI`. Opt in per run with `--telemetry auto`, or set `ALK_TELEMETRY=auto` in
+your shell profile and opt single runs out with `--local-only`. Keys found
+only in the agent's own `.env` never enable reporting. See
+[account-sync](../prove/account-sync.md).
+
+`harness auto --on platform` submits the agent to Future AGI and runs it
+there. Choosing the platform is the opt-in, so it reports by default, and it
+needs `FI_API_KEY` and `FI_SECRET_KEY` (exit 2 otherwise). It also takes:
+
+| Flag | Does |
+| --- | --- |
+| `--use-bundle` | upload the certified bundle from a previous local `harness auto` in `--out`, even if its source fingerprint is stale |
+| `--fresh-build` | ignore any local bundle; the platform builds the environment from the uploaded source |
+| `--keep-platform-secrets` | keep a stored secret whose value differs from your local one, instead of replacing it (which creates a new agent version) |
+
+`--use-bundle` and `--fresh-build` are mutually exclusive. With neither, an
+interactive run asks; a non-interactive run uploads a matching bundle and
+falls back to a fresh build when the fingerprint does not match.
+
+Rerunning `--on platform` with the `--name` of an environment that was created
+from an uploaded bundle uploads nothing: if the agent code still matches the
+bundle's certified fingerprint, the environment reruns as it is. If the code
+changed, the command exits 2 and asks you to rebuild the bundle locally (or
+use `--fresh-build`) under a new `--name`.
 
 ## 4. When it fails
 
