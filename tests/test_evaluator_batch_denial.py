@@ -820,7 +820,8 @@ def test_cli_scores_only_verdicts_and_saves_marked_rows_as_errors(monkeypatch, t
     ("hybrid", "Cloud unavailable - cannot run this metric locally"),
     ("local", "requires cloud execution but offline_mode is enabled"),
 ], ids=["unavailable-row", "raised-evaluation"])
-def test_cli_execution_error_exit_does_not_require_assertions(monkeypatch, tmp_path, mode, reason):
+@pytest.mark.parametrize("quiet", [True, False], ids=["quiet", "progress"])
+def test_cli_execution_error_exit_does_not_require_assertions(monkeypatch, tmp_path, mode, reason, quiet):
     from typer.testing import CliRunner
 
     from fi.cli import app
@@ -830,10 +831,11 @@ def test_cli_execution_error_exit_does_not_require_assertions(monkeypatch, tmp_p
     monkeypatch.delenv("FI_SECRET_KEY", raising=False)
     data = tmp_path / "data.json"
     data.write_text("[{}]")
-    run = CliRunner().invoke(app, [
-        "run", "--mode", mode, "-e", EVAL_NAME, "-d", str(data), "-o", "json",
-        "--quiet", "--no-check", "--no-save",
-    ], catch_exceptions=False)
+    # Both the quiet path and the progress-display path must reach the same exit.
+    args = ["run", "--mode", mode, "-e", EVAL_NAME, "-d", str(data), "-o", "json", "--no-check", "--no-save"]
+    if quiet:
+        args.append("--quiet")
+    run = CliRunner().invoke(app, args, catch_exceptions=False)
     assert run.exit_code == ExitCode.EVALUATION_ERROR
     assert reason in run.output
 
