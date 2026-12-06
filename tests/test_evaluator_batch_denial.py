@@ -5,17 +5,28 @@ partway with 429 (rate limit) or 402 (usage limit) and a body carrying
 ``completed_results`` (items that already ran and may be charged) and
 ``failed_index`` (the first item that did not run). These tests drive the real
 ``Evaluator.evaluate`` through ``requests`` against a local fake server.
+
+The same server, and a scripted session for ``HttpClient.request``, also check
+that an eval POST is never sent twice once it may have reached the server: the
+server finishes (and bills) an eval even when the client stops waiting. Only a
+connect failure on the first hop, with no response received, is sent again.
 """
 
 from __future__ import annotations
 
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+import requests
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnectionError
 
-from fi.evals.evaluator import Evaluator
+from fi.api.auth import HttpClient, ResponseHandler
+from fi.api.types import HttpMethod, RequestConfig
+from fi.evals.evaluator import EvalResponseHandler, Evaluator
+from fi.utils.errors import DatasetNotFoundError, EvaluationBatchDenied
 
 EVAL_NAME = "synthetic_eval"
 EVAL_ROUTE = "/sdk/api/v1/new-eval/"
@@ -56,7 +67,7 @@ def _denial(status: int, completed: int) -> tuple[int, dict]:
 class _FakeBackend:
     """Serves a scripted reply per POST to the eval route; repeats the last one."""
 
-    def __init__(self, replies: list[tuple[int, dict]]) -> None:
+    def __init__(self, replies: list[tuple]) -> None:
         self.replies = replies
         self.posts: list[dict] = []
         backend = self
@@ -72,11 +83,13 @@ class _FakeBackend:
                 index = min(len(backend.posts), len(backend.replies)) - 1
                 self._send(*backend.replies[index])
 
-            def _send(self, status: int, payload: dict) -> None:
+            def _send(self, status: int, payload: dict, headers: dict | None = None) -> None:
                 data = json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -142,12 +155,13 @@ def test_batch_denied_at_first_item_marks_every_item_refused_without_resending()
     assert all("rate limit" in r.reason for r in result.eval_results)
 
 
-def test_server_error_is_still_retried():
-    # Ordinary failures keep the existing retry behaviour.
+def test_server_error_is_not_resent():
+    # The server may have finished (and billed) the eval before answering 5xx,
+    # so an answered eval POST is never sent again.
     with _FakeBackend([(500, {"status": False, "message": "boom"})]) as backend:
         result = _evaluate(backend, ["a"])
 
-    assert len(backend.posts) == 3
+    assert len(backend.posts) == 1
     assert len(result.eval_results) == 1
     assert result.eval_results[0].output is None
 
@@ -177,3 +191,276 @@ def test_an_out_of_range_failed_index_refuses_at_most_the_batch(failed_index, re
     # Clamped to the batch: a negative index refuses every item, a huge one refuses one.
     assert len(result.eval_results) == refused
     assert all(r.output is None and r.status_code == 429 for r in result.eval_results)
+
+
+def _closed_port() -> int:
+    """A loopback port with nothing listening on it."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def test_connect_failure_after_a_redirect_is_not_resent():
+    # The first hop reached the server (it answered 307); the redirect target
+    # refuses the connection. The eval may already be running, so no resend.
+    target = f"http://127.0.0.1:{_closed_port()}{EVAL_ROUTE}"
+    reply = (307, {"status": False, "message": "moved"}, {"Location": target})
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 1
+    assert result.eval_results[0].output is None
+
+
+# HttpClient.request directly, through a scripted session: no server, no network.
+
+
+class _Done:
+    def __init__(self, outcome) -> None:
+        self._outcome = outcome
+
+    def result(self):
+        if isinstance(self._outcome, BaseException):
+            raise self._outcome
+        return self._outcome
+
+
+class _ScriptedSession:
+    """Plays one scripted outcome per send and records every send.
+
+    An outcome is a Response to return, an exception to raise, or a callable
+    taking the send's keyword arguments and returning either.
+    """
+
+    def __init__(self, *outcomes) -> None:
+        self.outcomes = list(outcomes)
+        self.sends: list[dict] = []
+
+    def request(self, **kwargs):
+        self.sends.append(kwargs)
+        outcome = self.outcomes[min(len(self.sends), len(self.outcomes)) - 1]
+        if callable(outcome) and not isinstance(outcome, (BaseException, requests.Response)):
+            outcome = outcome(kwargs)
+        return _Done(outcome)
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    monkeypatch.setattr("fi.api.auth.time.sleep", lambda *_: None)
+
+
+def _ok() -> requests.Response:
+    response = requests.Response()
+    response.status_code = 200
+    return response
+
+
+def _first_hop(kwargs: dict) -> requests.PreparedRequest:
+    return requests.Request(
+        method=kwargs["method"], url=kwargs["url"], params=kwargs["params"]
+    ).prepare()
+
+
+def _refused(kwargs: dict, url: str | None = None) -> requests.ConnectionError:
+    hop = _first_hop(kwargs)
+    if url is not None:
+        hop.url = url
+    reason = NewConnectionError(None, "Connection refused")
+    return requests.ConnectionError(MaxRetryError(None, hop.url, reason), request=hop)
+
+
+def _connect_timeout(kwargs: dict) -> requests.ConnectTimeout:
+    hop = _first_hop(kwargs)
+    reason = ConnectTimeoutError("connect timed out")
+    return requests.ConnectTimeout(MaxRetryError(None, hop.url, reason), request=hop)
+
+
+def _client(session: _ScriptedSession) -> HttpClient:
+    return HttpClient(base_url="http://127.0.0.1:9", session=session)
+
+
+def _config(method: HttpMethod) -> RequestConfig:
+    return RequestConfig(
+        method=method,
+        url=f"http://127.0.0.1:9{EVAL_ROUTE}",
+        params={"q": "1"},
+        json={"eval_name": EVAL_NAME},
+    )
+
+
+def test_post_read_timeout_is_sent_once(no_sleep):
+    session = _ScriptedSession(requests.ReadTimeout("read timed out"), _ok())
+    with pytest.raises(requests.ReadTimeout):
+        _client(session).request(_config(HttpMethod.POST))
+    assert len(session.sends) == 1
+
+
+def test_post_answered_with_a_handler_error_is_sent_once(no_sleep):
+    failed = requests.Response()
+    failed.status_code = 503
+    failed._content = b'{"status": false, "message": "unavailable"}'
+    session = _ScriptedSession(failed, _ok())
+    with pytest.raises(Exception, match="503"):
+        _client(session).request(
+            _config(HttpMethod.POST), response_handler=EvalResponseHandler
+        )
+    assert len(session.sends) == 1
+
+
+@pytest.mark.parametrize("failure", [_connect_timeout, _refused])
+def test_post_first_hop_connect_failure_is_sent_again(no_sleep, failure):
+    session = _ScriptedSession(failure, _ok())
+    response = _client(session).request(_config(HttpMethod.POST))
+    assert response.status_code == 200
+    assert len(session.sends) == 2
+
+
+def test_post_connect_failure_on_a_redirect_hop_is_sent_once(no_sleep):
+    def redirected_then_refused(kwargs):
+        moved = requests.Response()
+        moved.status_code = 307
+        kwargs["hooks"]["response"](moved)
+        return _refused(kwargs, url=f"http://127.0.0.1:10{EVAL_ROUTE}")
+
+    session = _ScriptedSession(redirected_then_refused, _ok())
+    with pytest.raises(requests.ConnectionError):
+        _client(session).request(_config(HttpMethod.POST))
+    assert len(session.sends) == 1
+
+
+def test_post_connect_failure_after_a_redirect_to_the_same_url_is_sent_once(no_sleep):
+    # The failing hop looks like the first one, but a response already came back.
+    def redirected_then_refused(kwargs):
+        moved = requests.Response()
+        moved.status_code = 307
+        kwargs["hooks"]["response"](moved)
+        return _refused(kwargs)
+
+    session = _ScriptedSession(redirected_then_refused, _ok())
+    with pytest.raises(requests.ConnectionError):
+        _client(session).request(_config(HttpMethod.POST))
+    assert len(session.sends) == 1
+
+
+def test_post_connect_failure_on_another_url_is_sent_once(no_sleep):
+    # No response was recorded, but the failing hop is not the request that was
+    # made, so an earlier hop may have reached a server.
+    session = _ScriptedSession(
+        lambda kwargs: _refused(kwargs, url=f"http://127.0.0.1:10{EVAL_ROUTE}"), _ok()
+    )
+    with pytest.raises(requests.ConnectionError):
+        _client(session).request(_config(HttpMethod.POST))
+    assert len(session.sends) == 1
+
+
+def test_post_connection_reset_is_sent_once(no_sleep):
+    session = _ScriptedSession(
+        requests.ConnectionError(ConnectionResetError("reset by peer")), _ok()
+    )
+    with pytest.raises(requests.ConnectionError):
+        _client(session).request(_config(HttpMethod.POST))
+    assert len(session.sends) == 1
+
+
+class _StatusHandler(ResponseHandler):
+    """Raises for any non-200 answer; returns "parsed" for a 200."""
+
+    @classmethod
+    def _parse_success(cls, response):
+        return "parsed"
+
+    @classmethod
+    def _handle_error(cls, response):
+        raise RuntimeError(f"status {response.status_code}")
+
+
+def _unavailable() -> requests.Response:
+    response = requests.Response()
+    response.status_code = 503
+    return response
+
+
+def test_get_answered_with_a_handler_error_is_retried(no_sleep):
+    session = _ScriptedSession(_unavailable(), _ok())
+    result = _client(session).request(
+        _config(HttpMethod.GET), response_handler=_StatusHandler
+    )
+    assert result == "parsed"
+    assert len(session.sends) == 2
+
+
+def test_get_handler_error_on_the_last_attempt_is_raised(no_sleep):
+    session = _ScriptedSession(_unavailable())
+    config = _config(HttpMethod.GET)
+    with pytest.raises(RuntimeError, match="503"):
+        _client(session).request(config, response_handler=_StatusHandler)
+    assert len(session.sends) == config.retry_attempts
+
+
+def test_get_read_timeout_is_still_retried(no_sleep):
+    session = _ScriptedSession(
+        requests.ReadTimeout("read timed out"),
+        requests.ReadTimeout("read timed out"),
+        _ok(),
+    )
+    response = _client(session).request(_config(HttpMethod.GET))
+    assert response.status_code == 200
+    assert len(session.sends) == 3
+
+
+IDEMPOTENT_METHODS = [HttpMethod.GET, HttpMethod.PUT, HttpMethod.DELETE]
+
+
+class _DatasetNotFoundHandler(_StatusHandler):
+    """Raises DatasetNotFoundError for any non-200 answer."""
+
+    @classmethod
+    def _handle_error(cls, response):
+        raise DatasetNotFoundError()
+
+
+class _BatchDeniedHandler(_StatusHandler):
+    """Raises EvaluationBatchDenied (2 of 3 items ran) for any non-200 answer."""
+
+    @classmethod
+    def _handle_error(cls, response):
+        status, body = _denial(429, completed=2)
+        raise EvaluationBatchDenied(
+            message=body["message"],
+            status_code=status,
+            code=body["code"],
+            completed_results=body["completed_results"],
+            failed_index=body["failed_index"],
+        )
+
+
+@pytest.mark.parametrize("method", IDEMPOTENT_METHODS)
+def test_idempotent_answered_with_a_handler_error_is_retried(no_sleep, method):
+    session = _ScriptedSession(_unavailable(), _ok())
+    result = _client(session).request(_config(method), response_handler=_StatusHandler)
+    assert result == "parsed"
+    assert len(session.sends) == 2
+
+
+@pytest.mark.parametrize("method", IDEMPOTENT_METHODS)
+def test_idempotent_dataset_not_found_is_sent_once(no_sleep, method):
+    # A retry would get the 200 and return "parsed" instead of raising.
+    session = _ScriptedSession(_unavailable(), _ok())
+    with pytest.raises(DatasetNotFoundError):
+        _client(session).request(
+            _config(method), response_handler=_DatasetNotFoundHandler
+        )
+    assert len(session.sends) == 1
+
+
+@pytest.mark.parametrize("method", IDEMPOTENT_METHODS)
+def test_idempotent_batch_denied_is_sent_once(no_sleep, method):
+    # A retry would get the 200 and return "parsed" instead of raising.
+    session = _ScriptedSession(_unavailable(), _ok())
+    with pytest.raises(EvaluationBatchDenied):
+        _client(session).request(_config(method), response_handler=_BatchDeniedHandler)
+    assert len(session.sends) == 1
