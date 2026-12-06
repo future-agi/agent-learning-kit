@@ -940,3 +940,35 @@ def test_idempotent_batch_denied_is_sent_once(no_sleep, method):
     with pytest.raises(EvaluationBatchDenied):
         _client(session).request(_config(method), response_handler=_BatchDeniedHandler)
     assert len(session.sends) == 1
+
+
+# A local metric item that fails input validation has no verdict
+
+
+def test_local_metric_input_that_fails_validation_reaches_the_engine_as_failed(monkeypatch):
+    from fi.evals.core.engines import LocalEngine
+    from fi.evals.local import registry as local_registry
+    from fi.evals.metrics.base_metric import BaseMetric
+    from fi.evals.types import TextMetricInput
+
+    class _NeedsResponse(BaseMetric[TextMetricInput]):
+        @property
+        def metric_name(self) -> str:
+            return "needs_response"
+
+        def compute_one(self, inputs):
+            return {"output": 1.0, "reason": "computed"}
+
+    reg = local_registry.get_registry()
+    monkeypatch.setattr(reg, "get", lambda name: _NeedsResponse if name == "needs_response" else None)
+
+    # No 'response' (or a field the engine maps to it): validation fails.
+    failed = LocalEngine().run("needs_response", {"unrelated": "x"})
+    assert failed.status == "failed"
+    assert failed.score is None
+    assert "Input validation failed" in (failed.reason or failed.error or "")
+
+    # A valid item is computed and stays completed with its score.
+    ok = LocalEngine().run("needs_response", {"response": "hello"})
+    assert ok.status == "completed"
+    assert ok.score == 1.0
