@@ -5,7 +5,7 @@ Transport is stdlib ``urllib.request`` (ARCH Decision 7; the
 untouched. Auth is pure reuse of the existing config conventions
 (``AgentLearningConfig.from_env`` over the ``AGENT_LEARNING_/FUTURE_AGI_/FI_``
 env triples; headers ``X-Api-Key``/``X-Secret-Key`` byte-matching
-``fi/api/auth.py``). Release gates NEVER touch this module's network path —
+``fi/alk/_vendor/api/auth.py``). Release gates NEVER touch this module's network path —
 the pure validation functions (``validate_download``, ``verify_pin``) are
 what gates exercise on local fixtures.
 
@@ -88,7 +88,7 @@ def _config(config: Optional[Any]) -> Any:
 def _headers(config: Any) -> Dict[str, str]:
     from fi.alk._user_agent import with_alk_user_agent
 
-    # byte-matching the vendored client precedent (fi/api/auth.py:133-134)
+    # byte-matching the vendored client precedent (fi/alk/_vendor/api/auth.py:133-134)
     return with_alk_user_agent(
         {
             "X-Api-Key": str(config.api_key),

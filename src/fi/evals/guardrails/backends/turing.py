@@ -14,7 +14,7 @@ from fi.evals.guardrails.backends.base import BaseBackend
 from fi.evals.guardrails.config import RailType, GuardrailModel
 from fi.evals.guardrails.types import GuardrailResult
 from fi.evals.protect import Protect
-from fi.utils.utils import get_keys_from_env
+from fi.alk._vendor.utils.utils import get_keys_from_env
 
 # Refusal codes Protect sets itself when a check did not run (as opposed to a
 # server refusal such as a rate or plan limit). "invalid_input" is not one: the

@@ -33,6 +33,21 @@ def _steps(job: str) -> list[dict]:
     return JOBS[job]["steps"]
 
 
+def test_alk_distribution_leaves_shared_fi_paths_to_futureagi():
+    from importlib import import_module
+    from importlib.metadata import files
+
+    # Inspect ALK's own manifest, not site-packages/fi, which may also contain futureagi.
+    members = files("agent-learning-kit")
+    assert members is not None
+    paths = {member.as_posix() for member in members}
+    assert "fi/__init__.py" not in paths
+    assert not any(path.startswith(("fi/api/", "fi/utils/")) for path in paths)
+
+    import_module("fi.alk._vendor.api.auth")
+    import_module("fi.alk._vendor.utils.routes")
+
+
 def test_one_release_workflow():
     assert not (WORKFLOWS / "e2b-template.yml").exists()
     assert WORKFLOW["name"] == "Release"
