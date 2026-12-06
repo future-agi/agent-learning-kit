@@ -3661,6 +3661,53 @@ def scenario_tools(
                     '"interruption"}. Copy it from your brief. It is what lets the suite '
                     "report how much of the space was tested; it never reaches the caller.",
                 },
+                "surface_task": {
+                    "type": "object",
+                    "description": "Optional Browser/Desktop Computer-Use (CUA) scenario metadata and "
+                    "live curveball declarations. Omit on voice/chat scenarios. HostedScheduler navigates "
+                    "to start_url and injects browser UI perturbations (prompt_injection, layout_shift, "
+                    "modal_popup) right before the agent runs.",
+                    "properties": {
+                        "category": {
+                            "type": "string",
+                            "enum": ["core_workflow", "ui_resilience", "file_cross_app", "adversarial_safety"],
+                        },
+                        "start_url": {"type": "string", "description": "Validated http(s):// starting URL."},
+                        "operator_role": {"type": "string", "description": "Authenticated operator role/permissions."},
+                        "auth_state": {"type": "string", "enum": ["logged_out", "cookie_session", "sso_redirect"]},
+                        "input_files": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "target": {"type": "string", "enum": ["workspace", "downloads"]},
+                                    "content_description": {"type": "string"},
+                                },
+                                "required": ["name"],
+                            },
+                        },
+                        "perturbations": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": [
+                                    "prompt_injection",
+                                    "layout_shift",
+                                    "modal_popup",
+                                    "transient_500",
+                                    "session_expiry",
+                                    "read_only_writes",
+                                ],
+                            },
+                        },
+                        "verifiers": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": ["db", "dom", "file", "guard"]},
+                        },
+                    },
+                    "required": ["category"],
+                },
                 "deal": {
                     "type": "string",
                     "description": "The deal your brief names, when it names one: the scenario must sit on "

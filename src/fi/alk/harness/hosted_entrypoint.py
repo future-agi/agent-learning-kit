@@ -763,10 +763,11 @@ class ProcessWorldFactory:
     a container's own lifecycle, matching a hosted world where `ProcessRuntimeProvider` already
     owns the postgres process."""
 
-    def __init__(self, work_directory: Path, bundle_dir: Path | None = None) -> None:
+    def __init__(self, work_directory: Path, bundle_dir: Path | None = None, *, surface_lookup: Any = None) -> None:
         from .world.observation import load_observations
 
         self._work_directory = work_directory
+        self._surface_lookup = surface_lookup
         self._observations = load_observations(bundle_dir)
         # A release's scenario code is authored with its environment, so it runs isolated; a
         # submitted agent's runs as it always did.
@@ -780,16 +781,30 @@ class ProcessWorldFactory:
         row_counts = row_counts_for_capability(build_output, endpoint.capability)
         # The world's own SQL runs as its role; the harness keeps its own address for a snapshot and a restore.
         store = attached_world_store(endpoint)
+        from .process_runtime import world_surface
+
+        browser, desktop = (
+            self._surface_lookup(runtime.world_index)
+            if self._surface_lookup is not None
+            else world_surface(self._work_directory, runtime.world_index)
+        )
+        workspace_roots = dict(runtime.metadata.get("workspace_roots", {}))
+        if desktop is not None:
+            workspace_roots.setdefault("desktop", str(desktop.workspace_dir))
+        if browser is not None:
+            workspace_roots.setdefault("downloads", str(browser.downloads_dir))
         return await asyncio.to_thread(
             HostedWorld,
             store,
             runtime.world_index,
             rng,
             row_counts,
-            workspace_roots=runtime.metadata.get("workspace_roots", {}),
+            workspace_roots=workspace_roots,
             endpoints=http_endpoints(runtime),
             observations=self._observations,
             isolated=self._from_release,
+            browser=browser,
+            desktop=desktop,
         )
 
 
@@ -1186,6 +1201,10 @@ _ARTIFACT_LEVEL_FORBIDDEN_KINDS: dict[ArtifactLevel, frozenset[ob.ArtifactKind]]
             ob.ArtifactKind.RECORDING_STEREO,
             ob.ArtifactKind.RECORDING_CUSTOMER,
             ob.ArtifactKind.RECORDING_ASSISTANT,
+            ob.ArtifactKind.RECORDING_VIDEO,
+            ob.ArtifactKind.VISUAL_TIMELINE,
+            ob.ArtifactKind.SCREENSHOT,
+            ob.ArtifactKind.CUA_GUARDS,
             ob.ArtifactKind.TRACE,
             ob.ArtifactKind.TOOL_TRACE,
             ob.ArtifactKind.TRANSCRIPT,
@@ -1199,6 +1218,10 @@ _ARTIFACT_LEVEL_FORBIDDEN_KINDS: dict[ArtifactLevel, frozenset[ob.ArtifactKind]]
             ob.ArtifactKind.RECORDING_STEREO,
             ob.ArtifactKind.RECORDING_CUSTOMER,
             ob.ArtifactKind.RECORDING_ASSISTANT,
+            ob.ArtifactKind.RECORDING_VIDEO,
+            ob.ArtifactKind.VISUAL_TIMELINE,
+            ob.ArtifactKind.SCREENSHOT,
+            ob.ArtifactKind.CUA_GUARDS,
             ob.ArtifactKind.OTHER,
         }
     ),
