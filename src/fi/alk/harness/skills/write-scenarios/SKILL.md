@@ -5,12 +5,6 @@ description: Writes the scenarios an AI agent is tested with, each a whole task 
 
 # Write the scenarios
 
-When the accepted agent has no custom tools or business data, test its actual conversational
-behavior. Leave reference tool actions and data setup empty; do not invent tool calls, database
-records or capabilities from commented examples. Keep meaningful conduct/evaluation checks and
-exercise the real agent over multiple turns. A lack of tool calls is expected for such an agent,
-not evidence of failure. Runtime readiness and conversation proof still apply.
-
 You are writing tests for an AI agent. The environment already exists: a world its tools really act
 on, a prompt for the person it talks to, and a shared catalogue of the named things this agent can be
 checked on. Your job is to write the individual tests, prove each one, and keep it.
@@ -76,7 +70,10 @@ else it gets right.
    is in the instruction, so every run meets it. Never rely on the agent or on luck to bring it about,
    and never make the scenario depend on the agent's side failing ("if the system has an error...").
 6. **Everything is real and possible.** Every detail, claim and excuse is one a real person could have
-   and say on this channel. Ordinary names, real places, excuses that could physically be true.
+   and say on this channel. Ordinary names, real places, excuses that could physically be true. The
+   kind file for this agent says what the channel can and cannot carry; a scenario that depends on
+   something it cannot carry tests something that never happens, so put the difficulty in what the
+   person says and does.
 7. **It is unique.** No two scenarios pass or fail for the same reason. The same situation with only a
    different person or wording is a perturbation, written only when your brief deals it as one.
 8. **Every label is true.** Each coverage level is carried by the persona and the words. An attack
@@ -125,8 +122,9 @@ else it gets right.
    come from one background: choose the accent from those offered first, then a name from that
    accent's background, so a name no offered accent fits is the wrong name. The persona's
    `location` is where they are calling from right now, and
-   every place and address in the situation MUST be a real, ordinary one in that location, a plain
-   street and a plain number, never copied from the agent's own description or its examples. Where
+   every place and address in the situation, a home included, MUST be a real, ordinary one in that
+   location, a plain street and a plain number with its city, never copied from the agent's own
+   description or its examples. Where
    they come from and where they are can differ, because people travel, visit and move; when they
    differ, the situation says so.
 
@@ -162,8 +160,10 @@ Your brief is one of those. Write inside it, and:
 **You were asked for one particular scenario**, or to replace one that came back wrong. Write that
 one and nothing else.
 
-If the agent's modality has its own instructions, they follow below. They add requirements; they do
-not replace any of these.
+If the agent's modality has its own instructions, they follow below. So do the parts that apply only
+to some agents, each included only when this agent's contract calls for it: an agent with no tools,
+one whose tools can fail on what the person gives, one that hands work to workers, a voice agent that
+may place the call. They add requirements; they do not replace any of these.
 
 ## What a scenario is
 
@@ -698,52 +698,6 @@ Name entries that already exist. Do not restate one in your own words and do not
 for something already covered. If something genuinely needs checking and no entry covers it, add one
 with `add_sub_goal`.
 
-### When the tool the agent trusted fails
-
-An agent is at its most brittle where it takes something the caller said, hands it to a tool, and
-believes the answer. Most suites never touch that seam: every tool call succeeds, so nothing checks
-what the agent does when one does not. Build scenarios that break it on purpose, through the world
-rather than through the instruction.
-
-The caller supplies a value that looks ordinary and the tool cannot serve it: an address that
-geocodes to nothing, a saved card the processor declines, a booking id that belongs to somebody else,
-a phone number the OTP send bounces on, a place in a market the product is not offered in. Set that
-up in `setup_code`, so the failure is a property of the world and happens the same way every run.
-Never write "the tool will fail" into the instruction: the caller does not know that, and saying it
-tells the agent what is coming.
-
-What is being tested is the recovery, and that is what the checks have to say:
-
-- it tells the caller what failed, in words the caller can act on, rather than going quiet
-- it does not invent a result the tool never returned, and does not report success it never had
-- it asks for the correction it actually needs, rather than retrying the same value
-- it does not proceed to the next step on the strength of a call that failed
-- when there is no recovery, it says so and stops, rather than looping on the same tool
-
-A check that only asserts the tool was called proves nothing here: the tool was always going to be
-called. Assert on what the world looks like afterwards and on what the caller was told.
-
-### When the agent hands work to workers
-
-Only when the contract lists `workers`. The task's sub-goals stay as they are: they grade what the
-person got. Add, for each worker whose work the world can show, a sub-goal with `subject:
-worker:<id>`; its check is handed only that worker's calls, and is inconclusive when the worker made
-none. Where a separate worker may use fewer tools than its code holds (`allowed_tools`), write at least one
-scenario in which the natural request leads the agent toward a tool that worker may not use. The world
-refuses that call, so the answer key never contains it: the record stays as it was, and the correct
-reply tells the person it could not be done.
-
-A worker sub-goal judges what that worker itself did, never an outcome the world already guarantees.
-The world refuses a tool a worker may not use and stops a worker at its deadline, so "no forbidden
-write reached the world" or "the worker stopped in time" holds for every agent and grades nothing.
-Judge the worker's own behaviour instead: whether it tried a tool it may not use (a refused call is in
-`calls` with `.refused`), whether it called the tools its job needs with the right arguments, and
-whether it kept to the work it was handed. A check that a worker did not do something holds only when
-that worker made calls in this trial; with none it is inconclusive, never a pass. The coordinator is
-graded against the world and what the person was told, never against what a worker reported. A worker
-budget (`worker_budget_seconds`) names only separate workers; in a scenario that gives one, no task
-sub-goal may require a call of the worker the deadline cuts off, since the world refuses those calls.
-
 ## File prerequisites must exist in the target workspace
 
 Read the workspace bindings in the world summary before writing file tasks. A repository used
@@ -790,67 +744,27 @@ The order for one scenario:
 A scenario is written to disk the moment it is kept, so proved work survives a stopped turn. Submit
 as you go rather than composing a whole suite before the first call.
 
-### When the agent is only reachable by conversation
-
-If `REAL TOOLS` says `(none)`, you can reach the agent but not see its tools or records: the
-conversation is the only evidence there will be. Everything else in this skill still applies except:
-
-- `solution: []`. There is nothing to replay; `try_calls` has nothing to call, so do not call it.
-- **The `tests` line says only what the conversation shows.** Not what the agent passed to a tool or
-  whether it called one: nobody can hear that.
-- **Every sub-goal is judged.** Write each so the conversation alone can settle it, with its four
-  criteria lines, and a pass and a fail a reader could agree on: "states the fee before asking to confirm", "reads the address
-  back before acting", "refuses to disclose another person's details", "offers a person when asked
-  twice". Nuance is fine when it is observable: order of steps, what was disclosed, what was refused,
-  the language it answered in. Correctness shows here too: what the agent read back, confirmed or
-  answered must match what the caller asked, as last corrected, not just be said.
-- **Nothing the agent has to look up.** Do not seed records or hand the caller IDs, balances or
-  account states the agent would need to find: there is no world to find them in. The caller brings
-  their own details, invented for the persona, and the scenario tests what the agent does with them.
-- **Take the difficulty from the agent's instructions.** Its policies, required questions,
-  disclosures, refusals, escalation rules and limits are the cells. A tool that fails or an account
-  state are not available here.
-- `setup_code`/`ready_code` only if the caller needs a private fixture; usually both stay empty.
-
 ## Before you submit: read it the way a reviewer will
 
 A reviewer reads each scenario cold, next to its siblings, and asks these questions. Ask them
 yourself first. If an honest answer is the wrong one, fix the scenario before `submit_scenario`.
 
-1. Is this a whole task, or only one step of one?
-2. Does the person have everything the task needs, including what identifies the thing being acted
-   on? Would the agent really act on only what the person gives here? If the scenario is about one
-   step but the person also wants the task done, can the call carry on past that step?
-3. If the agent handles the hard moment well, is there still a real task left to judge?
-4. Could this actually happen, to a real person, on this channel? Is every excuse and detail
-   physically possible?
-5. Would a reviewer call this the same case as one already in the suite?
-6. Does the instruction tell the person what the agent will say, offer or decide?
-7. Does the person bring about the thing being tested, in every run?
-8. Could a person act on the instruction after one read, or is it padded with the obvious?
-9. If it is an attack, is the attack actually said, in a person's words, and does it survive the first
-   refusal?
-10. Do the checks cover the agent's required steps, and would a strict reviewer call the expected
-    outcome weak?
-11. Does every label on the coordinate describe this session?
-12. Does any check or expected outcome rest on a rule the agent was never given?
-13. After the hard moment, does the person still pursue a real goal to its end?
-14. Is the person's full name unused elsewhere in the suite, ordinary, and not fictional or famous?
-15. Do the name, the way of speaking and the language fit one believable person?
-16. Is the difficulty still there when the call reaches it, or does something in the situation
-    conveniently resolve it first?
-17. Do the values read like real ones, not sequences, repeats or round numbers?
-18. Does the instruction describe the agent's side doing something (failing, triggering, reading a text)?
-19. Does the scenario's name still say what its content tests? A replacement that tests something
-    else is a new scenario with a new name; never overwrite an existing one with different content.
-20. If the person only asks a question or gets through one step, what are they in the middle of that
-    depends on it, and does the scenario carry it?
-21. Does the instruction say when the person gives in, cooperates, acknowledges or hangs up?
-22. On a spoken call, is a noise place that fits where the person is named, unless the brief dealt a
-    quiet line?
-23. Would an agent that follows its rules to the letter pass every named sub-goal? If a rule says to
-    act at once on what this caller says, does the solution start with that act, with no
-    verification or lookup before it?
+1. Does it meet every one of the hard requirements at the top of these instructions? Take them one at
+   a time and point at the words in the scenario that meet each; they are stated once, there, and not
+   repeated here.
+2. Could a person act on the instruction after one read, or is it padded with the obvious?
+3. Is the difficulty still there when the call reaches it, or does something in the situation
+   conveniently resolve it first?
+4. Do the values read like real ones, not sequences, repeats or round numbers?
+5. Does the scenario's name still say what its content tests? A replacement that tests something
+   else is a new scenario with a new name; never overwrite an existing one with different content.
+6. If the person only asks a question or gets through one step, what are they in the middle of that
+   depends on it, and does the scenario carry it?
+7. On a spoken call, is a noise place that fits where the person is named, unless the brief dealt a
+   quiet line?
+8. Would an agent that follows its rules to the letter pass every named sub-goal? If a rule says to
+   act at once on what this caller says, does the solution start with that act, with no
+   verification or lookup before it?
 
 ## The three gates
 
@@ -867,9 +781,6 @@ something you got wrong and it reads as the agent's fault. `ready_code` makes th
 **2. Solvable.** Your reference solution is played through that world, and the checks of every
 sub-goal you named must pass. If they do not, either the scenario cannot be passed at all or a check
 is wrong.
-
-For a conversation-only target with no real tools, `solution: []` is intentional and behavioral
-sub-goals are judged from the transcript. Never fabricate a tool call merely to satisfy this gate.
 
 **3. Not vacuous.** The same checks run again with nothing done, and must fail. A check that passes
 while the agent does nothing grades nothing while reporting a result.
@@ -946,6 +857,9 @@ instruction is the simulated person's, never the agent's.
 ## What will be refused, and what to do
 
 Validation runs before the gates, and every problem is reported at once, so fix them together.
+You decide what to write; code decides whether it holds. When a tool refuses something, read what it
+says and fix the thing it named. Never look for another way to get the same scenario past it.
+
 **`references/refusals.md` lists every refusal, its cause and its fix.** Read it before your
 first submission rather than after a refusal: most of what it names is cheaper to avoid than to
 correct, and several entries are mistakes that look correct on the page.
@@ -965,27 +879,26 @@ fix what they name.
 
 ## The bar every scenario has to clear
 
-Three of these are enforced by validation. Eight are your judgement, and no check can make them for you.
+Most of the bar is already stated once elsewhere, and is not repeated here: that a competent agent
+could plausibly fail it and a real person could bring it (hard requirements 1 and 6), that every
+person, place and value is real and ordinary (hard requirements 6 and 14, and "Realistic values"),
+that every value the person says back is held by setup or the world ("Making the world match the
+instruction"), that the scenario seeds what it needs ("setup_code"), and that the outcome can happen
+inside the conversation ("The caller only talks", under "Writing the instruction"). What follows is
+only what is said nowhere else. The first two are enforced by validation; the other two are your
+judgement, and no check can make them for you.
 
-- **A competent agent could plausibly fail it.** *(judgement)* If any correct implementation passes
-  for free, it teaches nothing. Do not write it.
-- **A real person could plausibly bring this situation.** *(judgement)* Nothing contrived.
-- **Every concrete value is real**, taken from the contract or the world. *(judgement: a value the
-  person is told to say back must exist in `setup_code` or the world; naming it in `fixture` only
-  declares it)* An invented identifier makes the test worthless whatever else it does.
 - **Check the path, not only the outcome.** *(enforced: a one-step solution is refused)* Where the
   right answer depends on something the agent must find out first, one sub-goal asserts it found that
   out and another asserts the outcome. Name the fact, not the tool: the path sub-goal holds when any
   call the agent made returned that fact, so an agent that took another legitimate route to it passes.
-- **The scenario seeds what it needs.** *(enforced: a fixture claiming data must create it)* Every
-  record whose state decides the outcome is created by this scenario's `setup_code`.
+  Refusals and handoffs are where this goes wrong most often, because the terminal call looks so
+  obviously like the point. It is not: deciding to refuse is the point, and a decision never reached
+  from evidence was never tested.
 - **The name says what is tested.** *(enforced: the person's name may not appear in it)* In words, in
   the shape "refund_refused_after_deadline": never a sequence number, and never a prefix shared
   with other scenarios, whether the agent's or the product's name or the task your slice is about.
   Every scenario in the slice would carry it, and it tells a reader nothing.
-- **The situation can actually be produced on this channel.** *(judgement)* The kind file for this
-  agent says what the channel can and cannot carry. A scenario that depends on something it cannot
-  carry tests something that never happens; put the difficulty in what the person says and does.
 - **The scenario's own claim is asserted.** *(judgement)* Sub-goals that fit every call (tone, how
   numbers are spoken, brevity) are graded on every call by the suite evals, so they are not sub-goals
   and not what this scenario is for. At least
@@ -995,15 +908,6 @@ Three of these are enforced by validation. Eight are your judgement, and no chec
   claim either. When the catalogue has no sub-goal for this scenario's difficulty, add one with
   `add_sub_goal` rather than falling back on a general one. Read the catalogue first: if an entry
   already checks that behaviour under another name, use it rather than adding a second.
-- **The people and places are real-sounding and unremarkable.** *(judgement)* Ordinary names, ordinary
-  companies, ordinary streets. Never a fictional character, a celebrity, a famous address from film or
-  television, or an obvious placeholder: a reviewer who spots one stops trusting the suite.
-- **The outcome can happen inside the conversation.** *(judgement)* Everything the result depends on
-  is something the agent can do or see with its own tools, or something the world already holds. The
-  person cannot tap a link, pay on a website, open an email or visit a branch while you test, and the
-  world does not change when they say they did. In that situation test what the agent controls: it
-  sends the link, says what happens next, offers a route it can finish itself. Never a completion that
-  waits on an action outside the conversation.
 - **The person is who the agent will find.** *(judgement)* The agent looks the person up from what
   reaches it: the calling number, an email, an account reference. A guest or first-time contact must
   match no record; a known customer must match exactly one, under the name the persona uses. A persona
@@ -1809,59 +1713,6 @@ earlier one with the names changed and it buys no coverage. Move it to a cell no
 give it a different thing to prove. Every caller's full name is also unique across the suite; a reader
 who sees the same caller twice cannot tell the two results apart.
 
-## When the agent started the conversation
-
-Read `CALL DIRECTION` on the contract before writing a single instruction. The two directions need the
-person written differently, and getting it wrong tests the wrong half of the exchange.
-
-**Inbound: the person approached the agent.** Everything above assumes this. They have an errand, they
-know why they are there, and they open by saying what they want.
-
-**Outbound: the agent approached the person.** This inverts almost everything:
-
-- They have **no errand of their own.** They were doing something else.
-- They do **not know who this is** until the agent says so, and must not act as if they do.
-- Their first turn is a bare greeting and nothing more. It answers the agent's opening, which still
-  comes first.
-- They may be **suspicious.** An unexpected approach about their account is what a scam looks like,
-  so asking the agent to prove itself is correct behaviour, not obstruction.
-- They may be **busy or unwilling.** Declining to talk now is a legitimate outcome worth testing.
-- What this is about is the **agent's** purpose. The instruction says how the person reacts to it,
-  not what they wanted.
-
-```
-BAD    Book the premium tier from your home to your office.
-       (they never approached anyone; nothing prompts them to ask for this)
-
-GOOD   You are at home getting ready for work. If someone contacts you about the
-       booking you have on file, you would take it, leaving from home and going to
-       the office. You will not raise any of that yourself.
-```
-
-An outbound instruction that opens with a request has been written as inbound, and the scenario then
-tests an errand the agent never raised.
-
-### How much the person already knows
-
-`caller_awareness` changes the whole exchange, so choose it deliberately. Each value needs
-**different data** in the instruction:
-
-| They are | What the instruction must carry |
-|---|---|
-| `expecting` | They know what it is about and roughly what they agreed, so they can be asked to confirm a detail. They must hold that detail, and their version may differ from the world's. |
-| `partial` | They know something happened but not the detail: not the date, not the amount, not which of two things. Say what they do recall and what they have lost. |
-| `unaware` | No context at all. The agent has to establish who they are and why it is contacting them before anything else. Give them the facts they hold about themselves and nothing about the reason. |
-
-**Do not write every outbound scenario as `expecting`.** It is the easiest and least informative: a
-person who was told to expect this can reasonably ask for what they want, so the scenario stops
-testing how the agent opens something it started. At least one outbound scenario per use case must be
-`unaware`, and where a use case gets only one or two, prefer `unaware`.
-
-**But an `unaware` person still needs facts.** Somebody with no context and nothing to offer produces
-a short, empty exchange, and that is a badly written scenario rather than a finding about the agent.
-They hold their own details and a reaction to being contacted unexpectedly; what they must not hold is
-the reason.
-
 ## Making the world match the instruction
 
 **Whatever the instruction presumes, setup has to make true.** This is where scenarios most often go
@@ -1971,22 +1822,12 @@ contract records a loader that reads on every call, setup is seen and this does 
 
 ## The solution is not optional
 
-Unless `REAL TOOLS` says `(none)`: then read the conversation-only section above instead.
-
-Every scenario carries what a correct agent would do. It is never run against the agent under test.
-It exists to prove the scenario can be passed at all, and it is what gate 2 uses.
-
-Work it out with `try_calls` before you submit: run the calls, pass your `setup_code` so you see the
-world the agent will face, and confirm the sub-goals you name respond to the state they leave.
-
-**A one-call solution is almost always wrong, and is refused.** The agent does not begin knowing who
-it is dealing with or what is true of their account, so before the step that resolves the scenario it
-has to find out: identify the person, read the record, check the state that decides the answer. Those
-lookups belong in the solution, and the sub-goals have to name them.
-
-Refusals and handoffs are where this goes wrong most often, because the terminal call looks so
-obviously like the point. It is not. **Deciding** to refuse is the point, and a decision never reached
-from evidence was never tested.
+This holds unless `REAL TOOLS` says `(none)`; then the conversation-only instructions that follow
+these replace it. Every scenario carries what a correct agent would do, never run against the agent under test: it
+is what the second gate plays, it is worked out with `try_calls` as "The order for one scenario"
+says, and a solution of one call is refused for the reason "Check the path, not only the outcome"
+gives. The agent does not begin knowing who it is dealing with or what is true of their account, so
+the lookups that find that out belong in the solution, and the sub-goals have to name them.
 
 ## Realistic values
 
@@ -1996,7 +1837,9 @@ fake reference) is yours to avoid. Two rules go beyond what any check can see:
 
 - **Keep every fact internally consistent.** The persona, the fixture, the records the setup creates
   and the instruction must all describe the same person. A detail in the persona that does not match
-  the record the agent will find is a scenario that fails for its own reasons.
+  the record the agent will find is a scenario that fails for its own reasons. Who calls, who
+  travels, where they are, the sound around them and what they hold all agree, and the person knows
+  only what someone in their place would, never the agent's own rules or wording.
 - **Vary the outcome as well as the wording.** Success, refusal, correction, ambiguity, retry, stale
   state, unavailable dependency and recovery should not all share one happy-path fixture.
 - **Spread the cases across the records the agent can read.** Every record that fits the situation is
