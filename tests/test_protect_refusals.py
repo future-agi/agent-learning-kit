@@ -50,7 +50,7 @@ def server():
 
 @pytest.fixture(autouse=True)
 def _no_retry_sleep(monkeypatch):
-    monkeypatch.setattr("fi.api.auth.time.sleep", lambda *_: None)
+    monkeypatch.setattr("fi.alk._vendor.api.auth.time.sleep", lambda *_: None)
 
 
 @pytest.fixture(autouse=True)

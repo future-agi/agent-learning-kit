@@ -10,10 +10,14 @@ HTTP goes to an in-process server; nothing leaves the machine.
 
 from __future__ import annotations
 
+import importlib
 import json
+import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import metadata
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -121,7 +125,7 @@ def server():
 
 @pytest.fixture(autouse=True)
 def _no_retry_sleep(monkeypatch):
-    monkeypatch.setattr("fi.api.auth.time.sleep", lambda *_: None)
+    monkeypatch.setattr("fi.alk._vendor.api.auth.time.sleep", lambda *_: None)
 
 
 @pytest.fixture(autouse=True)
@@ -893,3 +897,98 @@ def test_a_malformed_completed_row_does_not_turn_a_refusal_into_an_error(server,
     assert not result.passed
     assert result.action == ScannerAction.BLOCK
     assert _cat(result, "toxicity") == REFUSED
+
+
+# Shared SDK files after an agent-learning-kit upgrade
+
+
+@pytest.fixture
+def upgrade_check(monkeypatch, caplog):
+    from fi.alk import _upgrade_check
+
+    monkeypatch.setattr(_upgrade_check, "_checked", False)
+    caplog.set_level(logging.WARNING, logger="fi.alk")
+    return _upgrade_check.warn_if_shared_fi_files_missing
+
+
+@pytest.mark.parametrize("present", [False, True], ids=["missing", "present"])
+def test_upgrade_check_recorded_sdk_file(upgrade_check, monkeypatch, caplog, tmp_path, present):
+    auth = metadata.PackagePath("fi/api/auth.py")
+    if present:
+        target = tmp_path / auth
+        target.parent.mkdir(parents=True)
+        target.touch()
+    dist = SimpleNamespace(
+        files=[metadata.PackagePath("fi/__init__.py"), auth],
+        locate_file=Mock(side_effect=tmp_path.joinpath),
+    )
+    lookup = Mock(return_value=dist)
+    monkeypatch.setattr(metadata, "distribution", lookup)
+
+    upgrade_check()
+
+    if present:
+        assert not caplog.records
+    else:
+        (record,) = caplog.records
+        assert (record.name, record.levelno) == ("fi.alk", logging.WARNING)
+        assert "futureagi SDK's shared fi.api files are missing" in record.getMessage()
+        assert "upgraded from 0.3.x" in record.getMessage()
+        assert "pip install --force-reinstall --no-deps futureagi" in record.getMessage()
+    caplog.clear()
+    upgrade_check()
+    assert not caplog.records
+    lookup.assert_called_once_with("futureagi")
+    dist.locate_file.assert_called_once_with(auth)
+
+
+@pytest.mark.parametrize("files", [None, [metadata.PackagePath("other/fi/api/auth.py")]])
+def test_upgrade_check_file_not_recorded(upgrade_check, monkeypatch, caplog, files):
+    dist = SimpleNamespace(files=files, locate_file=Mock())
+    lookup = Mock(return_value=dist)
+    monkeypatch.setattr(metadata, "distribution", lookup)
+
+    upgrade_check()
+
+    lookup.assert_called_once_with("futureagi")
+    dist.locate_file.assert_not_called()
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("error", [metadata.PackageNotFoundError, RuntimeError])
+def test_upgrade_check_lookup_failure(upgrade_check, monkeypatch, caplog, error):
+    lookup = Mock(side_effect=error)
+    monkeypatch.setattr(metadata, "distribution", lookup)
+
+    upgrade_check()
+    upgrade_check()
+
+    lookup.assert_called_once_with("futureagi")
+    assert not caplog.records
+
+
+def test_alk_import_survives_unreadable_sdk_files(upgrade_check, monkeypatch, caplog):
+    import fi.alk
+
+    reads = []
+
+    class BrokenDistribution:
+        @property
+        def files(self):
+            reads.append("files")
+            raise RuntimeError("unreadable RECORD")
+
+    original = metadata.distribution
+
+    def lookup(name):
+        if name == "futureagi":
+            return BrokenDistribution()
+        return original(name)
+
+    monkeypatch.setattr(metadata, "distribution", lookup)
+    importlib.reload(fi.alk)
+    assert reads == ["files"]
+
+    upgrade_check()
+    assert reads == ["files"]
+    assert not caplog.records

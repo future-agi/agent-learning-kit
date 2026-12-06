@@ -57,7 +57,7 @@ from fi.evals.guardrails.types import (
     GuardrailsResponse,
 )
 
-# Optional imports that depend on fi.api (backends, etc.)
+# Optional imports that depend on the cloud client and its backends.
 _full_api_available = False
 try:
     from fi.evals.guardrails.base import Guardrails

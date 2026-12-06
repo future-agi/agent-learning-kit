@@ -1,7 +1,7 @@
 import inspect
 import warnings
 
-# Suppress Pydantic field-shadowing warnings from our models and the installed fi.api package
+# Suppress Pydantic field-shadowing warnings from our models and the vendored HTTP client.
 warnings.filterwarnings("ignore", message='Field name "json" in .* shadows an attribute in parent')
 warnings.filterwarnings("ignore", message='Field name "schema" in .* shadows an attribute in parent')
 

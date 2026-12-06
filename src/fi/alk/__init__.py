@@ -5,7 +5,10 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 from typing import Any
 
+from . import _upgrade_check
 from .config import AgentLearningConfig, configure, current_config, get_api_key
+
+_upgrade_check.warn_if_shared_fi_files_missing()
 
 try:
     __version__ = _package_version("agent-learning-kit")

@@ -15,8 +15,8 @@ from typing import Any, Dict, List, Literal, Optional
 
 from requests import Response
 
-from fi.api.auth import APIKeyAuth, ResponseHandler
-from fi.api.types import HttpMethod, RequestConfig
+from fi.alk._vendor.api.auth import APIKeyAuth, ResponseHandler
+from fi.alk._vendor.api.types import HttpMethod, RequestConfig
 from fi.evals.execution import Execution
 from fi.evals.manager_types import (
     BulkDeleteResponse,
@@ -46,8 +46,8 @@ from fi.evals.manager_types import (
     VersionRestoreResponse,
     VersionSetDefaultResponse,
 )
-from fi.utils.errors import InvalidAuthError
-from fi.utils.routes import Routes
+from fi.alk._vendor.utils.errors import InvalidAuthError
+from fi.alk._vendor.utils.routes import Routes
 
 
 logger = logging.getLogger(__name__)

@@ -166,8 +166,10 @@ Repository = "https://github.com/future-agi/agent-learning-kit"
 Issues = "https://github.com/future-agi/agent-learning-kit/issues"
 Changelog = "https://github.com/future-agi/agent-learning-kit/blob/main/CHANGELOG.md"
 
+# Select the namespace directory by path; fi needs no package initializer.
 [tool.hatch.build.targets.wheel]
 packages = ["src/fi"]
+exclude = ["/src/fi/__init__.py", "/src/fi/api", "/src/fi/utils"]
 
 [tool.hatch.build.targets.sdist]
 only-include = [
@@ -185,6 +187,9 @@ only-include = [
   "ROADMAP.md",
 ]
 exclude = [
+  "/src/fi/__init__.py",
+  "/src/fi/api",
+  "/src/fi/utils",
   "examples/artifacts",
   "**/__pycache__",
   "**/*.pyc",

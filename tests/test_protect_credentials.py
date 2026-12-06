@@ -14,7 +14,7 @@ import pytest
 
 from fi.evals.evaluator import Evaluator
 from fi.evals.protect import Protect
-from fi.utils.errors import InvalidAuthError
+from fi.alk._vendor.utils.errors import InvalidAuthError
 
 _ENV = ("FI_API_KEY", "FI_SECRET_KEY", "FI_BASE_URL")
 

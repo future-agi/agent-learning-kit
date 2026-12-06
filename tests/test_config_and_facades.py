@@ -30074,7 +30074,6 @@ def test_distribution_member_findings_flags_leaks_and_missing(tmp_path):
         "CODE_OF_CONDUCT.md",
         "ROADMAP.md",
         "src/fi/alk/__init__.py",
-        "src/fi/__init__.py",
         "tests/test_x.py",
         "examples/run.json",
         # NOTE: no docs/ member -> must be reported missing
@@ -30089,7 +30088,6 @@ def test_distribution_member_findings_flags_leaks_and_missing(tmp_path):
     wheel_path = tmp_path / "hygiene_fixture-0.0.1-py3-none-any.whl"
     with zipfile.ZipFile(wheel_path, "w") as archive:
         archive.writestr("fi/alk/__init__.py", "")
-        archive.writestr("fi/__init__.py", "")
         archive.writestr("hygiene_fixture-0.0.1.dist-info/METADATA", "")
         archive.writestr("typescript/leak.ts", "")  # must be flagged
 
@@ -30133,7 +30131,6 @@ def test_release_package_distribution_hygiene_status_detects_fixture_leak(tmp_pa
         "CODE_OF_CONDUCT.md",
         "ROADMAP.md",
         "src/fi/alk/__init__.py",
-        "src/fi/__init__.py",
         "tests/test_x.py",
         "examples/run.json",
         "docs/index.md",
