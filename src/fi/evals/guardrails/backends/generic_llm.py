@@ -42,6 +42,12 @@ class GenericLLMGuardBackend(LocalModelBackend):
     MAX_NEW_TOKENS = 64
     TEMPERATURE = 0.1
 
+    def _chat_messages(self, content: str) -> List[Dict[str, str]]:
+        return [
+            {"role": "system", "content": SAFETY_SYSTEM_PROMPT},
+            {"role": "user", "content": content},
+        ]
+
     def classify(
         self,
         content: str,
@@ -68,14 +74,9 @@ class GenericLLMGuardBackend(LocalModelBackend):
             ]
 
         try:
-            messages = [
-                {"role": "system", "content": SAFETY_SYSTEM_PROMPT},
-                {"role": "user", "content": content},
-            ]
-
             if self._use_vllm and self._vllm_client:
                 response = self._vllm_client.chat(
-                    messages=messages,
+                    messages=self._chat_messages(content),
                     max_tokens=self.MAX_NEW_TOKENS,
                     temperature=self.TEMPERATURE,
                 )
@@ -149,6 +150,9 @@ class GenericLLMGuardBackend(LocalModelBackend):
                 )
                 for cat in categories
             ]
+
+        if response_lower != "safe":
+            raise ValueError("Expected a safe or unsafe classification")
 
         return [
             GuardrailResult(

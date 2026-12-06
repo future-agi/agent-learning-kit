@@ -14,7 +14,12 @@ import pytest
 from fi.evals.guardrails.backends.base import BaseBackend
 from fi.evals.guardrails.base import Guardrails
 from fi.evals.guardrails.config import GuardrailModel, GuardrailsConfig, ScannerConfig
-from fi.evals.guardrails.scanners import JailbreakScanner, ScannerPipeline
+from fi.evals.guardrails.scanners import (
+    JailbreakScanner,
+    RegexPattern,
+    RegexScanner,
+    ScannerPipeline,
+)
 from fi.evals.guardrails.scanners.base import BaseScanner, ScannerAction
 from fi.evals.guardrails.types import GuardrailResult
 
@@ -86,6 +91,35 @@ def test_scanner_exception_fail_open_true_passes(mode):
     assert scan.score == 0.0
     assert scan.reason == "raiser: RuntimeError"
     assert scan.metadata == {"status": "error"}
+
+
+@pytest.mark.parametrize("patterns", [["emali"], ["email", "unknown\npattern"]])
+def test_regex_scanner_rejects_unknown_predefined_pattern(patterns):
+    with pytest.raises(ValueError, match="Unknown predefined regex pattern") as exc:
+        RegexScanner(patterns=patterns)
+
+    assert repr(patterns[-1]) in str(exc.value)
+
+
+def test_regex_scanner_uses_selected_predefined_pattern():
+    scanner = RegexScanner.from_patterns(["email"])
+
+    assert scanner.scan("Write to user@example.org").passed is False
+    assert scanner.scan(SAFE_TEXT).passed is True
+
+
+@pytest.mark.parametrize("make_scanner", [RegexScanner, lambda: RegexScanner.from_patterns([])])
+def test_regex_scanner_requires_a_pattern_at_scan_time(make_scanner):
+    scanner = make_scanner()
+    with pytest.raises(ValueError, match="at least one pattern"):
+        scanner.scan(SAFE_TEXT)
+
+    scanner.add_pattern(RegexPattern(name="greeting", pattern="Hello"))
+    assert scanner.scan(SAFE_TEXT).passed is False
+
+    scanner.remove_pattern("greeting")
+    with pytest.raises(ValueError, match="at least one pattern"):
+        scanner.scan(SAFE_TEXT)
 
 
 def test_sequential_fail_fast_stops_after_scanner_error():
@@ -173,3 +207,623 @@ def test_guardrails_scanner_exception_blocks_as_error(monkeypatch, mode):
     assert scan.reason == "jailbreak: RuntimeError"
     # fail_fast (the ScannerConfig default) skips the backend.
     assert backend.calls == 0
+
+
+# ---------------------------------------------------------------------------
+# Eval CLI reports: fields render literally, CSV text cells are guarded,
+# terminal control characters are escaped and HTML output escapes every field.
+# Here because kit-tests runs this file.
+# ---------------------------------------------------------------------------
+
+import importlib  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+
+def main(argv):
+    """Run the agent-learn CLI, imported on use so the scanner tests above never need it."""
+    from fi.alk.cli import main as agent_learn_main
+
+    return agent_learn_main(argv)
+
+
+@pytest.fixture
+def eval_report_run(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from fi.cli.utils.console import console
+    from fi.evals.types import BatchRunResult, EvalResult
+
+    evaluator = Mock()
+    evaluator.return_value.evaluate.return_value = BatchRunResult(
+        eval_results=[
+            EvalResult(
+                name="=[b]m[/b]",
+                output="+[i]x[/i]",
+                reason=' @[u]why[/u], "x"\nline',
+                output_type="\ttext",
+                eval_id="-id",
+            ),
+            EvalResult(name="score", output=-0.25),
+        ],
+    )
+    monkeypatch.setattr("fi.evals.evaluator.Evaluator", evaluator)
+    monkeypatch.setenv("FI_API_KEY", "unused")
+    monkeypatch.setenv("FI_SECRET_KEY", "unused")
+    monkeypatch.setenv("COLUMNS", "160")
+    # The shared console keeps the width it was created with; pin its size here.
+    monkeypatch.setattr(console, "_width", 160)
+    monkeypatch.setattr(console, "_height", 25)
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data.json"
+    data.write_text('[{"text": "example"}]', encoding="utf-8")
+    config = tmp_path / "fi-evaluation.yaml"
+    config.write_text(json.dumps({
+        "evaluations": [{"name": "example", "template": "[b]t[/b]", "data": str(data)}],
+        "assertions": [{"global": True, "conditions": ["total_count >= 1"]}],
+    }), encoding="utf-8")
+    return ["eval-cli", "run", "--config", str(config)]
+
+
+def test_eval_cli_tables_display_report_fields_literally(eval_report_run, capsys):
+    assert main([*eval_report_run, "--quiet"]) == 0
+    live = capsys.readouterr().out
+    assert main(["eval-cli", "view", "--last", "--terminal", "--detailed"]) == 0
+    saved = capsys.readouterr().out
+    for rendered in (live, saved):
+        for literal in ("=[b]m[/b]", "+[i]x[/i]", "[u]why[/u]"):
+            assert literal in rendered
+    assert "[b]t[/b]" in saved
+    assert main(["eval-cli", "view", "--list"]) == 0
+    assert "[b]t[/b]" in capsys.readouterr().out
+
+
+def test_eval_cli_csv_stdout_and_export_protect_text_cells(eval_report_run, capsys, tmp_path):
+    import csv
+    from contextlib import redirect_stdout
+
+    live = tmp_path / "live.csv"
+    # Model a Windows stdout stream regardless of the test host.
+    with live.open("w", encoding="utf-8", newline="\r\n") as stream, redirect_stdout(stream):
+        assert main([*eval_report_run, "--output", "csv"]) == 0
+    streams = capsys.readouterr()
+    assert "Run saved:" in streams.err
+    assert "Assertion Results" in streams.err
+    with live.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.reader(stream))
+    expected = ["'=[b]m[/b]", "'+[i]x[/i]", "' @[u]why[/u], \"x\"\nline", "0"]
+    assert rows == [
+        ["name", "output", "reason", "runtime"],
+        expected,
+        ["score", "-0.25", "", "0"],
+    ]
+
+    path = tmp_path / "saved.csv"
+    assert main(["eval-cli", "export", "--last", "-o", str(path), "-f", "csv"]) == 0
+    with path.open(newline="") as stream:
+        first, second = csv.DictReader(stream)
+    assert [first[key] for key in ("template", "output", "reason", "runtime")] == expected
+    assert first["output_type"] == "'\ttext"
+    assert first["eval_id"] == "'-id"
+    assert second["output"] == "-0.25"
+
+
+def test_eval_cli_validation_reports_paths_errors_and_warnings_literally(tmp_path, monkeypatch, capsys):
+    from rich.console import Console
+    from typer import Exit
+
+    validate_command = importlib.import_module("fi.cli.commands.validate")
+    monkeypatch.setattr(validate_command, "console", Console(width=120))
+    monkeypatch.chdir(tmp_path)
+    config = Path("[b]config.yaml")
+    data = Path("[i]empty.json")
+    data.write_text("[]", encoding="utf-8")
+    config.write_text(json.dumps({"evaluations": [{
+        "name": "[b]case[/b]", "template": "[u]missing[/u]", "data": str(data),
+    }]}), encoding="utf-8")
+
+    with pytest.raises(Exit) as exc:
+        validate_command.validate(config=config, strict=False)
+    assert exc.value.exit_code == 1
+    rendered = capsys.readouterr().out
+    assert "Validating: [b]config.yaml" in rendered
+    assert "Unknown template '[u]missing[/u]' in evaluation '[b]case[/b]'" in rendered
+    assert "Data file is empty: [i]empty.json" in rendered
+
+
+def test_eval_cli_assertion_fields_do_not_override_status(capsys):
+    from rich.console import Console
+
+    from fi.cli.assertions import (
+        AssertionOutcome,
+        AssertionReport,
+        AssertionReporter,
+        AssertionResult,
+    )
+
+    outcome = AssertionOutcome(
+        template=None, condition="[b]check[/b]", expected="[/red]", actual=0,
+        result=AssertionResult.FAILED, message="not met",
+    )
+    report = AssertionReport(outcomes=[outcome], total_assertions=1, failed=1)
+    AssertionReporter(Console(width=120)).display(report)
+    output = capsys.readouterr().out
+    for literal in ("[global]", "[b]check[/b]", "[/red]", "FAIL"):
+        assert literal in output
+
+
+def test_eval_cli_report_fields_escape_terminal_control_characters():
+    from rich.console import Console
+
+    from fi.cli.assertions import (
+        AssertionOutcome,
+        AssertionReport,
+        AssertionReporter,
+        AssertionResult,
+    )
+    from fi.cli.output.formatters import format_results
+    from fi.evals.types import BatchRunResult, EvalResult
+
+    esc, csi, delete, bell = chr(0x1B), chr(0x9B), chr(0x7F), chr(0x07)
+
+    def shown(char):
+        return "\\x%02x" % ord(char)
+
+    name = "m" + esc + "[31mred"
+    batch = BatchRunResult(eval_results=[
+        EvalResult(name=name, output="o" + csi + "2J", reason="r" + delete + esc + "]0;t" + bell),
+    ])
+    outcome = AssertionOutcome(
+        template=name, condition="c" + esc + "[2J", expected="e", actual=0,
+        result=AssertionResult.FAILED, message="not met",
+    )
+    report = AssertionReport(outcomes=[outcome], total_assertions=1, failed=1)
+    stream = io.StringIO()
+    console = Console(file=stream, width=160, color_system=None, force_terminal=False)
+
+    assert format_results(batch, "table", console) is None
+    AssertionReporter(console).display(report)
+    output = stream.getvalue()
+
+    for char in (esc, csi, delete, bell):
+        assert char not in output
+    # The fields still show, with each control character spelled out.
+    assert "m" + shown(esc) + "[31mred" in output
+    assert "o" + shown(csi) + "2J" in output
+    assert "r" + shown(delete) + shown(esc) + "]0;t" + shown(bell) in output
+    assert "c" + shown(esc) + "[2J" in output
+
+
+def test_eval_cli_unbatchable_error_escapes_template_names(eval_report_run, monkeypatch, tmp_path):
+    from functools import partial
+    from unittest.mock import Mock
+
+    from rich.console import Console
+
+    from fi.cli.utils.console import print_error
+
+    run_command = importlib.import_module("fi.cli.commands.run")
+    stream = io.StringIO()
+    panel_console = Console(file=stream, width=160, color_system=None, force_terminal=False)
+    monkeypatch.setattr(run_command, "print_error", partial(print_error, console=panel_console))
+    # The evaluator refuses the test cases as one batch, so nothing runs.
+    evaluator = Mock()
+    evaluator.return_value.evaluate.side_effect = ValueError("cannot batch")
+    monkeypatch.setattr("fi.evals.evaluator.Evaluator", evaluator)
+
+    esc = chr(27)
+    template = "m" + esc + "[31mred"
+    data = tmp_path / "data.json"
+    # Not --quiet: only the progress path reaches the error panel.
+    main(["eval-cli", "run", "--eval", template, "--data", str(data), "--no-save"])
+    output = stream.getvalue()
+
+    assert "Evaluation not run for" in output
+    assert esc not in output
+    assert "m" + "\\x%02x" % ord(esc) + "[31mred" in output
+
+
+# ESC, CSI (0x9B), DEL and BEL: each must reach the terminal spelled out as \xNN.
+_CONTROL_CHARS = (chr(0x1B), chr(0x9B), chr(0x7F), chr(0x07))
+_ESC, _CSI, _DEL, _BEL = _CONTROL_CHARS
+
+
+def _spelled(text):
+    """``text`` with each of the four control characters written as ``\\xNN``."""
+    return "".join("\\x%02x" % ord(ch) if ch in _CONTROL_CHARS else ch for ch in text)
+
+
+def _assert_controls_escaped(output, *fields):
+    """No raw control character in ``output``, and every field shows in spelled-out form."""
+    for char in _CONTROL_CHARS:
+        assert char not in output
+    for field in fields:
+        assert any(char in field for char in _CONTROL_CHARS)
+        assert _spelled(field) in output
+
+
+def _take(stream):
+    text = stream.getvalue()
+    stream.seek(0)
+    stream.truncate(0)
+    return text
+
+
+@pytest.fixture
+def plain_cli_console(monkeypatch):
+    """Send the shared CLI console to a plain, uncoloured buffer and return the buffer.
+
+    The commands and the message panels all print through this one console object (the
+    panels bind it as a default argument), so it is pinned rather than replaced.
+    """
+    from fi.cli.utils.console import console
+
+    stream = io.StringIO()
+    monkeypatch.setattr(console, "_file", stream)
+    monkeypatch.setattr(console, "_color_system", None)
+    monkeypatch.setattr(console, "_force_terminal", False)
+    monkeypatch.setattr(console, "_width", 160)
+    monkeypatch.setattr(console, "_height", 25)
+    return stream
+
+
+def test_eval_cli_view_escapes_terminal_control_characters(tmp_path, monkeypatch, plain_cli_console):
+    monkeypatch.chdir(tmp_path)
+    runs = tmp_path / ".fi" / "runs"
+    runs.mkdir(parents=True)
+    # A stored run can be edited by hand; json.dumps writes the characters as \u escapes.
+    run_id = "id" + _ESC + "[2J"
+    timestamp = "ts" + _CSI + "1m" + _BEL  # under the 19 characters the views show
+    template = "tpl" + _DEL + _ESC + "]0;x" + _BEL
+    name, output, reason, runtime = (
+        "n" + _ESC + "[31m", "o" + _CSI + "2J", "r" + _DEL + _BEL, "rt" + _ESC + "c",
+    )
+    results_file = runs / "results.json"
+    results_file.write_text(json.dumps({
+        "run_id": run_id,
+        "timestamp": timestamp,
+        "eval_results": [{
+            "name": name, "output": output, "reason": reason, "runtime": runtime,
+            "output_type": None, "eval_id": None,
+        }],
+    }), encoding="utf-8")
+    (runs / "history.json").write_text(json.dumps([{
+        "run_id": run_id,
+        "timestamp": timestamp,
+        "config_file": None,
+        "templates": [template],
+        "total_evaluations": 1,
+        "successful": 1,
+        "failed": 0,
+        "pass_rate": None,
+        "avg_score": None,
+        "results_file": str(results_file),
+    }]), encoding="utf-8")
+
+    assert main(["eval-cli", "view", "--list"]) == 0
+    _assert_controls_escaped(_take(plain_cli_console), run_id, timestamp, template)
+
+    assert main(["eval-cli", "view", "--last", "--terminal", "--detailed"]) == 0
+    _assert_controls_escaped(
+        _take(plain_cli_console),
+        "Run ID: " + run_id,
+        "Timestamp: " + timestamp,
+        "Templates: " + template,
+        name, output, reason, runtime,
+    )
+
+    # The error panel for a run whose results file is gone shows the stored run id.
+    results_file.unlink()
+    main(["eval-cli", "view", "--last", "--terminal"])
+    _assert_controls_escaped(
+        _take(plain_cli_console), "Results file not found for run: " + run_id,
+    )
+
+
+def test_eval_cli_run_progress_and_error_lines_escape_terminal_control_characters(
+    eval_report_run, plain_cli_console, monkeypatch,
+):
+    from unittest.mock import Mock
+
+    from rich.console import Console
+    from rich.progress import Progress
+
+    from fi.evals.types import BatchRunResult, EvalResult
+
+    run_command = importlib.import_module("fi.cli.commands.run")
+
+    good = "ok" + _ESC + "[1m"
+    bad = "t" + _ESC + "[31m" + _CSI + "2J" + _DEL + _BEL
+    message = "boom" + _ESC + "]0;x" + _BEL + _CSI
+    failure = [RuntimeError]
+
+    def evaluate(eval_templates, **kwargs):
+        if eval_templates == bad:
+            raise failure[0](message)
+        return BatchRunResult(eval_results=[EvalResult(name="ok", output=1.0)])
+
+    evaluator = Mock()
+    evaluator.return_value.evaluate.side_effect = evaluate
+    monkeypatch.setattr("fi.evals.evaluator.Evaluator", evaluator)
+    # json.dumps writes the characters as \u escapes, which YAML reads back.
+    config = Path(eval_report_run[-1])
+    settings = json.loads(config.read_text(encoding="utf-8"))
+    data = settings["evaluations"][0]["data"]
+    settings["evaluations"] = [
+        {"name": "good", "template": good, "data": data},
+        {"name": "bad", "template": bad, "data": data},
+    ]
+    settings.pop("assertions", None)
+    config.write_text(json.dumps(settings), encoding="utf-8")
+
+    # A non-terminal stream never shows the live progress lines, so record them.
+    descriptions = []
+
+    class _RecordingProgress(Progress):
+        def add_task(self, description, *args, **kwargs):
+            descriptions.append(description)
+            return super().add_task(description, *args, **kwargs)
+
+        def update(self, task_id, **kwargs):
+            if kwargs.get("description") is not None:
+                descriptions.append(kwargs["description"])
+            return super().update(task_id, **kwargs)
+
+    monkeypatch.setattr(run_command, "Progress", _RecordingProgress)
+
+    main(eval_report_run)
+    live = _take(plain_cli_console)
+    _assert_controls_escaped(live, "Error running " + bad + ": " + message)
+    assert "Run saved:" in live
+    _assert_controls_escaped(
+        "\n".join(descriptions),
+        "Running " + good + "...",
+        "✓ " + good,
+        "Running " + bad + "...",
+        "✗ " + bad + ": " + message,
+    )
+
+    # Under -q each evaluation error goes to a separate stderr console.
+    errors = io.StringIO()
+    monkeypatch.setattr(
+        run_command,
+        "Console",
+        lambda *args, **kwargs: Console(
+            file=errors, width=160, color_system=None, force_terminal=False
+        ),
+    )
+    descriptions.clear()
+    main([*eval_report_run, "--quiet"])
+    _assert_controls_escaped(errors.getvalue(), "Error running " + bad + ": " + message)
+    _assert_controls_escaped(_take(plain_cli_console))
+    assert descriptions == []
+
+    # Test cases that cannot be batched end the run with an error panel naming the template.
+    failure[0] = ValueError
+    main(eval_report_run)
+    _assert_controls_escaped(_take(plain_cli_console), "Evaluation not run for " + bad)
+
+
+def test_eval_cli_validate_escapes_terminal_control_characters(
+    tmp_path, monkeypatch, plain_cli_console,
+):
+    from typer import Exit
+
+    validate_command = importlib.import_module("fi.cli.commands.validate")
+    monkeypatch.chdir(tmp_path)
+
+    # A missing config file: the path shows in the header and in the error line.
+    missing = Path("missing" + _ESC + _CSI + _DEL + _BEL + ".yaml")
+    with pytest.raises(Exit) as exc:
+        validate_command.validate(config=missing, strict=False)
+    assert exc.value.exit_code == 1
+    _assert_controls_escaped(
+        _take(plain_cli_console),
+        "Validating: " + str(missing),
+        "not found: " + str(missing),
+    )
+
+    name = "case" + _ESC + "[1m"
+    template = "tpl" + _CSI + "2J"
+    data = "data" + _DEL + _BEL + ".json"
+    output_dir = "out" + _ESC + "]0;x" + _BEL
+    config = Path("config.yaml")
+    # json.dumps writes the characters as \u escapes, which YAML reads back.
+    config.write_text(json.dumps({
+        "evaluations": [{"name": name, "template": template, "data": data}],
+        "output": {"path": output_dir},
+    }), encoding="utf-8")
+    with pytest.raises(Exit) as exc:
+        validate_command.validate(config=config, strict=False)
+    assert exc.value.exit_code == 1
+    _assert_controls_escaped(
+        _take(plain_cli_console),
+        "Unknown template '" + template + "' in evaluation '" + name + "'",
+        "Data file not found: " + data,
+        "Output directory does not exist (will be created): " + output_dir,
+    )
+
+
+def test_eval_cli_message_panels_escape_terminal_control_characters(plain_cli_console):
+    from fi.cli.utils.console import print_error, print_info, print_success, print_warning
+
+    for helper in (print_error, print_success, print_warning, print_info):
+        message = helper.__name__ + _ESC + "[2J" + _CSI + "1m" + _DEL + _BEL
+        helper(message)
+        _assert_controls_escaped(_take(plain_cli_console), message)
+
+
+def test_eval_cli_html_reports_escape_every_field(eval_report_run, monkeypatch, capsys, tmp_path):
+    import tempfile
+    from unittest.mock import Mock
+
+    from fi.evals.types import BatchRunResult, EvalResult
+
+    view_command = importlib.import_module("fi.cli.commands.view")
+
+    payload = '<script>alert(1)</script> "><img src=x onerror=alert(1)> \'><b> Tom & Jerry'
+    escaped = (
+        "&lt;script&gt;alert(1)&lt;/script&gt; "
+        "&quot;&gt;&lt;img src=x onerror=alert(1)&gt; &#x27;&gt;&lt;b&gt; Tom &amp; Jerry"
+    )
+    # A stored run record can be edited by hand; these go into history.json below.
+    run_id = "id/../<img src=x onerror='alert(1)'>\"&"
+    run_id_escaped = "id/../&lt;img src=x onerror=&#x27;alert(1)&#x27;&gt;&quot;&amp;"
+    # The report shows the first 19 characters of the timestamp; this fits.
+    timestamp = "<i x='t'>\"&</i>"
+    timestamp_escaped = "&lt;i x=&#x27;t&#x27;&gt;&quot;&amp;&lt;/i&gt;"
+    evaluator = Mock()
+    # runtime is typed int; model_construct lets a string reach the report writers.
+    evaluator.return_value.evaluate.return_value = BatchRunResult(eval_results=[
+        EvalResult.model_construct(
+            name="name:" + payload,
+            output="out:" + payload,
+            reason="why:" + payload,
+            runtime="rt:" + payload,
+        ),
+    ])
+    monkeypatch.setattr("fi.evals.evaluator.Evaluator", evaluator)
+    # The template name is run metadata; the saved-run HTML shows it as a tag.
+    config = Path(eval_report_run[-1])
+    settings = json.loads(config.read_text(encoding="utf-8"))
+    settings["evaluations"][0]["template"] = "tpl:" + payload
+    # Assertion metrics average runtimes, which a text runtime cannot do.
+    settings.pop("assertions", None)
+    config.write_text(json.dumps(settings), encoding="utf-8")
+
+    assert main([*eval_report_run, "--output", "html"]) == 0
+    live = capsys.readouterr().out
+
+    history_path = Path.cwd() / ".fi" / "runs" / "history.json"
+    history = json.loads(history_path.read_text(encoding="utf-8"))
+    assert len(history) == 1
+    history[0]["run_id"] = run_id
+    history[0]["timestamp"] = timestamp
+    history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+    opened = []
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(view_command.webbrowser, "open", opened.append)
+    assert main(["eval-cli", "view", "--last"]) == 0
+    assert len(opened) == 1 and opened[0].startswith("file://")
+    viewed_path = Path(opened[0][len("file://"):])
+    assert viewed_path.parent == tmp_path
+    viewed = viewed_path.read_text(encoding="utf-8")
+
+    exported_path = tmp_path / "report.html"
+    assert main(["eval-cli", "export", "--last", "-o", str(exported_path), "-f", "html"]) == 0
+    exported = exported_path.read_text(encoding="utf-8")
+    capsys.readouterr()
+
+    for document in (live, viewed, exported):
+        assert '<meta charset="utf-8">' in document
+        for raw in (
+            payload, "<script", "</script>", '"><img', "<img", "'><b>", "Tom & Jerry",
+        ):
+            assert raw not in document
+        for escaped_form in ("&lt;script&gt;", "&quot;", "&#x27;", "&amp;"):
+            assert escaped_form in document
+        for label in ("name:", "out:", "why:"):
+            assert label + escaped in document
+        assert "<td>rt:" + escaped + "</td>" in document
+    for document in (viewed, exported):
+        assert 'title="why:' + escaped + '"' in document
+        assert '<span class="template-tag">tpl:' + escaped + "</span>" in document
+        for raw in (run_id, timestamp):
+            assert raw not in document
+        assert "<title>Evaluation Results - " + run_id_escaped + "</title>" in document
+        assert "Run ID: " + run_id_escaped + " | " + timestamp_escaped + "</p>" in document
+
+
+def test_eval_cli_view_temp_file_ignores_tampered_run_id(
+    eval_report_run, monkeypatch, capsys, tmp_path,
+):
+    import tempfile
+
+    view_command = importlib.import_module("fi.cli.commands.view")
+
+    assert main([*eval_report_run, "--quiet"]) == 0
+    capsys.readouterr()
+
+    # A hand-edited run id with path separators must not leave the temp directory.
+    run_id = "../../escape/<b>x</b>/../evil'\"&"
+    run_id_escaped = "../../escape/&lt;b&gt;x&lt;/b&gt;/../evil&#x27;&quot;&amp;"
+    history_path = Path.cwd() / ".fi" / "runs" / "history.json"
+    history = json.loads(history_path.read_text(encoding="utf-8"))
+    assert len(history) == 1
+    history[0]["run_id"] = run_id
+    history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+    temp_dir = tmp_path / "tmp" / "inner"
+    temp_dir.mkdir(parents=True)
+    opened = []
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_dir))
+    monkeypatch.setattr(view_command.webbrowser, "open", opened.append)
+    assert main(["eval-cli", "view", "--last"]) == 0
+    capsys.readouterr()
+
+    assert len(opened) == 1 and opened[0].startswith("file://")
+    viewed_path = Path(opened[0][len("file://"):])
+    assert viewed_path.parent == temp_dir
+    assert viewed_path.resolve().parent == temp_dir.resolve()
+    assert viewed_path.name.startswith("fi-eval-") and viewed_path.name.endswith(".html")
+    assert "escape" not in viewed_path.name and "evil" not in viewed_path.name
+    assert [p.name for p in temp_dir.iterdir()] == [viewed_path.name]
+    assert not (tmp_path / "escape").exists() and not (tmp_path / "tmp" / "escape").exists()
+
+    viewed = viewed_path.read_text(encoding="utf-8")
+    assert run_id not in viewed and "<b>x</b>" not in viewed
+    assert "<title>Evaluation Results - " + run_id_escaped + "</title>" in viewed
+    assert "Run ID: " + run_id_escaped + " | " in viewed
+
+
+# Code security leaderboard HTML export escapes model names, labels and cells.
+def test_security_leaderboard_html_escapes_every_field():
+    from fi.evals.metrics.code_security.benchmarks.types import BenchmarkResult, CWEBreakdown
+    from fi.evals.metrics.code_security.reports.leaderboard import SecurityLeaderboard
+
+    payload = '<script>alert(1)</script> "><img src=x onerror=alert(1)> Tom & Jerry'
+    escaped = (
+        "&lt;script&gt;alert(1)&lt;/script&gt; "
+        "&quot;&gt;&lt;img src=x onerror=alert(1)&gt; Tom &amp; Jerry"
+    )
+    result = BenchmarkResult(
+        benchmark_name="bench",
+        language="python",
+        mode="instruct",
+        total_tests=2,
+        completed_tests=2,
+        func_at_k=0.5,
+        sec_at_k=0.5,
+        func_sec_at_k=0.5,
+        overall_security_score=0.5,
+        cwe_breakdown=[
+            CWEBreakdown(
+                cwe_id="cwe:" + payload,
+                total_tests=2,
+                secure_count=1,
+                vulnerable_count=1,
+                secure_rate=0.5,
+            ),
+        ],
+    )
+
+    document = SecurityLeaderboard.from_results({payload: [result]}).export_html()
+
+    for raw in (
+        payload,
+        "<script>alert(1)</script>",
+        '"><img src=x onerror=alert(1)>',
+        "<script",
+        "<img",
+        "Tom & Jerry",
+    ):
+        assert raw not in document
+    for escaped_form in ("&lt;script&gt;", "&quot;", "&amp;"):
+        assert escaped_form in document
+    assert "&amp;lt;" not in document
+    # Model name cell, CWE label cell and the recommendation label all escape.
+    assert "<td>" + escaped + "</td>" in document
+    assert "<td>cwe:" + escaped + "</td>" in document
+    assert "<li>**Best for cwe:" + escaped + "**: " + escaped + "</li>" in document

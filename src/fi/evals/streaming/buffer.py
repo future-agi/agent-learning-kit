@@ -88,7 +88,7 @@ class ChunkBuffer:
         pending_len = len(self._state.pending_text)
 
         # Check minimum chunk size
-        if pending_len < self.config.min_chunk_size:
+        if pending_len == 0 or pending_len < self.config.min_chunk_size:
             return False
 
         # Check time interval

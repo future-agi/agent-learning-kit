@@ -7,10 +7,14 @@ unless explicit keys are passed.
 import os
 import time
 from abc import ABC, abstractmethod
-from typing import Dict, Generic, Optional, TypeVar, Union
+from typing import Any, Dict, Generic, List, Optional, TypeVar, Union
 
 from requests import Response
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import ConnectTimeout
+from requests.models import PreparedRequest
 from requests_futures.sessions import FuturesSession
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnectionError
 
 from fi.api.types import RequestConfig
 from fi.utils.constants import (
@@ -30,8 +34,95 @@ from fi.utils.errors import (
 )
 from fi.utils.executor import BoundedExecutor
 
+try:  # urllib3 2.x; on 1.26 a failed lookup is a NewConnectionError.
+    from urllib3.exceptions import NameResolutionError
+except ImportError:  # pragma: no cover - depends on the installed urllib3
+    NameResolutionError = NewConnectionError  # type: ignore[assignment,misc]
+
 T = TypeVar("T")
 U = TypeVar("U")
+
+# Methods that may be sent again after any failure. Any other method (POST,
+# PATCH, ...) may start work on the server that is finished, and billed, even
+# when the client never sees the answer, so it is sent again only when the
+# failure proves the request never left the client.
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+# urllib3 reasons raised before a single byte of the request is written: the
+# connection was never made (refused, unreachable, name not resolved, or the
+# connect timed out).
+_NEVER_CONNECTED = (NewConnectionError, NameResolutionError, ConnectTimeoutError)
+
+# Errors raised at once and never sent again, whatever the method: a missing
+# dataset, a batch refused partway (the finished items would run, and be
+# charged, again), and a refusal, which is final.
+_RAISE_AT_ONCE = (
+    DatasetNotFoundError,
+    EvaluationBatchDenied,
+    EvaluationRefused,
+    InvalidAuthError,
+)
+
+
+def _record_responses(seen: List[Any]):
+    """A requests ``response`` hook that records every response, one per hop."""
+
+    def hook(response, *args, **kwargs):
+        seen.append(response)
+        return None
+
+    return hook
+
+
+def _prepared_url(url: str, params: Dict[str, Any]) -> Optional[str]:
+    """The URL requests sends for ``url`` plus ``params``, or None if it cannot be built."""
+    try:
+        prepared = PreparedRequest()
+        prepared.prepare_url(url, params)
+        return prepared.url
+    except Exception:
+        return None
+
+
+def _never_sent(
+    exc: BaseException,
+    method: str,
+    url: str,
+    params: Dict[str, Any],
+    responses: List[Any],
+) -> bool:
+    """True only when ``exc`` proves this attempt reached no server at all.
+
+    That holds for a connect failure (ConnectTimeout, or a ConnectionError
+    caused by a refused connection, a failed name lookup or a connect timeout)
+    on the first hop, with no response received in the attempt. Anything that
+    cannot be proven (a read, write or reset failure, a failure after a
+    redirect, any response) counts as possibly sent.
+    """
+    if responses:
+        return False
+    if getattr(exc, "response", None) is not None:
+        return False
+    if not isinstance(exc, ConnectTimeout):
+        if type(exc) is not RequestsConnectionError:
+            # Subclasses such as ProxyError and SSLError are not proven unsent.
+            return False
+        cause = exc.args[0] if exc.args else None
+        if not (
+            isinstance(cause, MaxRetryError)
+            and isinstance(cause.reason, _NEVER_CONNECTED)
+        ):
+            return False
+    failing = getattr(exc, "request", None)
+    if failing is None:
+        return True
+    expected_url = _prepared_url(url, params)
+    if expected_url is None:
+        return False
+    return (
+        str(getattr(failing, "method", "") or "").upper() == method.upper()
+        and getattr(failing, "url", None) == expected_url
+    )
 
 
 class ResponseHandler(Generic[T, U], ABC):
@@ -86,11 +177,17 @@ class HttpClient:
         timeout = config.timeout or self._default_timeout
         files = config.files or {}
         data = config.data or {}
+        method = config.method.value
+        idempotent = method.upper() in _IDEMPOTENT_METHODS
 
+        response: Optional[Response] = None
         for attempt in range(config.retry_attempts):
+            last_attempt = attempt == config.retry_attempts - 1
+            # Every response this attempt receives, one per redirect hop.
+            responses: List[Any] = []
             try:
                 response = self._session.request(
-                    method=config.method.value,
+                    method=method,
                     url=url,
                     headers=headers,
                     params=params,
@@ -98,23 +195,52 @@ class HttpClient:
                     data=data,
                     files=files,
                     timeout=timeout,
+                    hooks={"response": _record_responses(responses)},
                 ).result()
-
-                if response_handler:
-                    return response_handler.parse(response=response)
-                return response
 
             except Exception as exc:
                 # A partially-executed batch must not be resent: the finished
                 # items would run (and be charged) again. A refusal is final.
-                if isinstance(
-                    exc,
-                    (DatasetNotFoundError, EvaluationBatchDenied, EvaluationRefused, InvalidAuthError),
+                if isinstance(exc, _RAISE_AT_ONCE):
+                    raise
+                if last_attempt:
+                    raise
+                # The server finishes (and bills) work whose answer the client
+                # never reads, so a non-idempotent request is sent again only
+                # when this attempt provably reached no server.
+                if not idempotent and not _never_sent(
+                    exc, method, url, params, responses
                 ):
                     raise
-                if attempt == config.retry_attempts - 1:
+                time.sleep(config.retry_delay)
+                continue
+
+            if not idempotent or not response_handler:
+                break
+
+            # An idempotent request is read inside the attempt, as before: an
+            # error the handler raises (such as a 5xx) is retried, except a
+            # missing dataset, a refused batch or another refusal (which is
+            # final), and the last attempt's error goes to the caller.
+            try:
+                return response_handler.parse(response=response)
+            except _RAISE_AT_ONCE:
+                raise
+            except Exception:
+                if last_attempt:
                     raise
                 time.sleep(config.retry_delay)
+
+        if response is None:
+            # No attempt was made (retry_attempts < 1).
+            return None
+
+        # A non-idempotent request the server answered is parsed once and never
+        # sent again: whatever the handler raises (an error status, a refused
+        # or partly-run batch, a body it cannot read) goes to the caller.
+        if response_handler:
+            return response_handler.parse(response=response)
+        return response
 
     def close(self) -> None:
         self._session.close()
@@ -123,9 +249,6 @@ class HttpClient:
 class APIKeyAuth(HttpClient):
     """HTTP client that injects FutureAGI API + secret key headers."""
 
-    _fi_api_key: Optional[str] = None
-    _fi_secret_key: Optional[str] = None
-
     def __init__(
         self,
         fi_api_key: Optional[str] = None,
@@ -133,8 +256,8 @@ class APIKeyAuth(HttpClient):
         fi_base_url: Optional[str] = None,
         **kwargs,
     ) -> None:
-        self.__class__._fi_api_key = fi_api_key or os.environ.get(API_KEY_ENVVAR_NAME)
-        self.__class__._fi_secret_key = fi_secret_key or os.environ.get(SECRET_KEY_ENVVAR_NAME)
+        self._fi_api_key = fi_api_key or os.environ.get(API_KEY_ENVVAR_NAME)
+        self._fi_secret_key = fi_secret_key or os.environ.get(SECRET_KEY_ENVVAR_NAME)
         if self._fi_api_key is None or self._fi_secret_key is None:
             raise MissingAuthError(self._fi_api_key, self._fi_secret_key)
 

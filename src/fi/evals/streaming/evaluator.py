@@ -5,6 +5,7 @@ early stopping based on configurable policies.
 """
 
 import asyncio
+import math
 import time
 from dataclasses import dataclass
 from typing import (
@@ -14,6 +15,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Set,
 )
 
 from .types import (
@@ -82,6 +84,7 @@ class StreamingEvaluator:
         self._buffer = ChunkBuffer(self.config)
         self._evals: List[EvalSpec] = []
         self._chunk_results: List[ChunkResult] = []
+        self._failed_evals: Set[str] = set()
         self._state = StreamingState.IDLE
         self._start_time: float = 0.0
         self._stop_reason = EarlyStopReason.NONE
@@ -137,6 +140,7 @@ class StreamingEvaluator:
         self._buffer.reset()
         self._policy.reset()
         self._chunk_results = []
+        self._failed_evals = set()
         self._state = StreamingState.IDLE
         self._start_time = 0.0
         self._stop_reason = EarlyStopReason.NONE
@@ -242,9 +246,11 @@ class StreamingEvaluator:
                 else:
                     flags[eval_spec.name] = score <= eval_spec.threshold
             except Exception:
-                # Handle eval errors gracefully
+                # Handle eval errors gracefully. The 0.0 placeholder keeps
+                # early-stop policies working, but the run cannot pass on it.
                 scores[eval_spec.name] = 0.0
                 flags[eval_spec.name] = False
+                self._failed_evals.add(eval_spec.name)
 
         latency_ms = (time.perf_counter() - chunk_start) * 1000
 
@@ -414,16 +420,24 @@ class StreamingEvaluator:
             ):
                 return False
 
+        # A pass needs evidence: at least one check, at least one evaluated
+        # chunk, and a real, finite score from every check.
+        if not self._evals or not self._chunk_results:
+            return False
+
         # Check final scores against thresholds
         for eval_spec in self._evals:
-            if eval_spec.name in final_scores:
-                score = final_scores[eval_spec.name]
-                if eval_spec.pass_above:
-                    if score < eval_spec.threshold:
-                        return False
-                else:
-                    if score > eval_spec.threshold:
-                        return False
+            if eval_spec.name in self._failed_evals:
+                return False
+            score = final_scores.get(eval_spec.name)
+            if score is None or not math.isfinite(score):
+                return False
+            if eval_spec.pass_above:
+                if not score >= eval_spec.threshold:
+                    return False
+            else:
+                if not score <= eval_spec.threshold:
+                    return False
 
         return True
 

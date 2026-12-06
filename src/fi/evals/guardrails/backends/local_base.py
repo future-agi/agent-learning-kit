@@ -235,6 +235,10 @@ class LocalModelBackend(BaseBackend):
 
         return response
 
+    def _chat_messages(self, content: str) -> List[Dict[str, str]]:
+        """Dedicated safety models classify the user message without instructions."""
+        return [{"role": "user", "content": content}]
+
     @abstractmethod
     def _format_prompt(
         self,
@@ -321,7 +325,7 @@ class LocalModelBackend(BaseBackend):
                 # Send raw content so safety models use their built-in training
                 # rather than getting confused by our prompt template.
                 vllm_response = self._vllm_client.chat(
-                    messages=[{"role": "user", "content": content}],
+                    messages=self._chat_messages(content),
                     max_tokens=self.MAX_NEW_TOKENS,
                     temperature=self.TEMPERATURE,
                 )
@@ -398,7 +402,7 @@ class LocalModelBackend(BaseBackend):
             # Generate response
             if self._use_vllm and self._vllm_client:
                 vllm_response = await self._vllm_client.chat_async(
-                    messages=[{"role": "user", "content": content}],
+                    messages=self._chat_messages(content),
                     max_tokens=self.MAX_NEW_TOKENS,
                     temperature=self.TEMPERATURE,
                 )
