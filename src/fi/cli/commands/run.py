@@ -1,9 +1,8 @@
 """Run command for executing evaluations."""
 
 import os
-import sys
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import TYPE_CHECKING, Any, Dict, Optional
 from enum import Enum
 
 import typer
@@ -18,6 +17,17 @@ from fi.cli.assertions import (
     AssertionReporter,
     ExitCode,
 )
+
+
+if TYPE_CHECKING:
+    from fi.evals.types import EvalResult
+
+
+def _cli_result(row: Optional["EvalResult"]) -> Optional["EvalResult"]:
+    """Keep the reason, but don't display or persist a placeholder as a verdict."""
+    if row is not None and row.poll_failure is not None:
+        return row.model_copy(update={"output": None})
+    return row
 
 
 class ExecutionModeOption(str, Enum):
@@ -332,11 +342,13 @@ def run(
                             name=template,
                             output=None,
                             reason="Cloud unavailable - cannot run this metric locally",
+                            poll_failure="request_error",
                             runtime=0,
                         )
                     )
 
-    # Run evaluations
+    # Run every template even if an earlier one failed.
+    had_evaluation_error = False
     if not quiet:
         with Progress(
             SpinnerColumn(),
@@ -351,11 +363,11 @@ def run(
 
                 try:
                     run_evaluation(eval_def)
-                    progress.update(task, description=f"[green]✓[/green] {eval_def['template']}")
+                    progress.update(task, description=f"Finished {eval_def['template']}")
                 except Exception as e:
+                    had_evaluation_error = True
                     progress.update(task, description=f"[red]✗[/red] {eval_def['template']}: {e}")
-                    if not quiet:
-                        console.print(f"[red]Error running {eval_def['template']}: {e}[/red]")
+                    console.print(f"[red]Error running {eval_def['template']}: {e}[/red]")
 
                 progress.remove_task(task)
     else:
@@ -363,7 +375,8 @@ def run(
             try:
                 run_evaluation(eval_def)
             except Exception as e:
-                console.print(f"[red]Error: {e}[/red]", file=sys.stderr)
+                had_evaluation_error = True
+                typer.echo(f"Error: {e}", err=True)
 
     # Show execution summary in hybrid mode
     if not quiet and effective_mode == ExecutionModeOption.hybrid:
@@ -373,7 +386,9 @@ def run(
 
     # Create combined results
     from fi.evals.types import BatchRunResult
-    combined_results = BatchRunResult(eval_results=all_results)
+    combined_results = BatchRunResult(eval_results=[_cli_result(r) for r in all_results])
+    completed = [r for r in all_results if r is not None and r.poll_failure is None]
+    had_evaluation_error = had_evaluation_error or len(completed) != len(all_results)
 
     # Format and display results
     output_path = str(output_file) if output_file else None
@@ -409,7 +424,8 @@ def run(
             console.print(f"\n[dim]Run saved: {record.run_id}[/dim]")
             console.print("[dim]View with: fi view --last[/dim]")
 
-    # Check assertions if configured
+    # Check assertions on the verdicts, independently of execution errors.
+    assertion_exit = ExitCode.SUCCESS
     if check_assertions and 'eval_config' in dir() and eval_config is not None:
         assertion_config = _build_assertion_config(eval_config, fail_fast)
 
@@ -425,7 +441,7 @@ def run(
                         "output_type": r.output_type,
                         "eval_id": r.eval_id,
                     }
-                    for r in all_results
+                    for r in completed
                 ]
             }
 
@@ -441,9 +457,14 @@ def run(
 
             # Determine exit code based on assertion results
             if report.failed > 0:
-                raise typer.Exit(ExitCode.ASSERTION_FAILED)
+                assertion_exit = ExitCode.ASSERTION_FAILED
             elif report.warnings > 0 and strict:
-                raise typer.Exit(ExitCode.ASSERTION_WARNING)
+                assertion_exit = ExitCode.ASSERTION_WARNING
+
+    if had_evaluation_error:
+        raise typer.Exit(ExitCode.EVALUATION_ERROR)
+    if assertion_exit != ExitCode.SUCCESS:
+        raise typer.Exit(assertion_exit)
 
 
 def _build_assertion_config(

@@ -24,6 +24,7 @@ import socket
 import threading
 from concurrent.futures import TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -631,6 +632,109 @@ def test_unsupported_local_metric_reaches_the_engine():
     assert batch.eval_results[0].poll_failure == "request_error"
 
 
+def _assert_no_verdict(batch, marker, reason):
+    row, = batch.eval_results
+    assert row.poll_failure == marker
+    result = _extract_result(row.name, batch, 1.0)
+    assert result.status == "failed" and result.score is None
+    assert result.error == result.reason == row.reason == reason
+
+
+@pytest.mark.parametrize("exception, marker", [
+    (ValueError("metric stopped"), "request_error"), (TimeoutError("metric stopped"), "unfinished"),
+])
+def test_raised_local_metric_has_no_verdict(exception, marker):
+    from fi.evals.local import LocalEvaluator, LocalMetricRegistry
+
+    registry = Mock(spec=LocalMetricRegistry)
+    registry.is_registered.return_value = True
+    registry.create.return_value.evaluate.side_effect = exception
+    batch = LocalEvaluator(registry=registry).evaluate("contains", [{"response": "a"}]).results
+    _assert_no_verdict(batch, marker, "Error: metric stopped")
+
+
+def test_missing_local_llm_has_no_verdict():
+    from fi.evals.local import HybridEvaluator
+
+    batch = HybridEvaluator()._evaluate_with_local_llm([
+        {"metric_name": "groundedness", "inputs": [{"response": "a"}]},
+    ]).results
+    _assert_no_verdict(batch, "request_error", "No local LLM configured")
+
+
+@pytest.mark.parametrize("reply, marker, reason", [
+    ({"error": True, "reason": "judge unavailable"}, "request_error", "judge unavailable"),
+    (RuntimeError("judge stopped"), "request_error", "Local LLM error: judge stopped"),
+    (TimeoutError("judge stopped"), "unfinished", "Local LLM error: judge stopped"),
+], ids=["judge-error", "judge-raised", "judge-timed-out"])
+def test_local_judge_error_keeps_zero_output_but_not_a_score(reply, marker, reason):
+    from fi.evals.local import HybridEvaluator
+
+    llm = Mock()
+    llm.is_available.return_value = True
+    llm.judge.side_effect = [reply]
+    batch = HybridEvaluator(local_llm=llm).evaluate("groundedness", [{"response": "a"}]).results
+    output = batch.eval_results[0].output
+    assert isinstance(output, float) and output == 0.0
+    _assert_no_verdict(batch, marker, reason)
+
+
+def test_local_judge_parse_error_is_not_a_passing_score():
+    from fi.evals.local import HybridEvaluator
+
+    llm = Mock()
+    llm.is_available.return_value = True
+    llm.judge.return_value = {"parse_error": True, "score": 0.8, "reason": "not JSON"}
+    batch = HybridEvaluator(local_llm=llm).evaluate("groundedness", [{"response": "a"}]).results
+    _assert_no_verdict(batch, "invalid", "not JSON")
+
+
+@pytest.mark.parametrize("offline, reason", [
+    (True, "Offline mode - cloud execution disabled"), (False, "No cloud evaluator configured"),
+])
+def test_unavailable_hybrid_cloud_has_no_verdict(offline, reason):
+    from fi.evals.local import HybridEvaluator
+
+    batch = HybridEvaluator(offline_mode=offline).evaluate_batch([
+        {"metric_name": EVAL_NAME, "inputs": [{"response": "a"}]},
+    ]).results
+    _assert_no_verdict(batch, "request_error", reason)
+
+
+def test_failed_hybrid_cloud_status_keeps_the_cloud_error(monkeypatch):
+    from fi.evals.core.result import EvalResult as EngineResult
+    from fi.evals.local import HybridEvaluator
+
+    failed = EngineResult(eval_name=EVAL_NAME, status="failed", error="worker stopped")
+    monkeypatch.setattr("fi.evals.evaluate", Mock(return_value=failed))
+    batch = HybridEvaluator(cloud_evaluator=object()).evaluate(EVAL_NAME, [{"response": "a"}]).results
+    _assert_no_verdict(batch, "request_error", "worker stopped")
+
+
+@pytest.mark.parametrize("exception, marker", [
+    (RuntimeError("cloud stopped"), "request_error"), (TimeoutError("cloud stopped"), "unfinished"),
+])
+def test_raised_hybrid_cloud_has_no_verdict(monkeypatch, exception, marker):
+    from fi.evals.local import HybridEvaluator
+
+    monkeypatch.setattr("fi.evals.evaluate", Mock(side_effect=exception))
+    batch = HybridEvaluator(cloud_evaluator=object()).evaluate(EVAL_NAME, [{"response": "a"}]).results
+    _assert_no_verdict(batch, marker, "Cloud evaluation error: cloud stopped")
+
+
+def test_failed_execution_handle_keeps_the_execution_error(monkeypatch):
+    evaluator = Evaluator(
+        fi_api_key=API_KEY, fi_secret_key="synthetic-secret-key", fi_base_url="http://127.0.0.1:9",
+    )
+    _, body = _row("row-0", "failed", "Passed", reason=None, error_message="worker stopped")
+    response = Mock()
+    response.json.return_value = body
+    monkeypatch.setattr(evaluator, "request", Mock(return_value=response))
+    handle = evaluator.get_execution("row-0")
+    assert handle.status == "failed"
+    _assert_no_verdict(BatchRunResult(eval_results=[handle.result]), "failed", "worker stopped")
+
+
 # Engine result extraction: failures versus completed rows without a score.
 
 
@@ -668,6 +772,70 @@ def test_poll_failure_does_not_change_public_row_shape_or_equality():
     assert "poll_failure" not in repr(failed) and repr(failed) == repr(row)
     assert failed == row and row == failed
     assert failed != EvalResult(name=EVAL_NAME, eval_id="row-1", reason=row.reason)
+
+
+def test_cli_result_hides_only_marked_outputs_without_changing_sdk_rows():
+    from fi.cli.commands.run import _cli_result
+
+    marked = EvalResult(name=EVAL_NAME, output=0.0, reason="judge stopped", poll_failure="failed")
+    shown = _cli_result(marked)
+    assert shown.output is None and shown.reason == "judge stopped" and shown.poll_failure == "failed"
+    assert marked.output == 0.0
+    for output in (None, 0.0):
+        verdict = _cli_result(EvalResult(name=EVAL_NAME, output=output))
+        assert verdict.output == output and verdict.poll_failure is None
+
+
+def test_cli_scores_only_verdicts_and_saves_marked_rows_as_errors(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    from fi.cli import app
+    from fi.cli.assertions import ExitCode
+    from fi.cli.storage import RunHistory
+    from fi.evals.local import HybridEvaluator, LocalEvaluationResult
+
+    batch = BatchRunResult(eval_results=[
+        EvalResult(name=EVAL_NAME, output=0.0),
+        EvalResult(name=EVAL_NAME, output=1.0, reason="bad reply", poll_failure="invalid"),
+    ])
+    monkeypatch.setattr(HybridEvaluator, "evaluate", Mock(return_value=LocalEvaluationResult(results=batch)))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data.json").write_text("[{}, {}]")
+    (tmp_path / "config.yaml").write_text(json.dumps({
+        "evaluations": [{"name": "sample", "template": EVAL_NAME, "data": "data.json"}],
+        "assertions": [{"global": True, "conditions": ["total_count == 1", "passed_count == 0", "avg_score == 0"]}],
+    }))
+    run = CliRunner().invoke(app, ["run", "--mode", "local", "-c", "config.yaml"], catch_exceptions=False)
+
+    assert run.exit_code == ExitCode.EVALUATION_ERROR
+    assert "Evaluation errors" in run.output and "All 3 assertion(s) passed" in run.output
+    history = RunHistory()
+    record = history.get_latest_run()
+    assert (record.total_evaluations, record.successful, record.failed, record.avg_score) == (2, 1, 1, 0.0)
+    verdict, error = history.load_results(record.run_id)["eval_results"]
+    assert verdict["output"] == 0.0 and error["output"] is None and error["reason"] == "bad reply"
+
+
+@pytest.mark.parametrize("mode, reason", [
+    ("hybrid", "Cloud unavailable - cannot run this metric locally"),
+    ("local", "requires cloud execution but offline_mode is enabled"),
+], ids=["unavailable-row", "raised-evaluation"])
+def test_cli_execution_error_exit_does_not_require_assertions(monkeypatch, tmp_path, mode, reason):
+    from typer.testing import CliRunner
+
+    from fi.cli import app
+    from fi.cli.assertions import ExitCode
+
+    monkeypatch.delenv("FI_API_KEY", raising=False)
+    monkeypatch.delenv("FI_SECRET_KEY", raising=False)
+    data = tmp_path / "data.json"
+    data.write_text("[{}]")
+    run = CliRunner().invoke(app, [
+        "run", "--mode", mode, "-e", EVAL_NAME, "-d", str(data), "-o", "json",
+        "--quiet", "--no-check", "--no-save",
+    ], catch_exceptions=False)
+    assert run.exit_code == ExitCode.EVALUATION_ERROR
+    assert reason in run.output
 
 
 # HttpClient.request directly, through a scripted session: no server, no network.

@@ -99,21 +99,20 @@ class RunHistory:
 
         # Calculate statistics
         total = len(results.eval_results)
-        successful = len([r for r in results.eval_results if r is not None])
+        completed = [r for r in results.eval_results if r is not None and r.poll_failure is None]
+        successful = len(completed)
         failed = total - successful
 
         # Calculate pass rate for boolean outputs
         boolean_results = [
-            r for r in results.eval_results
-            if r is not None and isinstance(r.output, bool)
+            r for r in completed if isinstance(r.output, bool)
         ]
         passed = len([r for r in boolean_results if r.output is True])
         pass_rate = (passed / len(boolean_results) * 100) if boolean_results else None
 
         # Calculate average score for numeric outputs
         score_results = [
-            r for r in results.eval_results
-            if r is not None and isinstance(r.output, (int, float))
+            r for r in completed if isinstance(r.output, (int, float))
         ]
         avg_score = (
             sum(r.output for r in score_results) / len(score_results)
