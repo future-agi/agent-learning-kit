@@ -31,6 +31,45 @@ def _coerce_to_api_input(value: Any) -> Any:
     return value
 
 
+def _cases_to_columns(cases: List[Any]) -> Dict[str, List[Any]]:
+    """Turn a list of test cases into the batch shape the api accepts.
+
+    The api takes one dict whose values are per-case lists. Every case must be
+    a dict with the same keys, and each column must hold only strings or only
+    lists of strings, so no value is reshaped by batching.
+    """
+    if not cases:
+        raise ValueError("inputs is an empty list; pass at least one test case")
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict):
+            raise TypeError(
+                "inputs must be a dict or a list of dicts, one per test case; "
+                f"test case {index} is {type(case).__name__}"
+            )
+    keys = list(cases[0])
+    if not keys:
+        raise ValueError("test case 0 has no inputs")
+    columns: Dict[str, List[Any]] = {key: [] for key in keys}
+    for index, case in enumerate(cases):
+        if set(case) != set(keys):
+            raise ValueError(
+                f"test case {index} has inputs {sorted(case)}, but test case 0 "
+                f"has {sorted(keys)}; every test case in a batch needs the same inputs"
+            )
+        for key in keys:
+            columns[key].append(_coerce_to_api_input(case[key]))
+    for key, values in columns.items():
+        if all(isinstance(v, str) for v in values):
+            continue
+        if all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in values):
+            continue
+        raise TypeError(
+            f"input {key!r} must be a string in every test case or a list of "
+            "strings in every test case"
+        )
+    return columns
+
+
 def _batch_size(inputs: Any) -> int:
     """Item count the backend uses: a batch when the first input value is a list."""
     if isinstance(inputs, dict) and inputs:
@@ -210,7 +249,7 @@ class Evaluator(APIKeyAuth):
     def evaluate(
         self,
         eval_templates: Union[str, type[EvalTemplate]],
-        inputs: Dict[str, Any],
+        inputs: Union[Dict[str, Any], List[Dict[str, Any]]],
         timeout: Optional[int] = None,
         model_name: Optional[str] = None,
         custom_eval_name: Optional[str] = None,
@@ -226,7 +265,9 @@ class Evaluator(APIKeyAuth):
 
         Args:
             eval_templates: Evaluation name string (e.g., "Factual Accuracy")
-            inputs: Single test case or list of test cases
+            inputs: Single test case or list of test cases. A list is sent as
+                one batch; every case needs the same inputs, and each input must
+                be a string in every case or a list of strings in every case.
             timeout: Optional timeout value for the evaluation
             model_name: Optional model name to use for the evaluation for Future AGI Agents
             span_id: Optional span_id to attach to the evaluation. If not provided, it will be retrieved from the OpenTelemetry context if available.
@@ -236,6 +277,8 @@ class Evaluator(APIKeyAuth):
 
         Raises:
             ValidationError: If the inputs do not match the evaluation templates
+            TypeError, ValueError: If a list of test cases cannot be sent as one
+                batch; nothing is sent in that case
             Exception: If the API request fails
         """
         if platform:
@@ -305,6 +348,12 @@ class Evaluator(APIKeyAuth):
                 "Expect eval template class/obj or name str."
             )
 
+        # A list of test cases is sent as one batch of per-input columns, so it
+        # gets the same key mapping and value conversion as a dict below. A
+        # list that cannot be batched is refused here instead of being posted.
+        if isinstance(inputs, list):
+            inputs = _cases_to_columns(inputs)
+
         # Dynamic registry: filter user-supplied inputs to only the keys the
         # backend currently accepts for this eval. The api rejects supersets
         # (e.g. {output,input,context} for a template that only wants
@@ -326,6 +375,7 @@ class Evaluator(APIKeyAuth):
         # The api validator accepts only strings, list[str], or list[list[str]].
         # JSON-serialize dict / list-of-dicts values (e.g. conversation messages)
         # so users can pass native Python objects without manually stringifying.
+        # Columns built from a list of test cases are already in that shape.
         if isinstance(inputs, dict):
             inputs = {k: _coerce_to_api_input(v) for k, v in inputs.items()}
 
@@ -377,34 +427,27 @@ class Evaluator(APIKeyAuth):
                         )
                     )
                 except EvaluationBatchDenied as denial:
-                    # Keep the items that already ran; mark the rest as refused. A completed
-                    # row that does not parse is refused too, so the refusal never becomes
-                    # an error, and the server's index cannot ask for more rows than the batch.
+                    # Trust only the prefix backed by both progress fields. A denial
+                    # means at least one submitted input did not run.
                     size = _batch_size(inputs)
-                    completed = []
-                    for row in denial.completed_results[:size]:
+                    rows = denial.completed_results
+                    failed_index = denial.failed_index if denial.failed_index is not None else len(rows)
+                    prefix_size = max(0, min(failed_index, len(rows), size - 1))
+                    for row in rows[:prefix_size]:
                         try:
-                            completed.extend(
-                                EvalResponseHandler.convert_to_batch_results(
-                                    {"result": [{"evaluations": [row]}]}
-                                ).eval_results
-                            )
+                            (parsed,) = EvalResponseHandler.convert_to_batch_results(
+                                {"result": [{"evaluations": [row]}]}
+                            ).eval_results
                         except Exception:
-                            completed.append(
-                                EvalResult(
-                                    name=eval_name, output=None, reason=str(denial), runtime=0,
-                                    status_code=denial.status_code,
-                                )
+                            parsed = EvalResult(
+                                name=eval_name, output=None, reason=str(denial), runtime=0,
+                                status_code=denial.status_code,
                             )
-                    all_results.extend(completed)
-                    failed_index = denial.failed_index
-                    if failed_index is None:
-                        failed_index = len(denial.completed_results)
-                    failed_index = min(max(failed_index, 0), size)
-                    refused = max(size - failed_index, 1)
+                        all_results.append(parsed)
+                    refused = size - prefix_size
                     logging.getLogger(__name__).error(
                         f"Evaluation refused for {refused} item(s) from index "
-                        f"{failed_index}: {denial}"
+                        f"{prefix_size}: {denial}"
                     )
                     failed_inputs.append(future_to_input[future])
                     all_results.extend(

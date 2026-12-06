@@ -59,7 +59,7 @@ class RunHistory:
         # Create .gitignore to exclude results
         gitignore_path = self.storage_dir.parent / ".gitignore"
         if not gitignore_path.exists():
-            gitignore_path.write_text("# Ignore evaluation runs\nruns/\n")
+            gitignore_path.write_text("# Ignore evaluation runs\nruns/\n", encoding="utf-8")
 
     def _load_history(self) -> List[Dict[str, Any]]:
         """Load run history from file."""
@@ -67,14 +67,14 @@ class RunHistory:
             return []
 
         try:
-            with open(self.history_file, "r") as f:
+            with open(self.history_file, "r", encoding="utf-8") as f:
                 return json.load(f)
         except (json.JSONDecodeError, IOError):
             return []
 
     def _save_history(self, history: List[Dict[str, Any]]) -> None:
         """Save run history to file."""
-        with open(self.history_file, "w") as f:
+        with open(self.history_file, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
 
     def save_run(
@@ -145,7 +145,7 @@ class RunHistory:
             ],
         }
 
-        with open(results_file, "w") as f:
+        with open(results_file, "w", encoding="utf-8") as f:
             json.dump(results_data, f, indent=2)
 
         # Create record
@@ -203,7 +203,7 @@ class RunHistory:
         if not results_file.exists():
             return None
 
-        with open(results_file, "r") as f:
+        with open(results_file, "r", encoding="utf-8") as f:
             return json.load(f)
 
     def delete_run(self, run_id: str) -> bool:

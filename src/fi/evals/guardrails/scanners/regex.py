@@ -208,8 +208,9 @@ class RegexScanner(BaseScanner):
         # Add pre-defined patterns
         if patterns:
             for name in patterns:
-                if name in COMMON_PATTERNS:
-                    self.patterns.append(COMMON_PATTERNS[name])
+                if name not in COMMON_PATTERNS:
+                    raise ValueError(f"Unknown predefined regex pattern: {name!r}")
+                self.patterns.append(COMMON_PATTERNS[name])
 
         # Add custom patterns
         if custom_patterns:
@@ -235,7 +236,13 @@ class RegexScanner(BaseScanner):
 
         Returns:
             ScanResult with pattern match details
+
+        Raises:
+            ValueError: If no patterns are configured when the scan starts.
         """
+        if not self.patterns:
+            raise ValueError("RegexScanner requires at least one pattern to scan")
+
         start = time.perf_counter()
         matches = []
         max_confidence = 0.0
