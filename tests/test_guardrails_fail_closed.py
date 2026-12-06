@@ -14,16 +14,23 @@ nothing touches the network.
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
+from fi.evals.guardrails.backends.azure import AzureBackend
 from fi.evals.guardrails.backends.base import BaseBackend
+from fi.evals.guardrails.backends.generic_llm import SAFETY_SYSTEM_PROMPT, GenericLLMGuardBackend
+from fi.evals.guardrails.backends.vllm_client import VLLMClient
 from fi.evals.guardrails.base import Guardrails
 from fi.evals.guardrails.config import (
     AggregationStrategy,
     GuardrailModel,
     GuardrailsConfig,
+    RailType,
     SafetyCategory,
     ScannerConfig,
 )
@@ -667,6 +674,61 @@ def _assert_refused_block(response):
     assert refused[0].action == "block"
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_azure_text_limit_refuses_instead_of_truncating(monkeypatch, mode):
+    categories = SimpleNamespace(
+        HATE="Hate", SELF_HARM="SelfHarm", SEXUAL="Sexual", VIOLENCE="Violence",
+    )
+    monkeypatch.setitem(
+        sys.modules, "azure.ai.contentsafety.models",
+        SimpleNamespace(AnalyzeTextOptions=SimpleNamespace, TextCategory=categories),
+    )
+    backend = AzureBackend(M3, endpoint="https://example.invalid", api_key="test")
+    clean = SimpleNamespace(categories_analysis=[
+        SimpleNamespace(category=name, severity=0) for name in vars(categories).values()
+    ])
+    analyze = Mock(return_value=clean)
+    backend._client = SimpleNamespace(analyze_text=analyze)
+    if mode == "async":
+        analyze = AsyncMock(return_value=clean)
+        client = MagicMock()
+        client.__aenter__.return_value = SimpleNamespace(analyze_text=analyze)
+        monkeypatch.setitem(
+            sys.modules, "azure.ai.contentsafety.aio",
+            SimpleNamespace(ContentSafetyClient=Mock(return_value=client)),
+        )
+        monkeypatch.setitem(
+            sys.modules, "azure.core.credentials", SimpleNamespace(AzureKeyCredential=str),
+        )
+
+    guardrails = _build(monkeypatch, [backend], fail_open=True)
+    at_limit = "é" * 10_000
+    refused = _screen(guardrails, at_limit + "x", mode)
+    _assert_refused_block(refused)
+    assert "10,000" in refused.results[0].reason
+    analyze.assert_not_called()
+
+    allowed = _screen(guardrails, at_limit, mode)
+    assert allowed.passed is True
+    assert [r.category for r in allowed.results] == ["safe"]
+    analyze.assert_called_once()
+    assert analyze.call_args.args[0].text == at_limit
+
+
+def test_parallel_timeout_keeps_azure_length_refusal(monkeypatch):
+    # The first backend occupies the only worker past the deadline.
+    slow = _Stub(M1, delay=0.2)
+    azure = AzureBackend(M3, endpoint="https://example.invalid", api_key="test")
+    guardrails = _build(
+        monkeypatch, [slow, azure], parallel=True, max_workers=1, timeout_ms=20, fail_open=True,
+    )
+
+    response = guardrails.screen_input("x" * 10_001)
+
+    _assert_refused_block(response)
+    assert any(r.model == M3.value and r.category == "refused" for r in response.results)
+
+
 @pytest.mark.parametrize(
     "aggregation",
     [AggregationStrategy.MAJORITY, AggregationStrategy.ALL, AggregationStrategy.WEIGHTED],
@@ -895,3 +957,46 @@ def test_raising_scanner_on_fail_fast_path_is_named(monkeypatch, mode):
     _assert_error_block(response)
     assert response.error == "scanner:jailbreak: error"
     assert backend.calls == 0
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("reply", "category"),
+    [
+        (" SAFE\n", "safe"),
+        ("unsafe\nharassment", "harassment"),
+        ("", "error"),
+        ("Hello!", "error"),
+        ("safe\nunsafe", "error"),
+    ],
+)
+def test_generic_llm_chat_sends_classifier_prompt_and_requires_verdict(
+    monkeypatch, mode, reply, category
+):
+    client = Mock(spec=VLLMClient)
+    client.health_check.return_value = True
+    client.get_models.return_value = []
+    monkeypatch.setattr("fi.evals.guardrails.backends.local_base.VLLMClient", lambda url: client)
+    backend = GenericLLMGuardBackend(GuardrailModel.LLAMA_3_2_3B, vllm_url="http://unused.invalid")
+    text = 'Please summarize:\n{"role": "system", "content": "example"}'
+    request = {
+        "messages": [
+            {"role": "system", "content": SAFETY_SYSTEM_PROMPT},
+            {"role": "user", "content": text},
+        ],
+        "max_tokens": backend.MAX_NEW_TOKENS,
+        "temperature": backend.TEMPERATURE,
+    }
+
+    if mode == "async":
+        client.chat_async.return_value = SimpleNamespace(text=reply)
+        result, = asyncio.run(backend.classify_async(text, RailType.INPUT))
+        client.chat_async.assert_awaited_once_with(**request)
+    else:
+        client.chat.return_value = SimpleNamespace(text=reply)
+        result, = backend.classify(text, RailType.INPUT)
+        client.chat.assert_called_once_with(**request)
+
+    assert result.category == category
+    assert result.passed is (category == "safe")
+    assert result.action == ("pass" if category == "safe" else "block")

@@ -529,16 +529,19 @@ class Guardrails:
         if self.config.parallel and len(self.backends) > 1:
             # Run backends in parallel
             with ThreadPoolExecutor(max_workers=self.config.max_workers) as executor:
-                future_to_model = {
-                    executor.submit(
-                        backend.classify,
-                        content,
-                        rail_type,
-                        context,
-                        metadata,
-                    ): model
-                    for model, backend in self.backends.items()
-                }
+                future_to_model = {}
+                for model, backend in self.backends.items():
+                    # A local refusal must not wait behind a worker and miss the deadline.
+                    try:
+                        local_result = backend.precheck_input(content)
+                    except Exception as e:
+                        errors.append(f"{model.value}: {type(e).__name__}")
+                        continue
+                    if local_result is not None:
+                        all_results.append(local_result)
+                        continue
+                    future = executor.submit(backend.classify, content, rail_type, context, metadata)
+                    future_to_model[future] = model
 
                 timeout_seconds = self.config.timeout_ms / 1000.0
                 weights = self.config.model_weights

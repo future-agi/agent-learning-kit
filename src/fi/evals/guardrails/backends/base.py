@@ -29,6 +29,10 @@ class BaseBackend(ABC):
         """
         self.model = model
 
+    def precheck_input(self, content: str) -> Optional[GuardrailResult]:
+        """Return a final input verdict without I/O or inference, or defer to classify."""
+        return None
+
     @abstractmethod
     def classify(
         self,
