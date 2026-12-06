@@ -14,7 +14,12 @@ import pytest
 from fi.evals.guardrails.backends.base import BaseBackend
 from fi.evals.guardrails.base import Guardrails
 from fi.evals.guardrails.config import GuardrailModel, GuardrailsConfig, ScannerConfig
-from fi.evals.guardrails.scanners import JailbreakScanner, ScannerPipeline
+from fi.evals.guardrails.scanners import (
+    JailbreakScanner,
+    RegexPattern,
+    RegexScanner,
+    ScannerPipeline,
+)
 from fi.evals.guardrails.scanners.base import BaseScanner, ScannerAction
 from fi.evals.guardrails.types import GuardrailResult
 
@@ -86,6 +91,35 @@ def test_scanner_exception_fail_open_true_passes(mode):
     assert scan.score == 0.0
     assert scan.reason == "raiser: RuntimeError"
     assert scan.metadata == {"status": "error"}
+
+
+@pytest.mark.parametrize("patterns", [["emali"], ["email", "unknown\npattern"]])
+def test_regex_scanner_rejects_unknown_predefined_pattern(patterns):
+    with pytest.raises(ValueError, match="Unknown predefined regex pattern") as exc:
+        RegexScanner(patterns=patterns)
+
+    assert repr(patterns[-1]) in str(exc.value)
+
+
+def test_regex_scanner_uses_selected_predefined_pattern():
+    scanner = RegexScanner.from_patterns(["email"])
+
+    assert scanner.scan("Write to user@example.org").passed is False
+    assert scanner.scan(SAFE_TEXT).passed is True
+
+
+@pytest.mark.parametrize("make_scanner", [RegexScanner, lambda: RegexScanner.from_patterns([])])
+def test_regex_scanner_requires_a_pattern_at_scan_time(make_scanner):
+    scanner = make_scanner()
+    with pytest.raises(ValueError, match="at least one pattern"):
+        scanner.scan(SAFE_TEXT)
+
+    scanner.add_pattern(RegexPattern(name="greeting", pattern="Hello"))
+    assert scanner.scan(SAFE_TEXT).passed is False
+
+    scanner.remove_pattern("greeting")
+    with pytest.raises(ValueError, match="at least one pattern"):
+        scanner.scan(SAFE_TEXT)
 
 
 def test_sequential_fail_fast_stops_after_scanner_error():
@@ -173,3 +207,188 @@ def test_guardrails_scanner_exception_blocks_as_error(monkeypatch, mode):
     assert scan.reason == "jailbreak: RuntimeError"
     # fail_fast (the ScannerConfig default) skips the backend.
     assert backend.calls == 0
+
+
+# ---------------------------------------------------------------------------
+# Eval CLI reports: fields render literally, CSV text cells are guarded and
+# terminal control characters are escaped. Here because kit-tests runs this file.
+# ---------------------------------------------------------------------------
+
+import importlib  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+
+def main(argv):
+    """Run the agent-learn CLI, imported on use so the scanner tests above never need it."""
+    from fi.alk.cli import main as agent_learn_main
+
+    return agent_learn_main(argv)
+
+
+@pytest.fixture
+def eval_report_run(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from fi.cli.utils.console import console
+    from fi.evals.types import BatchRunResult, EvalResult
+
+    evaluator = Mock()
+    evaluator.return_value.evaluate.return_value = BatchRunResult(
+        eval_results=[
+            EvalResult(
+                name="=[b]m[/b]",
+                output="+[i]x[/i]",
+                reason=' @[u]why[/u], "x"\nline',
+                output_type="\ttext",
+                eval_id="-id",
+            ),
+            EvalResult(name="score", output=-0.25),
+        ],
+    )
+    monkeypatch.setattr("fi.evals.evaluator.Evaluator", evaluator)
+    monkeypatch.setenv("FI_API_KEY", "unused")
+    monkeypatch.setenv("FI_SECRET_KEY", "unused")
+    monkeypatch.setenv("COLUMNS", "160")
+    # The shared console keeps the width it was created with; pin its size here.
+    monkeypatch.setattr(console, "_width", 160)
+    monkeypatch.setattr(console, "_height", 25)
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data.json"
+    data.write_text('[{"text": "example"}]', encoding="utf-8")
+    config = tmp_path / "fi-evaluation.yaml"
+    config.write_text(json.dumps({
+        "evaluations": [{"name": "example", "template": "[b]t[/b]", "data": str(data)}],
+        "assertions": [{"global": True, "conditions": ["total_count >= 1"]}],
+    }), encoding="utf-8")
+    return ["eval-cli", "run", "--config", str(config)]
+
+
+def test_eval_cli_tables_display_report_fields_literally(eval_report_run, capsys):
+    assert main([*eval_report_run, "--quiet"]) == 0
+    live = capsys.readouterr().out
+    assert main(["eval-cli", "view", "--last", "--terminal", "--detailed"]) == 0
+    saved = capsys.readouterr().out
+    for rendered in (live, saved):
+        for literal in ("=[b]m[/b]", "+[i]x[/i]", "[u]why[/u]"):
+            assert literal in rendered
+    assert "[b]t[/b]" in saved
+    assert main(["eval-cli", "view", "--list"]) == 0
+    assert "[b]t[/b]" in capsys.readouterr().out
+
+
+def test_eval_cli_csv_stdout_and_export_protect_text_cells(eval_report_run, capsys, tmp_path):
+    import csv
+    from contextlib import redirect_stdout
+
+    live = tmp_path / "live.csv"
+    # Model a Windows stdout stream regardless of the test host.
+    with live.open("w", encoding="utf-8", newline="\r\n") as stream, redirect_stdout(stream):
+        assert main([*eval_report_run, "--output", "csv"]) == 0
+    streams = capsys.readouterr()
+    assert "Run saved:" in streams.err
+    assert "Assertion Results" in streams.err
+    with live.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.reader(stream))
+    expected = ["'=[b]m[/b]", "'+[i]x[/i]", "' @[u]why[/u], \"x\"\nline", "0"]
+    assert rows == [
+        ["name", "output", "reason", "runtime"],
+        expected,
+        ["score", "-0.25", "", "0"],
+    ]
+
+    path = tmp_path / "saved.csv"
+    assert main(["eval-cli", "export", "--last", "-o", str(path), "-f", "csv"]) == 0
+    with path.open(newline="") as stream:
+        first, second = csv.DictReader(stream)
+    assert [first[key] for key in ("template", "output", "reason", "runtime")] == expected
+    assert first["output_type"] == "'\ttext"
+    assert first["eval_id"] == "'-id"
+    assert second["output"] == "-0.25"
+
+
+def test_eval_cli_validation_reports_paths_errors_and_warnings_literally(tmp_path, monkeypatch, capsys):
+    from rich.console import Console
+    from typer import Exit
+
+    validate_command = importlib.import_module("fi.cli.commands.validate")
+    monkeypatch.setattr(validate_command, "console", Console(width=120))
+    monkeypatch.chdir(tmp_path)
+    config = Path("[b]config.yaml")
+    data = Path("[i]empty.json")
+    data.write_text("[]", encoding="utf-8")
+    config.write_text(json.dumps({"evaluations": [{
+        "name": "[b]case[/b]", "template": "[u]missing[/u]", "data": str(data),
+    }]}), encoding="utf-8")
+
+    with pytest.raises(Exit) as exc:
+        validate_command.validate(config=config, strict=False)
+    assert exc.value.exit_code == 1
+    rendered = capsys.readouterr().out
+    assert "Validating: [b]config.yaml" in rendered
+    assert "Unknown template '[u]missing[/u]' in evaluation '[b]case[/b]'" in rendered
+    assert "Data file is empty: [i]empty.json" in rendered
+
+
+def test_eval_cli_assertion_fields_do_not_override_status(capsys):
+    from rich.console import Console
+
+    from fi.cli.assertions import (
+        AssertionOutcome,
+        AssertionReport,
+        AssertionReporter,
+        AssertionResult,
+    )
+
+    outcome = AssertionOutcome(
+        template=None, condition="[b]check[/b]", expected="[/red]", actual=0,
+        result=AssertionResult.FAILED, message="not met",
+    )
+    report = AssertionReport(outcomes=[outcome], total_assertions=1, failed=1)
+    AssertionReporter(Console(width=120)).display(report)
+    output = capsys.readouterr().out
+    for literal in ("[global]", "[b]check[/b]", "[/red]", "FAIL"):
+        assert literal in output
+
+
+def test_eval_cli_report_fields_escape_terminal_control_characters():
+    from rich.console import Console
+
+    from fi.cli.assertions import (
+        AssertionOutcome,
+        AssertionReport,
+        AssertionReporter,
+        AssertionResult,
+    )
+    from fi.cli.output.formatters import format_results
+    from fi.evals.types import BatchRunResult, EvalResult
+
+    esc, csi, delete, bell = chr(0x1B), chr(0x9B), chr(0x7F), chr(0x07)
+
+    def shown(char):
+        return "\\x%02x" % ord(char)
+
+    name = "m" + esc + "[31mred"
+    batch = BatchRunResult(eval_results=[
+        EvalResult(name=name, output="o" + csi + "2J", reason="r" + delete + esc + "]0;t" + bell),
+    ])
+    outcome = AssertionOutcome(
+        template=name, condition="c" + esc + "[2J", expected="e", actual=0,
+        result=AssertionResult.FAILED, message="not met",
+    )
+    report = AssertionReport(outcomes=[outcome], total_assertions=1, failed=1)
+    stream = io.StringIO()
+    console = Console(file=stream, width=160, color_system=None, force_terminal=False)
+
+    assert format_results(batch, "table", console) is None
+    AssertionReporter(console).display(report)
+    output = stream.getvalue()
+
+    for char in (esc, csi, delete, bell):
+        assert char not in output
+    # The fields still show, with each control character spelled out.
+    assert "m" + shown(esc) + "[31mred" in output
+    assert "o" + shown(csi) + "2J" in output
+    assert "r" + shown(delete) + shown(esc) + "]0;t" + shown(bell) in output
+    assert "c" + shown(esc) + "[2J" in output

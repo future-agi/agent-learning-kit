@@ -709,26 +709,20 @@ def test_unknown_aggregation_is_an_error_not_all(aggregation):
 # scanner that fails to instantiate fails the pipeline build instead of being
 # skipped, so content never passes unscanned. Only the build step runs.
 
-def _autoeval_pipeline(aggregation) -> "AutoEvalPipeline":
+def _autoeval_pipeline(**params) -> "AutoEvalPipeline":
     from fi.evals.autoeval import AutoEvalPipeline
-    from fi.evals.autoeval.config import AutoEvalConfig, ScannerConfig
+    from fi.evals.autoeval.config import AutoEvalConfig
 
-    config = AutoEvalConfig(
-        name="scanner_build",
-        scanners=[
-            ScannerConfig(
-                name="EvalDelegateScanner",
-                action="block",
-                params={"aggregation": aggregation},
-            )
-        ],
-    )
+    config = AutoEvalConfig.from_dict({
+        "name": "scanner_build",
+        "scanners": [{"name": "EvalDelegateScanner", "action": "block", "params": params}],
+    })
     return AutoEvalPipeline.from_config(config)
 
 
 @pytest.mark.parametrize("aggregation", ["majority", AggregationStrategy.MAJORITY])
 def test_unbuildable_scanner_fails_pipeline_build(aggregation):
-    pipeline = _autoeval_pipeline(aggregation)
+    pipeline = _autoeval_pipeline(aggregation=aggregation)
 
     with pytest.raises(ValueError, match="could not be built") as excinfo:
         pipeline._build_scanner_pipeline()
@@ -740,8 +734,100 @@ def test_unbuildable_scanner_fails_pipeline_build(aggregation):
     assert pipeline._scanner_pipeline is None
 
 
+def test_unknown_category_from_dict_fails_pipeline_construction(server):
+    from fi.evals.autoeval import AutoEvalPipeline
+    from fi.evals.autoeval.config import AutoEvalConfig
+
+    unknown = "unknown\ncategory"
+    config = AutoEvalConfig.from_dict({"scanners": [{
+        "name": "EvalDelegateScanner",
+        "params": {"categories": ["pii", unknown], "fail_open": True},
+    }]})
+    with pytest.raises(ValueError, match="EvalCategory") as excinfo:
+        AutoEvalPipeline.from_config(config)
+
+    assert repr(unknown) in str(excinfo.value)
+    config.scanners[0].enabled = False
+    AutoEvalPipeline.from_config(config)  # A disabled delegate is not built or validated.
+    assert not server["posts"]
+
+
+def test_add_and_enable_reject_unknown_category_before_mutating():
+    from fi.evals.autoeval.config import ScannerConfig
+
+    pipeline = _autoeval_pipeline(categories=["pii"])
+    scanner = ScannerConfig.from_dict({
+        "name": "EvalDelegateScanner", "params": {"categories": ["unknown"]},
+    })
+    original = pipeline.config.scanners.copy()
+    with pytest.raises(ValueError, match="EvalCategory"):
+        pipeline.add(scanner)
+    assert pipeline.config.scanners == original
+
+    pipeline.disable(scanner.name)
+    scanner.enabled = False
+    pipeline.add(scanner)
+    with pytest.raises(ValueError, match="EvalCategory"):
+        pipeline.enable(scanner.name)
+    assert not any(s.enabled for s in pipeline.config.scanners)
+
+
+def test_inherited_delegate_rejects_unknown_category_at_pipeline_construction(monkeypatch):
+    from fi.evals.autoeval.config import AutoEvalConfig
+    from fi.evals.autoeval.pipeline import AutoEvalPipeline, _SCANNER_CLASS_REGISTRY
+
+    class InheritedDelegate(EvalDelegateScanner):
+        pass
+
+    monkeypatch.setitem(_SCANNER_CLASS_REGISTRY, "InheritedDelegate", InheritedDelegate)
+    config = AutoEvalConfig.from_dict({"scanners": [{
+        "name": "InheritedDelegate", "params": {"categories": ["unknown"]},
+    }]})
+    with pytest.raises(ValueError, match="EvalCategory"):
+        AutoEvalPipeline.from_config(config)
+
+
+@pytest.mark.parametrize("category", ["pii", "unknown"])
+def test_misplaced_categories_are_rejected_on_import(category):
+    from fi.evals.autoeval.config import AutoEvalConfig
+
+    with pytest.raises(ValueError, match=r"params\.categories"):
+        AutoEvalConfig.from_dict({"scanners": [{
+            "name": "EvalDelegateScanner", "categories": [category],
+        }]})
+
+
+@pytest.mark.parametrize("key, error", [("pii ", "EvalCategory"), ("toxicity", "unselected")])
+def test_threshold_must_name_a_selected_category(key, error):
+    params = {"categories": ["pii"], "thresholds": {key: 0.05}}
+    with pytest.raises(ValueError, match=error):
+        _autoeval_pipeline(**params)
+    with pytest.raises(ValueError, match=error):
+        EvalDelegateScanner(**params)
+
+
+def test_known_category_from_dict_scans_with_its_threshold(server):
+    pipeline = _autoeval_pipeline(categories=["pii"], thresholds={"pii": 0.05}, prefer_local=False)
+    assert pipeline._scanner_pipeline is None
+    assert not server["posts"]
+    pipeline._build_scanner_pipeline()
+
+    result = pipeline._scanner_instances[0].scan(CONTENT)
+
+    assert [post["body"]["eval_name"] for post in server["posts"]] == ["pii"]
+    assert not result.passed
+    assert result.metadata["categories_failed"] == ["pii"]
+    assert _cat(result, "pii") == {"passed": False, "score": 0.1, "source": "cloud"}
+
+
+@pytest.mark.parametrize("categories", [[], "pii", ["pii", "pii"]])
+def test_invalid_category_lists_fail_at_construction(categories):
+    with pytest.raises(ValueError, match="categories"):
+        EvalDelegateScanner(categories=categories)
+
+
 def test_padded_mixed_case_aggregation_builds():
-    pipeline = _autoeval_pipeline(" ANY ")
+    pipeline = _autoeval_pipeline(aggregation=" ANY ")
 
     pipeline._build_scanner_pipeline()
 
@@ -777,26 +863,16 @@ def test_unknown_scanner_name_fails_pipeline_build(name):
 def test_a_refused_row_after_a_completed_row_still_blocks(server, status):
     # A batch denial lists the items that already ran first. A refused row decides
     # even when it is not the first result, whatever fail_open and the action say.
-    completed = {
-        "name": "toxicity",
-        "reason": "finished",
-        "runtime": 10,
-        "output": "Passed",
-        "output_type": "Pass/Fail",
-        "eval_id": "eval-0",
-    }
-    server["status"], server["body"] = status, {
-        "status": False,
-        "code": "rate_limited" if status == 429 else "BUDGET_PAUSED",
-        "message": "quota hit",
-        "completed_results": [completed],
-        "failed_index": 1,
-    }
+    passed = SimpleNamespace(output="Passed", reason="finished", status_code=None)
+    refused = SimpleNamespace(output=None, reason="quota hit", status_code=status)
     scanner = _scanner(fail_open=True, action=ScannerAction.FLAG)
+    scanner._cloud_evaluator = SimpleNamespace(
+        evaluate=lambda *args, **kwargs: SimpleNamespace(eval_results=[passed, refused])
+    )
 
     result = scanner.scan(CONTENT)
 
-    assert len(server["posts"]) == 1
+    assert server["posts"] == []
     assert not result.passed
     assert result.action == ScannerAction.BLOCK
     assert _cat(result, "toxicity") == REFUSED
@@ -877,19 +953,31 @@ def test_add_refuses_what_it_cannot_use(item):
 @pytest.mark.parametrize("bad", [{"name": None}, {"runtime": None}], ids=["null_name", "null_runtime"])
 def test_a_malformed_completed_row_does_not_turn_a_refusal_into_an_error(server, bad):
     # A completed row that does not parse must not make the refused batch an error,
-    # which fail_open would pass.
-    completed = {"name": "toxicity", "reason": "finished", "runtime": 10, "output": "Passed", **bad}
+    # which fail_open would pass. The batch has three inputs, so the malformed row
+    # sits inside the trusted prefix and reaches the parser.
+    from fi.evals.evaluator import Evaluator
+
+    valid = {"name": "toxicity", "reason": "finished", "runtime": 10, "output": "Passed"}
     server["status"], server["body"] = 429, {
         "status": False,
         "code": "rate_limited",
         "message": "quota hit",
-        "completed_results": [completed],
-        "failed_index": 1,
+        "completed_results": [{**valid, **bad}, valid],
+        "failed_index": 2,
     }
-    scanner = _scanner(fail_open=True, action=ScannerAction.FLAG)
+    evaluator = Evaluator(fi_api_key="k", fi_secret_key="s", fi_base_url=server["url"])
 
-    result = scanner.scan(CONTENT)
+    result = evaluator.evaluate(
+        eval_templates="toxicity",
+        inputs={"output": [CONTENT, CONTENT, CONTENT]},
+        skip_input_mapping=True,
+    )
 
-    assert not result.passed
-    assert result.action == ScannerAction.BLOCK
-    assert _cat(result, "toxicity") == REFUSED
+    assert len(server["posts"]) == 1
+    malformed, completed, unrun = result.eval_results
+    assert completed.output == "Passed"
+    for refused in (malformed, unrun):
+        assert refused.output is None
+        assert refused.status_code == 429
+        assert "quota hit" in refused.reason
+        assert EvalDelegateScanner._is_refusal(refused)

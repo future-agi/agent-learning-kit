@@ -377,34 +377,27 @@ class Evaluator(APIKeyAuth):
                         )
                     )
                 except EvaluationBatchDenied as denial:
-                    # Keep the items that already ran; mark the rest as refused. A completed
-                    # row that does not parse is refused too, so the refusal never becomes
-                    # an error, and the server's index cannot ask for more rows than the batch.
+                    # Trust only the prefix backed by both progress fields. A denial
+                    # means at least one submitted input did not run.
                     size = _batch_size(inputs)
-                    completed = []
-                    for row in denial.completed_results[:size]:
+                    rows = denial.completed_results
+                    failed_index = denial.failed_index if denial.failed_index is not None else len(rows)
+                    prefix_size = max(0, min(failed_index, len(rows), size - 1))
+                    for row in rows[:prefix_size]:
                         try:
-                            completed.extend(
-                                EvalResponseHandler.convert_to_batch_results(
-                                    {"result": [{"evaluations": [row]}]}
-                                ).eval_results
-                            )
+                            (parsed,) = EvalResponseHandler.convert_to_batch_results(
+                                {"result": [{"evaluations": [row]}]}
+                            ).eval_results
                         except Exception:
-                            completed.append(
-                                EvalResult(
-                                    name=eval_name, output=None, reason=str(denial), runtime=0,
-                                    status_code=denial.status_code,
-                                )
+                            parsed = EvalResult(
+                                name=eval_name, output=None, reason=str(denial), runtime=0,
+                                status_code=denial.status_code,
                             )
-                    all_results.extend(completed)
-                    failed_index = denial.failed_index
-                    if failed_index is None:
-                        failed_index = len(denial.completed_results)
-                    failed_index = min(max(failed_index, 0), size)
-                    refused = max(size - failed_index, 1)
+                        all_results.append(parsed)
+                    refused = size - prefix_size
                     logging.getLogger(__name__).error(
                         f"Evaluation refused for {refused} item(s) from index "
-                        f"{failed_index}: {denial}"
+                        f"{prefix_size}: {denial}"
                     )
                     failed_inputs.append(future_to_input[future])
                     all_results.extend(

@@ -7,12 +7,20 @@ from typing import Optional, Dict, Any
 from enum import Enum
 
 import typer
+from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
+from rich.text import Text
 
 from fi.cli.config.loader import load_config, load_test_data
 from fi.cli.output.formatters import format_results
 from fi.cli.output.reporters import ResultReporter
-from fi.cli.utils.console import console, print_error, print_success, print_warning
+from fi.cli.utils.console import (
+    console,
+    print_error,
+    print_success,
+    print_warning,
+    terminal_safe,
+)
 from fi.cli.assertions import (
     AssertionEvaluator,
     AssertionReporter,
@@ -130,12 +138,15 @@ def run(
     from fi.evals.evaluator import Evaluator
     from fi.evals.local import HybridEvaluator
 
+    # Keep serialized reports on stdout; progress and diagnostics belong on stderr.
+    diagnostics = console if output == "table" else Console(stderr=True)
+
     # Handle offline mode implications
     effective_mode = mode
     if offline:
         if mode == ExecutionModeOption.cloud:
             effective_mode = ExecutionModeOption.local
-            print_warning("Offline mode enabled - switching from cloud to local mode")
+            print_warning("Offline mode enabled - switching from cloud to local mode", console=diagnostics)
 
     # Check for API keys (only required for cloud/hybrid modes)
     api_key = os.environ.get("FI_API_KEY")
@@ -145,13 +156,15 @@ def run(
         if effective_mode == ExecutionModeOption.cloud:
             print_warning(
                 "API keys not found in environment.\n"
-                "Set FI_API_KEY and FI_SECRET_KEY environment variables."
+                "Set FI_API_KEY and FI_SECRET_KEY environment variables.",
+                console=diagnostics,
             )
             if not dry_run:
                 raise typer.Exit(1)
         elif effective_mode == ExecutionModeOption.hybrid:
             print_warning(
-                "API keys not found - hybrid mode will only run local metrics."
+                "API keys not found - hybrid mode will only run local metrics.",
+                console=diagnostics,
             )
 
     # Load configuration or use CLI arguments
@@ -165,10 +178,10 @@ def run(
         try:
             eval_config = load_config(config)
         except FileNotFoundError as e:
-            print_error(str(e))
+            print_error(str(e), console=diagnostics)
             raise typer.Exit(1)
         except ValueError as e:
-            print_error(f"Configuration error: {e}")
+            print_error(f"Configuration error: {e}", console=diagnostics)
             raise typer.Exit(1)
 
         defaults = {
@@ -191,7 +204,7 @@ def run(
             try:
                 test_data = load_test_data(eval_def.data)
             except FileNotFoundError:
-                print_error(f"Data file not found: {eval_def.data}")
+                print_error(f"Data file not found: {eval_def.data}", console=diagnostics)
                 raise typer.Exit(1)
 
             templates = eval_def.templates or [eval_def.template]
@@ -207,7 +220,8 @@ def run(
     if dry_run:
         print_success(
             f"Configuration valid!\n"
-            f"Would run {len(evaluations)} evaluation(s) in {effective_mode.value} mode."
+            f"Would run {len(evaluations)} evaluation(s) in {effective_mode.value} mode.",
+            console=diagnostics,
         )
         return
 
@@ -220,13 +234,14 @@ def run(
             if not llm_instance.is_available():
                 print_warning(
                     f"Local LLM '{local_llm}' is not available. "
-                    "Make sure Ollama is running: `ollama serve`"
+                    "Make sure Ollama is running: `ollama serve`",
+                    console=diagnostics,
                 )
                 llm_instance = None
             elif not quiet:
-                print_success(f"Local LLM initialized: {local_llm}")
+                print_success(f"Local LLM initialized: {local_llm}", console=diagnostics)
         except Exception as e:
-            print_warning(f"Failed to initialize local LLM: {e}")
+            print_warning(f"Failed to initialize local LLM: {e}", console=diagnostics)
             llm_instance = None
 
     # Initialize evaluator(s) based on mode
@@ -249,7 +264,7 @@ def run(
             offline_mode=True,
         )
         if not quiet:
-            print_success("Running in local mode (no cloud API calls)")
+            print_success("Running in local mode (no cloud API calls)", console=diagnostics)
     else:
         # Hybrid mode - use hybrid evaluator with cloud fallback
         if api_key and secret_key:
@@ -266,7 +281,7 @@ def run(
             offline_mode=offline,
         )
         if not quiet:
-            print_success("Running in hybrid mode (auto-routing local/cloud)")
+            print_success("Running in hybrid mode (auto-routing local/cloud)", console=diagnostics)
 
     all_results = []
     local_metrics_run = 0
@@ -340,34 +355,34 @@ def run(
     if not quiet:
         with Progress(
             SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console,
+            TextColumn("{task.description}", style="progress.description", markup=False),
+            console=diagnostics,
         ) as progress:
             for eval_def in evaluations:
+                shown_template = terminal_safe(eval_def['template'], multiline=False)
                 task = progress.add_task(
-                    f"Running {eval_def['template']}...",
+                    f"Running {shown_template}...",
                     total=None
                 )
 
                 try:
                     run_evaluation(eval_def)
-                    progress.update(task, description=f"[green]✓[/green] {eval_def['template']}")
+                    progress.update(task, description=f"✓ {shown_template}")
                 except Exception as e:
-                    progress.update(task, description=f"[red]✗[/red] {eval_def['template']}: {e}")
-                    if not quiet:
-                        console.print(f"[red]Error running {eval_def['template']}: {e}[/red]")
+                    shown_error = terminal_safe(e)
+                    progress.update(task, description=f"✗ {shown_template}: {shown_error}")
+                    diagnostics.print(
+                        Text(f"Error running {shown_template}: {shown_error}", style="red")
+                    )
 
                 progress.remove_task(task)
     else:
         for eval_def in evaluations:
-            try:
-                run_evaluation(eval_def)
-            except Exception as e:
-                console.print(f"[red]Error: {e}[/red]", file=sys.stderr)
+            run_evaluation(eval_def)  # The CLI reports exceptions on stderr.
 
     # Show execution summary in hybrid mode
     if not quiet and effective_mode == ExecutionModeOption.hybrid:
-        console.print(
+        diagnostics.print(
             f"\n[dim]Executed: {local_metrics_run} local, {cloud_metrics_run} cloud[/dim]"
         )
 
@@ -382,9 +397,13 @@ def run(
     # For non-table formats, print the result
     if output != "table" and result_str:
         if output_file:
-            print_success(f"Results saved to: {output_file}")
+            print_success(f"Results saved to: {output_file}", console=diagnostics)
+        elif output == "csv" and hasattr(sys.stdout, "buffer"):
+            # The CSV writer supplies CRLF; bypass stdout's newline translation.
+            payload = result_str.encode(sys.stdout.encoding or "utf-8", sys.stdout.errors or "strict")
+            typer.echo(payload, file=sys.stdout, nl=False)
         else:
-            console.print(result_str)
+            print(result_str, end="" if result_str.endswith("\n") else "\n")
 
     # Print summary for table output
     if output == "table" and not quiet:
@@ -406,8 +425,9 @@ def run(
         )
 
         if not quiet:
-            console.print(f"\n[dim]Run saved: {record.run_id}[/dim]")
-            console.print("[dim]View with: fi view --last[/dim]")
+            shown_run_id = terminal_safe(record.run_id, multiline=False)
+            diagnostics.print(Text(f"\nRun saved: {shown_run_id}", style="dim"))
+            diagnostics.print("[dim]View with: fi view --last[/dim]")
 
     # Check assertions if configured
     if check_assertions and 'eval_config' in dir() and eval_config is not None:
@@ -434,8 +454,8 @@ def run(
 
             # Display assertion report
             if not quiet and report.total_assertions > 0:
-                reporter = AssertionReporter(console)
-                console.print()  # Blank line before assertions
+                reporter = AssertionReporter(diagnostics)
+                diagnostics.print()  # Blank line before assertions
                 reporter.display(report)
                 reporter.display_summary_line(report)
 

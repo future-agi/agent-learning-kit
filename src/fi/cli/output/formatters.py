@@ -3,10 +3,13 @@
 import csv
 import io
 import json
-from typing import Optional
+from typing import Iterator, Optional
 
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
+
+from fi.cli.utils.console import terminal_safe
 
 
 def format_results(
@@ -56,10 +59,10 @@ def _print_table(results, console: Console) -> None:
 
     for r in results:
         table.add_row(
-            r.name,
-            str(r.output) if r.output is not None else "-",
-            (r.reason or "-")[:80],
-            str(r.runtime),
+            Text(terminal_safe(r.name, multiline=False)),
+            Text(terminal_safe(r.output) if r.output is not None else "-"),
+            Text(terminal_safe((r.reason or "-")[:80])),
+            Text(terminal_safe(r.runtime, multiline=False)),
         )
 
     console.print(table)
@@ -77,12 +80,24 @@ def _to_json(results) -> str:
     return json.dumps(rows, indent=2, default=str)
 
 
+def csv_safe_row(*cells: object) -> Iterator[object]:
+    """Mark formula-like text as literal without changing numeric cells or blanks."""
+    for cell in cells:
+        if isinstance(cell, str) and (
+            cell.startswith(("\t", "\r", "\n"))
+            or cell.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
+        ):
+            yield "'" + cell
+        else:
+            yield cell
+
+
 def _to_csv(results) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["name", "output", "reason", "runtime"])
     for r in results:
-        writer.writerow([r.name, r.output, r.reason, r.runtime])
+        writer.writerow(csv_safe_row(r.name, r.output, r.reason, r.runtime))
     return buf.getvalue()
 
 
