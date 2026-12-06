@@ -131,8 +131,10 @@ interface EvalResult {
    * - `'EVALUATION_RESULT_INVALID'`: the row was missing, malformed or not finished.
    * - `'EVALUATION_REQUEST_FAILED'`: the evaluation request did not complete.
    *
-   * Parsing a response with `EvalResponseHandler` directly can also yield
-   * `'EVALUATION_INCOMPLETE'` for a pending row. Local evaluator results carry
+   * `'EVALUATION_INCOMPLETE'` marks a row still pending: from `evaluate()` when
+   * an omitted-`isAsync` batch row is not finished by the poll deadline (the
+   * row keeps its `eval_id`), or from parsing a response with
+   * `EvalResponseHandler` directly. Local evaluator results carry
    * the local metric's own reason string.
    */
   reason?: string;
@@ -349,12 +351,25 @@ interface EvaluateOptions {
   /** Platform for logging results ('langfuse') */
   platform?: string;
   /**
-   * Sends `is_async` to the backend. `evaluate()` still resolves to a
-   * `BatchRunResult` and returns no pollable handle: a row without a usable
-   * output (for example, one still pending) comes back with
-   * `reason: 'EVALUATION_RESULT_INVALID'` and no `eval_id`, and the batch
-   * `status` is `'incomplete'`. For async runs use `Evaluator.submit()`, then
-   * `Execution.wait()` or `Evaluator.getExecution(id)`.
+   * Sends `is_async` to the backend.
+   *
+   * When omitted: if the first input value in the payload is an array of
+   * length greater than one, the batch is submitted once with `is_async: true`.
+   * Each returned row is polled (2 s backoff growing to 10 s, one 600 s deadline
+   * for the whole batch). `evaluate()` resolves to the same `BatchRunResult`
+   * shape, rows in input order. A row still running at the deadline comes
+   * back with `reason: 'EVALUATION_INCOMPLETE'` and its `eval_id`, so it can
+   * be polled later with `Evaluator.getExecution(id)`; the batch `status` is
+   * then `'incomplete'`. A single row of any template uses one blocking request.
+   *
+   * `false`: one blocking request, as before.
+   *
+   * For long agent evaluations, pass `isAsync: true` and poll for the result
+   * with `Evaluator.getExecution(id)` if you have the ID. Explicit `true`
+   * does not poll or return a handle: a pending row comes back with reason
+   * `'EVALUATION_RESULT_INVALID'` and no `eval_id`, and the batch status is
+   * `'incomplete'`. To receive a pollable handle, use `Evaluator.submit()`
+   * instead, then call `Execution.wait()`.
    */
   isAsync?: boolean;
   /** Enable error localization to identify specific failure points */

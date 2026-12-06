@@ -10,6 +10,11 @@ The same server, and a scripted session for ``HttpClient.request``, also check
 that an eval POST is never sent twice once it may have reached the server: the
 server finishes (and bills) an eval even when the client stops waiting. Only a
 connect failure on the first hop, with no response received, is sent again.
+
+With ``is_async`` omitted, a batch of more than one row is sent once with
+``is_async=True`` and each row is then polled with GET until it finishes or one
+batch deadline passes; the fake server scripts those GETs per eval_id and the
+evaluator's clock and sleep are replaced so no test waits in real time.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ import json
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
@@ -65,11 +71,18 @@ def _denial(status: int, completed: int) -> tuple[int, dict]:
 
 
 class _FakeBackend:
-    """Serves a scripted reply per POST to the eval route; repeats the last one."""
+    """Serves a scripted reply per POST to the eval route; repeats the last one.
 
-    def __init__(self, replies: list[tuple]) -> None:
+    A GET to the eval route reads ``eval_id`` from the query and plays that id's
+    scripted replies in turn (repeating the last); an unknown id gets the 400
+    the backend sends.
+    """
+
+    def __init__(self, replies: list[tuple], polls: dict[str, list[tuple]] | None = None) -> None:
         self.replies = replies
+        self.polls = polls or {}
         self.posts: list[dict] = []
+        self.gets: list[str] = []
         backend = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -82,6 +95,23 @@ class _FakeBackend:
                 backend.posts.append(body)
                 index = min(len(backend.posts), len(backend.replies)) - 1
                 self._send(*backend.replies[index])
+
+            def do_GET(self):
+                # The client may send a body even on a GET; read it all.
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                url = urlsplit(self.path)
+                if url.path != EVAL_ROUTE:
+                    backend.gets.append(url.path)
+                    self._send(404, {"status": False, "message": "not found"})
+                    return
+                eval_id = parse_qs(url.query).get("eval_id", [""])[0]
+                backend.gets.append(eval_id)
+                script = backend.polls.get(eval_id)
+                if not script:
+                    self._send(400, {"status": False, "result": "Evaluation not found."})
+                    return
+                seen = backend.gets.count(eval_id)
+                self._send(*script[min(seen, len(script)) - 1])
 
             def _send(self, status: int, payload: dict, headers: dict | None = None) -> None:
                 data = json.dumps(payload).encode()
@@ -109,17 +139,40 @@ class _FakeBackend:
         self.server.server_close()
 
 
-def _evaluate(backend: _FakeBackend, texts: list[str]):
+API_KEY = "synthetic-api-key"
+
+
+class _FakeClock:
+    """Monotonic clock that moves only when the evaluator sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _evaluate(backend: _FakeBackend, texts: list[str], clock: _FakeClock | None = None, **options):
     evaluator = Evaluator(
-        fi_api_key="synthetic-api-key",
+        fi_api_key=API_KEY,
         fi_secret_key="synthetic-secret-key",
         fi_base_url=backend.url,
         timeout=10,
     )
+    # A polled batch never waits in real time.
+    clock = clock or _FakeClock()
+    evaluator._clock = clock.monotonic
+    evaluator._sleep = clock.sleep
+    options.setdefault("skip_input_mapping", True)
     return evaluator.evaluate(
         eval_templates=EVAL_NAME,
         inputs={"text": texts},
-        skip_input_mapping=True,
+        **options,
     )
 
 
@@ -211,6 +264,208 @@ def test_connect_failure_after_a_redirect_is_not_resent():
     assert len(backend.posts) == 1
     assert len(result.eval_results) == 1
     assert result.eval_results[0].output is None
+
+
+# is_async omitted: only batches of more than one row are submitted async and polled.
+
+
+def _accepted(*eval_ids: str) -> tuple[int, dict]:
+    """The async POST answer: one eval_id per row, in input order."""
+    return 200, {
+        "status": True,
+        "result": [
+            {
+                "evaluations": [
+                    {"name": EVAL_NAME, "output_type": "Pass/Fail", "eval_id": eval_id}
+                    for eval_id in eval_ids
+                ]
+            }
+        ],
+    }
+
+
+def _ran(count: int) -> tuple[int, dict]:
+    """The blocking POST answer for ``count`` rows."""
+    return 200, {"status": True, "result": [{"evaluations": [_completed(i) for i in range(count)]}]}
+
+
+def _running() -> tuple[int, dict]:
+    return 200, {
+        "status": True,
+        "result": {"eval_status": "processing", "result": "Evaluation is being processed."},
+    }
+
+
+def _row(eval_id: str, status: str, value, **extra) -> tuple[int, dict]:
+    record = {
+        "eval_id": eval_id,
+        "name": EVAL_NAME,
+        "input_data": {"text": "x"},
+        "reason": f"checked {eval_id}",
+        "runtime": 7,
+        "model": "turing_flash",
+        "output_type": "Pass/Fail",
+        "value": value,
+        "error_localizer_enabled": False,
+        **extra,
+    }
+    return 200, {"status": True, "result": {"eval_status": status, "result": record}}
+
+
+def test_batch_with_is_async_omitted_is_sent_once_as_async_and_polled_in_input_order():
+    # row-1 finishes first and row-2 last: results still follow the input order.
+    polls = {
+        "row-0": [_running(), _row("row-0", "completed", "Passed")],
+        "row-1": [_row("row-1", "completed", "Failed")],
+        "row-2": [_running(), _running(), _row("row-2", "completed", "Passed")],
+    }
+    clock = _FakeClock()
+    with _FakeBackend([_accepted("row-0", "row-1", "row-2")], polls) as backend:
+        result = _evaluate(backend, ["a", "b", "c"], clock)
+
+    assert len(backend.posts) == 1
+    assert backend.posts[0]["is_async"] is True
+    assert backend.posts[0]["inputs"] == {"text": ["a", "b", "c"]}
+    # A finished row is not read again.
+    assert backend.gets == ["row-0", "row-1", "row-2", "row-0", "row-2", "row-2"]
+    assert clock.sleeps == [2.0, 4.0, 8.0]
+    assert [r.eval_id for r in result.eval_results] == ["row-0", "row-1", "row-2"]
+    assert [r.output for r in result.eval_results] == ["Passed", "Failed", "Passed"]
+    assert [r.reason for r in result.eval_results] == [
+        "checked row-0", "checked row-1", "checked row-2"
+    ]
+    assert all(r.status_code is None and r.runtime == 7 for r in result.eval_results)
+
+
+def test_rows_unfinished_at_the_deadline_name_their_eval_id_and_are_not_resent(monkeypatch):
+    sent: list[RequestConfig] = []
+    send = HttpClient.request
+
+    def recording_send(self, config, response_handler=None):
+        sent.append(config)
+        return send(self, config, response_handler=response_handler)
+
+    monkeypatch.setattr(HttpClient, "request", recording_send)
+    polls = {
+        "row-0": [_row("row-0", "completed", "Passed")],
+        "row-1": [_running()],  # never finishes
+    }
+    clock = _FakeClock()
+    with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
+        result = _evaluate(backend, ["a", "b"], clock)
+
+    assert len(backend.posts) == 1
+    # One deadline for the whole batch; the backoff stops growing at 10 s.
+    assert clock.now <= 600
+    assert clock.sleeps[:5] == [2.0, 4.0, 8.0, 10.0, 10.0]
+    assert max(clock.sleeps) == 10.0
+    # Each GET is sent once (the poll loop is the retry) and waits no longer
+    # than the request timeout (10 s here) or the time left: 6 s on the last one.
+    polled = [config for config in sent if config.method is HttpMethod.GET]
+    assert len(polled) == len(backend.gets)
+    assert all(config.retry_attempts == 1 for config in polled)
+    assert all(1 <= config.timeout <= 10 for config in polled)
+    assert polled[-1].timeout == 6
+    assert backend.gets.count("row-0") == 1
+    assert backend.gets.count("row-1") > 1
+
+    finished, unfinished = result.eval_results
+    assert finished.output == "Passed"
+    assert unfinished.output is None
+    assert unfinished.eval_id == "row-1"
+    assert "row-1" in unfinished.reason
+    assert "processing" in unfinished.reason
+    assert unfinished.status_code is None
+
+
+@pytest.mark.parametrize(
+    "denial, status_code",
+    [({"code": "RATE_LIMITED"}, 429), ({"code": "FREE_TIER_LIMIT"}, 402), (None, None)],
+)
+def test_a_failed_row_keeps_the_failure_shape(denial, status_code):
+    extra = {"error_message": "Evaluation rate limit reached."}
+    if denial is not None:
+        extra["denial"] = denial
+    polls = {
+        "row-0": [_row("row-0", "failed", None, **extra)],
+        "row-1": [_row("row-1", "completed", "Passed")],
+    }
+    with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 1
+    failed, passed = result.eval_results
+    assert failed.name == EVAL_NAME
+    assert failed.output is None
+    assert failed.reason == "Evaluation rate limit reached."
+    assert failed.eval_id == "row-0"
+    assert failed.status_code == status_code
+    assert passed.output == "Passed"
+
+
+def test_a_row_whose_result_cannot_be_read_names_its_eval_id():
+    # The backend answers 400 for an id it does not know: final, not polled again.
+    polls = {"row-0": [_row("row-0", "completed", "Passed")]}
+    with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 1
+    assert backend.gets.count("row-1") == 1
+    unread = result.eval_results[1]
+    assert unread.output is None
+    assert unread.eval_id == "row-1"
+    assert "row-1" in unread.reason
+
+
+def test_single_row_with_is_async_omitted_stays_one_blocking_request():
+    with _FakeBackend([_ran(1)]) as backend:
+        result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert backend.posts[0]["is_async"] is False
+    assert backend.gets == []
+    assert [r.output for r in result.eval_results] == ["Passed"]
+
+
+def test_explicit_is_async_true_returns_only_the_acknowledgement():
+    with _FakeBackend([_accepted("row-0", "row-1")]) as backend:
+        result = _evaluate(backend, ["a", "b"], is_async=True)
+
+    assert len(backend.posts) == 1
+    assert backend.posts[0]["is_async"] is True
+    assert backend.gets == []
+    assert [r.eval_id for r in result.eval_results] == ["row-0", "row-1"]
+    assert all(r.output is None for r in result.eval_results)
+
+
+def test_explicit_is_async_false_blocks_on_a_batch():
+    with _FakeBackend([_ran(2)]) as backend:
+        result = _evaluate(backend, ["a", "b"], is_async=False)
+
+    assert len(backend.posts) == 1
+    assert backend.posts[0]["is_async"] is False
+    assert backend.gets == []
+    assert [r.eval_id for r in result.eval_results] == ["eval-0", "eval-1"]
+
+
+def test_single_agent_row_with_cached_metadata_stays_one_blocking_request(monkeypatch):
+    from fi.evals.core import cloud_registry
+
+    with _FakeBackend([_ran(1)]) as backend:
+        monkeypatch.setitem(
+            cloud_registry._CACHE,
+            cloud_registry._cache_key(backend.url, API_KEY),
+            {EVAL_NAME: {
+                "name": EVAL_NAME,
+                "config": {"eval_type_id": "AgentEvaluator", "required_keys": ["text"]},
+            }},
+        )
+        result = _evaluate(backend, ["a"], skip_input_mapping=False)
+
+    assert len(backend.posts) == 1
+    assert backend.posts[0]["is_async"] is False
+    assert backend.gets == []
+    assert [r.output for r in result.eval_results] == ["Passed"]
 
 
 # HttpClient.request directly, through a scripted session: no server, no network.
