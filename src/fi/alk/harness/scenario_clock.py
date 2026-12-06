@@ -200,11 +200,14 @@ def sends_dates(
     replays_pre_run: bool = True,
 ) -> bool:
     """Whether a date or `{date:...}` occurs in fields this runner sends unmoved."""
-    # Older sources store (starts_with, pre_run), with fixture in slot 2 before it was split out.
-    legacy = getattr(scenario, "sent_as_written", ()) or ()
 
     def authored(name: str, slot: int) -> Any:
-        return getattr(scenario, name, legacy[slot] if slot < len(legacy) else None)
+        try:
+            return getattr(scenario, name)
+        except AttributeError:
+            # Older sources store (starts_with, pre_run), sometimes followed by the fixture.
+            legacy = getattr(scenario, "sent_as_written", ()) or ()
+            return legacy[slot] if slot < len(legacy) else None
 
     scan_fixture = _fixture_names_date if projects_voice_fixture else _names_date
     return (

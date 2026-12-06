@@ -1606,8 +1606,21 @@ def test_a_date_the_run_sends_as_written_holds_the_trial_as_before_and_moves_not
     assert ("mark_unhealthy", 0) not in moved.seen
 
 
-@pytest.mark.parametrize("dated_field,held", [("starts_with", True), ("pre_run", False)])
-def test_direct_chat_holds_only_for_a_dated_legacy_opening(tmp_path: Path, dated_field: str, held: bool) -> None:
+@pytest.mark.parametrize(
+    "connector,enabled,sent,held",
+    [
+        ("retell_chat", False, _SENT_WITH_A_DATE["starts_with"][:2], True),
+        ("retell_chat", False, _SENT_WITH_A_DATE["pre_run"][:2], False),
+        ("voice", False, _SENT_WITH_A_DATE["pre_run"][:2], False),
+        ("voice", True, _SENT_WITH_A_DATE["pre_run"][:2], True),
+        ("voice", True, _SENT_WITH_A_DATE["starts_with"][:2], False),
+        ("voice", False, _SENT_WITH_A_DATE["fixture"], True),
+        ("voice", False, (None, None, {"origin": {"day": "2026-11-20"}}), False),
+    ],
+)
+def test_only_legacy_dates_the_job_sends_hold_the_trial(
+    tmp_path: Path, connector: str, enabled: bool, sent: tuple[Any, ...], held: bool
+) -> None:
     @dataclass
     class LegacyScenario(FakeScenario):
         solution: list[dict[str, Any]] = field(default_factory=list)
@@ -1615,9 +1628,10 @@ def test_direct_chat_holds_only_for_a_dated_legacy_opening(tmp_path: Path, dated
 
     given = LegacyScenario(
         "s1", "id-s1", sub_goals=[FakeSubGoal("booked", lambda w, c: None)],
-        solution=_booking("2026-11-06"), sent_as_written=_SENT_WITH_A_DATE[dated_field][:2],
+        solution=_booking("2026-11-06"), sent_as_written=sent,
     )
-    moved = _moving(scenarios=[given], runner=_chat_runner(tmp_path, "retell_chat", False))
+    runner = _voice_runner(enabled) if connector == "voice" else _chat_runner(tmp_path, connector, enabled)
+    moved = _moving(scenarios=[given], runner=runner)
 
     if held:
         assert moved.receipt.failure is not None
@@ -1627,6 +1641,17 @@ def test_direct_chat_holds_only_for_a_dated_legacy_opening(tmp_path: Path, dated
     else:
         assert moved.receipt.status == "passed"
         assert moved.runner.calls == [("s1", 0)]
+
+
+def test_present_split_fields_do_not_read_the_legacy_tuple() -> None:
+    class SplitScenario:
+        starts_with = pre_run = voice_fixture = None
+
+        @property
+        def sent_as_written(self) -> tuple[Any, ...]:
+            raise AssertionError("legacy tuple was read")
+
+    assert not scenario_clock.sends_dates(SplitScenario())
 
 
 def test_a_fixture_control_date_holds_a_runner_with_no_declared_projection() -> None:
@@ -1639,11 +1664,22 @@ def test_a_fixture_control_date_holds_a_runner_with_no_declared_projection() -> 
     assert moved.runner.calls == []
 
 
-def _voice_runner() -> _DatedRunner:
+def _voice_runner(enabled: bool = False) -> _DatedRunner:
+    from types import SimpleNamespace
+
     from fi.alk.harness.call_runner import CallRunnerImpl
+    from fi.alk.harness.job import ExecutionMode
+
+    job = SimpleNamespace(
+        execution=ExecutionMode.HOSTED,
+        metadata={"actors": {"enabled": enabled, "share": [0.0, 1.0]}},
+    )
 
     class VoiceRunner(_DatedRunner):
+        _context = SimpleNamespace(job=job)
         projects_voice_fixture = CallRunnerImpl.projects_voice_fixture
+        sends_starts_with = CallRunnerImpl.sends_starts_with
+        replays_pre_run = CallRunnerImpl.replays_pre_run
 
     return VoiceRunner()
 

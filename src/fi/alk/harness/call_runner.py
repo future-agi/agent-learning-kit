@@ -136,7 +136,7 @@ from .call_actor import (
 )
 from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, call_sealed
 from .hosted_scheduler import Scenario as HostedScenario
-from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, job_actors_switch
+from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, actors_on, job_actors_switch
 from .isolated_process import run_json_worker
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
@@ -5329,8 +5329,14 @@ class CallRunnerImpl:
     """Satisfies `hosted_scheduler.CallRunner`. See the module docstring for the three
     sub-systems this class implements."""
 
+    # Voice places a call rather than sending an authored opening message.
+    sends_starts_with = False
     # Only caller facts and the selected phone are sent from the voice fixture.
     projects_voice_fixture = True
+
+    @property
+    def replays_pre_run(self) -> bool:
+        return actors_on(job_actors_switch(self._context.job))
 
     def __init__(
         self,
