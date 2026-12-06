@@ -208,6 +208,7 @@ class Guardrails:
             TopicRestrictionScanner,
             RegexScanner,
             RegexPattern,
+            ScannerAction,
         )
 
         scanners = []
@@ -251,18 +252,28 @@ class Guardrails:
             ))
 
         if scanner_config.regex_patterns or scanner_config.predefined_patterns:
-            custom_patterns = []
+            # A scanner reports one action, so custom patterns are grouped into one
+            # RegexScanner per configured action. Predefined patterns keep the
+            # scanner's default action ("flag").
+            default_action = RegexScanner.default_action
+            groups: Dict[ScannerAction, List[RegexPattern]] = {}
+            if scanner_config.predefined_patterns:
+                groups[default_action] = []
             for pattern_config in scanner_config.regex_patterns:
-                custom_patterns.append(RegexPattern(
+                action = ScannerAction(pattern_config.action)
+                groups.setdefault(action, []).append(RegexPattern(
                     name=pattern_config.name,
                     pattern=pattern_config.pattern,
                     confidence=pattern_config.confidence,
+                    action=action,
                     description=pattern_config.description,
                 ))
-            scanners.append(RegexScanner(
-                patterns=scanner_config.predefined_patterns,
-                custom_patterns=custom_patterns if custom_patterns else None,
-            ))
+            for action, custom_patterns in groups.items():
+                scanners.append(RegexScanner(
+                    action=action,
+                    patterns=scanner_config.predefined_patterns if action is default_action else None,
+                    custom_patterns=custom_patterns or None,
+                ))
 
         if scanners:
             self.scanner_pipeline = ScannerPipeline(
@@ -826,7 +837,7 @@ class Guardrails:
         if r.category == "refused":
             return True
         if r.model.startswith("scanner:"):
-            return not r.passed and self._effective_action(r.action) == "block"
+            return not r.passed and self._scanner_action(r) == "block"
         category_config = self.config.categories.get(r.category)
         if category_config is None:
             return not r.passed
@@ -950,18 +961,18 @@ class Guardrails:
             if action == "warn":
                 warn_categories.add(category)
 
-        # Scanner findings carry their own action. Only backend results go
-        # through category policy, quorum or weight calculations below.
+        # Each scanner finding is decided on its own by _scanner_action, the same
+        # under every strategy: one that blocks is in blocked_categories above,
+        # whatever the backend votes or weights. Only backend results go through
+        # the quorum or weight calculations below.
         backend_results = []
         for result in processed_results:
             if not result.model.startswith("scanner:"):
                 backend_results.append(result)
-            elif (
-                not result.passed
-                and result.action in ("flag", "warn")
-                and result.category not in ("safe", "empty", "error", "refused")
-            ):
-                flag(result.category, result.action)
+            elif not result.passed and result.category not in ("safe", "empty", "error", "refused"):
+                action = self._scanner_action(result)
+                if action != "block":
+                    flag(result.category, action)
 
         # A refused check always blocks: no strategy, threshold or action lowers it.
         if any(r.category == "refused" for r in processed_results) and "refused" not in blocked_categories:
@@ -1042,6 +1053,20 @@ class Guardrails:
         """
         category_config = self.config.categories.get(category)
         return self._effective_action(category_config.action if category_config else "block")
+
+    def _scanner_action(self, r: GuardrailResult) -> str:
+        """Effective action for a failed scanner finding, the same under every strategy.
+
+        A scanner "block" or "redact" always blocks. A scanner "flag" or "warn"
+        takes its category's action: it blocks when the category has no config
+        or its action blocks, and is flagged or warned when the category's action
+        is "flag" or "warn". A result outside any category ("safe", "empty",
+        "error", "refused") keeps the scanner's action.
+        """
+        action = self._effective_action(r.action)
+        if action == "block" or r.category in ("safe", "empty", "error", "refused"):
+            return action
+        return self._category_action(r.category)
 
     def _apply_thresholds(
         self,

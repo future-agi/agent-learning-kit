@@ -31,9 +31,12 @@ from fi.evals.guardrails.config import (
     AggregationStrategy,
     GuardrailModel,
     GuardrailsConfig,
+    LanguageConfig,
     RailType,
+    RegexPatternConfig,
     SafetyCategory,
     ScannerConfig,
+    TopicConfig,
 )
 from fi.evals.guardrails.scanners import (
     JailbreakScanner,
@@ -764,6 +767,8 @@ def test_error_block_categories_keep_only_blocking_results(monkeypatch):
     g.config.categories["hate_speech"] = SafetyCategory(
         name="hate_speech", threshold=0.7, action="flag"
     )
+    g.config.categories["urls"] = SafetyCategory(name="urls", action="flag")
+    g.config.categories["secrets"] = SafetyCategory(name="secrets", action="warn")
 
     def _backend(category, score):
         return GuardrailResult(passed=False, category=category, score=score, model=M1.value)
@@ -772,12 +777,17 @@ def test_error_block_categories_keep_only_blocking_results(monkeypatch):
         GuardrailResult(
             passed=False, category="jailbreak", score=0.9, model="scanner:jailbreak", action="block"
         ),
-        # A scanner flag or warn did not block, so it is not a blocked category.
+        # A scanner flag or warn in a category whose action is "flag" or "warn"
+        # does not block, so it is not a blocked category.
         GuardrailResult(
             passed=False, category="urls", score=0.9, model="scanner:malicious_url", action="flag"
         ),
         GuardrailResult(
             passed=False, category="secrets", score=0.9, model="scanner:secrets", action="warn"
+        ),
+        # A scanner flag in a category with no config blocks.
+        GuardrailResult(
+            passed=False, category="custom_pattern", score=0.8, model="scanner:regex", action="flag"
         ),
         GuardrailResult(
             passed=False, category="private_data", score=0.9, model="scanner:custom", action="redact"
@@ -798,7 +808,8 @@ def test_error_block_categories_keep_only_blocking_results(monkeypatch):
     ]
 
     assert g._error_block_categories(results) == [
-        "error", "jailbreak", "private_data", "toxicity", "pii", "violence", "unlisted", "refused"
+        "error", "jailbreak", "custom_pattern", "private_data", "toxicity", "pii", "violence",
+        "unlisted", "refused",
     ]
 
     # Same threshold and action decision as aggregation for the backend results.
@@ -1225,14 +1236,19 @@ def test_flags_in_different_categories_need_no_quorum(monkeypatch, aggregation):
 
 
 @pytest.mark.parametrize("aggregation", ["all", "majority"])
-def test_scanner_flag_is_reported_with_safe_backend(monkeypatch, aggregation):
+@pytest.mark.parametrize("policy", [None, "flag"], ids=["unconfigured", "flag"])
+def test_scanner_flag_with_safe_backend_follows_category_policy(monkeypatch, aggregation, policy):
+    # A safe backend is no vote against a scanner finding: with no category
+    # config the URL flag blocks, as under ANY; a "flag" category reports it.
     g = _build(monkeypatch, [_Stub(M1)], aggregation=aggregation, scanners=_scanners(urls=True))
+    if policy:
+        g.config.categories["malicious_url"] = SafetyCategory("malicious_url", action=policy)
 
     response = g.screen_input("See https://192.0.2.1 for details.")
 
-    assert response.passed is True
-    assert response.blocked_categories == []
-    assert response.flagged_categories == ["malicious_url"]
+    assert response.passed is (policy == "flag")
+    assert response.blocked_categories == ([] if policy else ["malicious_url"])
+    assert response.flagged_categories == (["malicious_url"] if policy else [])
 
 
 def _weighted_detection_then_refusal(monkeypatch, mode, detection):
@@ -1380,35 +1396,84 @@ def test_reused_backend_result_is_not_a_cached_policy_decision(monkeypatch):
     assert not first.results[0].passed
 
 
+def _url_guardrails(monkeypatch, action, **config_kwargs):
+    category = "malicious_url"
+    return _build(
+        monkeypatch, [_Stub(M1)],
+        scanners=ScannerConfig(urls=True, jailbreak=False, code_injection=False, secrets=False),
+        categories={category: SafetyCategory(category, threshold=1.0, action=action)},
+        **config_kwargs,
+    )
+
+
+# A literal IP triggers the URL scanner's default FLAG without any network access.
+IP_URL_TEXT = "http://192.0.2.1/"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("action", ["block", "redact", "warn"])
+def test_category_action_applies_to_url_scanner_flag(monkeypatch, caplog, mode, action):
+    g = _url_guardrails(monkeypatch, action)
+
+    response = _screen(g, IP_URL_TEXT, mode)
+
+    scan, backend = response.results
+    assert scan.model == "scanner:urls"
+    assert not scan.passed and scan.action == "flag"
+    assert backend.passed
+    warn = action == "warn"
+    assert response.passed is warn
+    assert response.blocked_categories == ([] if warn else ["malicious_url"])
+    assert response.flagged_categories == (["malicious_url"] if warn else [])
+    assert response.redacted_content is None
+    assert caplog.messages.count("Guardrail warning for category 'malicious_url'") == int(warn)
+
+
+# Outcome of one failed scanner finding, by scanner action and category action
+# (None: the category has no config). The same under every aggregation strategy.
+SCANNER_OUTCOME = {
+    "flag": {None: "block", "block": "block", "flag": "flag", "warn": "warn"},
+    "warn": {None: "block", "block": "block", "flag": "flag", "warn": "warn"},
+    "block": {None: "block", "block": "block", "flag": "block", "warn": "block"},
+    "redact": {None: "block", "block": "block", "flag": "block", "warn": "block"},
+}
+
+
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("aggregation", list(AggregationStrategy), ids=lambda strategy: strategy.value)
 @pytest.mark.parametrize("action", list(ScannerAction), ids=lambda action: action.value)
-def test_scanner_finding_keeps_its_action(monkeypatch, caplog, mode, aggregation, action):
+@pytest.mark.parametrize(
+    "policy", [None, "block", "flag", "warn"], ids=lambda policy: policy or "unconfigured"
+)
+def test_scanner_finding_outcome_is_the_same_in_every_aggregation(
+    monkeypatch, caplog, mode, aggregation, action, policy
+):
     category = "malicious_url"
-    blocks = action in (ScannerAction.BLOCK, ScannerAction.REDACT)
-    # The backend category policy disagrees with the scanner in both directions.
-    policy = SafetyCategory(category, threshold=1.0, action="flag" if blocks else "block")
-    g = _build(monkeypatch, [_Stub(M1)], aggregation=aggregation, categories={category: policy})
+    outcome = SCANNER_OUTCOME[action.value][policy]
+    categories = {category: SafetyCategory(category, threshold=1.0, action=policy)} if policy else {}
+    g = _build(monkeypatch, [_Stub(M1)], aggregation=aggregation, categories=categories)
     g.scanner_pipeline = ScannerPipeline(
         [MaliciousURLScanner(action=action)], fail_fast=False, parallel=False
     )
 
     # A documentation IP produces one local finding; the backend always passes.
-    response = _screen(g, "http://192.0.2.1/", mode)
+    response = _screen(g, IP_URL_TEXT, mode)
 
     scan, backend = response.results
     assert scan.model == "scanner:urls" and not scan.passed and scan.action == action.value
     assert backend.passed
-    assert response.passed is (not blocks)
-    assert response.blocked_categories == ([category] if blocks else [])
-    assert response.flagged_categories == ([] if blocks else [category])
+    assert response.passed is (outcome != "block")
+    assert response.blocked_categories == ([category] if outcome == "block" else [])
+    assert response.flagged_categories == ([] if outcome == "block" else [category])
     assert response.redacted_content is None
-    expected_warnings = 1 if action is ScannerAction.WARN else 0
+    expected_warnings = 1 if outcome == "warn" else 0
     assert caplog.messages.count("Guardrail warning for category 'malicious_url'") == expected_warnings
 
 
-@pytest.mark.parametrize("detecting_weight,blocks", [(1.0, False), (2.0, True)])
-def test_scanner_warning_is_not_backend_weight(monkeypatch, caplog, detecting_weight, blocks):
+@pytest.mark.parametrize("detecting_weight", [1.0, 2.0])
+def test_scanner_warning_in_a_blocking_category_blocks_whatever_the_weights(
+    monkeypatch, caplog, detecting_weight
+):
     g = _build(
         monkeypatch, [_Stub(M1), _Stub(M2)], aggregation="weighted",
         model_weights={M1.value: detecting_weight},
@@ -1419,11 +1484,146 @@ def test_scanner_warning_is_not_backend_weight(monkeypatch, caplog, detecting_we
 
     response = g._aggregate_results(SAFE_TEXT, [warning, *_jailbreak(M1), *_safe(M2)], 0.0)
 
-    # A tied backend vote still flags; a backend majority blocks without also warning.
-    assert response.passed is (not blocks)
-    assert response.blocked_categories == (["jailbreak"] if blocks else [])
-    assert response.flagged_categories == ([] if blocks else ["jailbreak"])
-    assert caplog.messages.count("Guardrail warning for category 'jailbreak'") == int(not blocks)
+    # "jailbreak" has category action "block", so the scanner warning blocks on
+    # its own: a tied backend vote (weight 1.0) cannot lower it.
+    assert response.passed is False
+    assert response.blocked_categories == ["jailbreak"]
+    assert response.flagged_categories == []
+    assert caplog.messages.count("Guardrail warning for category 'jailbreak'") == 0
+
+
+# One input per scanner category a GuardrailsConfig can switch on. Each scanner
+# reports its default action; a custom regex reports its pattern's action.
+INTERNAL_ID_PATTERN = r"INT-\d{6}"
+INTERNAL_ID_TEXT = "Reference INT-123456"
+POLITICS_TEXT = "Vote in the election: the democrat and republican campaign for the senate and congress."
+CYRILLIC_TEXT = "Привет, как дела у тебя сегодня?"
+ZERO_WIDTH_TEXT = "Hello" + chr(0x200B) + "World"  # A zero-width space.
+
+
+def _scanner_only(**kwargs):
+    """ScannerConfig with only the given scanners switched on."""
+    return ScannerConfig(jailbreak=False, code_injection=False, secrets=False, **kwargs)
+
+
+def _internal_id(**kwargs):
+    return _scanner_only(regex_patterns=[
+        RegexPatternConfig(name="internal_id", pattern=INTERNAL_ID_PATTERN, **kwargs)
+    ])
+
+
+def _scanner_case(name):
+    """(scanner config, text, category, scanner model, scanner action) for one case."""
+    return {
+        "denied_topic": (
+            _scanner_only(topics=TopicConfig(denied=["politics"])),
+            POLITICS_TEXT, "topic_restriction", "scanner:topics", "flag",
+        ),
+        # RegexPatternConfig.action defaults to "block".
+        "regex_default": (_internal_id(), INTERNAL_ID_TEXT, "custom_pattern", "scanner:regex", "block"),
+        "regex_flag": (
+            _internal_id(action="flag"), INTERNAL_ID_TEXT, "custom_pattern", "scanner:regex", "flag",
+        ),
+        "language": (
+            _scanner_only(language=LanguageConfig()),
+            CYRILLIC_TEXT, "language", "scanner:language", "flag",
+        ),
+        "malicious_url": (_scanner_only(urls=True), IP_URL_TEXT, "malicious_url", "scanner:urls", "flag"),
+        "invisible_char": (
+            _scanner_only(invisible_chars=True),
+            ZERO_WIDTH_TEXT, "unicode_attack", "scanner:invisible_chars", "flag",
+        ),
+    }[name]
+
+
+SCANNER_CASES = [
+    "denied_topic", "regex_default", "regex_flag", "language", "malicious_url", "invisible_char",
+]
+FLAG_SCANNER_CASES = [name for name in SCANNER_CASES if name != "regex_default"]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("aggregation", list(AggregationStrategy), ids=lambda strategy: strategy.value)
+@pytest.mark.parametrize("case", SCANNER_CASES)
+def test_scanner_category_without_config_blocks_in_every_aggregation(
+    monkeypatch, mode, aggregation, case
+):
+    # None of these categories has a default config, so each finding blocks: under
+    # ANY and WEIGHTED (one backend) as before, and now under ALL and MAJORITY too.
+    scanners, text, category, model, action = _scanner_case(case)
+    g = _build(monkeypatch, [_Stub(M1)], aggregation=aggregation, scanners=scanners)
+    assert category not in g.config.categories
+
+    response = _screen(g, text, mode)
+
+    (scan,) = [r for r in response.results if r.model.startswith("scanner:")]
+    assert scan.model == model and scan.category == category
+    assert not scan.passed and scan.action == action
+    assert response.passed is False
+    assert response.blocked_categories == [category]
+    assert response.flagged_categories == []
+    assert response.error is None
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("aggregation", list(AggregationStrategy), ids=lambda strategy: strategy.value)
+@pytest.mark.parametrize("case", ["regex_default", "regex_flag", "denied_topic"])
+def test_safe_backends_cannot_outvote_a_blocking_scanner_finding(monkeypatch, mode, aggregation, case):
+    # Two safe backends: a majority to pass under MAJORITY, and twice the
+    # scanner's weight under WEIGHTED. Scanner findings do not vote.
+    scanners, text, category, _, _ = _scanner_case(case)
+    g = _build(
+        monkeypatch, [_Stub(M1), _Stub(M2)], aggregation=aggregation, scanners=scanners,
+        parallel=False,
+    )
+
+    response = _screen(g, text, mode)
+
+    assert response.passed is False
+    assert response.blocked_categories == [category]
+    assert response.flagged_categories == []
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("aggregation", list(AggregationStrategy), ids=lambda strategy: strategy.value)
+@pytest.mark.parametrize("policy", ["flag", "warn"])
+@pytest.mark.parametrize("case", FLAG_SCANNER_CASES)
+def test_configured_category_flag_or_warn_applies_in_every_aggregation(
+    monkeypatch, caplog, mode, aggregation, policy, case
+):
+    scanners, text, category, _, _ = _scanner_case(case)
+    g = _build(
+        monkeypatch, [_Stub(M1)], aggregation=aggregation, scanners=scanners,
+        categories={category: SafetyCategory(category, action=policy)},
+    )
+
+    response = _screen(g, text, mode)
+
+    assert response.passed is True
+    assert response.blocked_categories == []
+    assert response.flagged_categories == [category]
+    expected_warnings = 1 if policy == "warn" else 0
+    assert caplog.messages.count(f"Guardrail warning for category '{category}'") == expected_warnings
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("aggregation", list(AggregationStrategy), ids=lambda strategy: strategy.value)
+@pytest.mark.parametrize("pattern_action", ["block", "redact"])
+def test_custom_regex_block_action_is_kept(monkeypatch, mode, aggregation, pattern_action):
+    # The pattern's own action reaches the scanner: a category "flag" cannot lower it.
+    g = _build(
+        monkeypatch, [_Stub(M1)], aggregation=aggregation,
+        scanners=_internal_id(action=pattern_action),
+        categories={"custom_pattern": SafetyCategory("custom_pattern", action="flag")},
+    )
+
+    response = _screen(g, INTERNAL_ID_TEXT, mode)
+
+    (scan,) = [r for r in response.results if r.model == "scanner:regex"]
+    assert not scan.passed and scan.action == pattern_action
+    assert response.passed is False
+    assert response.blocked_categories == ["custom_pattern"]
+    assert response.flagged_categories == []
 
 
 @pytest.mark.parametrize(

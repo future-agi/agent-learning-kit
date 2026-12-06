@@ -358,9 +358,20 @@ A score below a category threshold does not undo a backend's own failed verdict.
 | `redact` | Fail the screening, add to `blocked_categories`: no redacted text is produced, so the original content is not passed |
 | `warn` | Log a warning naming the category and add to `flagged_categories`, but still pass |
 
-Scanner findings use the scanner's own action in this table, not the category's configured action.
-Aggregation strategies apply only to backend votes: safe backends cannot override a scanner block,
-though a backend can independently block a category that a scanner only flagged.
+A scanner finding is decided on its own, the same way under every aggregation strategy:
+
+- A scanner `block` or `redact` always blocks, whatever its category's action.
+- A scanner `flag` or `warn` takes its category's action. It blocks when the category has no
+  entry in `categories` or its action is `block` or `redact`, and is flagged (or flagged and
+  logged, for `warn`) when the category's action is `flag` or `warn`.
+
+Most scanner categories (`topic_restriction`, `custom_pattern`, `language`, `malicious_url`,
+`unicode_attack`) have no default entry, so their findings block until you add one, for example
+`"topic_restriction": SafetyCategory(name="topic_restriction", action="flag")`.
+A custom pattern in `ScannerConfig.regex_patterns` is reported with its own `action`
+(`RegexPatternConfig.action`, `block` by default); predefined patterns are reported as `flag`.
+Aggregation strategies apply only to backend votes: scanner findings do not vote, so safe backends
+cannot outvote a scanner finding that blocks, and a backend can still block a category on its own.
 
 ## Response Structure
 
@@ -610,6 +621,8 @@ config = GuardrailsConfig(
 guardrails = Guardrails(config=config)
 result = guardrails.screen_input("User message")
 # Scanners run FIRST, then model backends
+# A denied topic, or a language or script not allowed, blocks under every
+# aggregation strategy: neither category has a config here (see Available Actions)
 ```
 
 ### Jailbreak Detection
