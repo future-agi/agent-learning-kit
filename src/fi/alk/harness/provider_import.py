@@ -99,6 +99,7 @@ JsonRequest = Callable[[str, str, str, Mapping[str, Any] | None], dict[str, Any]
 
 
 # Compared with the key's separators and case removed, so `x-api-key` is `apikey`.
+# Also feeds the frozen pre-change link rule via _secret_key (changes affect older sealed bindings).
 _SECRET_MARKERS = (
     "secret",
     "token",
@@ -114,8 +115,10 @@ _SECRET_MARKERS = (
     "cookie",
 )
 # Too short to look for anywhere in a key, so only where a word ends: `auth` is not `author`.
+# Also feeds the frozen pre-change link rule via _secret_key (changes affect older sealed bindings).
 _SECRET_ENDINGS = ("auth", "pass", "pwd")
 # Query parameters a signed or keyed address carries, and the longest value of another that is kept.
+# Frozen: changing these breaks every binding sealed before all inline links were cleaned.
 _SIGNED_ENDINGS = ("sig", "signature", "key", "code", "jwt", "session", "sid")
 _LONGEST_PLAIN_QUERY_VALUE = 15
 # Maps whose names say nothing about whether a value is a credential (`X-Client-Auth`,
@@ -200,6 +203,7 @@ def _safe_schemas(
     return safe
 
 
+# Frozen: changing this rule breaks every binding sealed before all inline links were cleaned.
 def _holds_credential_url(value: str) -> bool:
     """Pre-change inline-link check, kept only so drift checks accept older sealed bindings."""
     for token in value.split():
@@ -217,6 +221,7 @@ def _holds_credential_url(value: str) -> bool:
     return False
 
 
+# Frozen: changing this rule breaks every binding sealed before all inline links were cleaned.
 def _rewritten_as_url(value: str) -> bool:
     """Pre-change standalone-link check, kept only so drift checks accept older sealed bindings."""
     if "://" not in value:
