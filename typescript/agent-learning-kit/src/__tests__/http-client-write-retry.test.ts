@@ -1,7 +1,7 @@
 import http from 'http';
 import { AddressInfo } from 'net';
 import { AxiosError } from 'axios';
-import { HttpClient } from '../core/auth.js';
+import { HttpClient, ResponseHandler } from '../core/auth.js';
 import { ServerError } from '../core/errors.js';
 import { HttpMethod } from '../core/types.js';
 import { Evaluator } from '../evaluator.js';
@@ -69,6 +69,32 @@ describe('HttpClient never re-sends a write that may have reached the server', (
         await expect(call(client, HttpMethod.POST)).rejects.toThrow(`HTTP ${status}`);
         expect(send).toHaveBeenCalledTimes(1);
         expect(send.mock.calls[0][0].maxRedirects).toBe(0);
+    });
+
+    test.each([
+        [HttpMethod.POST, 429],
+        [HttpMethod.POST, 503],
+        [HttpMethod.PATCH, 429],
+        [HttpMethod.PATCH, 503],
+    ])('%s answered %d is sent once and rejects', async (method, status) => {
+        const { client, send } = stubbedClient();
+        send.mockResolvedValue(reply(status));
+        await expect(call(client, method)).rejects.toThrow();
+        expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    test('POST answered 2xx whose response handler fails is sent once', async () => {
+        class FailingHandler extends ResponseHandler {
+            static _parseSuccess(): never {
+                throw new Error('fixture parse failure');
+            }
+        }
+        const { client, send } = stubbedClient();
+        send.mockResolvedValue(reply(200));
+        await expect(
+            client.request({ method: HttpMethod.POST, url: `${BASE}/fixture`, json: { a: 1 } }, FailingHandler)
+        ).rejects.toThrow('fixture parse failure');
+        expect(send).toHaveBeenCalledTimes(1);
     });
 
     test('PATCH on 500 is sent once with redirects off', async () => {

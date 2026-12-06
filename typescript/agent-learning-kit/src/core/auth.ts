@@ -142,6 +142,7 @@ export class HttpClient {
         };
         if (isWrite) {
             // A 307/308 would re-send the body to another URL; surface it instead.
+            // Any 3xx after a write (a 303 too) is an error: the body is never sent twice.
             requestConfig.maxRedirects = 0;
         }
 
