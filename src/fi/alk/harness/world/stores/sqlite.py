@@ -192,9 +192,25 @@ class SqliteStore(Records):
         Foreign keys are dropped for the duration rather than the tables being sorted into
         dependency order: any order is wrong for some schema, and a restore that fails on a
         schema the agent really has is worse than one that trusts the snapshot it took itself.
+
+        The world's own triggers are dropped for the duration too, and put back in
+        the same transaction. SQLite has no switch that stops them firing, and one
+        that writes an audit row for every insert would add rows the snapshot never
+        held, or collide with the ones it did. One transaction throughout, so a
+        restore that fails leaves the world as it was.
         """
+        # Settled first: foreign keys cannot be switched off in an open transaction.
+        self.connection.commit()
         self.connection.execute("PRAGMA foreign_keys = OFF")
         try:
+            self.connection.execute("BEGIN")
+            triggers = self.query(
+                "SELECT name, sql FROM sqlite_master"
+                " WHERE type = 'trigger' AND sql IS NOT NULL"
+            )
+            for trigger in triggers:
+                quoted = trigger["name"].replace('"', '""')
+                self.connection.execute(f'DROP TRIGGER "{quoted}"')
             for name in self.collections():
                 self.connection.execute(f'DELETE FROM "{name}"')
             for name, rows in snapshot.rows.items():
@@ -208,7 +224,14 @@ class SqliteStore(Records):
                         [_sqlite_value(value) for value in row.values()],
                     )
             self._reinstate(snapshot.counters)
+            for trigger in triggers:
+                self.connection.execute(trigger["sql"])
             self.connection.commit()
+        except BaseException:
+            # Nothing half done stays pending for the next commit to make permanent,
+            # and ending the transaction lets foreign keys be switched back on.
+            self.connection.rollback()
+            raise
         finally:
             self.connection.execute("PRAGMA foreign_keys = ON")
 
