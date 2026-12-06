@@ -442,6 +442,7 @@ jobs:
           tests/test_scanner_pipeline_fail_closed.py
           tests/test_protect_fail_closed.py
           tests/test_protect_refusals.py
+          tests/test_evals_otel_redirects.py
           tests/test_cloud_engine_history_roles.py
           tests/test_live_mcp_worker_errors.py
           tests/harness/test_grade.py
@@ -550,3 +551,14 @@ jobs:
           python -m pytest -q -rs tests/harness/test_livekit_reference.py \
             tests/harness/test_livekit_claude_reference.py | tee livekit.out
           ! grep -q "skipped" livekit.out
+      - name: Run the Zipkin trace-export tests with the Zipkin exporter, failing if any skips
+        # Neither row installs the Zipkin exporter, so these tests skip in "Run engine + dispatch
+        # + acceptance tests", which runs their file. It is installed here only, last, so no
+        # earlier step sees it.
+        shell: bash
+        run: |
+          python -m pip install 'opentelemetry-exporter-zipkin-json>=1.39.1,<2'
+          python -m pytest -q -rs \
+            tests/test_evals_otel_redirects.py::test_zipkin_trace_export_does_not_follow_a_redirect \
+            tests/test_evals_otel_redirects.py::test_a_zipkin_exporter_that_opts_in_follows_the_redirect | tee zipkin.out
+          ! grep -q "skipped" zipkin.out

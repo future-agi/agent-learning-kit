@@ -16308,6 +16308,23 @@ def _evaluation_hook_metrics(
     return results
 
 
+def _evaluation_hook_redirect_error(status: int) -> str:
+    return (
+        f"Evaluation hook returned status {status}; "
+        "hook calls do not follow redirects"
+    )
+
+
+class _EvaluationHookRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect, same host included: hook calls do not follow redirects."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        fp.close()
+        raise urllib.error.URLError(_evaluation_hook_redirect_error(code))
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 def _post_evaluation_hook(
     hook: Mapping[str, Any],
     *,
@@ -16342,8 +16359,10 @@ def _post_evaluation_hook(
         method=str(hook.get("method") or "POST").upper(),
     )
     timeout = float(hook.get("timeout") or 30.0)
+    # The hook call does not follow redirects; a redirect fails it.
+    opener = urllib.request.build_opener(_EvaluationHookRedirectHandler)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             status = int(getattr(response, "status", 200))
             text = response.read().decode(
                 response.headers.get_content_charset() or "utf-8"
@@ -16351,6 +16370,8 @@ def _post_evaluation_hook(
     except urllib.error.HTTPError as exc:
         status = int(exc.code)
         text = exc.read().decode("utf-8")
+    if 300 <= status < 400:
+        raise urllib.error.URLError(_evaluation_hook_redirect_error(status))
     if not text:
         return status, {}
     try:

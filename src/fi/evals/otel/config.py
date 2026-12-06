@@ -37,6 +37,12 @@ class ExporterConfig:
     # Exporter-specific options
     options: Dict[str, Any] = field(default_factory=dict)
 
+    # Trace export does not follow redirects. True leaves this one exporter's session
+    # unbounded, for a collector that needs it. Some exporter versions (e.g. 1.45) never
+    # follow redirects and report a redirect answer as delivered, so in that case no
+    # warning is logged. The FUTUREAGI exporter ignores it and keeps the bound.
+    follow_redirects: bool = False
+
 
 @dataclass
 class ProcessorConfig:
