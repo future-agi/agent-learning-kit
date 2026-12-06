@@ -510,6 +510,15 @@ def _with_openai_prefix(target_model: str) -> str:
     return name if name.startswith("openai/") else f"openai/{name}"
 
 
+class JobSkill(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore", frozen=True)
+
+    name: str = Field(min_length=1, max_length=64)
+    version_number: int = Field(ge=1)
+    path: str = Field(min_length=1, max_length=512)
+    kind: str = Field(pattern=r"^(skill|context)$")
+
+
 class HarnessJob(BaseModel):
     schema_version: str = HARNESS_JOB_SCHEMA_VERSION
     job_id: str
