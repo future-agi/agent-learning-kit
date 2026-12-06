@@ -1450,36 +1450,45 @@ class _Python310Asyncio:
         except (builtins.TimeoutError, asyncio.TimeoutError) as exc:
             raise _Python310AsyncioTimeoutError() from exc
 
+    @staticmethod
+    def ensure_future(awaitable):
+        if asyncio.iscoroutine(awaitable):
+            return _Python310Task(awaitable, loop=asyncio.get_running_loop())
+        return asyncio.ensure_future(awaitable)
+
     def __getattr__(self, name):
         if name in ("Barrier", "Runner", "TaskGroup", "Timeout", "timeout", "timeout_at"):
             raise AttributeError(name)
         return getattr(asyncio, name)
 
 
+class _Python310Task(asyncio.Task):
+    """A task whose result() is 3.10's: on a cancelled task it raises a new CancelledError, with the one the coroutine
+    ended with as its __context__, where 3.11+ raises that one itself."""
+
+    def result(self):
+        try:
+            return super().result()
+        except asyncio.CancelledError as ended:
+            if not self.cancelled():
+                raise
+            fresh = asyncio.CancelledError()
+            fresh.__context__ = ended
+        raise fresh
+
+
 def _force_python310(monkeypatch, *modules):
     """Run each module's Python 3.10 branches on this interpreter, against `asyncio` as 3.10 has it.
 
-    The 3.10 deadline helper sees the same `asyncio`, and its timeout is raised from a CancelledError of its own, as on
-    3.10, where a cancelled task's result() raises a new CancelledError rather than the one its coroutine ended with.
-    """
+    The 3.10 deadline helper sees the same `asyncio`. A module without a version gate of its own still gets 3.10's
+    `asyncio`, so the tasks it starts give results as 3.10's do."""
     from fi.alk.harness import _deadline
 
     python310 = _Python310Asyncio()
     for module in modules:
-        monkeypatch.setattr(module, "sys", _Python310Sys())
+        monkeypatch.setattr(module, "sys", _Python310Sys(), raising=False)
         monkeypatch.setattr(module, "asyncio", python310)
     monkeypatch.setattr(_deadline, "asyncio", python310)
-    within = _deadline.within_py310
-
-    async def within_as_on_python310(awaitable, timeout):
-        try:
-            return await within(awaitable, timeout)
-        except _Python310AsyncioTimeoutError as exc:
-            cancelled = asyncio.CancelledError()
-            cancelled.__context__ = exc.__cause__
-            raise _Python310AsyncioTimeoutError() from cancelled
-
-    monkeypatch.setattr(_deadline, "within_py310", within_as_on_python310)
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -1488,12 +1497,13 @@ def test_on_the_python310_branch_deadline_and_cancellation_keep_completed_eviden
 ):
     """The same deadline and cancellation, through the Python 3.10 deadline the readiness check uses there.
 
-    The deadline raises 3.10's own asyncio.TimeoutError, so the check's catch must name it; and neither the timeout's
-    cause nor the caller's cancel is the CancelledError carrying the partial transcript, so the check must keep the
-    one the conversation itself was stopped with."""
-    from fi.alk.harness import chat_readiness
+    The deadline raises 3.10's own asyncio.TimeoutError, so the check's catch must name it. On 3.10 a cancelled task's
+    result() raises a new CancelledError: the chat call must pass on the one its conversation ended with, which carries
+    the partial transcript, and the check must keep that one, as neither the timeout's cause nor the caller's cancel is
+    it."""
+    from fi.alk.harness import chat_call_runner, chat_readiness
 
-    _force_python310(monkeypatch, chat_readiness)
+    _force_python310(monkeypatch, chat_readiness, chat_call_runner)
     test_private_workflow_deadline_and_cancellation_keep_completed_evidence(tmp_path, profile_app, monkeypatch, cancel)
 
 

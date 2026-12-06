@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import sys
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -156,7 +157,18 @@ async def _sealed_through_stop(
                     stopped_while_sealing = True
                     continue
             call.cancel()
-    outcome = call.result()
+    if sys.version_info >= (3, 11):
+        outcome = call.result()
+    elif call.cancelled():
+        # On 3.10 a cancelled task's result() raises a new CancelledError, with the one the call ended with as its
+        # __context__. That one carries the call's partial transcript, so it is the one that propagates.
+        try:
+            call.result()
+        except asyncio.CancelledError as raised:
+            ended = raised.__context__ if isinstance(raised.__context__, asyncio.CancelledError) else raised
+        raise ended
+    else:
+        outcome = call.result()
     if stopped_while_sealing:
         # Sealed like any call, then said as the person's stop.
         raise CallCancelled(partial=replace(outcome, stop_reason="user_canceled"))
