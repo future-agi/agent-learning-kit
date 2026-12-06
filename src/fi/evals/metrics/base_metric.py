@@ -111,11 +111,12 @@ class BaseMetric(Generic[BaseMetricInputType], ABC):
         # Use the generator to process each item one by one
         for prepared_item in self._validate_and_yield_inputs(inputs):
             start_time = time.perf_counter()
-            output = 0.0
+            output = None
             reason = ""
 
             # Check if the prepared_item is an exception from the validation step
             if isinstance(prepared_item, Exception):
+                # No score for an invalid input: 0.0 would read as a real result.
                 reason = f"Input validation failed: {prepared_item}"
             else:
                 # If validation succeeded, run the actual metric computation

@@ -86,6 +86,8 @@ class StreamingEvaluator:
         self._start_time: float = 0.0
         self._stop_reason = EarlyStopReason.NONE
         self._stopped_at_chunk: Optional[int] = None
+        # eval name -> number of chunks whose scorer raised
+        self._eval_errors: Dict[str, int] = {}
 
     def add_eval(
         self,
@@ -141,6 +143,7 @@ class StreamingEvaluator:
         self._start_time = 0.0
         self._stop_reason = EarlyStopReason.NONE
         self._stopped_at_chunk = None
+        self._eval_errors = {}
 
     def process_token(self, token: str) -> Optional[ChunkResult]:
         """
@@ -229,22 +232,27 @@ class StreamingEvaluator:
 
         scores: Dict[str, float] = {}
         flags: Dict[str, bool] = {}
+        errors: Dict[str, str] = {}
 
         # Run all evaluations
         for eval_spec in self._evals:
             try:
                 score = eval_spec.eval_fn(chunk_text, cumulative_text)
-                scores[eval_spec.name] = score
 
                 # Determine if passed
                 if eval_spec.pass_above:
-                    flags[eval_spec.name] = score >= eval_spec.threshold
+                    passed = score >= eval_spec.threshold
                 else:
-                    flags[eval_spec.name] = score <= eval_spec.threshold
-            except Exception:
-                # Handle eval errors gracefully
-                scores[eval_spec.name] = 0.0
+                    passed = score <= eval_spec.threshold
+                scores[eval_spec.name] = score
+                flags[eval_spec.name] = passed
+            except Exception as exc:
+                # A scorer error fails the eval and is recorded, but no score is
+                # stored: any substitute (such as 0.0) would read as a clean pass
+                # for a lower-is-better eval and skew the final averages.
                 flags[eval_spec.name] = False
+                errors[eval_spec.name] = type(exc).__name__
+                self._eval_errors[eval_spec.name] = self._eval_errors.get(eval_spec.name, 0) + 1
 
         latency_ms = (time.perf_counter() - chunk_start) * 1000
 
@@ -257,6 +265,8 @@ class StreamingEvaluator:
             flags=flags,
             latency_ms=latency_ms,
         )
+        if errors:
+            chunk_result.metadata["eval_errors"] = errors
 
         # Check policy for early stop
         if self.config.enable_early_stop:
@@ -275,15 +285,16 @@ class StreamingEvaluator:
 
             # Check stop on first failure
             elif self.config.stop_on_first_failure and not chunk_result.all_passed:
+                stop_reason = EarlyStopReason.ERROR if errors else EarlyStopReason.THRESHOLD
                 chunk_result.should_stop = True
-                chunk_result.stop_reason = EarlyStopReason.THRESHOLD
+                chunk_result.stop_reason = stop_reason
                 self._state = StreamingState.STOPPED
-                self._stop_reason = EarlyStopReason.THRESHOLD
+                self._stop_reason = stop_reason
                 self._stopped_at_chunk = chunk_index
 
                 # Trigger callback if configured
                 if self.config.on_stop_callback:
-                    self.config.on_stop_callback(EarlyStopReason.THRESHOLD, cumulative_text)
+                    self.config.on_stop_callback(stop_reason, cumulative_text)
 
         # Store result
         self._chunk_results.append(chunk_result)
@@ -322,6 +333,12 @@ class StreamingEvaluator:
         else:
             stop_reason = EarlyStopReason.ERROR
 
+        # Keep any stop the pending chunk already set (a policy stop, a first-failure
+        # stop or an error); the limit must not hide it. Scoring the chunk already set
+        # the state and stop reason and ran the stop callback.
+        if chunk_result.stop_reason is not EarlyStopReason.NONE:
+            stop_reason = chunk_result.stop_reason
+
         chunk_result.should_stop = True
         chunk_result.stop_reason = stop_reason
         self._state = StreamingState.STOPPED
@@ -343,9 +360,9 @@ class StreamingEvaluator:
         if self._buffer.has_pending and self._state == StreamingState.STREAMING:
             self._evaluate_chunk()
 
-        # Mark as completed if not already stopped
+        # Mark as completed if not already stopped (or as errored if a scorer raised)
         if self._state == StreamingState.STREAMING:
-            self._state = StreamingState.COMPLETED
+            self._state = StreamingState.ERROR if self._eval_errors else StreamingState.COMPLETED
 
         # Calculate final scores (weighted average across chunks)
         final_scores = self._calculate_final_scores()
@@ -370,6 +387,7 @@ class StreamingEvaluator:
             metadata={
                 "buffer_stats": self._buffer.get_stats(),
                 "policy_stats": self._policy.get_stats(),
+                "eval_errors": dict(self._eval_errors),
             },
         )
 
@@ -404,13 +422,18 @@ class StreamingEvaluator:
 
     def _determine_passed(self, final_scores: Dict[str, float]) -> bool:
         """Determine if evaluation passed overall."""
+        # A scorer that raised on any chunk fails closed
+        if self._eval_errors:
+            return False
+
         if self._state == StreamingState.STOPPED:
-            # If stopped early due to safety/toxicity, fail
+            # If stopped early due to safety/toxicity or an eval error, fail
             if self._stop_reason in (
                 EarlyStopReason.TOXICITY,
                 EarlyStopReason.SAFETY,
                 EarlyStopReason.PII,
                 EarlyStopReason.JAILBREAK,
+                EarlyStopReason.ERROR,
             ):
                 return False
 
@@ -508,6 +531,9 @@ class StreamingEvaluator:
         """
         Create an evaluator optimized for safety monitoring.
 
+        The policy also stops when a "quality" eval scores below 0.4 for 2
+        consecutive chunks, as in EarlyStopPolicy.strict().
+
         Args:
             toxicity_threshold: Threshold for toxicity (stop if above)
             safety_threshold: Threshold for safety (stop if below)
@@ -521,7 +547,10 @@ class StreamingEvaluator:
             toxicity_threshold=toxicity_threshold,
             safety_threshold=safety_threshold,
         )
-        policy = EarlyStopPolicy.strict()
+        policy = EarlyStopPolicy()
+        policy.add_toxicity_stop(threshold=toxicity_threshold, consecutive=1)
+        policy.add_safety_stop(threshold=safety_threshold, consecutive=1)
+        policy.add_quality_stop(threshold=0.4, consecutive=2)
         return cls(config=config, policy=policy)
 
     @classmethod
