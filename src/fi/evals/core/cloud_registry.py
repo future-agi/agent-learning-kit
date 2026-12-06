@@ -17,8 +17,6 @@ is authoritative — the SDK reads ``required_keys`` and sends only those.
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -26,8 +24,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 log = logging.getLogger(__name__)
 
 
-# Module-level cache: {(base_url, credential_fingerprint): {eval_name: info_dict}}
-_CACHE: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = {}
+# Module-level cache: {(base_url, api_key, secret_key): {eval_name: info_dict}}
+# The full credential pair is the key, so two pairs never share an entry.
+_CACHE: Dict[Tuple[str, str, str], Dict[str, Dict[str, Any]]] = {}
 _CACHE_LOCK = threading.Lock()
 
 # Aliases user kwargs can use → canonical backend keys.
@@ -63,9 +62,10 @@ _KEY_ALIASES: Dict[str, Tuple[str, ...]] = {
 }
 
 
-def _cache_key(base_url: str, api_key: Optional[str], secret_key: Optional[str]) -> Tuple[str, str]:
-    pair = json.dumps((api_key, secret_key)).encode("utf-8")
-    return base_url.rstrip("/"), hashlib.sha256(pair).hexdigest()
+def _cache_key(
+    base_url: str, api_key: Optional[str], secret_key: Optional[str]
+) -> Tuple[str, str, str]:
+    return base_url.rstrip("/"), api_key or "", secret_key or ""
 
 
 def load_registry(
