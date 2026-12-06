@@ -2,7 +2,6 @@ import http from 'http';
 import { AddressInfo } from 'net';
 import axios from 'axios';
 import { __clearRegistryCache, loadRegistry } from '../core/cloudRegistry.js';
-import { UnsafeRedirectError } from '../core/errors.js';
 
 const REGISTRY_PATH = '/sdk/api/v1/get-evals/';
 const REGISTRY_BODY = JSON.stringify({ status: true, result: [{ name: 'fixture', config: { required_keys: ['output'] } }] });
@@ -32,6 +31,9 @@ describe('registry fetch redirects stay on the client origin', () => {
                 // otherBase is read here, after both servers are listening.
                 if (path === `/cross${REGISTRY_PATH}`) {
                     res.writeHead(302, { Location: `${otherBase}${REGISTRY_PATH}` });
+                    res.end();
+                } else if (path === `/loop${REGISTRY_PATH}`) {
+                    res.writeHead(302, { Location: `/loop${REGISTRY_PATH}` });
                     res.end();
                 } else if (path === `/same${REGISTRY_PATH}`) {
                     res.writeHead(302, { Location: `/final${REGISTRY_PATH}` });
@@ -74,19 +76,38 @@ describe('registry fetch redirects stay on the client origin', () => {
         otherHits = 0;
     });
 
-    test('cross-origin redirect is not followed and sends nothing to the other server', async () => {
-        const result = loadRegistry({ baseUrl: `${originBase}/cross`, apiKey: 'fixture-api-key', secretKey: 'fixture-secret-key' });
-        await expect(result).rejects.toBeInstanceOf(UnsafeRedirectError);
-        await expect(result).rejects.toThrow(`${otherBase}${REGISTRY_PATH}`);
+    const keys = { apiKey: 'fixture-api-key', secretKey: 'fixture-secret-key' };
+
+    test('cross-origin redirect is not followed, sends nothing to the other server, and rejects with the fixed code', async () => {
+        const error = await loadRegistry({ baseUrl: `${originBase}/cross`, ...keys }).catch(e => e);
+        expect(error).toBeInstanceOf(Error);
+        expect(error.message).toBe('REGISTRY_REDIRECT_REFUSED');
         expect(hits[`/cross${REGISTRY_PATH}`]).toBe(1);
         expect(apiKeysSeen).toEqual(['fixture-api-key']);
         expect(otherHits).toBe(0);
     });
 
+    test('a same-origin redirect loop stops after 5 redirects with the fixed code', async () => {
+        await expect(loadRegistry({ baseUrl: `${originBase}/loop`, ...keys })).rejects.toThrow(/^REGISTRY_REDIRECT_REFUSED$/);
+        expect(hits[`/loop${REGISTRY_PATH}`]).toBe(6);
+        expect(otherHits).toBe(0);
+    });
+
+    test('the fetch uses a private axios instance on the http adapter with redirects off', async () => {
+        const create = jest.spyOn(axios, 'create');
+        const globalGet = jest.spyOn(axios, 'get');
+        try {
+            await expect(loadRegistry({ baseUrl: originBase, ...keys })).resolves.toHaveProperty('fixture');
+            expect(create).toHaveBeenCalledWith(expect.objectContaining({ adapter: 'http', maxRedirects: 0 }));
+            expect(globalGet).not.toHaveBeenCalled();
+        } finally {
+            create.mockRestore();
+            globalGet.mockRestore();
+        }
+    });
+
     test('same-origin redirect is still followed', async () => {
-        await expect(
-            loadRegistry({ baseUrl: `${originBase}/same`, apiKey: 'fixture-api-key', secretKey: 'fixture-secret-key' })
-        ).resolves.toHaveProperty('fixture');
+        await expect(loadRegistry({ baseUrl: `${originBase}/same`, ...keys })).resolves.toHaveProperty('fixture');
         expect(hits[`/same${REGISTRY_PATH}`]).toBe(1);
         expect(hits[`/final${REGISTRY_PATH}`]).toBe(1);
         expect(otherHits).toBe(0);

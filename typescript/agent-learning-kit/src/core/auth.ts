@@ -11,7 +11,7 @@ import {
     UnsafeRedirectError,
 } from "./errors.js";
 import { BoundedExecutor } from "./executor.js";
-import { isRedirectStatus, locationHeader, originOf, sameOriginTarget } from "./redirects.js";
+import { displayOrigin, isRedirectStatus, locationHeader, originOf, sameOriginTarget } from "./redirects.js";
 import { RequestConfig } from "./types.js";
 
 /**
@@ -132,6 +132,10 @@ export class HttpClient {
                 ...config.defaultHeaders,
             },
             // axios never follows a redirect; _send follows same-origin ones.
+            // maxRedirects is honoured only by the Node http adapter (fetch and
+            // xhr follow redirects themselves), so the adapter is pinned too and
+            // a host-level axios.defaults.adapter cannot override it.
+            adapter: "http",
             maxRedirects: 0,
             validateStatus: () => true,
         });
@@ -240,10 +244,10 @@ export class HttpClient {
             const hasBody = hopConfig.data !== undefined && hopConfig.data !== null;
             if (!toGet && hasBody && BODY_RESENDING_METHODS.has(method)) {
                 throw new UnsafeRedirectError(
-                    `Refused to follow an HTTP ${status} redirect of ${method} ${currentUrl} to ${target.href}: ` +
+                    `Refused to follow an HTTP ${status} redirect of a ${method} within ${displayOrigin(target)}: ` +
                         `the request body would be sent again.`,
                     status,
-                    target.href
+                    displayOrigin(target)
                 );
             }
             // The Location carries its own query string, so params are dropped.

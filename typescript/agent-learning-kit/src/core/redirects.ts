@@ -37,10 +37,19 @@ export function locationHeader(response: AxiosResponse): string | undefined {
 }
 
 /**
+ * What an error may say about a URL: its origin (scheme://host:port), or just
+ * its scheme when it has no origin (data:, javascript:, ...). Never the path,
+ * query or userinfo, which can carry tokens.
+ */
+export function displayOrigin(url: URL): string {
+    return url.origin && url.origin !== "null" ? url.origin : url.protocol;
+}
+
+/**
  * Resolves a redirect target against the URL just requested. Throws
  * UnsafeRedirectError, before anything is sent to the target, when the
  * Location is not a valid URL, when the target leaves `origin`, or when
- * `hops` redirects have already been followed.
+ * `hops` redirects have already been followed. Messages name origins only.
  */
 export function sameOriginTarget(
     status: number,
@@ -54,26 +63,26 @@ export function sameOriginTarget(
         target = new URL(location, currentUrl);
     } catch {
         throw new UnsafeRedirectError(
-            `Refused to follow an HTTP ${status} redirect from ${currentUrl}: its Location ${JSON.stringify(location)} is not a valid URL.`,
+            `Refused to follow an HTTP ${status} redirect: its Location header is not a valid URL.`,
             status,
-            location
+            null
         );
     }
+    const targetOrigin = displayOrigin(target);
     if (origin === null || target.origin !== origin) {
         throw new UnsafeRedirectError(
-            `Refused to follow an HTTP ${status} redirect from ${currentUrl} to ${target.href}: ` +
+            `Refused to follow an HTTP ${status} redirect to ${targetOrigin}: ` +
                 `it leaves ${origin ?? "the client's origin"}, and the client's API keys ` +
                 `(X-Api-Key, X-Secret-Key) would be sent with it.`,
             status,
-            target.href
+            targetOrigin
         );
     }
     if (hops >= MAX_REDIRECTS) {
         throw new UnsafeRedirectError(
-            `Refused to follow an HTTP ${status} redirect from ${currentUrl} to ${target.href}: ` +
-                `more than ${MAX_REDIRECTS} redirects.`,
+            `Refused to follow an HTTP ${status} redirect within ${targetOrigin}: more than ${MAX_REDIRECTS} redirects.`,
             status,
-            target.href
+            targetOrigin
         );
     }
     return target;

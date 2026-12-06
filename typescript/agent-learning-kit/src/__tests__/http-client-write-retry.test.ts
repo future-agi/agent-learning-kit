@@ -112,12 +112,22 @@ describe('HttpClient never re-sends a write that may have reached the server', (
         expect(send).toHaveBeenCalledTimes(1);
     });
 
-    test('GET on 504 is retried up to the budget and keeps redirects', async () => {
+    test('GET on 504 is retried up to the budget and still follows a same-origin redirect', async () => {
         const { client, send } = stubbedClient();
-        send.mockResolvedValue(reply(504));
+        send.mockResolvedValueOnce({ ...reply(302), headers: { location: '/moved' } }).mockResolvedValue(reply(504));
         await expect(call(client, HttpMethod.GET)).rejects.toBeInstanceOf(ServerError);
-        expect(send).toHaveBeenCalledTimes(3);
-        expect(send.mock.calls[0][0].maxRedirects).toBeUndefined();
+        // Attempt 1: 302 then the followed hop (504); attempts 2 and 3 restart at the original URL.
+        expect(send).toHaveBeenCalledTimes(4);
+        expect(send.mock.calls.map(args => args[0].url)).toEqual([
+            `${BASE}/fixture`, `${BASE}/moved`, `${BASE}/fixture`, `${BASE}/fixture`,
+        ]);
+    });
+
+    test('the axios instance pins the http adapter and never follows redirects itself', () => {
+        const client = new HttpClient({ baseUrl: BASE });
+        const defaults = (client as any)._axiosInstance.defaults;
+        expect(defaults.adapter).toBe('http');
+        expect(defaults.maxRedirects).toBe(0);
     });
 
     test.each([HttpMethod.PUT, HttpMethod.DELETE])('%s on ECONNRESET keeps its retries', async method => {
@@ -202,6 +212,7 @@ describe('HttpClient redirects stay on the client origin', () => {
     let otherBase: string;
     const hits: Record<string, number> = {};
     const methods: Record<string, string[]> = {};
+    const bodies: Record<string, string[]> = {};
     const apiKeysSeen: Array<string | undefined> = [];
     let otherHits = 0;
 
@@ -211,13 +222,20 @@ describe('HttpClient redirects stay on the client origin', () => {
             hits[path] = (hits[path] || 0) + 1;
             (methods[path] = methods[path] || []).push(req.method || '');
             apiKeysSeen.push(req.headers['x-api-key'] as string | undefined);
-            req.resume();
+            const chunks: Buffer[] = [];
+            req.on('data', chunk => chunks.push(chunk));
             req.on('end', () => {
-                // otherBase is read here, after both servers are listening.
+                (bodies[path] = bodies[path] || []).push(Buffer.concat(chunks).toString());
+                // otherBase is read here, after both servers are listening. The
+                // cross-origin target carries userinfo, a path and a query that
+                // must never appear in the error.
                 const redirects: Record<string, [number, string]> = {
-                    '/to-other': [302, `${otherBase}/landing`],
+                    '/to-other': [302, `${otherBase.replace('http://', 'http://user:pw@')}/landing?token=fixture-token`],
                     '/same': [302, '/landing'],
                     '/same-307': [307, '/landing'],
+                    '/see-other': [303, '/landing'],
+                    '/loop': [302, '/loop'],
+                    '/bad-location': [302, 'http://[invalid'],
                 };
                 const redirect = redirects[path];
                 if (redirect) {
@@ -254,6 +272,7 @@ describe('HttpClient redirects stay on the client origin', () => {
     beforeEach(() => {
         for (const key of Object.keys(hits)) delete hits[key];
         for (const key of Object.keys(methods)) delete methods[key];
+        for (const key of Object.keys(bodies)) delete bodies[key];
         apiKeysSeen.length = 0;
         otherHits = 0;
     });
@@ -264,14 +283,47 @@ describe('HttpClient redirects stay on the client origin', () => {
         return client;
     }
 
-    test('GET redirected to another origin is not followed and rejects naming the target', async () => {
+    test('GET redirected to another origin is not followed and rejects naming only the target origin', async () => {
         const client = originClient();
-        const result = client.request({ method: HttpMethod.GET, url: `${originBase}/to-other` });
-        await expect(result).rejects.toBeInstanceOf(UnsafeRedirectError);
-        await expect(result).rejects.toThrow(`${otherBase}/landing`);
-        await expect(result).rejects.toThrow('API keys');
+        const error = await client.request({ method: HttpMethod.GET, url: `${originBase}/to-other` }).catch(e => e);
+        expect(error).toBeInstanceOf(UnsafeRedirectError);
+        expect(error.location).toBe(otherBase);
+        expect(error.message).toContain(otherBase);
+        expect(error.message).toContain('API keys');
+        for (const part of ['/landing', 'token', 'user:pw']) expect(error.message).not.toContain(part);
         expect(otherHits).toBe(0);
         expect(hits['/to-other']).toBe(1);
+        await client.close();
+    });
+
+    test('PUT with a body on a same-origin 303 is followed as a GET without the body', async () => {
+        const client = originClient();
+        await expect(
+            client.request({ method: HttpMethod.PUT, url: `${originBase}/see-other`, json: { a: 1 } })
+        ).resolves.toMatchObject({ status: 200 });
+        expect(methods['/see-other']).toEqual(['PUT']);
+        expect(bodies['/see-other']).toEqual(['{"a":1}']);
+        expect(methods['/landing']).toEqual(['GET']);
+        expect(bodies['/landing']).toEqual(['']);
+        await client.close();
+    });
+
+    test('a same-origin redirect loop stops after 5 redirects and is not retried', async () => {
+        const client = originClient();
+        const error = await client.request({ method: HttpMethod.GET, url: `${originBase}/loop` }).catch(e => e);
+        expect(error).toBeInstanceOf(UnsafeRedirectError);
+        expect(error.message).toContain('more than 5 redirects');
+        expect(hits['/loop']).toBe(6);
+        await client.close();
+    });
+
+    test('an invalid Location is refused without echoing it and is not retried', async () => {
+        const client = originClient();
+        const error = await client.request({ method: HttpMethod.GET, url: `${originBase}/bad-location` }).catch(e => e);
+        expect(error).toBeInstanceOf(UnsafeRedirectError);
+        expect(error.location).toBeNull();
+        expect(error.message).not.toContain('[invalid');
+        expect(hits['/bad-location']).toBe(1);
         await client.close();
     });
 
@@ -344,5 +396,21 @@ describe('HttpClient redirect origin check on stubbed replies', () => {
         expect(send.mock.calls[0][0]).toMatchObject({ url: `${BASE}/fixture`, params: { page: 1 } });
         expect(send.mock.calls[1][0]).toMatchObject({ url: `${BASE}/next?page=2`, params: undefined });
         expect(send.mock.calls[2][0]).toMatchObject({ url: `${BASE}/fixture`, params: { page: 1 } });
+    });
+
+    test('303 after a PUT is re-issued as a GET with no body and no Content-Type', async () => {
+        const { client, send } = stubbedClient();
+        send.mockResolvedValueOnce({ ...reply(303), headers: { location: '/result' } }).mockResolvedValueOnce(reply(200));
+        await expect(
+            client.request({
+                method: HttpMethod.PUT,
+                url: `${BASE}/fixture`,
+                json: { a: 1 },
+                headers: { 'Content-Type': 'application/json', 'X-Fixture': 'kept' },
+            })
+        ).resolves.toMatchObject({ status: 200 });
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(send.mock.calls[1][0]).toMatchObject({ method: 'GET', url: `${BASE}/result`, data: undefined });
+        expect(send.mock.calls[1][0].headers).toEqual({ 'X-Fixture': 'kept' });
     });
 });
