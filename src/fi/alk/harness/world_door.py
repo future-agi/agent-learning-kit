@@ -265,8 +265,8 @@ class ActionLog(Protocol):
         ...
 
     def agent_calls(self, action: str, name: str, method: str | None = None) -> int:
-        """The agent's calls of this action logged so far, a door mark counting every call it stands for; with
-        `method`, only the calls made with it."""
+        """The agent's calls of this action logged so far that reached the scenario's faults (`numbered_call`), a
+        door mark counting every call it stands for; with `method`, only the calls made with it."""
         ...
 
 
@@ -347,6 +347,19 @@ def calls_in(row: Mapping[str, Any]) -> int:
         if isinstance(count, (int, float)) and not isinstance(count, bool):
             return max(int(Decimal(str(count)).quantize(Decimal(1), rounding=ROUND_HALF_UP)), 1)
     return 1
+
+
+# Why the door turns the agent's call away before it looks for the scenario's faults: such a call takes no fault's
+# number (`on_call`), and neither does a keyed retry answered from its first call. A call the door held because it
+# could not read the faults or the approval still counts: the trial is unmeasured either way.
+REFUSED_BEFORE_FAULTS = frozenset(
+    {APPROVAL_MISSING, "idempotency_conflict", KEY_UNKNOWN, "identity_conflict", "not_permitted", "deadline_passed"}
+)
+
+
+def numbered_call(row: Mapping[str, Any]) -> bool:
+    """Whether a log row is a call that reached the scenario's faults, so a fault's `on_call` counts it."""
+    return row.get("outcome") != "duplicate" and row.get("refusal_code") not in REFUSED_BEFORE_FAULTS
 
 
 def _response(outcome: Outcome) -> Response:
@@ -1799,13 +1812,22 @@ class PostgresLog:
     def agent_calls(self, action: str, name: str, method: str | None = None) -> int:
         clause = " AND actor_id = 'agent'" if self.records_actors() else ""
         extra: tuple[str, ...] = ()
+        if self.records_actors():
+            # Only the calls that reached the scenario's faults (`numbered_call`): a log that records actors keeps why
+            # the door refused one.
+            extra = tuple(sorted(REFUSED_BEFORE_FAULTS))
+            clause += (
+                " AND outcome IS DISTINCT FROM 'duplicate' AND COALESCE(refusal_code, '') NOT IN ("
+                + ", ".join("%s" for _ in extra)
+                + ")"
+            )
         if method:
             self._ensure_call_columns()
             if "method" not in self._table_columns():
                 # A log that keeps no method cannot tell a GET of the route from its DELETE: this door's count numbers.
                 return 0
             clause += " AND upper(method) = %s"
-            extra = (method.upper(),)
+            extra += (method.upper(),)
         if self._records_action() and "{" in action:
             # A route with a part: every call of the route, whichever part it named.
             match, params = "action ~ %s", ("^" + action_pattern(action) + "$",)
@@ -1925,6 +1947,7 @@ class MemoryLog:
             calls_in(one)
             for one in self.rows()
             if one.get("actor_id") == AGENT
+            and numbered_call(one)
             and (
                 action_matches(str(one["action"]), action) if one.get("action") else one.get("name") in (action, name)
             )
