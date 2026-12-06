@@ -1512,3 +1512,21 @@ def test_on_python310_a_graceful_interrupt_that_outlasts_its_wait_closes_the_con
     assert closed == [True]
     # An interrupt is no message of its own: the turn acknowledges it.
     assert runtime._turn_acknowledged_through == 2
+
+
+def test_adaptation_recovery_uses_question_transport_without_approval(tmp_path):
+    policy_path = tmp_path / 'policy.yaml'
+    policy_path.write_text('schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    reception:\n      enabled: true\n  lifecycle:\n    request_user_input: true\n    interrupt_response: true\n')
+    client = QuestionClient('Try repairing this mapping', 'typed')
+    runtime = HostedChatRuntime(
+        client=client, policy=load_chat_policy(policy_path), workspace=tmp_path,
+        source=tmp_path, job={'metadata': {'agent_name': 'demo'}, 'scenario_count': 1},
+    )
+    data = {'kind': 'adaptation_recovery', 'failed': [{'scenario_key': 'lock-only', 'reason': 'combined tool requires a dispute'}]}
+    def no_approval():
+        raise AssertionError('An unproved binding has no approval data.')
+    runtime.workbench = SimpleNamespace(recovery=data, approval_data=no_approval)
+    answer = asyncio.run(runtime._approve('The adaptation needs your input.', ['Try repairing this mapping', 'Cancel adaptation']))
+    assert answer == 'Try repairing this mapping'
+    assert client.events[0]['payload']['data'] == data
+    assert not client.events[0]['payload']['prompt'].startswith('Use this binding')
