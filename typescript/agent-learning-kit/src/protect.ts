@@ -19,7 +19,7 @@ function verdictOutput(value: unknown): 'passed' | 'failed' | undefined {
 // reject extra slots rather than silently selecting a successful first row.
 // `passFail` marks a check whose labels are verdicts: it passes only when
 // every supplied label and output says passed and nothing reports a failure.
-function protectionResult(raw: unknown, flash: boolean, passFail: boolean): { result: any; failed: boolean; labels?: string[] } {
+function protectionResult(raw: unknown, flash: boolean, passFail: boolean): { result: any; failed: boolean; labels?: string[]; fromOutput?: boolean } {
     const response = snapshotBoundary(raw, 'PROTECT_RESULT_INVALID') as any;
     if (!response || !Array.isArray(response.eval_results) ||
         (response.status !== undefined && response.status !== 'completed' && response.status !== 'failed')) throw new Error('PROTECT_RESULT_INVALID');
@@ -47,12 +47,15 @@ function protectionResult(raw: unknown, flash: boolean, passFail: boolean): { re
     const flagged = response.status === 'failed' || result.failure === true || result.passed === false ||
         result.status === 'failed' || result.eval_status === 'failed' || !!result.error_message;
     if (!passFail) {
-        // Tone labels come from the legacy labels, else from the text output.
-        // With neither there is nothing to match, so the row is no verdict.
-        const labels: string[] | undefined = result.data !== undefined ? result.data
-            : typeof result.output === 'string' && result.output !== '' ? [result.output] : undefined;
-        if (labels === undefined) throw new Error('PROTECT_RESULT_INVALID');
-        return { result, failed: flagged, labels };
+        // Tone matches the text output, as the Python SDK does; legacy labels are
+        // used only when a row carries no output. An empty label matches nothing,
+        // so a row whose only label is empty, or with neither, is no verdict.
+        const fromOutput = typeof result.output === 'string' && result.output !== '';
+        const labels: string[] | undefined = fromOutput ? [result.output]
+            : result.output === undefined && result.data !== undefined ? result.data.filter((label: string) => label !== '')
+            : undefined;
+        if (labels === undefined || labels.length === 0) throw new Error('PROTECT_RESULT_INVALID');
+        return { result, failed: flagged, labels, fromOutput };
     }
     // Any failure evidence fails the check, even beside a pass flag. Otherwise
     // an unknown label, an empty or non-list label field, an unknown output, or
@@ -134,14 +137,13 @@ export class Protect {
             timeout: timeoutSeconds * 1000,
         }, EvalResponseHandler) as Promise<BatchRunResult>, timeoutSeconds * 1000);
         // Tone labels are tones, not verdicts; every other rule reads Passed/Failed.
-        const { result, failed, labels } = protectionResult(response, false, rule.metric !== 'Tone');
+        const { failed, labels, fromOutput } = protectionResult(response, false, rule.metric !== 'Tone');
         // Pass/fail rules trigger on the validated verdict (it already covers a
         // 'Failed' label); only Tone matches labels, so only Tone reads them.
         const detected: string[] = labels ?? [];
         // 'all' on legacy labels: every listed value was detected. A live-shape row
         // carries one label (its output), so 'all' there means that label is listed,
         // as in the Python SDK.
-        const fromOutput = result.data === undefined;
         const triggered = failed || (labels !== undefined && (rule.type === 'all'
             ? (fromOutput
                 ? detected.every(value => rule.contains.includes(value))

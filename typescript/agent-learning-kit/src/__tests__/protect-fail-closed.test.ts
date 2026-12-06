@@ -232,6 +232,24 @@ describe('pass/fail checks pass only on an explicit pass verdict', () => {
         });
     });
 
+    test('Tone matches the output when a row carries one, as the Python SDK does', async () => {
+        const tone = [{ metric: 'Tone', contains: ['anger'] }];
+        request.mockResolvedValue({ eval_results: [{ output: 'neutral', data: ['anger'], failure: false }] });
+        expect((await protect.protect('input', tone, undefined, true)).status).toBe('passed');
+        request.mockResolvedValue({ eval_results: [{ output: 'anger', data: ['neutral'], failure: false }] });
+        expect((await protect.protect('input', tone, undefined, true)).status).toBe('failed');
+    });
+
+    test('Tone ignores empty labels and has no verdict without a real one', async () => {
+        const tone = [{ metric: 'Tone', contains: ['anger'] }];
+        request.mockResolvedValue({ eval_results: [{ data: [''], failure: false }] });
+        expect((await protect.protect('input', tone, undefined, true)).status).toBe('incomplete');
+        request.mockResolvedValue({ eval_results: [{ data: ['', 'anger'], failure: false }] });
+        expect((await protect.protect('input', tone, undefined, true)).status).toBe('failed');
+        request.mockResolvedValue({ eval_results: [{ output: '', data: ['anger'], failure: false }] });
+        expect((await protect.protect('input', tone, undefined, true)).status).toBe('incomplete');
+    });
+
     test("Tone 'all' on legacy labels still needs every listed value", async () => {
         const toneAll = [{ metric: 'Tone', contains: ['anger', 'fear'], type: 'all' }];
         request.mockResolvedValue({ eval_results: [{ data: ['anger'], failure: false }] });
