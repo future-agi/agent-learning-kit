@@ -114,6 +114,13 @@ class EvalResultMetric(BaseModel):
 class EvalResult(BaseModel):
     """
     Represents the LLM evaluation result.
+
+    Attributes:
+        skipped_step: Post-evaluation step that could not complete after grading
+            (for example ``not_stored``, ``error_localization_not_started``, or
+            ``not_attached_to_span``), when reported in the response.
+        refusal_code: Machine-readable code when an item was refused without
+            being graded (for example ``input_too_large_not_sent``).
     """
 
     name: str
@@ -125,6 +132,8 @@ class EvalResult(BaseModel):
     model: Optional[str] = None
     error_localizer_enabled: Optional[bool] = None
     error_localizer: Optional[Dict[str, Any]] = None
+    skipped_step: Optional[str] = None
+    refusal_code: Optional[str] = None
     status_code: Optional[int] = None  # HTTP status of a refused request
 
 
