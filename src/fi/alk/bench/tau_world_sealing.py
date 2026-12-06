@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import gzip
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -27,6 +28,12 @@ from pathlib import Path
 from typing import Any
 
 from ._errors import BenchError
+from .runner_protocol import (
+    WORLD_RUNTIME_CONTAINER_SHELL,
+    WORLD_RUNTIME_FUNCTION_CALLING,
+    WORLD_RUNTIME_SWE_REPO_PATCH,
+    WORLD_RUNTIME_VERIFIABLE_REASONING,
+)
 from .upstream_tau import (
     DB_HASH_ALGO_TAU2,
     DB_HASH_ALGO_TAU_BENCH,
@@ -37,6 +44,7 @@ from .upstream_tau import (
     UpstreamTaskSpec,
     _validate_archive_member_path,
     compute_tau_bench_expected_db_hash,
+    derive_banking_read_log_allowlist,
     safe_extract_tar_gz,
 )
 
@@ -45,7 +53,14 @@ logger = logging.getLogger(__name__)
 WORLD_RUNTIME_TAU_BENCH = "tau_bench_world"
 WORLD_RUNTIME_TAU2_BENCH = "tau2_bench_world"
 BENCHMARK_WORLD_RUNTIMES = frozenset(
-    {WORLD_RUNTIME_TAU_BENCH, WORLD_RUNTIME_TAU2_BENCH}
+    {
+        WORLD_RUNTIME_TAU_BENCH,
+        WORLD_RUNTIME_TAU2_BENCH,
+        WORLD_RUNTIME_FUNCTION_CALLING,
+        WORLD_RUNTIME_VERIFIABLE_REASONING,
+        WORLD_RUNTIME_CONTAINER_SHELL,
+        WORLD_RUNTIME_SWE_REPO_PATCH,
+    }
 )
 
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
@@ -235,6 +250,8 @@ def _resolve_unpacked_release_dirs(
     suite_archive: str | Path | None = None,
     suite_path: str | Path | None = None,
     expected_env_digest: str | None = None,
+    unpack_suite: bool = True,
+    auto_discover_suite: bool = True,
 ) -> tuple[Path, Path | None, tempfile.TemporaryDirectory[str] | None]:
     """Unpack ``env_archive`` and optional ``suite_archive`` / ``suite_path``.
 
@@ -242,7 +259,12 @@ def _resolve_unpacked_release_dirs(
     - Explicit tarball paths with arbitrary filenames (e.g. ``<digest>.tar.gz``).
     - Already-unpacked directories containing ``world/world_config.json``.
     - Sealed bundle directories containing ``environment_release.tar.gz`` (and
-      optional sibling ``suite_release.tar.gz`` when no explicit suite is given).
+      optional sibling ``suite_release.tar.gz`` when no explicit suite is given
+      and ``auto_discover_suite=True``).
+
+    When ``unpack_suite=False``, ``suite_release.tar.gz`` is NEVER unpacked into
+    temporary storage (preventing held-out verifier files from ever existing on
+    disk while an untrusted agent executes).
 
     When ``expected_env_digest`` is provided, verifies the SHA-256 digest of the
     sealed environment tarball BEFORE extracting any files.
@@ -253,7 +275,7 @@ def _resolve_unpacked_release_dirs(
 
     effective_suite = _resolve_suite_arg(suite_archive, suite_path)
     suite_src: Path | None = None
-    if effective_suite is not None:
+    if effective_suite is not None and unpack_suite:
         suite_src = Path(effective_suite).expanduser().resolve()
         if not suite_src.exists():
             raise BenchError(f"sealed suite release path does not exist: {suite_src}")
@@ -279,7 +301,12 @@ def _resolve_unpacked_release_dirs(
                 _verify_archive_digest(env_tar, expected_env_digest)
             env_root = _ensure_temp() / "env"
             unpack_executable_benchmark_release(env_tar, env_root)
-            if suite_src is None and (env_src / "suite_release.tar.gz").is_file():
+            if (
+                unpack_suite
+                and auto_discover_suite
+                and suite_src is None
+                and (env_src / "suite_release.tar.gz").is_file()
+            ):
                 suite_src = env_src / "suite_release.tar.gz"
         elif (env_src / "world" / "world_config.json").is_file():
             if expected_env_digest is not None:
@@ -294,9 +321,9 @@ def _resolve_unpacked_release_dirs(
                 "world/world_config.json or environment_release.tar.gz"
             )
 
-        # 2. Resolve optional suite root
+        # 2. Resolve optional suite root (ONLY when unpack_suite=True)
         suite_root: Path | None = None
-        if suite_src is not None:
+        if unpack_suite and suite_src is not None:
             if suite_src.is_file():
                 suite_root = _ensure_temp() / "suite"
                 unpack_executable_benchmark_release(suite_src, suite_root)
@@ -913,7 +940,20 @@ def seal_executable_benchmark_bundle(
             if isinstance(domain_bundle, LoadedTauBenchDomain):
                 exp_db_hash = compute_tau_bench_expected_db_hash(domain_bundle, task)
             else:
-                gold_env = domain_bundle.env_factory()
+                if domain_bundle.domain == "banking_knowledge":
+                    allowlist = derive_banking_read_log_allowlist(task.gold_actions)
+                    sig = inspect.signature(domain_bundle.env_factory)
+                    accepts_allowlist = "read_log_allowlist" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                    gold_env = (
+                        domain_bundle.env_factory(read_log_allowlist=allowlist)
+                        if accepts_allowlist
+                        else domain_bundle.env_factory()
+                    )
+                else:
+                    gold_env = domain_bundle.env_factory()
                 _apply_tau2_initial_state(
                     gold_env,
                     task.initial_state,
@@ -1007,8 +1047,12 @@ def seal_executable_benchmark_bundle(
 
 __all__ = [
     "BENCHMARK_WORLD_RUNTIMES",
+    "WORLD_RUNTIME_CONTAINER_SHELL",
+    "WORLD_RUNTIME_FUNCTION_CALLING",
+    "WORLD_RUNTIME_SWE_REPO_PATCH",
     "WORLD_RUNTIME_TAU2_BENCH",
     "WORLD_RUNTIME_TAU_BENCH",
+    "WORLD_RUNTIME_VERIFIABLE_REASONING",
     "build_executable_world_files",
     "load_user_simulator_brief",
     "load_verifier_ground_truth",
