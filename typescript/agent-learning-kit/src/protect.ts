@@ -19,14 +19,15 @@ function verdictOutput(value: unknown): 'passed' | 'failed' | undefined {
 // reject extra slots rather than silently selecting a successful first row.
 // `passFail` marks a check whose labels are verdicts: it passes only when
 // every supplied label and output says passed and nothing reports a failure.
-function protectionResult(raw: unknown, flash: boolean, passFail: boolean): { result: any; failed: boolean } {
+function protectionResult(raw: unknown, flash: boolean, passFail: boolean): { result: any; failed: boolean; labels?: string[] } {
     const response = snapshotBoundary(raw, 'PROTECT_RESULT_INVALID') as any;
     if (!response || !Array.isArray(response.eval_results) ||
         (response.status !== undefined && response.status !== 'completed' && response.status !== 'failed')) throw new Error('PROTECT_RESULT_INVALID');
     // Legacy Protect verdicts may omit output entirely. A supplied output or
     // declared kind, however, must agree with completed evaluation evidence.
     const valid = response.eval_results.map((row: any) => !!row && typeof row === 'object' && !Array.isArray(row) &&
-        (!flash || typeof row.failure === 'boolean') &&
+        // The live v1 route sends no `failure`; Flash then needs an output verdict.
+        (!flash || typeof row.failure === 'boolean' || (row.failure === undefined && row.output !== undefined)) &&
         (row.failure === undefined || typeof row.failure === 'boolean') &&
         (!Object.prototype.hasOwnProperty.call(row, 'passed') || typeof row.passed === 'boolean') &&
         (row.eval_status === undefined || row.eval_status === 'completed' || row.eval_status === 'failed') &&
@@ -38,12 +39,21 @@ function protectionResult(raw: unknown, flash: boolean, passFail: boolean): { re
         (row.output_type !== 'score' || typeof row.output === 'number') &&
         (row.output_type !== 'boolean' || typeof row.output === 'boolean') &&
         (row.output_type !== 'text' || typeof row.output === 'string') &&
-        (flash || (Array.isArray(row.data) && row.data.length > 0 && row.data.every((item: unknown) => typeof item === 'string'))));
+        // Legacy labels are optional (the live v1 route omits them) but must be
+        // well formed whenever supplied.
+        (flash || row.data === undefined || (Array.isArray(row.data) && row.data.length > 0 && row.data.every((item: unknown) => typeof item === 'string'))));
     if (valid.length !== 1 || valid.some((ok: boolean) => !ok)) throw new Error('PROTECT_RESULT_INVALID');
     const result = response.eval_results[0];
     const flagged = response.status === 'failed' || result.failure === true || result.passed === false ||
         result.status === 'failed' || result.eval_status === 'failed' || !!result.error_message;
-    if (!passFail) return { result, failed: flagged };
+    if (!passFail) {
+        // Tone labels come from the legacy labels, else from the text output.
+        // With neither there is nothing to match, so the row is no verdict.
+        const labels: string[] | undefined = result.data !== undefined ? result.data
+            : typeof result.output === 'string' && result.output !== '' ? [result.output] : undefined;
+        if (labels === undefined) throw new Error('PROTECT_RESULT_INVALID');
+        return { result, failed: flagged, labels };
+    }
     // Any failure evidence fails the check, even beside a pass flag. Otherwise
     // an unknown label, an empty or non-list label field, an unknown output, or
     // a row with neither a label nor an output (a bare `failure: false`) is no
@@ -120,11 +130,13 @@ export class Protect {
             timeout: timeoutSeconds * 1000,
         }, EvalResponseHandler) as Promise<BatchRunResult>, timeoutSeconds * 1000);
         // Tone labels are tones, not verdicts; every other rule reads Passed/Failed.
-        const { result, failed } = protectionResult(response, false, rule.metric !== 'Tone');
-        const detected: string[] = result.data;
-        const triggered = failed || (rule.type === 'all'
+        const { failed, labels } = protectionResult(response, false, rule.metric !== 'Tone');
+        // Pass/fail rules trigger on the validated verdict (it already covers a
+        // 'Failed' label); only Tone matches labels, so only Tone reads them.
+        const detected: string[] = labels ?? [];
+        const triggered = failed || (labels !== undefined && (rule.type === 'all'
             ? rule.contains.every((value: string) => detected.includes(value))
-            : detected.some(value => rule.contains.includes(value)));
+            : detected.some(value => rule.contains.includes(value))));
         return [rule.metric, triggered, triggered ? rule.action : undefined, triggered ? 'PROTECTION_RULE_TRIGGERED' : undefined];
     }
 
