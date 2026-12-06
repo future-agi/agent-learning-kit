@@ -16,6 +16,13 @@ from datetime import datetime, timezone
 T = TypeVar("T")
 
 
+def _span_error_attributes(error, key="error") -> Dict[str, str]:
+    from fi.evals.otel.content_policy import apply_error
+
+    text = apply_error(error)
+    return {key: text} if text is not None else {}
+
+
 class ExecutionMode(Enum):
     """
     How an evaluation should be executed.
@@ -37,6 +44,20 @@ class EvalStatus(Enum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     TIMEOUT = "timeout"
+
+
+def _span_result_attributes(attributes: Dict[str, Any]) -> Dict[str, Any]:
+    """Filter a returned error without changing the caller's result or hiding failure."""
+    error = attributes.get("error")
+    if error is None:
+        return attributes
+    safe = attributes.copy()
+    del safe["error"]
+    if isinstance(error, (str, int, float, bool)):
+        safe.update(_span_error_attributes(error))
+        if isinstance(error, str) or error:
+            safe["status"] = EvalStatus.FAILED.value
+    return safe
 
 
 @dataclass
@@ -122,7 +143,7 @@ class FrameworkEvalResult(Generic[T]):
             "timestamp": self.timestamp.isoformat(),
         }
         if self.error:
-            attrs["error"] = self.error
+            attrs.update(_span_error_attributes(self.error))
         return attrs
 
     @classmethod

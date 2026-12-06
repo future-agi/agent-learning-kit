@@ -104,6 +104,20 @@ def apply(text: Any, kind: str, capture: Optional[bool] = None) -> Optional[str]
     policy, patterns = _state
     if capture is None:
         capture = getattr(policy, f"capture_{kind}s", True)
+    return _apply(text, kind, capture, policy, patterns)
+
+
+def apply_error(error: Any, capture_prompts=None, capture_completions=None) -> Optional[str]:
+    """An error may quote input or output, so require both permissions from one snapshot."""
+    policy, patterns = _state
+    if capture_prompts is None:
+        capture_prompts = getattr(policy, "capture_prompts", True)
+    if capture_completions is None:
+        capture_completions = getattr(policy, "capture_completions", True)
+    return _apply(error, "error", capture_prompts and capture_completions, policy, patterns)
+
+
+def _apply(text, kind, capture, policy, patterns) -> Optional[str]:
     if text is None or not capture:
         return None
     limit = getattr(policy, "max_content_length", 10000)
