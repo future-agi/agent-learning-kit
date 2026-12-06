@@ -940,8 +940,10 @@ class _Workspace:
             return None
         self.read += len(raw)
         try:
-            import tomllib
+            from ._toml import tomllib
 
+            if tomllib is None:
+                return None
             table = tomllib.loads(raw.decode("utf-8-sig"))
         except (ValueError, UnicodeError, RecursionError, ImportError):
             return None

@@ -12657,3 +12657,112 @@ def test_platform_link_an_unsafe_execution_link_keeps_the_provision_link():
 
     assert reported.ui_url == provision_link
     assert reported.url == provision_link
+
+
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        import sys
+
+        return getattr(sys, name)
+
+
+def _idle_stage(*lines, bound=0.05, session=None):
+    """A stage whose model says each (delay, text) line in turn, bounded by `bound` seconds of silence."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.backends import ModelReply, Say
+    from fi.alk.harness.session import Stage
+
+    class Scripted:
+        async def replies(self):
+            for delay, text in lines:
+                await asyncio.sleep(delay)
+                yield ModelReply(parts=[Say(text)])
+
+    stage = Stage.__new__(Stage)
+    stage._spec = SimpleNamespace(idle_timeout_seconds=bound)
+    stage._session = session or Scripted()
+    stage._overheard = False
+    stage.history = []
+    stage.name = "builder"
+    return stage
+
+
+async def _stage_said(stage):
+    return [event.text async for event in stage._pending_events()]
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_a_stage_s_model_stream_keeps_its_context_across_replies(monkeypatch, python310):
+    """The model's stream is one context across replies, on the native wait and on the Python 3.10 one."""
+    import asyncio
+    from contextvars import ContextVar
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.backends import ModelReply, Say
+
+    if python310:
+        monkeypatch.setattr(session_module, "sys", _Python310Sys())
+    marker = ContextVar("stream_marker")
+
+    class ContextSession:
+        async def replies(self):
+            token = marker.set("first")
+            try:
+                yield ModelReply(parts=[Say(marker.get())])
+                yield ModelReply(parts=[Say(marker.get())])
+            finally:
+                marker.reset(token)
+
+    assert asyncio.run(_stage_said(_idle_stage(bound=1, session=ContextSession()))) == ["first", "first"]
+
+
+@pytest.mark.parametrize("outside_cancel", [False, True], ids=["idle", "cancelled-from-outside"])
+def test_on_the_python310_branch_an_idle_stage_times_out_but_an_outside_cancel_stays_a_cancel(
+    monkeypatch, outside_cancel
+):
+    """The 3.10 wait for the next reply: silence past the bound is an idle stage, and a cancel from outside landing in
+    the same turn of the loop as that bound stays a cancel."""
+    import asyncio
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.session import StageIdleTimeout
+
+    monkeypatch.setattr(session_module, "sys", _Python310Sys())
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        waiting = asyncio.create_task(_stage_said(_idle_stage((0.3, "too late"))))
+        if outside_cancel:
+            call_later = loop.call_later
+
+            def with_outside_cancel(delay, callback, *args):
+                # The first timer is the wait's bound: an outside cancel lands with it, in the same turn of the loop.
+                when = loop.time() + delay
+                loop.call_later = call_later
+                handle = loop.call_at(when, callback, *args)
+                loop.call_at(when, waiting.cancel)
+                return handle
+
+            loop.call_later = with_outside_cancel
+        await waiting
+
+    with pytest.raises(asyncio.CancelledError if outside_cancel else StageIdleTimeout):
+        asyncio.run(run())
+
+
+def test_on_the_python310_branch_a_person_asked_keeps_the_stage_waiting(monkeypatch):
+    import asyncio
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.session import asking_a_person
+
+    monkeypatch.setattr(session_module, "sys", _Python310Sys())
+    with asking_a_person():
+        assert asyncio.run(_stage_said(_idle_stage((0.3, "answered")))) == ["answered"]
+    assert session_module._ASKING == 0

@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import sys
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
@@ -79,6 +80,48 @@ logger = logging.getLogger(__name__)
 
 class StageIdleTimeout(TimeoutError):
     """The provider stream stayed open without producing any observable event."""
+
+
+async def _idle_replies_310(replies, idle_bound, stage_name):
+    """Keep one task/context for the model stream, but never cancel its caller on a timer."""
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    advance = asyncio.Event()
+    stopping = False
+
+    async def read():
+        try:
+            async for item in replies:
+                if stopping:  # The model yielded a last reply while handling cancellation.
+                    return
+                ready.set_result(item)
+                # No read-ahead while the consumer is handling this reply.
+                await advance.wait()
+                advance.clear()
+        finally:
+            close = getattr(replies, "aclose", None)
+            if close is not None:
+                await close()
+
+    reader = asyncio.create_task(read())
+    try:
+        while True:
+            done, _ = await asyncio.wait(
+                {ready, reader}, timeout=idle_bound, return_when=asyncio.FIRST_COMPLETED
+            )
+            if reader in done:
+                reader.result()
+                return
+            if ready in done:
+                yield ready.result()
+                ready = loop.create_future()
+                advance.set()
+            elif not _ASKING:
+                raise StageIdleTimeout(f"{stage_name or 'model'} produced no event for {idle_bound:g}s")
+    finally:
+        stopping = True
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
 
 
 @dataclass
@@ -341,52 +384,67 @@ class Stage:
         # delegates proved.
         idle_bound = self._spec.idle_timeout_seconds or STAGE_IDLE_TIMEOUT_SECONDS
         loop = asyncio.get_running_loop()
-        while True:
-            # The next reply is awaited in this task, so the model's own context stays one context. A watcher stops it
-            # once the bound passes with nobody asked; while a person is asked, it waits on. The task is read before
-            # each wait: a generator may be stepped by another task than the one that began it.
-            task = asyncio.current_task()
-            expired = False
+        if sys.version_info < (3, 11):
+            replies = _idle_replies_310(replies, idle_bound, self.name)
+        try:
+            while True:
+                if sys.version_info >= (3, 11):
+                    # The next reply is awaited in this task, so the model's own context stays one context. A watcher stops it
+                    # once the bound passes with nobody asked; while a person is asked, it waits on. The task is read before
+                    # each wait: a generator may be stepped by another task than the one that began it.
+                    task = asyncio.current_task()
+                    expired = False
 
-            def expire(task: asyncio.Task[Any] | None = task) -> None:
-                nonlocal watcher, expired
-                if _ASKING:
+                    def expire(task: asyncio.Task[Any] | None = task) -> None:
+                        nonlocal watcher, expired
+                        if _ASKING:
+                            watcher = loop.call_later(idle_bound, expire)
+                            return
+                        expired = True
+                        if task is not None:
+                            task.cancel()
+
                     watcher = loop.call_later(idle_bound, expire)
-                    return
-                expired = True
-                if task is not None:
-                    task.cancel()
-
-            watcher = loop.call_later(idle_bound, expire)
-            try:
-                received = await replies.__anext__()
-            except StopAsyncIteration:
-                break
-            except asyncio.CancelledError as exc:
-                self._record_interrupted_usage()
-                if not expired:
-                    raise
-                # A reply that lands just as the watcher fires is lost to a timeout: an exact-edge race, accepted.
-                if task is not None and hasattr(task, "uncancel"):
-                    task.uncancel()
-                    # Cancelled from outside as well: that cancel stands, never read as an idle stage.
-                    if task.cancelling() > 0:
+                    try:
+                        received = await replies.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.CancelledError as exc:
+                        self._record_interrupted_usage()
+                        if not expired:
+                            raise
+                        # A reply that lands just as the watcher fires is lost to a timeout: an exact-edge race, accepted.
+                        if task is not None and hasattr(task, "uncancel"):
+                            task.uncancel()
+                            # Cancelled from outside as well: that cancel stands, never read as an idle stage.
+                            if task.cancelling() > 0:
+                                raise
+                        raise StageIdleTimeout(
+                            f"{self.name or 'model'} produced no event for {idle_bound:g}s"
+                        ) from exc
+                    finally:
+                        watcher.cancel()
+                else:
+                    try:
+                        received = await replies.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    except (asyncio.CancelledError, StageIdleTimeout):
+                        self._record_interrupted_usage()
                         raise
-                raise StageIdleTimeout(
-                    f"{self.name or 'model'} produced no event for {idle_bound:g}s"
-                ) from exc
-            finally:
-                watcher.cancel()
-            for event in self._events(received, turn):
-                # Which stage this came from, stamped once here rather than by every caller,
-                # so a front end showing several stages can tell them apart.
-                event.detail.setdefault("stage", self.name)
-                turn.events.append(event)
-                if self._overheard:
-                    self.channel.record(
-                        event.kind, event.text, tool=event.tool, **event.detail
-                    )
-                yield event
+                for event in self._events(received, turn):
+                    # Which stage this came from, stamped once here rather than by every caller,
+                    # so a front end showing several stages can tell them apart.
+                    event.detail.setdefault("stage", self.name)
+                    turn.events.append(event)
+                    if self._overheard:
+                        self.channel.record(
+                            event.kind, event.text, tool=event.tool, **event.detail
+                        )
+                    yield event
+        finally:
+            if sys.version_info < (3, 11):
+                await replies.aclose()
         self.history.append(turn)
 
     def _record_interrupted_usage(self) -> None:

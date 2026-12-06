@@ -16,6 +16,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -567,13 +568,34 @@ def _python_install(
 def _pyproject_document(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
-    try:
-        import tomllib
+    if sys.version_info >= (3, 11):
+        try:
+            import tomllib
 
-        value = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+            value = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+    else:
+        value = _toml_document_py310(path)
     return value if isinstance(value, dict) else {}
+
+
+def _toml_document_py310(path: Path) -> Any:
+    """``path`` parsed on Python 3.10, or None where Python 3.11+ reads nothing.
+
+    Loading the reader stays inside the same exception boundary as reading the file, as it does
+    on 3.11+. Only a missing reader is reported on its own: 3.10 has no stdlib TOML parser.
+    """
+    try:
+        from ._toml import tomllib
+    except (OSError, ValueError):
+        return None
+    if tomllib is None:
+        raise GeneratedRuntimeError("Install tomli on Python 3.10 to read pyproject.toml")
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 def _uv_script_project(path: Path) -> bool:
@@ -1135,12 +1157,17 @@ def _python_command(root: Path) -> list[str]:
 def _pyproject_scripts(path: Path) -> list[str]:
     if not path.is_file():
         return []
-    try:
-        import tomllib
+    if sys.version_info >= (3, 11):
+        try:
+            import tomllib
 
-        document = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
+            document = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+    else:
+        document = _toml_document_py310(path)
+        if not isinstance(document, dict):
+            return []
     scripts = document.get("project", {}).get("scripts", {})
     return sorted(str(name) for name in scripts) if isinstance(scripts, dict) else []
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -368,6 +369,19 @@ async def probe_chat_workflow(
             ).encode("utf-8")
             await artifacts.upload_artifact(trace, kind=ArtifactKind.TOOL_TRACE)
 
+    if sys.version_info < (3, 11):
+        # The 3.10 deadline runs the conversation as a child task. The caller can receive a
+        # different CancelledError from the one carrying the child's partial transcript.
+        interrupted = None
+
+        async def run_conversation(runner):
+            nonlocal interrupted
+            try:
+                return await runner.run(scenario, runtime)
+            except asyncio.CancelledError as exc:
+                interrupted = exc
+                raise
+
     handlers = None
     try:
         context = CallRunnerContext(
@@ -391,8 +405,13 @@ async def probe_chat_workflow(
             context = replace(context, handler_channel=HandlerChannel(handlers.sock))
         runner = HostedChatCallRunner(artifacts, context)
         since = time.time()
-        async with asyncio.timeout(timeout):
-            outcome = await runner.run(scenario, runtime)
+        if sys.version_info >= (3, 11):
+            async with asyncio.timeout(timeout):
+                outcome = await runner.run(scenario, runtime)
+        else:
+            from ._deadline import within_py310
+
+            outcome = await within_py310(run_conversation(runner), timeout)
         graded = graded_calls(outcome.calls)
         receipt["tool_call_count"] = len(graded)
         receipt["turns"] = outcome.turns
@@ -434,8 +453,11 @@ async def probe_chat_workflow(
         receipt["status"] = "passed"
     except RuntimeValidationError:
         raise
-    except TimeoutError as exc:
-        await retain_interrupted_conversation(exc.__cause__)
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        if sys.version_info >= (3, 11):
+            await retain_interrupted_conversation(exc.__cause__)
+        else:
+            await retain_interrupted_conversation(interrupted or exc.__cause__)
         raise failure(
             "chat_ingress_timeout", f"Private chat workflow exceeded its {timeout:g}s deadline"
         ) from exc
@@ -450,7 +472,10 @@ async def probe_chat_workflow(
         ) from exc
     except asyncio.CancelledError as exc:
         receipt["status"] = "cancelled"
-        await retain_interrupted_conversation(exc)
+        if sys.version_info >= (3, 11):
+            await retain_interrupted_conversation(exc)
+        else:
+            await retain_interrupted_conversation(interrupted or exc)
         raise
     except Exception as exc:
         raise failure("chat_ingress_failed", str(exc)) from exc

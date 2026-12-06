@@ -21,7 +21,6 @@ import sqlite3
 from contextlib import closing
 import sys
 import tempfile
-import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -31,6 +30,7 @@ import yaml
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import Version
 
+from ._toml import tomllib
 from .actors import (
     ACTOR_RULES_FILE,
     ACTORS_FILE,
@@ -2056,7 +2056,7 @@ def _docker_python(root: Path) -> str:
             candidate = direct.group(1)
 
     pyproject = root / "pyproject.toml"
-    if pyproject.is_file():
+    if pyproject.is_file() and tomllib is not None:
         try:
             body = tomllib.loads(pyproject.read_text(encoding="utf-8"))
             requires = str((body.get("project") or {}).get("requires-python") or "")

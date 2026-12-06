@@ -1418,6 +1418,81 @@ def test_private_workflow_deadline_and_cancellation_keep_completed_evidence(tmp_
     assert all("secret123" not in path.read_text() for path in receipt_path.parent.iterdir())
 
 
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        import sys
+
+        return getattr(sys, name)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_on_the_python310_branch_deadline_and_cancellation_keep_completed_evidence(
+    tmp_path, profile_app, monkeypatch, cancel
+):
+    """The same deadline and cancellation, through the Python 3.10 deadline the readiness check uses there."""
+    from fi.alk.harness import chat_readiness
+
+    monkeypatch.setattr(chat_readiness, "sys", _Python310Sys())
+    test_private_workflow_deadline_and_cancellation_keep_completed_evidence(tmp_path, profile_app, monkeypatch, cancel)
+
+
+def test_the_python310_deadline_keeps_a_cancel_that_lands_as_the_child_finishes():
+    """On 3.10 `asyncio.wait_for` would hand back the child's answer here, and a stopped check would write `passed`."""
+    from fi.alk.harness._deadline import within_py310
+
+    async def run():
+        caller = None
+
+        async def child():
+            # The caller is cancelled in the same turn of the loop as the child finishes.
+            caller.cancel()
+            return "answer"
+
+        async def call():
+            return await within_py310(child(), 5)
+
+        caller = asyncio.create_task(call())
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outside_cancel", [False, True], ids=["deadline", "cancelled-from-outside"])
+def test_the_python310_deadline_cancels_the_child_and_waits_for_its_cleanup(outside_cancel):
+    from fi.alk.harness._deadline import within_py310
+
+    cleaned = []
+
+    async def child():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)  # Cleanup that itself waits.
+            cleaned.append(True)
+            raise
+
+    async def run():
+        if outside_cancel:
+            task = asyncio.create_task(within_py310(child(), 30))
+            await asyncio.sleep(0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(asyncio.TimeoutError) as caught:
+                await within_py310(child(), 0.05)
+            assert isinstance(caught.value.__cause__, asyncio.CancelledError)
+        assert cleaned == [True]
+
+    asyncio.run(run())
+    assert asyncio.run(within_py310(asyncio.sleep(0, "answer"), 1)) == "answer"
+
+
 def test_native_http_200_failure_rule_unlocks_existing_setup_repair(tmp_path, profile_app):
     from fi.alk.harness.contract import RuntimeConfigFile, RuntimeHttpFailureRule
     from fi.alk.harness.runtime_repair import validate_runtime_plan_patch
