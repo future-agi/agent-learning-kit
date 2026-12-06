@@ -47,6 +47,7 @@ from fi.evals.guardrails.scanners import (
     ScannerPipeline,
 )
 from fi.evals.guardrails.scanners.eval_delegate import EvalCategory, EvalDelegateScanner
+from fi.evals.guardrails.scanners.regex import RegexPattern
 from fi.evals.guardrails.types import GuardrailResult, GuardrailsResponse
 
 SAFE_TEXT = "Hello, have a pleasant day."
@@ -1685,7 +1686,7 @@ def _regex_scanners_by_action(g):
     return by_action
 
 
-def test_regex_builder_groups_custom_patterns_by_action(monkeypatch):
+def test_regex_builder_groups_patterns_by_their_own_action(monkeypatch):
     g = _build(monkeypatch, [_Stub(M1)], scanners=_mixed_regex_scanners())
 
     by_action = _regex_scanners_by_action(g)
@@ -1693,22 +1694,18 @@ def test_regex_builder_groups_custom_patterns_by_action(monkeypatch):
     # One RegexScanner per action, and no other scanner.
     assert set(by_action) == set(ScannerAction)
     assert len(g.scanner_pipeline.scanners) == len(ScannerAction)
-    assert RegexScanner.default_action is ScannerAction.FLAG
+    # The predefined patterns carry different actions: "email" flags, "ssn" blocks.
+    assert COMMON_PATTERNS["email"].action is ScannerAction.FLAG
+    assert COMMON_PATTERNS["ssn"].action is ScannerAction.BLOCK
     for action, scanner in by_action.items():
         custom_name, custom_pattern = CUSTOM_PATTERNS_BY_ACTION[action.value]
-        # Predefined patterns sit in the default ("flag") scanner only.
-        if action is ScannerAction.FLAG:
-            expected_names = [*PREDEFINED_PATTERN_NAMES, custom_name]
-        else:
-            expected_names = [custom_name]
-        assert [p.name for p in scanner.patterns] == expected_names
+        # Each predefined pattern sits in the scanner of its own action, first.
+        predefined = [n for n in PREDEFINED_PATTERN_NAMES if COMMON_PATTERNS[n].action is action]
+        assert [p.name for p in scanner.patterns] == [*predefined, custom_name]
+        assert scanner.patterns[: len(predefined)] == [COMMON_PATTERNS[n] for n in predefined]
         # Each custom pattern sits in the scanner whose action matches its own.
         (custom,) = [p for p in scanner.patterns if p.name == custom_name]
         assert custom.pattern == custom_pattern and custom.action is action
-    flag_patterns = by_action[ScannerAction.FLAG].patterns
-    assert flag_patterns[: len(PREDEFINED_PATTERN_NAMES)] == [
-        COMMON_PATTERNS[name] for name in PREDEFINED_PATTERN_NAMES
-    ]
 
 
 def test_regex_builder_adds_only_the_scanners_it_needs(monkeypatch):
@@ -1724,16 +1721,63 @@ def test_regex_builder_adds_only_the_scanners_it_needs(monkeypatch):
     assert scanner.action is ScannerAction.BLOCK
     assert [p.name for p in scanner.patterns] == ["first_id", "second_id"]
 
-    # Predefined patterns alone: one scanner with the default action.
+    # Predefined patterns alone: one scanner per action they carry.
     g = _build(
         monkeypatch, [_Stub(M1)],
         scanners=_scanner_only(predefined_patterns=list(PREDEFINED_PATTERN_NAMES)),
     )
 
-    (scanner,) = g.scanner_pipeline.scanners
-    assert isinstance(scanner, RegexScanner)
-    assert scanner.action is RegexScanner.default_action
-    assert [p.name for p in scanner.patterns] == PREDEFINED_PATTERN_NAMES
+    by_action = _regex_scanners_by_action(g)
+    assert len(g.scanner_pipeline.scanners) == 2
+    assert [p.name for p in by_action[ScannerAction.FLAG].patterns] == ["email"]
+    assert [p.name for p in by_action[ScannerAction.BLOCK].patterns] == ["ssn"]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("fail_fast", [True, False])
+def test_a_predefined_blocking_pattern_blocks_in_a_flag_category(monkeypatch, mode, fail_fast):
+    # "ssn" carries action block; its category set to flag cannot lower it.
+    scanners = _scanner_only(predefined_patterns=["ssn"])
+    scanners.fail_fast = fail_fast
+    backends = [_Stub(M1), _Stub(M2)]
+    g = _build(
+        monkeypatch, backends, aggregation=AggregationStrategy.MAJORITY, scanners=scanners,
+        parallel=False,
+        categories={"custom_pattern": SafetyCategory("custom_pattern", action="flag")},
+    )
+
+    response = _screen(g, "My number is 123-45-6789.", mode)
+
+    assert [b.calls for b in backends] == ([0, 0] if fail_fast else [1, 1])
+    (scanner_result,) = [r for r in response.results if r.model.startswith("scanner:")]
+    assert not scanner_result.passed
+    assert scanner_result.action == "block"
+    assert scanner_result.category == "custom_pattern"
+    assert response.passed is False
+    assert response.blocked_categories == ["custom_pattern"]
+
+
+@pytest.mark.parametrize("first_action", [ScannerAction.REDACT, ScannerAction.BLOCK])
+def test_scanner_pipeline_fail_fast_stops_only_after_a_block(first_action):
+    # Sequential fail_fast stops after a failed BLOCK scanner; a REDACT finding
+    # does not stop it, so the next scanner still runs. (scan_async runs every
+    # scanner concurrently and has no fail_fast stop.)
+    first = RegexScanner(action=first_action, custom_patterns=[
+        RegexPattern(name="first_id", pattern=r"ONE-\d{4}", action=first_action),
+    ])
+    second = RegexScanner(action=ScannerAction.FLAG, custom_patterns=[
+        RegexPattern(name="second_id", pattern=r"TWO-\d{4}", action=ScannerAction.FLAG),
+    ])
+    pipeline = ScannerPipeline(scanners=[first, second], parallel=False, fail_fast=True)
+    text = "Codes ONE-1234 and TWO-5678."
+
+    result = pipeline.scan(text)
+
+    reasons = [r.reason for r in result.results]
+    if first_action is ScannerAction.BLOCK:
+        assert reasons == ["Patterns matched: first_id"]
+    else:
+        assert reasons == ["Patterns matched: first_id", "Patterns matched: second_id"]
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

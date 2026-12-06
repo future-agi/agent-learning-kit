@@ -209,6 +209,7 @@ class Guardrails:
             RegexScanner,
             RegexPattern,
             ScannerAction,
+            COMMON_PATTERNS,
         )
 
         scanners = []
@@ -252,13 +253,15 @@ class Guardrails:
             ))
 
         if scanner_config.regex_patterns or scanner_config.predefined_patterns:
-            # A scanner reports one action, so custom patterns are grouped into one
-            # RegexScanner per configured action. Predefined patterns keep the
-            # scanner's default action ("flag").
-            default_action = RegexScanner.default_action
-            groups: Dict[ScannerAction, List[RegexPattern]] = {}
-            if scanner_config.predefined_patterns:
-                groups[default_action] = []
+            # A scanner reports one action, so patterns are grouped into one
+            # RegexScanner per action: each predefined pattern by its own action
+            # (e.g. "ssn" blocks), each custom pattern by its configured action.
+            predefined: Dict[ScannerAction, List[str]] = {}
+            for name in scanner_config.predefined_patterns:
+                if name not in COMMON_PATTERNS:
+                    raise ValueError(f"Unknown predefined regex pattern: {name!r}")
+                predefined.setdefault(COMMON_PATTERNS[name].action, []).append(name)
+            groups: Dict[ScannerAction, List[RegexPattern]] = {action: [] for action in predefined}
             for pattern_config in scanner_config.regex_patterns:
                 action = ScannerAction(pattern_config.action)
                 groups.setdefault(action, []).append(RegexPattern(
@@ -271,7 +274,7 @@ class Guardrails:
             for action, custom_patterns in groups.items():
                 scanners.append(RegexScanner(
                     action=action,
-                    patterns=scanner_config.predefined_patterns if action is default_action else None,
+                    patterns=predefined.get(action),
                     custom_patterns=custom_patterns or None,
                 ))
 

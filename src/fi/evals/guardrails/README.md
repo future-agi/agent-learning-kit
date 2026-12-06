@@ -369,7 +369,9 @@ Most scanner categories (`topic_restriction`, `custom_pattern`, `language`, `mal
 `unicode_attack`) have no default entry, so their findings block until you add one, for example
 `"topic_restriction": SafetyCategory(name="topic_restriction", action="flag")`.
 A custom pattern in `ScannerConfig.regex_patterns` is reported with its own `action`
-(`RegexPatternConfig.action`, `block` by default); predefined patterns are reported as `flag`.
+(`RegexPatternConfig.action`, `block` by default). A predefined pattern in
+`ScannerConfig.predefined_patterns` is reported with the action it carries: for example,
+`ssn` and `credit_card` block, while `email` and `phone_us` flag.
 Aggregation strategies apply only to backend votes: scanner findings do not vote, so safe backends
 cannot outvote a scanner finding that blocks, and a backend can still block a category on its own.
 
