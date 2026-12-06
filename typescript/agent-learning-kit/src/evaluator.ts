@@ -661,6 +661,8 @@ export class Evaluator extends APIKeyAuth {
             const parsed = batch.eval_results[0];
             if (parsed && (batch.status === 'completed' || batch.status === 'failed')) {
                 const row = { ...parsed, name: parsed.name ?? name, eval_id: evalId };
+                // An execution failure has no verdict, even if its record contains a value.
+                if (status === 'failed') row.output = null;
                 return { row: failedVerdict ? withFailureDetails(row) : row, state: batch.status };
             }
         }

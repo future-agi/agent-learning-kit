@@ -1,6 +1,6 @@
 import warnings
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -126,6 +126,17 @@ class EvalResult(BaseModel):
     error_localizer_enabled: Optional[bool] = None
     error_localizer: Optional[Dict[str, Any]] = None
     status_code: Optional[int] = None  # HTTP status of a refused request
+    # Internal to the poller and engine; a completed row may also have no output.
+    poll_failure: Optional[Literal["unfinished", "failed", "invalid", "request_error"]] = Field(
+        default=None, exclude=True, repr=False
+    )
+
+    def __eq__(self, other: object) -> bool:
+        # BaseModel compares even excluded fields. Keep row equality based on
+        # the same public fields as before we tracked poll failures.
+        if isinstance(other, EvalResult) and self.poll_failure != other.poll_failure:
+            other = other.model_copy(update={"poll_failure": self.poll_failure})
+        return super().__eq__(other)
 
 
 class BatchRunResult(BaseModel):

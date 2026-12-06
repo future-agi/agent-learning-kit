@@ -31,7 +31,9 @@ from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnection
 
 from fi.api.auth import HttpClient, ResponseHandler
 from fi.api.types import HttpMethod, RequestConfig
+from fi.evals.core.engines import _extract_result
 from fi.evals.evaluator import EvalResponseHandler, Evaluator
+from fi.evals.types import BatchRunResult, EvalResult
 from fi.utils.errors import DatasetNotFoundError, EvaluationBatchDenied
 
 EVAL_NAME = "synthetic_eval"
@@ -351,7 +353,7 @@ def test_rows_unfinished_at_the_deadline_name_their_eval_id_and_are_not_resent(m
 
     monkeypatch.setattr(HttpClient, "request", recording_send)
     polls = {
-        "row-0": [_row("row-0", "completed", "Passed")],
+        "row-0": [_row("row-0", "completed", None)],  # finished without a score
         "row-1": [_running()],  # never finishes
     }
     clock = _FakeClock()
@@ -377,12 +379,13 @@ def test_rows_unfinished_at_the_deadline_name_their_eval_id_and_are_not_resent(m
     assert backend.gets.count("row-1") > 1
 
     finished, unfinished = result.eval_results
-    assert finished.output == "Passed"
+    assert finished.output is None and finished.poll_failure is None
     assert unfinished.output is None
     assert unfinished.eval_id == "row-1"
     assert "row-1" in unfinished.reason
     assert "processing" in unfinished.reason
     assert unfinished.status_code is None
+    assert unfinished.poll_failure == "unfinished"
 
 
 def test_no_get_starts_with_less_than_two_seconds_left(monkeypatch):
@@ -396,15 +399,16 @@ def test_no_get_starts_with_less_than_two_seconds_left(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "denial, status_code",
-    [({"code": "RATE_LIMITED"}, 429), ({"code": "FREE_TIER_LIMIT"}, 402), (None, None)],
+    "denial, status_code, record_output",
+    [({"code": "RATE_LIMITED"}, 429, {"output": "Passed"}),
+     ({"code": "FREE_TIER_LIMIT"}, 402, {"value": "Passed"}), (None, None, {})],
 )
-def test_a_failed_row_keeps_the_failure_shape(denial, status_code):
-    extra = {"error_message": "Evaluation rate limit reached."}
+def test_a_failed_row_keeps_the_failure_shape(denial, status_code, record_output):
+    extra = {"value": None, "error_message": "Evaluation rate limit reached.", **record_output}
     if denial is not None:
         extra["denial"] = denial
     polls = {
-        "row-0": [_row("row-0", "failed", None, **extra)],
+        "row-0": [_row("row-0", "failed", **extra)],
         "row-1": [_row("row-1", "completed", "Passed")],
     }
     with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
@@ -417,6 +421,7 @@ def test_a_failed_row_keeps_the_failure_shape(denial, status_code):
     assert failed.reason == "Evaluation rate limit reached."
     assert failed.eval_id == "row-0"
     assert failed.status_code == status_code
+    assert failed.poll_failure == "failed"
     assert passed.output == "Passed"
 
 
@@ -442,18 +447,25 @@ def test_failed_row_without_a_record_is_final(inner, fields, reason, code):
     assert passed.output == "Passed"
 
 
-def test_unknown_status_is_final():
+@pytest.mark.parametrize("reply", [
+    _row("row-0", "mystery", "Passed"),
+    (200, {"status": False, "result": {"eval_status": "completed", "result": {"output": "Passed"}}}),
+    (200, {"status": True, "result": {"eval_status": "completed", "result": "not a record"}}),
+], ids=["unknown-status", "status-false", "completed-without-record"])
+def test_invalid_poll_result_is_final(reply):
     polls = {
-        "row-0": [_row("row-0", "mystery", "Passed")],
+        "row-0": [reply],
         "row-1": [_row("row-1", "completed", "Passed")],
     }
     with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
         result = _evaluate(backend, ["a", "b"])
 
     assert backend.gets == ["row-0", "row-1"]
-    invalid = result.eval_results[0]
+    invalid, completed = result.eval_results
     assert invalid.eval_id == "row-0" and invalid.output is None
     assert "EVALUATION_RESULT_INVALID" in invalid.reason and "row-0" in invalid.reason
+    assert invalid.poll_failure == "invalid"
+    assert (completed.eval_id, completed.output) == ("row-1", "Passed")
 
 
 @pytest.mark.parametrize(
@@ -485,6 +497,7 @@ def test_a_row_whose_result_cannot_be_read_names_its_eval_id(code):
     assert unread.output is None
     assert unread.eval_id == "row-1"
     assert "row-1" in unread.reason and f"HTTP {code}" in unread.reason
+    assert unread.poll_failure == "request_error"
 
 
 @pytest.mark.parametrize("ids", [[], ["row-0"], ["row-0", "row-1", "extra"]])
@@ -569,6 +582,45 @@ def test_single_agent_row_with_cached_metadata_stays_one_blocking_request(monkey
     assert backend.posts[0]["is_async"] is False
     assert backend.gets == []
     assert [r.output for r in result.eval_results] == ["Passed"]
+
+
+# Engine result extraction: poll failures versus completed rows without a score.
+
+
+@pytest.mark.parametrize("failure, reason", [
+    ("unfinished", "Evaluation row-0 did not finish within 600s (last status: processing)."),
+    ("failed", "Worker stopped"),
+    ("invalid", "EVALUATION_RESULT_INVALID: invalid result for evaluation row-0."),
+    ("request_error", "Could not read the result of evaluation row-0: HTTP 403."),
+])
+def test_extract_result_preserves_poll_failure(failure, reason):
+    row = EvalResult(name=EVAL_NAME, output=None, eval_id="row-0", reason=reason, poll_failure=failure)
+    result = _extract_result(EVAL_NAME, BatchRunResult(eval_results=[row]), 1.0)
+
+    assert result.status == "failed" and result.score is None
+    assert result.error == result.reason == reason
+    assert result.metadata == {"eval_id": "row-0", "reason": reason}
+
+
+@pytest.mark.parametrize("output, score", [(None, None), (0, 0.0), (False, 0.0), ("", None)])
+def test_extract_result_preserves_completed_output(output, score):
+    row = EvalResult(name=EVAL_NAME, output=output, eval_id="row-0", reason="checked row-0")
+    result = _extract_result(EVAL_NAME, BatchRunResult(eval_results=[row]), 1.0)
+
+    assert result.status == "completed" and result.score == score
+    assert result.error is None and result.reason == row.reason
+    assert result.metadata == {"eval_id": "row-0"}
+
+
+def test_poll_failure_does_not_change_public_row_shape_or_equality():
+    row = EvalResult(name=EVAL_NAME, eval_id="row-0", reason="Worker stopped")
+    failed = EvalResult(**row.model_dump(), poll_failure="failed")
+
+    assert row.poll_failure is None
+    assert "poll_failure" not in failed.model_dump() and failed.model_dump() == row.model_dump()
+    assert "poll_failure" not in repr(failed) and repr(failed) == repr(row)
+    assert failed == row and row == failed
+    assert failed != EvalResult(name=EVAL_NAME, eval_id="row-1", reason=row.reason)
 
 
 # HttpClient.request directly, through a scripted session: no server, no network.

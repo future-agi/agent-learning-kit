@@ -568,6 +568,7 @@ class Evaluator(APIKeyAuth):
                     name=names[index],
                     output=None,
                     reason="EVALUATION_RESULT_INVALID: async acknowledgement is missing an eval_id.",
+                    poll_failure="invalid",
                     runtime=0,
                 )
 
@@ -598,6 +599,7 @@ class Evaluator(APIKeyAuth):
             results[index] = EvalResult(
                 name=names[index],
                 output=None,
+                poll_failure="unfinished",
                 reason=(
                     f"Evaluation {eval_id} did not finish within "
                     f"{int(_ASYNC_POLL_DEADLINE)}s (last status: {last_status[index]}). "
@@ -637,6 +639,7 @@ class Evaluator(APIKeyAuth):
                     name=name,
                     output=None,
                     reason=f"Could not read the result of evaluation {eval_id}: HTTP {code}.",
+                    poll_failure="request_error",
                     runtime=0,
                     eval_id=eval_id,
                 )
@@ -655,6 +658,7 @@ class Evaluator(APIKeyAuth):
             return "invalid", EvalResult(
                 name=name, output=None, runtime=0, eval_id=eval_id,
                 reason=f"EVALUATION_RESULT_INVALID: invalid result for evaluation {eval_id}.",
+                poll_failure="invalid",
             )
         if status in ("pending", "processing"):
             return status, None
@@ -688,6 +692,7 @@ class Evaluator(APIKeyAuth):
                 name=_optional_str(record.get("name")) or name,
                 output=None,
                 reason=str(message) if message else f"Evaluation {eval_id} failed",
+                poll_failure="failed",
                 runtime=_as_runtime(record.get("runtime")),
                 output_type=_optional_str(record.get("output_type")),
                 eval_id=str(record.get("eval_id") or eval_id),
@@ -699,6 +704,7 @@ class Evaluator(APIKeyAuth):
                 name=name,
                 output=None,
                 reason=f"Could not parse the result of evaluation {eval_id}: {exc}",
+                poll_failure="invalid",
                 runtime=0,
                 eval_id=eval_id,
             )

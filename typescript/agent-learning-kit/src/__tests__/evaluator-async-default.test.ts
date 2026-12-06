@@ -234,7 +234,8 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
             name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_FAILED', runtime: 0, eval_id: 'id-b', status_code: 402,
         });
         expect(result.eval_results[1]?.error_message).toBe('BACKEND_DENIAL_TEXT');
-        expect(result.eval_results[2]).toMatchObject({ eval_id: 'id-c', output: 0.1, failure: true, reason: 'EVALUATION_FAILED' });
+        expect(result.eval_results[2]).toMatchObject({ eval_id: 'id-c', output: null, failure: true, reason: 'EVALUATION_FAILED', status_code: 402 });
+        expect(result.eval_results[2]?.error_message).toBe('BACKEND_DENIAL_TEXT');
         expect(result.status).toBe('incomplete');
         const text = JSON.stringify(result);
         expect(text).not.toContain('BACKEND_DENIAL_TEXT');
@@ -262,11 +263,12 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(result.eval_results[1]?.output).toBe(0.3);
     });
 
-    it('reports a failed verdict batch as failed when every row has an output', async () => {
+    it('keeps the batch failed but discards the score from a failed execution', async () => {
         route(ack(['id-a', 'id-b']), { 'id-a': [completed('id-a', 0.9)], 'id-b': [failed('id-b', 0.1)] });
 
         const result = await evaluator.evaluate('factual_accuracy', batchInputs);
 
+        expect(result.eval_results.map(row => row?.output)).toEqual([0.9, null]);
         expect(result.status).toBe('failed');
         expect(result.reasonCode).toBe('EVALUATION_FAILED');
     });
@@ -307,16 +309,22 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(result.status).toBe('completed');
     });
 
-    it('treats an unknown status as a terminal invalid row', async () => {
+    it.each([
+        { kind: 'unknown eval_status', status: true, payload: { eval_status: 'mystery', result: {} } },
+        { kind: 'status false', status: false, payload: { eval_status: 'completed', result: { output: 1 } } },
+        { kind: 'completed without a record', status: true, payload: { eval_status: 'completed', result: 'not a record' } },
+    ])('treats HTTP 200 with $kind as a terminal invalid row', async ({ status, payload }) => {
         route(ack(['id-a', 'id-b']), {
-            'id-a': [{ status: 200, data: { status: true, result: { eval_status: 'mystery', result: {} } } }],
+            'id-a': [{ status: 200, data: { status, result: payload } }],
             'id-b': [completed('id-b', 0.3)],
         });
 
         const result = await evaluator.evaluate('factual_accuracy', batchInputs);
 
-        expect(getCalls.filter(call => call.id === 'id-a')).toHaveLength(1);
-        expect(result.eval_results[0]).toMatchObject({ eval_id: 'id-a', output: null, reason: 'EVALUATION_RESULT_INVALID' });
+        expect(getCalls.map(call => call.id)).toEqual(['id-a', 'id-b']);
+        expect(result.eval_results).toHaveLength(2);
+        expect(result.eval_results[0]).toMatchObject({ eval_id: 'id-a', output: null, failure: true, reason: 'EVALUATION_RESULT_INVALID' });
+        expect(result.eval_results[1]).toMatchObject({ eval_id: 'id-b', output: 0.3 });
         expect(result.status).toBe('incomplete');
     });
 

@@ -64,10 +64,10 @@ def _extract_result(eval_name: str, batch: Any, latency_ms: float) -> EvalResult
         if getattr(r, k, None) is not None
     }
     reason = r.reason or ""
-    if r.output is None:
-        # An unfinished row is not a completed evaluation with an empty score.
+    if getattr(r, "poll_failure", None) is not None:
+        metadata["reason"] = reason
         return EvalResult(
-            eval_name=eval_name, status="failed", error=reason or "Evaluation returned no output",
+            eval_name=eval_name, status="failed", error=reason or "Evaluation did not complete",
             reason=reason, latency_ms=latency_ms, metadata=metadata,
         )
     return EvalResult(
