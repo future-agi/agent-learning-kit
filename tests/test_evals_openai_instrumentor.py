@@ -42,10 +42,30 @@ COMPLETION = {
 
 class _Stub(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - http.server's name
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        content_type = "application/json"
         body = json.dumps(COMPLETION).encode()
+        if request.get("stream"):
+            content_type = "text/event-stream"
+            legacy = "prompt" in request
+            chunks = []
+            for text, finish in [("hel", None), ("lo", "stop")]:
+                choice = {"index": 0, "finish_reason": finish}
+                if legacy:
+                    choice["text"] = text
+                else:
+                    choice["delta"] = {"content": text}
+                    if finish is None:
+                        choice["delta"]["role"] = "assistant"
+                chunk = {
+                    **COMPLETION,
+                    "object": "text_completion" if legacy else "chat.completion.chunk",
+                    "choices": [choice],
+                }
+                chunks.append(f"data: {json.dumps(chunk)}\n\n")
+            body = ("".join(chunks) + "data: [DONE]\n\n").encode()
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -378,50 +398,477 @@ def test_base_wrappers_redact_input_and_output(publish_policy, is_async):
     assert attrs[COMPLETION_ATTR] == "done for [REDACTED]"
 
 
-@pytest.mark.parametrize(
-    "provider,is_async",
-    [("openai", False), ("openai", True), ("anthropic", False), ("anthropic", True)],
-    ids=["openai-sync", "openai-async", "anthropic-sync", "anthropic-async"],
-)
-def test_stream_finalize_redacts_the_completion(publish_policy, provider, is_async):
-    from fi.evals.otel.instrumentors import anthropic as anthropic_module
-    from fi.evals.otel.instrumentors import openai as openai_module
+def _create_stream(instrumentor, raw_stream, is_async, **options):
+    def create(_self, **kwargs):
+        return raw_stream
+
+    async def create_async(_self, **kwargs):
+        return raw_stream
+
+    wrap = (
+        instrumentor._wrap_chat_create if isinstance(instrumentor, OpenAIInstrumentor)
+        else instrumentor._wrap_messages_create
+    )
+    wrapped = wrap(create_async if is_async else create, is_async=is_async)
+    return wrapped(None, model="m", messages=[], stream=True, **options)
+
+
+def _choice(text, index=0, finish=None):
+    return SimpleNamespace(index=index, delta=SimpleNamespace(content=text), finish_reason=finish)
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_stream_exports_the_redacted_completion_on_exhaustion(publish_policy, provider, is_async):
+    from opentelemetry import trace
 
     publish_policy(ContentConfig(redact_pii=True))
     # The email is split across chunks, so only the joined text matches.
     parts = ["write to ", "jane.doe@", "example.com", " or ", PHONE]
     if provider == "openai":
         instrumentor = OpenAIInstrumentor()
-        wrapper_cls = openai_module._AsyncStreamWrapper if is_async else openai_module._StreamWrapper
-        items = [
-            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=p))], usage=None)
-            for p in parts
-        ]
+        items = [SimpleNamespace(choices=[_choice(p)]) for p in parts]
+        items.append(SimpleNamespace(choices=[_choice(None, finish="stop")]))
+        items.append(SimpleNamespace(choices=[], usage=SimpleNamespace(
+            prompt_tokens=3, completion_tokens=5, total_tokens=8,
+        )))
     else:
         instrumentor = AnthropicInstrumentor()
-        wrapper_cls = (
-            anthropic_module._AnthropicAsyncStreamWrapper
-            if is_async
-            else anthropic_module._AnthropicStreamWrapper
-        )
-        items = [
-            SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(text=p))
-            for p in parts
-        ]
+        items = [SimpleNamespace(type="message_start", message=SimpleNamespace(
+            usage=SimpleNamespace(input_tokens=3),
+        ))]
+        items.append(SimpleNamespace(type="content_block_start", content_block=SimpleNamespace(
+            type="text", text=parts[0] + parts[1],
+        )))
+        items.extend(SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(text=p))
+                     for p in parts[2:])
+        items.append(SimpleNamespace(type="message_delta", usage=SimpleNamespace(output_tokens=5)))
+        items.append(SimpleNamespace(type="message_stop"))
     exporter = _export_to_memory(instrumentor)
-    span = instrumentor.get_tracer().start_span("stream")
+    parent = trace.get_current_span()
     if is_async:
-
         async def drain():
-            return [item async for item in wrapper_cls(_agen(items), span, instrumentor)]
+            async with await _create_stream(instrumentor, _agen(items), True) as stream:
+                assert trace.get_current_span() is parent
+                assert not exporter.get_finished_spans()
+                first = await anext(stream)
+                assert not exporter.get_finished_spans()
+                received = [first] + [item async for item in stream]
+                assert len(exporter.get_finished_spans()) == 1  # exhaustion, not context exit
+                return received
 
         received = asyncio.run(drain())
     else:
-        received = list(wrapper_cls(iter(items), span, instrumentor))
-    span.end()
+        with _create_stream(instrumentor, iter(items), False) as stream:
+            assert trace.get_current_span() is parent
+            assert not exporter.get_finished_spans()
+            first = next(stream)
+            assert not exporter.get_finished_spans()
+            received = [first, *stream]
+            assert len(exporter.get_finished_spans()) == 1
 
     assert received == items
-    assert _only_span(exporter)[COMPLETION_ATTR] == "write to [REDACTED] or [REDACTED]"
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == trace.StatusCode.OK
+    assert span.attributes[COMPLETION_ATTR] == "write to [REDACTED] or [REDACTED]"
+    assert span.attributes["gen_ai.usage.input_tokens"] == 3
+    assert span.attributes["gen_ai.usage.output_tokens"] == 5
+    assert span.attributes["gen_ai.usage.total_tokens"] == 8
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("fail", [False, True], ids=["closed-early", "iteration-error"])
+def test_interrupted_streams_do_not_export_a_success_or_partial_completion(is_async, fail):
+    from opentelemetry.trace import StatusCode
+
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    chunk = SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="partial"))])
+    closed = []
+
+    def chunks():
+        try:
+            yield chunk
+            raise RuntimeError("interrupted")
+        finally:
+            closed.append(True)
+
+    async def chunks_async():
+        try:
+            yield chunk
+            raise asyncio.CancelledError()
+        finally:
+            closed.append(True)
+
+    if is_async:
+        async def consume():
+            async with await _create_stream(instrumentor, chunks_async(), True) as stream:
+                assert await anext(stream) is chunk
+                if fail:
+                    with pytest.raises(asyncio.CancelledError):
+                        await anext(stream)
+                    assert exporter.get_finished_spans()  # before context exit
+
+        asyncio.run(consume())
+    else:
+        with _create_stream(instrumentor, chunks(), False) as stream:
+            assert next(stream) is chunk
+            if fail:
+                with pytest.raises(RuntimeError, match="interrupted"):
+                    next(stream)
+                assert exporter.get_finished_spans()
+
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert COMPLETION_ATTR not in span.attributes
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_failed_stream_create_exports_an_error_before_handoff(is_async):
+    from opentelemetry.trace import StatusCode
+
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+
+    def create(_self, **kwargs):
+        raise RuntimeError("create failed")
+
+    async def create_async(_self, **kwargs):
+        raise asyncio.CancelledError()
+
+    wrapped = instrumentor._wrap_chat_create(create_async if is_async else create, is_async=is_async)
+    with pytest.raises(asyncio.CancelledError if is_async else RuntimeError):
+        result = wrapped(None, model="m", stream=True)
+        if is_async:
+            asyncio.run(result)
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_failed_create_keeps_the_error_status_description(provider, is_async):
+    from opentelemetry.trace import StatusCode
+
+    # The non-streaming create path keeps the committed "Type: message" text.
+    if provider == "openai":
+        instrumentor = OpenAIInstrumentor()
+        wrap = instrumentor._wrap_chat_create
+    else:
+        instrumentor = AnthropicInstrumentor()
+        wrap = instrumentor._wrap_messages_create
+    exporter = _export_to_memory(instrumentor)
+
+    def create(_self, **kwargs):
+        raise RuntimeError("create failed")
+
+    async def create_async(_self, **kwargs):
+        raise RuntimeError("create failed")
+
+    wrapped = wrap(create_async if is_async else create, is_async=is_async)
+    with pytest.raises(RuntimeError, match="create failed"):
+        result = wrapped(None, model="m", messages=[])
+        if is_async:
+            asyncio.run(result)
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description == "RuntimeError: create failed"
+
+
+def test_disabled_stream_capture_does_not_take_ownership_of_the_response():
+    from opentelemetry.trace import StatusCode
+
+    instrumentor = OpenAIInstrumentor(capture_streaming=False)
+    exporter = _export_to_memory(instrumentor)
+    raw = iter(["not inspected"])
+    assert _create_stream(instrumentor, raw, False) is raw
+    assert list(raw) == ["not inspected"]
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.OK
+    assert COMPLETION_ATTR not in span.attributes
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+@pytest.mark.parametrize("outcome", ["empty", "truncated", "close-after-terminal"])
+def test_stream_requires_a_provider_terminal_event(provider, outcome):
+    from opentelemetry.trace import StatusCode
+
+    if provider == "openai":
+        instrumentor = OpenAIInstrumentor()
+        delta = SimpleNamespace(choices=[_choice("reply")])
+        stop = SimpleNamespace(choices=[_choice(None, finish="stop")])
+    else:
+        instrumentor = AnthropicInstrumentor()
+        delta = SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(text="reply"))
+        stop = SimpleNamespace(type="message_stop")
+    exporter = _export_to_memory(instrumentor)
+    items = [] if outcome == "empty" else [delta]
+    if outcome == "close-after-terminal":
+        items.append(stop)
+    with _create_stream(instrumentor, iter(items), False) as stream:
+        if outcome == "close-after-terminal":
+            assert [next(stream), next(stream)] == items  # no extra next() to observe EOF
+        else:
+            assert list(stream) == items
+    (span,) = exporter.get_finished_spans()
+    if outcome == "close-after-terminal":
+        assert span.status.status_code == StatusCode.OK
+        assert span.attributes[COMPLETION_ATTR] == "reply"
+    else:
+        assert span.status.status_code == StatusCode.ERROR
+        assert COMPLETION_ATTR not in span.attributes
+
+
+@pytest.mark.parametrize("finish_both", [True, False])
+def test_stream_tracks_interleaved_choices_separately(publish_policy, finish_both):
+    from opentelemetry.trace import StatusCode
+
+    publish_policy(ContentConfig(redact_pii=True))
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    items = [SimpleNamespace(choices=[_choice("jane@")]),
+             SimpleNamespace(choices=[_choice("other", 1)]),
+             SimpleNamespace(choices=[_choice(".answer", 1, "stop" if finish_both else None),
+                                      _choice("example.com", 0, "stop")])]
+    assert list(_create_stream(instrumentor, iter(items), False, n=2)) == items
+    (span,) = exporter.get_finished_spans()
+    if finish_both:
+        assert span.status.status_code == StatusCode.OK
+        assert span.attributes[COMPLETION_ATTR] == "[REDACTED]"
+        assert span.attributes["gen_ai.completion.1.content"] == "other.answer"
+    else:
+        assert span.status.status_code == StatusCode.ERROR
+        assert COMPLETION_ATTR not in span.attributes
+        assert "gen_ai.completion.1.content" not in span.attributes
+
+
+@pytest.mark.parametrize("capture", [True, False])
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_stream_policy_is_bound_before_prompt_preparation(publish_policy, capture, provider):
+    publish_policy(ContentConfig(capture_prompts=True, capture_completions=capture, redact_pii=True))
+    if provider == "openai":
+        instrumentor = OpenAIInstrumentor()
+        wrap = instrumentor._wrap_chat_create
+        chunks = [SimpleNamespace(choices=[_choice(EMAIL, finish="stop")])]
+    else:
+        instrumentor = AnthropicInstrumentor()
+        wrap = instrumentor._wrap_messages_create
+        chunks = [SimpleNamespace(type="content_block_start", content_block=SimpleNamespace(type="text", text=EMAIL)),
+                  SimpleNamespace(type="message_stop")]
+    exporter = _export_to_memory(instrumentor)
+
+    def messages():
+        publish_policy(ContentConfig(redact_pii=False, capture_completions=True))
+        yield {"role": "user", "content": "hi"}
+
+    stream = wrap(lambda _self, **kw: iter(chunks), is_async=False)(None, messages=messages(), stream=True)
+    for chunk in chunks:
+        assert next(stream) is chunk
+    if not capture:
+        assert not stream._state.parts  # disabled means don't retain the delta, not just don't export
+    stream.close()
+    attrs = _only_span(exporter)
+    assert attrs.get(COMPLETION_ATTR) == ("[REDACTED]" if capture else None)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("terminal", [False, True])
+def test_abandoned_stream_uses_the_observed_terminal_state(is_async, terminal):
+    import gc
+    from opentelemetry.trace import StatusCode
+
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    chunks = [SimpleNamespace(choices=[_choice("reply", finish="stop" if terminal else None)])]
+    if is_async:
+        async def abandon():
+            stream = await _create_stream(instrumentor, _agen(chunks), True)
+            assert await anext(stream) is chunks[0]
+
+        asyncio.run(abandon())
+    else:
+        stream = _create_stream(instrumentor, iter(chunks), False)
+        assert next(stream) is chunks[0]
+        del stream
+    gc.collect()
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == (StatusCode.OK if terminal else StatusCode.ERROR)
+    assert span.attributes.get(COMPLETION_ATTR) == ("reply" if terminal else None)
+
+
+@pytest.fixture
+def patched_streams():
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    instrumentor.instrument()
+    try:
+        yield exporter
+    finally:
+        instrumentor.uninstrument()
+
+
+def test_truncated_legacy_prompt_generator_does_not_export_a_complete_batch():
+    from opentelemetry.trace import StatusCode
+
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    prompts = [[1, 2], [3, 4]]
+    chunk = SimpleNamespace(choices=[SimpleNamespace(index=0, text="hello", finish_reason="stop")])
+
+    def create(_self, **kwargs):
+        assert list(kwargs["prompt"]) == prompts
+        return iter([chunk])  # no reply to the second prompt
+
+    wrapped = instrumentor._wrap_completions_create(create, is_async=False)
+    assert list(wrapped(None, prompt=iter(prompts), stream=True)) == [chunk]
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert COMPLETION_ATTR not in span.attributes
+
+
+def test_raw_stream_response_is_returned_untouched():
+    from opentelemetry.trace import StatusCode
+
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    chunk = SimpleNamespace(choices=[SimpleNamespace(index=0, text="hello", finish_reason="stop")])
+
+    class Raw:
+        def parse(self):
+            return iter([chunk])
+
+        def iter_lines(self):
+            return iter(["data: {}", "data: [DONE]"])
+
+        def close(self):
+            pass
+
+    raw = Raw()
+    wrapped = instrumentor._wrap_completions_create(lambda _self, **kwargs: raw, is_async=False)
+    assert wrapped(None, prompt="hi", stream=True) is raw
+    assert "close" not in vars(raw) and "aclose" not in vars(raw)
+    (span,) = exporter.get_finished_spans()  # ended on return, as before streaming was traced
+    # Closing first, then reading lines or parsed chunks, still gives the caller everything.
+    raw.close()
+    assert list(raw.iter_lines()) == ["data: {}", "data: [DONE]"]
+    assert list(raw.parse()) == [chunk]
+    assert exporter.get_finished_spans() == (span,)
+    assert span.status.status_code == StatusCode.OK
+    assert COMPLETION_ATTR not in span.attributes
+
+
+@pytest.mark.parametrize("drained", [True, False])
+def test_helper_closing_the_response_before_eof_is_not_a_completed_reply(drained):
+    from opentelemetry.trace import StatusCode
+
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    closed = []
+
+    class SdkStream:
+        def __init__(self, chunks):
+            self._chunks = iter(chunks)
+            self.response = SimpleNamespace(close=lambda: closed.append(True))
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._chunks)
+
+    chunks = [SimpleNamespace(choices=[_choice("cut off", finish="length")])]
+    stream = _create_stream(instrumentor, SdkStream(chunks), False)
+    response = stream.response  # what OpenAI's chat helper keeps and later closes
+    assert next(stream) is chunks[0]
+    if drained:
+        assert list(stream) == []
+    # The helper may reject the terminal chunk (structured output at the length
+    # limit) and then close the response without reporting that failure.
+    response.close()
+    assert closed == [True]
+    (span,) = exporter.get_finished_spans()
+    if drained:
+        assert span.status.status_code == StatusCode.OK
+        assert span.attributes[COMPLETION_ATTR] == "cut off"
+    else:
+        assert span.status.status_code == StatusCode.ERROR
+        assert COMPLETION_ATTR not in span.attributes
+
+
+def test_sdk_legacy_completion_stream(stub_url, patched_streams):
+    with openai.OpenAI(api_key="test", base_url=stub_url) as client:
+        with client.completions.create(model="stub-model", prompt="hi", stream=True) as stream:
+            assert not patched_streams.get_finished_spans()
+            assert "".join(chunk.choices[0].text for chunk in stream) == "hello"
+    assert _only_span(patched_streams)[COMPLETION_ATTR] == "hello"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("mode", ["helper", "helper-early-exit", "raw", "raw-lines"])
+def test_sdk_stream_helpers_preserve_the_response_api(stub_url, patched_streams, is_async, mode):
+    from opentelemetry.trace import StatusCode
+
+    # Raw responses are handed back untouched: the caller reads the body itself.
+    opts = {"model": "stub-model", "messages": [{"role": "user", "content": "hi"}]}
+    if is_async:
+        async def consume():
+            async with openai.AsyncOpenAI(api_key="test", base_url=stub_url) as client:
+                chat = client.chat.completions
+                if mode == "raw-lines":
+                    async with chat.with_streaming_response.create(**opts, stream=True) as raw:
+                        assert patched_streams.get_finished_spans()
+                        lines = [line async for line in raw.iter_lines() if line]
+                        assert lines[-1] == "data: [DONE]"
+                elif mode == "raw":
+                    raw = await chat.with_raw_response.create(**opts, stream=True)
+                    assert raw.status_code == 200 and patched_streams.get_finished_spans()
+                    async with raw.parse() as stream:
+                        assert raw.parse() is stream
+                        assert [c.choices[0].delta.content async for c in stream] == ["hel", "lo"]
+                else:
+                    async with chat.stream(**opts) as stream:
+                        assert not patched_streams.get_finished_spans()
+                        if mode == "helper-early-exit":
+                            await anext(stream)
+                        else:
+                            reply = await stream.get_final_completion()
+                            assert reply.choices[0].message.content == "hello"
+                    assert patched_streams.get_finished_spans()  # helper/stream still referenced
+
+        asyncio.run(consume())
+    else:
+        with openai.OpenAI(api_key="test", base_url=stub_url) as client:
+            chat = client.chat.completions
+            if mode == "raw-lines":
+                with chat.with_streaming_response.create(**opts, stream=True) as raw:
+                    assert patched_streams.get_finished_spans()
+                    lines = [line for line in raw.iter_lines() if line]
+                    assert lines[-1] == "data: [DONE]"
+            elif mode == "raw":
+                raw = chat.with_raw_response.create(**opts, stream=True)
+                assert raw.status_code == 200 and patched_streams.get_finished_spans()
+                with raw.parse() as stream:
+                    assert raw.parse() is stream
+                    assert [c.choices[0].delta.content for c in stream] == ["hel", "lo"]
+            else:
+                with chat.stream(**opts) as stream:
+                    assert not patched_streams.get_finished_spans()
+                    if mode == "helper-early-exit":
+                        next(stream)
+                    else:
+                        assert stream.get_final_completion().choices[0].message.content == "hello"
+                assert patched_streams.get_finished_spans()
+    (span,) = patched_streams.get_finished_spans()
+    if mode == "helper-early-exit":
+        assert span.status.status_code == StatusCode.ERROR
+        assert COMPLETION_ATTR not in span.attributes
+    elif mode in ("raw", "raw-lines"):
+        assert span.status.status_code == StatusCode.OK
+        assert COMPLETION_ATTR not in span.attributes
+    else:
+        assert span.status.status_code == StatusCode.OK
+        assert span.attributes[COMPLETION_ATTR] == "hello"
 
 
 def _anthropic_reply():

@@ -8,7 +8,7 @@ characters. PII patterns are best-effort, not a DLP guarantee.
 import copy
 import logging
 import re
-from typing import Any, List, Optional, Pattern, Sequence
+from typing import Any, Callable, List, Optional, Pattern, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -101,17 +101,29 @@ def apply(text: Any, kind: str, capture: Optional[bool] = None) -> Optional[str]
     fails or the limit is not a positive integer, the content is omitted; the
     error never reaches the caller.
     """
+    if text is None:
+        return None
+    transform = capture_filter(kind, capture)
+    return transform(text) if transform is not None else None
+
+
+def capture_filter(kind: str, capture: Optional[bool] = None) -> Optional[Callable[[Any], Optional[str]]]:
+    """Bind the current capture flag, patterns and length limit to one request."""
     policy, patterns = _state
     if capture is None:
         capture = getattr(policy, f"capture_{kind}s", True)
-    if text is None or not capture:
+    if not capture:
         return None
     limit = getattr(policy, "max_content_length", 10000)
     if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
         logger.warning(f"max_content_length is not a positive integer, {kind} omitted")
         return None
-    try:
-        return redact_and_truncate(str(text), patterns, limit) or None
-    except Exception as e:
-        logger.warning(f"Content redaction failed, {kind} omitted: {type(e).__name__}")
-        return None
+
+    def transform(text):
+        try:
+            return redact_and_truncate(str(text), patterns, limit) or None
+        except Exception as e:
+            logger.warning(f"Content redaction failed, {kind} omitted: {type(e).__name__}")
+            return None
+
+    return transform
