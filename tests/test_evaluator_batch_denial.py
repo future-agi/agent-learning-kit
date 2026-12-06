@@ -837,7 +837,8 @@ def test_cli_execution_error_exit_does_not_require_assertions(monkeypatch, tmp_p
         args.append("--quiet")
     run = CliRunner().invoke(app, args, catch_exceptions=False)
     assert run.exit_code == ExitCode.EVALUATION_ERROR
-    assert reason in run.output
+    # The console wraps long lines at the terminal width; compare with whitespace collapsed.
+    assert reason in " ".join(run.output.split())
 
 
 # HttpClient.request directly, through a scripted session: no server, no network.
