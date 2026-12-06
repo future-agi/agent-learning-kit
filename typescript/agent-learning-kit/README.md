@@ -122,10 +122,19 @@ console.log(finished.status, finished.result);
 const later = await evaluator.getExecution(execution.id);
 ```
 
-`submit()` takes one template. `evaluate()` with `isAsync: true` still resolves
-to a `BatchRunResult`, never to a pollable handle: a row that is still pending
-comes back as `EVALUATION_RESULT_INVALID` with no `eval_id`, and the batch
-`status` is `'incomplete'`. Use `submit()` for async runs.
+When `isAsync` is omitted, a single row uses one blocking evaluation request for
+any template, including agent templates. If the first input value in the payload
+is an array with more than one entry, `evaluate()` submits the batch once
+asynchronously and polls each row. All rows share a 600 s deadline and are
+returned in input order. A row still running at the deadline comes back as
+`EVALUATION_INCOMPLETE` with its `eval_id`, which you can pass to `getExecution()`.
+
+For long agent evaluations, pass `isAsync: true` and poll for the result if you
+have the evaluation ID. `evaluate()` returns a `BatchRunResult`, not a handle;
+with explicit `true`, a pending row comes back as `EVALUATION_RESULT_INVALID`
+with no `eval_id` and the batch status is `'incomplete'`. If you need the SDK
+to give you a pollable handle, use `submit()` for that template instead and
+call `wait()` as shown above.
 
 ### Local Evaluation (Offline)
 

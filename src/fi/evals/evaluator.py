@@ -2,18 +2,27 @@ import inspect
 import json
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
 from typing import Any, Dict, List, Optional, Union
 
 from requests import Response
 
 from fi.api.auth import APIKeyAuth, ResponseHandler
 from fi.api.types import HttpMethod, RequestConfig
-from fi.evals.execution import Execution, _normalize_status
+from fi.evals.execution import Execution, _normalize_status, _STATUS_MAP
 from fi.evals.templates import EvalTemplate
-from fi.evals.types import BatchRunResult, EvalResult
+from fi.evals.types import BatchRunResult, EvalResult, _exception_failure
 from fi.utils.errors import EvaluationBatchDenied, EvaluationRefused, InvalidAuthError
 from fi.utils.routes import Routes
+
+# When is_async is omitted, a batch (more than one row) is sent once with
+# is_async=True and each row is polled: backoff from 2 s up to 10 s, with one
+# deadline for the whole batch.
+_ASYNC_POLL_DEADLINE = 600.0
+_ASYNC_POLL_FIRST_DELAY = 2.0
+_ASYNC_POLL_MAX_DELAY = 10.0
+
 
 def _coerce_to_api_input(value: Any) -> Any:
     """Serialize rich native Python objects into API-supported input values."""
@@ -32,7 +41,12 @@ def _coerce_to_api_input(value: Any) -> Any:
 
 
 def _batch_size(inputs: Any) -> int:
-    """Item count the backend uses: a batch when the first input value is a list."""
+    """Row count as the backend counts it.
+
+    The backend treats the request as a batch only when the first input value
+    is a list, and then takes row ``i`` from index ``i`` of every input for
+    each index of that first list; anything else is one row.
+    """
     if isinstance(inputs, dict) and inputs:
         first = next(iter(inputs.values()))
         if isinstance(first, list):
@@ -40,12 +54,31 @@ def _batch_size(inputs: Any) -> int:
     return 1
 
 
+def _as_runtime(value: Any) -> int:
+    """A polled row's runtime as the int EvalResult expects (0 when missing or unreadable)."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _optional_str(value: Any) -> Optional[str]:
+    return None if value is None else str(value)
+
+
+class _InvalidEvalResponse(ValueError):
+    """A successful HTTP response could not be parsed as evaluation results."""
+
+
 class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
     """Handles responses for evaluation requests"""
 
     @classmethod
     def _parse_success(cls, response: Response) -> BatchRunResult:
-        return cls.convert_to_batch_results(response.json())
+        try:
+            return cls.convert_to_batch_results(response.json())
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise _InvalidEvalResponse(str(exc)) from exc
 
     @classmethod
     def _handle_error(cls, response: Response) -> None:
@@ -144,6 +177,30 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
         return BatchRunResult(eval_results=eval_results)
 
 
+class _AsyncAckResponseHandler(EvalResponseHandler):
+    @classmethod
+    def convert_to_batch_results(cls, body: Dict[str, Any]) -> BatchRunResult:
+        # An acknowledgement has ids, not verdicts. Keep empty slots so a
+        # missing id cannot shift the following result onto the wrong input.
+        if not isinstance(body, dict):
+            raise ValueError("Invalid async evaluation acknowledgement")
+        if body.get("status", True) is not True:
+            raise RuntimeError("Async evaluation request failed")
+        groups = body.get("result")
+        rows: List[Optional[EvalResult]] = []
+        for group in groups if isinstance(groups, list) else []:
+            entries = group.get("evaluations", [group]) if isinstance(group, dict) else [None]
+            for entry in entries if isinstance(entries, list) else [None]:
+                if not isinstance(entry, dict) or not isinstance(entry.get("eval_id"), str):
+                    rows.append(None)
+                    continue
+                rows.append(EvalResult(
+                    name=entry.get("name") if isinstance(entry.get("name"), str) else "",
+                    eval_id=entry["eval_id"], runtime=0,
+                ))
+        return BatchRunResult(eval_results=rows)
+
+
 class EvalInfoResponseHandler(ResponseHandler[dict, None]):
     """Handles responses for evaluation info requests"""
 
@@ -206,6 +263,10 @@ class Evaluator(APIKeyAuth):
         # workers, FastAPI lifespans) that creates a slow memory leak.
         self._eval_info_cache: Dict[str, Dict[str, Any]] = {}
 
+        # Clock and sleep used while polling async rows (replaceable in tests).
+        self._clock = time.monotonic
+        self._sleep = time.sleep
+
 
     def evaluate(
         self,
@@ -216,7 +277,7 @@ class Evaluator(APIKeyAuth):
         custom_eval_name: Optional[str] = None,
         trace_eval: Optional[bool] = False,
         platform: Optional[str] = None,
-        is_async: Optional[bool] = False,
+        is_async: Optional[bool] = None,
         error_localizer: Optional[bool] = False,
         eval_config: Optional[Dict[str, Any]] = None,
         **kwargs,
@@ -227,12 +288,27 @@ class Evaluator(APIKeyAuth):
         Args:
             eval_templates: Evaluation name string (e.g., "Factual Accuracy")
             inputs: Single test case or list of test cases
-            timeout: Optional timeout value for the evaluation
+            timeout: Optional timeout value for the evaluation request
             model_name: Optional model name to use for the evaluation for Future AGI Agents
             span_id: Optional span_id to attach to the evaluation. If not provided, it will be retrieved from the OpenTelemetry context if available.
             custom_eval_name: Optional custom evaluation name to use for the evaluation. If not provided, eval will not be added to the span.
+            is_async: Leave unset (the default) to let the SDK choose: a batch
+                (more than one row, counted as the backend does: the length
+                of the first input value when it is a list) is sent once as an
+                async evaluation and every row is polled until it finishes,
+                for at most 600 s in total; a single row of any template,
+                agent templates included, is evaluated in one blocking
+                request. ``True`` returns only the acknowledgement (each row's
+                ``eval_id``, no output); fetch the result later with
+                :py:meth:`get_eval_result` or :py:meth:`get_execution`.
+                ``False`` always blocks on one request. For long agent
+                evaluations pass ``is_async=True`` and poll with
+                :py:meth:`get_eval_result`.
         Returns:
-            BatchRunResult containing evaluation results
+            BatchRunResult containing evaluation results, one per row in input
+            order. A polled row that has not finished by the deadline, or
+            whose status cannot be read, has ``output=None``, its ``eval_id``
+            and a reason naming that id; it is not sent again.
 
         Raises:
             ValidationError: If the inputs do not match the evaluation templates
@@ -329,6 +405,13 @@ class Evaluator(APIKeyAuth):
         if isinstance(inputs, dict):
             inputs = {k: _coerce_to_api_input(v) for k, v in inputs.items()}
 
+        # With is_async omitted, a batch is sent once as async and its rows
+        # are polled; a single row of any template stays one blocking
+        # request. An explicit value is sent as given.
+        row_count = _batch_size(inputs)
+        poll_rows = is_async is None and row_count > 1
+        send_async = bool(is_async) or poll_rows
+
         final_api_payload = {
             "eval_name": eval_name,
             "inputs": inputs,
@@ -336,7 +419,7 @@ class Evaluator(APIKeyAuth):
             "span_id": span_id,
             "custom_eval_name": custom_eval_name,
             "trace_eval": trace_eval,
-            "is_async": is_async,
+            "is_async": send_async,
             "error_localizer": error_localizer,
         }
 
@@ -346,6 +429,8 @@ class Evaluator(APIKeyAuth):
         
         all_results = []
         failed_inputs = []
+        # Rows the backend accepted for async evaluation, still to be polled.
+        accepted: Optional[List[Optional[EvalResult]]] = None
         with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
             # Submit the batch only once
             future = executor.submit(
@@ -356,15 +441,19 @@ class Evaluator(APIKeyAuth):
                     json=final_api_payload,
                     timeout=timeout or self._default_timeout,
                 ),
-                response_handler=EvalResponseHandler,
+                response_handler=_AsyncAckResponseHandler if poll_rows else EvalResponseHandler,
             )
             future_to_input = {future: inputs}  # map single future to all inputs
 
             for future in as_completed(future_to_input):
                 try:
                     response: BatchRunResult = future.result(timeout=timeout or self._default_timeout)
-                    all_results.extend(response.eval_results)
-                except TimeoutError:
+                    if poll_rows:
+                        accepted = response.eval_results[:row_count]
+                        accepted.extend([None] * (row_count - len(accepted)))
+                    else:
+                        all_results.extend(response.eval_results)
+                except (TimeoutError, FutureTimeout):
                     input_case = future_to_input[future]
                     logging.error(f"Evaluation timed out for input: {input_case}")
                     failed_inputs.append(input_case)
@@ -373,29 +462,26 @@ class Evaluator(APIKeyAuth):
                             name=eval_name,
                             output=None,
                             reason=f"Evaluation timed out after {timeout or self._default_timeout}s",
+                            poll_failure="unfinished",
                             runtime=0,
                         )
                     )
                 except EvaluationBatchDenied as denial:
-                    # Keep the items that already ran; mark the rest as refused. A completed
-                    # row that does not parse is refused too, so the refusal never becomes
-                    # an error, and the server's index cannot ask for more rows than the batch.
+                    # Keep one slot per completed item, even if its record does not parse.
+                    # Only items from the (bounded) failed index onward were refused.
                     size = _batch_size(inputs)
                     completed = []
                     for row in denial.completed_results[:size]:
                         try:
-                            completed.extend(
-                                EvalResponseHandler.convert_to_batch_results(
-                                    {"result": [{"evaluations": [row]}]}
-                                ).eval_results
-                            )
+                            parsed, = EvalResponseHandler.convert_to_batch_results(
+                                {"result": [{"evaluations": [row]}]}
+                            ).eval_results
                         except Exception:
-                            completed.append(
-                                EvalResult(
-                                    name=eval_name, output=None, reason=str(denial), runtime=0,
-                                    status_code=denial.status_code,
-                                )
+                            parsed = EvalResult(
+                                name=eval_name, output=None, reason=str(denial), runtime=0,
+                                status_code=denial.status_code, poll_failure="invalid",
                             )
+                        completed.append(parsed)
                     all_results.extend(completed)
                     failed_index = denial.failed_index
                     if failed_index is None:
@@ -410,7 +496,7 @@ class Evaluator(APIKeyAuth):
                     all_results.extend(
                         EvalResult(
                             name=eval_name, output=None, reason=str(denial), runtime=0,
-                            status_code=denial.status_code,
+                            status_code=denial.status_code, poll_failure="request_error",
                         )
                         for _ in range(refused)
                     )
@@ -429,8 +515,19 @@ class Evaluator(APIKeyAuth):
                             reason=str(exc),
                             runtime=0,
                             status_code=status,
+                            poll_failure=(
+                                "invalid" if isinstance(exc, _InvalidEvalResponse) else _exception_failure(exc)
+                            ),
                         )
                     )
+
+        if accepted is not None:
+            # The POST is never sent again; only each row's status is read.
+            all_results.extend(
+                self._poll_async_rows(
+                    accepted, eval_name, timeout or self._default_timeout
+                )
+            )
 
         if failed_inputs:
             logging.warning(f"Failed to evaluate {len(failed_inputs)} inputs out of {len(inputs)} total inputs")
@@ -449,6 +546,176 @@ class Evaluator(APIKeyAuth):
             logging.debug(f"Failed to enrich span with evaluation results: {e}")
 
         return result
+
+    def _poll_async_rows(
+        self,
+        accepted: List[Optional[EvalResult]],
+        eval_name: str,
+        request_timeout: float,
+    ) -> List[EvalResult]:
+        """Poll every accepted row until it finishes or the batch deadline passes.
+
+        Returns one result per accepted row, in the same order. Never raises
+        and never sends the evaluation again: a row still running at the
+        deadline comes back with ``output=None``, its ``eval_id`` and a reason
+        naming that id, so the caller can fetch it later.
+        """
+        deadline = self._clock() + _ASYNC_POLL_DEADLINE
+        results: List[Optional[EvalResult]] = [None] * len(accepted)
+        names: Dict[int, str] = {}
+        pending: Dict[int, str] = {}
+        last_status: Dict[int, str] = {}
+        for index, row in enumerate(accepted):
+            names[index] = getattr(row, "name", None) or eval_name
+            eval_id = getattr(row, "eval_id", None)
+            if eval_id and eval_id.strip():
+                pending[index] = eval_id
+                last_status[index] = "pending"
+            else:
+                results[index] = EvalResult(
+                    name=names[index],
+                    output=None,
+                    reason="EVALUATION_RESULT_INVALID: async acknowledgement is missing an eval_id.",
+                    poll_failure="invalid",
+                    runtime=0,
+                )
+
+        delay = _ASYNC_POLL_FIRST_DELAY
+        while pending:
+            remaining = deadline - self._clock()
+            if remaining < 2:
+                break
+            self._sleep(min(delay, remaining))
+            delay = min(delay * 2, _ASYNC_POLL_MAX_DELAY)
+            for index, eval_id in list(pending.items()):
+                remaining = deadline - self._clock()
+                if remaining < 2:
+                    break
+                # requests applies connect and read timeouts separately.
+                phase = max(1.0, min(request_timeout, remaining) / 2)
+                status, row = self._fetch_async_row(eval_id, names[index], (phase, phase))
+                last_status[index] = status
+                if row is not None:
+                    results[index] = row
+                    del pending[index]
+
+        for index, eval_id in pending.items():
+            logging.getLogger(__name__).warning(
+                f"Evaluation {eval_id} did not finish within "
+                f"{int(_ASYNC_POLL_DEADLINE)}s (last status: {last_status[index]})"
+            )
+            results[index] = EvalResult(
+                name=names[index],
+                output=None,
+                poll_failure="unfinished",
+                reason=(
+                    f"Evaluation {eval_id} did not finish within "
+                    f"{int(_ASYNC_POLL_DEADLINE)}s (last status: {last_status[index]}). "
+                    f"It was not sent again; fetch it later with get_eval_result('{eval_id}')."
+                ),
+                runtime=0,
+                eval_id=eval_id,
+            )
+        return results
+
+    def _fetch_async_row(
+        self, eval_id: str, name: str, timeout: tuple[float, float]
+    ) -> tuple[str, Optional[EvalResult]]:
+        """Read once. Only unknown-id (400) and auth (401/403) GET errors are final.
+
+        Retry other HTTP and transport failures under the batch deadline,
+        including 404 while a newly submitted id becomes visible.
+        """
+        try:
+            response = self.request(
+                config=RequestConfig(
+                    method=HttpMethod.GET,
+                    url=f"{self._base_url}/{Routes.get_eval_result.value}",
+                    params={"eval_id": eval_id},
+                    timeout=timeout,
+                    # The poll loop is the retry, so a slow GET cannot outrun the deadline.
+                    retry_attempts=1,
+                ),
+            )
+        except Exception:
+            return "status unavailable", None
+
+        code = getattr(response, "status_code", None)
+        if code != 200:
+            if code in (400, 401, 403):
+                return f"HTTP {code}", EvalResult(
+                    name=name,
+                    output=None,
+                    reason=f"Could not read the result of evaluation {eval_id}: HTTP {code}.",
+                    poll_failure="request_error",
+                    runtime=0,
+                    eval_id=eval_id,
+                )
+            return f"HTTP {code}", None
+
+        try:
+            body = response.json()
+        except (ValueError, OSError):
+            return "unreadable status", None
+        payload = body.get("result") if isinstance(body, dict) else None
+        raw_status = payload.get("eval_status") if isinstance(payload, dict) else None
+        status = _STATUS_MAP.get(raw_status) if isinstance(raw_status, str) else None
+        inner = payload.get("result") if isinstance(payload, dict) else None
+        if (status is None or body.get("status", True) is not True
+                or (status == "completed" and not isinstance(inner, dict))):
+            return "invalid", EvalResult(
+                name=name, output=None, runtime=0, eval_id=eval_id,
+                reason=f"EVALUATION_RESULT_INVALID: invalid result for evaluation {eval_id}.",
+                poll_failure="invalid",
+            )
+        if status in ("pending", "processing"):
+            return status, None
+        record = inner if isinstance(inner, dict) else payload
+
+        try:
+            if status == "completed":
+                return status, EvalResult(
+                    name=_optional_str(record.get("name")) or name,
+                    output=record.get("output", record.get("value")),
+                    reason=_optional_str(record.get("reason")),
+                    runtime=_as_runtime(record.get("runtime")),
+                    output_type=_optional_str(record.get("output_type")),
+                    eval_id=str(record.get("eval_id") or eval_id),
+                    model=_optional_str(record.get("model")),
+                    error_localizer_enabled=record.get("error_localizer_enabled"),
+                    error_localizer=record.get("error_localizer"),
+                )
+            # Failed: the same shape as a refused or failed synchronous row.
+            # A denial gets the status the backend would have answered a
+            # blocking request with: 429 for a rate limit, 402 for a usage limit.
+            denial = record.get("denial")
+            status_code = None
+            if isinstance(denial, dict):
+                denial_code = str(denial.get("code") or "").lower()
+                status_code = 429 if denial_code == "rate_limited" else 402
+            message = record.get("error_message") or record.get("reason")
+            if not message and isinstance(inner, str):
+                message = inner
+            return status, EvalResult(
+                name=_optional_str(record.get("name")) or name,
+                output=None,
+                reason=str(message) if message else f"Evaluation {eval_id} failed",
+                poll_failure="failed",
+                runtime=_as_runtime(record.get("runtime")),
+                output_type=_optional_str(record.get("output_type")),
+                eval_id=str(record.get("eval_id") or eval_id),
+                model=_optional_str(record.get("model")),
+                status_code=status_code,
+            )
+        except Exception as exc:
+            return status, EvalResult(
+                name=name,
+                output=None,
+                reason=f"Could not parse the result of evaluation {eval_id}: {exc}",
+                poll_failure="invalid",
+                runtime=0,
+                eval_id=eval_id,
+            )
 
 
     def get_eval_result(self, eval_id: str):
@@ -601,10 +868,15 @@ class Evaluator(APIKeyAuth):
         error_localizer: Optional[Dict[str, Any]] = None
         if isinstance(raw_result, dict):
             # Completed / failed state — full eval record.
+            error_message = raw_result.get("error_message") or error_message
+            reason = raw_result.get("reason")
+            if status == "failed" and not reason:
+                reason = _optional_str(error_message)
             parsed_result = EvalResult(
                 name=raw_result.get("name", ""),
                 output=raw_result.get("output", raw_result.get("value")),
-                reason=raw_result.get("reason"),
+                reason=reason,
+                poll_failure="failed" if status == "failed" else None,
                 runtime=raw_result.get("runtime", 0),
                 output_type=raw_result.get("output_type"),
                 eval_id=str(raw_result.get("eval_id", execution_id)),
@@ -613,7 +885,6 @@ class Evaluator(APIKeyAuth):
                 error_localizer=raw_result.get("error_localizer"),
             )
             error_localizer = raw_result.get("error_localizer")
-            error_message = raw_result.get("error_message") or error_message
         # else: raw_result is a human-readable string like "Evaluation is
         # being processed." — leave parsed_result as None.
 
