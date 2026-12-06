@@ -185,7 +185,7 @@ The kit is licensed under [Apache 2.0][license]; see [NOTICE][notice] for attrib
 
 The scripted manifest run records metadata in the [local ledger][ledger], by default at `~/.agent-learning/ledger/runs.jsonl`. It does **not** automatically sync that entry. There is no anonymous analytics channel.
 
-With credentials configured, the helpers that report a run summary **automatically attempt to export a run trace** to your account: `run_benchmark`, `optimize_against_dataset`, `improve_agent_code` and the `agent-learn bench` suites. The trace includes summary metrics and a span for each task or candidate.
+With credentials configured, the helpers that report a run summary **automatically attempt to export a run trace** to your account: `run_benchmark`, `optimize_against_dataset`, `improve_agent_code`, and the bench suites (`agent-learn bench`, or `run_bench` and `run_bench_file` from `fi.alk.bench` in Python). The trace includes summary metrics and a span for each task or candidate.
 
 - Set `AGENT_LEARNING_SYNC=local` **before running any of them** to keep automatic telemetry reporting local and retain the ledger.
 - Set `AGENT_LEARNING_TELEMETRY=off` to disable both the ledger and telemetry sync. These switches do not disable calls your own agent makes.
