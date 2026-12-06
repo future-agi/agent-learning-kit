@@ -31,6 +31,7 @@ Funding = Literal["platform", "customer"]
 _FAILURE_DOMAINS_BY_CODE = {
     "usage_exhausted": FailureDomain.PLATFORM_SYNC,
     "usage_check_failed": FailureDomain.PLATFORM_SYNC,
+    "provider_rate_limited": FailureDomain.CONNECTIVITY,
     "world_unavailable": FailureDomain.ENVIRONMENT,
     # Text rehearsal's own endings: the agent's setup or the scenario cannot be driven with text.
     "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,

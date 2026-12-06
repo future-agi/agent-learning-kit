@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 
 class ProviderConnector(ABC):
@@ -35,6 +36,15 @@ class ProviderConnector(ABC):
     @property
     def call_id(self) -> str | None:
         return None
+
+    @property
+    def listen_url(self) -> str | None:
+        return None
+
+    def set_tool_call_listener(
+        self, listener: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        del listener
 
 
 @dataclass(frozen=True)

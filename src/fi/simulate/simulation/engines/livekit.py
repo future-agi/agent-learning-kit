@@ -14,7 +14,8 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from pathlib import Path
-from collections.abc import Awaitable, Callable
+from collections import deque
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, AsyncIterable, AsyncIterator
 from uuid import uuid4
 
@@ -55,7 +56,7 @@ except ImportError as exc:
         "LiveKit mode requires the 'livekit' optional dependency"
     ) from exc
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fi.simulate._logging import redacted_exc_info
 from .caller_barge_in import (
@@ -120,6 +121,14 @@ from fi.simulate.runtime import (
     TestCaseStatus,
     derive_test_case_id,
     new_run_id,
+)
+from fi.simulate.runtime.failures import (
+    CALL_MONITOR,
+    MAX_PROVIDER_RETRY_AFTER_SECONDS,
+    PROVIDER_THROTTLE_NOTIFIER,
+    PROVIDER_THROTTLE_STATUS_CODES,
+    parse_retry_after_seconds,
+    resolve_provider_retry_after_seconds,
 )
 from fi.simulate.simulation.engines.base import BaseEngine
 from fi.simulate.simulation.engines.livekit_text import (
@@ -749,6 +758,7 @@ class _TestRunnerAgent(Agent):
         self._caller_barge_in: CallerBargeIn | None = None
         # Told about each committed agent turn; True while an actor holds the line.
         self._call_actor_turn: Any = None
+        self._on_suppressed_user_turn: Callable[[Any, bool], None] | None = None
         # The person's speech so far, so a background voice is set against how loud they are.
         self._voice_squares = 0.0
         self._voice_samples = 0
@@ -757,10 +767,14 @@ class _TestRunnerAgent(Agent):
         if self._call_over:
             if self._session is not None:
                 self._session.history.insert(new_message)
+            if self._on_suppressed_user_turn is not None:
+                self._on_suppressed_user_turn(new_message, False)
             raise StopResponse()
         gate = self._prompt_opening
         if gate is not None and not gate.accepts(new_message.text_content):
             logger.info("prompt opening gate: waiting after non-interactive disclosure")
+            if self._on_suppressed_user_turn is not None:
+                self._on_suppressed_user_turn(new_message, False)
             raise StopResponse()
         if self._call_actor_turn is not None and await self._call_actor_turn(
             new_message.text_content or ""
@@ -769,6 +783,8 @@ class _TestRunnerAgent(Agent):
             if self._session is not None:
                 self._session.history.insert(new_message)
             await _remember_answered_turn(self, new_message)
+            if self._on_suppressed_user_turn is not None:
+                self._on_suppressed_user_turn(new_message, False)
             raise StopResponse()
         if self._caller_barge_in is not None:
             self._caller_barge_in.target_ended()
@@ -780,6 +796,8 @@ class _TestRunnerAgent(Agent):
                 if self._session is not None:
                     self._session.history.insert(new_message)
                 await _remember_answered_turn(self, new_message)
+                if self._on_suppressed_user_turn is not None:
+                    self._on_suppressed_user_turn(new_message, True)
                 raise StopResponse()
 
     @function_tool(
@@ -1667,6 +1685,15 @@ async def _without_hold_marker(
             on_unspoken(text)
 
 
+def _connected_call_id(*candidates: object) -> str | None:
+    for candidate in candidates:
+        if isinstance(candidate, str):
+            normalized = candidate.strip()
+            if normalized:
+                return normalized[:255]
+    return None
+
+
 async def _announce_call(provider_call_id: str | None) -> None:
     """Tell the hosting harness the provider's id for the call just placed. Never fails the call."""
     on_call_connected = CALL_CONNECTED.get()
@@ -1680,7 +1707,158 @@ async def _announce_call(provider_call_id: str | None) -> None:
         )
 
 
-def _announce_in_background(provider_call_id: str | None) -> asyncio.Task[None]:
+async def _announce_provider_throttled(
+    outcome: "_CaseOutcome", *, exc: BaseException | None = None
+) -> None:
+    """Tell the hosting harness immediately when a provider returned retryable 429/503."""
+    if exc is not None and getattr(exc, "_throttle_notified", False):
+        return
+    on_throttled = PROVIDER_THROTTLED.get()
+    if on_throttled is None or outcome.failure is None or not outcome.failure.retryable:
+        return
+    details = outcome.failure.details if isinstance(outcome.failure.details, dict) else {}
+    raw_status = details.get("http_status")
+    if isinstance(raw_status, bool) or not isinstance(raw_status, int):
+        return
+    if raw_status not in PROVIDER_THROTTLE_STATUS_CODES:
+        return
+    provider = details.get("provider")
+    if not isinstance(provider, str) or not provider.strip():
+        return
+    retry_after_s = resolve_provider_retry_after_seconds(
+        status=raw_status,
+        retry_after_s=details.get("retry_after_s"),
+    )
+    if retry_after_s is None:
+        return
+    try:
+        await on_throttled(provider.strip().lower(), raw_status, retry_after_s)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "provider throttled callback failed", exc_info=redacted_exc_info(exc)
+        )
+
+
+_LIVEKIT_MONITOR_SCHEME_MAP = {
+    "wss": "wss",
+    "ws": "ws",
+    "https": "wss",
+    "http": "ws",
+}
+
+
+def _sanitize_livekit_monitor_url(raw_url: str | None) -> str | None:
+    """Return a pure ws:// or wss:// origin without credentials, path, query, or fragment."""
+    if not isinstance(raw_url, str):
+        return None
+    candidate = raw_url.strip()
+    if (
+        not candidate
+        or len(candidate) > 2048
+        or any(char.isspace() or ord(char) < 32 for char in candidate)
+        or "\\" in candidate
+    ):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = _LIVEKIT_MONITOR_SCHEME_MAP.get(parsed.scheme.lower())
+    if scheme is None or not hostname:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    origin = f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
+    if len(origin) > 2048:
+        return None
+    return origin
+
+
+def _format_monitor_expires_at(max_seconds: float) -> str | None:
+    if not isinstance(max_seconds, (int, float)) or isinstance(max_seconds, bool):
+        return None
+    if not math.isfinite(max_seconds) or max_seconds <= 0:
+        return None
+    expires = datetime.now(timezone.utc) + timedelta(seconds=float(max_seconds))
+    return expires.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+async def _announce_call_monitor(
+    provider: str | None,
+    listen_url: str | None,
+    expires_at: str | None = None,
+) -> None:
+    """Tell the hosting harness a call's live-listen URL. Never fails the call or logs the URL."""
+    on_call_monitor = CALL_MONITOR.get()
+    if on_call_monitor is None or not provider or not listen_url:
+        return
+    try:
+        await on_call_monitor(provider, listen_url, expires_at)
+    except Exception as exc:  # noqa: BLE001
+        # Capability URL: log only the exception type, never the message or traceback.
+        logger.error(
+            "voice call monitor callback failed: %s",
+            type(exc).__name__,
+        )
+
+
+async def _announce_livekit_call_monitor(
+    room_name: str | None,
+    livekit_url: str | None,
+    expires_at: str | None = None,
+) -> None:
+    """Tell the hosting harness the connected LiveKit room for live listen-in. Never fails the call or logs secrets."""
+    on_livekit_monitor = CALL_MONITOR_LIVEKIT.get()
+    sanitized_url = _sanitize_livekit_monitor_url(livekit_url)
+    clean_room = room_name.strip() if isinstance(room_name, str) else ""
+    if (
+        on_livekit_monitor is None
+        or not clean_room
+        or len(clean_room) > 255
+        or any(char.isspace() for char in clean_room)
+        or sanitized_url is None
+    ):
+        return
+    try:
+        await on_livekit_monitor(clean_room, sanitized_url, expires_at)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "voice livekit call monitor callback failed: %s",
+            type(exc).__name__,
+        )
+
+
+async def _announce_call_sequence(
+    provider_call_id: str | None,
+    *,
+    monitor_provider: str | None = None,
+    listen_url: str | None = None,
+    expires_at: str | None = None,
+) -> None:
+    await _announce_call(provider_call_id)
+    if monitor_provider and listen_url:
+        await _announce_call_monitor(monitor_provider, listen_url, expires_at)
+
+
+def _announce_in_background(
+    provider_call_id: str | None,
+    *,
+    monitor_provider: str | None = None,
+    listen_url: str | None = None,
+    expires_at: str | None = None,
+) -> asyncio.Task[None]:
+    if monitor_provider and listen_url:
+        return asyncio.create_task(
+            _announce_call_sequence(
+                provider_call_id,
+                monitor_provider=monitor_provider,
+                listen_url=listen_url,
+                expires_at=expires_at,
+            )
+        )
     return asyncio.create_task(_announce_call(provider_call_id))
 
 
@@ -1689,6 +1867,479 @@ async def _settle_announcement(task: asyncio.Task[None], timeout: float) -> None
     if not done:
         task.cancel()
         task.add_done_callback(_consume_background_task_result)
+
+_TURN_QUEUE_MAXSIZE = 256
+_VALID_TOOL_STATUSES = frozenset({"pending", "ok", "error"})
+
+
+def _serialize_tool_preview(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+    )
+
+
+def _extract_room_tool_events(raw_data: bytes | str) -> list[dict[str, Any]]:
+    try:
+        decoded = raw_data.decode("utf-8") if isinstance(raw_data, (bytes, bytearray)) else raw_data
+        parsed = json.loads(decoded)
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    body = parsed.get("message") if isinstance(parsed.get("message"), dict) else parsed
+    event_type = str(body.get("type") or body.get("event_type") or "").lower()
+    if event_type == "tool_calls" and isinstance(body.get("tool_calls"), list):
+        return [dict(item) for item in body["tool_calls"] if isinstance(item, dict)]
+    if event_type in {"tool_call", "tool_call_invocation", "function_call"}:
+        name = body.get("name") or body.get("tool_name")
+        if not isinstance(name, str) or not name.strip():
+            return []
+        return [
+            {
+                "id": body.get("tool_call_id") or body.get("id") or "",
+                "name": name.strip(),
+                "status": str(body.get("status") or "pending").lower(),
+                "latency_ms": body.get("latency_ms"),
+                "args": body.get("arguments", body.get("parameters", body.get("args_preview"))),
+                "result": body.get("result", body.get("result_preview")),
+            }
+        ]
+    if event_type in {"tool_call_result", "tool_result"}:
+        error_value = body.get("error")
+        is_error = bool(error_value) or bool(body.get("is_error"))
+        return [
+            {
+                "id": body.get("tool_call_id") or body.get("id") or "",
+                "name": str(body.get("name") or body.get("tool_name") or "").strip(),
+                "status": "error" if is_error else "ok",
+                "latency_ms": body.get("latency_ms"),
+                "args": None,
+                "result": error_value if is_error else body.get("result", body.get("content")),
+            }
+        ]
+    return []
+
+
+class _VoiceTurnEmitter:
+    """Collects completed voice utterances and forwards them FIFO to the hosting harness."""
+
+    def __init__(
+        self,
+        on_scenario_turn: Callable[[dict[str, Any]], Awaitable[None]],
+        *,
+        caller_participant: str,
+        agent_participant: str,
+        call_started_mono: float,
+        call_started_epoch: float,
+        mono_clock: Callable[[], float] = time.monotonic,
+        epoch_clock: Callable[[], float] = time.time,
+        queue_maxsize: int = _TURN_QUEUE_MAXSIZE,
+    ) -> None:
+        self._on_scenario_turn = on_scenario_turn
+        self._caller_participant = caller_participant.strip() or "caller"
+        self._agent_participant = agent_participant.strip() or "agent"
+        self._call_started_mono = call_started_mono
+        self._call_started_epoch = call_started_epoch
+        self._mono_clock = mono_clock
+        self._epoch_clock = epoch_clock
+        self._next_turn = 0
+        self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(
+            maxsize=queue_maxsize
+        )
+        self._drain_task: asyncio.Task[None] | None = None
+        self._closed = False
+        self._seen_item_ids: set[str] = set()
+        self._forwarded_target_texts: deque[str] = deque()
+        self._pending_tool_calls: list[dict[str, Any]] = []
+        self._pending_tool_index_by_id: dict[str, int] = {}
+        self._tool_started_ms: dict[str, int] = {}
+        self._tool_meta_by_id: dict[str, tuple[str, str]] = {}
+        self._generated_tool_sequence = 0
+        self._pending_handoff: dict[str, str] | None = None
+
+    def set_agent_participant(self, participant: str) -> None:
+        cleaned = participant.strip()
+        if cleaned:
+            self._agent_participant = cleaned
+
+    def _now_ms(self) -> int:
+        return max(0, int(round((self._mono_clock() - self._call_started_mono) * 1000)))
+
+    def _mono_to_ms(self, value: float) -> int:
+        return max(0, int(round((value - self._call_started_mono) * 1000)))
+
+    def _epoch_to_ms(self, value: float) -> int:
+        return max(0, int(round((value - self._call_started_epoch) * 1000)))
+
+    def record_forwarded_target_text(self, text: str) -> None:
+        cleaned = text.strip()
+        if cleaned:
+            self._forwarded_target_texts.append(cleaned)
+
+    def discard_forwarded_target_text(self, text: str) -> None:
+        cleaned = text.strip()
+        if cleaned and cleaned in self._forwarded_target_texts:
+            self._forwarded_target_texts.remove(cleaned)
+
+    def record_handoff(self, from_participant: str, to_participant: str) -> None:
+        source = from_participant.strip()
+        destination = to_participant.strip()
+        if source and destination:
+            self._pending_handoff = {
+                "from": source,
+                "to": destination,
+            }
+
+    def record_tool_call(self, raw_event: Mapping[str, Any]) -> None:
+        if self._closed:
+            return
+        raw_id = str(raw_event.get("id") or raw_event.get("tool_call_id") or "").strip()
+        if not raw_id:
+            self._generated_tool_sequence += 1
+            raw_id = f"tool-{self._generated_tool_sequence}"
+        tool_id = raw_id
+        raw_status = str(raw_event.get("status") or "ok").strip().lower()
+        status = raw_status if raw_status in _VALID_TOOL_STATUSES else "ok"
+        raw_name = str(raw_event.get("name") or raw_event.get("tool_name") or "").strip()
+        raw_latency = raw_event.get("latency_ms")
+        latency_ms: int | None
+        if isinstance(raw_latency, (int, float)) and not isinstance(raw_latency, bool) and math.isfinite(raw_latency):
+            latency_ms = max(0, int(raw_latency))
+        else:
+            latency_ms = None
+        now_ms = self._now_ms()
+        if status == "pending":
+            self._tool_started_ms[tool_id] = now_ms
+        elif latency_ms is None and tool_id in self._tool_started_ms:
+            latency_ms = max(0, now_ms - self._tool_started_ms.pop(tool_id))
+
+        has_args = (
+            "args_preview" in raw_event
+            or raw_event.get("args") is not None
+            or raw_event.get("arguments") is not None
+        )
+        args_source = (
+            raw_event["args_preview"]
+            if "args_preview" in raw_event
+            else raw_event.get("args", raw_event.get("arguments"))
+        )
+        has_result = (
+            "result_preview" in raw_event or raw_event.get("result") is not None
+        )
+        result_source = (
+            raw_event["result_preview"]
+            if "result_preview" in raw_event
+            else raw_event.get("result")
+        )
+        args_preview = _serialize_tool_preview(args_source) if has_args else ""
+        result_preview = _serialize_tool_preview(result_source) if has_result else ""
+
+        prior_name, prior_args = self._tool_meta_by_id.get(tool_id, ("", ""))
+        resolved_name = raw_name or prior_name or "unknown_tool"
+        resolved_args = args_preview if (has_args and args_preview) else prior_args
+        self._tool_meta_by_id[tool_id] = (resolved_name, resolved_args)
+
+        existing_index = self._pending_tool_index_by_id.get(tool_id)
+        if existing_index is not None:
+            existing = self._pending_tool_calls[existing_index]
+            existing["name"] = resolved_name
+            existing["status"] = status
+            if latency_ms is not None:
+                existing["latency_ms"] = latency_ms
+            if resolved_args:
+                existing["args_preview"] = resolved_args
+            if has_result:
+                existing["result_preview"] = result_preview
+            return
+
+        entry = {
+            "id": tool_id,
+            "name": resolved_name,
+            "status": status,
+            "latency_ms": latency_ms,
+            "args_preview": resolved_args,
+            "result_preview": result_preview,
+        }
+        self._pending_tool_index_by_id[tool_id] = len(self._pending_tool_calls)
+        self._pending_tool_calls.append(entry)
+
+    def _drain_pending_tool_calls(self) -> list[dict[str, Any]]:
+        if not self._pending_tool_calls:
+            return []
+        drained = list(self._pending_tool_calls)
+        self._pending_tool_calls.clear()
+        self._pending_tool_index_by_id.clear()
+        return drained
+
+    def _drain_pending_handoff(self) -> dict[str, str] | None:
+        handoff = self._pending_handoff
+        self._pending_handoff = None
+        return handoff
+
+    def _enqueue_turn(
+        self,
+        *,
+        role: str,
+        participant: str,
+        start_ms: int,
+        end_ms: int | None,
+        text: str,
+        interrupted: bool = False,
+        tool_calls: list[dict[str, Any]] | None = None,
+        handoff: dict[str, str] | None = None,
+    ) -> None:
+        if self._closed:
+            return
+        safe_start_ms = max(0, int(start_ms))
+        safe_end_ms = (
+            max(safe_start_ms, int(end_ms)) if end_ms is not None else None
+        )
+        turn_index = self._next_turn
+        self._next_turn += 1
+        payload: dict[str, Any] = {
+            "turn": turn_index,
+            "role": role,
+            "participant": participant,
+            "start_ms": safe_start_ms,
+            "end_ms": safe_end_ms,
+            "text": text,
+            "truncated": False,
+            "interrupted": bool(interrupted),
+            "tool_calls": list(tool_calls or ()),
+            "handoff": handoff,
+        }
+        if self._drain_task is None:
+            self._drain_task = asyncio.create_task(
+                self._drain_loop(), name="livekit-scenario-turn-emitter"
+            )
+        try:
+            self._queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            logger.warning(
+                "voice scenario turn queue full; dropping turn=%d", turn_index
+            )
+
+    def emit_session_message(
+        self, item: Any, *, interrupted_override: bool = False
+    ) -> None:
+        item_type = getattr(item, "type", None)
+        if item_type == "agent_handoff":
+            self.record_handoff(
+                str(getattr(item, "old_agent_id", "") or ""),
+                str(getattr(item, "new_agent_id", "") or ""),
+            )
+            return
+        if item_type != "message":
+            return
+        item_id = getattr(item, "id", None)
+        if isinstance(item_id, str) and item_id and item_id in self._seen_item_ids:
+            return
+        raw_role = str(getattr(item, "role", "") or "")
+        if raw_role not in ("assistant", "user"):
+            return
+        raw_text = getattr(item, "text_content", None)
+        if raw_text is None:
+            content = getattr(item, "content", None)
+            if isinstance(content, str):
+                raw_text = content
+            elif isinstance(content, list):
+                raw_text = " ".join(part for part in content if isinstance(part, str))
+        text = str(raw_text or "")
+        if raw_role == "assistant":
+            text = " ".join(_DELIVERY_MARKUP.sub(" ", text).split())
+            role = "caller"
+            participant = self._caller_participant
+        else:
+            text = text.strip()
+            if text in self._forwarded_target_texts:
+                self._forwarded_target_texts.remove(text)
+                if isinstance(item_id, str) and item_id:
+                    self._seen_item_ids.add(item_id)
+                return
+            role = "agent"
+            participant = self._agent_participant
+
+        extra = getattr(item, "extra", None)
+        if (
+            role == "agent"
+            and isinstance(extra, Mapping)
+            and isinstance(extra.get("tool_calls"), list)
+        ):
+            for raw_tool in extra["tool_calls"]:
+                if isinstance(raw_tool, Mapping):
+                    self.record_tool_call(raw_tool)
+
+        attached_tools = self._drain_pending_tool_calls() if role == "agent" else []
+        attached_handoff = self._drain_pending_handoff() if role == "agent" else None
+        if not text and not attached_tools and attached_handoff is None:
+            return
+        if isinstance(item_id, str) and item_id:
+            self._seen_item_ids.add(item_id)
+
+        item_metrics = getattr(item, "metrics", None) or {}
+        started_speaking_at = _maybe_float(item_metrics.get("started_speaking_at"))
+        stopped_speaking_at = _maybe_float(item_metrics.get("stopped_speaking_at"))
+        created_at = _maybe_float(getattr(item, "created_at", None))
+        if started_speaking_at is not None:
+            start_ms = self._epoch_to_ms(started_speaking_at)
+        elif created_at is not None and created_at > 0:
+            start_ms = self._epoch_to_ms(created_at)
+        else:
+            start_ms = self._now_ms()
+        end_ms = (
+            max(start_ms, self._epoch_to_ms(stopped_speaking_at))
+            if stopped_speaking_at is not None
+            else None
+        )
+        interrupted = bool(interrupted_override or getattr(item, "interrupted", False))
+        self._enqueue_turn(
+            role=role,
+            participant=participant,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            text=text,
+            interrupted=interrupted,
+            tool_calls=attached_tools,
+            handoff=attached_handoff,
+        )
+
+    def emit_agent_turn(
+        self,
+        text: str,
+        *,
+        started_mono: float,
+        stopped_mono: float,
+        interrupted: bool = False,
+    ) -> None:
+        cleaned = text.strip()
+        attached_tools = self._drain_pending_tool_calls()
+        attached_handoff = self._drain_pending_handoff()
+        if not cleaned and not attached_tools and attached_handoff is None:
+            return
+        start_ms = self._mono_to_ms(started_mono)
+        end_ms = max(start_ms, self._mono_to_ms(stopped_mono))
+        self._enqueue_turn(
+            role="agent",
+            participant=self._agent_participant,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            text=cleaned,
+            interrupted=interrupted,
+            tool_calls=attached_tools,
+            handoff=attached_handoff,
+        )
+
+    def emit_caller_interjection(
+        self, text: str, started_epoch: float, stopped_epoch: float
+    ) -> None:
+        cleaned = " ".join(_DELIVERY_MARKUP.sub(" ", text).split())
+        if not cleaned:
+            return
+        start_ms = self._epoch_to_ms(started_epoch)
+        end_ms = max(start_ms, self._epoch_to_ms(stopped_epoch))
+        self._enqueue_turn(
+            role="caller",
+            participant=self._caller_participant,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            text=cleaned,
+            interrupted=False,
+        )
+
+    def emit_worker_turn(
+        self,
+        participant: str,
+        text: str,
+        *,
+        started_mono: float,
+        stopped_mono: float,
+        on_line: bool = False,
+    ) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        worker_name = participant.strip() or "worker"
+        start_ms = self._mono_to_ms(started_mono)
+        end_ms = max(start_ms, self._mono_to_ms(stopped_mono))
+        handoff = (
+            {"from": self._caller_participant, "to": worker_name}
+            if on_line
+            else None
+        )
+        self._enqueue_turn(
+            role="worker",
+            participant=worker_name,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            text=cleaned,
+            interrupted=False,
+            handoff=handoff,
+        )
+
+    def handle_room_data(
+        self,
+        data_packet: Any,
+        target_identity: str | None,
+        *,
+        excluded_identities: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
+        participant = getattr(data_packet, "participant", None)
+        participant_identity = (
+            str(getattr(participant, "identity", "") or "")
+            if participant is not None
+            else ""
+        )
+        if participant_identity and participant_identity in excluded_identities:
+            return
+        if target_identity and participant_identity and participant_identity != target_identity:
+            return
+        raw_payload = getattr(data_packet, "data", data_packet)
+        if not isinstance(raw_payload, (bytes, bytearray, str)):
+            return
+        for tool_event in _extract_room_tool_events(raw_payload):
+            self.record_tool_call(tool_event)
+
+    async def _drain_loop(self) -> None:
+        while True:
+            payload = await self._queue.get()
+            if payload is None:
+                return
+            try:
+                await self._on_scenario_turn(payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry
+                logger.error(
+                    "voice scenario turn callback failed: %s", type(exc).__name__
+                )
+
+    async def aclose(self, timeout: float) -> None:
+        if not self._closed and (self._pending_tool_calls or self._pending_handoff is not None):
+            now_ms = self._now_ms()
+            self._enqueue_turn(
+                role="agent",
+                participant=self._agent_participant,
+                start_ms=now_ms,
+                end_ms=now_ms,
+                text="",
+                interrupted=False,
+                tool_calls=self._drain_pending_tool_calls(),
+                handoff=self._drain_pending_handoff(),
+            )
+        self._closed = True
+        task = self._drain_task
+        if task is None:
+            return
+        try:
+            self._queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
+        await _settle_announcement(task, timeout)
+
 
 
 class LiveKitEngine(BaseEngine):
@@ -2121,7 +2772,27 @@ class LiveKitEngine(BaseEngine):
         audio_bridge: LiveKitAudioBridge | None = None
         bridge_task: asyncio.Task[None] | None = None
         announce_task: asyncio.Task[None] | None = None
+        livekit_monitor_task: asyncio.Task[None] | None = None
         case_started_at = datetime.now(timezone.utc)
+        call_started_mono = time.monotonic()
+        on_scenario_turn = SCENARIO_TURN.get()
+        persona_attrs = getattr(persona, "persona", None)
+        caller_display_name = (
+            str(persona_attrs.get("name") or "").strip()
+            if isinstance(persona_attrs, dict)
+            else ""
+        )
+        turn_emitter = (
+            _VoiceTurnEmitter(
+                on_scenario_turn,
+                caller_participant=caller_display_name or simulator_identity or "caller",
+                agent_participant=(agent_definition.name or "").strip() or "agent",
+                call_started_mono=call_started_mono,
+                call_started_epoch=case_started_at.timestamp(),
+            )
+            if on_scenario_turn is not None
+            else None
+        )
         transport = agent_definition.transport or TelephonyTransport()
         profile = _resolve_target_profile(transport.kind)
         provider_target = agent_definition.target
@@ -2361,6 +3032,19 @@ class LiveKitEngine(BaseEngine):
                 timeout=connect_timeout,
             )
             room_connected = True
+            connected_room_name = getattr(room, "name", None)
+            resolved_monitor_room = (
+                connected_room_name.strip()
+                if isinstance(connected_room_name, str) and connected_room_name.strip()
+                else room_name
+            )
+            livekit_monitor_task = asyncio.create_task(
+                _announce_livekit_call_monitor(
+                    resolved_monitor_room,
+                    str(runtime.url),
+                    _format_monitor_expires_at(max_seconds),
+                )
+            )
             if profile.uses_external_room:
                 # Buffer any target greeting that arrives before readiness; the
                 # LiveKit client drops a text-stream header with no handler.
@@ -2463,6 +3147,25 @@ class LiveKitEngine(BaseEngine):
                 ),
                 timeout=connect_timeout,
             )
+            if turn_emitter is not None:
+                def on_conversation_item_added(event: Any) -> None:
+                    turn_emitter.emit_session_message(getattr(event, "item", None))
+
+                session.on("conversation_item_added", on_conversation_item_added)
+                customer_agent._on_suppressed_user_turn = (
+                    lambda message, interrupted: turn_emitter.emit_session_message(
+                        message, interrupted_override=interrupted
+                    )
+                )
+                if hasattr(room, "on"):
+                    def on_room_data_received(data_packet: Any, *_args: Any) -> None:
+                        turn_emitter.handle_room_data(
+                            data_packet,
+                            target.identity if target is not None else effective_target_identity,
+                            excluded_identities={simulator_identity, recorder_identity},
+                        )
+
+                    room.on("data_received", on_room_data_received)
             if text_rehearsal:
                 caller_lines = CallerLineSender(
                     lambda text: room.local_participant.send_text(
@@ -2496,6 +3199,11 @@ class LiveKitEngine(BaseEngine):
                         if persona.behavior_policy is not None
                         else 0.4
                     ),
+                    on_turn_completed=(
+                        turn_emitter.emit_caller_interjection
+                        if turn_emitter is not None
+                        else None
+                    ),
                 )
                 customer_agent._caller_barge_in = caller_barge_in
                 caller_barge_in.start()
@@ -2508,7 +3216,13 @@ class LiveKitEngine(BaseEngine):
                 session.on("agent_state_changed", on_simulator_state_changed)
 
             call_actors = self._call_actors_on_call(
-                customer_agent, models, session, seed=run_id
+                customer_agent,
+                models,
+                session,
+                seed=run_id,
+                on_actor_turn=(
+                    turn_emitter.emit_worker_turn if turn_emitter is not None else None
+                ),
             )
             customer_agent._call_actor_turn = (
                 call_actors.agent_turn if call_actors else None
@@ -2559,7 +3273,7 @@ class LiveKitEngine(BaseEngine):
                     agent_definition.agent_name or agent_definition.name
                 )
                 try:
-                    await asyncio.wait_for(
+                    dispatch = await asyncio.wait_for(
                         api_client.agent_dispatch.create_dispatch(
                             api.CreateAgentDispatchRequest(
                                 agent_name=dispatch_agent_name,
@@ -2607,12 +3321,31 @@ class LiveKitEngine(BaseEngine):
                     run_id,
                     test_case_id,
                 )
+                announce_task = _announce_in_background(
+                    _connected_call_id(room_name, getattr(dispatch, "id", None))
+                )
             if profile.uses_web_audio_bridge:
+                observed_throttle: list[tuple[str, int, int]] = []
+                parent_throttle = PROVIDER_THROTTLED.get()
+
+                async def _capture_bridge_throttle(
+                    provider: str, status_code: int, retry_after_s: int
+                ) -> None:
+                    observed_throttle.append((provider, status_code, retry_after_s))
+                    if parent_throttle is not None:
+                        await parent_throttle(provider, status_code, retry_after_s)
+
                 try:
                     connector = profile.build_connector(
                         provider_target,
                         conversation_direction=conversation_direction,
                     )
+                    if turn_emitter is not None:
+                        set_tool_listener = getattr(
+                            connector, "set_tool_call_listener", None
+                        )
+                        if callable(set_tool_listener):
+                            set_tool_listener(turn_emitter.record_tool_call)
                     audio_bridge = LiveKitAudioBridge(
                         url=str(runtime.url),
                         api_key=api_key,
@@ -2621,20 +3354,53 @@ class LiveKitEngine(BaseEngine):
                         identity=bridge_identity or "fagi-provider-bridge",
                         connector=connector,
                     )
-                    await asyncio.wait_for(
-                        audio_bridge.connect(), timeout=connect_timeout
-                    )
+                    throttle_token = PROVIDER_THROTTLED.set(_capture_bridge_throttle)
+                    try:
+                        await asyncio.wait_for(
+                            audio_bridge.connect(), timeout=connect_timeout
+                        )
+                    finally:
+                        PROVIDER_THROTTLED.reset(throttle_token)
                     provider_call_id = audio_bridge.call_id
                     bridge_task = asyncio.create_task(audio_bridge.run())
-                    announce_task = _announce_in_background(provider_call_id)
-                except asyncio.TimeoutError:
-                    outcome = _failure_outcome(
-                        TestCaseStatus.TIMED_OUT,
-                        FailureStage.PREPARING,
-                        "web_bridge_start_timeout",
-                        "Provider web call creation exceeded its deadline",
-                        retryable=True,
+                    monitor_url = (
+                        getattr(audio_bridge, "listen_url", None)
+                        if profile.bridge_provider == "vapi"
+                        else None
                     )
+                    announce_task = _announce_in_background(
+                        provider_call_id,
+                        monitor_provider=(
+                            profile.bridge_provider if monitor_url else None
+                        ),
+                        listen_url=monitor_url,
+                    )
+                except asyncio.TimeoutError:
+                    if observed_throttle:
+                        throttled_provider, throttled_status, throttled_retry_after = (
+                            observed_throttle[-1]
+                        )
+                        outcome = _failure_outcome(
+                            TestCaseStatus.FAILED,
+                            FailureStage.PREPARING,
+                            "web_bridge_start_failed",
+                            "Failed to start the provider web bridge",
+                            retryable=True,
+                            details={
+                                "operation": "web_bridge_start",
+                                "provider": throttled_provider,
+                                "http_status": throttled_status,
+                                "retry_after_s": throttled_retry_after,
+                            },
+                        )
+                    else:
+                        outcome = _failure_outcome(
+                            TestCaseStatus.TIMED_OUT,
+                            FailureStage.PREPARING,
+                            "web_bridge_start_timeout",
+                            "Provider web call creation exceeded its deadline",
+                            retryable=True,
+                        )
                     raise _PreparationFailed
                 except Exception as exc:
                     logger.warning(
@@ -2646,7 +3412,11 @@ class LiveKitEngine(BaseEngine):
                             "transport": transport.kind,
                         },
                     )
-                    outcome = _web_bridge_start_failure(exc)
+                    outcome = _web_bridge_start_failure(
+                        exc, provider=profile.bridge_provider
+                    )
+                    if not observed_throttle:
+                        await _announce_provider_throttled(outcome, exc=exc)
                     raise _PreparationFailed
             if profile.places_outbound_call and api_client is not None:
                 try:
@@ -2658,7 +3428,7 @@ class LiveKitEngine(BaseEngine):
                             "room_name": room_name,
                         },
                     )
-                    await asyncio.wait_for(
+                    sip_call_id = await asyncio.wait_for(
                         _dial_sip_participant(
                             api_client,
                             room,
@@ -2675,6 +3445,9 @@ class LiveKitEngine(BaseEngine):
                             ),
                         ),
                         timeout=sip_answer_timeout,
+                    )
+                    announce_task = _announce_in_background(
+                        _connected_call_id(sip_call_id, room_name)
                     )
                 except asyncio.TimeoutError:
                     outcome = _failure_outcome(
@@ -2752,7 +3525,16 @@ class LiveKitEngine(BaseEngine):
                         call_originator.start(), timeout=connect_timeout
                     )
                     provider_call_id = originated_call.call_id
-                    announce_task = _announce_in_background(provider_call_id)
+                    originated_listen_url = (
+                        getattr(originated_call, "listen_url", None)
+                        if name == "vapi"
+                        else None
+                    )
+                    announce_task = _announce_in_background(
+                        provider_call_id,
+                        monitor_provider="vapi" if originated_listen_url else None,
+                        listen_url=originated_listen_url,
+                    )
                 except asyncio.TimeoutError:
                     outcome = _failure_outcome(
                         TestCaseStatus.TIMED_OUT,
@@ -2771,15 +3553,24 @@ class LiveKitEngine(BaseEngine):
                             "test_case_id": test_case_id,
                         },
                     )
+                    originator_details = _safe_provider_error_details(
+                        exc, operation=f"{name}_call_start"
+                    )
+                    originator_details.setdefault("provider", name)
+                    originator_status = originator_details.get("http_status")
+                    originator_retryable = bool(getattr(exc, "retryable", False)) or (
+                        isinstance(originator_status, int)
+                        and (originator_status == 429 or originator_status >= 500)
+                    )
                     outcome = _failure_outcome(
                         TestCaseStatus.FAILED,
                         FailureStage.PREPARING,
                         f"{name}_call_start_failed",
                         f"Failed to start the {name.capitalize()} call",
-                        details=_safe_provider_error_details(
-                            exc, operation=f"{name}_call_start"
-                        ),
+                        retryable=originator_retryable,
+                        details=originator_details,
                     )
+                    await _announce_provider_throttled(outcome, exc=exc)
                     raise _PreparationFailed
             if (
                 _dispatch_ack_enabled()
@@ -2845,6 +3636,13 @@ class LiveKitEngine(BaseEngine):
                     caller_verification = "unverified"
                 else:
                     caller_verification = "matched"
+            if announce_task is None:
+                connected_id = _connected_call_id(
+                    target.attributes.get("sip.callID") if profile.is_sip else None,
+                    room_name,
+                    target.sid,
+                )
+                announce_task = _announce_in_background(connected_id)
             if caller_barge_in is not None:
                 for participant in room.remote_participants.values():
                     if str(participant.identity) != target.identity:
@@ -2867,6 +3665,8 @@ class LiveKitEngine(BaseEngine):
                         caller_barge_in.attach_target_audio(track)
 
                 room.on("track_subscribed", on_barge_target_track_subscribed)
+            if turn_emitter is not None and not (agent_definition.name or "").strip():
+                turn_emitter.set_agent_participant(target.identity)
             logger.info(
                 "livekit_target_joined identity=%s sid=%s track=%s run=%s case=%s",
                 target.identity,
@@ -2965,6 +3765,21 @@ class LiveKitEngine(BaseEngine):
                         prompt_opening=prompt_opening,
                         caller_barge_in=caller_barge_in,
                         call_actor_turn=call_actors.agent_turn if call_actors else None,
+                        on_target_turn=(
+                            turn_emitter.emit_agent_turn
+                            if turn_emitter is not None
+                            else None
+                        ),
+                        record_forwarded_target_text=(
+                            turn_emitter.record_forwarded_target_text
+                            if turn_emitter is not None
+                            else None
+                        ),
+                        discard_forwarded_target_text=(
+                            turn_emitter.discard_forwarded_target_text
+                            if turn_emitter is not None
+                            else None
+                        ),
                         text_turn=target_turn_gate,
                     )
                 )
@@ -3378,8 +4193,12 @@ class LiveKitEngine(BaseEngine):
                         run_id,
                         test_case_id,
                     )
+            if livekit_monitor_task is not None:
+                await _settle_announcement(livekit_monitor_task, _cleanup_budget())
             if announce_task is not None:
                 await _settle_announcement(announce_task, _cleanup_budget())
+            if turn_emitter is not None:
+                await turn_emitter.aclose(_cleanup_budget())
             if (
                 api_client is not None
                 and sip_dispatch_rule_id
@@ -3600,7 +4419,13 @@ class LiveKitEngine(BaseEngine):
         return outcome
 
     def _call_actors_on_call(
-        self, customer_agent: Any, models: Any, session: Any, *, seed: str
+        self,
+        customer_agent: Any,
+        models: Any,
+        session: Any,
+        *,
+        seed: str,
+        on_actor_turn: Any = None,
     ) -> CallActorsOnCall:
         """Every actor this call carries, each in a voice of its own."""
         llm_config = (getattr(self, "_last_simulator_setup", None) or {}).get("llm_config")
@@ -3625,6 +4450,7 @@ class LiveKitEngine(BaseEngine):
 
         async def say(frames: AsyncIterable[Any], text: str, name: str) -> None:
             # Spoken on the person's line as its own turn, and noted in the person's context.
+            started_mono = time.monotonic()
             handle = session.say(
                 text, audio=frames, allow_interruptions=False, add_to_chat_ctx=False
             )
@@ -3636,11 +4462,21 @@ class LiveKitEngine(BaseEngine):
                     # Out of actor time: the line stops, so the person can take the phone back.
                     handle.interrupt(force=True)
                     raise
+            stopped_mono = time.monotonic()
+            if on_actor_turn is not None:
+                on_actor_turn(
+                    name,
+                    text,
+                    started_mono=started_mono,
+                    stopped_mono=stopped_mono,
+                    on_line=True,
+                )
             await heard(f"{name} said on the line: {text}")
 
         async def play(
             frames: AsyncIterable[Any], ratio: float, text: str, name: str
         ) -> None:
+            started_mono = time.monotonic()
             level = at_level(frames, ratio, customer_agent.voice_rms())
             handle = player.play(AudioConfig(_stream_at_mixer_rate(level), volume=1.0))
             try:
@@ -3648,6 +4484,15 @@ class LiveKitEngine(BaseEngine):
             except asyncio.CancelledError:
                 handle.stop()
                 raise
+            stopped_mono = time.monotonic()
+            if on_actor_turn is not None:
+                on_actor_turn(
+                    name,
+                    text,
+                    started_mono=started_mono,
+                    stopped_mono=stopped_mono,
+                    on_line=False,
+                )
             await heard(
                 f"{name} said nearby, and you heard it: {text} React as you would in person: if it calls"
                 f" for an answer, answer {name} briefly in your next line, then carry on with the call."
@@ -3870,6 +4715,9 @@ async def _forward_target_transcription(
     prompt_opening: PromptOpeningGate | None = None,
     caller_barge_in: CallerBargeIn | None = None,
     call_actor_turn: Any = None,
+    on_target_turn: Any = None,
+    record_forwarded_target_text: Callable[[str], None] | None = None,
+    discard_forwarded_target_text: Callable[[str], None] | None = None,
     text_turn: "TargetTurnGate | None" = None,
 ) -> None:
     # Receiver-side wall clock — same clock domain as the simulator's
@@ -3878,6 +4726,7 @@ async def _forward_target_transcription(
     # completion ~= speech end. Timestamps embedded in the stream are the
     # sender's (laptop) clock; skew there would corrupt the derived latencies.
     started_at = time.time()
+    started_mono = time.monotonic()
     logger.info("target transcription stream started")
     # A turn counts as begun when its stream opens, so one the call's end cuts off still counts.
     if turns_opened is not None:
@@ -3895,6 +4744,7 @@ async def _forward_target_transcription(
         if caller_barge_in is not None:
             caller_barge_in.target_ended()
         stopped_at = time.time()
+        stopped_mono = time.monotonic()
         logger.info(
             "target transcription stream completed characters=%s", len(transcript)
         )
@@ -3918,13 +4768,29 @@ async def _forward_target_transcription(
                     "stopped_speaking_at": stopped_at,
                 }
             )
+        turn_emitted = False
+
+        def emit_turn_once(*, interrupted: bool = False) -> None:
+            nonlocal turn_emitted
+            if turn_emitted or on_target_turn is None:
+                return
+            turn_emitted = True
+            on_target_turn(
+                transcript,
+                started_mono=started_mono,
+                stopped_mono=stopped_mono,
+                interrupted=interrupted,
+            )
+
         if prompt_opening is not None and not prompt_opening.accepts(transcript):
+            emit_turn_once(interrupted=False)
             return
         if opening_turn and prompt_opening is None:
             if _is_opening_preamble(transcript):
                 logger.info(
                     "opening legal/recording disclosure suppressed: %r", transcript
                 )
+                emit_turn_once(interrupted=False)
                 if opening_preamble_detected is not None:
                     opening_preamble_detected.set()
                 if opening_preamble_audio_finished is not None:
@@ -3952,19 +4818,25 @@ async def _forward_target_transcription(
                     "opening legal/recording disclosure continuation suppressed: %r",
                     transcript,
                 )
+                emit_turn_once(interrupted=False)
                 return
         if opening_followup_started is not None:
             opening_followup_started.set()
+        was_interrupted = False
         if caller_barge_in is not None:
             caller_barge_in.dialogue_started()
             await caller_barge_in.wait_for_interjection()
-            if getattr(caller_barge_in, "interjected_current_turn", False):
-                # The direct interjection was the response to this turn.
-                message = session.history.add_message(role="user", content=transcript)
-                await _remember_answered_turn(
-                    getattr(session, "current_agent", None), message
-                )
-                return
+            was_interrupted = bool(
+                getattr(caller_barge_in, "interjected_current_turn", False)
+            )
+        emit_turn_once(interrupted=was_interrupted)
+        if was_interrupted:
+            # The direct interjection was the response to this turn.
+            message = session.history.add_message(role="user", content=transcript)
+            await _remember_answered_turn(
+                getattr(session, "current_agent", None), message
+            )
+            return
         ended = conversation_ended is not None and conversation_ended.is_set()
         if (
             call_actor_turn is not None
@@ -3993,10 +4865,14 @@ async def _forward_target_transcription(
                 return
             transcript = reply
         if conversation_ended is None or not conversation_ended.is_set():
+            if record_forwarded_target_text is not None:
+                record_forwarded_target_text(transcript)
             try:
                 session.generate_reply(user_input=transcript)
                 logger.info("target transcription reply scheduled")
             except RuntimeError:
+                if discard_forwarded_target_text is not None:
+                    discard_forwarded_target_text(transcript)
                 logger.warning("target transcription reply rejected by closing session")
                 # Session is already closing; the turn is captured above.
                 pass
@@ -4227,6 +5103,18 @@ _STOP_POLL_SECONDS = 0.25
 CALL_CONNECTED: contextvars.ContextVar[Callable[[str], Awaitable[None]] | None] = (
     contextvars.ContextVar("livekit_call_connected", default=None)
 )
+
+PROVIDER_THROTTLED = PROVIDER_THROTTLE_NOTIFIER
+
+
+
+CALL_MONITOR_LIVEKIT: contextvars.ContextVar[
+    Callable[[str, str, str | None], Awaitable[None]] | None
+] = contextvars.ContextVar("livekit_call_monitor_livekit", default=None)
+
+SCENARIO_TURN: contextvars.ContextVar[
+    Callable[[dict[str, Any]], Awaitable[None]] | None
+] = contextvars.ContextVar("livekit_scenario_turn", default=None)
 
 
 # After a person's Stop the call is sealed with what it has: teardown gets this much in all, so the transcript and the
@@ -5801,16 +6689,25 @@ def _has_natural_terminal_exchange(
     return False
 
 
-def _web_bridge_start_failure(exc: BaseException) -> _CaseOutcome:
+def _web_bridge_start_failure(
+    exc: BaseException, *, provider: str | None = None
+) -> _CaseOutcome:
     """The case outcome when a provider's web bridge doesn't start. A cause the bridge marks
     as passing (a rate limit, media servers at capacity, a timeout) can be retried."""
+    details = _safe_provider_error_details(exc, operation="web_bridge_start")
+    resolved_provider = provider or getattr(exc, "provider", None)
+    if (
+        isinstance(resolved_provider, str)
+        and re.fullmatch(r"[a-z0-9_-]{1,64}", resolved_provider.strip().lower())
+    ):
+        details.setdefault("provider", resolved_provider.strip().lower())
     return _failure_outcome(
         TestCaseStatus.FAILED,
         FailureStage.PREPARING,
         "web_bridge_start_failed",
         "Failed to start the provider web bridge",
         retryable=bool(getattr(exc, "retryable", False)),
-        details=_safe_provider_error_details(exc, operation="web_bridge_start"),
+        details=details,
     )
 
 
@@ -6202,7 +7099,7 @@ async def _dial_sip_participant(
     api_client: api.LiveKitAPI,
     room: rtc.Room,
     request: api.CreateSIPParticipantRequest,
-) -> None:
+) -> str | None:
     """Place an outbound SIP call and return once the callee answers.
 
     ``wait_until_answered`` is deliberately not used: LiveKit servers whose
@@ -6214,12 +7111,16 @@ async def _dial_sip_participant(
     identity = request.participant_identity
     settled = asyncio.Event()
     ended_reason: list[str] = []
+    answered_call_id: list[str] = []
 
     def check_answered(participant) -> None:
         if (
             participant.identity == identity
             and participant.attributes.get("sip.callStatus") == "active"
         ):
+            sip_attr_id = participant.attributes.get("sip.callID")
+            if isinstance(sip_attr_id, str) and sip_attr_id.strip():
+                answered_call_id.append(sip_attr_id.strip())
             settled.set()
 
     def on_attributes_changed(_changed, participant) -> None:
@@ -6240,7 +7141,7 @@ async def _dial_sip_participant(
     for event, listener in listeners:
         room.on(event, listener)
     try:
-        await api_client.sip.create_sip_participant(request)
+        sip_info = await api_client.sip.create_sip_participant(request)
         for participant in list(room.remote_participants.values()):
             check_answered(participant)
         await settled.wait()
@@ -6249,6 +7150,12 @@ async def _dial_sip_participant(
             _remove_room_listener(room, event, listener)
     if ended_reason:
         raise SIPCallEndedError(ended_reason[0])
+    return _connected_call_id(
+        getattr(sip_info, "sip_call_id", None),
+        answered_call_id[0] if answered_call_id else None,
+        getattr(sip_info, "participant_id", None),
+        getattr(sip_info, "room_name", None),
+    )
 
 
 async def _close_agent_session(session: AgentSession, *, timeout: float) -> None:
@@ -6315,7 +7222,7 @@ _LIVEKIT_INBOUND_TRUNK_ENV = "LIVEKIT_INBOUND_TRUNK_ID"
 
 
 def _safe_provider_error_details(
-    exc: Exception, *, operation: str
+    exc: BaseException, *, operation: str
 ) -> dict[str, object]:
     """Extract sanitized error attributes for report failures.
 
@@ -6325,15 +7232,27 @@ def _safe_provider_error_details(
 
     code = getattr(exc, "code", None)
     code_value = getattr(code, "value", code)
-    status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    status = (
+        getattr(exc, "status", None)
+        or getattr(exc, "status_code", None)
+        or getattr(response, "status_code", None)
+    )
     details: dict[str, object] = {
         "operation": operation,
         "exception_type": type(exc).__name__,
     }
+    provider_name = getattr(exc, "provider", None)
+    if (
+        isinstance(provider_name, str)
+        and re.fullmatch(r"[a-z0-9_-]{1,64}", provider_name.strip().lower())
+    ):
+        details["provider"] = provider_name.strip().lower()
     if isinstance(code_value, (str, int)) and re.fullmatch(
         r"[a-z_]{1,64}|[0-9]{3}", str(code_value)
     ):
         details["provider_code"] = code_value
+    http_status: int | None = None
     if status is not None:
         try:
             http_status = int(status)
@@ -6341,6 +7260,19 @@ def _safe_provider_error_details(
             http_status = None
         if http_status is not None and 100 <= http_status <= 599:
             details["http_status"] = http_status
+    if http_status in PROVIDER_THROTTLE_STATUS_CODES:
+        retry_after_s = getattr(exc, "retry_after_s", None)
+        if retry_after_s is None:
+            retry_after_s = resolve_provider_retry_after_seconds(
+                status=http_status,
+                retry_after_s=parse_retry_after_seconds(
+                    getattr(response, "headers", None)
+                ),
+            )
+        if isinstance(retry_after_s, int) and not isinstance(retry_after_s, bool):
+            details["retry_after_s"] = max(
+                0, min(retry_after_s, MAX_PROVIDER_RETRY_AFTER_SECONDS)
+            )
     metadata = getattr(exc, "metadata", None)
     if isinstance(metadata, dict):
         for key in ("sip_status_code", "sip-code"):

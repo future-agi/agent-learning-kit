@@ -277,6 +277,9 @@ class FakeOutbound:
             )
         )
 
+    async def scenario_grading(self, *, scenario_key: str) -> None:
+        self.events.append(("scenario_grading", {"scenario_key": scenario_key}))
+
     async def scenario_retried(
         self, *, scenario_key: str, from_world: int, to_world: int, cause: str = ""
     ) -> None:
@@ -315,6 +318,11 @@ class FailingOutbound(FakeOutbound):
         if "scenario_started" in self._fail_on:
             raise ConnectionError("outbound transport down")
         await super().scenario_started(**kwargs)
+
+    async def scenario_grading(self, **kwargs: Any) -> None:
+        if "scenario_grading" in self._fail_on:
+            raise ConnectionError("outbound transport down")
+        await super().scenario_grading(**kwargs)
 
     async def receipt(self, receipt: hs.ResultReceipt) -> None:
         if "receipt" in self._fail_on:
@@ -1718,7 +1726,7 @@ def test_two_scenarios_pass_over_two_worlds() -> None:
         assert result.aborted is None
         assert {r.status for r in result.receipts} == {"passed"}
         assert all(r.scenario_attempt == 1 for r in result.receipts)
-        assert {e for e, _ in outbound.events} == {"scenario_started"}
+        assert {e for e, _ in outbound.events} == {"scenario_started", "scenario_grading"}
         assert provisioner.provision_calls == 1
         await pool.close()
 

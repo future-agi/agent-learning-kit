@@ -13,6 +13,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
+import time
+from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -38,9 +41,16 @@ from .chat_call_runner import (
     _stopped_call,
     _with_scenario_edits,
 )
+from .chat_turns import create_chat_turn_emitter
 from .contract import AgentContract
 from .hosted_scheduler import CallAborted, CallCancelled, CallOutcome, Scenario, World
-from .outbound import ArtifactKind, format_rfc3339_millis
+from .outbound import (
+    ArtifactKind,
+    ScenarioTurnRole,
+    ScenarioTurnToolCallStatus,
+    format_rfc3339_millis,
+)
+from .tool_trace_stream import LiveTraceEvent, TraceSource
 from .process_runtime import EnvironmentRuntime
 from .releases import HOSTED_AGENT as CONNECTOR
 from .releases import WORLD_MCP_CAPABILITY
@@ -81,16 +91,30 @@ def _text(result: Any) -> str:
     )
 
 
+logger = logging.getLogger(__name__)
+
+
 class McpAgent:
     """The conversation target `converse` drives: one agent, one world, one conversation."""
 
     key = CONNECTOR
     spent_usd = 0.0
 
-    def __init__(self, spec: AgentSpec, mcp_url: str, client: Any) -> None:
+    def __init__(
+        self,
+        spec: AgentSpec,
+        mcp_url: str,
+        client: Any,
+        *,
+        on_tool_call: Callable[[LiveTraceEvent], None] | None = None,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._spec = spec
         self._url = mcp_url
         self._client = client
+        self._on_tool_call = on_tool_call
+        self._monotonic_clock = monotonic_clock
+        self._tool_call_seq = 0
         self._stack = AsyncExitStack()
         self._session: Any = None
         self._tools: list[dict[str, Any]] = []
@@ -152,7 +176,9 @@ class McpAgent:
                         "role": "tool",
                         "tool_call_id": call.id,
                         "content": await self._call(
-                            call.function.name, call.function.arguments
+                            call.function.name,
+                            call.function.arguments,
+                            call_id=str(getattr(call, "id", "") or ""),
                         ),
                     }
                 )
@@ -160,13 +186,106 @@ class McpAgent:
             f"the agent asked for tools more than {MAX_TOOL_ROUNDS} times in one turn"
         )
 
-    async def _call(self, name: str, raw: str) -> str:
+    def _emit_tool_event(self, event: LiveTraceEvent) -> None:
+        if self._on_tool_call is None:
+            return
+        try:
+            self._on_tool_call(event)
+        except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails MCP call
+            logger.warning("mcp_tool_call_event_failed: %s", type(exc).__name__)
+
+    async def _call(self, name: str, raw: str, *, call_id: str = "") -> str:
+        self._tool_call_seq += 1
+        resolved_id = call_id.strip() or f"mcp-{self._tool_call_seq}"
+        participant = self._spec.name.strip() or "agent"
         try:
             arguments = json.loads(raw or "{}")
         except ValueError:
-            return "error: the arguments are not valid JSON"
-        result = await self._session.call_tool(name, arguments)
-        return ("error: " if result.isError else "") + _text(result)
+            invalid_message = "error: the arguments are not valid JSON"
+            self._emit_tool_event(
+                LiveTraceEvent(
+                    call_id=resolved_id,
+                    name=name,
+                    status=ScenarioTurnToolCallStatus.ERROR,
+                    latency_ms=0,
+                    arguments=raw,
+                    result=None,
+                    error=invalid_message,
+                    role=ScenarioTurnRole.AGENT,
+                    participant=participant,
+                    source=TraceSource.MCP,
+                    explicit_id=True,
+                )
+            )
+            return invalid_message
+
+        started_mono = self._monotonic_clock()
+        started_epoch = time.time()
+        self._emit_tool_event(
+            LiveTraceEvent(
+                call_id=resolved_id,
+                name=name,
+                status=ScenarioTurnToolCallStatus.PENDING,
+                latency_ms=None,
+                arguments=arguments,
+                result=None,
+                error="",
+                role=ScenarioTurnRole.AGENT,
+                participant=participant,
+                at=started_epoch,
+                source=TraceSource.MCP,
+                explicit_id=True,
+            )
+        )
+        try:
+            result = await self._session.call_tool(name, arguments)
+        except Exception as exc:
+            elapsed_ms = max(
+                0, int(round((self._monotonic_clock() - started_mono) * 1000.0))
+            )
+            self._emit_tool_event(
+                LiveTraceEvent(
+                    call_id=resolved_id,
+                    name=name,
+                    status=ScenarioTurnToolCallStatus.ERROR,
+                    latency_ms=elapsed_ms,
+                    arguments=arguments,
+                    result=None,
+                    error=type(exc).__name__,
+                    role=ScenarioTurnRole.AGENT,
+                    participant=participant,
+                    at=started_epoch,
+                    ended_at=time.time(),
+                    source=TraceSource.MCP,
+                    explicit_id=True,
+                )
+            )
+            raise
+        elapsed_ms = max(0, int(round((self._monotonic_clock() - started_mono) * 1000.0)))
+        output_text = _text(result)
+        is_error = bool(result.isError)
+        self._emit_tool_event(
+            LiveTraceEvent(
+                call_id=resolved_id,
+                name=name,
+                status=(
+                    ScenarioTurnToolCallStatus.ERROR
+                    if is_error
+                    else ScenarioTurnToolCallStatus.OK
+                ),
+                latency_ms=elapsed_ms,
+                arguments=arguments,
+                result=None if is_error else output_text,
+                error=output_text if is_error else "",
+                role=ScenarioTurnRole.AGENT,
+                participant=participant,
+                at=started_epoch,
+                ended_at=time.time(),
+                source=TraceSource.MCP,
+                explicit_id=True,
+            )
+        )
+        return ("error: " if is_error else "") + output_text
 
     async def close(self) -> None:
         await self._stack.aclose()
@@ -233,19 +352,39 @@ class HostedAgentCallRunner:
         mcp_url = endpoint.address.rstrip("/")
         if not mcp_url.endswith(MCP_PATH):
             mcp_url = mcp_url + MCP_PATH
-        agent = McpAgent(self._spec, mcp_url, _client())
         funding = simulator_funding()
         if world_db is not None:
             _clear_tool_trace_calls(world_db.address)
         started = datetime.now(timezone.utc)
         transcript: Transcript | None = None
         failure: CallAborted | None = None
+        turn_emitter = create_chat_turn_emitter(
+            self._context,
+            scenario_key=scenario.scenario_key,
+            agent_name=(
+                self._spec.name.strip()
+                or (self._contract.agent or "").strip()
+                or "agent"
+            ),
+        )
+        agent = McpAgent(
+            self._spec,
+            mcp_url,
+            _client(),
+            on_tool_call=(
+                turn_emitter.record_mcp_tool_call if turn_emitter is not None else None
+            ),
+            monotonic_clock=self._context.monotonic_clock,
+        )
         try:
             transcript = await converse(
                 agent,
                 conversation_scenario,
                 self._contract,
                 world_root=self._context.bundle_dir,
+                on_exchange=(
+                    turn_emitter.on_exchange if turn_emitter is not None else None
+                ),
             )
         except CallAborted as exc:
             failure = exc
@@ -267,15 +406,19 @@ class HostedAgentCallRunner:
             raise wrapped from exc
         finally:
             sealing.set()
-            await _record_text_usage(
-                self._context.usage_reporter,
-                scenario_key=scenario.scenario_key,
-                started=started,
-                funding=funding,
-                transcript=transcript,
-                failure=failure,
-                agent_tokens=agent.tokens,
-            )
+            try:
+                if turn_emitter is not None:
+                    await turn_emitter.drain()
+            finally:
+                await _record_text_usage(
+                    self._context.usage_reporter,
+                    scenario_key=scenario.scenario_key,
+                    started=started,
+                    funding=funding,
+                    transcript=transcript,
+                    failure=failure,
+                    agent_tokens=agent.tokens,
+                )
         ended = datetime.now(timezone.utc)
         trace = (
             ()
