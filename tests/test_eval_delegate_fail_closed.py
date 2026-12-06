@@ -167,6 +167,45 @@ def test_request_inputs_is_dict(server):
     assert _cat(result, "toxicity") == {"passed": True, "score": 0.1, "source": "cloud"}
 
 
+@pytest.mark.parametrize(
+    "threshold", [-0.01, 1.01, float("nan"), float("inf"), float("-inf"), True, "0.5", None]
+)
+def test_invalid_threshold_is_rejected_before_scanning(threshold):
+    with pytest.raises(ValueError, match="threshold.*between 0 and 1"):
+        EvalDelegateScanner.for_toxicity(threshold=threshold)
+    with pytest.raises(ValueError, match="threshold.*between 0 and 1"):
+        EvalDelegateConfig(thresholds={EvalCategory.TOXICITY: threshold})
+
+
+@pytest.mark.parametrize("threshold, passed", [(0, False), (1, True)])
+def test_threshold_endpoints_are_applied(server, threshold, passed):
+    server["output"] = 0.5
+    thresholds = {EvalCategory.TOXICITY: threshold}
+    scanner = _scanner(thresholds=thresholds)
+    thresholds[EvalCategory.TOXICITY] = 2  # Changing the caller's dict must not bypass validation.
+
+    assert scanner.scan(CONTENT).passed is passed
+
+
+def test_delegate_rejects_list_content_before_evaluation(server):
+    with pytest.raises(TypeError, match="single string"):
+        _scanner(fail_open=True).scan([CONTENT, "another text"])
+    assert server["posts"] == []
+
+
+@pytest.mark.parametrize("mode", ["sequential", "parallel", "async"])
+def test_scanner_pipeline_rejects_list_even_when_failing_open(server, mode):
+    import asyncio
+
+    pipeline = ScannerPipeline(scanners=[_scanner()], parallel=mode == "parallel", fail_open=True)
+    with pytest.raises(TypeError, match="single string"):
+        if mode == "async":
+            asyncio.run(pipeline.scan_async([CONTENT]))
+        else:
+            pipeline.scan([CONTENT])
+    assert server["posts"] == []
+
+
 def test_prompt_injection_sends_input_key(server):
     result = _scanner(categories=[EvalCategory.PROMPT_INJECTION]).scan(CONTENT)
 
@@ -705,30 +744,406 @@ def test_unknown_aggregation_is_an_error_not_all(aggregation):
         _scanner(aggregation=aggregation)
 
 
+def _metric_pipeline(evaluations, required_rate):
+    from fi.evals.autoeval import AutoEvalPipeline
+    from fi.evals.autoeval.config import AutoEvalConfig
+
+    return AutoEvalPipeline.from_config(
+        AutoEvalConfig(name="metrics", evaluations=evaluations, global_pass_rate=required_rate)
+    )
+
+
+@pytest.mark.parametrize("bad_score", [None, float("inf"), float("nan")])
+@pytest.mark.parametrize(
+    ("include_scored_metric", "required_rate", "expected_pass"),
+    # A core metric that failed (an error, or a non-finite score) fails the run,
+    # whatever the required pass rate.
+    [(False, 1.0, False), (False, 0.0, False), (True, 1.0, False), (True, 0.5, False)],
+)
+def test_autoeval_scoreless_error_counts_as_a_failed_metric(
+    monkeypatch, bad_score, include_scored_metric, required_rate, expected_pass
+):
+    from fi.evals.autoeval.config import EvalConfig
+    from fi.evals.core.result import EvalResult
+
+    def evaluate_metric(name, **kwargs):
+        if name == "contains":
+            if bad_score is None:
+                return EvalResult(eval_name=name, status="failed", error="metric unavailable")
+            return EvalResult(eval_name=name, score=bad_score)
+        return EvalResult(eval_name=name, score=0.75)
+
+    monkeypatch.setattr("fi.evals.evaluate", evaluate_metric)
+    evaluations = [EvalConfig(name="contains", threshold=0.0)]
+    if include_scored_metric:
+        evaluations.append(EvalConfig(name="equals", threshold=0.75))
+
+    result = _metric_pipeline(evaluations, required_rate).evaluate({})
+
+    assert len(result.metric_results) == len(evaluations)
+    assert result.metric_results[0].score is None
+    assert result.metric_results[0].status == "failed"
+    if bad_score is not None:
+        # The non-finite score is replaced by an explicit failed verdict.
+        assert result.metric_results[0].passed is False
+        assert result.metric_results[0].explicit_passed is False
+    assert result.passed is expected_pass
+
+
+@pytest.mark.parametrize(
+    "status, score, verdict, expected_pass",
+    [
+        ("failed", 1.0, True, False),
+        ("completed", 1.0, False, False),
+        ("completed", 0.1, True, True),
+        ("completed", None, True, True),
+        ("completed", 0.75, None, False),  # Above the default cutoff, below the configured one.
+        ("completed", 0.8, None, True),
+    ],
+)
+def test_autoeval_core_metric_pass_uses_status_then_verdict_then_threshold(
+    monkeypatch, status, score, verdict, expected_pass
+):
+    from fi.evals.autoeval.config import EvalConfig
+    from fi.evals.core.result import EvalResult
+
+    def evaluate_metric(name, **kwargs):
+        return EvalResult(eval_name=name, status=status, score=score, passed=verdict)
+
+    monkeypatch.setattr("fi.evals.evaluate", evaluate_metric)
+    pipeline = _metric_pipeline([EvalConfig(name="contains", threshold=0.8)], required_rate=1.0)
+
+    assert pipeline.evaluate({}).passed is expected_pass
+
+
+@pytest.mark.parametrize("scoreless_status", ["failed", "completed"])  # completed = refusal
+@pytest.mark.parametrize(
+    "scores, required_rate, expected_pass, expected_rate",
+    [
+        ([None], 1.0, False, 0.0),
+        ([None], 0.0, False, 0.0),
+        ([None, 1.0], 1.0, False, 0.5),
+        ([None, 1.0], 0.5, True, 0.5),
+    ],
+)
+def test_autoeval_completed_call_returning_scoreless_error(
+    monkeypatch, scoreless_status, scores, required_rate, expected_pass, expected_rate
+):
+    from fi.evals.autoeval.config import AutoEvalConfig, EvalConfig
+    from fi.evals.autoeval.pipeline import AutoEvalPipeline, _EVAL_CLASS_REGISTRY
+    from fi.evals.core.result import EvalResult
+
+    class ReturningEval:
+        def __init__(self, score):
+            self.score = score
+
+        def evaluate(self, inputs):
+            if self.score is None:
+                if scoreless_status == "failed":
+                    return EvalResult(eval_name="ReturningEval", status="failed", error="unavailable")
+                # A refusal: neither score nor verdict, default status "completed".
+                return EvalResult(eval_name="ReturningEval", reason="refused")
+            return EvalResult(eval_name="ReturningEval", score=self.score)
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "ReturningEval", ReturningEval)
+    config = AutoEvalConfig(
+        name="framework", execution_mode="blocking", global_pass_rate=required_rate,
+        evaluations=[EvalConfig(name="ReturningEval", params={"score": s}) for s in scores],
+    )
+    result = AutoEvalPipeline.from_config(config).evaluate({})
+
+    assert result.eval_result.batch.success_rate == 1.0  # All calls returned normally.
+    assert result.passed is expected_pass
+    assert result.summary["eval_success_rate"] == expected_rate
+    assert f"Framework Evaluation Result: {expected_rate:.0%} passed" in result.explain()
+
+
+@pytest.mark.parametrize(
+    "score, verdict, expected_pass",
+    [
+        (0.1, None, False),
+        (0.75, None, False),  # Above EvalResult's default cutoff, below the configured one.
+        (0.75, True, True),   # Same score and default boolean, but an explicit pass.
+        (0.8, None, True),
+        (1.0, False, False),
+        (0.1, True, True),
+        (None, True, True),
+    ],
+)
+@pytest.mark.parametrize("copy_result", [False, True], ids=["original", "replace"])
+def test_autoeval_framework_pass_uses_verdict_then_threshold(
+    monkeypatch, score, verdict, expected_pass, copy_result
+):
+    from dataclasses import replace
+
+    from fi.evals.autoeval.config import AutoEvalConfig, EvalConfig
+    from fi.evals.autoeval.pipeline import AutoEvalPipeline, _EVAL_CLASS_REGISTRY
+    from fi.evals.core.result import EvalResult
+
+    class VerdictEval:
+        def evaluate(self, inputs):
+            result = EvalResult(eval_name="VerdictEval", score=score, passed=verdict)
+            return replace(result) if copy_result else result
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "VerdictEval", VerdictEval)
+    config = AutoEvalConfig(
+        name="framework", execution_mode="blocking", global_pass_rate=1.0,
+        evaluations=[EvalConfig(name="VerdictEval", threshold=0.8)],
+    )
+    result = AutoEvalPipeline.from_config(config).evaluate({})
+
+    assert result.eval_result.batch.success_rate == 1.0
+    assert result.passed is expected_pass
+    assert result.summary["eval_success_rate"] == float(expected_pass)
+    assert result.summary["eval_results"]["VerdictEval"]["passed"] is expected_pass
+    assert f"Framework Evaluation Result: {float(expected_pass):.0%} passed" in result.explain()
+
+
+@pytest.mark.parametrize(
+    "score, verdict, threshold, expected_pass",
+    [
+        (0.4, False, 0.3, False),  # Explicit False fails, though the score meets the threshold.
+        (0.6, True, 0.7, True),  # Explicit True passes, though the score is below the threshold.
+    ],
+)
+def test_autoeval_framework_explicit_verdict_overrides_the_threshold(
+    monkeypatch, score, verdict, threshold, expected_pass
+):
+    from fi.evals.autoeval.config import AutoEvalConfig, EvalConfig
+    from fi.evals.autoeval.pipeline import AutoEvalPipeline, _EVAL_CLASS_REGISTRY
+    from fi.evals.core.result import EvalResult
+
+    class VerdictEval:
+        def evaluate(self, inputs):
+            return EvalResult(eval_name="VerdictEval", score=score, passed=verdict)
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "VerdictEval", VerdictEval)
+    config = AutoEvalConfig(
+        name="framework", execution_mode="blocking", global_pass_rate=1.0,
+        evaluations=[EvalConfig(name="VerdictEval", threshold=threshold)],
+    )
+    result = AutoEvalPipeline.from_config(config).evaluate({})
+
+    assert result.eval_result.batch.success_rate == 1.0
+    assert result.passed is expected_pass
+    assert result.summary["eval_success_rate"] == float(expected_pass)
+    assert result.summary["eval_results"]["VerdictEval"]["passed"] is expected_pass
+
+
+def test_eval_result_verdict_assigned_after_construction_is_explicit():
+    from fi.evals.core.result import EvalResult
+
+    derived = EvalResult(eval_name="x", score=0.9)
+    assert derived.passed is True and derived.explicit_passed is None
+
+    derived.passed = False
+    assert derived.explicit_passed is False
+
+    supplied = EvalResult(eval_name="x", score=0.2, passed=True)
+    assert supplied.explicit_passed is True
+
+
+def test_replace_uses_new_score_unless_passed_is_supplied():
+    from dataclasses import replace
+
+    from fi.evals.core.result import EvalResult
+
+    derived = EvalResult("x", score=0.75)
+    rescored = replace(derived, score=0.25)
+    assert rescored.passed is False
+    assert rescored.explicit_passed is None
+
+    explicit = replace(derived, passed=True)  # Same boolean as the default, but now explicit.
+    assert replace(explicit, score=0.25).explicit_passed is True
+    cleared = replace(explicit, score=0.25, passed=None)
+    assert cleared.passed is False
+    assert cleared.explicit_passed is None
+
+
+@pytest.mark.parametrize("threshold", [0.0, 0.5, 0.9, 1.0])
+def test_autoeval_framework_copy_with_explicit_false_fails_at_any_threshold(monkeypatch, threshold):
+    from dataclasses import replace
+
+    from fi.evals.autoeval.config import AutoEvalConfig, EvalConfig
+    from fi.evals.autoeval.pipeline import AutoEvalPipeline, _EVAL_CLASS_REGISTRY
+    from fi.evals.core.result import EvalResult
+
+    class OverridingEval:
+        def evaluate(self, inputs):
+            # A derived pass (0.9 >= 0.5), copied with an explicit failed verdict.
+            return replace(EvalResult(eval_name="OverridingEval", score=0.9), passed=False)
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "OverridingEval", OverridingEval)
+    config = AutoEvalConfig(
+        name="framework", execution_mode="blocking", global_pass_rate=1.0,
+        evaluations=[EvalConfig(name="OverridingEval", threshold=threshold)],
+    )
+    result = AutoEvalPipeline.from_config(config).evaluate({})
+
+    copied = result.eval_result.batch.results[0].value
+    assert (copied.score, copied.passed, copied.explicit_passed) == (0.9, False, False)
+    assert result.passed is False
+    assert result.summary["eval_success_rate"] == 0.0
+    assert result.summary["eval_results"]["OverridingEval"]["passed"] is False
+
+
+@pytest.mark.parametrize(
+    "value, expected_pass",
+    [(True, True), (False, False), (0.9, True), (0.75, False), (1, True), (0, False)],
+)
+def test_autoeval_framework_bare_verdict_or_score(monkeypatch, value, expected_pass):
+    from fi.evals.autoeval.config import AutoEvalConfig, EvalConfig
+    from fi.evals.autoeval.pipeline import AutoEvalPipeline, _EVAL_CLASS_REGISTRY
+
+    class BareEval:
+        def evaluate(self, inputs):
+            return value
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "BareEval", BareEval)
+    config = AutoEvalConfig(
+        name="framework", execution_mode="blocking", global_pass_rate=1.0,
+        evaluations=[EvalConfig(name="BareEval", threshold=0.8)],
+    )
+    result = AutoEvalPipeline.from_config(config).evaluate({})
+
+    assert result.eval_result.batch.success_rate == 1.0
+    assert result.passed is expected_pass
+    assert result.summary["eval_success_rate"] == float(expected_pass)
+    assert result.summary["eval_results"]["BareEval"]["passed"] is expected_pass
+
+
+def test_autoeval_framework_threshold_change_applies_on_reuse(monkeypatch):
+    from fi.evals.autoeval.config import AutoEvalConfig, EvalConfig
+    from fi.evals.autoeval.pipeline import AutoEvalPipeline, _EVAL_CLASS_REGISTRY
+    from fi.evals.core.result import EvalResult
+
+    class ScoreEval:
+        def evaluate(self, inputs):
+            return EvalResult(eval_name="ScoreEval", score=0.75)
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "ScoreEval", ScoreEval)
+    config = AutoEvalConfig(
+        name="framework", execution_mode="blocking", global_pass_rate=1.0,
+        evaluations=[EvalConfig(name="ScoreEval", threshold=0.7)],
+    )
+    pipeline = AutoEvalPipeline.from_config(config)
+    assert pipeline.evaluate({}).passed is True
+
+    pipeline.config.get_eval("ScoreEval").threshold = 0.8
+    assert pipeline.evaluate({}).passed is False
+
+
+@pytest.mark.parametrize("change", ["replace_item", "reassign_config", "shared_config"])
+def test_autoeval_framework_replaced_config_threshold_applies_without_rebuild(monkeypatch, change):
+    # A config with the same name and params but a stricter threshold reuses the
+    # built evaluator, and must still apply its own threshold.
+    from fi.evals.autoeval.config import AutoEvalConfig, EvalConfig
+    from fi.evals.autoeval.pipeline import AutoEvalPipeline, _EVAL_CLASS_REGISTRY
+    from fi.evals.core.result import EvalResult
+
+    class ScoreEval:
+        def evaluate(self, inputs):
+            return EvalResult(eval_name="ScoreEval", score=0.75)
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "ScoreEval", ScoreEval)
+
+    def make_config(threshold):
+        return AutoEvalConfig(
+            name="framework", execution_mode="blocking", global_pass_rate=1.0,
+            evaluations=[EvalConfig(name="ScoreEval", threshold=threshold)],
+        )
+
+    config = make_config(0.7)
+    pipeline = AutoEvalPipeline.from_config(config)
+    assert pipeline.evaluate({}).passed is True
+
+    if change == "replace_item":
+        config.evaluations[0] = EvalConfig(name="ScoreEval", threshold=0.8)
+    elif change == "reassign_config":
+        pipeline.config = make_config(0.8)
+    else:
+        other = AutoEvalPipeline.from_config(config)
+        other.remove("ScoreEval")
+        other.add(EvalConfig(name="ScoreEval", threshold=0.8))
+
+    assert pipeline.evaluate({}).passed is False
+
+
+def test_autoeval_all_raised_framework_batch_fails_at_zero_pass_rate(monkeypatch):
+    from fi.evals.autoeval.config import AutoEvalConfig, EvalConfig
+    from fi.evals.autoeval.pipeline import AutoEvalPipeline, _EVAL_CLASS_REGISTRY
+
+    class RaisingEval:
+        def evaluate(self, inputs):
+            raise RuntimeError("unavailable")
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "RaisingEval", RaisingEval)
+    config = AutoEvalConfig(
+        name="framework", execution_mode="blocking", global_pass_rate=0.0,
+        evaluations=[EvalConfig(name="RaisingEval"), EvalConfig(name="RaisingEval")],
+    )
+    result = AutoEvalPipeline.from_config(config).evaluate({})
+
+    assert result.eval_result.batch.failure_count == 2
+    assert result.passed is False
+    assert result.summary["eval_success_rate"] == 0.0
+
+
+@pytest.mark.parametrize("include_passing_metric", [False, True])
+def test_autoeval_raised_metric_does_not_return_a_partial_pass(include_passing_metric):
+    from fi.evals.autoeval.config import EvalConfig
+
+    evaluations = [EvalConfig(name="equals")] if include_passing_metric else []
+    evaluations.append(EvalConfig(name="contains", augment=True))  # requires a model
+    inputs = {"response": "match", "expected_response": "match", "keyword": "match"}
+    with pytest.raises(ValueError, match="'contains' could not run") as exc:
+        _metric_pipeline(evaluations, 1.0).evaluate(inputs)
+    assert "augment=True requires a model" in str(exc.value.__cause__)
+
+
+def test_autoeval_measured_zero_still_meets_a_zero_pass_rate():
+    from fi.evals.autoeval.config import EvalConfig
+
+    result = _metric_pipeline([EvalConfig(name="equals")], 0.0).evaluate(
+        {"response": "different", "expected_response": "match"}
+    )
+    assert result.metric_results[0].score == 0.0
+    assert result.passed
+
+
+@pytest.mark.parametrize("rate", [-0.1, 1.1, float("inf"), float("nan")])
+def test_autoeval_rejects_invalid_global_pass_rates(rate):
+    with pytest.raises(ValueError, match="global_pass_rate"):
+        _metric_pipeline([], rate).evaluate({})
+
+
 # AutoEvalPipeline must not drop a configured scanner it cannot build: a
 # scanner that fails to instantiate fails the pipeline build instead of being
 # skipped, so content never passes unscanned. Only the build step runs.
 
-def _autoeval_pipeline(aggregation) -> "AutoEvalPipeline":
+def _autoeval_pipeline(
+    aggregation=None, *, threshold=0.7, scanner_name="EvalDelegateScanner", **params
+) -> "AutoEvalPipeline":
     from fi.evals.autoeval import AutoEvalPipeline
-    from fi.evals.autoeval.config import AutoEvalConfig, ScannerConfig
+    from fi.evals.autoeval.config import AutoEvalConfig
 
-    config = AutoEvalConfig(
-        name="scanner_build",
-        scanners=[
-            ScannerConfig(
-                name="EvalDelegateScanner",
-                action="block",
-                params={"aggregation": aggregation},
-            )
-        ],
-    )
+    if aggregation is not None:
+        params = {"aggregation": aggregation, **params}
+    config = AutoEvalConfig.from_dict({
+        "name": "scanner_build",
+        "scanners": [{
+            "name": scanner_name,
+            "threshold": threshold,
+            "action": "block",
+            "params": params,
+        }],
+    })
     return AutoEvalPipeline.from_config(config)
 
 
 @pytest.mark.parametrize("aggregation", ["majority", AggregationStrategy.MAJORITY])
 def test_unbuildable_scanner_fails_pipeline_build(aggregation):
-    pipeline = _autoeval_pipeline(aggregation)
+    pipeline = _autoeval_pipeline(aggregation=aggregation)
 
     with pytest.raises(ValueError, match="could not be built") as excinfo:
         pipeline._build_scanner_pipeline()
@@ -740,8 +1155,161 @@ def test_unbuildable_scanner_fails_pipeline_build(aggregation):
     assert pipeline._scanner_pipeline is None
 
 
+def test_unknown_category_from_dict_fails_pipeline_construction(server):
+    from fi.evals.autoeval import AutoEvalPipeline
+    from fi.evals.autoeval.config import AutoEvalConfig
+
+    unknown = "unknown\ncategory"
+    config = AutoEvalConfig.from_dict({"scanners": [{
+        "name": "EvalDelegateScanner",
+        "params": {"categories": ["pii", unknown], "fail_open": True},
+    }]})
+    with pytest.raises(ValueError, match="EvalCategory") as excinfo:
+        AutoEvalPipeline.from_config(config)
+
+    assert repr(unknown) in str(excinfo.value)
+    config.scanners[0].enabled = False
+    AutoEvalPipeline.from_config(config)  # A disabled delegate is not built or validated.
+    assert not server["posts"]
+
+
+def test_add_and_enable_reject_unknown_category_before_mutating():
+    from fi.evals.autoeval.config import ScannerConfig
+
+    pipeline = _autoeval_pipeline(categories=["pii"])
+    scanner = ScannerConfig.from_dict({
+        "name": "EvalDelegateScanner", "params": {"categories": ["unknown"]},
+    })
+    original = pipeline.config.scanners.copy()
+    with pytest.raises(ValueError, match="EvalCategory"):
+        pipeline.add(scanner)
+    assert pipeline.config.scanners == original
+
+    pipeline.disable(scanner.name)
+    scanner.enabled = False
+    pipeline.add(scanner)
+    with pytest.raises(ValueError, match="EvalCategory"):
+        pipeline.enable(scanner.name)
+    assert not any(s.enabled for s in pipeline.config.scanners)
+
+
+def test_inherited_delegate_rejects_unknown_category_at_pipeline_construction(monkeypatch):
+    from fi.evals.autoeval.config import AutoEvalConfig
+    from fi.evals.autoeval.pipeline import AutoEvalPipeline, _SCANNER_CLASS_REGISTRY
+
+    class InheritedDelegate(EvalDelegateScanner):
+        pass
+
+    monkeypatch.setitem(_SCANNER_CLASS_REGISTRY, "InheritedDelegate", InheritedDelegate)
+    config = AutoEvalConfig.from_dict({"scanners": [{
+        "name": "InheritedDelegate", "params": {"categories": ["unknown"]},
+    }]})
+    with pytest.raises(ValueError, match="EvalCategory"):
+        AutoEvalPipeline.from_config(config)
+
+
+@pytest.mark.parametrize("category", ["pii", "unknown"])
+def test_misplaced_categories_are_rejected_on_import(category):
+    from fi.evals.autoeval.config import AutoEvalConfig
+
+    with pytest.raises(ValueError, match=r"params\.categories"):
+        AutoEvalConfig.from_dict({"scanners": [{
+            "name": "EvalDelegateScanner", "categories": [category],
+        }]})
+
+
+@pytest.mark.parametrize("key, error", [("pii ", "EvalCategory"), ("toxicity", "unselected")])
+def test_threshold_must_name_a_selected_category(key, error):
+    params = {"categories": ["pii"], "thresholds": {key: 0.05}}
+    with pytest.raises(ValueError, match=error):
+        _autoeval_pipeline(**params)
+    with pytest.raises(ValueError, match=error):
+        EvalDelegateScanner(**params)
+
+
+def test_known_category_from_dict_scans_with_its_threshold(server):
+    pipeline = _autoeval_pipeline(categories=["pii"], thresholds={"pii": 0.05}, prefer_local=False)
+    assert pipeline._scanner_pipeline is None
+    assert not server["posts"]
+    pipeline._build_scanner_pipeline()
+
+    result = pipeline._scanner_instances[0].scan(CONTENT)
+
+    assert [post["body"]["eval_name"] for post in server["posts"]] == ["pii"]
+    assert not result.passed
+    assert result.metadata["categories_failed"] == ["pii"]
+    assert _cat(result, "pii") == {"passed": False, "score": 0.1, "source": "cloud"}
+
+
+@pytest.mark.parametrize("categories", [[], "pii", ["pii", "pii"]])
+def test_invalid_category_lists_fail_at_construction(categories):
+    with pytest.raises(ValueError, match="categories"):
+        EvalDelegateScanner(categories=categories)
+
+
+def test_invalid_delegate_threshold_fails_pipeline_build():
+    # The threshold is validated when the pipeline is created, before any build.
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        _autoeval_pipeline("any", thresholds={"toxicity": 2})
+
+
+def test_delegate_rejects_an_unknown_threshold_category():
+    thresholds = {"toxicty": 0.2}
+    with pytest.raises(ValueError):
+        _scanner(thresholds=thresholds)
+    with pytest.raises(ValueError):
+        EvalDelegateConfig(thresholds=thresholds)
+    # Rejected when the pipeline is created, before any build.
+    with pytest.raises(ValueError, match="not a valid EvalCategory"):
+        _autoeval_pipeline("any", thresholds=thresholds)
+
+
+def test_risk_threshold_does_not_loosen_a_toxicity_factory(server):
+    # A higher-risk scanner threshold must not raise the toxicity cutoff: a high
+    # toxicity score means more harm, so the factory keeps its own cutoff.
+    server["output"] = 0.75
+    pipeline = _autoeval_pipeline("any", scanner_name="ToxicityScanner", threshold=0.9, prefer_local=False)
+    result = pipeline.evaluate({"response": CONTENT})
+    assert result.blocked_by_scanner
+    assert [post["body"]["eval_name"] for post in server["posts"]] == ["toxicity"]
+
+
+def test_autoeval_rejects_list_input_before_scanning(server):
+    with pytest.raises(TypeError, match="one input dictionary"):
+        _autoeval_pipeline("any").evaluate([{"response": CONTENT}])
+    assert server["posts"] == []
+
+
+@pytest.mark.parametrize("inputs,target", [({"response": CONTENT}, []), ({}, None), ({"response": [CONTENT]}, None)])
+def test_autoeval_requires_a_text_when_scanners_are_enabled(server, inputs, target):
+    with pytest.raises(TypeError, match="single string"):
+        _autoeval_pipeline("any").evaluate(inputs, scan_content=target)
+    assert server["posts"] == []
+
+
+@pytest.mark.parametrize("target,expected", [("", ""), (None, CONTENT)])
+def test_autoeval_uses_response_only_when_no_scan_target_is_supplied(server, target, expected):
+    result = _autoeval_pipeline("any", prefer_local=False).evaluate({"response": CONTENT}, scan_content=target)
+    assert result.passed
+    assert [post["body"]["inputs"] for post in server["posts"]] == [{"output": expected}]
+
+
+def test_required_scanner_from_description_cannot_disappear(monkeypatch):
+    from fi.evals.autoeval import AutoEvalPipeline
+    from fi.evals.autoeval.analyzer import AppAnalyzer
+    from fi.evals.autoeval.types import AppAnalysis
+
+    analysis = AppAnalysis.from_dict({"requirements": [
+        {"importance": "required", "suggested_scanners": ["MissingScanner"]},
+    ]})
+    monkeypatch.setattr(AppAnalyzer, "analyze", lambda self, description: analysis)
+    pipeline = AutoEvalPipeline.from_description("application with a required scanner")
+    with pytest.raises(ValueError, match="unknown scanner 'MissingScanner'"):
+        pipeline.evaluate({"response": CONTENT})
+
+
 def test_padded_mixed_case_aggregation_builds():
-    pipeline = _autoeval_pipeline(" ANY ")
+    pipeline = _autoeval_pipeline(aggregation=" ANY ")
 
     pipeline._build_scanner_pipeline()
 
@@ -777,29 +1345,149 @@ def test_unknown_scanner_name_fails_pipeline_build(name):
 def test_a_refused_row_after_a_completed_row_still_blocks(server, status):
     # A batch denial lists the items that already ran first. A refused row decides
     # even when it is not the first result, whatever fail_open and the action say.
-    completed = {
-        "name": "toxicity",
-        "reason": "finished",
-        "runtime": 10,
-        "output": "Passed",
-        "output_type": "Pass/Fail",
-        "eval_id": "eval-0",
-    }
-    server["status"], server["body"] = status, {
-        "status": False,
-        "code": "rate_limited" if status == 429 else "BUDGET_PAUSED",
-        "message": "quota hit",
-        "completed_results": [completed],
-        "failed_index": 1,
-    }
+    passed = SimpleNamespace(output="Passed", reason="finished", status_code=None)
+    refused = SimpleNamespace(output=None, reason="quota hit", status_code=status)
     scanner = _scanner(fail_open=True, action=ScannerAction.FLAG)
+    scanner._cloud_evaluator = SimpleNamespace(
+        evaluate=lambda *args, **kwargs: SimpleNamespace(eval_results=[passed, refused])
+    )
 
     result = scanner.scan(CONTENT)
 
-    assert len(server["posts"]) == 1
+    assert server["posts"] == []
     assert not result.passed
     assert result.action == ScannerAction.BLOCK
     assert _cat(result, "toxicity") == REFUSED
+
+
+@pytest.mark.parametrize(
+    ("name", "params", "message"),
+    [
+        ("Missing\nEval", {}, "unknown evaluation 'Missing\\nEval'"),
+        ("BadParams", {"unexpected": True}, "Evaluation 'BadParams' could not be built: TypeError"),
+        ("NotAnEval", {}, "Evaluation 'NotAnEval' could not be built: TypeError"),
+    ],
+)
+def test_enabled_evaluation_must_build_before_any_evaluation_runs(monkeypatch, name, params, message):
+    from fi.evals.autoeval import AutoEvalConfig, AutoEvalPipeline, EvalConfig
+    from fi.evals.autoeval.pipeline import _EVAL_CLASS_REGISTRY
+
+    calls = []
+
+    class WorkingEval:
+        def evaluate(self, inputs):
+            calls.append(inputs)
+            return SimpleNamespace(score=1.0, passed=True)
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "WorkingEval", WorkingEval)
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "BadParams", WorkingEval)
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "NotAnEval", object)
+    pipeline = AutoEvalPipeline.from_config(
+        AutoEvalConfig(
+            name="build",
+            execution_mode="blocking",
+            evaluations=[EvalConfig("WorkingEval"), EvalConfig(name, params=params)],
+        )
+    )
+
+    with pytest.raises(ValueError) as excinfo:
+        pipeline.evaluate({})
+    assert str(excinfo.value) == message
+    assert not calls
+
+    pipeline.disable(name)
+    assert pipeline.evaluate({}).passed
+    assert calls == [{}]
+
+
+def test_cached_evaluator_rechecks_shared_config(monkeypatch):
+    from fi.evals.autoeval import AutoEvalConfig, AutoEvalPipeline, EvalConfig
+    from fi.evals.autoeval.pipeline import _EVAL_CLASS_REGISTRY
+
+    calls = []
+
+    class WorkingEval:
+        def evaluate(self, inputs):
+            calls.append(inputs)
+            return SimpleNamespace(score=1.0, passed=True)
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "WorkingEval", WorkingEval)
+    config = AutoEvalConfig(
+        name="shared", execution_mode="blocking", evaluations=[EvalConfig("WorkingEval")]
+    )
+    first = AutoEvalPipeline.from_config(config)
+    second = AutoEvalPipeline.from_config(config)
+    assert first.evaluate({}).passed
+
+    # Added through the other pipeline: the first one's cached evaluator must not skip it.
+    second.add(EvalConfig("MissingEval"))
+    with pytest.raises(ValueError, match="unknown evaluation 'MissingEval'"):
+        first.evaluate({})
+    assert calls == [{}]
+
+
+def test_unchanged_config_reuses_evaluator_with_an_uncopyable_param(monkeypatch):
+    from fi.evals.autoeval import AutoEvalConfig, AutoEvalPipeline, EvalConfig
+    from fi.evals.autoeval.pipeline import _EVAL_CLASS_REGISTRY
+
+    builds = []
+
+    class LockedEval:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def evaluate(self, inputs):
+            return SimpleNamespace(score=1.0, passed=True)
+
+    class CountedEval:
+        def __init__(self):
+            builds.append(self)
+
+        def evaluate(self, inputs):
+            return SimpleNamespace(score=1.0, passed=True)
+
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "LockedEval", LockedEval)
+    monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "CountedEval", CountedEval)
+    pipeline = AutoEvalPipeline.from_config(
+        AutoEvalConfig(
+            name="reuse",
+            execution_mode="blocking",
+            evaluations=[
+                EvalConfig("LockedEval", params={"lock": threading.Lock()}),
+                EvalConfig("CountedEval"),
+            ],
+        )
+    )
+
+    assert pipeline.evaluate({}).passed
+    assert pipeline.evaluate({}).passed
+    assert len(builds) == 1
+
+
+@pytest.mark.parametrize("raises", [True, False], ids=["loader_raises", "no_metric"])
+def test_a_local_metric_that_cannot_be_loaded_is_not_skipped(monkeypatch, raises):
+    from fi.evals.autoeval import AutoEvalConfig, AutoEvalPipeline, EvalConfig
+    from fi.evals.local import registry
+
+    def unavailable():
+        if raises:
+            raise ImportError("missing optional dependency")
+        return None
+
+    metrics = registry.LocalMetricRegistry()
+    metrics.register_lazy("lazy_metric", unavailable)
+    monkeypatch.setattr(registry, "_registry", metrics)
+    pipeline = AutoEvalPipeline.from_config(
+        AutoEvalConfig(name="lazy", evaluations=[EvalConfig("lazy_metric")], global_pass_rate=0.0)
+    )
+
+    if raises:
+        with pytest.raises(ValueError, match="Core metric 'lazy_metric' could not run: ImportError"):
+            pipeline.evaluate({})
+    else:
+        result = pipeline.evaluate({})
+        assert not result.passed
+        assert result.metric_results[0].status == "failed"
 
 
 def test_every_advertised_scanner_name_builds_a_scanner():
@@ -877,19 +1565,31 @@ def test_add_refuses_what_it_cannot_use(item):
 @pytest.mark.parametrize("bad", [{"name": None}, {"runtime": None}], ids=["null_name", "null_runtime"])
 def test_a_malformed_completed_row_does_not_turn_a_refusal_into_an_error(server, bad):
     # A completed row that does not parse must not make the refused batch an error,
-    # which fail_open would pass.
-    completed = {"name": "toxicity", "reason": "finished", "runtime": 10, "output": "Passed", **bad}
+    # which fail_open would pass. The batch has three inputs, so the malformed row
+    # sits inside the trusted prefix and reaches the parser.
+    from fi.evals.evaluator import Evaluator
+
+    valid = {"name": "toxicity", "reason": "finished", "runtime": 10, "output": "Passed"}
     server["status"], server["body"] = 429, {
         "status": False,
         "code": "rate_limited",
         "message": "quota hit",
-        "completed_results": [completed],
-        "failed_index": 1,
+        "completed_results": [{**valid, **bad}, valid],
+        "failed_index": 2,
     }
-    scanner = _scanner(fail_open=True, action=ScannerAction.FLAG)
+    evaluator = Evaluator(fi_api_key="k", fi_secret_key="s", fi_base_url=server["url"])
 
-    result = scanner.scan(CONTENT)
+    result = evaluator.evaluate(
+        eval_templates="toxicity",
+        inputs={"output": [CONTENT, CONTENT, CONTENT]},
+        skip_input_mapping=True,
+    )
 
-    assert not result.passed
-    assert result.action == ScannerAction.BLOCK
-    assert _cat(result, "toxicity") == REFUSED
+    assert len(server["posts"]) == 1
+    malformed, completed, unrun = result.eval_results
+    assert completed.output == "Passed"
+    for refused in (malformed, unrun):
+        assert refused.output is None
+        assert refused.status_code == 429
+        assert "quota hit" in refused.reason
+        assert EvalDelegateScanner._is_refusal(refused)

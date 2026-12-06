@@ -9,23 +9,65 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional
 
 
-@dataclass
+_UNSET: Any = object()
+
+
+@dataclass(init=False)
 class EvalResult:
     """The unified result type returned by evaluate() and all engines."""
 
+    # Positional matches follow the public constructor, not the internal verdict fields.
+    __match_args__ = ("eval_name", "score", "passed", "reason", "latency_ms", "status", "error", "metadata")
+
     eval_name: str
     score: Optional[float] = None
-    passed: Optional[bool] = None
+    _passed: Optional[bool] = field(init=False)
     reason: str = ""
     latency_ms: float = 0.0
     status: str = "completed"
     error: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    # replace() forwards init fields: copy the input verdict, not the derived cutoff.
+    _explicit_passed: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)
 
-    def __post_init__(self):
-        # Auto-derive passed from score if not explicitly set
-        if self.passed is None and self.score is not None:
-            self.passed = self.score >= 0.5
+    def __init__(
+        self,
+        eval_name: str,
+        score: Optional[float] = None,
+        passed: Optional[bool] = _UNSET,
+        reason: str = "",
+        latency_ms: float = 0.0,
+        status: str = "completed",
+        error: Optional[str] = None,
+        metadata: Dict[str, Any] = _UNSET,
+        *,
+        _explicit_passed: Optional[bool] = None,
+    ) -> None:
+        self.eval_name = eval_name
+        self.score = score
+        self.reason = reason
+        self.latency_ms = latency_ms
+        self.status = status
+        self.error = error
+        self.metadata = {} if metadata is _UNSET else metadata
+        # An explicit replace(..., passed=...) wins over the forwarded input,
+        # including passed=None to go back to deriving the verdict from the score.
+        self.passed = _explicit_passed if passed is _UNSET else passed
+        if self.passed is None and score is not None:
+            self._passed = score >= 0.5
+
+    @property
+    def passed(self) -> Optional[bool]:
+        return self._passed
+
+    @passed.setter
+    def passed(self, value: Optional[bool]) -> None:
+        self._explicit_passed = self._passed = value
+
+    @property
+    def explicit_passed(self) -> Optional[bool]:
+        """Verdict supplied by the evaluator, before the default score cutoff."""
+        return self._explicit_passed
 
 
 @dataclass
