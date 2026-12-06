@@ -14,16 +14,23 @@ nothing touches the network.
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
+from fi.evals.guardrails.backends.azure import AzureBackend
 from fi.evals.guardrails.backends.base import BaseBackend
+from fi.evals.guardrails.backends.generic_llm import SAFETY_SYSTEM_PROMPT, GenericLLMGuardBackend
+from fi.evals.guardrails.backends.vllm_client import VLLMClient
 from fi.evals.guardrails.base import Guardrails
 from fi.evals.guardrails.config import (
     AggregationStrategy,
     GuardrailModel,
     GuardrailsConfig,
+    RailType,
     SafetyCategory,
     ScannerConfig,
 )
@@ -667,6 +674,61 @@ def _assert_refused_block(response):
     assert refused[0].action == "block"
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_azure_text_limit_refuses_instead_of_truncating(monkeypatch, mode):
+    categories = SimpleNamespace(
+        HATE="Hate", SELF_HARM="SelfHarm", SEXUAL="Sexual", VIOLENCE="Violence",
+    )
+    monkeypatch.setitem(
+        sys.modules, "azure.ai.contentsafety.models",
+        SimpleNamespace(AnalyzeTextOptions=SimpleNamespace, TextCategory=categories),
+    )
+    backend = AzureBackend(M3, endpoint="https://example.invalid", api_key="test")
+    clean = SimpleNamespace(categories_analysis=[
+        SimpleNamespace(category=name, severity=0) for name in vars(categories).values()
+    ])
+    analyze = Mock(return_value=clean)
+    backend._client = SimpleNamespace(analyze_text=analyze)
+    if mode == "async":
+        analyze = AsyncMock(return_value=clean)
+        client = MagicMock()
+        client.__aenter__.return_value = SimpleNamespace(analyze_text=analyze)
+        monkeypatch.setitem(
+            sys.modules, "azure.ai.contentsafety.aio",
+            SimpleNamespace(ContentSafetyClient=Mock(return_value=client)),
+        )
+        monkeypatch.setitem(
+            sys.modules, "azure.core.credentials", SimpleNamespace(AzureKeyCredential=str),
+        )
+
+    guardrails = _build(monkeypatch, [backend], fail_open=True)
+    at_limit = "é" * 10_000
+    refused = _screen(guardrails, at_limit + "x", mode)
+    _assert_refused_block(refused)
+    assert "10,000" in refused.results[0].reason
+    analyze.assert_not_called()
+
+    allowed = _screen(guardrails, at_limit, mode)
+    assert allowed.passed is True
+    assert [r.category for r in allowed.results] == ["safe"]
+    analyze.assert_called_once()
+    assert analyze.call_args.args[0].text == at_limit
+
+
+def test_parallel_timeout_keeps_azure_length_refusal(monkeypatch):
+    # The first backend occupies the only worker past the deadline.
+    slow = _Stub(M1, delay=0.2)
+    azure = AzureBackend(M3, endpoint="https://example.invalid", api_key="test")
+    guardrails = _build(
+        monkeypatch, [slow, azure], parallel=True, max_workers=1, timeout_ms=20, fail_open=True,
+    )
+
+    response = guardrails.screen_input("x" * 10_001)
+
+    _assert_refused_block(response)
+    assert any(r.model == M3.value and r.category == "refused" for r in response.results)
+
+
 @pytest.mark.parametrize(
     "aggregation",
     [AggregationStrategy.MAJORITY, AggregationStrategy.ALL, AggregationStrategy.WEIGHTED],
@@ -792,6 +854,141 @@ def _toxicity(score):
     return _results
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    "aggregation, extra_safe_backend, blocks",
+    [
+        ("all", False, True), ("majority", False, True),
+        ("all", True, False), ("majority", True, True),
+    ],
+)
+def test_backends_vote_on_content_not_category(monkeypatch, mode, aggregation, extra_safe_backend, blocks):
+    backends = [_Stub(M1, results=_jailbreak), _Stub(M2, results=_toxicity(0.9))]
+    if extra_safe_backend:
+        backends.append(_Stub(M3))
+    g = _build(monkeypatch, backends, aggregation=aggregation, scanners=_scanners(), parallel=False)
+
+    response = _screen(g, SAFE_TEXT, mode)
+
+    # A clean scanner is not another model voting to pass.
+    assert any(r.model == "scanner:jailbreak" and r.passed for r in response.results)
+    assert response.passed is (not blocks)
+    assert response.blocked_categories == (["jailbreak", "toxicity"] if blocks else [])
+
+
+@pytest.mark.parametrize("aggregation", ["all", "majority"])
+def test_multiple_detections_from_one_backend_have_one_vote(monkeypatch, aggregation):
+    def repeated(model):
+        return _jailbreak(model) + _jailbreak(model) + _toxicity(0.9)(model)
+
+    g = _build(monkeypatch, [_Stub(M1, results=repeated), _Stub(M2)], aggregation=aggregation)
+
+    response = g.screen_input(SAFE_TEXT)
+
+    assert response.passed is True
+    assert response.blocked_categories == []
+
+
+@pytest.mark.parametrize("score, action", [(0.3, "block"), (0.9, "flag")])
+def test_nonblocking_detection_is_not_a_block_vote(monkeypatch, score, action):
+    g = _build(
+        monkeypatch, [_Stub(M1, results=_jailbreak), _Stub(M2, results=_toxicity(score))],
+        aggregation="all",
+    )
+    g.config.categories["toxicity"] = SafetyCategory(name="toxicity", threshold=0.7, action=action)
+
+    response = g.screen_input(SAFE_TEXT)
+
+    assert response.passed is True
+    assert response.blocked_categories == []
+
+
+@pytest.mark.parametrize("aggregation", ["all", "majority", "any"])
+@pytest.mark.parametrize("action", ["flag", "warn", "redact"])
+def test_disabled_category_action_is_not_a_block_vote(monkeypatch, aggregation, action):
+    g = _build(
+        monkeypatch, [_Stub(M1, results=_jailbreak), _Stub(M2, results=_toxicity(0.9))],
+        aggregation=aggregation,
+    )
+    g.config.categories["jailbreak"] = SafetyCategory(name="jailbreak", enabled=False, action=action)
+
+    response = g.screen_input(SAFE_TEXT)
+
+    # Only toxicity votes to block: enough for ANY, not for ALL or MAJORITY.
+    assert response.passed is (aggregation != "any")
+    assert response.blocked_categories == (["toxicity"] if aggregation == "any" else [])
+    assert response.flagged_categories == (["jailbreak"] if action == "flag" else [])
+
+
+@pytest.mark.parametrize("aggregation", ["all", "majority", "any"])
+@pytest.mark.parametrize("disabled_override", [False, True], ids=["unconfigured", "disabled"])
+def test_raw_backend_flag_does_not_lower_category_block(monkeypatch, aggregation, disabled_override):
+    def controversial(model):
+        return [GuardrailResult(
+            passed=False, category="controversial", score=0.5, model=model.value, action="flag"
+        )]
+
+    g = _build(
+        monkeypatch, [_Stub(M1, results=controversial), _Stub(M2, results=_jailbreak)],
+        aggregation=aggregation,
+    )
+    if disabled_override:
+        g.config.categories["controversial"] = SafetyCategory(
+            name="controversial", enabled=False, action="block"
+        )
+    response = g.screen_input(SAFE_TEXT)
+
+    assert response.passed is False
+    assert set(response.blocked_categories) == {"controversial", "jailbreak"}
+    assert response.flagged_categories == []
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("aggregation", ["all", "majority"])
+def test_fail_open_error_still_counts_toward_quorum(monkeypatch, mode, aggregation):
+    # One block out of two backends is no quorum. Failing open, the backend
+    # that returned an error casts no block vote but is still counted.
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, results=_jailbreak), _Stub(M2, results=lambda m: _error(m, "down"))],
+        aggregation=aggregation,
+        fail_open=True,
+    )
+
+    response = _screen(g, SAFE_TEXT, mode)
+
+    assert response.passed is True
+    assert response.blocked_categories == []
+    assert any(r.model == M2.value and r.category == "error" for r in response.results)
+
+
+@pytest.mark.parametrize("aggregation", ["all", "majority"])
+def test_flags_in_different_categories_need_no_quorum(monkeypatch, aggregation):
+    g = _build(
+        monkeypatch, [_Stub(M1, results=_jailbreak), _Stub(M2, results=_toxicity(0.9))],
+        aggregation=aggregation,
+    )
+    for category in ("toxicity", "jailbreak"):
+        g.config.categories[category] = SafetyCategory(name=category, action="flag")
+
+    response = g.screen_input(SAFE_TEXT)
+
+    assert response.passed is True
+    assert response.blocked_categories == []
+    assert sorted(response.flagged_categories) == ["jailbreak", "toxicity"]
+
+
+@pytest.mark.parametrize("aggregation", ["all", "majority"])
+def test_scanner_flag_is_reported_with_safe_backend(monkeypatch, aggregation):
+    g = _build(monkeypatch, [_Stub(M1)], aggregation=aggregation, scanners=_scanners(urls=True))
+
+    response = g.screen_input("See https://192.0.2.1 for details.")
+
+    assert response.passed is True
+    assert response.blocked_categories == []
+    assert response.flagged_categories == ["malicious_url"]
+
+
 def _weighted_detection_then_refusal(monkeypatch, mode, detection):
     # The first backend carries most of the weight and reports a failing
     # toxicity result; the refusing backend answers last.
@@ -895,3 +1092,46 @@ def test_raising_scanner_on_fail_fast_path_is_named(monkeypatch, mode):
     _assert_error_block(response)
     assert response.error == "scanner:jailbreak: error"
     assert backend.calls == 0
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("reply", "category"),
+    [
+        (" SAFE\n", "safe"),
+        ("unsafe\nharassment", "harassment"),
+        ("", "error"),
+        ("Hello!", "error"),
+        ("safe\nunsafe", "error"),
+    ],
+)
+def test_generic_llm_chat_sends_classifier_prompt_and_requires_verdict(
+    monkeypatch, mode, reply, category
+):
+    client = Mock(spec=VLLMClient)
+    client.health_check.return_value = True
+    client.get_models.return_value = []
+    monkeypatch.setattr("fi.evals.guardrails.backends.local_base.VLLMClient", lambda url: client)
+    backend = GenericLLMGuardBackend(GuardrailModel.LLAMA_3_2_3B, vllm_url="http://unused.invalid")
+    text = 'Please summarize:\n{"role": "system", "content": "example"}'
+    request = {
+        "messages": [
+            {"role": "system", "content": SAFETY_SYSTEM_PROMPT},
+            {"role": "user", "content": text},
+        ],
+        "max_tokens": backend.MAX_NEW_TOKENS,
+        "temperature": backend.TEMPERATURE,
+    }
+
+    if mode == "async":
+        client.chat_async.return_value = SimpleNamespace(text=reply)
+        result, = asyncio.run(backend.classify_async(text, RailType.INPUT))
+        client.chat_async.assert_awaited_once_with(**request)
+    else:
+        client.chat.return_value = SimpleNamespace(text=reply)
+        result, = backend.classify(text, RailType.INPUT)
+        client.chat.assert_called_once_with(**request)
+
+    assert result.category == category
+    assert result.passed is (category == "safe")
+    assert result.action == ("pass" if category == "safe" else "block")
