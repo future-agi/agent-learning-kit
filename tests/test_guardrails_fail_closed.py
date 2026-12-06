@@ -1827,6 +1827,16 @@ def test_invalid_regex_pattern_action_raises(monkeypatch, how, bogus):
         _build(monkeypatch, [_Stub(M1)], scanners=_scanner_only(regex_patterns=[pattern]))
 
 
+@pytest.mark.parametrize("with_custom", [False, True], ids=["predefined_only", "with_custom"])
+def test_unknown_predefined_regex_pattern_raises(monkeypatch, with_custom):
+    # An unknown predefined name stops construction, alone or next to a custom pattern.
+    custom = [RegexPatternConfig(name="internal_id", pattern=INTERNAL_ID_PATTERN)] if with_custom else []
+    scanners = _scanner_only(predefined_patterns=["email", "no_such_pattern"], regex_patterns=custom)
+
+    with pytest.raises(ValueError, match="Unknown predefined regex pattern: 'no_such_pattern'"):
+        _build(monkeypatch, [_Stub(M1)], scanners=scanners)
+
+
 @pytest.mark.parametrize(
     "aggregation",
     [AggregationStrategy.ANY, "any", "ANY"],
