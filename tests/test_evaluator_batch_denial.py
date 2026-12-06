@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+from concurrent.futures import TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -204,6 +205,26 @@ def test_partial_batch_denial_keeps_finished_results_and_is_not_resent(status):
     assert "Retry only items at or after failed_index" in refused.reason
 
 
+@pytest.mark.parametrize("malformed", [{"runtime": "not an integer"}, None])
+def test_blocking_batch_denial_keeps_invalid_and_refused_slots(malformed):
+    status, body = _denial(402, completed=2)
+    body["completed_results"][0] = malformed
+    body["completed_results"][1]["output"] = None  # valid completed verdict without a score
+    with _FakeBackend([(status, body)]) as backend:
+        batch = _evaluate(backend, ["a", "b", "c"], is_async=False)
+
+    invalid, completed, refused = batch.eval_results
+    assert [post["is_async"] for post in backend.posts] == [False]
+    for row, marker in [(invalid, "invalid"), (refused, "request_error")]:
+        result = _extract_result(EVAL_NAME, BatchRunResult(eval_results=[row]), 1.0)
+        assert result.status == "failed" and result.score is None
+        assert result.reason == result.error == row.reason == body["message"]
+        assert row.poll_failure == marker and row.status_code == status
+    result = _extract_result(EVAL_NAME, BatchRunResult(eval_results=[completed]), 1.0)
+    assert result.status == "completed" and result.error is None and result.score is None
+    assert completed.poll_failure is None and completed.eval_id == "eval-1"
+
+
 def test_batch_denied_at_first_item_marks_every_item_refused_without_resending():
     with _FakeBackend([_denial(429, completed=0)]) as backend:
         result = _evaluate(backend, ["a", "b", "c"])
@@ -212,6 +233,16 @@ def test_batch_denied_at_first_item_marks_every_item_refused_without_resending()
     assert len(result.eval_results) == 3
     assert all(r.output is None for r in result.eval_results)
     assert all("rate limit" in r.reason for r in result.eval_results)
+
+
+def test_unparseable_blocking_reply_reaches_the_engine():
+    with _FakeBackend([(200, b"{")]) as backend:
+        batch = _evaluate(backend, ["a"])
+
+    result = _extract_result(EVAL_NAME, batch, 1.0)
+    assert result.status == "failed" and result.score is None
+    assert result.error and result.error == result.reason == batch.eval_results[0].reason
+    assert batch.eval_results[0].poll_failure == "invalid"
 
 
 def test_server_error_is_not_resent():
@@ -225,17 +256,21 @@ def test_server_error_is_not_resent():
     assert result.eval_results[0].output is None
 
 
-def test_rate_limit_without_batch_progress_is_a_refusal_sent_once():
-    # A 429 is the server refusing the request: it is final, so it is sent once and
-    # recorded with its status for callers that block on refusals.
-    reply = (429, {"status": False, "code": "rate_limited", "message": "slow down"})
-    with _FakeBackend([reply]) as backend:
-        result = _evaluate(backend, ["a"])
+@pytest.mark.parametrize("status, reason", [
+    (402, "quota exhausted"), (429, "slow down"), (403, "Invalid FI Client Authentication"),
+])
+def test_blocking_refusal_is_sent_once_and_reaches_the_engine(status, reason):
+    with _FakeBackend([(status, {"status": False, "message": reason})]) as backend:
+        batch = _evaluate(backend, ["a"])
 
-    assert len(backend.posts) == 1
-    assert len(result.eval_results) == 1
-    assert result.eval_results[0].output is None
-    assert result.eval_results[0].status_code == 429
+    assert [post["is_async"] for post in backend.posts] == [False]
+    row, = batch.eval_results
+    assert row.output is None and row.status_code == status
+    result = _extract_result(EVAL_NAME, batch, 1.0)
+    assert result.status == "failed" and result.score is None
+    assert result.error == result.reason == row.reason
+    assert reason in result.error
+    assert row.poll_failure == "request_error"
 
 
 @pytest.mark.parametrize("failed_index, refused", [(-1_000_000_000, 2), (1_000_000_000, 1)])
@@ -541,6 +576,7 @@ def test_single_row_with_is_async_omitted_stays_one_blocking_request(inputs):
     assert backend.posts[0]["is_async"] is False
     assert backend.gets == []
     assert [r.output for r in result.eval_results] == ["Passed"]
+    assert result.eval_results[0].poll_failure is None
 
 
 def test_explicit_is_async_true_returns_only_the_acknowledgement():
@@ -584,7 +620,18 @@ def test_single_agent_row_with_cached_metadata_stays_one_blocking_request(monkey
     assert [r.output for r in result.eval_results] == ["Passed"]
 
 
-# Engine result extraction: poll failures versus completed rows without a score.
+def test_unsupported_local_metric_reaches_the_engine():
+    from fi.evals.local import LocalEvaluator, LocalMetricRegistry
+
+    evaluator = LocalEvaluator(registry=LocalMetricRegistry())
+    batch = evaluator.evaluate(EVAL_NAME, [{"text": "a"}]).results
+    result = _extract_result(EVAL_NAME, batch, 1.0)
+    assert result.status == "failed" and result.score is None
+    assert result.error == result.reason == f"Metric '{EVAL_NAME}' cannot run locally"
+    assert batch.eval_results[0].poll_failure == "request_error"
+
+
+# Engine result extraction: failures versus completed rows without a score.
 
 
 @pytest.mark.parametrize("failure, reason", [
@@ -700,6 +747,25 @@ def _config(method: HttpMethod) -> RequestConfig:
         params={"q": "1"},
         json={"eval_name": EVAL_NAME},
     )
+
+
+@pytest.mark.parametrize("timeout_error, reason", [
+    (FutureTimeout(), "Evaluation timed out after 1s"),
+    (requests.ReadTimeout("read timed out"), "read timed out"),
+])
+def test_blocking_timeout_reaches_the_engine(monkeypatch, timeout_error, reason):
+    evaluator = Evaluator(
+        fi_api_key=API_KEY, fi_secret_key="synthetic-secret-key", fi_base_url="http://127.0.0.1:9"
+    )
+    session = _ScriptedSession(timeout_error)
+    monkeypatch.setattr(evaluator, "_session", session)
+    batch = evaluator.evaluate(EVAL_NAME, {"text": "a"}, timeout=1, skip_input_mapping=True)
+
+    assert [send["json"]["is_async"] for send in session.sends] == [False]
+    result = _extract_result(EVAL_NAME, batch, 1.0)
+    assert result.status == "failed" and result.score is None
+    assert result.error == result.reason == reason
+    assert batch.eval_results[0].poll_failure == "unfinished"
 
 
 def test_post_read_timeout_is_sent_once(no_sleep):

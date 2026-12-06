@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
 from typing import Any, Dict, List, Optional, Union
 
 from requests import Response
@@ -12,7 +12,7 @@ from fi.api.auth import APIKeyAuth, ResponseHandler
 from fi.api.types import HttpMethod, RequestConfig
 from fi.evals.execution import Execution, _normalize_status, _STATUS_MAP
 from fi.evals.templates import EvalTemplate
-from fi.evals.types import BatchRunResult, EvalResult
+from fi.evals.types import BatchRunResult, EvalResult, _exception_failure
 from fi.utils.errors import EvaluationBatchDenied, EvaluationRefused, InvalidAuthError
 from fi.utils.routes import Routes
 
@@ -66,12 +66,19 @@ def _optional_str(value: Any) -> Optional[str]:
     return None if value is None else str(value)
 
 
+class _InvalidEvalResponse(ValueError):
+    """A successful HTTP response could not be parsed as evaluation results."""
+
+
 class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
     """Handles responses for evaluation requests"""
 
     @classmethod
     def _parse_success(cls, response: Response) -> BatchRunResult:
-        return cls.convert_to_batch_results(response.json())
+        try:
+            return cls.convert_to_batch_results(response.json())
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise _InvalidEvalResponse(str(exc)) from exc
 
     @classmethod
     def _handle_error(cls, response: Response) -> None:
@@ -172,12 +179,13 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
 
 class _AsyncAckResponseHandler(EvalResponseHandler):
     @classmethod
-    def _parse_success(cls, response: Response) -> BatchRunResult:
+    def convert_to_batch_results(cls, body: Dict[str, Any]) -> BatchRunResult:
         # An acknowledgement has ids, not verdicts. Keep empty slots so a
         # missing id cannot shift the following result onto the wrong input.
-        body = response.json()
-        if not isinstance(body, dict) or body.get("status", True) is not True:
-            raise ValueError("Async evaluation request failed")
+        if not isinstance(body, dict):
+            raise ValueError("Invalid async evaluation acknowledgement")
+        if body.get("status", True) is not True:
+            raise RuntimeError("Async evaluation request failed")
         groups = body.get("result")
         rows: List[Optional[EvalResult]] = []
         for group in groups if isinstance(groups, list) else []:
@@ -445,7 +453,7 @@ class Evaluator(APIKeyAuth):
                         accepted.extend([None] * (row_count - len(accepted)))
                     else:
                         all_results.extend(response.eval_results)
-                except TimeoutError:
+                except (TimeoutError, FutureTimeout):
                     input_case = future_to_input[future]
                     logging.error(f"Evaluation timed out for input: {input_case}")
                     failed_inputs.append(input_case)
@@ -454,29 +462,26 @@ class Evaluator(APIKeyAuth):
                             name=eval_name,
                             output=None,
                             reason=f"Evaluation timed out after {timeout or self._default_timeout}s",
+                            poll_failure="unfinished",
                             runtime=0,
                         )
                     )
                 except EvaluationBatchDenied as denial:
-                    # Keep the items that already ran; mark the rest as refused. A completed
-                    # row that does not parse is refused too, so the refusal never becomes
-                    # an error, and the server's index cannot ask for more rows than the batch.
+                    # Keep one slot per completed item, even if its record does not parse.
+                    # Only items from the (bounded) failed index onward were refused.
                     size = _batch_size(inputs)
                     completed = []
                     for row in denial.completed_results[:size]:
                         try:
-                            completed.extend(
-                                EvalResponseHandler.convert_to_batch_results(
-                                    {"result": [{"evaluations": [row]}]}
-                                ).eval_results
-                            )
+                            parsed, = EvalResponseHandler.convert_to_batch_results(
+                                {"result": [{"evaluations": [row]}]}
+                            ).eval_results
                         except Exception:
-                            completed.append(
-                                EvalResult(
-                                    name=eval_name, output=None, reason=str(denial), runtime=0,
-                                    status_code=denial.status_code,
-                                )
+                            parsed = EvalResult(
+                                name=eval_name, output=None, reason=str(denial), runtime=0,
+                                status_code=denial.status_code, poll_failure="invalid",
                             )
+                        completed.append(parsed)
                     all_results.extend(completed)
                     failed_index = denial.failed_index
                     if failed_index is None:
@@ -491,7 +496,7 @@ class Evaluator(APIKeyAuth):
                     all_results.extend(
                         EvalResult(
                             name=eval_name, output=None, reason=str(denial), runtime=0,
-                            status_code=denial.status_code,
+                            status_code=denial.status_code, poll_failure="request_error",
                         )
                         for _ in range(refused)
                     )
@@ -510,6 +515,9 @@ class Evaluator(APIKeyAuth):
                             reason=str(exc),
                             runtime=0,
                             status_code=status,
+                            poll_failure=(
+                                "invalid" if isinstance(exc, _InvalidEvalResponse) else _exception_failure(exc)
+                            ),
                         )
                     )
 
@@ -860,10 +868,15 @@ class Evaluator(APIKeyAuth):
         error_localizer: Optional[Dict[str, Any]] = None
         if isinstance(raw_result, dict):
             # Completed / failed state — full eval record.
+            error_message = raw_result.get("error_message") or error_message
+            reason = raw_result.get("reason")
+            if status == "failed" and not reason:
+                reason = _optional_str(error_message)
             parsed_result = EvalResult(
                 name=raw_result.get("name", ""),
                 output=raw_result.get("output", raw_result.get("value")),
-                reason=raw_result.get("reason"),
+                reason=reason,
+                poll_failure="failed" if status == "failed" else None,
                 runtime=raw_result.get("runtime", 0),
                 output_type=raw_result.get("output_type"),
                 eval_id=str(raw_result.get("eval_id", execution_id)),
@@ -872,7 +885,6 @@ class Evaluator(APIKeyAuth):
                 error_localizer=raw_result.get("error_localizer"),
             )
             error_localizer = raw_result.get("error_localizer")
-            error_message = raw_result.get("error_message") or error_message
         # else: raw_result is a human-readable string like "Evaluation is
         # being processed." — leave parsed_result as None.
 
