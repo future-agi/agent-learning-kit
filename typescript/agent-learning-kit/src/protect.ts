@@ -63,7 +63,11 @@ function protectionResult(raw: unknown, flash: boolean, passFail: boolean): { re
         if (Array.isArray(result.data) && result.data.length > 0) verdicts.push(...result.data.map(verdictLabel));
         else verdicts.push(undefined);
     }
-    if (result.output !== undefined) verdicts.push(verdictOutput(result.output));
+    // A 1/0 score is a verdict only on Flash and beside legacy labels; a standard
+    // row of the live shape (no labels) must carry the label 'Passed' or 'Failed'.
+    if (result.output !== undefined) {
+        verdicts.push(!flash && result.data === undefined ? verdictLabel(result.output) : verdictOutput(result.output));
+    }
     if (flagged || verdicts.includes('failed')) return { result, failed: true };
     if (verdicts.length === 0 || verdicts.includes(undefined)) throw new Error('PROTECT_RESULT_INVALID');
     return { result, failed: false };
@@ -130,12 +134,18 @@ export class Protect {
             timeout: timeoutSeconds * 1000,
         }, EvalResponseHandler) as Promise<BatchRunResult>, timeoutSeconds * 1000);
         // Tone labels are tones, not verdicts; every other rule reads Passed/Failed.
-        const { failed, labels } = protectionResult(response, false, rule.metric !== 'Tone');
+        const { result, failed, labels } = protectionResult(response, false, rule.metric !== 'Tone');
         // Pass/fail rules trigger on the validated verdict (it already covers a
         // 'Failed' label); only Tone matches labels, so only Tone reads them.
         const detected: string[] = labels ?? [];
+        // 'all' on legacy labels: every listed value was detected. A live-shape row
+        // carries one label (its output), so 'all' there means that label is listed,
+        // as in the Python SDK.
+        const fromOutput = result.data === undefined;
         const triggered = failed || (labels !== undefined && (rule.type === 'all'
-            ? rule.contains.every((value: string) => detected.includes(value))
+            ? (fromOutput
+                ? detected.every(value => rule.contains.includes(value))
+                : rule.contains.every((value: string) => detected.includes(value)))
             : detected.some(value => rule.contains.includes(value))));
         return [rule.metric, triggered, triggered ? rule.action : undefined, triggered ? 'PROTECTION_RULE_TRIGGERED' : undefined];
     }
