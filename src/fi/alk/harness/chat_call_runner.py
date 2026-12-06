@@ -20,7 +20,7 @@ from fi.simulate.agent.wrapper import AgentInput
 from fi.simulate.agent.wrappers.http import HTTPAgentWrapper, HTTPCallFailure
 
 from .actors import as_played
-from .job import job_actors_switch
+from .job import actors_on, job_actors_switch
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
@@ -1140,6 +1140,14 @@ class HostedChatCallRunner:
     """Drive a repository chat ingress inside its leased world."""
 
     sends_fixture = False
+
+    @property
+    def sends_starts_with(self) -> bool:
+        return actors_on(job_actors_switch(self._context.job))
+
+    @property
+    def replays_pre_run(self) -> bool:
+        return actors_on(job_actors_switch(self._context.job))
 
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
         from .call_runner import TrialRecords, is_site_bundle, sealed_seed

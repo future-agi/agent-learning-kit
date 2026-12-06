@@ -294,7 +294,7 @@ class _CompiledScenario:
     sub_goals: tuple[_CompiledSubGoal, ...]
     setup: Callable[[Any], object]
     ready: Callable[[Any], object]
-    requires_tool_evidence: bool = True
+    needs_tool_action: bool = True
     # Who this person is and what they came for, as the platform's own persona record. Read off the
     # same document and sent at pre-allocation, so a call can be read on the platform without the
     # scenario file beside it. Presentation only: nothing in the scheduler looks at it.
@@ -314,8 +314,14 @@ class _CompiledScenario:
     # Those of them that speak on the call: a call none of these reached is inconclusive.
     speaking_actors: tuple[str, ...] = ()
     # Starts and pre-run threads are sent unmoved; only voice also sends the fixture.
-    sent_as_written: tuple[Any, ...] = ()
+    starts_with: dict[str, Any] | None = None
+    pre_run: list[dict[str, Any]] | None = None
     voice_fixture: dict[str, Any] | None = None
+
+    @property
+    def requires_tool_evidence(self) -> bool:
+        """Whether the scenario as authored needs captured tools."""
+        return self.needs_tool_action and not self.starts_with
 
 
 def _read_text(path: Path, *, label: str) -> str:
@@ -635,7 +641,7 @@ def load_one(
     # sub-goal also needs a tool action to hold.
     coverage = body.get("coverage")
     overlay = str(coverage.get("overlay") or "") if isinstance(coverage, dict) else ""
-    requires_tool_evidence = bool(
+    needs_tool_action = bool(
         set(solution_tools) & (declared_tools or set())
     ) and any(
         _needs_a_tool_action(
@@ -643,15 +649,12 @@ def load_one(
         )
         for goal in sub_goals
     )
-    if body.get("starts_with"):
-        # An event-started run that leaves the world untouched is graded as such, never errored for no evidence.
-        requires_tool_evidence = False
 
     return _CompiledScenario(
         scenario_key=scenario_key,
         scenario_id=scenario_id,
         sub_goals=tuple(sub_goals),
-        requires_tool_evidence=requires_tool_evidence,
+        needs_tool_action=needs_tool_action,
         setup=setup,
         ready=ready,
         presented=_presented(body, scenario_key=scenario_key),
@@ -665,7 +668,8 @@ def load_one(
             for one in body.get("actors") or []
             if str((one or {}).get("id") or "") in speaking
         ),
-        sent_as_written=(body.get("starts_with"), body.get("pre_run")),
+        starts_with=body.get("starts_with"),
+        pre_run=body.get("pre_run"),
         voice_fixture=body.get("fixture"),
     )
 

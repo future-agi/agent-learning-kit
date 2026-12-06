@@ -73,6 +73,15 @@ def _names_date(value: Any) -> bool:
     return False
 
 
+def _fixture_names_date(fixture: Any) -> bool:
+    if not isinstance(fixture, Mapping) or not fixture:
+        return False
+    from .simulator_voice import caller_fixture_facts, fixture_caller_phone
+
+    # The caller gets the facts as knowledge and the selected phone in persona metadata.
+    return _names_date(caller_fixture_facts(fixture)) or _names_date(fixture_caller_phone(fixture))
+
+
 def _in_text(text: str, days: int, anchor: date | None) -> str:
     def replace(found: re.Match[str]) -> str:
         try:
@@ -182,11 +191,30 @@ def checks_fix_dates(scenario: Any) -> bool:
     return bool(_ISO_DATE.search(_sealed(scenario)))
 
 
-def sends_dates(scenario: Any, *, sends_fixture: bool = True) -> bool:
+def sends_dates(
+    scenario: Any,
+    *,
+    sends_fixture: bool = True,
+    projects_voice_fixture: bool = False,
+    sends_starts_with: bool = True,
+    replays_pre_run: bool = True,
+) -> bool:
     """Whether a date or `{date:...}` occurs in fields this runner sends unmoved."""
-    if sends_fixture and _names_date(getattr(scenario, "voice_fixture", None)):
-        return True
-    return _names_date(getattr(scenario, "sent_as_written", None))
+
+    def authored(name: str, slot: int) -> Any:
+        try:
+            return getattr(scenario, name)
+        except AttributeError:
+            # Older sources store (starts_with, pre_run), sometimes followed by the fixture.
+            legacy = getattr(scenario, "sent_as_written", ()) or ()
+            return legacy[slot] if slot < len(legacy) else None
+
+    scan_fixture = _fixture_names_date if projects_voice_fixture else _names_date
+    return (
+        (sends_fixture and scan_fixture(authored("voice_fixture", 2)))
+        or (sends_starts_with and _names_date(authored("starts_with", 0)))
+        or (replays_pre_run and _names_date(authored("pre_run", 1)))
+    )
 
 
 def record_date_shift(

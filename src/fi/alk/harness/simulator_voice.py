@@ -1357,6 +1357,15 @@ def simulator_definition(
     )
 
 
+def caller_fixture_facts(fixture: Mapping[str, Any]) -> dict[str, Any]:
+    """The caller's knowledge, without the fixture's top-level control and grading fields."""
+    return {
+        key: value
+        for key, value in fixture.items()
+        if key not in ("origin", "reviewed_source") and not str(key).endswith("_case")
+    }
+
+
 _CALLER_PHONE_KEYS = ("caller_phone", "caller_ani", "ani")
 
 
@@ -1527,11 +1536,7 @@ def caller_scenario(
             "value": json.dumps(value, ensure_ascii=False, default=str),
             "disclosure": "on_request",
         }
-        for key, value in fixture.items()
-        # Origins and ``*_case`` values classify the fixture for the harness, and
-        # ``reviewed_source`` is the approved case the grader holds. They are control
-        # metadata, not facts the simulated caller can know or disclose.
-        if key not in ("origin", "reviewed_source") and not str(key).endswith("_case")
+        for key, value in caller_fixture_facts(fixture).items()
     ]
     return simulate.Scenario(
         name=name or "harness-voice",
