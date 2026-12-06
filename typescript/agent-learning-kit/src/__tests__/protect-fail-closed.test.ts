@@ -248,6 +248,10 @@ describe('pass/fail checks pass only on an explicit pass verdict', () => {
         expect((await protect.protect('input', tone, undefined, true)).status).toBe('failed');
         request.mockResolvedValue({ eval_results: [{ output: '', data: ['anger'], failure: false }] });
         expect((await protect.protect('input', tone, undefined, true)).status).toBe('incomplete');
+        for (const output of [1, 0, true, false]) {
+            request.mockResolvedValue({ eval_results: [{ output, data: ['anger'], failure: false }] });
+            expect((await protect.protect('input', tone, undefined, true)).status).toBe('incomplete');
+        }
     });
 
     test("Tone 'all' on legacy labels still needs every listed value", async () => {
