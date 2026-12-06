@@ -115,6 +115,14 @@ All notable release changes for Agent Learning Kit are tracked here.
   the agent's code starts itself (`StdioServerParameters`, `MCPServerStdio`, another config file) runs as before,
   the same as on dev: it is neither replaced nor refused.
 - Added `fi.alk.harness.container_image` and `agent-learn harness inspect-image` to inspect digest-pinned (`@sha256:`) container images (`sqlite_mcp`, `postgres_rest`, `mysql_rest`) in isolated read-only, network-disabled containers with host-derived resource limits, named container cleanup on every exit path (logging warnings on cleanup failure or timeout), ephemeral private registry auth, structured in-container error codes (including an explicit `image_python_required` refusal for images without Python 3), canonical `SourceModel` extraction, harness design workspace preparation and caller-approved authoring (`prepare_container_image_workspace` / `author_container_image_workspace`), scenario-backed 4-check reset-and-grade proofs delegating to ALK's `fi.alk.harness.prove.prove()` (`prove_container_world`), and atomic private release/suite sealing (`seal_container_world`, `seal_container_suite`) that refuses fixture probes in the API.
+- A hosted trial whose tool arguments or results held JSON text nested about 1,000 levels deep now keeps its tool
+  trace, end state and transcript. Before, masking such text failed, so those artifacts were refused and not
+  stored. Masking now has no depth limit: a value nested at any depth is masked under the names above it, as it
+  would be near the top. A string holding JSON too deep to parse, or whose masked JSON is too deep to write back,
+  is masked whole (`[redacted]`); the values beside it keep their own masking. An artifact that is itself too
+  deep to parse or to write back is refused and not uploaded. Masking also now matches a declared secret value
+  in the escaped form JSON writes it in (a quote, a backslash, a tab or a non-ASCII character escaped), and an
+  all-digit declared value written as a float (such as `8.675309123e9`).
 - The environment builder (Build from scratch) now decides the agent type, chat or voice, from how people reach
   the agent: the person's words or attached recordings (.wav, .mp3, .m4a). A design started with a type keeps it.
   When the type is not settled, the approval card asks how people reach the agent instead of offering "Build this",
