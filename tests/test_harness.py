@@ -12766,3 +12766,174 @@ def test_on_the_python310_branch_a_person_asked_keeps_the_stage_waiting(monkeypa
     with asking_a_person():
         assert asyncio.run(_stage_said(_idle_stage((0.3, "answered")))) == ["answered"]
     assert session_module._ASKING == 0
+
+
+def test_on_the_python310_branch_an_idle_stage_records_its_usage_and_closes_the_model_stream(monkeypatch):
+    """Silence past the bound on the 3.10 wait: the replies before it are given, the model's interrupted usage is
+    recorded as on the native wait, and the model's stream is closed before the timeout reaches the caller."""
+    import asyncio
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.backends import ModelReply, Say
+    from fi.alk.harness.session import StageIdleTimeout
+
+    monkeypatch.setattr(session_module, "sys", _Python310Sys())
+    taken = []
+    closed = []
+
+    class FallsSilent:
+        async def replies(self):
+            try:
+                yield ModelReply(parts=[Say("first")])
+                await asyncio.sleep(30)
+                yield ModelReply(parts=[Say("never")])
+            finally:
+                closed.append(True)
+
+        def take_interrupted_usage(self):
+            taken.append(True)
+            return None
+
+    async def run():
+        said = []
+        with pytest.raises(StageIdleTimeout, match="builder produced no event for 0.05s"):
+            async for event in _idle_stage(session=FallsSilent())._pending_events():
+                said.append(event.text)
+        return said, list(closed)
+
+    said, closed_when_raised = asyncio.run(run())
+    assert said == ["first"]
+    assert taken == [True]
+    assert closed_when_raised == [True]
+
+
+class _Python310AsyncioTimeoutError(Exception):
+    """`asyncio.TimeoutError` as Python 3.10 has it: a class of its own, which `except TimeoutError` does not catch."""
+
+
+class _Python310Asyncio:
+    """`asyncio` as a module sees it on Python 3.10: no 3.11-only names, and its own TimeoutError, which wait_for raises.
+
+    On this interpreter `asyncio.TimeoutError` is the builtin TimeoutError, so a catch that names only one of them
+    would pass every test here and still miss the timeout on a real 3.10."""
+
+    TimeoutError = _Python310AsyncioTimeoutError
+
+    @staticmethod
+    async def wait_for(awaitable, timeout):
+        import asyncio
+        import builtins
+
+        try:
+            return await asyncio.wait_for(awaitable, timeout)
+        except (builtins.TimeoutError, asyncio.TimeoutError) as exc:
+            raise _Python310AsyncioTimeoutError() from exc
+
+    def __getattr__(self, name):
+        import asyncio
+
+        if name in ("Barrier", "Runner", "TaskGroup", "Timeout", "timeout", "timeout_at"):
+            raise AttributeError(name)
+        return getattr(asyncio, name)
+
+
+def test_on_python310_a_console_question_unanswered_in_time_parks_the_design(tmp_path, monkeypatch):
+    """On 3.10 `asyncio.wait_for` raises asyncio's own TimeoutError: a question left unanswered past the window must
+    still park the design, not end it with that error."""
+    import asyncio
+    import threading
+
+    from fi.alk.harness.design import __main__ as design_command
+
+    monkeypatch.setattr(design_command, "asyncio", _Python310Asyncio())
+    released = threading.Event()
+
+    def unanswered(_prompt):
+        released.wait(10)
+        return "too late"
+
+    monkeypatch.setattr(design_command, "input", unanswered, raising=False)
+    person = design_command.Person(tmp_path, mode="console", window=0.05, park_at=0)
+
+    async def ask():
+        try:
+            return await person.answer("Which database?", ["Postgres"])
+        finally:
+            released.set()
+
+    assert asyncio.run(ask()) == design_command.PARKED
+    assert person.parked
+    # Parked, so the question is asked again when the design resumes.
+    assert (tmp_path / design_command.PENDING_QUESTION).is_file()
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_a_workspace_pyproject_reads_the_same_on_either_branch(tmp_path, monkeypatch, python310):
+    import sys
+
+    from fi.alk.harness import _toml, credentials
+
+    if python310:
+        if _toml.tomllib is None:
+            pytest.skip("no TOML reader: Python 3.10 without tomli")
+        monkeypatch.setattr(credentials, "sys", _Python310Sys())
+    elif sys.version_info < (3, 11):
+        pytest.skip("the native branch loads the stdlib reader, which Python 3.10 does not have")
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text('[project]\nname = "a"\n', encoding="utf-8")
+    assert credentials._Workspace(tmp_path, [1e9], {}).table(tmp_path) == {"project": {"name": "a"}}
+    pyproject.write_text("not = [toml", encoding="utf-8")
+    assert credentials._Workspace(tmp_path, [1e9], {}).table(tmp_path) is None
+
+
+def test_on_the_python310_branch_a_workspace_pyproject_without_a_toml_reader_reads_as_nothing(tmp_path, monkeypatch):
+    from fi.alk.harness import _toml, credentials
+
+    monkeypatch.setattr(credentials, "sys", _Python310Sys())
+    monkeypatch.setattr(_toml, "tomllib", None)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "a"\n', encoding="utf-8")
+    assert credentials._Workspace(tmp_path, [1e9], {}).table(tmp_path) is None
+
+
+def _ingress_evidence(tmp_path):
+    """A runtime whose command is a script the pyproject names, with the pyproject and the script as evidence."""
+    from types import SimpleNamespace
+
+    root = tmp_path.resolve()
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "a"\n\n[project.scripts]\nserve-agent = "app:main"\n', encoding="utf-8"
+    )
+    (root / "app.py").write_text("def main():\n    pass\n", encoding="utf-8")
+    runtime = SimpleNamespace(command=["serve-agent"], workdir=".")
+    return root, runtime, [root / "pyproject.toml", root / "app.py"]
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_an_ingress_command_the_pyproject_names_is_accepted_on_either_branch(tmp_path, monkeypatch, python310):
+    import sys
+    from types import SimpleNamespace
+
+    from fi.alk.harness import _toml, runtime_repair
+
+    if python310:
+        if _toml.tomllib is None:
+            pytest.skip("no TOML reader: Python 3.10 without tomli")
+        monkeypatch.setattr(runtime_repair, "sys", _Python310Sys())
+    elif sys.version_info < (3, 11):
+        pytest.skip("the native branch loads the stdlib reader, which Python 3.10 does not have")
+    root, runtime, evidence = _ingress_evidence(tmp_path)
+    assert runtime_repair._validate_ingress_command(root, runtime, evidence) is None
+    with pytest.raises(ValueError, match="runtime_repair_ingress_entrypoint_evidence_required"):
+        runtime_repair._validate_ingress_command(
+            root, SimpleNamespace(command=["other-agent"], workdir="."), evidence
+        )
+
+
+def test_on_the_python310_branch_an_ingress_pyproject_without_a_toml_reader_is_named(tmp_path, monkeypatch):
+    from fi.alk.harness import _toml, runtime_repair
+
+    monkeypatch.setattr(runtime_repair, "sys", _Python310Sys())
+    monkeypatch.setattr(_toml, "tomllib", None)
+    root, runtime, evidence = _ingress_evidence(tmp_path)
+    with pytest.raises(ValueError, match="Install tomli on Python 3.10"):
+        runtime_repair._validate_ingress_command(root, runtime, evidence)

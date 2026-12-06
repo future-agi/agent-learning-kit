@@ -30,7 +30,6 @@ import yaml
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import Version
 
-from ._toml import tomllib
 from .actors import (
     ACTOR_RULES_FILE,
     ACTORS_FILE,
@@ -142,6 +141,12 @@ from .world_door import (
     world_action,
 )
 from .scenario_source import declared_tool_names, deterministic_names, load_one
+
+# After every other import, so no import follows a statement.
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    from ._toml import tomllib
 
 
 class BundleAuthorError(RuntimeError):
@@ -2056,7 +2061,24 @@ def _docker_python(root: Path) -> str:
             candidate = direct.group(1)
 
     pyproject = root / "pyproject.toml"
-    if pyproject.is_file() and tomllib is not None:
+    if sys.version_info >= (3, 11):
+        if pyproject.is_file():
+            try:
+                body = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+                requires = str((body.get("project") or {}).get("requires-python") or "")
+                specifier = SpecifierSet(requires) if requires else None
+            except (OSError, ValueError, InvalidSpecifier, tomllib.TOMLDecodeError):
+                specifier = None
+            if specifier is not None and Version(candidate) not in specifier:
+                compatible = [
+                    version
+                    for version in ("3.13", "3.12", "3.11")
+                    if Version(version) in specifier
+                ]
+                if compatible:
+                    candidate = compatible[0]
+    # Python 3.10 without tomli has no TOML reader: the project's bound is not read.
+    elif pyproject.is_file() and tomllib is not None:
         try:
             body = tomllib.loads(pyproject.read_text(encoding="utf-8"))
             requires = str((body.get("project") or {}).get("requires-python") or "")

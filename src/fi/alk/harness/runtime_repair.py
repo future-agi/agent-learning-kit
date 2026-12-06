@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import shlex
+import sys
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urljoin, urlsplit
@@ -788,7 +789,10 @@ def _command_behavior(command):
 
 
 def _validate_ingress_command(root, runtime, evidence_files):
-    from ._toml import tomllib
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        from ._toml import tomllib
 
     command = list(runtime.command)
     if not command:
@@ -821,9 +825,12 @@ def _validate_ingress_command(root, runtime, evidence_files):
     pyproject = workdir / "pyproject.toml"
     project = {}
     if pyproject in evidence and pyproject.stat().st_size <= 1_000_000:
-        if tomllib is None:
-            raise ValueError("Install tomli on Python 3.10 to read pyproject.toml evidence")
-        project = tomllib.loads(pyproject.read_text())
+        if sys.version_info >= (3, 11):
+            project = tomllib.loads(pyproject.read_text())
+        else:
+            if tomllib is None:
+                raise ValueError("Install tomli on Python 3.10 to read pyproject.toml evidence")
+            project = tomllib.loads(pyproject.read_text())
         package_dir = project.get("tool", {}).get("setuptools", {}).get("package-dir", {})
         if isinstance(package_dir, dict) and isinstance(package_dir.get(""), str):
             candidate = (workdir / package_dir[""]).resolve()

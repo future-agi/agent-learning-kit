@@ -1429,15 +1429,145 @@ class _Python310Sys:
         return getattr(sys, name)
 
 
+class _Python310AsyncioTimeoutError(Exception):
+    """`asyncio.TimeoutError` as Python 3.10 has it: a class of its own, which `except TimeoutError` does not catch."""
+
+
+class _Python310Asyncio:
+    """`asyncio` as a module sees it on Python 3.10: no 3.11-only names, and its own TimeoutError, which wait_for raises.
+
+    On this interpreter `asyncio.TimeoutError` is the builtin TimeoutError, so a catch that names only one of them
+    would pass every test here and still miss the timeout on a real 3.10."""
+
+    TimeoutError = _Python310AsyncioTimeoutError
+
+    @staticmethod
+    async def wait_for(awaitable, timeout):
+        import builtins
+
+        try:
+            return await asyncio.wait_for(awaitable, timeout)
+        except (builtins.TimeoutError, asyncio.TimeoutError) as exc:
+            raise _Python310AsyncioTimeoutError() from exc
+
+    def __getattr__(self, name):
+        if name in ("Barrier", "Runner", "TaskGroup", "Timeout", "timeout", "timeout_at"):
+            raise AttributeError(name)
+        return getattr(asyncio, name)
+
+
+def _force_python310(monkeypatch, *modules):
+    """Run each module's Python 3.10 branches on this interpreter, against `asyncio` as 3.10 has it.
+
+    The 3.10 deadline helper sees the same `asyncio`, and its timeout is raised from a CancelledError of its own, as on
+    3.10, where a cancelled task's result() raises a new CancelledError rather than the one its coroutine ended with.
+    """
+    from fi.alk.harness import _deadline
+
+    python310 = _Python310Asyncio()
+    for module in modules:
+        monkeypatch.setattr(module, "sys", _Python310Sys())
+        monkeypatch.setattr(module, "asyncio", python310)
+    monkeypatch.setattr(_deadline, "asyncio", python310)
+    within = _deadline.within_py310
+
+    async def within_as_on_python310(awaitable, timeout):
+        try:
+            return await within(awaitable, timeout)
+        except _Python310AsyncioTimeoutError as exc:
+            cancelled = asyncio.CancelledError()
+            cancelled.__context__ = exc.__cause__
+            raise _Python310AsyncioTimeoutError() from cancelled
+
+    monkeypatch.setattr(_deadline, "within_py310", within_as_on_python310)
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_on_the_python310_branch_deadline_and_cancellation_keep_completed_evidence(
     tmp_path, profile_app, monkeypatch, cancel
 ):
-    """The same deadline and cancellation, through the Python 3.10 deadline the readiness check uses there."""
+    """The same deadline and cancellation, through the Python 3.10 deadline the readiness check uses there.
+
+    The deadline raises 3.10's own asyncio.TimeoutError, so the check's catch must name it; and neither the timeout's
+    cause nor the caller's cancel is the CancelledError carrying the partial transcript, so the check must keep the
+    one the conversation itself was stopped with."""
     from fi.alk.harness import chat_readiness
 
-    monkeypatch.setattr(chat_readiness, "sys", _Python310Sys())
+    _force_python310(monkeypatch, chat_readiness)
     test_private_workflow_deadline_and_cancellation_keep_completed_evidence(tmp_path, profile_app, monkeypatch, cancel)
+
+
+def test_on_the_python310_branch_a_tool_request_stays_within_its_deadline(tmp_path, monkeypatch):
+    """A readiness tool request through the Python 3.10 deadline: each agent call is slow and returns another tool
+    call, so `say()` would call the agent eight times; the 3.10 deadline must end the request inside its bound, after
+    the agent was asked."""
+    from fi.alk.harness import call_runner, chat_call_runner, tool_routing
+    from fi.alk.harness.tool_routing import TOOL_ROUTING, record_tool_routing
+    from fi.alk.harness.world.runtime import Call
+
+    _force_python310(monkeypatch, tool_routing)
+    contract = AgentContract.model_validate(
+        {
+            "agent": "shop",
+            "tools": [
+                {"name": "lookup_order", "args": ["order_id"], "arg_values": {"order_id": ["A-1"]}},
+                {"name": "get_hours"},
+            ],
+            "tool_entrypoints": [
+                {"tool": "lookup_order", "mode": "service", "service": "tools-api", "endpoint": "/orders/lookup"},
+                {"tool": "get_hours", "mode": "import", "module": "m", "callable": "f"},
+            ],
+        }
+    )
+    proxied = SimpleNamespace(endpoints={"tool_proxy": object()})
+    calls = []
+
+    class Slow:
+        async def call(self, agent_input):
+            calls.append(1)
+            await asyncio.sleep(0.2)
+            return SimpleNamespace(
+                content="",
+                tool_calls=[{"id": f"c{len(calls)}", "name": "get_hours", "arguments": {}}],
+                tool_responses=[],
+                metadata={},
+            )
+
+    class World:
+        def __init__(self):
+            self.calls = []
+
+        def handle_tool_call(self, call):
+            self.calls.append(Call(name=call["name"], arguments={}, ok=True, refused=False, at=10.0))
+            return SimpleNamespace(content="{}")
+
+    monkeypatch.setattr(tool_routing, "create_chat_wrapper", lambda *a, **k: Slow())
+    monkeypatch.setattr(chat_call_runner, "tool_world", lambda *a, **k: World())
+    monkeypatch.setattr(call_runner, "collect_file_tool_calls", lambda runtime: ())
+    monkeypatch.setattr(call_runner, "collect_tool_trace_calls", lambda runtime: ())
+    record_tool_routing(tmp_path, "s-1", contract, proxied, received=[], reported=[])
+    started = time.monotonic()
+    asyncio.run(
+        tool_routing.request_uncovered_tools(
+            interface=None,
+            endpoint="http://agent",
+            runtime=proxied,
+            contract=contract,
+            authoring=tmp_path,
+            bundle=tmp_path,
+            source=None,
+            secret_values={},
+            candidate_hash="sha256:one",
+            budget=0.5,
+            timeout=0.5,
+        )
+    )
+
+    assert time.monotonic() - started < 1.0
+    # Asked, then stopped: a deadline that failed before the request was sent would leave no call.
+    assert 1 <= len(calls) < 8
+    body = json.loads((tmp_path / "generic-harness" / TOOL_ROUTING).read_text())
+    assert {"tool": "lookup_order", "reason": "request_failed"} in body["unobserved"]
 
 
 def test_the_python310_deadline_keeps_a_cancel_that_lands_as_the_child_finishes():

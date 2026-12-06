@@ -3154,6 +3154,35 @@ def test_docker_python_respects_project_requires_python(tmp_path: Path) -> None:
     assert _docker_python(tmp_path) == "python3.12"
 
 
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+def test_on_the_python310_branch_docker_python_reads_the_bound_only_with_a_toml_reader(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """On 3.10 the project's requires-python is read through tomli when it is installed; without a TOML reader the
+    pyproject is left unread and the default stands, rather than the bundle failing."""
+    from fi.alk.harness import _toml, bundle_author_v2
+
+    monkeypatch.setattr(bundle_author_v2, "sys", _Python310Sys())
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.10,<3.12'\n",
+        encoding="utf-8",
+    )
+    if _toml.tomllib is not None:
+        monkeypatch.setattr(bundle_author_v2, "tomllib", _toml.tomllib)
+        assert _docker_python(tmp_path) == "python3.11"
+    # What the module binds on 3.10 without tomli.
+    monkeypatch.setattr(bundle_author_v2, "tomllib", None)
+    assert _docker_python(tmp_path) == "python3.12"
+
+
 @pytest.mark.parametrize("version", ["3.14", "3.14.2"])
 @pytest.mark.parametrize("manifest", ["pyproject.toml", "requirements.txt", None])
 def test_native_python_provisions_source_pin(tmp_path: Path, version: str, manifest: str | None) -> None:

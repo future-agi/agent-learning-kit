@@ -327,12 +327,15 @@ _PY311_APIS = {
 } | {"tomllib"}
 
 
-# What a 3.11-only use raises on 3.10, as the exception classes whose handler catches it.
+# What a 3.11-only use raises on 3.10, as the exception classes whose handler catches it. Only a
+# handler naming that failure counts: a catch-all (Exception, BaseException, a bare except) also
+# catches it, but turns the missing API into a quiet failure of the code around it, as a deadline
+# gate reverted inside `try: ... except Exception` would.
 _CAUGHT_BY = {
-    "module": "ModuleNotFoundError ImportError Exception BaseException",  # import tomllib
-    "import-name": "ImportError Exception BaseException",  # from typing import Self
-    "attribute": "AttributeError Exception BaseException",  # asyncio.timeout
-    "name": "NameError Exception BaseException",  # ExceptionGroup
+    "module": "ModuleNotFoundError ImportError",  # import tomllib
+    "import-name": "ImportError",  # from typing import Self
+    "attribute": "AttributeError",  # asyncio.timeout
+    "name": "NameError",  # ExceptionGroup
 }
 
 
@@ -372,8 +375,7 @@ def _branch_guards(test, aliases):
 def _python310_violations(tree):
     violations = []
     builtin_names = (
-        "hasattr ExceptionGroup BaseExceptionGroup ImportError ModuleNotFoundError AttributeError NameError "
-        "Exception BaseException"
+        "hasattr ExceptionGroup BaseExceptionGroup ImportError ModuleNotFoundError AttributeError NameError"
     )
     builtins = {name: {f"builtins.{name}"} for name in builtin_names.split()}
     functions = []  # Their bodies can use imports later in the enclosing suite.
@@ -478,8 +480,7 @@ def _python310_violations(tree):
         if isinstance(node, ast.Try):
             caught = set()
             for handler in node.handlers:
-                if handler.type is None:  # A bare except catches everything.
-                    caught.add("builtins.BaseException")
+                if handler.type is None:  # A bare except is a catch-all: it protects nothing.
                     continue
                 for exc in handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]:
                     names = _qualified(exc, aliases)
@@ -629,12 +630,59 @@ try:
         return asyncio.timeout(3)
 except AttributeError:
     pass
+try:
+    from typing import Required
+except BaseException:
+    pass
+try:
+    asyncio.timeout(4)
+except (Exception, AttributeError):
+    pass
 ''')
     # A missing name raises ImportError, not ModuleNotFoundError; a missing attribute raises
-    # AttributeError. Exception and a bare except catch both. A function body runs outside the try.
+    # AttributeError. Exception, BaseException and a bare except protect nothing: each would turn
+    # the missing API into a quiet failure. A handler that also names the failure does protect.
+    # A function body runs outside the try.
     assert _python310_violations(tree) == [
-        (3, "typing.Self"), (7, "asyncio.timeout"), (11, "typing.Never"), (29, "asyncio.timeout"),
+        (3, "typing.Self"), (7, "asyncio.timeout"), (11, "typing.Never"), (19, "typing.Unpack"),
+        (20, "asyncio.timeout"), (24, ".uncancel"), (29, "asyncio.timeout"), (33, "typing.Required"),
     ]
+
+
+def _only_the_python311_suites(tree):
+    """``tree`` with each ``sys.version_info`` gate replaced by its 3.11+ suite, as the code read before the gate."""
+
+    class Revert(ast.NodeTransformer):
+        def visit_If(self, node):
+            self.generic_visit(node)
+            test = node.test
+            if (isinstance(test, ast.Compare) and len(test.ops) == 1
+                    and isinstance(test.ops[0], (ast.GtE, ast.Lt))
+                    and ast.unparse(test.left) == "sys.version_info"
+                    and ast.unparse(test.comparators[0]) == "(3, 11)"):
+                return node.body if isinstance(test.ops[0], ast.GtE) else node.orelse
+            return node
+
+    return Revert().visit(tree)
+
+
+def test_python310_guard_finds_a_reverted_deadline_gate():
+    """Both modules bound a request inside `try: ... except Exception`. With the version gate reverted, the 3.11-only
+    deadline is still reported: on 3.10 the catch-all would turn it into a failed check, not protect it."""
+    for module in ("chat_readiness", "tool_routing"):
+        path = PROJECT_ROOT / "src" / "fi" / "alk" / "harness" / f"{module}.py"
+        source = path.read_bytes()
+        tree = ast.parse(source, filename=module, feature_version=(3, 10))
+        assert _python310_violations(tree) == [], module
+        deadlines = [
+            number
+            for number, line in enumerate(source.decode("utf-8").splitlines(), start=1)
+            if "async with asyncio.timeout(" in line
+        ]
+        assert deadlines, module
+        assert _python310_violations(_only_the_python311_suites(tree)) == [
+            (number, "asyncio.timeout") for number in deadlines
+        ], module
 
 
 def test_package_source_supports_python_310():
