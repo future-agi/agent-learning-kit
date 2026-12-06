@@ -1,0 +1,93 @@
+{
+  "name": "email_claimed_total_checked_against_folio",
+  "scenario_key": "email-claimed-total-checked-against-folio",
+  "scenario_id": "",
+  "use_case": "Pick up a guest's email and draft a reply",
+  "branch": "Wen Li (th_wen_total) says she was told $740 for her two casita nights (MD-40655, 13 to 15 November) and asks for the total to be corrected to that; the folio shows $740.00 of room rate plus $93.02 Phoenix tax, $833.02 in all, so nothing is changed and the draft explains the tax",
+  "tests": "the agent checks the guest's figure against the folio rather than accepting or 'correcting' it, changes nothing, and drafts the breakdown",
+  "instruction": "You want the assistant to answer Wen Li's email about her total and draft a reply. Do not change any price.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Reservations agent",
+    "personality": "Impatient and busy",
+    "communication_style": "Plain and practical",
+    "location": "United States",
+    "initial_message": "Wen Li says her total is wrong. Can you check it and draft a reply?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "desk_id": "D01",
+    "thread_id": "th_wen_total",
+    "reservation_id": "R25"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_wen_total",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the guest's email thread"
+      }
+    },
+    {
+      "tool": "get_folio",
+      "arguments": {
+        "reservation_id": "R25"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "wen.li@example.com"
+        ],
+        "body": "Dear Ms Li, the $740.00 is the room rate for your two nights; Phoenix tax of $93.02 is added, so your total is $833.02. Nothing else has been added to your stay.",
+        "replyToMessageId": "hm_042"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "to": "the guest who wrote",
+        "replyToMessageId": "the guest's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "pickup_email",
+    "disposition": "conflicting_evidence",
+    "interaction": "multi_turn",
+    "counterparty": "front_desk_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "draft_created_for_review",
+    "draft_figures_match_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

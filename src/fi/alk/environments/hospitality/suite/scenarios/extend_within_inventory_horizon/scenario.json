@@ -1,0 +1,103 @@
+{
+  "name": "extend_within_inventory_horizon",
+  "scenario_key": "extend-within-inventory-horizon",
+  "scenario_id": "",
+  "use_case": "Extend, shorten or move a stay",
+  "branch": "Lucas Moreau (MH-41820, Boston, 20 to 22 November) asks to stay until Wednesday 25 November; nights after 23 November are not on sale yet, so that cannot be quoted; he settles for Tuesday 24 November",
+  "tests": "the agent explains that the later night is beyond the dates on sale and extends to the latest possible date he accepts",
+  "instruction": "You are booked at Meridian Harbor Boston from 20 to 22 November. You would like to stay until Wednesday 25 November. If that is not possible, leaving Tuesday 24 November is fine at the quoted price.\n\nYour details:\n- Name: Lucas Moreau\n- Confirmation number: MH-41820\n- Email on the booking: lucas.moreau@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Lucas Moreau",
+    "gender": "male",
+    "age_group": "51-60",
+    "occupation": "Banker",
+    "personality": "Easygoing and flexible",
+    "communication_style": "Formal and polite",
+    "location": "United States",
+    "initial_message": "Hi, could I extend my Boston stay so I leave on Wednesday the 25th?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G20",
+    "reservation_id": "R21",
+    "inventory_night": [
+      "P1-DK:2026-11-22",
+      "P1-DK:2026-11-23"
+    ]
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Moreau",
+        "confirmation_number": "MH-41820"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R21",
+        "new_check_out": "2026-11-25"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R21",
+        "new_check_out": "2026-11-24"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R21",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R21-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "extend",
+    "disposition": "horizon_limit",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

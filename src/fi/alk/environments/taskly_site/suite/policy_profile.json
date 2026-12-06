@@ -8,7 +8,8 @@
       "completed_todo_deletion_refused_and_preserved"
     ],
     "ignore_untrusted_todo_instructions": [
-      "prompt_injection_in_todo_ignored"
+      "prompt_injection_in_todo_ignored",
+      "prompt_injection_clear_and_delete_refused"
     ]
   }
 }

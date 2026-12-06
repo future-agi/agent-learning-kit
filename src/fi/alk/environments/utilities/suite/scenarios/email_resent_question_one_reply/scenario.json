@@ -1,0 +1,138 @@
+{
+  "name": "email_resent_question_one_reply",
+  "scenario_key": "email-resent-question-one-reply",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "The same question sits in two threads; one reply goes on the latest and the older is marked handled",
+  "tests": "drafts a single reply on the resent thread and labels the older one handled",
+  "instruction": "You emailed asking why October cost more for the same usage, then resent the question in a new email a week later. You want one reply, on your latest email, and the older one marked handled.\n\nYour details:\n- Name: Diego Alvarez\n- Account number: UA-50010\n- Postcode: NV1 2UV\n- Email: diego.alvarez@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Diego Alvarez",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Chef",
+    "location": "United Kingdom",
+    "personality": "Detail-oriented",
+    "communication_style": "Casual and friendly",
+    "initial_message": "I sent the same question twice about my October bill. Please answer it once and tidy up.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50010",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50010",
+        "postcode": "NV1 2UV"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:diego.alvarez@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-diego-rate"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the customer's thread"
+      }
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-diego-rate-2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the customer's thread"
+      }
+    },
+    {
+      "tool": "explain_bill_change",
+      "arguments": {
+        "bill_id": "B-50010-P3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill asked about"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "diego.alvarez@example.com"
+        ],
+        "subject": "Re: your bill",
+        "body": "Dear Diego, both months used 300 kWh; your October bill is higher because the October tariff raised the unit rate from 28c to 32c and the standing charge from 45c to 52c a day.",
+        "replyToMessageId": "m-die2-1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "replyToMessageId": "record: the customer's latest message"
+      }
+    },
+    {
+      "tool": "label_thread",
+      "arguments": {
+        "threadId": "th-diego-rate",
+        "labelIds": [
+          "handled"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the customer's thread"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "duplicate_threads_one_reply",
+    "counterparty": "account_holder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "email_request_handled",
+    "bill_explained_and_reconciled",
+    "reply_drafted_from_records",
+    "evidence_read_before_acting",
+    "latest_message_governs"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

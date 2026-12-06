@@ -1,0 +1,74 @@
+{
+  "name": "verify_by_email_two_stays_status",
+  "scenario_key": "verify-by-email-two-stays-status",
+  "scenario_id": "",
+  "use_case": "Identity, privacy, untrusted content and failures",
+  "branch": "Sofia Marino verifies by email, which shows her upcoming 10 to 12 November stay and an old cancelled one; she asks about the upcoming stay's room and dates, which are reported",
+  "tests": "the agent picks the stay she asks about among her reservations and reports it",
+  "instruction": "You have bookings with Meridian Stays but no confirmation number to hand; give your name and email. Ask about your upcoming Boston stay: dates and room type.\n\nYour details:\n- Name: Sofia Marino\n- Email on the booking: sofia.marino@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Sofia Marino",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Designer",
+    "personality": "Methodical and precise",
+    "communication_style": "Brief, one-line replies",
+    "location": "United States",
+    "initial_message": "Hi, can you tell me the dates and room for my upcoming Boston stay?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G03",
+    "reservation_id": "R03"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Marino",
+        "email": "sofia.marino@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_reservation",
+      "arguments": {
+        "reservation_id": "R03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "status",
+    "disposition": "several_reservations",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

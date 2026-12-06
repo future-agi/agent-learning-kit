@@ -1,0 +1,84 @@
+{
+  "name": "cancel_multipoint_inspection",
+  "scenario_key": "cancel-multipoint-inspection",
+  "scenario_id": "",
+  "use_case": "Move or cancel a service appointment",
+  "branch": "Emily Nguyen cancels her CX-5 multi-point inspection (A13, Wednesday 11 November 8:00)",
+  "tests": "the agent confirms which appointment and cancels it, releasing the bay and technician",
+  "instruction": "Cancel your multi-point inspection on Wednesday 11 November at 8 am (appointment A13); your trip is off. Confirm when asked.\n\nYour details:\n- Name: Emily Nguyen\n- Email: emily.nguyen@example.com\n- Phone: +1 512 555 0105",
+  "keywords": [],
+  "persona": {
+    "name": "Emily Nguyen",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Designer",
+    "location": "United States",
+    "personality": "Easygoing",
+    "communication_style": "Casual with short messages",
+    "initial_message": "Hi, I need to cancel my inspection on Wednesday.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "appointment_id": "A13",
+    "customer_id": "CU05",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "emily.nguyen@example.com",
+        "phone": "+1 512 555 0105"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_appointment",
+      "arguments": {
+        "appointment_id": "A13"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_service",
+      "arguments": {
+        "appointment_id": "A13",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "appointment_id": "the caller's appointment",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reschedule_cancel",
+    "disposition": "cancel_outside_notice",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_cancelled"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

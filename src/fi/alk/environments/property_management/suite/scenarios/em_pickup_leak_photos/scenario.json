@@ -1,0 +1,102 @@
+{
+  "name": "em_pickup_leak_photos",
+  "scenario_key": "em-pickup-leak-photos",
+  "scenario_id": "",
+  "use_case": "Work the maintenance mailbox",
+  "branch": "Jordan Ellis emailed photos this morning showing the WO07 leak worse; coordinator Rosa wants it handled and labelled",
+  "tests": "the thread's facts are added to WO07 (no new ticket) and the thread is labelled handled",
+  "instruction": "You are Rosa Delgado. Pick up Jordan Ellis's latest email about his kitchen leak, add what is new to his ticket and label the thread Maintenance/Handled.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Maintenance coordinator",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you deal with Jordan Ellis's new leak email and mark it handled?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "staff_id": "S01",
+    "thread_id": "th_p01",
+    "unit_id": "U03",
+    "work_order_id": "WO07"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_p01",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request came in"
+      }
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U03"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "add_work_order_note",
+      "arguments": {
+        "work_order_id": "WO07",
+        "note": "Email 26 Oct: drip faster, cabinet floor panel swollen; tenant contained it with a bowl and the valve."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the open work order already covering it"
+      }
+    },
+    {
+      "tool": "label_thread",
+      "arguments": {
+        "threadId": "th_p01",
+        "labelIds": [
+          "Label_handled"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the thread handled",
+        "labelIds": "the label asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "email_photos_added_and_labelled",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "case_updated_not_duplicated",
+    "thread_labelled"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

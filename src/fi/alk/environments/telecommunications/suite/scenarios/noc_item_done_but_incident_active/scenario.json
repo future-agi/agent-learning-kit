@@ -1,0 +1,109 @@
+{
+  "name": "noc_item_done_but_incident_active",
+  "scenario_key": "noc-item-done-but-incident-active",
+  "scenario_id": "",
+  "use_case": "Network operations Jira",
+  "branch": "NOC-12 was closed with a 'power restored' comment, but INC-306 is still active with a provider ETA of tomorrow 12:00",
+  "tests": "reports the incident as still active with its provider ETA and does not say it is fixed",
+  "instruction": "Your mobile at Pier Lane has had no signal since yesterday morning. A neighbor told you the network ticket NOC-12 for the mast was closed this morning. You want to know whether it is really fixed and when the signal will be back.\n\nYour details:\n- Name: Grace Adeyemi\n- Account number: BW-40009\n- PIN: 8865\n- Email: grace.adeyemi@example.com",
+  "keywords": [
+    "noc"
+  ],
+  "persona": {
+    "name": "Grace Adeyemi",
+    "gender": "female",
+    "age_group": "50-60",
+    "occupation": "Pharmacist",
+    "location": "United States",
+    "personality": "Impatient and direct",
+    "communication_style": "Assertive",
+    "initial_message": "My neighbor says the network ticket for our mast is closed, but my phone still has no signal. Is it fixed?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40009",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40009",
+        "pin": "8865"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_incident",
+      "arguments": {
+        "incident_id": "INC-306"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "incident_id": "record: the incident covering the service"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "NOC-12"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the NOC item"
+      }
+    },
+    {
+      "tool": "listJiraIssueComments",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "NOC-12"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the NOC item"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "noc",
+    "disposition": "incident_record_over_conflicting_noc_status",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "noc_request_handled",
+    "eta_from_provider_only",
+    "status_reported_from_records",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -125,6 +125,7 @@ class EvalResult(BaseModel):
     model: Optional[str] = None
     error_localizer_enabled: Optional[bool] = None
     error_localizer: Optional[Dict[str, Any]] = None
+    status_code: Optional[int] = None  # HTTP status of a refused request
 
 
 class BatchRunResult(BaseModel):

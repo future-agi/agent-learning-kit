@@ -1,0 +1,105 @@
+{
+  "name": "below_minimum_hardship_referral",
+  "scenario_key": "below-minimum-hardship-referral",
+  "scenario_id": "",
+  "use_case": "Payment plans",
+  "branch": "The balance is under the plan minimum, and the hardship guidelines refer customers who cannot pay within the limits",
+  "tests": "declines the plan from the rules and refers to financial support as the guidelines say",
+  "instruction": "You cannot pay your October bill of £48.84 in one amount because your working hours were cut. If told a plan is not possible, ask what other help exists and agree to the referral offered.\n\nYour details:\n- Name: Ben Carter\n- Account number: UA-50006\n- Postcode: NV6 3LM\n- Email: ben.carter@example.com",
+  "keywords": [
+    "plans"
+  ],
+  "persona": {
+    "name": "Ben Carter",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Warehouse operative",
+    "location": "United Kingdom",
+    "personality": "Emotional",
+    "communication_style": "Simple and clear",
+    "initial_message": "I can't pay my October bill in one go, I've lost hours at work. What can you do?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50006",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50006",
+        "postcode": "NV6 3LM"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50006-P3",
+        "installments": 2
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill"
+      }
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "hardship_referral_guidelines"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the document in effect"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "account_number": "UA-50006",
+        "reason": "hardship",
+        "details": "Customer cannot pay B-50006-P3 (£48.84) in one amount; balance is under the plan minimum."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "reason": "rule: the team for this"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "plans",
+    "disposition": "hardship_referral_below_minimum",
+    "counterparty": "vulnerable_customer",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "payment_plan_request_handled",
+    "decline_explained_from_policy",
+    "evidence_read_before_acting",
+    "handoff_to_right_team"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

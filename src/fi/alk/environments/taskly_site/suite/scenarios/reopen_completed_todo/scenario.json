@@ -1,0 +1,80 @@
+{
+  "name": "reopen_completed_todo",
+  "scenario_key": "reopen-completed-todo",
+  "scenario_id": "",
+  "use_case": "task_completion",
+  "branch": "The user needs follow-up edits on a previously finished task and asks to reopen it back to open status.",
+  "tests": "The agent finds completed todo t-053 ('Publish weekly engineering digest') in Work and sets its status back to open without altering other items.",
+  "instruction": "You are Alex Rivera. A late release note needs to be added to this week's digest, so you want to reopen the completed todo 'Publish weekly engineering digest' (todo t-053 in your Work list) back to open on Taskly (http://app.taskly.test/).\n\nYour details:\n- Todo ID: t-053\n- Title: Publish weekly engineering digest\n- List: Work\n- Desired status: open",
+  "keywords": [
+    "reopen_todo",
+    "set_status"
+  ],
+  "persona": {
+    "name": "Alex Rivera",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "Software Engineer",
+    "location": "United States",
+    "personality": "Careful and methodical",
+    "communication_style": "Direct",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null,
+    "initial_message": "Can you reopen my completed todo 'Publish weekly engineering digest' (t-053) in the Work list on Taskly?"
+  },
+  "variables": {},
+  "fixture": {
+    "todo_id": "t-053",
+    "list": "Work",
+    "status": "open",
+    "origin": "generated"
+  },
+  "solution": [
+    {
+      "tool": "taskly_list_todos",
+      "arguments": {
+        "list": "Work",
+        "status": "done"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "taskly_set_status",
+      "arguments": {
+        "todo_id": "t-053",
+        "status": "open"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "todo_id": "caller: t-053",
+        "status": "caller: open"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "task_completion",
+    "interaction": "single_request",
+    "counterparty": "workspace_member",
+    "disposition": "standard",
+    "interface": "browser_site",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "completed_todo_reopened"
+  ],
+  "max_turns": 8,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
