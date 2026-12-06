@@ -70,6 +70,7 @@ def test_every_artifact_kind_says_whether_it_is_masked() -> None:
         ArtifactKind.RECORDING_STEREO,
         ArtifactKind.RECORDING_CUSTOMER,
         ArtifactKind.RECORDING_ASSISTANT,
+        ArtifactKind.SCREENSHOT,
         ArtifactKind.BUILD,
         ArtifactKind.RESULT,
         ArtifactKind.LOG,
