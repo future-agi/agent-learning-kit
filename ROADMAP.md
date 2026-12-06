@@ -145,11 +145,11 @@ Status date: 2026-06-22. Release candidate: tag `v1.0.0-rc.1`
   `improve_agent_code` — records a run summary locally by default: a
   deterministic ledger plus a one-line stderr digest, with **zero credentials
   required**.
-- When an API key is present and sync is enabled (`AGENT_LEARNING_SYNC=auto`,
-  the default), the same run additionally emits a trace to the Future AGI
-  dashboard and prints a deep-link URL to that run; with no key — or
-  `AGENT_LEARNING_SYNC=local` — it stays fully local. No workflow ever blocks
-  on the network.
+- Reporting is opt-in. When an API key is present and the user has opted in
+  (`--telemetry auto`, or `ALK_TELEMETRY=auto` / `AGENT_LEARNING_SYNC=auto`
+  as a standing default), the same run additionally emits a trace to the
+  Future AGI dashboard and prints a deep-link URL to that run; by default —
+  keys or not — it stays fully local. No workflow ever blocks on the network.
 - Honest sync reporting: a run is reported `synced` only on an *observed*
   successful export; auth/transport failures surface as `export_failed`
   instead of a false success.

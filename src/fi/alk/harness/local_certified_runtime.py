@@ -32,7 +32,7 @@ from .hosted_entrypoint import (
     peek_simulator_provider_secret_values,
 )
 from .hosted_scheduler import HostedScheduler, ResultReceipt, WorldPool
-from .job import HarnessJob
+from .job import HarnessJob, RuntimeRequirements
 from .process_runtime import (
     ProcessRuntimeProvider,
     default_user_resolver,
@@ -40,6 +40,22 @@ from .process_runtime import (
 )
 from .scenario_source import load_scenarios
 from .secrets import runtime_configuration_value
+
+
+def local_runtime_requirements() -> RuntimeRequirements:
+    """Size a local run from the host, with room for admission of one world."""
+    try:
+        host_total_mb = (
+            os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1024 * 1024)
+        )
+    except (AttributeError, OSError, ValueError):
+        host_total_mb = 4096
+    # Admission reserves 0.5 CPU / 1 GiB plus 0.8 CPU / 0.95 GiB per world.
+    # RuntimeRequirements takes integer CPU units; round up to 2 CPU / 2 GiB.
+    return RuntimeRequirements(
+        cpu_units=max(2, min(os.cpu_count() or 2, 4)),
+        memory_mb=max(2048, min(host_total_mb // 2, 8192)),
+    )
 
 
 class LocalCertifiedRunError(RuntimeError):
@@ -214,6 +230,7 @@ async def run_local_certified(
         # Validation reads a private copy, so the original handoff still exists here.  The
         # execution provider consumes and unlinks it on first provision, exactly like hosted.
         provider = ProcessRuntimeProvider(
+            check_host_engine_binaries=True,
             secrets_path=secrets,
             secret_purpose_map=purposes,
             user_resolver=(

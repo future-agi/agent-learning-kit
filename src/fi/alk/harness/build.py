@@ -90,10 +90,13 @@ def blockers(
             if runtime_owned:
                 continue
             if entry is not None and source_root:
-                from .tool_certification import framework_coordination
+                from .tool_certification import framework_coordination, traced_framework_tool
 
                 if framework_coordination(tool, entry, contract, Path(source_root)):
                     # The framework injects it to coordinate the workers; its calls are observed in the run.
+                    continue
+                if traced_framework_tool(entry, Path(source_root)):
+                    # The agent runs it; bundle_author_v2's source bindings trace its calls.
                     continue
             problems.append(
                 f"{tool.name}: no runnable shipped entrypoint was identified; expose the real "

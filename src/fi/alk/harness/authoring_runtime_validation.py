@@ -141,6 +141,7 @@ def _write_runtime_evidence(
     world_isolation,
     chat_ingress,
     native_observation: bool = False,
+    invariants_skipped: bool = False,
 ) -> None:
     """Seal facts which would otherwise disappear with the validation sandbox."""
 
@@ -196,6 +197,12 @@ def _write_runtime_evidence(
             limitations.append(
                 "No runtime SQL business tables were available for source invariants; "
                 "private application state is not certified by this check"
+            )
+        if invariants_skipped:
+            source_invariants = CheckStatus.NOT_APPLICABLE
+            limitations.append(
+                "source invariants were not re-checked for an uploaded bundle; "
+                "its seed is digest-verified"
             )
     one_world_at_a_time = (
         world_isolation is CheckStatus.NOT_APPLICABLE and not external_provider and not native_observation
@@ -845,6 +852,7 @@ def _runtime_provider(job, secrets: Path, authoring: Path, *, local_runtime: boo
     capabilities = None if local_runtime else outbound.load_capabilities(unlink=False)
     transport = outbound.RequestsTransport()
     return process_runtime.ProcessRuntimeProvider(
+        check_host_engine_binaries=local_runtime,
         secrets_path=secrets,
         secret_purpose_map=hosted_entrypoint.job_secret_purposes(job),
         # A local parity run shares the host/container process namespace and must resolve
@@ -876,6 +884,7 @@ async def validate_once(
     secrets_path=Path("/run/futureagi/secrets.json"),
     local_runtime: bool = False,
     reuse_invariants_only: bool = False,
+    skip_invariants: bool = False,
     review=None,
     readiness_only: bool = False,
 ) -> int:
@@ -1386,17 +1395,25 @@ async def validate_once(
             phase = "environment"
             await provider.reset(runtime, work_directory=work)
             baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
-            print("runtime validation: reviewing source data invariants", flush=True)
-            invariants[:] = await author_invariants(
-                source,
-                authoring,
-                baseline.read_only(),
-                endpoints=runtime.endpoints,
-                reuse_only=reuse_invariants_only,
-            )
-            # Review probes may have effects; none belongs in the test baseline.
-            await provider.reset(runtime, work_directory=work)
-            baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
+            if skip_invariants:
+                print(
+                    "source-data invariants: skipped for an uploaded bundle "
+                    "(seed is digest-verified)",
+                    flush=True,
+                )
+                invariants[:] = []
+            else:
+                print("runtime validation: reviewing source data invariants", flush=True)
+                invariants[:] = await author_invariants(
+                    source,
+                    authoring,
+                    baseline.read_only(),
+                    endpoints=runtime.endpoints,
+                    reuse_only=reuse_invariants_only,
+                )
+                # Review probes may have effects; none belongs in the test baseline.
+                await provider.reset(runtime, work_directory=work)
+                baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
             try:
                 await check_invariants(baseline.read_only(), invariants)
             except ValueError as exc:
@@ -1530,6 +1547,7 @@ async def validate_once(
                     reset_equivalence=CheckStatus.PASSED,
                     world_isolation=world_isolation,
                     chat_ingress=chat_ingress,
+                    invariants_skipped=skip_invariants,
                 )
                 # Freeze the exact bytes that passed the real runtime checks.  Recompiling from
                 # the authoring archive in the execution sandbox can otherwise drift on inputs

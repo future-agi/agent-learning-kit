@@ -39,8 +39,8 @@ TELEMETRY_OFF_VALUE = "off"
 # --- sync mode (Phase 14, W&B `WANDB_MODE` analogue) -------------------------
 # Reconciles the user's "keys present -> dashboard" (W&B-online) intent with the
 # P8 doctrine that emission must NOT auto-sync in release/CI flows. ``auto``
-# (default) emits when keys resolve; ``local`` queues locally + explicit
-# ``runs sync`` only. The kill switch overrides both. The test/gate harness
+# (opt-in) emits when keys resolve; ``local`` (the default) queues locally +
+# explicit ``runs sync`` only. The kill switch overrides both. The test/gate harness
 # pins ``local`` so no internal flow makes a surprise network call.
 SYNC_MODE_ENV = "AGENT_LEARNING_SYNC"
 SYNC_MODE_AUTO = "auto"
@@ -107,13 +107,16 @@ SYNC_STATES = ("local", "metadata", "metadata+content", "queued", "off")
 
 def sync_mode() -> str:
     """The W&B-style telemetry mode (Phase 14). ``off`` when the kill switch is
-    set (it binds everything, P8-D6); otherwise ``AGENT_LEARNING_SYNC`` —
-    ``auto`` (default: emit when keys resolve) or ``local`` (queue only)."""
+    set (it binds everything, P8-D6); otherwise ``auto`` (emit when keys
+    resolve) only after an opt-in (``--telemetry auto``, ``ALK_TELEMETRY=auto``
+    or ``AGENT_LEARNING_SYNC=auto``), and ``local`` (ledger only; sync is an
+    explicit ``agent-learn runs sync``) by default (TH-11282)."""
+
+    from fi.alk import _mode
 
     if kill_switch_on():
         return TELEMETRY_OFF_VALUE
-    value = os.environ.get(SYNC_MODE_ENV, "").strip().lower()
-    return value if value in SYNC_MODES else SYNC_MODE_AUTO
+    return SYNC_MODE_LOCAL if _mode.current().telemetry is _mode.Telemetry.OFFLINE else SYNC_MODE_AUTO
 
 
 def kill_switch_on() -> bool:
@@ -121,7 +124,12 @@ def kill_switch_on() -> bool:
     component including vendored ``fi/*`` (P8-D6; the gate's check 1 statically
     verifies every emission path routes through this one guard)."""
 
-    return os.environ.get(TELEMETRY_ENV, "").strip().lower() == TELEMETRY_OFF_VALUE
+    from fi.alk import _mode
+
+    try:
+        return _mode.current().telemetry is _mode.Telemetry.OFF
+    except _mode.ModeError:
+        return os.environ.get(TELEMETRY_ENV, "").strip().lower() == TELEMETRY_OFF_VALUE
 
 
 def ledger_dir(root: str | Path | None = None) -> Path:

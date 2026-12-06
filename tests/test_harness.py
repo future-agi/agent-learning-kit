@@ -8189,12 +8189,23 @@ def test_the_platform_is_used_only_when_it_is_configured():
 
     from fi.alk.harness.run import platform_evals
 
-    kept = {name: os.environ.pop(name, None) for name in platform_evals.KEYS}
+    # The suite keeps sync local by default; a platform run reports, so clear that here.
+    names = (
+        *platform_evals.KEYS,
+        "ALK_EXECUTION",
+        "ALK_TELEMETRY",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+    )
+    kept = {name: os.environ.pop(name, None) for name in names}
     try:
         assert not platform_evals.configured()
         os.environ["FI_API_KEY"] = "x"
         assert not platform_evals.configured(), "both keys are needed, not one"
         os.environ["FI_SECRET_KEY"] = "y"
+        # Keys alone run locally: platform evals are used only for a platform run.
+        assert not platform_evals.configured()
+        os.environ["ALK_EXECUTION"] = "platform"
         assert platform_evals.configured()
     finally:
         for name, value in kept.items():

@@ -4370,3 +4370,44 @@ def test_each_replacement_is_recorded_with_the_reason_it_was_allowed(tmp_path, m
     [round_] = record["rounds"]
     assert round_["replaced"] == [{"removed": "lost", "reason": "not_solvable"}]
     assert round_["added"] == ["lost-by-email"]
+
+
+def test_missing_managed_engine_binary_fails_without_runtime_repair(tmp_path, monkeypatch):
+    from fi.alk.harness import process_runtime as pr
+    from fi.alk.harness.bundle_v2 import ManagedProcess
+    from fi.alk.harness.diagnostics import RepairOwner
+
+    source, authoring = tmp_path / "source", tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / "agent.py").write_text("pass\n")
+    monkeypatch.setattr(pr.shutil, "which", lambda name: None if name == "redis-server" else "/usr/bin/" + name)
+    manifest = SimpleNamespace(processes=[
+        ManagedProcess(name="cache", kind="managed", user="svc-data", engine="redis", version="7"),
+    ])
+    provider = pr.ProcessRuntimeProvider(check_host_engine_binaries=True)
+    repairs = []
+    diagnostics = []
+
+    async def validate(*args):
+        try:
+            await provider.provision(manifest, source=source, bundle_dir=authoring, work_directory=tmp_path)
+        except pr.ProcessRuntimeError as exc:
+            diagnostics.extend(exc.diagnostics)
+            # validate_once preserves typed diagnostics across its redaction boundary.
+            raise RuntimeValidationError("runtime", str(exc), diagnostics=exc.diagnostics) from None
+
+    async def repair(*args, **kwargs):
+        repairs.append(args)
+        return 0
+
+    with pytest.raises(RuntimeValidationError, match="redis-server"):
+        asyncio.run(validate_and_repair(
+            SimpleNamespace(metadata={"generic_harness_v1": True}), source, authoring,
+            validate=validate, repair=repair,
+        ))
+    assert repairs == []
+    diagnostic, = diagnostics
+    assert diagnostic.code == "host_engine_binary_missing"
+    assert diagnostic.owner is RepairOwner.INFRASTRUCTURE
+    assert not diagnostic.retryable

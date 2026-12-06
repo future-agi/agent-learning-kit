@@ -18,7 +18,7 @@ doctor_checks:
 opt_in_lane: false
 ---
 
-# Account sync: keyed, explicit, metadata by default
+# Account sync: opt-in, keyed, metadata by default
 
 > **Twin:** [`examples/sdk_account_sync.py`](../../examples/sdk_account_sync.py)
 > · emits `agent-learning.run.v1` · offline, no credentials.
@@ -33,7 +33,18 @@ structurally absent, and the `telemetry_boundary` release gate scans both
 `src/fi/alk/` and vendored `src/fi/` for any analytics endpoint or
 network emission reachable without keys.
 
-Consent is the key: when `AGENT_LEARNING_API_KEY` / `FUTURE_AGI_API_KEY` /
+Reporting is opt-in. Keys in your shell are not consent: many people export
+`FI_API_KEY` to trace their own app. By default a run stays on your machine
+even with keys set — no run or trace reporting, no platform evals, no
+automatic ledger sync — and a keyed run prints one line saying so.
+`agent-learn runs sync` stays an explicit upload you run yourself. Opt in for one run with
+`--telemetry auto`, or make it your standing default with
+`export ALK_TELEMETRY=auto` in your shell profile (then `--local-only` opts a
+single run out). There is no settings file; the variable is the switch.
+`--on platform` runs on the platform, so choosing it is the opt-in for that
+run. The legacy `AGENT_LEARNING_SYNC=auto` also opts in.
+
+Once opted in, when `AGENT_LEARNING_API_KEY` / `FUTURE_AGI_API_KEY` /
 `FI_API_KEY` resolve, ledger rows sync to your account over the existing
 fi-instrumentation-otel path (`POST {FI_BASE_URL}/tracer/v1/traces`) — the
 same collector your traces already use. The default payload is **metadata
@@ -94,6 +105,7 @@ address byte-for-byte.
 | Symptom | First-mile class | Doctor check |
 | --- | --- | --- |
 | `sync_enabled` is False with keys exported | `AGENT_LEARNING_TELEMETRY=off` is set — the kill switch overrides keys | `api_key_configured` |
+| runs never appear in your account though keys are exported | reporting is opt-in — pass `--telemetry auto` or set `ALK_TELEMETRY=auto`; `agent-learn runs sync` uploads already-recorded runs | `api_key_configured` |
 | `runs sync --content` refuses with `capture_contract_missing` | the run has no reviewed capture+redaction map — metadata still syncs | `api_key_configured` |
 | `runs sync` reports `deferred` | collector unreachable — the row stays local and syncs later, idempotently | `public_boundary_passed` |
 | a run's exit code changed after enabling sync | telemetry must never block or alter a run — file a bug; never ship | `public_boundary_passed` |

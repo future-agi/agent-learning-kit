@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import json
 import logging
 import os
@@ -687,6 +688,7 @@ async def _live(args: argparse.Namespace) -> int:
 
 
 async def _run(args: argparse.Namespace) -> int:
+    from . import platform
     from .run import run_suite
     from .run.grade import summarise
     from .world.snapshot import require_source_implementation
@@ -737,6 +739,14 @@ async def _run(args: argparse.Namespace) -> int:
     )
     print("\n" + summarise(results))
     print(f"\nspent: ${sum(result.spent_usd for result in results):.4f}")
+    reason = platform.configured()
+    if reason:
+        print(f"not reported to the platform: {reason}")
+    else:
+        _, said = platform.deliver(
+            results, chosen, destination, modality=contract.modality or "text"
+        )
+        print("\n".join(said))
     return 0 if all(result.passed for result in results) else 2
 
 
@@ -857,6 +867,8 @@ def _load_connection_env(source: Path) -> list[str]:
     already supplied by the workspace win: in particular, a worker's container-only credential
     path must never replace the host's model-provider credential path.
     """
+    from fi.alk import _mode
+
     loaded: list[str] = []
     # The sandbox controller always defines this manifest (even as ""), so its presence, never its
     # truthiness, says the repository is the job's: the controller's environment holds the
@@ -888,6 +900,11 @@ def _load_connection_env(source: Path) -> list[str]:
                 if name not in os.environ:
                     os.environ[name] = value
                     loaded.append(name)
+                    if name in _mode.PLATFORM_KEY_NAMES:
+                        names = set(os.environ.get("ALK_REPOSITORY_ENV_NAMES", "").split(","))
+                        names.discard("")
+                        names.add(name)
+                        os.environ["ALK_REPOSITORY_ENV_NAMES"] = ",".join(sorted(names))
                 continue
             if name in CONTROLLER_CONNECTION_NAMES:
                 if name not in os.environ:
@@ -928,7 +945,7 @@ def _load_connection_env(source: Path) -> list[str]:
     return loaded
 
 
-def _declared_connection_env_names(source: Path) -> list[str]:
+def _declared_connection_env_names(source: Path, *, include_reserved: bool = False) -> list[str]:
     """Preserve local source configuration *names* across a sealed-bundle rerun.
 
     The bundle intentionally excludes dotenv values.  Without their names, the local
@@ -948,7 +965,7 @@ def _declared_connection_env_names(source: Path) -> list[str]:
                 name
                 and name[0].isalpha()
                 and name.replace("_", "").isalnum()
-                and not name.startswith("ALK_")
+                and (include_reserved or not name.startswith("ALK_"))
             ):
                 names.add(name)
     return sorted(names)
@@ -1014,9 +1031,6 @@ async def _auto(args: argparse.Namespace) -> int:
     reviewed = getattr(args, "reviewed", None)
     if reviewed is not None:
         reviewed.persist_pin(destination)
-    from fi.simulate.runtime.events import CanonicalEvent
-
-    from .events import BufferedEventSink, EventOutbox
     from .job import (
         AgentConnection,
         ExecutionMode,
@@ -1040,6 +1054,80 @@ async def _auto(args: argparse.Namespace) -> int:
             "environment_value_names": _declared_connection_env_names(source),
         },
     )
+    trace_local = getattr(args, "job", None) is None and observability.enabled()
+    try:
+        if trace_local:
+            observability.begin(
+                job.job_id,
+                job.run_id,
+                {},
+                local=True,
+                secret_values=observability.declared_values({
+                    name: os.environ.get(name, "")
+                    for name in _declared_connection_env_names(source)
+                }),
+            )
+        # `author` (authoring only) never runs: it keeps the authoring stages, as before.
+        if (
+            getattr(args, "job", None) is None
+            and not getattr(args, "authoring_only", False)
+            and os.environ.get("ALK_LEGACY_LANE") != "1"
+        ):
+            from .executor import HarnessExecutor
+            from .job import HarnessStage, SecretRef
+            from .local_certified_runtime import local_runtime_requirements
+
+            job.metadata["generic_harness_v1"] = True
+            job.agent.secret_refs = {
+                name: SecretRef(manager="env", key=name, purpose="target_provider")
+                for name in _declared_connection_env_names(source)
+            }
+            job.runtime = local_runtime_requirements()
+            adjustments = getattr(args, "adjustments_path", None)
+            status = await HarnessExecutor().run(
+                job,
+                source=source,
+                output=destination,
+                model=getattr(args, "model", None),
+                run_model=getattr(args, "run_model", None),
+                adjustments_path=Path(adjustments) if adjustments else None,
+            )
+            from .sessions import record_run
+
+            record_run(destination, name=name, source=source, where='local', stage=status.stage.value)
+            if status.stage is HarnessStage.COMPLETED:
+                return 2 if status.detail == "agent checks failed" else 0
+            # Repair hides the specific code (the live gate ended generic), so key on the source shape.
+            if any((source / name).exists() for name in (
+                "compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml",
+                "Dockerfile",
+            )):
+                print(
+                    "this agent's Compose/Docker setup is not supported by the certified lane yet; "
+                    "rerun with ALK_LEGACY_LANE=1",
+                    file=sys.stderr,
+                )
+            return 1
+        return await _auto_stages(args, source, name, destination, loaded_connection, job)
+    finally:
+        if trace_local:
+            observability.end()
+
+
+async def _auto_stages(
+    args: argparse.Namespace,
+    source: Path,
+    name: str,
+    destination: Path,
+    loaded_connection: list[str],
+    job: Any,
+) -> int:
+    """Run the stages within the caller's tracing lifetime."""
+    reviewed = getattr(args, "reviewed", None)
+    from fi.simulate.runtime.events import CanonicalEvent
+
+    from .events import BufferedEventSink, EventOutbox
+
     (destination / "job.json").write_text(
         job.model_dump_json(indent=2) + "\n", encoding="utf-8"
     )
@@ -1506,6 +1594,9 @@ async def _auto(args: argparse.Namespace) -> int:
         print(f"\nautomatic authoring complete: {destination}")
         return 0
 
+    from .sessions import record_run
+
+    record_run(destination, name=name, source=source, where='local', stage='completed')
     from .artifacts import ArtifactIntegrityError, seal_artifacts
 
     emit("harness.stage.started", "uploading_artifacts")
@@ -1576,6 +1667,24 @@ async def _chat(args: argparse.Namespace) -> int:
     if conversation.out and (conversation.out / FAILURE_FILE).is_file():
         _report_failure_file(conversation.out)
         return EXIT_REFUSED
+    return 0
+
+
+def _mode_flags() -> argparse.ArgumentParser:
+    """The flags every harness subcommand takes, so the notice's advice always parses."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--on", choices=("local", "platform"), default=None)
+    parser.add_argument("--telemetry", choices=("auto", "on", "offline", "off"), default=None)
+    parser.add_argument("--local-only", action="store_true")
+    return parser
+
+
+async def _sessions(args: argparse.Namespace) -> int:
+    from .sessions import listed_runs
+
+    for session in listed_runs(Path(args.out) if args.out else None):
+        details = ' '.join(str(value) for value in (session.bundle_digest, session.job_id, session.url) if value)
+        print(f'[{session.where}] {session.id} {session.agent} {session.stage} {details}'.rstrip())
     return 0
 
 
@@ -1699,8 +1808,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-harness", description=__doc__)
     # Talking to it is the way in, so that is what happens when you just start it.
     sub = parser.add_subparsers(dest="stage", required=False)
+    add = functools.partial(sub.add_parser, parents=[_mode_flags()])
+    listing = sub.add_parser('sessions', aliases=['list'], help='list local and platform runs')
+    listing.add_argument('action', nargs='?', choices=['list'])
+    listing.add_argument('--out', help='session root (defaults to artifacts/sessions)')
+    listing.set_defaults(run=_sessions)
 
-    understand = sub.add_parser(
+
+    understand = add(
         "understand", help="read an agent and produce its contract"
     )
     understand.add_argument("--name", required=True, help="what to call this agent")
@@ -1718,7 +1833,7 @@ def build_parser() -> argparse.ArgumentParser:
     understand.add_argument("--model", default=None, help=argparse.SUPPRESS)
     understand.set_defaults(run=_understand, interactive=True)
 
-    world = sub.add_parser("build", help="build the world from an agent's contract")
+    world = add("build", help="build the world from an agent's contract")
     world.add_argument("--name", required=True, help="which agent")
     world.add_argument("--out", default=None, help="artifact directory")
     world.add_argument(
@@ -1734,7 +1849,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     world.set_defaults(run=_build, interactive=True)
 
-    environment = sub.add_parser(
+    environment = add(
         "environment", help="start, inspect, or stop the runtime shipped by an agent"
     )
     environment.add_argument("action", choices=("up", "status", "reset", "down"))
@@ -1749,7 +1864,7 @@ def build_parser() -> argparse.ArgumentParser:
     environment.add_argument("--out", required=True, help="session artifact directory")
     environment.set_defaults(run=_environment)
 
-    scenarios = sub.add_parser(
+    scenarios = add(
         "scenarios", help="write the scenarios to test the agent with"
     )
     scenarios.add_argument("--name", required=True, help="which agent")
@@ -1780,7 +1895,7 @@ def build_parser() -> argparse.ArgumentParser:
     scenarios.add_argument("--job", type=Path, default=None, help=argparse.SUPPRESS)
     scenarios.set_defaults(run=_scenarios, interactive=True)
 
-    live = sub.add_parser(
+    live = add(
         "live", help="run the scenarios against the real agent, as a conversation"
     )
     live.add_argument("--name", required=True, help="which agent")
@@ -1793,7 +1908,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     live.set_defaults(run=_live, interactive=True)
 
-    runs = sub.add_parser("run", help="run the scenarios and grade what happened")
+    runs = add("run", help="run the scenarios and grade what happened")
     runs.add_argument("--name", required=True, help="which agent")
     runs.add_argument("--out", default=None, help="artifact directory")
     runs.add_argument(
@@ -1813,7 +1928,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     runs.set_defaults(run=_run)
 
-    simulation = sub.add_parser(
+    simulation = add(
         "simulate",
         help="run through the agent modality and shipped runtime inferred from its contract",
     )
@@ -1825,7 +1940,7 @@ def build_parser() -> argparse.ArgumentParser:
     simulation.add_argument("--model", default=None, help=argparse.SUPPRESS)
     simulation.set_defaults(run=_simulate)
 
-    auto = sub.add_parser(
+    auto = add(
         "auto",
         help="from one agent source connection, build everything and run unattended",
     )
@@ -1846,9 +1961,13 @@ def build_parser() -> argparse.ArgumentParser:
     auto.add_argument("--count", type=int, default=10, help="number of scenarios")
     auto.add_argument("--model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--run-model", default=None, help=argparse.SUPPRESS)
+    auto.add_argument("--keep-platform-secrets", action="store_true")
+    build_choice = auto.add_mutually_exclusive_group()
+    build_choice.add_argument("--use-bundle", action="store_true")
+    build_choice.add_argument("--fresh-build", action="store_true")
     auto.set_defaults(run=_auto)
 
-    author = sub.add_parser(
+    author = add(
         "author",
         help=(
             "understand an agent, create its logical environment, and write scenarios "
@@ -1871,7 +1990,7 @@ def build_parser() -> argparse.ArgumentParser:
     author.add_argument("--model", default=chosen_model(), help=argparse.SUPPRESS)
     author.set_defaults(run=_auto, authoring_only=True, run_model=None)
 
-    chat = sub.add_parser(
+    chat = add(
         "chat",
         help="one conversation: understand, build the world, write the scenarios",
     )
@@ -1885,7 +2004,7 @@ def build_parser() -> argparse.ArgumentParser:
     chat.add_argument("--out", default=None, help=argparse.SUPPRESS)
     chat.set_defaults(run=_chat)
 
-    inspect_image = sub.add_parser(
+    inspect_image = add(
         "inspect-image",
         help="inspect a pinned container image, optionally prove reset+grading and seal a release",
     )
@@ -2003,6 +2122,40 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if getattr(args, "run", None) is None:
         args = parser.parse_args([*(argv or []), "chat"])
+    if args.run is _sessions:
+        return asyncio.run(args.run(args))
+    from fi.alk import _mode
+
+    execution = getattr(args, "on", None)
+    telemetry = getattr(args, "telemetry", None)
+    submits = args.run is _auto and not getattr(args, "authoring_only", False)
+    if execution == "platform" and not submits:
+        parser.error("`--on platform` is only supported by `harness auto`")
+    if getattr(args, "local_only", False):
+        if execution == "platform" or telemetry not in (None, "off"):
+            parser.error("--local-only conflicts with --on platform or --telemetry other than off")
+        execution, telemetry = "local", "off"
+    try:
+        mode = _mode.resolve(execution=execution, telemetry=telemetry)
+        _mode.export(mode)
+        _mode.require_keys(mode)
+    except _mode.ModeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if message := _mode.notice(mode):
+        print(message, file=sys.stderr)
+    if mode.execution is _mode.Execution.PLATFORM and submits:
+        from .submit import submit
+
+        if mode.telemetry is _mode.Telemetry.OFF:
+            print("a platform run is always recorded on the platform; --telemetry off only skips copying results back", file=sys.stderr)
+        source = Path(args.path).expanduser().resolve()
+        name = (args.name or source.name).strip()
+        out = Path(args.out).expanduser().resolve() if args.out else artifact_dir(new_id(name))
+        return asyncio.run(submit(source=source, out=out, name=name, count=args.count,
+                                  interactive=sys.stdin.isatty(),
+                                  keep_platform_secrets=args.keep_platform_secrets,
+                                  use_bundle=args.use_bundle, fresh_build=args.fresh_build))
     return asyncio.run(args.run(args))
 
 
