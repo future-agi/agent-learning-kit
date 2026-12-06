@@ -50,11 +50,18 @@ class LiveRun:
     def met(self) -> int:
         return sum(1 for one in self.settled if one.held)
 
-    def line(self) -> str:
-        mark = "PASS" if self.settled and self.met == len(self.settled) else "FAIL"
+    @property
+    def verdict(self) -> str:
         if self.problems:
-            mark = "VOID"
-        return f"{mark}  {self.scenario}  {self.met}/{len(self.settled)} sub-goals settled by code"
+            return "VOID"
+        if self.met != len(self.settled):
+            return "FAIL"
+        if self.judged:
+            return "PENDING"
+        return "PASS" if self.settled else "FAIL"
+
+    def line(self) -> str:
+        return f"{self.verdict}  {self.scenario}  {self.met}/{len(self.settled)} sub-goals settled by code"
 
 
 def scoped_agent_name(base: str, scenario: str) -> str:

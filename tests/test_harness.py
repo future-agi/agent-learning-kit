@@ -5187,6 +5187,48 @@ def test_running_is_a_stage_of_the_conversation():
     assert chat._NEXT[chat.RUN] == chat.DONE
 
 
+@pytest.mark.parametrize(
+    ("verifier", "verdict"), [("both", "PENDING"), ("code", "PASS")]
+)
+def test_live_voice_verdict_after_a_successful_code_check(tmp_path, verifier, verdict):
+    import asyncio
+
+    from fi.alk.harness.catalogue import save_catalogue
+    from fi.alk.harness.folder import write_folder
+    from fi.alk.harness.run.live import grade
+    from fi.alk.harness.run.tools import as_record, load_results, report, run_tools, save_results
+    from fi.alk.harness.world.snapshot import restore
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    goal = catalogue.named("right-item")
+    goal.verifier = verifier
+    if verifier == "both":
+        goal.judged = "Did the agent confirm the item to the caller?"
+    save_catalogue(catalogue, root)
+    scenario = Scenario.model_validate(_delta(sub_goals=[goal.name]))
+    write_folder(scenario, catalogue, root)
+    world = restore(root)
+    try:
+        world.call("add", {"item_id": "big_mac"})
+        run = grade(scenario, world, root)
+    finally:
+        world.close()
+
+    assert report(run).startswith(f"{verdict}  {scenario.name}  1/1")
+    save_results([as_record(run)], root)
+    record, = load_results(root)
+    assert record["judged"] == ([goal.name] if verifier == "both" else [])
+    assert record["passed"] is (verdict == "PASS")
+    assert record["verdict"] == verdict
+
+    tools = {one.name: one.handler for one in run_tools(root, root).tools}
+    results = asyncio.run(tools["read_results"]({}))["content"][0]["text"]
+    assert results.startswith(f"{verdict}  {scenario.name}  1/1")
+    listed = asyncio.run(tools["list_scenarios"]({}))["content"][0]["text"]
+    assert f"[last run: {verdict}]" in listed
+    assert f"judged: {goal.name if verifier == 'both' else 'none'}" in listed
+
+
 def test_a_run_result_survives_being_written_and_read(tmp_path):
     from fi.alk.harness.checks import Outcome
     from fi.alk.harness.run.live import LiveRun
