@@ -59,16 +59,20 @@ def _extract_result(eval_name: str, batch: Any, latency_ms: float) -> EvalResult
             error="Evaluator returned no results",
             latency_ms=latency_ms,
         )
+    metadata = {
+        k: getattr(r, k) for k in ("eval_id", "output_type")
+        if getattr(r, k, None) is not None
+    }
+    reason = r.reason or ""
+    if r.output is None:
+        # An unfinished row is not a completed evaluation with an empty score.
+        return EvalResult(
+            eval_name=eval_name, status="failed", error=reason or "Evaluation returned no output",
+            reason=reason, latency_ms=latency_ms, metadata=metadata,
+        )
     return EvalResult(
-        eval_name=eval_name,
-        score=_normalise_score(r.output),
-        reason=r.reason or "",
-        latency_ms=latency_ms,
-        metadata={
-            k: getattr(r, k, None)
-            for k in ("eval_id", "output_type")
-            if getattr(r, k, None) is not None
-        },
+        eval_name=eval_name, score=_normalise_score(r.output),
+        reason=reason, latency_ms=latency_ms, metadata=metadata,
     )
 
 

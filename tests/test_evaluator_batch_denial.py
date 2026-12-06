@@ -78,7 +78,7 @@ class _FakeBackend:
     the backend sends.
     """
 
-    def __init__(self, replies: list[tuple], polls: dict[str, list[tuple]] | None = None) -> None:
+    def __init__(self, replies: list[tuple], polls: dict[str, list[tuple | None]] | None = None) -> None:
         self.replies = replies
         self.polls = polls or {}
         self.posts: list[dict] = []
@@ -111,10 +111,14 @@ class _FakeBackend:
                     self._send(400, {"status": False, "result": "Evaluation not found."})
                     return
                 seen = backend.gets.count(eval_id)
-                self._send(*script[min(seen, len(script)) - 1])
+                reply = script[min(seen, len(script)) - 1]
+                if reply is None:  # drop the connection before sending a response
+                    self.close_connection = True
+                    return
+                self._send(*reply)
 
-            def _send(self, status: int, payload: dict, headers: dict | None = None) -> None:
-                data = json.dumps(payload).encode()
+            def _send(self, status: int, payload: dict | bytes, headers: dict | None = None) -> None:
+                data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
@@ -157,7 +161,7 @@ class _FakeClock:
         self.now += seconds
 
 
-def _evaluate(backend: _FakeBackend, texts: list[str], clock: _FakeClock | None = None, **options):
+def _evaluate(backend: _FakeBackend, inputs: list[str] | dict, clock: _FakeClock | None = None, **options):
     evaluator = Evaluator(
         fi_api_key=API_KEY,
         fi_secret_key="synthetic-secret-key",
@@ -171,7 +175,7 @@ def _evaluate(backend: _FakeBackend, texts: list[str], clock: _FakeClock | None 
     options.setdefault("skip_input_mapping", True)
     return evaluator.evaluate(
         eval_templates=EVAL_NAME,
-        inputs={"text": texts},
+        inputs=inputs if isinstance(inputs, dict) else {"text": inputs},
         **options,
     )
 
@@ -364,8 +368,11 @@ def test_rows_unfinished_at_the_deadline_name_their_eval_id_and_are_not_resent(m
     polled = [config for config in sent if config.method is HttpMethod.GET]
     assert len(polled) == len(backend.gets)
     assert all(config.retry_attempts == 1 for config in polled)
-    assert all(1 <= config.timeout <= 10 for config in polled)
-    assert polled[-1].timeout == 6
+    for config in polled:
+        connect, read = config.timeout
+        assert min(connect, read) >= 1 and connect + read <= 10
+    assert polled[0].timeout == (5, 5)
+    assert polled[-1].timeout == (3, 3)
     assert backend.gets.count("row-0") == 1
     assert backend.gets.count("row-1") > 1
 
@@ -376,6 +383,16 @@ def test_rows_unfinished_at_the_deadline_name_their_eval_id_and_are_not_resent(m
     assert "row-1" in unfinished.reason
     assert "processing" in unfinished.reason
     assert unfinished.status_code is None
+
+
+def test_no_get_starts_with_less_than_two_seconds_left(monkeypatch):
+    monkeypatch.setattr("fi.evals.evaluator._ASYNC_POLL_DEADLINE", 3.5)
+    with _FakeBackend([_accepted("row-0", "row-1")]) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert not backend.gets  # the initial sleep left only 1.5 s for both phases
+    assert [row.eval_id for row in result.eval_results] == ["row-0", "row-1"]
+    assert all(row.output is None and "did not finish" in row.reason for row in result.eval_results)
 
 
 @pytest.mark.parametrize(
@@ -403,9 +420,62 @@ def test_a_failed_row_keeps_the_failure_shape(denial, status_code):
     assert passed.output == "Passed"
 
 
-def test_a_row_whose_result_cannot_be_read_names_its_eval_id():
-    # The backend answers 400 for an id it does not know: final, not polled again.
-    polls = {"row-0": [_row("row-0", "completed", "Passed")]}
+@pytest.mark.parametrize("inner, fields, reason, code", [
+    (None, {"error_message": "Too many evaluations", "denial": {"code": "rate_limited"}},
+     "Too many evaluations", 429),
+    ("No verdict", {"reason": "Quota exhausted", "denial": {"code": "FREE_TIER_LIMIT"}},
+     "Quota exhausted", 402),
+    ("Worker stopped", {}, "Worker stopped", None),
+])
+def test_failed_row_without_a_record_is_final(inner, fields, reason, code):
+    payload = {"eval_status": "failed", "result": inner, **fields}
+    polls = {
+        "row-0": [(200, {"status": True, "result": payload})],
+        "row-1": [_row("row-1", "completed", "Passed")],
+    }
+    with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert backend.gets == ["row-0", "row-1"]
+    failed, passed = result.eval_results
+    assert (failed.eval_id, failed.output, failed.reason, failed.status_code) == ("row-0", None, reason, code)
+    assert passed.output == "Passed"
+
+
+def test_unknown_status_is_final():
+    polls = {
+        "row-0": [_row("row-0", "mystery", "Passed")],
+        "row-1": [_row("row-1", "completed", "Passed")],
+    }
+    with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert backend.gets == ["row-0", "row-1"]
+    invalid = result.eval_results[0]
+    assert invalid.eval_id == "row-0" and invalid.output is None
+    assert "EVALUATION_RESULT_INVALID" in invalid.reason and "row-0" in invalid.reason
+
+
+@pytest.mark.parametrize(
+    "first", [(404, {}), (408, {}), (429, {}), (503, {}), None, (200, b"{")],
+    ids=["lag", "timeout", "throttled", "unavailable", "dropped", "unreadable"],
+)
+def test_transient_get_failure_then_completion(first):
+    polls = {
+        "row-0": [first, _row("row-0", "completed", "Passed")],
+        "row-1": [_row("row-1", "completed", "Passed")],
+    }
+    with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 1
+    assert backend.gets == ["row-0", "row-1", "row-0"]
+    assert [(row.eval_id, row.output) for row in result.eval_results] == [("row-0", "Passed"), ("row-1", "Passed")]
+
+
+@pytest.mark.parametrize("code", [400, 401, 403])
+def test_a_row_whose_result_cannot_be_read_names_its_eval_id(code):
+    polls = {"row-0": [_row("row-0", "completed", "Passed")], "row-1": [(code, {})]}
     with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
         result = _evaluate(backend, ["a", "b"])
 
@@ -414,12 +484,45 @@ def test_a_row_whose_result_cannot_be_read_names_its_eval_id():
     unread = result.eval_results[1]
     assert unread.output is None
     assert unread.eval_id == "row-1"
-    assert "row-1" in unread.reason
+    assert "row-1" in unread.reason and f"HTTP {code}" in unread.reason
 
 
-def test_single_row_with_is_async_omitted_stays_one_blocking_request():
+@pytest.mark.parametrize("ids", [[], ["row-0"], ["row-0", "row-1", "extra"]])
+def test_acknowledgement_count_does_not_change_batch_size(ids):
+    polls = {i: [_row(i, "completed", "Passed")] for i in ids[:2]}
+    with _FakeBackend([_accepted(*ids)], polls) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 1 and backend.gets == ids[:2]
+    assert len(result.eval_results) == 2
+    for i, row in enumerate(result.eval_results):
+        if i < len(ids):
+            assert (row.eval_id, row.output) == (ids[i], "Passed")
+        else:
+            assert row.eval_id is None and row.output is None
+            assert "EVALUATION_RESULT_INVALID" in row.reason
+
+
+def test_missing_acknowledgement_slot_does_not_shift_later_ids():
+    status, body = _accepted("row-1")
+    body["result"][0]["evaluations"].insert(0, None)
+    polls = {"row-1": [_row("row-1", "completed", "Passed")]}
+    with _FakeBackend([(status, body)], polls) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    invalid, completed = result.eval_results
+    assert invalid.output is None and "EVALUATION_RESULT_INVALID" in invalid.reason
+    assert (completed.eval_id, completed.output) == ("row-1", "Passed")
+    assert backend.gets == ["row-1"]
+
+
+@pytest.mark.parametrize("inputs", [
+    {"text": ["a"]}, {"text": "string"}, {"text": {"a": 1, "b": 2}},
+    {"text": None}, {"text": []}, {"text": "scalar", "other": ["a", "b"]},
+])
+def test_single_row_with_is_async_omitted_stays_one_blocking_request(inputs):
     with _FakeBackend([_ran(1)]) as backend:
-        result = _evaluate(backend, ["a"])
+        result = _evaluate(backend, inputs)
 
     assert len(backend.posts) == 1
     assert backend.posts[0]["is_async"] is False

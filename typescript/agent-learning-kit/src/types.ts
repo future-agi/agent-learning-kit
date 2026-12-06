@@ -138,6 +138,10 @@ interface EvalResult {
    * the local metric's own reason string.
    */
   reason?: string;
+  /** Backend failure message on a failed async poll. Read explicitly; not included in JSON diagnostics. */
+  readonly error_message?: string;
+  /** Equivalent blocking-request status for a polled usage denial. */
+  status_code?: 402 | 429;
   /** Execution time in seconds */
   runtime: number;
   /** Type of output ('score', 'boolean', 'json', 'text') */

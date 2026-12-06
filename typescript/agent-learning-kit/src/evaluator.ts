@@ -269,16 +269,21 @@ export class EvalInfoResponseHandler extends ResponseHandler<Record<string, any>
     }
 }
 
-// Status poll for one async row. 400 (unknown id) is terminal for that row;
-// other non-200 answers are retryable until the poll deadline.
+class FinalPollRequestError extends Error {}
+
+// Only unknown-id and auth responses are terminal. In particular, a newly
+// submitted id can give a 404 until the replica sees it.
 class EvalPollResponseHandler extends ResponseHandler<any, any> {
     public static _parseSuccess(response: AxiosResponse): any {
-        return responseData(response, 'EVALUATION_RESULT_INVALID');
+        const body = responseData(response, 'EVALUATION_RESULT_INVALID');
+        // Axios can return undecoded text instead of throwing on truncated JSON.
+        // There is no status to classify until a response can be read.
+        if (typeof body === 'string') throw new Error('EVALUATION_REQUEST_FAILED');
+        return body;
     }
 
     public static _handleError(response: AxiosResponse): never {
-        if (response?.status === 400) throw new Error('EVALUATION_POLL_REJECTED');
-        if (response?.status === 401 || response?.status === 403) throw new InvalidAuthError();
+        if ([400, 401, 403].includes(response?.status)) throw new FinalPollRequestError();
         throw new Error('EVALUATION_REQUEST_FAILED');
     }
 }
@@ -536,15 +541,16 @@ export class Evaluator extends APIKeyAuth {
         const groups = body.result;
         const evaluations = Array.isArray(groups) && groups.length === 1 && groups[0] && typeof groups[0] === 'object'
             ? groups[0].evaluations : undefined;
-        if (!Array.isArray(evaluations) || evaluations.length === 0) return notSubmitted('EVALUATION_RESULT_INVALID');
+        const rowCount = inputRowCount(payload.inputs);
 
-        // The returned ids are the row order (one per input row, in input order).
+        // The submitted batch determines the slots, not the number of ids returned.
         type RowState = 'pending' | 'completed' | 'failed' | 'incomplete';
         const ids: (string | undefined)[] = [];
         const names: string[] = [];
         const rows: (EvalResult | null)[] = [];
         const states: RowState[] = [];
-        for (const evaluation of evaluations) {
+        for (let i = 0; i < rowCount; i++) {
+            const evaluation = Array.isArray(evaluations) ? evaluations[i] : undefined;
             const usable = evaluation && typeof evaluation === 'object' && !Array.isArray(evaluation);
             const id = usable && typeof evaluation.eval_id === 'string' && evaluation.eval_id.trim() ? evaluation.eval_id as string : undefined;
             const name = usable && typeof evaluation.name === 'string' ? evaluation.name as string : evalName;
@@ -591,8 +597,7 @@ export class Evaluator extends APIKeyAuth {
     }
 
     // Returns undefined while the row is still pending or after a retryable
-    // poll error; otherwise the row's terminal result. Backend error text is
-    // never copied onto the row.
+    // poll error; otherwise the row's terminal result.
     private async _pollAsyncRow(
         evalId: string,
         name: string,
@@ -614,8 +619,7 @@ export class Evaluator extends APIKeyAuth {
         } catch (error) {
             let permanent = false;
             try {
-                permanent = error instanceof InvalidAuthError ||
-                    (error instanceof Error && error.message === 'EVALUATION_POLL_REJECTED');
+                permanent = error instanceof FinalPollRequestError || error instanceof InvalidAuthError;
             } catch { /* A hostile rejected value is not a diagnostic channel. */ }
             return permanent ? terminal('EVALUATION_REQUEST_FAILED') : undefined;
         }
@@ -632,10 +636,23 @@ export class Evaluator extends APIKeyAuth {
         if (status === 'pending' || status === 'processing') return undefined;
 
         const parentState = terminalState({ ...payload, eval_status: status });
-        if (parentState === 'incomplete') return terminal('EVALUATION_RESULT_INVALID');
+        if (parentState === 'incomplete' && status !== 'failed') return terminal('EVALUATION_RESULT_INVALID');
         const failedVerdict = status === 'failed' || parentState === 'failed';
         const inner = payload.result;
-        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        const hasRecord = inner !== null && typeof inner === 'object' && !Array.isArray(inner);
+        const withFailureDetails = (row: EvalResult): EvalResult => {
+            const source = hasRecord ? inner : payload;
+            const message = [source.error_message, source.reason, inner].find(v => typeof v === 'string' && v);
+            // Keep failure text available to the caller without copying it to
+            // the fixed reason code or into logs when the row is serialized.
+            if (message) Object.defineProperty(row, 'error_message', { value: message });
+            const denial = source.denial;
+            if (denial && typeof denial === 'object' && !Array.isArray(denial)) {
+                row.status_code = typeof denial.code === 'string' && denial.code.toLowerCase() === 'rate_limited' ? 429 : 402;
+            }
+            return row;
+        };
+        if (hasRecord && parentState !== 'incomplete') {
             const batch = completedBatch({ eval_results: [{
                 ...inner,
                 output: 'output' in inner ? inner.output : inner.value,
@@ -643,12 +660,16 @@ export class Evaluator extends APIKeyAuth {
             }] });
             const parsed = batch.eval_results[0];
             if (parsed && (batch.status === 'completed' || batch.status === 'failed')) {
-                return { row: { ...parsed, name: parsed.name ?? name, eval_id: evalId }, state: batch.status };
+                const row = { ...parsed, name: parsed.name ?? name, eval_id: evalId };
+                return { row: failedVerdict ? withFailureDetails(row) : row, state: batch.status };
             }
         }
         // A failed row without a usable output (for example a credit or rate
         // denial) is reported as failed; it carries no verdict.
-        return failedVerdict ? terminal('EVALUATION_FAILED') : terminal('EVALUATION_RESULT_INVALID');
+        if (!failedVerdict) return terminal('EVALUATION_RESULT_INVALID');
+        const failure = terminal('EVALUATION_FAILED');
+        withFailureDetails(failure.row);
+        return failure;
     }
 
     private async _get_eval_info(evalName: string): Promise<Record<string, any>> {

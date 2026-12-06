@@ -123,10 +123,14 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(JSON.stringify(result)).not.toContain('BACKEND_REASON_TEXT');
     });
 
-    it('keeps a single non-agent row on the blocking request', async () => {
+    it.each([
+        { kind: 'string', first: 'a multi-character query' },
+        { kind: 'dict', first: { a: 'one', b: 'two' } },
+    ])('counts a $kind first input as one blocking row', async ({ first }) => {
         mockRequest.mockResolvedValue({ eval_results: [{ name: 'factual_accuracy', output: 1, reason: '', runtime: 0 }] });
 
-        const result = await evaluator.evaluate('factual_accuracy', { query: 'q', response: 'r' });
+        // The runtime also accepts native objects and serializes them for the API.
+        const result = await evaluator.evaluate('factual_accuracy', { query: first as any, response: 'r' });
 
         expect(mockRequest).toHaveBeenCalledTimes(1);
         expect(mockRequest.mock.calls[0][0].json.is_async).toBe(false);
@@ -218,7 +222,7 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(result.eval_results.map(row => row?.eval_id)).toEqual(['id-a', 'id-b']);
     });
 
-    it('maps failed rows without backend text next to completed rows', async () => {
+    it('keeps inner failure details without putting backend text into diagnostics', async () => {
         route(ack(['id-a', 'id-b', 'id-c']), {
             'id-a': [completed('id-a', 0.5)], 'id-b': [failed('id-b', null)], 'id-c': [failed('id-c', 0.1)],
         });
@@ -227,14 +231,35 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
 
         expect(result.eval_results[0]).toMatchObject({ eval_id: 'id-a', output: 0.5, failure: false, reason: 'EVALUATION_COMPLETED' });
         expect(result.eval_results[1]).toEqual({
-            name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_FAILED', runtime: 0, eval_id: 'id-b',
+            name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_FAILED', runtime: 0, eval_id: 'id-b', status_code: 402,
         });
+        expect(result.eval_results[1]?.error_message).toBe('BACKEND_DENIAL_TEXT');
         expect(result.eval_results[2]).toMatchObject({ eval_id: 'id-c', output: 0.1, failure: true, reason: 'EVALUATION_FAILED' });
         expect(result.status).toBe('incomplete');
         const text = JSON.stringify(result);
         expect(text).not.toContain('BACKEND_DENIAL_TEXT');
         expect(text).not.toContain('BACKEND_DENIAL_CODE');
         expect(text).not.toContain('BACKEND_REASON_TEXT');
+    });
+
+    it.each([
+        { inner: null, fields: { error_message: 'Too many evaluations', denial: { code: 'rate_limited' } }, message: 'Too many evaluations', code: 429 },
+        { inner: 'No verdict', fields: { reason: 'Quota exhausted', denial: { code: 'FREE_TIER_LIMIT' } }, message: 'Quota exhausted', code: 402 },
+        { inner: 'Worker stopped', fields: {}, message: 'Worker stopped', code: undefined },
+    ])('finalizes a failed non-record result: $message', async ({ inner, fields, message, code }) => {
+        route(ack(['id-a', 'id-b']), {
+            'id-a': [{ status: 200, data: { status: true, result: { eval_status: 'failed', result: inner, ...fields } } }],
+            'id-b': [completed('id-b', 0.3)],
+        });
+
+        const result = await evaluator.evaluate('factual_accuracy', batchInputs);
+        expect(getCalls.map(call => call.id)).toEqual(['id-a', 'id-b']);
+        const row = result.eval_results[0];
+        expect(row).toMatchObject({ eval_id: 'id-a', output: null, failure: true, reason: 'EVALUATION_FAILED' });
+        expect(row?.error_message).toBe(message);
+        expect(row?.status_code).toBe(code);
+        expect(JSON.stringify(result)).not.toContain(message);
+        expect(result.eval_results[1]?.output).toBe(0.3);
     });
 
     it('reports a failed verdict batch as failed when every row has an output', async () => {
@@ -246,22 +271,40 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(result.reasonCode).toBe('EVALUATION_FAILED');
     });
 
-    it('stops polling an id the server rejects and retries a transient poll error', async () => {
+    it.each([400, 401, 403])('stops polling after HTTP %i', async status => {
         route(ack(['id-a', 'id-b']), {
-            'id-a': [{ status: 400, data: { status: false, result: 'BACKEND_UNKNOWN_ID_TEXT' } }],
-            'id-b': [{ status: 503, data: {} }, new Error('socket hang up'), completed('id-b', 0.3)],
+            'id-a': [{ status, data: { status: false, result: 'BACKEND_UNKNOWN_ID_TEXT' } }],
+            'id-b': [completed('id-b', 0.3)],
         });
 
         const result = await evaluator.evaluate('factual_accuracy', batchInputs);
 
-        expect(getCalls.filter(call => call.id === 'id-a')).toHaveLength(1);
-        expect(getCalls.filter(call => call.id === 'id-b')).toHaveLength(3);
+        expect(getCalls.map(call => call.id)).toEqual(['id-a', 'id-b']);
         expect(result.eval_results[0]).toEqual({
             name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_REQUEST_FAILED', runtime: 0, eval_id: 'id-a',
         });
         expect(result.eval_results[1]).toMatchObject({ eval_id: 'id-b', output: 0.3, reason: 'EVALUATION_COMPLETED' });
         expect(result.status).toBe('incomplete');
         expect(JSON.stringify(result)).not.toContain('BACKEND_UNKNOWN_ID_TEXT');
+    });
+
+    it.each([
+        ...[404, 408, 429, 503].map(status => ({ kind: `HTTP ${status}`, first: { status, data: {} } })),
+        { kind: 'dropped connection', first: new Error('socket hang up') },
+        { kind: 'transport timeout', first: new Error('timed out') },
+        { kind: 'unreadable body', first: { status: 200, data: '{' } },
+        { kind: 'transport error with rejection-like text', first: new Error('EVALUATION_POLL_REJECTED') },
+    ])('retries $kind and completes on the next GET', async ({ first }) => {
+        route(ack(['id-a', 'id-b']), {
+            'id-a': [first, completed('id-a', 0.2)],
+            'id-b': [completed('id-b', 0.3)],
+        });
+
+        const result = await evaluator.evaluate('factual_accuracy', batchInputs);
+        expect(posts()).toHaveLength(1);
+        expect(getCalls.map(call => call.id)).toEqual(['id-a', 'id-b', 'id-a']);
+        expect(result.eval_results.map(row => row?.output)).toEqual([0.2, 0.3]);
+        expect(result.status).toBe('completed');
     });
 
     it('treats an unknown status as a terminal invalid row', async () => {
@@ -280,8 +323,6 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
     it.each([
         ['a rejected request', new Error('HTTP 500'), 'EVALUATION_REQUEST_FAILED'],
         ['a backend refusal', { status: false, result: 'BACKEND_REFUSAL_TEXT' }, 'EVALUATION_REQUEST_FAILED'],
-        ['an empty acknowledgement', { status: true, result: [] }, 'EVALUATION_RESULT_INVALID'],
-        ['no evaluations', { status: true, result: [{ evaluations: [] }] }, 'EVALUATION_RESULT_INVALID'],
     ])('returns an incomplete row, never resubmitting, on %s', async (_label, post, reason) => {
         route(post, {});
 
@@ -292,6 +333,25 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(result).toEqual({
             eval_results: [{ name: 'factual_accuracy', output: null, failure: true, reason, runtime: 0 }],
             status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE', warnings: [],
+        });
+    });
+
+    it.each([
+        { kind: 'empty result', post: { status: true, result: [] }, expected: [] },
+        { kind: 'empty id list', post: ack([]), expected: [] },
+        { kind: 'too few ids', post: ack(['id-a']), expected: ['id-a'] },
+        { kind: 'extra id', post: ack(['id-a', 'id-b', 'extra']), expected: ['id-a', 'id-b'] },
+    ])('returns one result per input for a mismatched acknowledgement: $kind', async ({ post, expected }) => {
+        route(post, { 'id-a': [completed('id-a', 0.1)], 'id-b': [completed('id-b', 0.2)] });
+
+        const result = await evaluator.evaluate('factual_accuracy', batchInputs);
+        expect(posts()).toHaveLength(1);
+        expect(getCalls.map(call => call.id)).toEqual(expected);
+        expect(result.eval_results).toHaveLength(2);
+        expect(result.status).toBe(expected.length === 2 ? 'completed' : 'incomplete');
+        result.eval_results.forEach((row, i) => {
+            if (i < expected.length) expect(row).toMatchObject({ eval_id: expected[i], reason: 'EVALUATION_COMPLETED' });
+            else expect(row).toEqual({ name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_RESULT_INVALID', runtime: 0 });
         });
     });
 

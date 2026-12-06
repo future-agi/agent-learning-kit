@@ -10,7 +10,7 @@ from requests import Response
 
 from fi.api.auth import APIKeyAuth, ResponseHandler
 from fi.api.types import HttpMethod, RequestConfig
-from fi.evals.execution import Execution, _normalize_status
+from fi.evals.execution import Execution, _normalize_status, _STATUS_MAP
 from fi.evals.templates import EvalTemplate
 from fi.evals.types import BatchRunResult, EvalResult
 from fi.utils.errors import EvaluationBatchDenied, EvaluationRefused, InvalidAuthError
@@ -168,6 +168,29 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
                 )
 
         return BatchRunResult(eval_results=eval_results)
+
+
+class _AsyncAckResponseHandler(EvalResponseHandler):
+    @classmethod
+    def _parse_success(cls, response: Response) -> BatchRunResult:
+        # An acknowledgement has ids, not verdicts. Keep empty slots so a
+        # missing id cannot shift the following result onto the wrong input.
+        body = response.json()
+        if not isinstance(body, dict) or body.get("status", True) is not True:
+            raise ValueError("Async evaluation request failed")
+        groups = body.get("result")
+        rows: List[Optional[EvalResult]] = []
+        for group in groups if isinstance(groups, list) else []:
+            entries = group.get("evaluations", [group]) if isinstance(group, dict) else [None]
+            for entry in entries if isinstance(entries, list) else [None]:
+                if not isinstance(entry, dict) or not isinstance(entry.get("eval_id"), str):
+                    rows.append(None)
+                    continue
+                rows.append(EvalResult(
+                    name=entry.get("name") if isinstance(entry.get("name"), str) else "",
+                    eval_id=entry["eval_id"], runtime=0,
+                ))
+        return BatchRunResult(eval_results=rows)
 
 
 class EvalInfoResponseHandler(ResponseHandler[dict, None]):
@@ -377,7 +400,8 @@ class Evaluator(APIKeyAuth):
         # With is_async omitted, a batch is sent once as async and its rows
         # are polled; a single row of any template stays one blocking
         # request. An explicit value is sent as given.
-        poll_rows = is_async is None and _batch_size(inputs) > 1
+        row_count = _batch_size(inputs)
+        poll_rows = is_async is None and row_count > 1
         send_async = bool(is_async) or poll_rows
 
         final_api_payload = {
@@ -409,7 +433,7 @@ class Evaluator(APIKeyAuth):
                     json=final_api_payload,
                     timeout=timeout or self._default_timeout,
                 ),
-                response_handler=EvalResponseHandler,
+                response_handler=_AsyncAckResponseHandler if poll_rows else EvalResponseHandler,
             )
             future_to_input = {future: inputs}  # map single future to all inputs
 
@@ -417,7 +441,8 @@ class Evaluator(APIKeyAuth):
                 try:
                     response: BatchRunResult = future.result(timeout=timeout or self._default_timeout)
                     if poll_rows:
-                        accepted = response.eval_results
+                        accepted = response.eval_results[:row_count]
+                        accepted.extend([None] * (row_count - len(accepted)))
                     else:
                         all_results.extend(response.eval_results)
                 except TimeoutError:
@@ -535,31 +560,31 @@ class Evaluator(APIKeyAuth):
         for index, row in enumerate(accepted):
             names[index] = getattr(row, "name", None) or eval_name
             eval_id = getattr(row, "eval_id", None)
-            if eval_id:
-                pending[index] = str(eval_id)
+            if eval_id and eval_id.strip():
+                pending[index] = eval_id
                 last_status[index] = "pending"
             else:
                 results[index] = EvalResult(
                     name=names[index],
                     output=None,
-                    reason="Async evaluation was accepted without an eval_id, so its result cannot be fetched.",
+                    reason="EVALUATION_RESULT_INVALID: async acknowledgement is missing an eval_id.",
                     runtime=0,
                 )
 
         delay = _ASYNC_POLL_FIRST_DELAY
         while pending:
             remaining = deadline - self._clock()
-            if remaining < 1:
+            if remaining < 2:
                 break
             self._sleep(min(delay, remaining))
             delay = min(delay * 2, _ASYNC_POLL_MAX_DELAY)
             for index, eval_id in list(pending.items()):
                 remaining = deadline - self._clock()
-                if remaining < 1:
+                if remaining < 2:
                     break
-                # RequestConfig.timeout is an int; never wait past the deadline.
-                get_timeout = max(1, int(min(request_timeout, remaining)))
-                status, row = self._fetch_async_row(eval_id, names[index], get_timeout)
+                # requests applies connect and read timeouts separately.
+                phase = max(1.0, min(request_timeout, remaining) / 2)
+                status, row = self._fetch_async_row(eval_id, names[index], (phase, phase))
                 last_status[index] = status
                 if row is not None:
                     results[index] = row
@@ -584,13 +609,12 @@ class Evaluator(APIKeyAuth):
         return results
 
     def _fetch_async_row(
-        self, eval_id: str, name: str, timeout: int
+        self, eval_id: str, name: str, timeout: tuple[float, float]
     ) -> tuple[str, Optional[EvalResult]]:
-        """Read one async row once: (status, result), result None while it is not final.
+        """Read once. Only unknown-id (400) and auth (401/403) GET errors are final.
 
-        Never raises. A read failure, a 5xx, a 408 or a 429 is not final (the
-        poll loop tries again); any other 4xx is final and becomes an error row
-        naming the eval_id.
+        Retry other HTTP and transport failures under the batch deadline,
+        including 404 while a newly submitted id becomes visible.
         """
         try:
             response = self.request(
@@ -603,17 +627,16 @@ class Evaluator(APIKeyAuth):
                     retry_attempts=1,
                 ),
             )
-        except Exception as exc:
-            return f"status unavailable ({exc})", None
+        except Exception:
+            return "status unavailable", None
 
         code = getattr(response, "status_code", None)
         if code != 200:
-            if isinstance(code, int) and 400 <= code < 500 and code not in (408, 429):
-                text = (getattr(response, "text", "") or "")[:500]
+            if code in (400, 401, 403):
                 return f"HTTP {code}", EvalResult(
                     name=name,
                     output=None,
-                    reason=f"Could not read the result of evaluation {eval_id}: HTTP {code}, response: {text}",
+                    reason=f"Could not read the result of evaluation {eval_id}: HTTP {code}.",
                     runtime=0,
                     eval_id=eval_id,
                 )
@@ -621,16 +644,21 @@ class Evaluator(APIKeyAuth):
 
         try:
             body = response.json()
-        except ValueError:
+        except (ValueError, OSError):
             return "unreadable status", None
         payload = body.get("result") if isinstance(body, dict) else None
-        if not isinstance(payload, dict):
-            return "unreadable status", None
-        raw_status = payload.get("eval_status")
-        status = _normalize_status(raw_status if isinstance(raw_status, str) else None)
-        record = payload.get("result")
-        if status not in ("completed", "failed") or not isinstance(record, dict):
+        raw_status = payload.get("eval_status") if isinstance(payload, dict) else None
+        status = _STATUS_MAP.get(raw_status) if isinstance(raw_status, str) else None
+        inner = payload.get("result") if isinstance(payload, dict) else None
+        if (status is None or body.get("status", True) is not True
+                or (status == "completed" and not isinstance(inner, dict))):
+            return "invalid", EvalResult(
+                name=name, output=None, runtime=0, eval_id=eval_id,
+                reason=f"EVALUATION_RESULT_INVALID: invalid result for evaluation {eval_id}.",
+            )
+        if status in ("pending", "processing"):
             return status, None
+        record = inner if isinstance(inner, dict) else payload
 
         try:
             if status == "completed":
@@ -654,6 +682,8 @@ class Evaluator(APIKeyAuth):
                 denial_code = str(denial.get("code") or "").lower()
                 status_code = 429 if denial_code == "rate_limited" else 402
             message = record.get("error_message") or record.get("reason")
+            if not message and isinstance(inner, str):
+                message = inner
             return status, EvalResult(
                 name=_optional_str(record.get("name")) or name,
                 output=None,
