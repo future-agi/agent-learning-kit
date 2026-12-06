@@ -8,7 +8,7 @@ characters. PII patterns are best-effort, not a DLP guarantee.
 import copy
 import logging
 import re
-from typing import Any, Callable, List, Optional, Pattern, Sequence
+from typing import Any, Callable, List, NamedTuple, Optional, Pattern, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -107,9 +107,30 @@ def apply(text: Any, kind: str, capture: Optional[bool] = None) -> Optional[str]
     return transform(text) if transform is not None else None
 
 
-def capture_filter(kind: str, capture: Optional[bool] = None) -> Optional[Callable[[Any], Optional[str]]]:
-    """Bind the current capture flag, patterns and length limit to one request."""
+_TextFilter = Callable[[Any], Optional[str]]
+
+
+class StreamFilters(NamedTuple):
+    completion: Optional[_TextFilter]
+    error: Optional[_TextFilter]
+
+
+def stream_filters(capture_prompts: Optional[bool], capture_completions: Optional[bool]) -> StreamFilters:
+    """A provider error may quote either side; bind both decisions to one policy snapshot."""
     policy, patterns = _state
+    completion = _capture_filter("completion", capture_completions, policy, patterns)
+    if capture_prompts is None:
+        capture_prompts = getattr(policy, "capture_prompts", True)
+    # Without redaction rules the only safe default for arbitrary provider diagnostics is the type.
+    return StreamFilters(completion, completion if capture_prompts and patterns else None)
+
+
+def capture_filter(kind: str, capture: Optional[bool] = None) -> Optional[_TextFilter]:
+    """Bind the current capture flag, patterns and length limit to one request."""
+    return _capture_filter(kind, capture, *_state)
+
+
+def _capture_filter(kind, capture, policy, patterns):
     if capture is None:
         capture = getattr(policy, f"capture_{kind}s", True)
     if not capture:

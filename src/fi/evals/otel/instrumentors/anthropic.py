@@ -11,7 +11,7 @@ import logging
 
 from ._stream import response_span, wrap_stream
 from .base import BaseInstrumentor
-from ..content_policy import capture_filter, message_text
+from ..content_policy import message_text, stream_filters
 from ..processors import OTEL_AVAILABLE
 from ..conventions import (
     GenAIAttributes,
@@ -23,6 +23,8 @@ if OTEL_AVAILABLE:
     from opentelemetry.trace import Status, StatusCode
 
 logger = logging.getLogger(__name__)
+
+_TEXT_BLOCK_SEPARATOR = "\n"
 
 
 class AnthropicInstrumentor(BaseInstrumentor):
@@ -177,8 +179,8 @@ class AnthropicInstrumentor(BaseInstrumentor):
         if max_tokens is not None:
             attributes[GenAIAttributes.REQUEST_MAX_TOKENS] = max_tokens
 
-        transform = (
-            capture_filter("completion", self._capture_completions)
+        filters = (
+            stream_filters(self._capture_prompts, self._capture_completions)
             if stream and self._capture_streaming else None
         )
         # Capture prompt; a one-shot iterable is materialised so the client still gets every message
@@ -193,7 +195,7 @@ class AnthropicInstrumentor(BaseInstrumentor):
         span_name = "anthropic.messages.create"
 
         trace = self._trace_async if is_async else self._trace_sync
-        return trace(original, self_arg, args, kwargs, span_name, attributes, stream, transform)
+        return trace(original, self_arg, args, kwargs, span_name, attributes, stream, filters)
 
     def _trace_sync(
         self,
@@ -204,14 +206,13 @@ class AnthropicInstrumentor(BaseInstrumentor):
         span_name: str,
         attributes: Dict[str, Any],
         stream: bool,
-        transform,
+        filters,
     ):
         """Trace a synchronous call."""
-        capture_stream = stream and self._capture_streaming
-        with response_span(self.get_tracer(), span_name, attributes, streaming=capture_stream) as span:
+        with response_span(self.get_tracer(), span_name, attributes, streaming=stream, filters=filters) as span:
             response = original(self_arg, *args, **kwargs)
-            if capture_stream:
-                return wrap_stream(response, span, transform, _collect_event)
+            if filters is not None:
+                return wrap_stream(response, span, filters.completion, _collect_event)
             if not stream:
                 self._extract_response_data(response, span)
             if OTEL_AVAILABLE:
@@ -227,14 +228,13 @@ class AnthropicInstrumentor(BaseInstrumentor):
         span_name: str,
         attributes: Dict[str, Any],
         stream: bool,
-        transform,
+        filters,
     ):
         """Trace an asynchronous call."""
-        capture_stream = stream and self._capture_streaming
-        with response_span(self.get_tracer(), span_name, attributes, streaming=capture_stream) as span:
+        with response_span(self.get_tracer(), span_name, attributes, streaming=stream, filters=filters) as span:
             response = await original(self_arg, *args, **kwargs)
-            if capture_stream:
-                return wrap_stream(response, span, transform, _collect_event, is_async=True)
+            if filters is not None:
+                return wrap_stream(response, span, filters.completion, _collect_event, is_async=True)
             if not stream:
                 self._extract_response_data(response, span)
             if OTEL_AVAILABLE:
@@ -292,7 +292,7 @@ class AnthropicInstrumentor(BaseInstrumentor):
                         elif hasattr(block, "type") and block.type == "text":
                             text_parts.append(getattr(block, "text", ""))
 
-                    text = self._completion_value("\n".join(text_parts))
+                    text = self._completion_value(_TEXT_BLOCK_SEPARATOR.join(text_parts))
                     if text:
                         span.set_attribute(
                             GenAIAttributes.completion_content(0),
@@ -335,7 +335,7 @@ def _collect_event(event, state):
     elif event_type == "content_block_start":
         block = getattr(event, "content_block", None)
         if getattr(block, "type", None) == "text":
-            state.text(0, block.text)
+            state.text(0, block.text, block_separator=_TEXT_BLOCK_SEPARATOR)
     elif event_type == "content_block_delta":
         state.text(0, getattr(getattr(event, "delta", None), "text", None))
     elif event_type == "message_start":

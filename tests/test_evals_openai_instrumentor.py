@@ -476,6 +476,35 @@ def test_stream_exports_the_redacted_completion_on_exhaustion(publish_policy, pr
     assert span.attributes["gen_ai.usage.total_tokens"] == 8
 
 
+def test_anthropic_stream_joins_text_blocks_like_the_non_streaming_reply(publish_policy):
+    instrumentor = AnthropicInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    blocks = [
+        SimpleNamespace(type="text", text="first block"),
+        SimpleNamespace(type="tool_use"),
+        SimpleNamespace(type="text", text="second block"),
+    ]
+    response = SimpleNamespace(content=blocks)
+    create = instrumentor._wrap_messages_create(lambda _self, **kw: response, is_async=False)
+    assert create(None, model="m", messages=[]) is response
+
+    events = []
+    for index, block in enumerate(blocks):
+        start = SimpleNamespace(type="text", text="") if block.type == "text" else block
+        events.append(SimpleNamespace(type="content_block_start", index=index, content_block=start))
+        if block.type == "text":
+            for part in block.text.partition(" "):
+                delta = SimpleNamespace(type="text_delta", text=part)
+                events.append(SimpleNamespace(type="content_block_delta", index=index, delta=delta))
+        events.append(SimpleNamespace(type="content_block_stop", index=index))
+    events.append(SimpleNamespace(type="message_stop"))
+    assert list(_create_stream(instrumentor, iter(events), False)) == events
+
+    non_streaming, streamed = exporter.get_finished_spans()
+    assert non_streaming.attributes[COMPLETION_ATTR] == "first block\nsecond block"
+    assert streamed.attributes[COMPLETION_ATTR] == non_streaming.attributes[COMPLETION_ATTR]
+
+
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("fail", [False, True], ids=["closed-early", "iteration-error"])
 def test_interrupted_streams_do_not_export_a_success_or_partial_completion(is_async, fail):
@@ -520,30 +549,62 @@ def test_interrupted_streams_do_not_export_a_success_or_partial_completion(is_as
 
     (span,) = exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
+    if fail:
+        error_type = "CancelledError" if is_async else "RuntimeError"
+        assert span.status.description == f"Stream failed: {error_type}"
+    else:
+        assert span.status.description == "Stream ended before completion"
     assert COMPLETION_ATTR not in span.attributes
     assert closed == [True]
 
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-def test_failed_stream_create_exports_an_error_before_handoff(is_async):
+@pytest.mark.parametrize("mode", ["redacted", "default", "no-prompts", "no-completions", "no-streaming"])
+def test_failed_stream_create_exports_an_error_before_handoff(publish_policy, is_async, mode):
     from opentelemetry.trace import StatusCode
 
-    instrumentor = OpenAIInstrumentor()
+    token, fragment = "sk-test-1234567890", "private prompt fragment"
+    filtered = "token=[REDACTED] prompt=[REDACTED]"
+    if mode != "default":
+        publish_policy(ContentConfig(
+            capture_prompts=mode != "no-prompts", redact_patterns=[r"sk-test-\d+", fragment],
+            max_content_length=len(filtered),
+        ))
+    instrumentor = OpenAIInstrumentor(
+        capture_completions=False if mode == "no-completions" else None,
+        capture_streaming=mode != "no-streaming",
+    )
     exporter = _export_to_memory(instrumentor)
+    kind = asyncio.CancelledError if is_async else RuntimeError
+    error = kind(f"token={token} prompt={fragment}; trailing diagnostics")
 
     def create(_self, **kwargs):
-        raise RuntimeError("create failed")
+        # Redaction must use the policy at request start, not the one at failure.
+        publish_policy(ContentConfig())
+        raise error
 
     async def create_async(_self, **kwargs):
-        raise asyncio.CancelledError()
+        return create(_self, **kwargs)
 
     wrapped = instrumentor._wrap_chat_create(create_async if is_async else create, is_async=is_async)
-    with pytest.raises(asyncio.CancelledError if is_async else RuntimeError):
-        result = wrapped(None, model="m", stream=True)
-        if is_async:
-            asyncio.run(result)
+    request = {"model": "m", "messages": [{"role": "user", "content": fragment}], "stream": True}
+    if is_async:
+        async def call():
+            with pytest.raises(kind) as raised:
+                await wrapped(None, **request)
+            assert raised.value is error
+
+        asyncio.run(call())
+    else:
+        with pytest.raises(kind) as raised:
+            wrapped(None, **request)
+        assert raised.value is error
     (span,) = exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description == (filtered if mode == "redacted" else f"Stream failed: {kind.__name__}")
+    (event,) = span.events
+    assert event.name == "exception"
+    assert dict(event.attributes) == {"exception.type": kind.__name__}
 
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
@@ -617,6 +678,7 @@ def test_stream_requires_a_provider_terminal_event(provider, outcome):
         assert span.attributes[COMPLETION_ATTR] == "reply"
     else:
         assert span.status.status_code == StatusCode.ERROR
+        assert span.status.description == "Stream ended before completion"
         assert COMPLETION_ATTR not in span.attributes
 
 
@@ -793,6 +855,7 @@ def test_helper_closing_the_response_before_eof_is_not_a_completed_reply(drained
         assert span.attributes[COMPLETION_ATTR] == "cut off"
     else:
         assert span.status.status_code == StatusCode.ERROR
+        assert span.status.description == "Stream ended before completion"
         assert COMPLETION_ATTR not in span.attributes
 
 

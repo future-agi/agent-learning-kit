@@ -9,8 +9,13 @@ if OTEL_AVAILABLE:
     from opentelemetry.trace import Status, StatusCode
 
 
+def _stream_failure(error, transform=None):
+    message = transform(error) if transform is not None else None
+    return message or f"Stream failed: {type(error).__name__}"
+
+
 @contextmanager
-def response_span(tracer, name, attributes, *, streaming):
+def response_span(tracer, name, attributes, *, streaming, filters):
     if not streaming:
         # Unchanged span handling for non-streaming calls: OTel's defaults still
         # record the failure and set the final "Type: message" ERROR description.
@@ -23,10 +28,10 @@ def response_span(tracer, name, attributes, *, streaming):
                     span.record_exception(error)
                 raise
         return
-    # Detach on return. Only a successfully returned stream takes ownership of
-    # end(); even cancellation during create must end the span here.
+    # Disable OTel's automatic exception recording even for unwrapped streams:
+    # its stacktrace contains the unfiltered message. Only a wrapped stream owns end().
     with tracer.start_as_current_span(
-        name, attributes=attributes, end_on_exit=False,
+        name, attributes=attributes, end_on_exit=filters is None,
         record_exception=False, set_status_on_exception=False,
     ) as span:
         try:
@@ -34,10 +39,12 @@ def response_span(tracer, name, attributes, *, streaming):
         except BaseException as error:
             try:
                 if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.ERROR, str(error)))
-                    span.record_exception(error)
+                    description = _stream_failure(error, filters.error if filters is not None else None)
+                    span.set_status(Status(StatusCode.ERROR, description))
+                    span.add_event("exception", {"exception.type": type(error).__name__})
             finally:
-                span.end()
+                if filters is not None:
+                    span.end()
             raise
 
 
@@ -51,20 +58,24 @@ class _StreamState:
         self.usage = {}
         self.ended = False
 
-    def text(self, index, value):
-        if self.transform is not None and isinstance(value, str) and value:
-            self.parts.setdefault(index, []).append(value)
+    def text(self, index, value, *, block_separator=None):
+        if self.transform is None or not isinstance(value, str) or (not value and block_separator is None):
+            return
+        # An empty block start still counts as a block; ordinary deltas never add a separator.
+        if block_separator is not None and index in self.parts:
+            self.parts[index].append(block_separator)
+        self.parts.setdefault(index, []).append(value)
 
     def terminal(self, index):
         if 0 <= index < self.expected:
             self.finished.add(index)
 
-    def finish(self, *, reason=None):
+    def finish(self, *, error=None, incomplete=False):
         if self.ended:
             return
         self.ended = True
         try:
-            if reason is None and len(self.finished) == self.expected:
+            if error is None and not incomplete and len(self.finished) == self.expected:
                 for index in self.finished:
                     if index in self.parts:
                         content = self.transform("".join(self.parts[index]))
@@ -75,7 +86,8 @@ class _StreamState:
                 if OTEL_AVAILABLE:
                     self.span.set_status(Status(StatusCode.OK))
             elif OTEL_AVAILABLE:
-                self.span.set_status(Status(StatusCode.ERROR, reason or "Stream ended before completion"))
+                description = _stream_failure(error) if error is not None else "Stream ended before completion"
+                self.span.set_status(Status(StatusCode.ERROR, description))
         finally:
             self.parts.clear()
             self.span.end()
@@ -86,24 +98,18 @@ class _StreamState:
         self.finish()
 
     @contextmanager
-    def closing(self, reason=None):
+    def closing(self, error=None, *, incomplete=False):
         try:
             yield
         except BaseException as close_error:
-            self.finish(reason=type(close_error).__name__)
+            self.finish(error=close_error)
             raise
         else:
-            self.finish(reason=reason)
-
-
-# A drained stream has already finished at EOF, so a close through the response
-# view means the helper stopped early or rejected the last chunk it was given
-# (e.g. structured output cut off at the length limit).
-_HELPER_CLOSED = "Stream closed before the helper reached its end"
+            self.finish(error=error, incomplete=incomplete)
 
 
 class _ResponseView:
-    """The SDK chat helper closes stream.response directly, bypassing stream.close."""
+    """The SDK helper closes stream.response directly. Before EOF, that is an early close."""
 
     def __init__(self, response, state):
         self._response = response
@@ -113,11 +119,11 @@ class _ResponseView:
         return getattr(self._response, name)
 
     def close(self):
-        with self._state.closing(_HELPER_CLOSED):
+        with self._state.closing(incomplete=True):
             return self._response.close()
 
     async def aclose(self):
-        with self._state.closing(_HELPER_CLOSED):
+        with self._state.closing(incomplete=True):
             return await self._response.aclose()
 
 
@@ -152,14 +158,14 @@ class StreamWrapper(_Wrapper):
             self._state.finish()
             raise
         except BaseException as error:
-            self._state.finish(reason=type(error).__name__)
+            self._state.finish(error=error)
             raise
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        with self._state.closing(type(exc).__name__ if exc is not None else None):
+        with self._state.closing(exc):
             close = getattr(self._stream, "close", None)
             if close is not None:
                 close()
@@ -182,14 +188,14 @@ class AsyncStreamWrapper(_Wrapper):
             self._state.finish()
             raise
         except BaseException as error:
-            self._state.finish(reason=type(error).__name__)
+            self._state.finish(error=error)
             raise
 
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, exc_type, exc, tb):
-        with self._state.closing(type(exc).__name__ if exc is not None else None):
+        with self._state.closing(exc):
             # The provider SDKs use close(); async generators use aclose().
             close = getattr(self._stream, "close", None) or getattr(self._stream, "aclose", None)
             if close is not None:
