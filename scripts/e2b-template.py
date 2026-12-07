@@ -384,7 +384,7 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             # this user under fixed_user and must not be able to rewrite it.
             "harness-source-read-only",
             (
-                "python -c 'import sys; from fi.alk.harness.privilege import writable_harness_source as w; "
+                "/opt/alk-venv/bin/python -c 'import sys; from fi.alk.harness.privilege import writable_harness_source as w; "
                 "found = w(); print(*found[:20], sep=chr(10)); sys.exit(1 if found else 0)'"
             ),
         ),
@@ -400,7 +400,7 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
         ),
         (
             "subordinate-id-ranges",
-            'python -c "from fi.alk.harness.world.handler_host import check_subordinate_ranges; check_subordinate_ranges()"',
+            '/opt/alk-venv/bin/python -c "from fi.alk.harness.world.handler_host import check_subordinate_ranges; check_subordinate_ranges()"',
         ),
         (
             "root-locked-and-no-su-setuid",
@@ -412,7 +412,7 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
         (
             "alk-import",
             (
-                "python -c 'import fi.alk.harness.hosted_entrypoint, "
+                "/opt/alk-venv/bin/python -c 'import fi.alk.harness.hosted_entrypoint, "
                 "fi.alk.harness.bundle_author_v2'"
             ),
         ),
@@ -707,7 +707,7 @@ def certify_template(
         _sandbox_command(
             sandbox,
             (
-                "python -c 'from fi.alk.harness.privilege import set_no_new_privs; "
+                "/opt/alk-venv/bin/python -c 'from fi.alk.harness.privilege import set_no_new_privs; "
                 "set_no_new_privs(); "
                 "s = open(\"/proc/self/status\").read(); "
                 "assert next(l.split(\":\", 1)[1].strip() for l in s.splitlines() "
@@ -720,7 +720,7 @@ def certify_template(
         _sandbox_command(
             sandbox,
             (
-                "python -c 'from fi.alk.harness.world.handler_host import run_handler; "
+                "/opt/alk-venv/bin/python -c 'from fi.alk.harness.world.handler_host import run_handler; "
                 "from fi.alk.harness.world.runtime import Db, GeneratedWorld; "
                 "w = GeneratedWorld(\":memory:\", kind=\"sqlite\"); "
                 "out = run_handler("

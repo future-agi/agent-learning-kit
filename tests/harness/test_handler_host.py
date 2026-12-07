@@ -461,9 +461,8 @@ def _extract_python_c_probes(source: str) -> list[tuple[str, str]]:
         except ValueError:
             continue
         for idx, tok in enumerate(tokens[:-2]):
-            exe = tok.rsplit("/", 1)[-1]
-            if exe in {"python", "python3"} and tokens[idx + 1] == "-c":
-                snippets.append((exe, tokens[idx + 2]))
+            if tok.rsplit("/", 1)[-1] in {"python", "python3"} and tokens[idx + 1] == "-c":
+                snippets.append((tok, tokens[idx + 2]))
     return snippets
 
 
@@ -476,7 +475,9 @@ def test_e2b_template_python_probes_compile():
     for exe, code in probes:
         compile(code, "<probe>", "exec")
         if "fi.alk" in code:
-            assert exe == "python", f"probe importing fi.alk must use `python` (not {exe!r}): {code}"
+            assert exe == "/opt/alk-venv/bin/python", (
+                f"probe importing fi.alk must use /opt/alk-venv/bin/python (not {exe!r}): {code}"
+            )
 
 
 def test_handler_isolation_defaults_off(monkeypatch):
