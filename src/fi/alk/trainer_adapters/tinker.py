@@ -42,6 +42,7 @@ from ._core import (
     clean_speech_text,
     label,
     neutral_rewards,
+    speech_tool_from_listing,
 )
 
 logger = logging.getLogger(__name__)
@@ -118,7 +119,8 @@ class FutureAgiMessageEnv(MessageEnv):
             self._stack = stack
             prompt = await self._episode.prompt()
             listing = await self._episode._listing()
-            self._speech_tool = (listing.get("speech_tool") or {}).get("name")
+            speech_listing = await self._episode._listing(format="openai")
+            self._speech_tool = speech_tool_from_listing(speech_listing)
             specs = [
                 {
                     "name": t["name"],

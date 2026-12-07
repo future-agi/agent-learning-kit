@@ -156,8 +156,8 @@ _FATAL_CODES = frozenset(
 _FATAL_HTTP_STATUSES = frozenset({400, 401, 403, 404})
 
 
-# Transient gateway/proxy errors on plain requests are dropped just like mid-stream transport drops.
-_TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
+# Transient server/gateway errors on plain requests are dropped just like mid-stream transport drops.
+_TRANSIENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
 _UNCODED_SERVER_CODES = frozenset({None, "", "server_error"})
 
 
@@ -220,7 +220,7 @@ def _extract_error_code(body: Any) -> str | None:
 
 
 def _is_transient_http(status: int, body: Any) -> bool:
-    """True when status is 502/503/504 and the error is uncoded or a retryable transient platform error."""
+    """True when status is 500/502/503/504 and the error is uncoded or a retryable transient platform error."""
     if status not in _TRANSIENT_HTTP_STATUSES:
         return False
     code = _extract_error_code(body)
@@ -261,7 +261,7 @@ def drop_reason(error: BaseException) -> str | None:
 
     Dropped: a session that expired or was closed (410), a lost sandbox, the org's session cap outlasting the wait, a
     refused terminal tool, a result that could not be read, an action whose outcome is unknown, transient transport
-    errors, and transient gateway or coded platform 502/503/504 errors (such as ``sandbox_unavailable``,
+    errors, and transient gateway or coded platform 500/502/503/504 errors (such as ``sandbox_unavailable``,
     ``sandbox_not_ready``, ``sandbox_start_unavailable``, ``response_too_large``). Raised: a refused request or key
     (400, 401, 403, 404), fatal coded 503s (such as ``rl_admissions_closed``), config/TLS/proxy errors, the test
     split, a cancelled session, and anything this client does not recognise.
@@ -486,8 +486,8 @@ def _refuse_stream(status: int, text: str) -> None:
     """A stream refused before its first event.
 
     Parses JSON payloads even on 5xx so coded platform errors (such as ``rl_admissions_closed``)
-    and uncoded transient gateway statuses (502/503/504) keep their exact classification. Other
-    uncoded 5xx responses remain ambiguous.
+    and uncoded transient server/gateway statuses (500/502/503/504) keep their exact classification.
+    501 remains a fatal ``TrainerError``; other uncoded 5xx responses remain ambiguous.
     """
     try:
         body: Any = json.loads(text)
@@ -496,6 +496,7 @@ def _refuse_stream(status: int, text: str) -> None:
     code = _extract_error_code(body)
     if (
         status >= 500
+        and status != 501
         and status not in _TRANSIENT_HTTP_STATUSES
         and code in _UNCODED_SERVER_CODES
     ):

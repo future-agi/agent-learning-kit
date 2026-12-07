@@ -761,7 +761,7 @@ def test_keepalive_validated_before_opening_session() -> None:
 
 
 def test_refuse_stream_parses_coded_503_and_uncoded_502_and_500() -> None:
-    """R2: _refuse_stream parses JSON on 5xx so coded 503 raises, uncoded 502 is transport_error, 500 is ambiguous."""
+    """R8-B1: _refuse_stream drops uncoded/server_error 500 & 502 as transport_error, while coded 500/503 and 501 raise."""
     with pytest.raises(TrainerError) as closed:
         sync_sdk._refuse_stream(
             503, '{"error": "rl_admissions_closed", "message": "admissions closed"}'
@@ -776,8 +776,28 @@ def test_refuse_stream_parses_coded_503_and_uncoded_502_and_500() -> None:
     assert gw.value.status == 502
     assert drop_reason(gw.value) == "transport_error"
 
-    with pytest.raises(ActionAmbiguous):
-        sync_sdk._refuse_stream(500, "internal server error")
+    for body_text in (
+        "internal server error",
+        "<html><body>500 Internal Server Error</body></html>",
+        '{"error": "server_error", "message": "upstream blip"}',
+    ):
+        with pytest.raises(TrainerError) as srv:
+            sync_sdk._refuse_stream(500, body_text)
+        assert not isinstance(srv.value, ActionAmbiguous)
+        assert srv.value.status == 500
+        assert drop_reason(srv.value) == "transport_error"
+
+    with pytest.raises(TrainerError) as coded_500:
+        sync_sdk._refuse_stream(500, '{"error": "internal_bug", "message": "boom"}')
+    assert not isinstance(coded_500.value, ActionAmbiguous)
+    assert (coded_500.value.code, coded_500.value.status) == ("internal_bug", 500)
+    assert drop_reason(coded_500.value) is None
+
+    with pytest.raises(TrainerError) as not_impl:
+        sync_sdk._refuse_stream(501, "not implemented")
+    assert not isinstance(not_impl.value, ActionAmbiguous)
+    assert not_impl.value.status == 501
+    assert drop_reason(not_impl.value) is None
 
 
 def test_stream_transport_errors_sync_and_async(monkeypatch) -> None:

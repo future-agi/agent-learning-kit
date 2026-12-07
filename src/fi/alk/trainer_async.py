@@ -267,7 +267,7 @@ class AsyncEpisode:
         return self._terminal_tool
 
     async def _get_once(self, url: str) -> Any:
-        """Idempotent GET with one retry on a transient transport or uncoded 502/503/504 error."""
+        """Idempotent GET with one retry on a transient transport or uncoded 500/502/503/504 error."""
         for attempt in range(2):
             try:
                 response = await self._transport.request(
