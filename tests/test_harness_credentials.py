@@ -1811,3 +1811,28 @@ def test_imported_code_behind_the_agent_makes_the_either_name_choice(tmp_path):
     assert [choice.options for choice in manifest.credential_choices] == [
         [["ELEVEN_API_KEY"], ["ELEVENLABS_API_KEY"]]
     ]
+
+
+def test_operating_system_variables_are_never_requirements(tmp_path: Path) -> None:
+    _write(tmp_path, "policy.py", '''
+import os
+operator = os.environ.get("USER") or "operator"
+home = os.environ["HOME"]
+shell = os.getenv("SHELL", "/bin/sh")
+venv = os.environ["VIRTUAL_ENV"]
+token = os.environ["POLICY_API_TOKEN"]
+''')
+    _write(tmp_path, "web/index.js", "const path = process.env.PATH;\nconst url = process.env.APP_URL;\n")
+    _write(tmp_path, "docker-compose.yml", "services:\n  app:\n    environment:\n      - HOME=${HOME:?}\n")
+
+    requirements = _requirements(discover_credentials(tmp_path))
+
+    assert set(requirements) == {"POLICY_API_TOKEN", "APP_URL"}
+
+
+def test_the_operating_system_names_are_one_list_shared_with_the_agent_scan() -> None:
+    from fi.alk.harness import credentials, scan_walk
+
+    assert scan_walk._OS_ENVIRONMENT is credentials._OS_ENVIRONMENT
+    assert {"USER", "HOME", "PATH", "SHELL", "PYTHONPATH"} <= credentials._OS_ENVIRONMENT
+    assert credentials._OS_ENVIRONMENT <= credentials._NON_USER_CONFIGURATION

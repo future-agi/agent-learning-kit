@@ -8,7 +8,7 @@ file imports, provider clients, setting names and tool registrations.
 A candidate imported by another, directly or through files that aren't candidates, is
 part of the importer's agent when the importer's sign is as strong or stronger, unless
 the importer sits in a side folder and the imported file doesn't. Candidates that import
-each other are one agent.
+each other are one agent. A test file is read for what it imports but is never a candidate.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import codecs
 import json
+import keyword
 import logging
 import math
 import os
@@ -44,7 +45,11 @@ from .framework_detection import (
     _Work,
 )
 from .bundle_author_v2 import _IGNORED_ARTIFACT_PARTS as _BUILD_IGNORED
-from .credentials import _CONNECTOR_REQUIREMENTS, _LIVEKIT_PROVIDER_CREDENTIALS
+from .credentials import (
+    _CONNECTOR_REQUIREMENTS,
+    _LIVEKIT_PROVIDER_CREDENTIALS,
+    _OS_ENVIRONMENT,
+)
 from .reading_entry import MaskSecrets
 from .source_folder import _FOLDER_FORM, _FOLDER_MAX
 
@@ -185,19 +190,34 @@ _BUILT_FOLDERS = frozenset({"dist", "build", "static", "vendor", "node_modules"}
 _BUILT_ENDINGS = (".min.js", ".d.ts", ".d.mts", ".d.cts")
 _CONFIG_ENDINGS = tuple(".config" + suffix for suffix in _SCRIPT_SUFFIXES)
 
-_CLIENTS = {
-    ("OpenAI",): "openai",
-    ("AsyncOpenAI",): "openai",
-    ("AzureOpenAI",): "openai",
-    ("Anthropic",): "anthropic",
-    ("AsyncAnthropic",): "anthropic",
-    ("genai", "Client"): "google_genai",
-    ("Mistral",): "mistral",
-    ("cohere", "Client"): "cohere",
-    ("cohere", "ClientV2"): "cohere",
-    ("Groq",): "groq",
-    ("litellm", "completion"): "litellm",
-    ("litellm", "acompletion"): "litellm",
+# Each client's provider, and the key it reads for itself when the code passes no `api_key=`.
+# LiteLLM's key depends on the model, and Azure's client also needs an endpoint and a version,
+# so neither has one here.
+_CLIENTS: dict[tuple[str, ...], tuple[str, tuple[str, ...]]] = {
+    ("OpenAI",): ("openai", ("OPENAI_API_KEY",)),
+    ("AsyncOpenAI",): ("openai", ("OPENAI_API_KEY",)),
+    ("AzureOpenAI",): ("openai", ()),
+    ("Anthropic",): ("anthropic", ("ANTHROPIC_API_KEY",)),
+    ("AsyncAnthropic",): ("anthropic", ("ANTHROPIC_API_KEY",)),
+    # Either name: the credential check offers the two as one choice.
+    ("genai", "Client"): ("google_genai", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+    ("Mistral",): ("mistral", ("MISTRAL_API_KEY",)),
+    ("cohere", "Client"): ("cohere", ("CO_API_KEY",)),
+    ("cohere", "ClientV2"): ("cohere", ("CO_API_KEY",)),
+    ("Groq",): ("groq", ("GROQ_API_KEY",)),
+    ("litellm", "completion"): ("litellm", ()),
+    ("litellm", "acompletion"): ("litellm", ()),
+}
+# A client given its key, or put in Vertex AI mode, in its call reads no key for itself.
+_KEY_ARGUMENTS = (["api_key"], ["vertexai"])
+# Either flag, in a template or the code, puts google-genai in Vertex AI mode, where it uses the
+# cloud's credentials and no key.
+_VERTEX_FLAGS = frozenset({"GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE"})
+_GOOGLE_KEYS = frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY"})
+# The key a framework's SDK reads for itself with its default model.
+_FRAMEWORK_KEYS = {
+    "openai_agents": ("OPENAI_API_KEY",),
+    "claude_agent_sdk": ("ANTHROPIC_API_KEY",),
 }
 _PROVIDER_MODULES = (
     ("openai",),
@@ -209,7 +229,15 @@ _PROVIDER_MODULES = (
     ("litellm",),
 )
 _TOOL_DECORATORS = frozenset({"tool", "function_tool"})
+# A `tools=[...]` argument, or a module's own `tools` or `TOOLS` list, names its tools.
+_TOOL_LISTS = (["tools"], ["TOOLS"])
+# A row's distinct tool names are counted up to this many, far past any one agent's.
+_TOOLS_COUNTED = 1_000
+_OPENERS = frozenset("([{")
+_CLOSERS = frozenset(")]}")
 _SETTING_CALLS = (["os", "getenv"], ["os", "environ", "get"])
+# Test files, and every file in a test folder: read for what they import, never an agent.
+_TEST_FOLDERS = frozenset({"tests", "test"})
 _STRING_PREFIXES = frozenset({"", "r", "u"})
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -276,7 +304,10 @@ class _Facts:
     provider: bool
     clients: tuple[tuple[str, int], ...]
     env: tuple[str, ...]
-    tools: int
+    # Distinct tool names: decorated, or listed in a `tools=` argument or a module's `TOOLS`.
+    tools: tuple[str, ...]
+    # The keys its clients and frameworks read for themselves (`_CLIENTS`, `_FRAMEWORK_KEYS`).
+    keys: tuple[str, ...]
     imports: tuple[tuple[int, tuple[str, ...]], ...]
 
 
@@ -375,7 +406,8 @@ def _held_facts(path: str, facts: _Facts) -> int:
         )
         if level > _SMALL_INT:
             size += _INT
-    size += _tuple(len(facts.env)) + sum(_text(name) for name in facts.env)
+    for names in (facts.env, facts.tools, facts.keys):
+        size += _tuple(len(names)) + sum(_text(name) for name in names)
     for pairs in (facts.builds, facts.models, facts.clients):
         size += _tuple(len(pairs))
         for name, line in pairs:
@@ -494,6 +526,17 @@ def _is_side_path(path: str) -> bool:
     return any(_is_side_part(part) for part in parts[:-1]) or _is_side_file(parts[-1])
 
 
+def _is_test_path(path: str) -> bool:
+    parts = path.split("/")
+    name = parts[-1]
+    return (
+        any(part in _TEST_FOLDERS for part in parts[:-1])
+        or name == "conftest.py"
+        or (name.startswith("test_") and name.endswith(".py"))
+        or name.endswith("_test.py")
+    )
+
+
 def _is_written_script(path: str) -> bool:
     """A TypeScript or JavaScript file someone wrote, so one an agent may be written in."""
     parts = path.split("/")
@@ -564,7 +607,18 @@ class _OwnReader:
         self.provider = False
         self.clients: dict[str, int] = {}
         self.env: set[str] = set()
-        self.tools = 0
+        self.tools: set[str] = set()
+        self.keys: set[str] = set()
+        self._depth = 0
+        self._indent = 0
+        # The client calls still open, innermost last: the depth inside each one's brackets and
+        # the keys it reads for itself, unless the depths in `_keyed` passed a key argument.
+        self._calls: list[tuple[int, tuple[str, ...]]] = []
+        self._keyed: set[int] = set()
+        self._client_keys: tuple[str, ...] | None = None
+        # The depth inside a tool list being read, or 0.
+        self._tool_list = 0
+        self._decorated = False
 
     def read(self, tokens: Iterator[tokenize.TokenInfo]) -> None:
         prev = ""
@@ -581,21 +635,68 @@ class _OwnReader:
                     continue
                 if prev not in ("def", "class"):
                     line = token.start[0]
+                    listed = (
+                        self._tool_list == self._depth != 0 and prev in ("[", "(", ",")
+                    )
                     parts, token = _chain(token, tokens)
-                    token = self._call(parts, token, tokens, line)
+                    token = self._call(
+                        parts, token, tokens, line, at_start=at_start, listed=listed
+                    )
                     prev, at_start = parts[-1], False
                     continue
+                if self._decorated:
+                    self._tool(text)
+                    self._decorated = False
             if text == "@" and at_start:
                 parts, token = _chain(next(tokens, None), tokens)
                 if parts and parts[-1] in _TOOL_DECORATORS:
-                    self.tools = min(self.tools + 1, _NAMES_PER_FILE)
+                    self._decorated = True
                 prev, at_start = (parts[-1] if parts else "@"), False
                 continue
             if token.type == tokenize.NEWLINE:
+                self._end_line()
                 prev, at_start = "", True
-            elif token.type not in (tokenize.INDENT, tokenize.DEDENT):
+            elif token.type == tokenize.INDENT:
+                self._indent += 1
+            elif token.type == tokenize.DEDENT:
+                self._indent = max(self._indent - 1, 0)
+            else:
+                self._bracket(text)
                 prev, at_start = text, text == ";"
             token = next(tokens, None)
+
+    def _tool(self, name: str) -> None:
+        if len(self.tools) < _NAMES_PER_FILE:
+            self.tools.add(name)
+
+    def _bracket(self, text: str) -> None:
+        if text in _OPENERS:
+            self._depth += 1
+            if self._client_keys is not None and text == "(":
+                self._calls.append((self._depth, self._client_keys))
+            self._client_keys = None
+        elif text in _CLOSERS:
+            if self._calls and self._calls[-1][0] == self._depth:
+                self._close_call()
+            if self._tool_list == self._depth:
+                self._tool_list = 0
+            self._depth = max(self._depth - 1, 0)
+
+    def _close_call(self) -> None:
+        depth, keys = self._calls.pop()
+        if depth in self._keyed:
+            self._keyed.discard(depth)
+        else:
+            self.keys.update(keys)
+
+    def _end_line(self) -> None:
+        # Brackets never stay open past a statement's end; a call left open is read as
+        # passing no key.
+        while self._calls:
+            self._close_call()
+        self._keyed.clear()
+        self._client_keys = None
+        self._depth = self._tool_list = 0
 
     def _call(
         self,
@@ -603,16 +704,46 @@ class _OwnReader:
         token: tokenize.TokenInfo | None,
         tokens: Iterator[tokenize.TokenInfo],
         line: int,
+        *,
+        at_start: bool,
+        listed: bool,
     ) -> tokenize.TokenInfo | None:
         following = token.string if token is not None else ""
+        if (
+            listed
+            and len(parts) == 1
+            and following in (",", "]", ")")
+            and not keyword.iskeyword(parts[0])
+        ):
+            self._tool(parts[0])
         if following == "(":
-            sdk = _CLIENTS.get(tuple(parts[-2:])) or _CLIENTS.get(tuple(parts[-1:]))
-            if sdk is not None and len(self.clients) < _NAMES_PER_FILE:
-                self.clients.setdefault(sdk, line)
+            client = _CLIENTS.get(tuple(parts[-2:])) or _CLIENTS.get(tuple(parts[-1:]))
+            if client is not None:
+                sdk, self._client_keys = client
+                if len(self.clients) < _NAMES_PER_FILE:
+                    self.clients.setdefault(sdk, line)
             if parts in _SETTING_CALLS:
+                # `_setting` takes the bracket, so it is counted here.
+                self._depth += 1
                 return self._setting(tokens, (",", ")"))
         elif following == "[" and parts == ["os", "environ"]:
+            self._depth += 1
             return self._setting(tokens, ("]",))
+        elif following == "=" and parts in _KEY_ARGUMENTS:
+            if self._calls and self._calls[-1][0] == self._depth:
+                self._keyed.add(self._depth)
+        elif (
+            following == "="
+            and parts in _TOOL_LISTS
+            and (
+                (self._depth and parts == ["tools"])
+                or (at_start and not self._depth and not self._indent)
+            )
+        ):
+            opener = next(tokens, None)
+            if opener is not None and opener.string in ("[", "("):
+                self._tool_list = self._depth + 1
+            return opener
         return token
 
     def _setting(
@@ -629,6 +760,7 @@ class _OwnReader:
             if (
                 name is not None
                 and _good_env_name(name)
+                and name not in _OS_ENVIRONMENT
                 and len(self.env) < _NAMES_PER_FILE
             ):
                 self.env.add(name)
@@ -727,6 +859,7 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
         ),
         default=0,
     )
+    keys = own.keys.union(*(_FRAMEWORK_KEYS.get(framework, ()) for framework, _ in builds))
     return _Facts(
         builds=tuple(builds),
         models=tuple(models),
@@ -737,7 +870,8 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
             sorted(own.clients.items(), key=lambda item: (item[1], item[0]))
         ),
         env=tuple(sorted(own.env)),
-        tools=own.tools,
+        tools=tuple(sorted(own.tools)),
+        keys=tuple(sorted(keys)),
         imports=tuple(own.imports),
     )
 
@@ -849,7 +983,11 @@ def _script_names(data: bytes) -> set[str]:
     names: set[str] = set()
     for match in _PROCESS_ENV.finditer(data.decode("utf-8")):
         name = next(group for group in match.groups() if group is not None)
-        if _good_env_name(name) and len(names) < _NAMES_PER_FILE:
+        if (
+            _good_env_name(name)
+            and name not in _OS_ENVIRONMENT
+            and len(names) < _NAMES_PER_FILE
+        ):
             names.add(name)
     return names
 
@@ -902,6 +1040,8 @@ class _Projects:
 
 
 def _sign(path: str, facts: _Facts, graph_files: dict[str, str]) -> Sign | None:
+    if _is_test_path(path):
+        return None
     if facts.builds:
         return "framework"
     if path in graph_files:
@@ -1054,7 +1194,13 @@ class _ShadowedNames:
         self._by_project: dict[str, frozenset[str]] = {}
 
     def for_folder(self, folder: str) -> frozenset[str]:
-        project = self._projects.nearest(folder) or ""
+        # An agent in a side folder is listed at its own folder (`_subfolder`), and a build of
+        # that folder reads only the names in it: an example that imports the project's own
+        # package, as a framework's own repository does, builds with the installed one.
+        if folder and any(_is_side_part(part) for part in folder.split("/")):
+            project = folder
+        else:
+            project = self._projects.nearest(folder) or ""
         if project not in self._by_project:
             names = _own_modules(Path(self._top, project) if project else Path(self._top), set())
             if self._charge is not None:
@@ -1103,7 +1249,7 @@ class _Walk:
         self._edges: dict[str, tuple[str, ...]] = {}
         # For the rows: the kept paths in order, and each row folder's names and tools.
         self._sorted: list[str] | None = None
-        self._owned_by: dict[str, tuple[list[str], int]] = {}
+        self._owned_by: dict[str, tuple[list[str], int, tuple[str, ...]]] = {}
 
     def run(self) -> None:
         # The customer's own code first, then side folders, so tests and examples can't use
@@ -1321,11 +1467,16 @@ class _Walk:
                 stronger_any.add(project)
                 if not _is_side_path(path):
                     stronger_own.add(project)
+        # With any candidate outside side folders, a side file that only calls a model is a
+        # helper beside the agent, not one; with none, it may be all the repository has.
+        outside = any(not _is_side_path(path) for path in signs)
         kept = []
         for entry in sorted(entries):
             self._in_time()
             side = _is_side_path(entry)
             if signs[entry] in _WEAKEST:
+                if side and outside:
+                    continue
                 project = self._project_of(entry)
                 if project in (stronger_any if side else stronger_own):
                     continue
@@ -1367,7 +1518,7 @@ class _Walk:
                 for other in listed
                 if other.subfolder != subfolder and _under(other.subfolder, subfolder)
             ]
-        names, tools = self._owned(subfolder, deeper)
+        names, tools, keys = self._owned(subfolder, deeper)
         facts = self.facts.get(agent.entry)
         if facts is not None and not (
             _under(agent.entry, subfolder)
@@ -1376,7 +1527,8 @@ class _Walk:
         ):
             # The entry is always its own row's, even where the folder rule leaves it out.
             names = _first_names((names, facts.env))
-            tools += facts.tools
+            tools += len(facts.tools)
+            keys = tuple(sorted({*keys, *facts.keys}))
         templates = self.templates.get(subfolder, set()) | self.templates.get("", set())
         project_file = self.projects.file_in(subfolder)
         return Candidate(
@@ -1395,7 +1547,7 @@ class _Walk:
                 hazards=self.hazards,
             ),
             partial=False,
-            env_names=_env_names(names, templates),
+            env_names=_env_names(names, templates, keys),
             tools=tools,
             prompt_files=_prompt_count(self.prompt_paths, subfolder),
             evidence=_evidence(
@@ -1408,10 +1560,13 @@ class _Walk:
             ),
         )
 
-    def _owned(self, subfolder: str, deeper: list[str]) -> tuple[list[str], int]:
-        """The first setting names and the tool count of the kept files a row at ``subfolder``
-        owns: under it, under none of the ``deeper`` listed folders, and not in a side folder
-        below it. Rows of one folder share one pass over its range of the sorted paths."""
+    def _owned(
+        self, subfolder: str, deeper: list[str]
+    ) -> tuple[list[str], int, tuple[str, ...]]:
+        """The first setting names, the distinct tool names' count and the keys clients read for
+        themselves, of the kept files a row at ``subfolder`` owns: under it, under none of the
+        ``deeper`` listed folders, and not in a side folder below it. Rows of one folder share
+        one pass over its range of the sorted paths. The tool names are let go once counted."""
         if subfolder in self._owned_by:
             return self._owned_by[subfolder]
         if self._sorted is None:
@@ -1419,7 +1574,8 @@ class _Walk:
         paths = self._sorted
         start, end = _range(paths, subfolder)
         names: list[str] = []
-        tools = 0
+        tools: set[str] = set()
+        keys: set[str] = set()
         at = start
         checked = 0
         for skip_start, skip_end in [*sorted(_range(paths, folder) for folder in deeper), (end, end)]:
@@ -1433,10 +1589,13 @@ class _Walk:
                     facts = self.facts[path]
                     if facts.env:
                         names = _first_names((names, facts.env))
-                    tools += facts.tools
+                    if len(tools) < _TOOLS_COUNTED:
+                        tools.update(facts.tools)
+                    keys.update(facts.keys)
             at = max(at, skip_end)
-        self._owned_by[subfolder] = (names, tools)
-        return names, tools
+        owned = (names, min(len(tools), _TOOLS_COUNTED), tuple(sorted(keys)))
+        self._owned_by[subfolder] = owned
+        return owned
 
     def result(self, *, upload: bool) -> WalkResult:
         signs: dict[str, Sign] = {}
@@ -1504,17 +1663,37 @@ def _first_names(groups: Iterable[Iterable[str]]) -> list[str]:
     return kept
 
 
-def _env_names(code: list[str], templates: set[str]) -> tuple[str, ...]:
-    """A row's setting names: the code's first, then a template's that are in `_SDK_SETTINGS`
-    and that the code doesn't read, up to `ENV_NAMES_KEPT`, the most the answer file writes.
-    ``code`` is the code's first names (`_first_names`): when it is short, it is all of them.
+def _env_names(
+    code: list[str], templates: set[str], implied: Iterable[str] = ()
+) -> tuple[str, ...]:
+    """A row's setting names: the code's first, then the names in `_SDK_SETTINGS` the code
+    doesn't read that a template lists or ``implied`` holds, up to `ENV_NAMES_KEPT`, the most
+    the answer file writes. ``code`` is the code's first names (`_first_names`): when it is
+    short, it is all of them. ``implied`` is the keys the row's clients and frameworks read for
+    themselves when the code passes none (`_Facts.keys`), so a key no file names is still asked
+    for, and one the code or a template names is listed once. A Vertex AI flag
+    (`_VERTEX_FLAGS`) in either means google-genai reads no key.
 
     A template adds only SDK names, because a template is free text that can hold pasted
     values, and a name the code reads is listed from the code. Both the walk and
     `describe_entry` build their rows' names here."""
     if len(code) >= ENV_NAMES_KEPT:
         return tuple(code[:ENV_NAMES_KEPT])
-    return (*code, *sorted((templates & _SDK_SETTINGS) - set(code)))[:ENV_NAMES_KEPT]
+    keys = set(implied)
+    if _VERTEX_FLAGS & (templates | set(code)):
+        keys -= _GOOGLE_KEYS
+    sdk = (templates | keys) & _SDK_SETTINGS
+    return (*code, *sorted(sdk - set(code)))[:ENV_NAMES_KEPT]
+
+
+def _tool_count(groups: Iterable[tuple[str, ...]]) -> int:
+    """The distinct tool names in ``groups``, counted up to `_TOOLS_COUNTED`."""
+    seen: set[str] = set()
+    for names in groups:
+        if len(seen) >= _TOOLS_COUNTED:
+            break
+        seen.update(names)
+    return min(len(seen), _TOOLS_COUNTED)
 
 
 def _prompt_count(paths: list[str], subfolder: str) -> int:
@@ -1833,8 +2012,12 @@ def describe_entry(
             source, subfolder, deadline=deadline, clock=clock, hazards=hazards
         ),
         partial=partial,
-        env_names=_env_names(code, reading.templates),
-        tools=sum(found.tools for found in reading.facts.values()),
+        env_names=_env_names(
+            code,
+            reading.templates,
+            {key for found in reading.facts.values() for key in found.keys},
+        ),
+        tools=_tool_count(found.tools for found in reading.facts.values()),
         prompt_files=reading.prompt_files,
         evidence=_evidence(
             entry,

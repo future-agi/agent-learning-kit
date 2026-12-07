@@ -31,6 +31,8 @@ from fi.alk.harness.scan_walk import (
 
 GRAPH = "from langgraph.graph import StateGraph\nStateGraph(dict)\n"
 CLIENT = "from openai import OpenAI\nOpenAI()\n"
+# Given its key, a client reads none for itself, so it adds no name to its row.
+KEYED_CLIENT = "from openai import OpenAI\nOpenAI(api_key=key)\n"
 FOREVER = float("inf")
 ALLOWANCE = 1_000_000_000
 
@@ -249,7 +251,8 @@ def test_settings_tools_and_clients_are_read(tmp_path: Path) -> None:
     [agent] = _walk(source).agents
 
     assert agent.sign == "client"
-    assert agent.env_names == ("FIRST", "NINTH", "SECOND", "THIRD")
+    # The code's names, then the key `OpenAI()` reads for itself.
+    assert agent.env_names == ("FIRST", "NINTH", "SECOND", "THIRD", "OPENAI_API_KEY")
     assert agent.tools == 4
     assert [(kind, path) for kind, path, _ in agent.evidence] == [
         ("client openai", "bot.py")
@@ -291,7 +294,7 @@ def test_a_getenv_default_is_never_an_env_name(tmp_path: Path) -> None:
 
     [agent] = _walk(tmp_path).agents
 
-    assert agent.env_names == ("API_KEY", "BASE_URL", "MODEL", "REGION")
+    assert agent.env_names == ("API_KEY", "BASE_URL", "MODEL", "REGION", "OPENAI_API_KEY")
     assert "sk-fake-123" not in repr(agent)
 
 
@@ -482,7 +485,7 @@ def test_a_client_beside_a_stronger_agent_is_not_listed(tmp_path: Path) -> None:
     assert sorted(_entries(result)) == ["app/graph.py", "other/bot.py"]
 
 
-def test_a_root_test_file_is_side(tmp_path: Path) -> None:
+def test_a_root_test_file_is_never_an_agent(tmp_path: Path) -> None:
     _write(
         tmp_path,
         {"test_agent.py": GRAPH, "agent_test.py": GRAPH, "conftest.py": GRAPH},
@@ -490,11 +493,7 @@ def test_a_root_test_file_is_side(tmp_path: Path) -> None:
 
     result = _walk(tmp_path)
 
-    assert {agent.entry: (agent.side, agent.subfolder) for agent in result.agents} == {
-        "agent_test.py": (True, ""),
-        "conftest.py": (True, ""),
-        "test_agent.py": (True, ""),
-    }
+    assert result.agents == ()
     assert not result.candidate_outside_side
     assert not result.source_outside_side
 
@@ -681,7 +680,7 @@ def test_an_upload_keeps_one_agent_at_the_root_counted_for_the_root(
     [side] = _walk(side_only, upload=True).agents
 
     assert (side.entry, side.subfolder, side.side) == ("scripts/run.py", "", True)
-    assert side.env_names == ("MAIN_KEY", "SIDE_KEY")
+    assert side.env_names == ("MAIN_KEY", "SIDE_KEY", "OPENAI_API_KEY")
 
 
 def test_env_names_are_checked_and_ordered(tmp_path: Path) -> None:
@@ -1141,7 +1140,7 @@ def test_a_multi_line_value_in_a_template_is_never_a_name(tmp_path: Path) -> Non
     for shape, (text, _) in repos.items():
         (tmp_path / shape).mkdir()
         (tmp_path / shape / ".env.example").write_bytes(swapped(text).encode("utf-8"))
-        (tmp_path / shape / "bot.py").write_text(CLIENT, encoding="utf-8")
+        (tmp_path / shape / "bot.py").write_text(KEYED_CLIENT, encoding="utf-8")
 
     for shape, (_, names) in repos.items():
         kept = tuple(sorted(name for name in map(swapped, names) if name in SDK_NAMES))
@@ -1545,7 +1544,10 @@ def test_a_template_the_decoder_rejects_marks_the_row_short(
     with pytest.raises(UnicodeDecodeError):
         scan_walk._template_names(ODD_UTF16_TEMPLATE)
     # The entry, and a file after the template that is still read: its setting is kept.
-    _write(tmp_path, {"app/bot.py": CLIENT, "app/tool.py": "import os\nos.getenv('TOOL_KEY')\n"})
+    _write(
+        tmp_path,
+        {"app/bot.py": KEYED_CLIENT, "app/tool.py": "import os\nos.getenv('TOOL_KEY')\n"},
+    )
     (tmp_path / "app" / ".env.example").write_bytes(EVEN_UTF16_TEMPLATE)
     readable = describe_entry(tmp_path, "app/bot.py", "app", deadline=FOREVER)
     (tmp_path / "app" / ".env.example").write_bytes(ODD_UTF16_TEMPLATE)
@@ -2062,8 +2064,8 @@ def test_a_hazard_look_gives_up_past_its_listed_paths(tmp_path: Path, monkeypatc
 @pytest.mark.parametrize(
     ("weak", "stronger", "listed"),
     [
-        ("tests/test_client.py", "tests/test_graph.py", False),
-        ("app/client.py", "tests/test_graph.py", True),
+        ("examples/client.py", "examples/graph.py", False),
+        ("app/client.py", "examples/graph.py", True),
         ("app/client.py", "app/graph.py", False),
     ],
     ids=["side_beside_side", "own_beside_side_only", "own_beside_own"],
@@ -2565,7 +2567,7 @@ def test_a_template_value_never_becomes_a_name_in_random_values(tmp_path: Path) 
 
 def test_a_value_line_that_spells_an_sdk_name_adds_it(tmp_path: Path) -> None:
     template = "KEY=<<EOF\nHF_TOKEN=x\nNOT_SDK=y\nEOF\n"
-    _write(tmp_path, {"bot.py": CLIENT, ".env.example": template})
+    _write(tmp_path, {"bot.py": KEYED_CLIENT, ".env.example": template})
 
     found = _three_routes(tmp_path, "bot.py", "")
 
@@ -2583,7 +2585,7 @@ def test_a_value_line_that_spells_an_sdk_name_adds_it(tmp_path: Path) -> None:
 def test_a_template_name_matches_exactly(tmp_path: Path) -> None:
     alone = tmp_path / "alone"
     _write(
-        alone, {"bot.py": CLIENT, ".env.example": "openai_api_key=\nOpenAI_Api_Key=\n"}
+        alone, {"bot.py": KEYED_CLIENT, ".env.example": "openai_api_key=\nOpenAI_Api_Key=\n"}
     )
     beside = tmp_path / "beside"
     _write(
@@ -2844,3 +2846,230 @@ def test_a_wide_folder_is_charged_its_listing(tmp_path: Path, entries: str) -> N
     seen = _measure(tmp_path)
 
     assert seen["walk_peak"] <= seen["charged"], seen
+
+
+# -- discovery accuracy: tests, side helpers, OS variables, implied keys, tool lists ----
+
+
+def test_test_files_are_read_for_imports_but_never_agents(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "app/graph.py": GRAPH,
+            "agents/agent.py": CLIENT,
+            "agents/test_message_params.py": CLIENT,
+            "computer_use/tests/test_loop_hosted.py": GRAPH + "from app.graph import graph\n",
+            "computer_use/tests/helpers/fake_agent.py": GRAPH,
+            "lib/test/fixture.py": CLIENT,
+            "lib/loop_test.py": GRAPH,
+            "conftest.py": GRAPH,
+        },
+    )
+    walk = scan_walk._Walk(tmp_path, deadline=FOREVER, clock=lambda: 0.0)
+    walk.run()
+
+    result = walk.result(upload=False)
+
+    assert sorted(_entries(result)) == ["agents/agent.py", "app/graph.py"]
+    # Still read: what a test imports is known, it just never becomes a row.
+    assert "computer_use/tests/test_loop_hosted.py" in walk.facts
+    assert "agents/test_message_params.py" in walk.facts
+
+
+def test_a_side_helper_that_only_calls_a_model_is_dropped_beside_any_agent_outside_them(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "",
+            # Outside side folders, and only a client: still enough to drop the helpers.
+            "pkg/core.py": CLIENT,
+            "examples/support_bot/prep_data.py": CLIENT,
+            "examples/support_bot/data/query_docs/handler.py": CLIENT,
+            "examples/airline/evals/evals_util.py": CLIENT,
+            "examples/airline/main.py": GRAPH,
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert {agent.entry: agent.sign for agent in result.agents} == {
+        "pkg/core.py": "client",
+        "examples/airline/main.py": "framework",
+    }
+
+
+def test_an_examples_only_repository_still_lists_its_helpers(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            # Plain code outside the side folders is no agent, so nothing outside them is found.
+            "main.py": "def main():\n    return 1\n",
+            "examples/chat/run.py": CLIENT,
+            "examples/summary/run.py": "from anthropic import Anthropic\nAnthropic()\n",
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert sorted(_entries(result)) == ["examples/chat/run.py", "examples/summary/run.py"]
+    assert all(agent.side and agent.sign == "client" for agent in result.agents)
+    assert not result.candidate_outside_side
+
+
+def test_operating_system_variables_are_never_setting_names(tmp_path: Path) -> None:
+    python = tmp_path / "python"
+    script = tmp_path / "script"
+    _write(
+        python,
+        {
+            "bot.py": GRAPH
+            + "import os\n"
+            + 'operator = os.environ.get("USER") or "operator"\n'
+            + "home = os.getenv('HOME')\n"
+            + "path = os.environ['PATH']\n"
+            + "venv = os.getenv('VIRTUAL_ENV')\n"
+            + "mode = os.getenv('POLICY_MODE')\n",
+        },
+    )
+    _write(
+        script,
+        {
+            "web/package.json": "{}\n",
+            "web/agent.ts": "const s = process.env.SHELL;\nconst u = process.env.API_URL;\n",
+        },
+    )
+
+    found = _three_routes(python, "bot.py", "")
+    described = describe_entry(script, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert found == dict.fromkeys(("walk", "description", "upload"), ("POLICY_MODE",))
+    assert described is not None and described.env_names == ("API_URL",)
+    assert scan_walk._OS_ENVIRONMENT.isdisjoint(scan_walk._SDK_SETTINGS)
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("from openai import OpenAI\nclient = OpenAI()\n", ("OPENAI_API_KEY",)),
+        ("from openai import AsyncOpenAI\nAsyncOpenAI(\n    base_url=url,\n)\n", ("OPENAI_API_KEY",)),
+        ("from anthropic import Anthropic\nAnthropic()\n", ("ANTHROPIC_API_KEY",)),
+        ("from mistralai import Mistral\nMistral()\n", ("MISTRAL_API_KEY",)),
+        ("import cohere\ncohere.ClientV2()\n", ("CO_API_KEY",)),
+        ("from groq import Groq\nGroq()\n", ("GROQ_API_KEY",)),
+        ("from google import genai\ngenai.Client()\n", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+        ("from google import genai\ngenai.Client(vertexai=True, project=p)\n", ()),
+        ("import litellm\nlitellm.completion(model=m)\n", ()),
+        ("from openai import AzureOpenAI\nAzureOpenAI()\n", ()),
+        (
+            "from agents import Agent, Runner\nRunner.run_sync(Agent(name='a'), 'hi')\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from claude_agent_sdk import query\nquery(prompt='hi')\n",
+            ("ANTHROPIC_API_KEY",),
+        ),
+        # An explicit key is the code's own name, and the SDK's is never added beside it.
+        (
+            "import os\nfrom openai import OpenAI\nOpenAI(api_key=os.environ['MY_OPENAI_KEY'])\n",
+            ("MY_OPENAI_KEY",),
+        ),
+        (
+            "import os\nfrom openai import OpenAI\nOpenAI(api_key=os.getenv('OPENAI_API_KEY'))\n",
+            ("OPENAI_API_KEY",),
+        ),
+        # One client given its key and one not: the second still reads the SDK's.
+        (
+            "from openai import OpenAI\nOpenAI(api_key=key)\nOpenAI(timeout=wrap(30))\n",
+            ("OPENAI_API_KEY",),
+        ),
+    ],
+    ids=[
+        "openai",
+        "openai_over_lines",
+        "anthropic",
+        "mistral",
+        "cohere",
+        "groq",
+        "google_genai",
+        "google_genai_vertex",
+        "litellm",
+        "azure",
+        "openai_agents",
+        "claude_agent_sdk",
+        "explicit_key",
+        "explicit_sdk_name",
+        "one_keyed_one_not",
+    ],
+)
+def test_a_client_or_framework_adds_the_key_it_reads_for_itself(
+    tmp_path: Path, code: str, expected: tuple[str, ...]
+) -> None:
+    _write(tmp_path, {"bot.py": code})
+
+    found = _three_routes(tmp_path, "bot.py", "")
+
+    assert found == dict.fromkeys(("walk", "description", "upload"), expected)
+
+
+def test_an_implied_key_a_template_also_lists_is_listed_once(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "bot.py": CLIENT + "import os\nos.getenv('APP_MODE')\n",
+            ".env.example": "OPENAI_API_KEY=\nANTHROPIC_API_KEY=\n",
+        },
+    )
+
+    found = _three_routes(tmp_path, "bot.py", "")
+
+    expected = ("APP_MODE", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+    assert found == dict.fromkeys(("walk", "description", "upload"), expected)
+
+
+def test_a_vertex_flag_in_the_code_drops_the_google_keys(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "bot.py": "import os\nfrom google import genai\n"
+            "os.getenv('GOOGLE_GENAI_USE_VERTEXAI')\ngenai.Client()\n"
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert agent.env_names == ("GOOGLE_GENAI_USE_VERTEXAI",)
+
+
+def test_tools_listed_by_name_are_counted_once_beside_decorated_ones(tmp_path: Path) -> None:
+    react = tmp_path / "react"
+    _write(
+        react,
+        {
+            "tools.py": "async def search(query):\n    return query\n\n\nTOOLS = [search]\n",
+            "graph.py": GRAPH + "from tools import TOOLS\nbuilder = ToolNode(TOOLS)\n",
+        },
+    )
+    mixed = tmp_path / "mixed"
+    _write(
+        mixed,
+        {
+            "graph.py": GRAPH
+            + "@tool\ndef search(query): ...\n"
+            + "@function_tool\nasync def lookup(key): ...\n"
+            + "TOOLS = [search, lookup, fetch]\n"
+            + "agent = create_react_agent(model, tools=[search, fetch, other.fn, make(), None])\n",
+            "agent.py": "from graph import agent\n"
+            + "tools = (search,)\n"
+            + "a, b = first, second\n"
+            + "def build():\n    tools = [inner]\n    return tools\n",
+        },
+    )
+
+    assert [agent.tools for agent in _walk(react).agents] == [1]
+    # search, lookup and fetch: each once, across the decorator, both lists and both files.
+    assert [agent.tools for agent in _walk(mixed).agents] == [3]
+    described = describe_entry(mixed, "graph.py", "", deadline=FOREVER)
+    assert described is not None and described.tools == 3
+
