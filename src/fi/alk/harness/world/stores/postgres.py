@@ -508,16 +508,29 @@ class PostgresStore(ContainerStore):
                 "not put back: the world is not reused"
             )
 
+    @staticmethod
+    def _snapshot_text(value: Any) -> str:
+        """Use PostgreSQL's bytea hex input form for binary values in store.json."""
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return "\\x" + value.hex()
+        return str(value)
+
+    def _saved_rows(self, rows: Sequence[Mapping[str, Any]]) -> list[str]:
+        return sorted(json.dumps(row, default=self._snapshot_text, sort_keys=True) for row in rows)
+
     def _verify_reset(self, connection: Connection[Any], snapshot: Snapshot, tables: list[tuple[str, str]]) -> None:
+        """Compare frozen rows in their native types and saved rows in their on-disk representation."""
         # Deferred checks of the world's fire now, before what they did is read, never at the commit after it.
         connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
-        """Before a reset commits: the world as its snapshot held it, every table's rows (their count, for rows read
-        from disk) and every definition, or nothing of the reset is kept and the world is refused. The world's own
-        code a reset runs (a check, an index expression) is what could leave it otherwise."""
         for schema, table in tables:
             held = snapshot.rows.get(_key(schema, table)) or []
             now = self._select_ordered(connection, table, schema)
-            same = _as_multiset(now) == _as_multiset(held) if snapshot.catalog else len(now) == len(held)
+            if snapshot.from_disk:
+                same = self._saved_rows(now) == self._saved_rows(held)
+            elif snapshot.catalog:
+                same = _as_multiset(now) == _as_multiset(held)
+            else:
+                same = len(now) == len(held)
             if not same:
                 raise WorldResetRefused(
                     f"the reset left {schema}.{table} other than its snapshot ({len(now)} rows, {len(held)} expected): "
@@ -893,6 +906,12 @@ def _adapt(value: Any, data_type: str = "") -> Any:
     such as ``2`` or ``"disabled"`` into true.
     """
     normalized_type = data_type.strip().lower()
+    if normalized_type == "bytea" and isinstance(value, str) and value.startswith("\\x"):
+        try:
+            return bytes.fromhex(value[2:])
+        except ValueError:
+            # Let the database diagnose invalid bytea input.
+            return value
     if value is not None and normalized_type == "boolean":
         if isinstance(value, bool):
             return value
