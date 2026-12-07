@@ -156,3 +156,40 @@ def test_stalled_seal_times_out_once_and_keeps_files_until_worker_stops(
         assert not (tools.output / tools_module.RESULT).exists()
 
     asyncio.run(run())
+
+
+def test_checkpoint_precedes_validation_and_progress_is_not_a_success_claim(tmp_path, monkeypatch):
+    tools = _tools(tmp_path, monkeypatch)
+    events = []
+
+    async def checkpoint():
+        events.append("checkpoint")
+
+    async def update(value):
+        events.append(value)
+
+    def seal(_workspace, out, *, postgres_dsn, on_progress):
+        assert "checkpoint" in events
+        on_progress("postgres", 2, 3)
+        raise tools_module.ReleaseError("suite_scenario_unproved", "one failed")
+
+    tools.before_validation = checkpoint
+    tools.validation_update = update
+    monkeypatch.setattr(tools_module, "seal_design", seal)
+    result = asyncio.run(tools.check_design({}))
+    assert result["is_error"]
+    assert events[-1]["state"] == "failed"
+    assert events[-1]["completed"] == 2
+    assert not any(isinstance(e, dict) and e["state"] == "completed" for e in events)
+
+
+def test_checkpoint_failure_does_not_start_a_proof(tmp_path, monkeypatch):
+    tools = _tools(tmp_path, monkeypatch)
+
+    async def checkpoint():
+        raise RuntimeError("checkpoint unavailable")
+
+    tools.before_validation = checkpoint
+    monkeypatch.setattr(tools_module, "seal_design", lambda *a, **kw: pytest.fail("proof started"))
+    with pytest.raises(RuntimeError, match="checkpoint unavailable"):
+        asyncio.run(tools.check_design({}))

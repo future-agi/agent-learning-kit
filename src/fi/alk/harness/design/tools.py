@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 from collections.abc import Awaitable, Callable
 from concurrent.futures import CancelledError
 from pathlib import Path
@@ -285,6 +286,8 @@ class DesignTools:
         output: Path,
         view_proof: ViewProof,
         attempt_id: str | None = None,
+        before_validation: Callable[[], Awaitable[Any]] | None = None,
+        validation_update: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
     ) -> None:
         self.workspace = workspace
         self.world = world
@@ -299,6 +302,8 @@ class DesignTools:
         self.done = False
         # Held across a finish or stop: two concurrent calls would both seal into one output.
         self._finishing = asyncio.Lock()
+        self.before_validation = before_validation
+        self.validation_update = validation_update
         self.last_seal_progress = 0.0
         self._seal_task: asyncio.Task[Any] | None = None
         # Set when the session has to be opened again: the world was saved (the scenario tools
@@ -762,11 +767,29 @@ class DesignTools:
                 "Validation is already running or stopping; wait for it to finish before trying again.",
             )
         stopped = threading.Event()
+        operation_id = str(uuid.uuid4())
+        latest: dict[str, Any] = {"phase": "preparing", "completed": 0, "total": 0}
 
-        def progress() -> None:
+        sent: dict[str, Any] = {}
+
+        async def publish(state: str = "running") -> None:
+            nonlocal sent
+            update = {
+                **latest,
+                "operation_id": operation_id,
+                "state": state,
+                "tool": "finish_design" if out is not None else "check_design",
+            }
+            if self.validation_update and update != sent:
+                await self.validation_update(update)
+                sent = update
+
+        def progress(phase: str = "preparing", completed: int = 0, total: int = 0) -> None:
+            nonlocal latest
             if stopped.is_set():
                 raise CancelledError("design validation canceled")
             self.last_seal_progress = time.monotonic()
+            latest = {"phase": phase, "completed": completed, "total": total}
 
         def seal(destination: Path) -> tuple[Any, Any]:
             progress()
@@ -784,13 +807,29 @@ class DesignTools:
             with tempfile.TemporaryDirectory(prefix="design-check-") as scratch:
                 return seal(Path(scratch) / "out")
 
-        task = self._seal_task = asyncio.create_task(asyncio.to_thread(run))
+        async def validate() -> tuple[Any, Any]:
+            if self.before_validation:
+                await self.before_validation()
+            return await asyncio.to_thread(run)
+
+        task = self._seal_task = asyncio.create_task(validate())
         # A canceled caller no longer awaits the worker's eventual exception.
         task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         try:
-            return await asyncio.shield(task)
+            await publish()
+            while not task.done():
+                await asyncio.wait({task}, timeout=1.0)
+                if not task.done():
+                    await publish()
+            result = task.result()
+            await publish("completed")
+            return result
         except asyncio.CancelledError:
             stopped.set()
+            raise
+        except Exception:
+            stopped.set()
+            await publish("failed")
             raise
 
     def _finished(self) -> str:

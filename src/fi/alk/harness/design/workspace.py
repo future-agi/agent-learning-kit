@@ -507,7 +507,7 @@ def seal_design(
     out: str | Path,
     *,
     postgres_dsn: str,
-    on_progress: Callable[[], None] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
 ) -> tuple[EnvironmentReleaseV1, SuiteReleaseV1]:
     """Seal the design into `out/environment` and `out/suite`, or raise `ReleaseError` and leave
     `out` as it was. Every scenario is proved on PostgreSQL, which hosted runs require."""
@@ -573,7 +573,7 @@ def seal_design(
             **({"on_progress": on_progress} if on_progress is not None else {}),
         )
         if on_progress:
-            on_progress()
+            on_progress("publishing", 0, 0)
         out.mkdir(exist_ok=True)
         for sealed in (environment_root, suite_root):
             sealed.rename(out / sealed.name)

@@ -1539,7 +1539,7 @@ def _prove_all(
     policy: Policy,
     profile: PolicyProfile,
     loaded: Sequence[tuple[SuiteScenario, Any]],
-    on_progress: Callable[[], None] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, Any]:
     from .catalogue import load_catalogue
     from .prove import prove
@@ -1555,9 +1555,9 @@ def _prove_all(
         world_root = Path(scratch) / WORLD
         shutil.copytree(environment_root / WORLD, world_root)
         apply_policy_profile(world_root, policy, profile)
-        for entry, scenario in loaded:
+        for index, (entry, scenario) in enumerate(loaded):
             if on_progress:
-                on_progress()
+                on_progress("sqlite", index, len(loaded))
             proof = prove(
                 scenario,
                 catalogue,
@@ -1585,6 +1585,8 @@ def _prove_all(
                     else proof.why()
                 )
                 failures.append(f"{entry.key}: {reason}")
+    if on_progress:
+        on_progress("sqlite", len(loaded), len(loaded))
     if failures:
         raise ReleaseError("suite_scenario_unproved", "\n".join(failures))
     return results
@@ -1932,18 +1934,20 @@ def _prove_on_postgres(
     profile: PolicyProfile,
     loaded: Sequence[tuple[SuiteScenario, Any]],
     admin_dsn: str,
-    on_progress: Callable[[], None] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Every scenario again, on PostgreSQL (`postgres_verdict`)."""
     results: dict[str, Any] = {}
     failures: list[str] = []
     with PostgresProof(root, environment_root, profile, admin_dsn) as proof:
-        for entry, scenario in loaded:
+        for index, (entry, scenario) in enumerate(loaded):
             if on_progress:
-                on_progress()
+                on_progress("postgres", index, len(loaded))
             results[entry.key], reason = postgres_verdict(proof, scenario)
             if reason:
                 failures.append(f"{entry.key}: {reason}")
+    if on_progress:
+        on_progress("postgres", len(loaded), len(loaded))
     if failures:
         raise ReleaseError(
             "suite_scenario_unproved", "on postgres:\n" + "\n".join(failures)
@@ -1967,7 +1971,7 @@ def seal_suite_release(
     derived_from: str | None = None,
     metadata: Mapping[str, JsonValue] | None = None,
     postgres_dsn: str | None = None,
-    on_progress: Callable[[], None] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
 ) -> SuiteReleaseV1:
     """Prove every scenario against the environment, then write `proofs.json`, `splits.json` and
     `suite.json`. A re-seal keeps every split `splits.json` already holds; a derived suite (with

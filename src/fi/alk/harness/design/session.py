@@ -9,7 +9,7 @@ the session again when `DesignTools.reopen` says the phase or the contract chang
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -70,6 +70,8 @@ def open_for_designing(
     ask: Callable[..., Any] | None = None,
     hosted_prompt: str = "",
     attempt_id: str | None = None,
+    before_validation: Callable[[], Awaitable[Any]] | None = None,
+    validation_update: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
 ) -> tuple[Stage, DesignTools]:
     """The design's session for its current phase. `view_proof` is the caller's, kept across
     reopenings and closed when the design ends."""
@@ -83,6 +85,8 @@ def open_for_designing(
         "output": output,
         "view_proof": view_proof,
         "attempt_id": attempt_id,
+        "before_validation": before_validation,
+        "validation_update": validation_update,
     }
     if design.stage == "suite":
         tools = DesignTools(workspace, restore(workspace), contract, **options)

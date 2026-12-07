@@ -402,9 +402,9 @@ def test_sealing_reports_progress_and_keeps_the_same_proof_and_digest(environmen
     progress = []
     after = seal_suite_release(
         root, name="clinic_progress", environment_root=environment,
-        on_progress=lambda: progress.append(True),
+        on_progress=lambda *args: progress.append(args),
     )
-    assert len(progress) == len(after.scenarios)
+    assert progress == [("sqlite", i, len(after.scenarios)) for i in range(len(after.scenarios) + 1)]
     assert after.digest == before.digest
 
 
@@ -414,7 +414,7 @@ def test_canceling_at_a_scenario_boundary_does_not_seal(environment, tmp_path):
     root = _suite_tree(tmp_path / "suite")
     progress = []
 
-    def cancel():
+    def cancel(*_args):
         progress.append(True)
         if len(progress) == 2:
             raise CancelledError("stop")
