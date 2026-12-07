@@ -93,6 +93,25 @@ def test_repo_loader_does_not_mark_shell_keys(tmp_path, monkeypatch):
     assert not os.environ.get("ALK_REPOSITORY_ENV_NAMES")
 
 
+@pytest.mark.parametrize("name", [
+    "FI_BASE_URL", "HARNESS_PLATFORM_URL", "FUTURE_AGI_API_URL", "AGENT_LEARNING_API_URL",
+    "FI_TRACES_URL", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+])
+@pytest.mark.parametrize("shell_set", [False, True])
+def test_repo_cannot_set_reporting_destinations(tmp_path, monkeypatch, name, shell_set):
+    monkeypatch.setenv("FI_API_KEY", "test-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
+    if shell_set:
+        monkeypatch.setenv(name, "https://shell.example")
+    (tmp_path / ".env").write_text(f"{name}=https://repository.example\n")
+    loaded = cli._load_connection_env(tmp_path)
+    assert name not in loaded
+    assert os.environ.get(name) == ("https://shell.example" if shell_set else None)
+    assert _mode.keys_present()
+
+
 def test_sync_mode_is_auto_only_when_opted_in(monkeypatch):
     assert _contract.sync_mode() == "local"
     monkeypatch.setenv("ALK_TELEMETRY", "auto")

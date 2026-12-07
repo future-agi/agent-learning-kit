@@ -2,6 +2,8 @@ import asyncio
 import builtins
 import json
 import os
+from pathlib import Path
+import tomllib
 from types import SimpleNamespace as NS
 
 import pytest
@@ -26,7 +28,8 @@ class Fake:
 
     def upload_sources(self, *, files, paths, name=None):
         self.calls.append('upload_sources')
-        self.uploaded = {path: file.read() for path, file in zip(paths, files)}
+        # Mirror the SDK's FileInput path handling: open/read/close each file in turn.
+        self.uploaded = {relative: Path(path).read_bytes() for relative, path in zip(paths, files)}
         return NS(source_id='source-1')
 
     def compare(self, id, *, values, extra_query=None, extra_body=None, options=None):
@@ -146,7 +149,14 @@ def test_submit_happy_path_uses_archive_source_and_downloads_layout(source, tmp_
     assert (out / 'runs/run-1/case-1/result.json').is_file()
     assert (out / 'transcripts/call-1.json').is_file()
     from fi.alk.harness.run.simulation import read_run
-    assert read_run(out, 'run-1')['scenarios'][0]['status'] == 'passed'
+    reopened = read_run(out, 'run-1')
+    assert reopened['passed'] == 1
+    assert reopened['scenarios'][0]['status'] == 'passed'
+    assert reopened['scenarios'][0]['transcript'] == 'assistant: hello'
+    from fi.alk.harness.sessions import _runs
+    assert _runs(out)[0]['transcript'] == 'assistant: hello'
+    from fi.alk.harness.run.simulation import every_run
+    assert every_run(out)[0]['scenarios'] == 1
 
 
 def test_submit_sends_the_idempotency_key_job_create_requires(source, tmp_path):
@@ -154,6 +164,95 @@ def test_submit_sends_the_idempotency_key_job_create_requires(source, tmp_path):
     fake = Fake()
     assert run(source, tmp_path, fake) == 0
     assert fake.options.idempotency_key
+
+
+@pytest.mark.parametrize('relative', ['agent.py', 'nested/settings.txt'])
+def test_source_content_is_validated_before_any_upload(source, tmp_path, capsys, relative):
+    from fi.alk.harness.public_material import inspect_public_file
+
+    literal = 'sk-' + 'synthetic_review_fixture_' * 2
+    path = source / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'TOKEN = {literal!r}\n')
+    # Positive control: use exactly the content policy the other packagers enforce.
+    with pytest.raises(ValueError, match='public_material_unreviewed_match'):
+        inspect_public_file(path)
+    fake = Fake()
+    assert run(source, tmp_path, fake) == 1
+    assert not {'upload_sources', 'upload_secret_file', 'create'} & set(fake.calls)
+    output = capsys.readouterr()
+    assert relative in output.err and 'secret material detected' in output.err
+    assert literal not in output.out + output.err
+
+
+def test_source_upload_bounds_descriptors_for_large_tree(source, tmp_path):
+    resource = pytest.importorskip('resource')
+    for index in range(300):
+        (source / f'module_{index:03}.py').write_text(f'VALUE = {index}\n')
+    fake = Fake()
+    original = resource.getrlimit(resource.RLIMIT_NOFILE)
+    low = 64 if original[0] == resource.RLIM_INFINITY else min(64, original[0])
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (low, original[1]))
+        code = run(source, tmp_path, fake)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, original)
+    assert code == 0
+    assert len(fake.uploaded) == 301
+    assert fake.uploaded['module_299.py'] == b'VALUE = 299\n'
+
+
+@pytest.mark.parametrize('association', ['registration', 'detail', 'list'])
+def test_downloaded_run_reopens_each_scenarios_conversation_and_tools(
+    source, tmp_path, association
+):
+    from fi.alk.harness.run.simulation import every_run, read_run
+    from fi.alk.harness.sessions import _runs
+
+    fake = Fake()
+    document = fake.get('job-1')
+    document['receipts'] = [{'scenario_key': 'case-1', 'status': 'passed'},
+                            {'scenario_key': 'case-2', 'status': 'failed'}]
+    document['status']['failed_scenarios'] = 1
+    if association == 'registration':
+        document['scenarios'] = [
+            {'scenario_key': f'case-{i}', 'call_execution_id': f'call-{i}'} for i in (1, 2)]
+    fake.get = lambda _: document
+    fake.simulation.executions.list_calls = lambda _: [
+        {'id': f'call-{i}', **({'source_scenario_key': f'case-{i}'} if association == 'list' else {})}
+        for i in (2, 1)]  # deliberately opposite to receipt ordering
+    tool_calls = [{'name': 'lookup', 'arguments': {'id': 42}, 'result': {'found': True}}]
+    def call(call_id):
+        number = call_id[-1]
+        return {'id': call_id,
+                **({'source_scenario_key': f'case-{number}'} if association == 'detail' else {}),
+                'transcript': [{'speaker_role': 'assistant', 'content': f'hello {number}'}],
+                'function_calls': tool_calls if number == '1' else []}
+    fake.simulation.calls.get = call
+
+    assert run(source, tmp_path, fake) == 2
+    out = tmp_path / 'out'
+    reopened = read_run(out, 'run-1')
+    first, second = reopened['scenarios']
+    assert first['scenario'] == 'case-1' and first['passed']
+    assert first['transcript'] == 'assistant: hello 1'
+    assert first['calls_detail'] == tool_calls
+    assert second['scenario'] == 'case-2' and not second['passed']
+    assert second['transcript'] == 'assistant: hello 2'
+    assert second['calls_detail'] == []
+    assert _runs(out) == reopened['scenarios']
+    assert every_run(out)[0]['scenarios'] == 2
+    assert every_run(out)[0]['passed'] == 1
+
+
+def test_platform_extra_requires_bundle_upload_and_secret_comparison_sdk():
+    from packaging.requirements import Requirement
+
+    project = tomllib.loads((Path(__file__).resolve().parents[2] / 'pyproject.toml').read_text())
+    sdk = next(Requirement(item) for item in project['project']['optional-dependencies']['platform']
+               if Requirement(item).name == 'futureagi')
+    assert '0.9.0' not in sdk.specifier
+    assert '0.10.0' in sdk.specifier
 
 
 def test_submit_never_sends_fi_names(source, tmp_path, capsys):
@@ -305,6 +404,21 @@ def test_on_platform_refuses_under_the_kill_switch(source, tmp_path, monkeypatch
     assert cli.main(['auto', '--path', str(source), '--out', str(tmp_path / 'out'), '--on', 'platform', *flags]) == 2
     assert seen == []
     assert 'AGENT_LEARNING_TELEMETRY=off' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('dotenv', ['.env', '.env.local'])
+@pytest.mark.parametrize('flags', [[], ['--telemetry', 'auto'], ['--telemetry', 'off']])
+def test_repository_kill_switch_refuses_before_platform_access(source, tmp_path, monkeypatch, capsys, dotenv, flags):
+    (source / dotenv).write_text('AGENT_LEARNING_TELEMETRY=off\n')
+
+    async def forbidden(**kwargs):
+        pytest.fail('repository kill switch must block before submit or any platform request')
+
+    monkeypatch.setattr(module, 'submit', forbidden)
+    assert cli.main(['auto', '--path', str(source), '--out', str(tmp_path / 'out'),
+                     '--on', 'platform', *flags]) == 2
+    assert 'AGENT_LEARNING_TELEMETRY=off' in capsys.readouterr().err
+    assert not (tmp_path / 'out').exists()
 
 
 def test_telemetry_off_submits_without_copying(source, tmp_path, monkeypatch):
@@ -509,15 +623,46 @@ def test_different_secret_prints_exact_replace_message(source, tmp_path, capsys)
     assert not any(value in output for value in ['private-provider-key', 'private-fi-key', 'private-repo-fi'])
 
 
-def test_new_secret_uploaded_without_prompt(source, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('interactive,yes,answer,expected', [
+    (True, False, 'y', 0), (True, False, '', 2), (True, False, 'n', 2),
+    (False, False, None, 2), (True, True, None, 0), (False, True, None, 0),
+])
+def test_new_secret_on_existing_environment_needs_confirmation(
+    source, tmp_path, monkeypatch, capsys, interactive, yes, answer, expected,
+):
     fake = Fake(existing=True)
     fake.comparison = {'OPENAI_API_KEY': 'new'}
-    monkeypatch.setattr(builtins, 'input', lambda _: pytest.fail('new secrets must not prompt'))
-    assert asyncio.run(module.submit(source=source, out=tmp_path / 'out', name='agent',
-                                    count=1, interactive=True, client=fake, keep_platform_secrets=True)) == 0
-    assert set(fake.credentials) == {'OPENAI_API_KEY'}
+    prompts = []
+
+    def respond(prompt):
+        assert interactive and not yes
+        assert 'set_secret_values' not in fake.calls and 'upload_secret_file' not in fake.calls
+        prompts.append(prompt)
+        return answer
+
+    monkeypatch.setattr(builtins, 'input', respond)
+    assert run(source, tmp_path, fake, interactive=interactive, yes=yes, keep_platform_secrets=True) == expected
+    assert prompts == ([NEW_SECRET_PROMPT] if interactive and not yes else [])
+    assert ('set_secret_values' in fake.calls) == (expected == 0)
+    assert ('run' in fake.calls) == (expected == 0)
+    if expected == 0:
+        assert set(fake.credentials) == {'OPENAI_API_KEY'}
     output = str(capsys.readouterr())
     assert 'already exists' not in output and 'private-provider-key' not in output
+
+
+def test_new_file_and_value_names_are_confirmed_together_on_rerun(source, tmp_path, monkeypatch, capsys):
+    (source / '.env').write_text('GOOGLE_APPLICATION_CREDENTIALS=key.json\nNEW_KEY=private-new-value\n')
+    (source / 'key.json').write_bytes(b'\xffbinary')
+    fake = Fake(existing=True)
+    prompts = []
+    monkeypatch.setattr(builtins, 'input', lambda prompt: prompts.append(prompt) or 'n')
+    assert run(source, tmp_path, fake, interactive=True, yes=False) == 2
+    assert prompts == [NEW_SECRET_PROMPT]
+    assert not {'upload_secret_file', 'set_secret_values', 'run'} & set(fake.calls)
+    output = str(capsys.readouterr())
+    assert 'GOOGLE_APPLICATION_CREDENTIALS, NEW_KEY' in output
+    assert 'private-new-value' not in output
 
 
 def test_unchanged_file_secret_not_reuploaded(source, tmp_path):
@@ -869,6 +1014,50 @@ def test_a_transient_poll_failure_is_retried(source, tmp_path, monkeypatch):
     assert len(failures) == 2
 
 
+@pytest.mark.parametrize('error', [
+    type('APIConnectionError', (Exception,), {}),
+    type('ServerError', (Exception,), {'status_code': 500}),
+    type('ServerError', (Exception,), {'status_code': 503}),
+])
+def test_poll_retries_sdk_connection_and_server_errors(monkeypatch, error):
+    attempts, sleeps = [], []
+    terminal = {'status': {'state': 'completed'}}
+
+    def get(job_id):
+        attempts.append(job_id)
+        if len(attempts) < 3:
+            raise error('synthetic failure')
+        return terminal
+
+    async def sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(module.asyncio, 'sleep', sleep)
+    assert asyncio.run(module._until_terminal(NS(get=get), 'job-1')) == terminal
+    assert attempts == ['job-1'] * 3
+    assert sleeps == [module.POLL_INTERVAL, module.POLL_INTERVAL * 2]
+
+
+@pytest.mark.parametrize('error', [
+    *(type('ClientError', (Exception,), {'status_code': status}) for status in [400, 401, 403, 404, 422, 429]),
+    RuntimeError, PermissionError,
+])
+def test_poll_fails_fast_on_client_and_unexpected_errors(monkeypatch, error):
+    attempts = []
+
+    def get(job_id):
+        attempts.append(job_id)
+        raise error('synthetic failure')
+
+    async def sleep(delay):
+        pytest.fail('permanent errors must not retry')
+
+    monkeypatch.setattr(module.asyncio, 'sleep', sleep)
+    with pytest.raises(error):
+        asyncio.run(module._until_terminal(NS(get=get), 'job-1'))
+    assert attempts == ['job-1']
+
+
 @pytest.mark.parametrize('interrupt', [KeyboardInterrupt, asyncio.CancelledError])
 def test_ctrl_c_while_waiting_names_the_job_and_how_to_fetch_it(source, tmp_path, capsys, interrupt):
     fake = Fake()
@@ -885,6 +1074,37 @@ def test_ctrl_c_while_waiting_names_the_job_and_how_to_fetch_it(source, tmp_path
     assert 'job job-1 is still running' in output.err
     assert 'jobs.get("job-1")' in output.err
     assert 'private-provider-key' not in output.out + output.err
+
+
+@pytest.mark.parametrize('interrupt', [KeyboardInterrupt, asyncio.CancelledError])
+@pytest.mark.parametrize('existing', [False, True])
+def test_ctrl_c_during_pair_check_names_that_job(source, tmp_path, capsys, interrupt, existing):
+    fake = Fake(existing=True) if existing else NewEnvironmentFake()
+
+    class Validating(Exception):
+        status_code = 409
+        code = 'pair_validating'
+        body = {'check': {'job_id': 'check-1'}}
+
+    def validating(*args, **kwargs):
+        raise Validating('synthetic failure')
+
+    get = fake.get
+
+    def stopped(job_id):
+        if job_id == 'check-1':
+            raise interrupt()
+        return get(job_id)
+
+    fake.get = stopped
+    fake.simulation.environments.run = validating
+    assert asyncio.run(module.submit(source=source, out=tmp_path / 'out', name='agent', count=2,
+                                     interactive=False, yes=True, client=fake)) == 130
+    output = capsys.readouterr()
+    assert 'harness-jobs/check-1/' in output.out
+    assert 'job check-1 is still running' in output.err
+    assert 'harness-jobs/check-1/' in output.err
+    assert 'jobs.get("check-1")' in output.err
 
 
 def test_an_unreachable_platform_names_the_host_at_connect(source, tmp_path, monkeypatch, capsys):

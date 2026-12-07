@@ -1304,19 +1304,40 @@ def _materialize_process_secret_files(
     resolved_user: "pwd.struct_passwd | None",
     chown: user_files.Chown,
 ) -> dict[str, str]:
-    """Turn file-shaped target credentials into process-local files.
-
-    Bundle V2 executes plain processes, so a Compose mount such as
-    ``/etc/vertex/creds.json`` cannot survive translation as a usable path.  The platform sends
-    the uploaded service-account document under ``GOOGLE_APPLICATION_CREDENTIALS_JSON``.  Write
-    it into this process's private per-world directory, replace the stale container path with the
-    real path, and do not expose the raw JSON in the child environment.
+    """Copy purpose-authorized gateway credential files and ADC into this process's
+    private world directory, owned by its resolved user, and inject only their new paths.
     """
+    import stat
+
+    # `injected` has already been filtered by this process's declared purposes.
+    # Only gateway-owned, alias-bound paths are file capabilities; never read an
+    # arbitrary path from an authored process environment.
+    files: dict[str, bytes] = {}
+    for alias, value in injected.items():
+        if not (alias.isascii() and alias.isidentifier()):
+            continue
+        if value != f"/run/futureagi/credential-{alias}":
+            continue
+        try:
+            fd = os.open(value, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise ValueError("credential source must be a regular file")
+                content = source.read(5 * 1024 * 1024 + 1)
+                if len(content) > 5 * 1024 * 1024:
+                    raise ValueError("credential source exceeds the upload cap")
+                files[alias] = content
+        except (OSError, ValueError) as exc:
+            raise ProcessRuntimeError(
+                "spawn", "spawn_failed", "Credential file could not be materialized",
+                process=process.name, domain=FailureDomain.AGENT,
+            ) from exc
+
     raw = injected.get(_GOOGLE_ADC_JSON_ALIAS)
-    if not raw:
+    if not raw and not files:
         return injected
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw) if raw else {}
     except json.JSONDecodeError as exc:
         raise ProcessRuntimeError(
             "spawn",
@@ -1333,6 +1354,9 @@ def _materialize_process_secret_files(
             process=process.name,
             domain=FailureDomain.AGENT,
         )
+
+    if raw:
+        files[_GOOGLE_ADC_PATH_ALIAS] = raw.encode("utf-8")
 
     secret_dir = world_dir / ".secrets"
     # A world is spawned again after every reset.  Its scratch tree deliberately survives until
@@ -1359,24 +1383,24 @@ def _materialize_process_secret_files(
             domain=FailureDomain.INFRASTRUCTURE,
         )
     secret_dir.chmod(0o700)
-    credential_path = secret_dir / "google-application-credentials.json"
-    credential_path.unlink(missing_ok=True)
-    fd = os.open(
-        credential_path,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
-    try:
-        os.write(fd, raw.encode("utf-8"))
-    finally:
-        os.close(fd)
-    if resolved_user is not None:
-        chown(secret_dir, resolved_user.pw_uid, resolved_user.pw_gid)
-        chown(credential_path, resolved_user.pw_uid, resolved_user.pw_gid)
-
     result = dict(injected)
     result.pop(_GOOGLE_ADC_JSON_ALIAS, None)
-    result[_GOOGLE_ADC_PATH_ALIAS] = str(credential_path)
+    for alias, content in files.items():
+        filename = "google-application-credentials.json" if alias == _GOOGLE_ADC_PATH_ALIAS else alias
+        credential_path = secret_dir / filename
+        credential_path.unlink(missing_ok=True)
+        fd = os.open(
+            credential_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "wb") as destination:
+            destination.write(content)
+        if resolved_user is not None:
+            chown(credential_path, resolved_user.pw_uid, resolved_user.pw_gid)
+        result[alias] = str(credential_path)
+    if resolved_user is not None:
+        chown(secret_dir, resolved_user.pw_uid, resolved_user.pw_gid)
     return result
 
 

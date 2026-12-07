@@ -35,7 +35,9 @@ def bundle(source, tmp_path):
 class BundleFake(Fake):
     def upload_bundle(self, *, file, extra_query=None, extra_body=None, options=None):
         self.calls.append('upload_bundle')
-        with tarfile.open(fileobj=io.BytesIO(file.read()), mode='r:gz') as archive:
+        self.bundle_filename, stream = file
+        self.bundle_options = options
+        with tarfile.open(fileobj=io.BytesIO(stream.read()), mode='r:gz') as archive:
             self.bundle_files = {m.name: archive.extractfile(m).read() for m in archive if m.isfile()}
         return NS(bundle_artifact_id='bundle-1', digest='sha256:' + 'a' * 64,
                   source_digest='b' * 64, generator_version='2')
@@ -57,6 +59,8 @@ def test_existing_bundle_uploaded_by_default_non_interactive(source, tmp_path, b
     assert fake.payload['source'] == {'kind': 'bundle', 'bundle_artifact_id': 'bundle-1', 'archive_artifact_id': 'source-1'}
     assert set(fake.bundle_files) == {'contract.json', 'scenarios/case/scenario.json', 'handlers/tool.py',
                                      'schema.sql', 'environment-bundle/manifest.json'}
+    assert fake.bundle_filename == 'authoring.tar.gz'
+    assert fake.bundle_options.timeout == 600.0
     assert (bundle / 'runs/local/run.json').read_text() == '{}'
     assert (bundle / 'platform-runs/job-1/runs.json').exists()
 
@@ -92,6 +96,7 @@ def test_stale_bundle_prompts_and_defaults_to_fresh_in_ci_when_digest_differs(so
     {'error': 'bundle_version_mismatch', 'details': {'expected': '3', 'got': '2'}},
     # The live platform flattens HostedHarnessError details into the body.
     {'error': 'bundle_version_mismatch', 'message': 'Rebuild', 'retryable': False, 'expected': '3', 'got': '2'},
+    {'error': 'bundle_version_mismatch', 'expected': '3, 4.0', 'got': '2'},
 ])
 def test_version_mismatch_falls_back_to_fresh_build(source, tmp_path, bundle, capsys, body):
     fake = BundleFake()
@@ -113,7 +118,17 @@ def test_version_mismatch_falls_back_to_fresh_build(source, tmp_path, bundle, ca
     assert all(keys) and keys[0] != keys[1]  # a different body needs a fresh key
     output = str(capsys.readouterr())
     assert 'expected 3' in output and 'got 2' in output and 'fresh build' in output
+    if ',' in body.get('expected', ''):
+        assert 'expected 3, 4.0' in output
     assert 'private-provider-key' not in output
+
+
+@pytest.mark.parametrize('expected', ['3,not a version', '3,', '3,' + '4' * 1024])
+def test_version_mismatch_rejects_unsafe_or_unbounded_versions(expected, capsys):
+    module._report_version_mismatch(NS(body={'expected': expected, 'got': '2'}))
+    output = capsys.readouterr().out
+    assert 'expected unknown, got 2' in output
+    assert expected not in output
 
 
 def test_use_bundle_and_fresh_build_are_exclusive():
@@ -153,6 +168,55 @@ def test_secret_edits_do_not_mark_bundle_stale(source, bundle):
     assert not module.find_local_bundle(bundle, source).stale
     (source / 'agent.py').write_text('changed code')
     assert module.find_local_bundle(bundle, source).stale
+
+
+def test_nested_output_is_excluded_from_the_source_upload(source, tmp_path, bundle):
+    out = source / 'artifacts' / 'alk-out'
+    out.parent.mkdir()
+    bundle.rename(out)
+    for relative in ['session.json', 'runs/run-1/result.json', 'transcripts/call-1.json',
+                     'generic-harness/private.json']:
+        path = out / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{}')
+    sibling = out.parent / 'app.py'
+    sibling.write_text('VALUE = 42')
+    fake = BundleFake()
+    assert asyncio.run(module.submit(source=source, out=out, name='agent', count=1,
+                                    interactive=False, yes=True, fresh_build=True, client=fake)) == 0
+    assert set(fake.uploaded) == {'agent.py', 'artifacts/app.py'}
+    assert (out / 'session.json').is_file()
+    assert (out / 'platform-runs/job-1/session.json').is_file()
+
+
+def test_bundle_upload_omits_caches_and_spools_at_any_depth(source, bundle):
+    for relative in ['handlers/__pycache__/tool.pyc', 'scenarios/case/outbound-spool/row.json',
+                     'scenarios/case/telemetry/events.json', 'handlers/.pytest_cache/state',
+                     'generic-harness/certified-bundle/__pycache__/tool.pyc',
+                     'generic-harness/certified-bundle/services/app/outbound-spool/row.json']:
+        path = bundle / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{}')
+    fake = BundleFake()
+    module._upload_bundle(fake, module.find_local_bundle(bundle, source), bundle)
+    assert set(fake.bundle_files) == {'contract.json', 'scenarios/case/scenario.json', 'handlers/tool.py',
+                                     'schema.sql', 'environment-bundle/manifest.json'}
+
+
+@pytest.mark.parametrize('relative', ['__pycache__/tool.pyc', 'services/app/outbound-spool/row.json'])
+def test_bundle_upload_refuses_to_remove_manifest_listed_inputs(source, bundle, relative):
+    frozen = bundle / 'generic-harness/certified-bundle'
+    path = frozen / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{}')
+    manifest_path = frozen / 'manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    manifest['files'] = [{'path': relative, 'sha256': 'a' * 64, 'size': 2}]
+    manifest_path.write_text(json.dumps(manifest))
+    fake = BundleFake()
+    with pytest.raises(module.SubmitError, match='rebuild the bundle without caches or spools'):
+        module._upload_bundle(fake, module.find_local_bundle(bundle, source), bundle)
+    assert 'upload_bundle' not in fake.calls
 
 
 def test_bundle_uploads_from_an_out_under_a_symlinked_directory(tmp_path, bundle):

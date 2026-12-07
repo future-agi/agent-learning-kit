@@ -12676,3 +12676,49 @@ def test_the_runner_reads_the_door_mark_where_the_routed_agent_writes_it(
     assert captured["env"]["ALK_WORLD_DOOR_MARK"] == metadata["world_door_mark"]
     assert metadata["world_door_mark"] == str(stale)
     assert not stale.exists()
+
+
+@pytest.mark.parametrize("content", [b"fixture-file-token\n", b"", b"\x00\xffbinary"])
+def test_spawn_source_process_rematerializes_generic_credential_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes
+) -> None:
+    from types import SimpleNamespace
+
+    mounted = tmp_path / "controller-only-token"
+    mounted.write_bytes(content)
+    mounted.chmod(0o600)
+    original_open = os.open
+
+    def open_mounted(path, *args, **kwargs):
+        if str(path) == "/run/futureagi/credential-TOKEN_FILE":
+            path = mounted
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_mounted)
+    user = SimpleNamespace(pw_uid=12345, pw_gid=12346)
+    owners = []
+    world = tmp_path / "world"
+    world.mkdir()
+    process = _source_process(secret_purposes=["target_provider"])
+    for _ in range(2):  # Reset rematerializes, including empty and binary files.
+        result = pr._materialize_process_secret_files(
+            process, injected={"TOKEN_FILE": "/run/futureagi/credential-TOKEN_FILE"},
+            world_dir=world, resolved_user=user,
+            chown=lambda path, uid, gid: owners.append((Path(path), uid, gid)),
+        )
+        copied = Path(result["TOKEN_FILE"])
+        assert copied.is_relative_to(world)
+        assert copied.read_bytes() == content
+        assert copied.stat().st_mode & 0o777 == 0o600
+        assert copied.parent.stat().st_mode & 0o777 == 0o700
+        assert (copied, 12345, 12346) in owners
+        assert (copied.parent, 12345, 12346) in owners
+
+
+def test_generic_credential_materializer_does_not_read_arbitrary_paths(tmp_path: Path) -> None:
+    process = _source_process(secret_purposes=["target_provider"])
+    values = {"TOKEN_FILE": "/run/futureagi/simulator-secrets.json"}
+    assert pr._materialize_process_secret_files(
+        process, injected=values, world_dir=tmp_path, resolved_user=None,
+        chown=lambda *args: None,
+    ) == values

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import tarfile
@@ -19,12 +18,13 @@ from typing import Any, Literal
 
 from fi.alk import _mode
 from .submit_secrets import SecretPlan, describe, plan_secrets
-from .source_files import source_files as _source_files
+from .source_files import SOURCE_IGNORED, source_files as _source_files
 
 
 WAIT_TIMEOUT = 3600.0
 POLL_INTERVAL = 5.0
 POLL_RETRIES = 3
+BUNDLE_UPLOAD_TIMEOUT = 600.0
 
 
 class SubmitError(RuntimeError):
@@ -99,8 +99,17 @@ def _choose_bundle(bundle: LocalBundle | None, *, interactive: bool,
 
 def _upload_bundle(jobs: Any, bundle: LocalBundle, authoring: Path) -> Any:
     """Upload only authoring inputs plus the exact locally certified bundle."""
+    try:
+        from fi.platform import RequestOptions
+    except ImportError:
+        # Injected clients also work without the optional SDK.
+        from types import SimpleNamespace as RequestOptions
+
     if not (authoring / 'contract.json').is_file():
         raise SubmitError('upload_bundle')
+    ignored = SOURCE_IGNORED | {'outbound-spool', 'telemetry'}
+    sealed_files = {record['path'] for record in
+                    json.loads((bundle.path / 'manifest.json').read_text()).get('files', [])}
     with tempfile.TemporaryFile(suffix='.tar.gz') as stream:
         with tarfile.open(fileobj=stream, mode='w:gz') as archive:
             for root, target in [(authoring / name, name) for name in
@@ -112,14 +121,41 @@ def _upload_bundle(jobs: Any, bundle: LocalBundle, authoring: Path) -> Any:
                 # Only links at or below the uploaded folders count; ancestors such as macOS /tmp may be links.
                 base = authoring if root.is_relative_to(authoring) else root
                 for path in paths:
+                    relative = Path(target) / path.relative_to(root) if path != root else Path(target)
+                    if any(part in ignored for part in relative.parts):
+                        if root == bundle.path and path.relative_to(root).as_posix() in sealed_files:
+                            # Removing a sealed input would invalidate the certified digest.
+                            raise SubmitError('upload_bundle', 'platform submission failed at upload_bundle: '
+                                              'rebuild the bundle without caches or spools')
+                        continue
                     if any(p.is_symlink() for p in (path, *path.parents) if p.is_relative_to(base)):
                         raise SubmitError('upload_bundle')
                     if not path.is_file() or path.name == 'runtime-validation.json':
                         continue
-                    relative = Path(target) / path.relative_to(root) if path != root else Path(target)
                     archive.add(path, arcname=relative.as_posix(), recursive=False)
         stream.seek(0)
-        return jobs.upload_bundle(file=stream)
+        return jobs.upload_bundle(file=('authoring.tar.gz', stream),
+                                  options=RequestOptions(timeout=BUNDLE_UPLOAD_TIMEOUT))
+
+
+def _upload_sources(jobs: Any, source: Path, excluded: set[Path], name: str) -> Any:
+    """Validate the selected tree, then let the SDK read each path with its own context."""
+    from .public_material import inspect_public_file
+
+    entries = list(_source_files(source, excluded))
+    if not entries:
+        raise SubmitError('upload_source')
+    for path, relative in entries:
+        try:
+            inspect_public_file(path)
+        except ValueError:
+            raise SubmitError('upload_source', 'platform submission failed at upload_source: '
+                              f'secret material detected in source file {relative!r}; '
+                              'remove it before uploading') from None
+    # FileInput accepts Path objects. The SDK's _file_tuple opens, reads and closes
+    # one path at a time, so the descriptor count is independent of source file count.
+    return jobs.upload_sources(files=[path for path, _ in entries],
+                               paths=[relative for _, relative in entries], name=name)
 
 
 def _version_mismatch(exc: Exception) -> bool:
@@ -133,7 +169,12 @@ def _report_version_mismatch(exc: Exception) -> None:
     detail = body.get('details', body.get('detail', body)) if isinstance(body, dict) else {}
     def version(key):
         value = detail.get(key) if isinstance(detail, dict) else None
-        return value if isinstance(value, str) and re.fullmatch(r'[0-9][0-9A-Za-z.+_-]{0,63}', value) else 'unknown'
+        if not isinstance(value, str) or len(value) > 1024:
+            return 'unknown'
+        parts = value.split(',') if key == 'expected' else [value]
+        return ', '.join(part.strip() for part in parts) if all(
+            re.fullmatch(r'[0-9][0-9A-Za-z.+_-]{0,63}', part.strip()) for part in parts
+        ) else 'unknown'
     print(f'Bundle version mismatch: expected {version("expected")}, got {version("got")}; using a fresh build on the platform.')
 
 
@@ -173,9 +214,14 @@ async def _until_terminal(jobs: Any, job_id: str) -> dict | None:
             try:
                 document = jobs.get(job_id)
                 break
-            except Exception:
+            except Exception as exc:
                 # A dropped connection or a 5xx must not abandon a job that keeps running.
-                if attempt == POLL_RETRIES:
+                status = getattr(exc, 'status_code', None)
+                transient = (isinstance(status, int) and 500 <= status < 600) or (
+                    status is None and (isinstance(exc, (ConnectionError, TimeoutError))
+                                        or type(exc).__name__ in {'APIConnectionError', 'ConnectError', 'ConnectTimeout'})
+                )
+                if not transient or attempt == POLL_RETRIES:
                     raise
                 await asyncio.sleep(POLL_INTERVAL * 2 ** attempt)
         if document['status']['state'] in {'completed', 'failed', 'canceled', 'cancelled'}:
@@ -214,6 +260,24 @@ def _write(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
 
 
+def _confirm_secret_upload(names: set[str], name: str, *, existing: bool,
+                           interactive: bool, yes: bool) -> bool:
+    if not names or yes:
+        return True
+    listed = ', '.join(sorted(names))
+    untouched = 'no secrets were stored' if existing else 'nothing was uploaded'
+    if not interactive:
+        kind = 'existing' if existing else 'new'
+        print(f'--on platform would upload these secrets for {kind} environment "{name}": {listed}. '
+              f'Pass --yes to confirm; {untouched}.', file=sys.stderr)
+        return False
+    print(f'These secrets from your .env will be stored on Future AGI: {listed}')
+    if input(f'Upload these secrets to Future AGI for environment "{name}"? [y/N] ').strip().lower() != 'y':
+        print(f'Platform submission cancelled; {untouched}.', file=sys.stderr)
+        return False
+    return True
+
+
 def _download(client: Any, document: dict, out: Path) -> None:
     job = document['job']
     receipts = document['receipts']
@@ -222,14 +286,52 @@ def _download(client: Any, document: dict, out: Path) -> None:
         raise SubmitError('download')
     run_name = run_id if run_id.startswith('run-') else f'run-{run_id}'
     root = out / 'runs' / run_name
+    cases = {}
     for receipt in receipts:
-        _write(root / _component(receipt['scenario_key']) / 'result.json', receipt)
+        scenario = _component(receipt['scenario_key'])
+        cases[scenario] = {'result': dict(receipt, scenario=scenario,
+                                        passed=receipt['status'] == 'passed'),
+                           'transcripts': [], 'calls': []}
+    # The job's registrations bind call ids to scenario keys; call detail also carries
+    # source_scenario_key. Never associate multiple scenarios by response ordering.
+    call_scenarios = {row['call_execution_id']: row['scenario_key']
+                      for row in document.get('scenarios', []) if row.get('call_execution_id')}
     for call in client.simulation.executions.list_calls(job['test_execution_id']):
         call_id = _component(_get(call, 'id'))
         detail = client.simulation.calls.get(call_id)
         _write(out / 'transcripts' / f'{call_id}.json', detail)
-    _write(root / 'run.json', {'run_id': run_name, 'aborted': None, 'receipts': receipts})
-    _write(out / 'runs.json', receipts)
+        scenario = (call_scenarios.get(call_id) or _get(detail, 'source_scenario_key')
+                    or _get(detail, 'scenario_key') or _get(call, 'source_scenario_key')
+                    or _get(call, 'scenario_key'))
+        if scenario is None and len(cases) == 1:
+            scenario = next(iter(cases))
+        if scenario not in cases:
+            continue  # Keep unmatched raw calls without attributing them to the wrong case.
+        case = cases[scenario]
+        transcript = _get(detail, 'transcript') or _get(detail, 'transcripts') or ''
+        if isinstance(transcript, list):
+            transcript = '\n'.join(
+                f"{_get(turn, 'speaker_role') or _get(turn, 'role') or _get(turn, 'speaker') or 'unknown'}: "
+                f"{_get(turn, 'content') or _get(turn, 'text') or ''}" for turn in transcript)
+        if transcript:
+            case['transcripts'].append(transcript)
+        case['calls'].extend(_get(detail, 'function_calls') or _get(detail, 'tool_calls') or [])
+    results = []
+    for scenario, case in cases.items():
+        folder = root / scenario
+        result = case['result']
+        result.setdefault('checkpoints', result.get('sub_goals') or [])
+        transcript = '\n\n'.join(case['transcripts']) or result.get('transcript') or ''
+        result['transcript'] = transcript
+        _write(folder / 'result.json', result)
+        (folder / 'transcript.txt').write_text(transcript, encoding='utf-8')
+        _write(folder / 'calls.json', case['calls'])
+        results.append(result)
+    _write(root / 'run.json', {'run_id': run_name, 'aborted': None, 'receipts': receipts,
+                              'scenarios': len(results),
+                              'passed': sum(one['passed'] for one in results),
+                              'results': results})
+    _write(out / 'runs.json', results)
     _write(out / 'job.json', job)
 
 
@@ -298,27 +400,18 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                           'Rebuild the bundle locally and use a new --name, or use --fresh-build '
                           'with a new --name so the platform builds it.', file=sys.stderr)
                     return 2
-        names = ', '.join(sorted(set(plan.values) | set(plan.files)))
-        if not existing and names and not yes:
+        names = set(plan.values) | set(plan.files)
+        if not existing:
             # A new environment takes every declared secret: ask once, before the first upload.
-            if not interactive:
-                print(f'--on platform would upload these secrets for new environment "{name}": {names}. '
-                      'Pass --yes to confirm; nothing was uploaded.', file=sys.stderr)
-                return 2
-            print(f'These secrets from your .env will be stored on Future AGI: {names}')
-            if input(f'Upload these secrets to Future AGI for environment "{name}"? [y/N] ').strip().lower() != 'y':
-                print('Platform submission cancelled; nothing was uploaded.', file=sys.stderr)
+            if not _confirm_secret_upload(names, name, existing=False, interactive=interactive, yes=yes):
                 return 2
         source_id = None
         if bundle_default is None:
             step = 'upload_source'
-            with ExitStack() as stack:
-                entries = list(_source_files(source, {p.resolve() for p in plan.files.values()}))
-                if not entries:
-                    raise SubmitError(step)
-                uploaded = jobs.upload_sources(
-                    files=[stack.enter_context(p.open('rb')) for p, _ in entries],
-                    paths=[relative for _, relative in entries], name=name)
+            excluded = {p.resolve() for p in plan.files.values()}
+            if out.resolve().is_relative_to(source):
+                excluded.add(out.resolve())
+            uploaded = _upload_sources(jobs, source, excluded, name)
             source_id = _get(uploaded, 'source_id')
             if not source_id:
                 raise SubmitError(step)
@@ -377,6 +470,9 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 current = next(v for v in _get(versions, 'agent') if _get(v, 'is_default'))
                 stored = set(_get(current, 'credential_names') or [])
                 comparison.update({alias: 'different' if alias in stored else 'new' for alias in binary_files})
+            new_names = {alias for alias in names if comparison.get(alias) == 'new'}
+            if not _confirm_secret_upload(new_names, name, existing=True, interactive=interactive, yes=yes):
+                return 2
         values, file_refs = {}, {}
         for alias in sorted(set(plan.values) | set(plan.files)):
             status = comparison.get(alias, 'new')
@@ -414,6 +510,7 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         step = 'create_job'
 
         async def start_run(env_id, version_id=None):
+            nonlocal job_id
             # Without a version the environment runs its defaults.
             picks = {'agent_version_id': version_id} if version_id else {}
 
@@ -434,7 +531,9 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 if not check:
                     raise
                 # A new agent version is checked with the environment before it can run.
-                print(f'Waiting for the platform to check this agent version with the environment (job {check}).')
+                job_id = check
+                print(f'Waiting for the platform to check this agent version with the environment '
+                      f'(job {check}): {_job_url(check)}', flush=True)
                 if await _until_terminal(jobs, check) is None:
                     raise SubmitError('create_job')
                 created = run_environment()

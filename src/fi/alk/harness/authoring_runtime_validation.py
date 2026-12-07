@@ -1132,7 +1132,8 @@ async def validate_once(
                 return 0
             lanes = len(runtimes) or 1
             phase = "scenarios"
-            scenarios = await asyncio.to_thread(load_scenarios, bundle)
+            # Loading must not run uploaded module bodies in this credential-bearing controller.
+            scenarios = await asyncio.to_thread(load_scenarios, bundle, defer_execution=True)
             if len(scenarios) != job.scenario_count:
                 raise RuntimeValidationError(
                     phase, "Runtime scenario count differs from the requested count"

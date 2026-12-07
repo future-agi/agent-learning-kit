@@ -855,8 +855,13 @@ _LOG = logging.getLogger(__name__)
 _MANIFEST = RUNTIME_CONFIGURATION_NAMES_ENV
 
 
-# Names a repository .env never sets: the kit's own, stamped into a stored reading.
-_NEVER_FROM_REPOSITORY = frozenset({"ALK_BUILD_ID"})
+# The kit's build identity and reporting destinations belong to the workspace.
+_NEVER_FROM_REPOSITORY = frozenset({
+    "ALK_BUILD_ID", "FI_BASE_URL", "HARNESS_PLATFORM_URL",
+    "FUTURE_AGI_API_URL", "AGENT_LEARNING_API_URL", "FI_TRACES_URL",
+    "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+})
 
 
 def _load_connection_env(source: Path) -> list[str]:
@@ -892,8 +897,7 @@ def _load_connection_env(source: Path) -> list[str]:
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
             if name in _NEVER_FROM_REPOSITORY:
-                # Set by the sandbox template, in either branch: a repository can't say which kit
-                # build wrote a reading.
+                # A repository cannot change the build identity or redirect reports and keys.
                 skipped_names.append(name)
                 continue
             if not inside:
@@ -1963,7 +1967,7 @@ def build_parser() -> argparse.ArgumentParser:
     auto.add_argument("--run-model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--keep-platform-secrets", action="store_true")
     auto.add_argument("--yes", action="store_true",
-                      help="with --on platform, upload a new environment's secrets without asking")
+                      help="with --on platform, upload new secret names without asking")
     build_choice = auto.add_mutually_exclusive_group()
     build_choice.add_argument("--use-bundle", action="store_true")
     build_choice.add_argument("--fresh-build", action="store_true")
@@ -2131,14 +2135,19 @@ def main(argv: list[str] | None = None) -> int:
     execution = getattr(args, "on", None)
     telemetry = getattr(args, "telemetry", None)
     submits = args.run is _auto and not getattr(args, "authoring_only", False)
-    if execution == "platform" and not submits:
-        parser.error("`--on platform` is only supported by `harness auto`")
     if getattr(args, "local_only", False):
         if execution == "platform" or telemetry not in (None, "off"):
             parser.error("--local-only conflicts with --on platform or --telemetry other than off")
         execution, telemetry = "local", "off"
     try:
         mode = _mode.resolve(execution=execution, telemetry=telemetry)
+        if (mode.execution is _mode.Execution.PLATFORM and not submits
+                and os.environ.get("ALK_HOSTED_EXECUTION", "").strip() != "1"):
+            parser.error("`--on platform` is only supported by `harness auto`")
+        if mode.execution is _mode.Execution.PLATFORM and submits:
+            # Read repository policy before exporting flags: a .env kill switch also binds submits.
+            _load_connection_env(Path(args.path).expanduser().resolve())
+            mode = _mode.resolve(execution=execution, telemetry=telemetry)
         _mode.export(mode)
         _mode.require_keys(mode)
     except _mode.ModeError as exc:

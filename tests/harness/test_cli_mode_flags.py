@@ -13,6 +13,7 @@ def isolated_mode(monkeypatch):
         if name not in {
             "ALK_EXECUTION", "ALK_TELEMETRY", "AGENT_LEARNING_TELEMETRY",
             "HARNESS_OBSERVABILITY", "AGENT_LEARNING_SYNC", "ALK_REPOSITORY_ENV_NAMES",
+            "ALK_HOSTED_EXECUTION",
             *_mode.PLATFORM_KEY_NAMES,
         }
     })
@@ -135,13 +136,24 @@ def _rebinding(build, run):
 
 
 @pytest.mark.parametrize("argv", [["run", "--name", "x"], ["simulate", "--name", "x"], ["author", "--path", ".", "--out", "o"]])
-def test_on_platform_outside_auto_fails_clearly(argv, monkeypatch, capsys):
-    monkeypatch.setenv("FI_API_KEY", "test-key")
-    monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
+@pytest.mark.parametrize("via_env", [False, True])
+def test_on_platform_outside_auto_fails_clearly(argv, monkeypatch, capsys, via_env):
+    if via_env:
+        monkeypatch.setenv("ALK_EXECUTION", "platform")
+    else:
+        argv = [*argv, "--on", "platform"]
     with pytest.raises(SystemExit) as error:
-        cli.main([*argv, "--on", "platform"])
+        cli.main(argv)
     assert error.value.code == 2
     assert "`--on platform` is only supported by `harness auto`" in capsys.readouterr().err
+
+
+def test_hosted_execution_can_run_the_local_worker_command(monkeypatch):
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    monkeypatch.setenv("FI_API_KEY", "test-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
+    assert cli.main(["run", "--name", "x"]) == 0
+    assert os.environ["ALK_EXECUTION"] == "platform"
 
 
 def test_keyed_default_says_the_run_stays_local_and_how_to_opt_in(monkeypatch, capsys):

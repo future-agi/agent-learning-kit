@@ -172,12 +172,7 @@ _FINGERPRINT_IGNORED = {
 
 
 def source_fingerprint(source: str | Path, *, exclude: str | Path | None = None) -> str:
-    """Identify the exact submitted source used to build an environment.
-
-    A path is not a version. Reusing a healthy Compose project after files at that path changed
-    silently runs yesterday's image against today's contract and scenarios. Hash the build
-    context while excluding explicit metadata and caches so reuse is both safe and fast.
-    """
+    """Identify the sanitized source tree used by platform uploads and bundle provenance."""
     root = Path(source).expanduser().resolve()
     excluded = Path(exclude).expanduser().resolve() if exclude is not None else None
     if excluded == root:
@@ -197,6 +192,48 @@ def source_fingerprint(source: str | Path, *, exclude: str | Path | None = None)
         try:
             with path.open("rb") as source_file:
                 while chunk := source_file.read(1024 * 1024):
+                    digest.update(chunk)
+        except OSError as exc:
+            raise ProvisionError(f"could not fingerprint {path}: {exc}") from exc
+    return digest.hexdigest()
+
+
+def local_build_fingerprint(source: str | Path, *, exclude: str | Path | None = None) -> str:
+    """Hash local build inputs, including configuration and link targets.
+
+    Local Compose consumes files that cannot be uploaded, such as .env. Keep its cache
+    identity independent of upload selection. Record links without following them so a
+    submitted link cannot make fingerprinting read arbitrary host files.
+    """
+    root = Path(source).expanduser().resolve()
+    excluded = Path(exclude).expanduser().resolve() if exclude is not None else None
+    if excluded == root:
+        raise ProvisionError("source_fingerprint_exclusion_is_source")
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if (excluded is not None and excluded.is_relative_to(root)
+                and path.is_relative_to(excluded)):
+            continue
+        if any(part in _FINGERPRINT_IGNORED for part in path.relative_to(root).parts):
+            continue
+        relative = path.relative_to(root).as_posix().encode()
+        if path.is_symlink():
+            target = os.readlink(path).encode(errors="surrogateescape")
+            digest.update(len(relative).to_bytes(8, "big"))
+            digest.update(relative)
+            digest.update(b"\0symlink\0")
+            digest.update(target)
+            continue
+        if not path.is_file():
+            continue
+        try:
+            with path.open("rb") as stream:
+                if path.name.startswith("._") and stream.read(4) == b"\x00\x05\x16\x07":
+                    continue
+                stream.seek(0)
+                digest.update(len(relative).to_bytes(8, "big"))
+                digest.update(relative)
+                while chunk := stream.read(1024 * 1024):
                     digest.update(chunk)
         except OSError as exc:
             raise ProvisionError(f"could not fingerprint {path}: {exc}") from exc
@@ -2271,7 +2308,7 @@ def provision(
         raise ProvisionError(
             f"{source_root} does not ship a Compose file; a non-Compose runtime adapter is required"
         )
-    fingerprint = source_fingerprint(source_root, exclude=destination)
+    fingerprint = local_build_fingerprint(source_root, exclude=destination)
     runtime_fingerprint = generated_runtime.fingerprint if generated_runtime else ""
     runtime_configuration_names = sorted(
         {

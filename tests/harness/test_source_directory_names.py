@@ -10,6 +10,7 @@ from fi.alk.harness.generated_runtime import (
 )
 from fi.alk.harness.packaging import inspect_packaging
 from fi.alk.harness.provision import (
+    local_build_fingerprint,
     source_fingerprint,
     _declared_configuration_names,
     _url_settings,
@@ -115,8 +116,9 @@ def test_repeated_nested_export_omits_only_owned_session(tmp_path):
     assert source_fingerprint(source, exclude=session) != before
 
 
+@pytest.mark.parametrize('changed', ['module', 'dotenv', 'symlink', 'runs_package'])
 def test_nested_provision_reuses_despite_output_changes_but_not_source_changes(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, changed
 ):
     import json
     from fi.alk.harness import provision as provisioning
@@ -127,6 +129,12 @@ def test_nested_provision_reuses_despite_output_changes_but_not_source_changes(
     module.write_text("VALUE = 42\n")
     compose = source / "compose.yml"
     compose.write_text("services:\n  api:\n    image: example\n")
+    (source / '.env').write_text('APP_VERSION=v1\n')
+    (source / 'v1.txt').write_text('version 1')
+    (source / 'v2.txt').write_text('version 2')
+    (source / 'current.txt').symlink_to('v1.txt')
+    (source / 'runs').mkdir()
+    (source / 'runs/__init__.py').write_text('VALUE = 1\n')
     output = source / "artifacts" / "owned-session"
     saved = provisioning.ProvisionedEnvironment(
         source=str(source),
@@ -134,7 +142,7 @@ def test_nested_provision_reuses_despite_output_changes_but_not_source_changes(
         project="fagi-existing",
         services=["api"],
         running=True,
-        source_fingerprint=source_fingerprint(source, exclude=output),
+        source_fingerprint=local_build_fingerprint(source, exclude=output),
     )
     saved.save(output)
     calls = []
@@ -153,7 +161,18 @@ def test_nested_provision_reuses_despite_output_changes_but_not_source_changes(
     assert provisioning.provision(source, output).project == "fagi-existing"
     (output / "run.log").write_text("more output")
     assert provisioning.provision(source, output).project == "fagi-existing"
-    module.write_text("VALUE = 43\n")
+    uploaded_before = source_fingerprint(source, exclude=output)
+    if changed == 'module':
+        module.write_text("VALUE = 43\n")
+    elif changed == 'dotenv':
+        (source / '.env').write_text('APP_VERSION=v2\n')
+    elif changed == 'symlink':
+        (source / 'current.txt').unlink()
+        (source / 'current.txt').symlink_to('v2.txt')
+    else:
+        (source / 'runs/__init__.py').write_text('VALUE = 2\n')
+    if changed != 'module':
+        assert source_fingerprint(source, exclude=output) == uploaded_before
     assert provisioning.provision(source, output).project != "fagi-existing"
     assert ("fagi-existing", ("down", "--volumes", "--remove-orphans")) in calls
 
