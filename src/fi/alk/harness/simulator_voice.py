@@ -1512,7 +1512,6 @@ def caller_scenario(
             persona["voice"] = served_cartesia_voice(persona, cartesia_key)
         elif provider == "deepgram":
             persona["voice"] = aura_voice_for(persona)
-    fixture = fixture if isinstance(fixture, Mapping) else {}
     metadata = dict(persona.get("metadata") or {})
     if caller_phone := fixture_caller_phone(fixture):
         # LiveKit exposes this as participant metadata/attributes, so a target hydrates the
@@ -1521,17 +1520,6 @@ def caller_scenario(
     persona["metadata"] = metadata
     if initial_message.strip():
         persona["initial_message"] = initial_message.strip()
-    knowledge = [
-        {
-            "key": str(key),
-            "value": json.dumps(value, ensure_ascii=False, default=str),
-            "disclosure": "on_request",
-        }
-        for key, value in fixture.items()
-        # Origins and ``*_case`` values classify the fixture for the harness. They are control
-        # metadata, not facts the simulated caller can know or disclose.
-        if key != "origin" and not str(key).endswith("_case")
-    ]
     return simulate.Scenario(
         name=name or "harness-voice",
         dataset=[
@@ -1543,7 +1531,6 @@ def caller_scenario(
                 f"once. Somewhere in this call, where it fits and the situation allows, "
                 f"{'; and '.join(caller_moves(persona, name, variation))}.",
                 outcome=outcome,
-                knowledge=knowledge,
                 behavior_policy=compile_behavior_policy(
                     simulate.Persona(
                         persona={},

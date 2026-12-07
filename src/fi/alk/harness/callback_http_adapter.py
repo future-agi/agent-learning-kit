@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import inspect
 import json
 import os
 import sys
@@ -18,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 # Main thread only: with livekit installed this import registers plugins.
-from fi.simulate import AgentInput
+from fi.simulate import AgentInput, wrap_agent
 
 
 def _load_callback() -> Any:
@@ -32,27 +31,14 @@ def _load_callback() -> Any:
     return callback
 
 
-CALLBACK = _load_callback()
-
-
-def _json_body(value: Any) -> dict[str, Any]:
-    if hasattr(value, "model_dump"):
-        body = value.model_dump(mode="json", exclude_none=True)
-    elif isinstance(value, dict):
-        body = value
-    else:
-        body = {"content": str(value)}
-    if not isinstance(body, dict):
-        raise TypeError("callback response must serialize to a JSON object")
-    body.setdefault("content", "")
-    return body
+CALLBACK = wrap_agent(_load_callback(), input_mode="agent_input")
 
 
 def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
-    result = CALLBACK(AgentInput.model_validate(payload))
-    if inspect.isawaitable(result):
-        result = asyncio.run(result)
-    return _json_body(result)
+    result = asyncio.run(CALLBACK.call(AgentInput.model_validate(payload)))
+    if isinstance(result, str):
+        return {"content": result}
+    return result.model_dump(mode="json", exclude_none=True)
 
 
 class Handler(BaseHTTPRequestHandler):

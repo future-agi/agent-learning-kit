@@ -176,7 +176,7 @@ afterwards. It is a whole conversation from first contact to a settled outcome, 
 | `instruction` | What the person is trying to achieve, written to them, plus everything they hold. | yes |
 | `sub_goals` | Names from the shared catalogue that must hold. Nothing else grades this scenario. | yes |
 | `solution` | What a correct agent would do, as steps. Never run against the agent under test. | yes |
-| `fixture` | A readable manifest of the data this scenario relies on. Its `origin` must be `seed`, `generated` or `mixed`. A fixture changes nothing by itself, with one exception: the number the caller calls from goes under `caller_phone`; a call is placed from it, and without it from a default number that may belong to someone else. | yes, when the world has data |
+| `fixture` | A readable manifest of the world data this scenario relies on, not facts given to the caller. In chat and voice, put what the caller knows in `instruction` or `persona`. The fixture's `origin` must be `seed`, `generated` or `mixed`. A fixture changes nothing by itself, with one exception: the number the caller calls from goes under `caller_phone`; a call is placed from it, and without it from a default number that may belong to someone else. | yes, when the world has data |
 | `persona` | Who the person is, as structured fields. | yes, when the prompt asks for one |
 | `setup_code` | Python defining `setup(world)`. This is what actually changes the world. | when the instruction presumes anything |
 | `ready_code` | Python defining `ready(world)`. Returns `None` when the world is ready, or a sentence naming what is missing. | recommended |

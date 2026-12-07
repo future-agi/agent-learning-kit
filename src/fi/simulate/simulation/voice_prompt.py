@@ -337,6 +337,7 @@ def format_voice_persona(
         metadata_parts = [
             f"**{str(key).replace('_', ' ').title()}:** {value}"
             for key, value in metadata.items()
+            if key != "caller_phone"  # Transport metadata used to place the call.
         ]
         if metadata_parts:
             sections.append(
