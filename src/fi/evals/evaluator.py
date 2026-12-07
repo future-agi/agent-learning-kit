@@ -393,6 +393,7 @@ class Evaluator(APIKeyAuth):
         
         all_results = []
         failed_inputs = []
+        stopped_status_code: Optional[int] = None
         with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
             # Submit the batch only once
             future = executor.submit(
@@ -428,6 +429,7 @@ class Evaluator(APIKeyAuth):
                     # A completed row that does not parse is marked not run too,
                     # so the stop never becomes an error, and the result count
                     # always matches the batch size.
+                    stopped_status_code = denial.status_code
                     size = _batch_size(inputs)
                     completed = []
                     for row in denial.completed_results[:size]:
@@ -451,7 +453,7 @@ class Evaluator(APIKeyAuth):
                             )
                     all_results.extend(completed)
                     failed_index = len(completed)
-                    refused = max(size - failed_index, 1)
+                    refused = max(size - failed_index, 0)
                     reason = _unrun_batch_reason(denial, failed_index)
                     logging.getLogger(__name__).error(
                         f"Evaluation refused for {refused} item(s) from index "
@@ -490,7 +492,10 @@ class Evaluator(APIKeyAuth):
             logging.warning(f"Failed to evaluate {len(failed_inputs)} inputs out of {len(inputs)} total inputs")
 
         # Automatically enrich current span with evaluation results
-        result = BatchRunResult(eval_results=all_results)
+        result = BatchRunResult(
+            eval_results=all_results,
+            stopped_status_code=stopped_status_code,
+        )
         try:
             from fi.evals.otel.enrichment import enrich_span_with_batch_result, is_auto_enrichment_enabled
             if is_auto_enrichment_enabled():

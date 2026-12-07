@@ -140,9 +140,15 @@ class EvalResult(BaseModel):
 class BatchRunResult(BaseModel):
     """
     Represents the result of a batch run of LLM evaluation.
+
+    Attributes:
+        eval_results: Per-item evaluation results for the batch.
+        stopped_status_code: HTTP status code of the response that stopped the
+            batch partway, or ``None`` when the call was not stopped partway.
     """
 
     eval_results: List[Optional[EvalResult]]
+    stopped_status_code: Optional[int] = None
 
 
 class EvalTags(Enum):
