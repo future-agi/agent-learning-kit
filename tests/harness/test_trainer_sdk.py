@@ -986,3 +986,32 @@ def test_out_of_credits_stops_at_once_and_says_so() -> None:
             pass
     assert refused.value.code == "out_of_credits"
     assert sum(1 for _, url, _ in transport.requests if url.endswith("/create")) == 1
+
+
+class _IsolationOutage(_Transport):
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str] | None = None,
+        json_body: Any = None,
+    ) -> tuple[int, Any]:
+        if url.endswith("/create"):
+            self.requests.append((method, url, json_body))
+            return 410, {
+                "error": "sandbox_isolation_unavailable",
+                "message": "rebuild the E2B template",
+            }
+        return super().request(method, url, headers=headers, json_body=json_body)
+
+
+def test_isolation_outage_has_operator_message() -> None:
+    transport = _IsolationOutage()
+    with pytest.raises(TrainerError) as refused:
+        with _open(transport):
+            pass
+    assert refused.value.code == "sandbox_isolation_unavailable"
+    assert str(refused.value).startswith(
+        "the platform could not start an isolated sandbox, so this run stops: rebuild the E2B template"
+    )
+    assert "already closed" not in str(refused.value)

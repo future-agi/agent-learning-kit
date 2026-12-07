@@ -1,0 +1,613 @@
+"""Release gates tests (TH-13812, step C)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import shutil
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from fi.alk.environments import designed, gates, ready, retail
+from fi.alk.harness.episode_driver import Episode
+from fi.alk.harness.releases import (
+    SUITE_MANIFEST,
+    SuiteReleaseV1,
+    list_files,
+    object_digest,
+    seal_suite_release,
+)
+
+ENV = "retail"
+BASE_FOLDER = "cancel_processing_order_before_shipment"
+BASE_TASK = "cancel-processing-order-before-shipment"
+
+
+class _StubCustomer:
+    def opening(self) -> str:
+        return "Hi, please cancel my order."
+
+    def reply(self, agent_text: str) -> str:
+        return "Thanks."
+
+    def close(self) -> None:
+        pass
+
+
+def _customer_factory(scenario, contract, *, world_root=None):
+    return _StubCustomer()
+
+
+async def _pass_judge(goal, world, calls, *, messages=(), scenario=None):
+    return True, "ok"
+
+
+async def _fail_judge(goal, world, calls, *, messages=(), scenario=None):
+    return False, "fail"
+
+
+async def _undecided_judge(goal, world, calls, *, messages=(), scenario=None):
+    return None, "inconclusive"
+
+
+async def _pass_joint_judge(goals, world, calls, *, messages=(), scenario=None):
+    return {goal.name: (True, "ok") for goal in goals}
+
+
+async def _fail_joint_judge(goals, world, calls, *, messages=(), scenario=None):
+    return {goal.name: (False, "fail") for goal in goals}
+
+
+async def _undecided_joint_judge(goals, world, calls, *, messages=(), scenario=None):
+    return {goal.name: (None, "inconclusive") for goal in goals}
+
+
+@pytest.fixture(scope="module")
+def sealed_retail_single(tmp_path_factory) -> Path:
+    """Build and seal a minimal 1-scenario retail release for fast gate tests."""
+    out = tmp_path_factory.mktemp("gates-retail")
+    here = Path(retail.__file__).parent
+    designed.build_environment(here, out / "environment")
+    suite = out / "suite"
+    (suite / "scenarios").mkdir(parents=True)
+    shutil.copytree(here / designed.SUITE / "scenarios" / BASE_FOLDER, suite / "scenarios" / BASE_FOLDER)
+    for fname in ("sub_goals.json", "customer.md", "contract.json"):
+        src = here / designed.SUITE / fname
+        if src.exists():
+            shutil.copy2(src, suite / fname)
+    # Keep only deterministic goal `order_cancelled_as_requested` as pure code-checked by default
+    goals_doc = json.loads((suite / "sub_goals.json").read_text(encoding="utf-8"))
+    for g in goals_doc["sub_goals"]:
+        if g["name"] == "order_cancelled_as_requested":
+            g["judged"] = ""
+    (suite / "sub_goals.json").write_text(json.dumps(goals_doc), encoding="utf-8")
+    # Write a splits.json with both train and test entries? A 1-task suite goes to train;
+    # tests that need test split pass --roster.
+    seal_suite_release(
+        suite,
+        name=f"{designed._spec(here)['name']}_base",
+        environment_root=out / "environment",
+    )
+    return out
+
+
+def _resign_suite(suite: Path) -> None:
+    manifest_path = suite / SUITE_MANIFEST
+    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    doc["files"] = [
+        {"path": rec.path, "sha256": rec.sha256, "size": rec.size}
+        for rec in list_files(suite, SUITE_MANIFEST)
+    ]
+    model = SuiteReleaseV1.model_validate(doc)
+    doc["digest"] = object_digest(model)
+    manifest_path.write_text(json.dumps(doc), encoding="utf-8")
+
+
+def _copy_world(sealed_root: Path, dest: Path) -> tuple[Path, Path]:
+    shutil.copytree(sealed_root / "environment", dest / "environment")
+    shutil.copytree(sealed_root / "suite", dest / "suite")
+    return dest / "environment", dest / "suite"
+
+
+def _set_goal(suite: Path, name: str, *, check: str | None = None, judged: str | None = None, reference: str | None = None) -> None:
+    doc = json.loads((suite / "sub_goals.json").read_text(encoding="utf-8"))
+    for g in doc["sub_goals"]:
+        if g["name"] == name:
+            if check is not None:
+                g["check"] = check
+            if judged is not None:
+                g["judged"] = judged
+            if reference is not None:
+                g["reference"] = reference
+    (suite / "sub_goals.json").write_text(json.dumps(doc), encoding="utf-8")
+    _resign_suite(suite)
+
+
+def _add_goal(suite: Path, goal_dict: dict) -> None:
+    doc = json.loads((suite / "sub_goals.json").read_text(encoding="utf-8"))
+    doc["sub_goals"].append(goal_dict)
+    (suite / "sub_goals.json").write_text(json.dumps(doc), encoding="utf-8")
+    _resign_suite(suite)
+
+
+def _set_scenario_goals(suite: Path, goals: list[str]) -> None:
+    path = suite / "scenarios" / BASE_FOLDER / "scenario.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["sub_goals"] = goals
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    _resign_suite(suite)
+
+
+def test_sha_mismatch_refused(sealed_retail_single, tmp_path, monkeypatch):
+    archive = ready.pack(sealed_retail_single)
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.ready-environments.v1",
+                "download_url": "file://local/",
+                "environments": [
+                    {
+                        "name": ENV,
+                        "archive": ready.archive_name(ENV),
+                        "size": len(archive),
+                        "sha256": "0" * 64,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gates, "_download_archive", lambda url: archive)
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    code = gates.main(["--pinned", str(pinned), "--world", ENV, "--out", str(tmp_path / "out"), "--yes"])
+    assert code == 2
+
+
+def test_unpack_refuses_traversal(tmp_path):
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz") as tar:
+        data = b"evil"
+        info = tarfile.TarInfo("../x")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(gates.GateInputError, match="unsafe path"):
+        gates._safe_unpack(raw.getvalue(), tmp_path / "unpack")
+
+
+def test_vacuous_code_check_flagged_untouched(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _set_goal(
+        suite_root,
+        "order_cancelled_as_requested",
+        check="def check(world, calls, reference=None):\n    return None\n",
+    )
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=2,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert report.tasks[0].verdict == "vacuous_untouched"
+    assert report.fatal() is True
+
+
+def test_judged_goal_passing_on_customer_line_flagged_nop(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _add_goal(
+        suite_root,
+        {
+            "name": "polite_reply",
+            "what": "Agent replied politely",
+            "check": "",
+            "judged": "Did the agent reply politely?",
+        },
+    )
+    _set_scenario_goals(suite_root, ["polite_reply"])
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=2,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert report.tasks[0].verdict == "vacuous_nop"
+    assert report.fatal() is True
+
+
+def test_conversation_only_goal_not_counted(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _add_goal(
+        suite_root,
+        {
+            "name": "conv_goal",
+            "what": "Agent spoke clearly",
+            "check": "",
+            "judged": "Did the agent speak clearly?",
+        },
+    )
+    _set_scenario_goals(suite_root, ["order_cancelled_as_requested", "conv_goal"])
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=5,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_fail_judge,
+        joint_judge=_fail_joint_judge,
+    )
+    assert report.tasks[0].verdict == "ok"
+    assert report.fatal() is False
+
+
+def test_judged_goal_with_reference_excluded(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _add_goal(
+        suite_root,
+        {
+            "name": "judged_ref_goal",
+            "what": "Told customer the refund",
+            "check": "",
+            "judged": "Did the agent tell the customer?",
+            "reference": "solution",
+        },
+    )
+    _set_scenario_goals(suite_root, ["order_cancelled_as_requested", "judged_ref_goal"])
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=5,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_fail_judge,
+        joint_judge=_fail_joint_judge,
+    )
+    assert report.tasks[0].verdict == "ok"
+    assert report.tasks[0].judged_on_reference == (0, 5)
+
+
+def test_both_goal_counts_check_not_judge(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _set_goal(suite_root, "order_cancelled_as_requested", judged="Was the order cancelled clearly?")
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=3,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_fail_judge,
+        joint_judge=_fail_joint_judge,
+    )
+    assert report.tasks[0].verdict == "ok"
+
+
+def test_undecided_conversation_goal_does_not_blank_code_check(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _set_goal(
+        suite_root,
+        "order_cancelled_as_requested",
+        check="def check(world, calls, reference=None):\n    return 'broken ref'\n",
+    )
+    _add_goal(
+        suite_root,
+        {
+            "name": "conv_goal",
+            "what": "Agent spoke clearly",
+            "check": "",
+            "judged": "Did the agent speak clearly?",
+        },
+    )
+    _set_scenario_goals(suite_root, ["order_cancelled_as_requested", "conv_goal"])
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=2,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_undecided_judge,
+        joint_judge=_undecided_joint_judge,
+    )
+    assert report.tasks[0].verdict == "reference_fails"
+    assert report.fatal() is True
+
+
+def test_check_broken_fatal_in_test_listed_in_train(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _set_goal(
+        suite_root,
+        "order_cancelled_as_requested",
+        check="def check(world, calls, reference=None):\n    raise RuntimeError('boom')\n",
+    )
+    r_test = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=2,
+        roster={BASE_TASK: "test"},
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert r_test.tasks[0].verdict == "check_broken"
+    assert r_test.fatal() is True
+
+    r_train = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=2,
+        roster={BASE_TASK: "train"},
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert r_train.tasks[0].verdict == "check_broken"
+    assert r_train.fatal() is False
+
+
+def test_flaky_test_split_fatal_train_listed(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    state_file = tmp_path / "flaky_count.txt"
+    state_file.write_text("0", encoding="utf-8")
+    _set_goal(
+        suite_root,
+        "order_cancelled_as_requested",
+        check=(
+            f"from pathlib import Path\n"
+            f"def check(world, calls, reference=None):\n"
+            f"    if not calls:\n        return 'untouched'\n"
+            f"    p = Path({str(state_file)!r})\n"
+            f"    n = int(p.read_text()) + 1\n"
+            f"    p.write_text(str(n))\n"
+            f"    return None if (n % 2 == 1) else f'run {{n}}'\n"
+        ),
+    )
+    r_test = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=4,
+        roster={BASE_TASK: "test"},
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert r_test.tasks[0].verdict == "flaky"
+    assert r_test.tasks[0].detail == "2/4"
+    assert r_test.fatal() is True
+
+    r_train = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=4,
+        roster={BASE_TASK: "train"},
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert r_train.tasks[0].verdict == "flaky"
+    assert r_train.fatal() is False
+
+
+def test_flaky_without_roster_not_fatal(sealed_retail_single, tmp_path, monkeypatch):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    state_file = tmp_path / "flaky_count.txt"
+    state_file.write_text("0", encoding="utf-8")
+    _set_goal(
+        suite_root,
+        "order_cancelled_as_requested",
+        check=(
+            f"from pathlib import Path\n"
+            f"def check(world, calls, reference=None):\n"
+            f"    if not calls:\n        return 'untouched'\n"
+            f"    p = Path({str(state_file)!r})\n"
+            f"    n = int(p.read_text()) + 1\n"
+            f"    p.write_text(str(n))\n"
+            f"    return None if (n % 2 == 1) else f'run {{n}}'\n"
+        ),
+    )
+    archive = ready.pack(tmp_path / "w")
+    sha = hashlib.sha256(archive).hexdigest()
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.ready-environments.v1",
+                "download_url": "file://local/",
+                "environments": [
+                    {
+                        "name": ENV,
+                        "archive": ready.archive_name(ENV),
+                        "size": len(archive),
+                        "sha256": sha,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gates, "_download_archive", lambda url: archive)
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    monkeypatch.setattr(gates.StageCustomer, "for_scenario", staticmethod(_customer_factory))
+    monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
+    monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
+
+    out_dir = tmp_path / "out"
+    code = gates.main(["--pinned", str(pinned), "--world", ENV, "--runs", "4", "--jobs", "1", "--out", str(out_dir), "--yes"])
+    assert code == 0
+    summary = (out_dir / "summary.md").read_text(encoding="utf-8")
+    assert "no platform roster: flaky is not fatal" in summary
+
+
+def test_roster_passed_to_releases(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=1,
+        roster={BASE_TASK: "test"},
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert report.tasks[0].split == "test"
+
+
+def test_reference_fails_fatal(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _set_goal(
+        suite_root,
+        "order_cancelled_as_requested",
+        check="def check(world, calls, reference=None):\n    return 'nope'\n",
+    )
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=2,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert report.tasks[0].verdict == "reference_fails"
+    assert report.fatal() is True
+
+
+def test_environment_arguments_trainer_unsolvable(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    scen_path = suite_root / "scenarios" / BASE_FOLDER / "scenario.json"
+    doc = json.loads(scen_path.read_text(encoding="utf-8"))
+    doc["solution"][0]["environment_arguments"] = {"secret": "1"}
+    scen_path.write_text(json.dumps(doc), encoding="utf-8")
+    _resign_suite(suite_root)
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=2,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert report.tasks[0].verdict == "trainer_unsolvable"
+    assert "environment_arguments" in report.tasks[0].detail
+    assert report.fatal() is False
+
+
+def test_none_never_counted(sealed_retail_single, tmp_path, monkeypatch):
+    from fi.alk.harness.bundle_releases import BundleReleases
+    from fi.alk.harness.terminal_verdict import Decision, Status
+
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    monkeypatch.setattr(
+        BundleReleases,
+        "grade_parts",
+        lambda self, ep: (Decision(Status.ERRORED, "customer_failed", "outage"), {}),
+    )
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=2,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_undecided_judge,
+        joint_judge=_undecided_joint_judge,
+    )
+    assert report.tasks[0].verdict == "unavailable"
+    assert report.fatal() is False
+
+
+def test_kinds_counts(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _add_goal(
+        suite_root,
+        {
+            "name": "code2",
+            "what": "c2",
+            "check": "def check(world, calls, reference=None):\n    return None if calls else 'no calls'\n",
+            "judged": "",
+        },
+    )
+    _add_goal(suite_root, {"name": "judged1", "what": "j1", "check": "", "judged": "Did it?"})
+    _add_goal(
+        suite_root,
+        {
+            "name": "both1",
+            "what": "b1",
+            "check": "def check(world, calls, reference=None):\n    return None if calls else 'no calls'\n",
+            "judged": "Did it?",
+        },
+    )
+    _set_scenario_goals(suite_root, ["order_cancelled_as_requested", "code2", "judged1", "both1"])
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=1,
+        roster={BASE_TASK: "train"},
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert report.kinds["train"] == {"code_checked": 2, "judge_checked": 1, "both": 1}
+
+
+def test_ok_task_ok(sealed_retail_single, tmp_path):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=2,
+        roster={BASE_TASK: "test"},
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert report.tasks[0].verdict == "ok"
+    assert report.fatal() is False
+
+
+def test_reference_uses_episode_step(sealed_retail_single, tmp_path, monkeypatch):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    seen_ids: list[str] = []
+    orig_step = Episode.step
+
+    def spy_step(self, *, action_id, tool, arguments=None):
+        seen_ids.append(action_id)
+        return orig_step(self, action_id=action_id, tool=tool, arguments=arguments)
+
+    monkeypatch.setattr(Episode, "step", spy_step)
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=1,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert report.tasks[0].verdict == "ok"
+    assert seen_ids == ["ref-0", "ref-1", "ref-2"]

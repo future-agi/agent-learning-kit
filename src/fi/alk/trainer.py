@@ -554,6 +554,11 @@ class Episode:
         said = fields.get("message") or fields.get("detail") or (body if not fields else None)
         named = f"{code}: {said}" if code else said
         if status == 410:
+            if code == "sandbox_isolation_unavailable":
+                raise TrainerError(
+                    f"the platform could not start an isolated sandbox, so this run stops: {said}",
+                    code=code,
+                )
             raise TrainerError(f"this episode was already closed ({named})", code=code)
         raise TrainerError(f"the service refused with {status}: {named}", code=code)
 

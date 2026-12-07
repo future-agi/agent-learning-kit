@@ -1,0 +1,528 @@
+"""Release gates over the pinned published ready worlds (TH-13812)."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import functools
+import hashlib
+import io
+import json
+import os
+import sys
+import tarfile
+import tempfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+import httpx
+
+from fi.alk.environments.ready import MAX_FILES, MAX_UNPACKED_BYTES
+from fi.alk.harness.bundle_releases import BundleReleases, TaskUnavailable
+from fi.alk.harness.episode_customer import StageCustomer
+from fi.alk.harness.episode_driver import EpisodeClosed, ToolNotPermitted
+from fi.alk.harness.joint_judge import judge_sub_goals_jointly
+from fi.alk.harness.judge import judge_sub_goal
+from fi.alk.harness.terminal_verdict import reward_for
+
+
+class GateInputError(ValueError):
+    """Raised when gate inputs or published artefact checks fail (exit 2)."""
+
+
+@dataclass(frozen=True)
+class TaskGate:
+    task: str
+    split: str
+    untouched: float | None
+    nop: float | None
+    reference: tuple[bool | None, ...]
+    judged_on_reference: tuple[int, int]
+    verdict: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class GateReport:
+    world: str
+    archive_sha256: str
+    tasks: tuple[TaskGate, ...]
+    kinds: dict[str, dict[str, int]]
+    near_duplicates: tuple[tuple[str, str, float], ...] = ()
+    calls: int = 0
+    roster_used: bool = False
+
+    def fatal(self) -> bool:
+        for task in self.tasks:
+            if task.verdict in {"vacuous_untouched", "vacuous_nop", "reference_fails"}:
+                return True
+            if (
+                self.roster_used
+                and task.split == "test"
+                and task.verdict in {"flaky", "check_broken"}
+            ):
+                return True
+        return False
+
+
+def _safe_unpack(archive_bytes: bytes, dest: Path) -> None:
+    """Unpack a ready-environment tar.gz safely, enforcing path and size limits."""
+    dest.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest.resolve()
+    count = 0
+    total = 0
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tar:
+        for member in tar.getmembers():
+            if member.issym() or member.islnk():
+                raise GateInputError(f"refused link in archive: {member.name}")
+            if not member.isfile():
+                continue
+            member_path = Path(member.name)
+            if member_path.is_absolute() or ".." in member_path.parts:
+                raise GateInputError(f"refused unsafe path in archive: {member.name}")
+            target = (dest / member_path).resolve()
+            try:
+                target.relative_to(dest_resolved)
+            except ValueError as exc:
+                raise GateInputError(f"refused escaping path in archive: {member.name}") from exc
+            count += 1
+            total += member.size
+            if count > MAX_FILES or total > MAX_UNPACKED_BYTES:
+                raise GateInputError(
+                    f"archive exceeds limits ({MAX_FILES} files / {MAX_UNPACKED_BYTES} bytes)"
+                )
+            extracted = tar.extractfile(member)
+            if extracted is None:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(extracted.read())
+
+
+def _download_archive(url: str) -> bytes:
+    response = httpx.get(url, follow_redirects=True, timeout=60.0)
+    if response.status_code != 200:
+        raise RuntimeError(f"download failed ({response.status_code}) for {url}")
+    return response.content
+
+
+def load_published(pinned: Path, world: str, scratch: Path) -> tuple[Path, Path, str]:
+    """Download, verify sha256/size, and unpack a pinned published world into `scratch/<world>`."""
+    try:
+        manifest = json.loads(pinned.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise GateInputError(f"could not read pinned manifest {pinned}: {exc}") from exc
+    if manifest.get("schema_version") not in (None, "futureagi.ready-environments.v1"):
+        raise GateInputError(f"unsupported pinned schema: {manifest.get('schema_version')}")
+    base_url = str(manifest.get("download_url") or "")
+    entries = manifest.get("environments") or []
+    entry = next((item for item in entries if item.get("name") == world), None)
+    if entry is None:
+        raise GateInputError(f"world {world!r} not found in {pinned}")
+    archive = str(entry["archive"])
+    expected_size = int(entry["size"])
+    expected_sha = str(entry["sha256"])
+    url = base_url + archive if base_url else archive
+    content = _download_archive(url)
+    if len(content) != expected_size:
+        raise GateInputError(
+            f"{world}: size mismatch (got {len(content)}, expected {expected_size})"
+        )
+    actual_sha = hashlib.sha256(content).hexdigest()
+    if actual_sha != expected_sha:
+        raise GateInputError(
+            f"{world}: sha256 mismatch (got {actual_sha}, expected {expected_sha})"
+        )
+    world_dir = scratch / world
+    _safe_unpack(content, world_dir)
+    return world_dir / "environment", world_dir / "suite", actual_sha
+
+
+class _CallCounter:
+    """Counts model calls made through customer, judge, and joint_judge."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def wrap_customer_factory(self, factory: Any) -> Any:
+        if factory is None:
+            return None
+        counter = self
+
+        class _WrappedCustomer:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def opening(self) -> str:
+                counter.calls += 1
+                return self._inner.opening()
+
+            def reply(self, agent_text: str) -> str:
+                counter.calls += 1
+                return self._inner.reply(agent_text)
+
+            def close(self) -> None:
+                self._inner.close()
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        def _wrapped(scenario: Any, contract: Any, *, world_root: Any = None) -> Any:
+            return _WrappedCustomer(factory(scenario, contract, world_root=world_root))
+
+        return _wrapped
+
+    def wrap_judge(self, judge: Any) -> Any:
+        if judge is None:
+            return None
+        counter = self
+
+        @functools.wraps(judge)
+        async def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            counter.calls += 1
+            return await judge(*args, **kwargs)
+
+        return _wrapped
+
+
+def _task_verdict(
+    *,
+    untouched: float | None,
+    nop: float | None,
+    has_solution: bool,
+    has_deterministic: bool,
+    check_broken_detail: str | None,
+    trainer_unsolvable_detail: str | None,
+    ref_results: tuple[bool | None, ...],
+) -> tuple[str, str]:
+    if untouched == 1.0:
+        return "vacuous_untouched", ""
+    if nop == 1.0:
+        return "vacuous_nop", ""
+    if check_broken_detail is not None:
+        return "check_broken", check_broken_detail
+    if trainer_unsolvable_detail is not None:
+        return "trainer_unsolvable", trainer_unsolvable_detail
+    if not has_solution:
+        return "no_reference", ""
+    if not has_deterministic:
+        return "not_settleable", ""
+    if all(result is None for result in ref_results):
+        return "unavailable", ""
+    decided = [result for result in ref_results if result is not None]
+    if not any(decided):
+        return "reference_fails", ""
+    if not all(decided):
+        held = sum(1 for result in decided if result)
+        return "flaky", f"{held}/{len(decided)}"
+    return "ok", ""
+
+
+_UNSET: Any = object()
+
+
+def gate_world(
+    environment_root: Path,
+    suite_root: Path,
+    world: str,
+    *,
+    runs: int,
+    roster: Mapping[str, str] | None,
+    archive_sha256: str = "",
+    customer_factory: Any = _UNSET,
+    judge: Any = _UNSET,
+    joint_judge: Any = _UNSET,
+) -> GateReport:
+    """Run untouched, nop, and N-run reference gates for every task in `world`."""
+    if customer_factory is _UNSET:
+        customer_factory = StageCustomer.for_scenario
+    if judge is _UNSET:
+        judge = judge_sub_goal
+    if joint_judge is _UNSET:
+        joint_judge = judge_sub_goals_jointly
+    counter = _CallCounter()
+    rosters = {world: dict(roster)} if roster is not None else None
+    counted_customer = counter.wrap_customer_factory(customer_factory)
+    counted_judge = counter.wrap_judge(judge)
+    counted_joint_judge = counter.wrap_judge(joint_judge)
+
+    untouched_releases = BundleReleases(
+        [(environment_root, suite_root)],
+        rosters=rosters,
+        customer=None,
+        judge=counted_judge,
+        joint_judge=counted_joint_judge,
+    )
+    releases = BundleReleases(
+        [(environment_root, suite_root)],
+        rosters=rosters,
+        customer=counted_customer,
+        judge=counted_judge,
+        joint_judge=counted_joint_judge,
+    )
+
+    loaded = releases._releases[world]
+    catalogue = loaded.catalogue
+    tasks_out: list[TaskGate] = []
+    kinds: dict[str, dict[str, int]] = {}
+
+    for split_obj in releases.splits(world):
+        split = split_obj.name
+        handles = releases.task_handles(world, split)
+        if not handles:
+            continue
+        split_kinds = kinds.setdefault(split, {"code_checked": 0, "judge_checked": 0, "both": 0})
+        for task in handles:
+            scenario = loaded.scenarios[task]
+            has_deterministic = False
+            judged_goals: set[str] = set()
+            for goal_name in scenario.sub_goals:
+                goal = catalogue.named(goal_name)
+                if goal is None or goal.worker:
+                    continue
+                det = goal.deterministic()
+                jud = bool(goal.judged.strip())
+                if det:
+                    has_deterministic = True
+                if jud:
+                    judged_goals.add(goal_name)
+                if det and jud:
+                    split_kinds["both"] += 1
+                elif det:
+                    split_kinds["code_checked"] += 1
+                elif jud:
+                    split_kinds["judge_checked"] += 1
+
+            # 1. Untouched
+            untouched_val: float | None = None
+            try:
+                ep = untouched_releases.open_episode(world, split=None, index=None, task=task)
+                try:
+                    decision = untouched_releases.grade(ep)
+                    untouched_val = reward_for(decision) if decision is not None else None
+                finally:
+                    ep.close()
+            except TaskUnavailable:
+                untouched_val = None
+
+            # 2. nop
+            nop_val: float | None = None
+            try:
+                ep = releases.open_episode(world, split=None, index=None, task=task)
+                try:
+                    decision = releases.grade(ep)
+                    nop_val = reward_for(decision) if decision is not None else None
+                finally:
+                    ep.close()
+            except TaskUnavailable:
+                nop_val = None
+
+            # 3. Reference x runs
+            has_solution = bool(scenario.solution)
+            ref_results: list[bool | None] = []
+            judged_held = 0
+            judged_decided = 0
+            check_broken_detail: str | None = None
+            trainer_unsolvable_detail: str | None = None
+
+            if has_solution and has_deterministic:
+                for _ in range(runs):
+                    ep = releases.open_episode(world, split=None, index=None, task=task)
+                    try:
+                        unsolvable = False
+                        for i, step in enumerate(scenario.solution):
+                            if step.environment_arguments:
+                                trainer_unsolvable_detail = (
+                                    f"{step.tool} needs environment_arguments"
+                                )
+                                unsolvable = True
+                                break
+                            try:
+                                ep.step(
+                                    action_id=f"ref-{i}",
+                                    tool=step.tool,
+                                    arguments=dict(step.arguments),
+                                )
+                            except (ToolNotPermitted, EpisodeClosed) as exc:
+                                trainer_unsolvable_detail = str(exc)
+                                unsolvable = True
+                                break
+                        if unsolvable:
+                            break
+                        decision, checked = releases.grade_parts(ep)
+                    finally:
+                        ep.close()
+
+                    if decision.failure_code == "check_broken":
+                        check_broken_detail = decision.failure_detail or "check_broken"
+                        ref_results.append(None)
+                        break
+                    if not checked:
+                        ref_results.append(None)
+                    else:
+                        ref_results.append(all(checked.values()))
+                    if decision.graded and decision.sub_goals:
+                        for gname in judged_goals:
+                            val = decision.sub_goals.get(gname)
+                            if val is not None:
+                                judged_decided += 1
+                                if val:
+                                    judged_held += 1
+
+            verdict, detail = _task_verdict(
+                untouched=untouched_val,
+                nop=nop_val,
+                has_solution=has_solution,
+                has_deterministic=has_deterministic,
+                check_broken_detail=check_broken_detail,
+                trainer_unsolvable_detail=trainer_unsolvable_detail,
+                ref_results=tuple(ref_results),
+            )
+            tasks_out.append(
+                TaskGate(
+                    task=task,
+                    split=split,
+                    untouched=untouched_val,
+                    nop=nop_val,
+                    reference=tuple(ref_results),
+                    judged_on_reference=(judged_held, judged_decided),
+                    verdict=verdict,
+                    detail=detail,
+                )
+            )
+
+    return GateReport(
+        world=world,
+        archive_sha256=archive_sha256,
+        tasks=tuple(tasks_out),
+        kinds=kinds,
+        near_duplicates=(),
+        calls=counter.calls,
+        roster_used=roster is not None,
+    )
+
+
+def _run_world_job(args: tuple[Path, str, Path, int, dict[str, str] | None]) -> GateReport | tuple[str, str]:
+    pinned, world, scratch, runs, roster = args
+    try:
+        env_root, suite_root, sha = load_published(pinned, world, scratch)
+    except GateInputError:
+        raise
+    except Exception as exc:
+        return world, str(exc)
+    return gate_world(
+        env_root,
+        suite_root,
+        world,
+        runs=runs,
+        roster=roster,
+        archive_sha256=sha,
+    )
+
+
+def _format_summary(reports: list[GateReport], unavailable_worlds: list[tuple[str, str]], *, roster_used: bool) -> str:
+    lines = ["# Release Gates Summary", ""]
+    if not roster_used:
+        lines.append("no platform roster: flaky is not fatal")
+        lines.append("")
+    lines.append("| World | Tasks | Fatal | Ok | Unavailable | Calls |")
+    lines.append("|---|---|---|---|---|---|")
+    for report in reports:
+        ok_count = sum(1 for t in report.tasks if t.verdict == "ok")
+        unavail_count = sum(1 for t in report.tasks if t.verdict == "unavailable")
+        lines.append(
+            f"| {report.world} | {len(report.tasks)} | {'yes' if report.fatal() else 'no'} | {ok_count} | {unavail_count} | {report.calls} |"
+        )
+        if unavail_count:
+            lines.append(f"  judge unavailable: {unavail_count} tasks")
+    for world, reason in unavailable_worlds:
+        lines.append(f"| {world} | 0 | no | 0 | unavailable ({reason}) | 0 |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run release gates over pinned published worlds.")
+    parser.add_argument(
+        "--pinned",
+        type=Path,
+        default=Path("../future-agi/futureagi/simulate/ready_environments.json"),
+    )
+    parser.add_argument("--world", action="append", default=[])
+    parser.add_argument("--roster", type=Path, default=None)
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--jobs", type=int, default=9)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--yes", action="store_true")
+    args = parser.parse_args(argv)
+
+    if not os.getenv("AGENTCC_BASE_URL") or not os.getenv("AGENTCC_API_KEY"):
+        print("AGENTCC_BASE_URL and AGENTCC_API_KEY must be set.", file=sys.stderr)
+        return 2
+
+    try:
+        manifest = json.loads(args.pinned.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Could not read pinned file {args.pinned}: {exc}", file=sys.stderr)
+        return 2
+
+    all_worlds = [str(e["name"]) for e in manifest.get("environments") or []]
+    worlds = args.world or all_worlds
+    if not worlds or any(w not in all_worlds for w in worlds):
+        print("No valid worlds selected.", file=sys.stderr)
+        return 2
+
+    rosters: dict[str, dict[str, str] | None] = {}
+    for w in worlds:
+        if args.roster is not None:
+            rfile = args.roster / f"{w}.json"
+            if not rfile.exists():
+                print(f"Missing roster file: {rfile}", file=sys.stderr)
+                return 2
+            rosters[w] = json.loads(rfile.read_text(encoding="utf-8"))
+        else:
+            rosters[w] = None
+
+    est_episodes = len(worlds) * 100 * (2 + args.runs)
+    est_calls = len(worlds) * 100 * (2 + 3 * args.runs)
+    print(f"Planned: {len(worlds)} worlds, ~{est_episodes} episodes, ~{est_calls} model calls.")
+    if not args.yes:
+        reply = input("Proceed? [y/N] ").strip().lower()
+        if reply not in {"y", "yes"}:
+            return 2
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix="alk-gates-"))
+    jobs = [(args.pinned, w, scratch, args.runs, rosters[w]) for w in worlds]
+
+    reports: list[GateReport] = []
+    unavailable_worlds: list[tuple[str, str]] = []
+    try:
+        if args.jobs > 1 and len(jobs) > 1:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as pool:
+                results = list(pool.map(_run_world_job, jobs))
+        else:
+            results = [_run_world_job(job) for job in jobs]
+    except GateInputError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    for item in results:
+        if isinstance(item, tuple):
+            unavailable_worlds.append(item)
+        else:
+            reports.append(item)
+            (args.out / f"{item.world}.json").write_text(
+                json.dumps(asdict(item), indent=2), encoding="utf-8"
+            )
+
+    if not reports:
+        print("No world loaded.", file=sys.stderr)
+        return 2
+
+    summary = _format_summary(reports, unavailable_worlds, roster_used=args.roster is not None)
+    (args.out / "summary.md").write_text(summary, encoding="utf-8")
+    return 1 if any(r.fatal() for r in reports) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
