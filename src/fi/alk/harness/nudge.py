@@ -533,12 +533,13 @@ def _invariant_world(workspace: Path, scenario: Scenario | None) -> Any:
 
 
 def invariant_problems(
-    workspace: Path, source: Path | None
+    workspace: Path, source: Path | None, *, stage: str = ENVIRONMENT
 ) -> tuple[list[dict], list[str]]:
     """Saved source-data invariants the saved world breaks: (problems, not_checked).
 
     As certify runs them: checks quoting a line the source no longer has are skipped (certify
-    drops them), unscoped ones run on the saved world, scoped ones after each scenario's setup.
+    drops them). Unscoped checks run on the saved world and after every scenario's setup;
+    scoped checks run only after the named scenarios' setups.
     Their Postgres is rewritten for SQLite; what SQLite still cannot run is not checked.
     """
     workspace = Path(workspace)
@@ -551,43 +552,64 @@ def invariant_problems(
         return [], []
     files = source_files(Path(source)) if source and Path(source).is_dir() else None
     scenarios = {one.scenario_key: one for one in load_scenarios(workspace)}
-    worlds: dict[str | None, Any] = {}
+    pending = []
+    for check in checks:
+        if files is not None:
+            try:
+                validate_evidence(check, files)
+            except (ValueError, AttributeError, TypeError):
+                continue
+        pending.append(check)
+
     problems: list[dict] = []
     unrun: list[str] = []
-    try:
-        for check in checks:
-            if files is not None:
-                try:
-                    validate_evidence(check, files)
-                except (ValueError, AttributeError, TypeError):
+    for key, scenario in [(None, None), *scenarios.items()]:
+        applicable = [
+            check for check in pending if not check.get("scenarios") or key in check["scenarios"]
+        ]
+        if not applicable:
+            continue
+        world = _invariant_world(workspace, scenario)
+        try:
+            for check in applicable:
+                name = str(check.get("name") or "a check")
+                if world is None:
+                    unrun.append(name)
                     continue
-            name = str(check.get("name") or "a check")
-            for key in check.get("scenarios") or [None]:
-                if key is not None and key not in scenarios:
-                    continue
-                if key not in worlds:
-                    worlds[key] = _invariant_world(workspace, scenarios.get(key))
                 try:
                     sql = sqlite_dialect(str(check["violations_sql"]))
-                    rows = worlds[key].store.query(sql, ())
+                    rows = world.store.query(sql, ())
                 except Exception:  # noqa: BLE001 - SQL SQLite cannot run is not checked
                     unrun.append(name)
-                    break
+                    continue
                 if rows:
+                    after = f" after {key}'s setup" if key is not None else ""
+                    if key is not None:
+                        remedy = (
+                            f"Change {key}'s setup so the world meets this invariant. "
+                            "If the invariant is out of date, revise it in an environment "
+                            "update with revise_invariant."
+                        )
+                    elif stage == SUITE:
+                        remedy = (
+                            "The saved world needs an environment update: fix the data or, "
+                            "if the invariant is out of date, revise it with revise_invariant."
+                        )
+                    else:
+                        remedy = (
+                            "Fix the data, or if it pins the agent's old seed, "
+                            "revise or drop it with revise_invariant."
+                        )
                     problems.append(
                         _problem(
                             name,
                             "invariant",
-                            f"the saved world breaks this source-data invariant "
-                            f"({len(rows)} violating rows"
-                            + (f" after {key}'s setup" if key else "")
-                            + "). Fix the data, or if it pins the agent's old seed, "
-                            "revise or drop it with revise_invariant.",
+                            "the saved world breaks this source-data invariant "
+                            f"({len(rows)} violating rows{after}). {remedy}",
                         )
                     )
-                    break
-    finally:
-        for world in worlds.values():
+                    pending.remove(check)
+        finally:
             if world is not None:
                 world.close()
     if not unrun:
@@ -836,6 +858,9 @@ def report_update(
             restored=restored or {},
             unrestorable=unrestorable or [],
         )
+        broken, unrun = invariant_problems(workspace, source, stage=SUITE)
+        problems += broken
+        not_checked += unrun
         warnings.extend(unproved_without_control(workspace))
     write_result(
         workspace,

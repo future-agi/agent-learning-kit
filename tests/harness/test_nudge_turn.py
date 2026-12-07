@@ -1471,6 +1471,44 @@ def test_a_scoped_invariant_runs_after_its_scenarios_setup(tmp_path):
     assert not_checked == ["source-data invariants SQLite cannot run: menu_has_items"]
 
 
+def test_suite_reports_an_unscoped_invariant_broken_by_setup(tmp_path):
+    root, source = _pinned_review(tmp_path, "adds-a-big-mac")
+    review_path = root / ARTIFACT
+    review = json.loads(review_path.read_text(encoding="utf-8"))
+    review["checks"][0]["scenarios"] = []
+    review_path.write_text(json.dumps(review), encoding="utf-8")
+    assert nudge.invariant_problems(root, source) == ([], [])
+
+    (root / "scenarios" / "adds-a-big-mac" / "setup.py").write_text(
+        "def setup(world):\n    world.put('cart', {'item_id': 'big_mac'})\n",
+        encoding="utf-8",
+    )
+    problems, not_checked = nudge.invariant_problems(root, source)
+    assert not not_checked
+    assert [one["item"] for one in problems] == ["cart_starts_empty"]
+    assert "after adds-a-big-mac's setup" in problems[0]["message"]
+
+    result = nudge.report_update(
+        root, nudge={"stage": "suite"}, changed=True, notes="", source=source
+    )
+    assert not result["passed"]
+    assert problems[0] in result["problems"]
+    assert "Change adds-a-big-mac's setup" in problems[0]["message"]
+    assert "environment update with revise_invariant" in problems[0]["message"]
+
+
+def test_suite_refers_a_base_world_invariant_to_an_environment_update(tmp_path):
+    root, source = _pinned_review(tmp_path)
+    _seed_new_row(root)
+
+    result = nudge.report_update(
+        root, nudge={"stage": "suite"}, changed=False, notes="", source=source
+    )
+    messages = [one["message"] for one in result["problems"] if one["kind"] == "invariant"]
+    assert len(messages) == 1
+    assert "saved world needs an environment update" in messages[0]
+
+
 def test_a_scoped_postgres_invariant_the_new_seed_breaks_is_caught(tmp_path):
     import sqlite3
 

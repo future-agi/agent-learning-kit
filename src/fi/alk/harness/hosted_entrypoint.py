@@ -81,6 +81,7 @@ from .process_runtime import (
     ProcessRuntimeError,
     ProcessRuntimeProvider,
     RuntimeEndpoint,
+    build_output_path,
     hosted_user_resolution,
 )
 from .judge import judge_sub_goal as _judge_sub_goal
@@ -641,7 +642,7 @@ def load_build_output(work_directory: Path) -> dict[str, Any]:
     """`write_build_output` (process_runtime.py) writes `<work_directory>/artifacts/build.json`.
     Read fresh each call — cheap, and the row counts are immutable after baseline freeze, so
     re-reading is simpler than a cache invalidation story for the same modest cost."""
-    path = work_directory / "artifacts" / "build.json"
+    path = build_output_path(work_directory)
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -1958,7 +1959,7 @@ class OutboundAdapter:
         transcript/recording.  Previously the adapter only uploaded a log when an event was
         rejected, so every otherwise-successful complete manifest was deterministically rejected.
         """
-        build_path = work_directory / "build.json"
+        build_path = build_output_path(work_directory)
         build = (
             build_path.read_bytes()
             if build_path.is_file()
