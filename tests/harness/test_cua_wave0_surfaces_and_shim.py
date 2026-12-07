@@ -445,20 +445,37 @@ def test_g1c_shim_wrapper_execution_status_file_and_recursion_guards(
     assert "--proxy-server=http://127.0.0.1:49001" in received["argv"]
     assert "--proxy-server=http://attacker.invalid:9999" not in received["argv"]
     assert "--no-proxy-server" not in received["argv"]
-    assert "--remote-debugging-port=49002" in received["argv"]
-    assert "--remote-debugging-address=127.0.0.1" in received["argv"]
+    # Caller-supplied CDP port is preserved so browser-use/Playwright connects cleanly,
+    # while ALK adopts that exact port in the status file for passive observation.
+    assert "--remote-debugging-port=9999" in received["argv"]
     assert "--window-size=1280,800" in received["argv"]
     assert "http://shop.test/" in received["argv"]
     assert received["active"] == "1"
     assert str(bin_dir) not in received["path"].split(os.pathsep)
 
-    # Status file captured child PID & debugging port
+    # Status file captured child PID & adopted caller debugging port
     status = shim.read_status()
     assert status is not None
     assert isinstance(status["pid"], int) and status["pid"] > 0
-    assert status["cdp_port"] == 49002
-    assert status["cdp_url"] == "http://127.0.0.1:49002"
+    assert status["cdp_port"] == 9999
+    assert status["cdp_url"] == "http://127.0.0.1:9999"
     assert status["proxy_url"] == "http://127.0.0.1:49001"
+
+    # Without a caller debugging port, the shim injects ALK's configured cdp_port=49002
+    done_default = subprocess.run(
+        [str(bin_dir / "google-chrome"), "--window-size=1280,800", "http://shop.test/"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert done_default.returncode == 0
+    received_default = json.loads(record_file.read_text(encoding="utf-8"))
+    assert "--remote-debugging-port=49002" in received_default["argv"]
+    assert "--remote-debugging-address=127.0.0.1" in received_default["argv"]
+    status_default = shim.read_status()
+    assert status_default is not None and status_default["cdp_port"] == 49002
 
     # Recursion guard 1: ALK_ADOPTED_SHIM_ACTIVE=1 refuses immediately
     rec_env = {**env, ADOPTED_SHIM_ACTIVE_ENV: "1"}

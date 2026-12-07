@@ -303,7 +303,35 @@ def _resolve_real_bin(shim_dirs: list[Path], clean_path: str) -> str:
     sys.exit(127)
 
 
-def _rewrite_args(args: list[str], proxy_url: str, cdp_port: int | None) -> list[str]:
+def _caller_cdp_mode(args: list[str]) -> tuple[int | None, bool]:
+    caller_port = None
+    has_pipe = False
+    i = 0
+    n = len(args)
+    while i < n:
+        arg = args[i]
+        if arg == "--":
+            break
+        if arg == "--remote-debugging-pipe":
+            has_pipe = True
+            i += 1
+            continue
+        flag, has_eq, val = arg.partition("=")
+        if flag == "--remote-debugging-port":
+            raw_val = val if has_eq else (args[i + 1] if i + 1 < n else "")
+            try:
+                p = int(raw_val)
+                if 1 <= p <= 65535:
+                    caller_port = p
+            except ValueError:
+                pass
+            i += 1 if has_eq else 2
+            continue
+        i += 1
+    return caller_port, has_pipe
+
+
+def _rewrite_args(args: list[str], proxy_url: str, cdp_port: int | None, *, preserve_cdp: bool = False) -> list[str]:
     prefix = []
     suffix = []
     after_dd = False
@@ -327,7 +355,7 @@ def _rewrite_args(args: list[str], proxy_url: str, cdp_port: int | None) -> list
         if proxy_url and flag in STRIP_VALUE_PROXY:
             i += 1 if has_eq else 2
             continue
-        if cdp_port is not None and flag in STRIP_VALUE_CDP:
+        if cdp_port is not None and not preserve_cdp and flag in STRIP_VALUE_CDP:
             i += 1 if has_eq else 2
             continue
         prefix.append(arg)
@@ -336,7 +364,7 @@ def _rewrite_args(args: list[str], proxy_url: str, cdp_port: int | None) -> list
     if proxy_url:
         injected.append(f"--proxy-server={{proxy_url}}")
         injected.append("--proxy-bypass-list=<-loopback>")
-    if cdp_port is not None:
+    if cdp_port is not None and not preserve_cdp:
         injected.append(f"--remote-debugging-port={{cdp_port}}")
         injected.append("--remote-debugging-address=127.0.0.1")
     if "--no-sandbox" not in prefix:
@@ -389,15 +417,19 @@ def main() -> None:
         except ValueError:
             cdp_port = None
 
-    rewritten = _rewrite_args(list(sys.argv[1:]), proxy_url, cdp_port)
+    raw_argv = list(sys.argv[1:])
+    caller_port, has_pipe = _caller_cdp_mode(raw_argv)
+    preserve_cdp = caller_port is not None or has_pipe
+    effective_cdp_port = caller_port if caller_port is not None else (None if has_pipe else cdp_port)
+    rewritten = _rewrite_args(raw_argv, proxy_url, effective_cdp_port, preserve_cdp=preserve_cdp)
     status_file = os.environ.get("{ADOPTED_STATUS_FILE_ENV}", "").strip()
     _write_status(
         status_file,
         {{
             "pid": os.getpid(),
             "binary": real_bin,
-            "cdp_port": cdp_port,
-            "cdp_url": f"http://127.0.0.1:{{cdp_port}}" if cdp_port is not None else "",
+            "cdp_port": effective_cdp_port,
+            "cdp_url": f"http://127.0.0.1:{{effective_cdp_port}}" if effective_cdp_port is not None else "",
             "proxy_url": proxy_url,
             "launched_at": time.time(),
             "argv": rewritten,
