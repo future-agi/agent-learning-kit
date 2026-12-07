@@ -127,6 +127,23 @@ def _unfillable_placeholders(interface: RuntimeInterface) -> set[str]:
     return {token for token in found if not re.fullmatch(_IDENTIFIER, token)}
 
 
+def unfillable_placeholder_problem(runtime: Runtime | None) -> str | None:
+    """The problem to send back when a runtime's HTTP interface has a ``{{...}}`` the renderer
+    can never fill; authoring, save and repair refuse it."""
+    interface = runtime.interface if runtime else None
+    if interface is None or interface.kind != "http":
+        return None
+    unfillable = _unfillable_placeholders(interface)
+    if not unfillable:
+        return None
+    return (
+        "runtime_http_request_unknown_placeholders: "
+        + ", ".join(sorted(unfillable))
+        + ": the renderer fills only {{identifier}} inputs; use one it provides, such as "
+        "{{new_message_content}} or {{thread_id}}."
+    )
+
+
 # Voice only, and only two: either the agent placed the call or it answered one.
 CALL_DIRECTIONS = ("inbound", "outbound")
 
@@ -2325,16 +2342,8 @@ def validate_contract(contract: AgentContract) -> list[str]:
             f"duplicate-worker-address-env:{','.join(shared_address)}: two separate workers cannot read one address "
             "variable, or the world cannot tell them apart; record them as shared or give each its own variable."
         )
-    interface = contract.runtime.interface if contract.runtime else None
-    if interface is not None and interface.kind == "http":
-        unfillable = _unfillable_placeholders(interface)
-        if unfillable:
-            problems.append(
-                "runtime_http_request_unknown_placeholders: "
-                + ", ".join(sorted(unfillable))
-                + ": the renderer fills only {{identifier}} inputs; use one it provides, such as "
-                "{{new_message_content}} or {{thread_id}}."
-            )
+    if placeholder_problem := unfillable_placeholder_problem(contract.runtime):
+        problems.append(placeholder_problem)
     worker_ids = [worker.id for worker in contract.workers if worker.id.strip()]
     repeated = sorted({one for one in worker_ids if worker_ids.count(one) > 1})
     if repeated:
