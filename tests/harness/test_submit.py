@@ -121,11 +121,13 @@ def source(tmp_path):
 
 
 def run(source, tmp_path, fake, **kwargs):
+    kwargs.setdefault('yes', True)
+    kwargs.setdefault('interactive', False)
     async def bounded():
         try:
             return await asyncio.wait_for(module.submit(
                 source=source, out=tmp_path / 'out', name='agent', count=2,
-                interactive=False, client=fake, **kwargs), timeout=1)
+                client=fake, **kwargs), timeout=1)
         except Exception:
             # Never expose a credential-bearing SDK exception in pytest's traceback.
             return -999
@@ -184,6 +186,74 @@ def test_interactive_replacement_defaults_to_no(source, tmp_path, monkeypatch, a
     assert asyncio.run(module.submit(source=source, out=tmp_path / 'out', name='agent',
                                     count=2, interactive=True, client=fake)) == 0
     assert ('set_secret_values' in fake.calls) == replaced
+
+
+NEW_SECRET_PROMPT = 'Upload these secrets to Future AGI for environment "agent"? [y/N] '
+
+
+def test_new_environment_interactive_yes_uploads_after_one_prompt(source, tmp_path, monkeypatch, capsys):
+    prompts = []
+    monkeypatch.setattr(builtins, 'input', lambda prompt: prompts.append(prompt) or 'y')
+    fake = Fake()
+    assert run(source, tmp_path, fake, interactive=True, yes=False) == 0
+    assert prompts == [NEW_SECRET_PROMPT]
+    assert fake.payload['credential_values'] == {'OPENAI_API_KEY': 'private-provider-key'}
+    output = capsys.readouterr()
+    assert 'OPENAI_API_KEY' in output.out
+    assert 'private-provider-key' not in output.out + output.err + ''.join(prompts)
+
+
+@pytest.mark.parametrize('answer', ['', 'n'])
+def test_new_environment_interactive_no_uploads_nothing(source, tmp_path, monkeypatch, capsys, answer):
+    monkeypatch.setattr(builtins, 'input', lambda prompt: answer)
+    fake = Fake()
+    assert run(source, tmp_path, fake, interactive=True, yes=False) == 2
+    assert not {'upload_sources', 'upload_bundle', 'upload_secret_file', 'create'} & set(fake.calls)
+    output = capsys.readouterr()
+    assert 'nothing was uploaded' in output.err
+    assert 'private-provider-key' not in output.out + output.err
+
+
+def test_new_environment_non_interactive_without_yes_refuses(source, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(builtins, 'input', lambda _: pytest.fail('non-interactive must not prompt'))
+    fake = Fake()
+    assert run(source, tmp_path, fake, yes=False) == 2
+    assert not {'upload_sources', 'upload_bundle', 'upload_secret_file', 'create'} & set(fake.calls)
+    output = capsys.readouterr()
+    assert '--yes' in output.err and 'OPENAI_API_KEY' in output.err
+    assert 'private-provider-key' not in output.out + output.err
+
+
+def test_yes_skips_the_new_environment_prompt(source, tmp_path, monkeypatch):
+    monkeypatch.setattr(builtins, 'input', lambda _: pytest.fail('--yes must not prompt'))
+    fake = Fake()
+    assert run(source, tmp_path, fake, interactive=True, yes=True) == 0
+    assert fake.payload['credential_values'] == {'OPENAI_API_KEY': 'private-provider-key'}
+
+
+def test_new_environment_without_secrets_needs_no_confirmation(source, tmp_path):
+    (source / '.env').write_text('FI_API_KEY=private-repo-fi\n')
+    fake = Fake()
+    assert run(source, tmp_path, fake, yes=False) == 0
+    assert fake.payload['credential_values'] == {}
+
+
+def test_existing_environment_needs_no_yes(source, tmp_path):
+    fake = Fake(existing=True)
+    assert run(source, tmp_path, fake, yes=False) == 0
+    assert 'set_secret_values' in fake.calls
+
+
+def test_cli_passes_yes_to_submit(source, tmp_path, monkeypatch):
+    seen = []
+    async def submit(**kwargs):
+        seen.append(kwargs)
+        return 0
+    monkeypatch.setattr(module, 'submit', submit)
+    for flags, expected in [([], False), (['--yes'], True)]:
+        assert cli.main(['auto', '--path', str(source), '--out', str(tmp_path / f'out{expected}'),
+                         '--on', 'platform', *flags]) == 0
+        assert seen[-1]['yes'] is expected
 
 
 def test_file_secret_is_staged_and_excluded_from_source(source, tmp_path):
@@ -659,7 +729,7 @@ def test_count_sets_up_the_suite_the_run_executes(source, tmp_path):
     async def bounded():
         return await asyncio.wait_for(module.submit(
             source=source, out=tmp_path / 'out', name='agent', count=5,
-            interactive=False, client=fake), timeout=1)
+            interactive=False, yes=True, client=fake), timeout=1)
 
     asyncio.run(bounded())
 
@@ -808,7 +878,7 @@ def test_ctrl_c_while_waiting_names_the_job_and_how_to_fetch_it(source, tmp_path
 
     fake.get = stopped
     assert asyncio.run(module.submit(source=source, out=tmp_path / 'out', name='agent', count=2,
-                                     interactive=False, client=fake)) == 130
+                                     interactive=False, yes=True, client=fake)) == 130
     output = capsys.readouterr()
     # The link is shown as soon as the job exists, before any wait.
     assert 'harness-jobs/job-1/' in output.out
