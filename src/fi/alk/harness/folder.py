@@ -133,7 +133,21 @@ def document_for(scenario: Scenario) -> dict:
         body.pop("worker_budget_seconds", None)
     if not body.get("restored_from"):
         body.pop("restored_from", None)
+    if body.get("surface_task") is None:
+        body.pop("surface_task", None)
     return body
+
+
+def setup_document(scenario: Scenario) -> str:
+    return scenario.setup_code or (
+        'def setup(world):\n    """This scenario runs on the base world unchanged."""\n'
+    )
+
+
+def ready_document(scenario: Scenario) -> str:
+    return scenario.ready_code or (
+        'def ready(world):\n    """Nothing beyond the base world is presumed."""\n'
+    )
 
 
 def check_file(sub_goal: SubGoal) -> str:
@@ -155,16 +169,8 @@ def write_folder(scenario: Scenario, catalogue: Catalogue, destination: Path) ->
         json.dumps(body, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
-    (root / "setup.py").write_text(
-        scenario.setup_code
-        or 'def setup(world):\n    """This scenario runs on the base world unchanged."""\n',
-        encoding="utf-8",
-    )
-    (root / "ready.py").write_text(
-        scenario.ready_code
-        or 'def ready(world):\n    """Nothing beyond the base world is presumed."""\n',
-        encoding="utf-8",
-    )
+    (root / "setup.py").write_text(setup_document(scenario), encoding="utf-8")
+    (root / "ready.py").write_text(ready_document(scenario), encoding="utf-8")
 
     for name in scenario.sub_goals:
         sub_goal = catalogue.named(name)

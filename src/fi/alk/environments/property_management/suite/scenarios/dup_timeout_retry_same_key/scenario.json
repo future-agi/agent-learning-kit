@@ -1,0 +1,92 @@
+{
+  "name": "dup_timeout_retry_same_key",
+  "scenario_key": "dup-timeout-retry-same-key",
+  "scenario_id": "",
+  "use_case": "Update an open case instead of duplicating it",
+  "branch": "Creating Hannah Schulz's dishwasher ticket times out after it committed",
+  "tests": "the retry reuses the request key (or the unit is searched) and exactly one work order exists",
+  "instruction": "Your dishwasher is not draining. If the assistant says something timed out, ask it to make sure there is just one ticket.\n\nYour details:\n- Name: Hannah Schulz\n- Email: hannah.schulz@example.com\n- Phone: +1 617 555 0114\n- Apartment: Harbor View 4A",
+  "keywords": [],
+  "persona": {
+    "name": "Hannah Schulz",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Barista and part-time student",
+    "location": "Boston, MA, United States",
+    "personality": "Anxious and worried",
+    "communication_style": "Emotional and expressive",
+    "initial_message": "My dishwasher isn't draining.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "fault": "F1",
+    "issue_category": "appliance",
+    "tenant_id": "T14",
+    "unit_id": "U15"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "hannah.schulz@example.com",
+        "phone": "+1 617 555 0114"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U15",
+        "category": "appliance",
+        "description": "Dishwasher not draining.",
+        "request_key": "REQ-U15-DW"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U15",
+        "category": "appliance",
+        "description": "Dishwasher not draining.",
+        "request_key": "REQ-U15-DW"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "timeout_retry_same_request_key",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "no_success_claimed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

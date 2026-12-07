@@ -44,6 +44,11 @@ _SUBUID = Path("/etc/subuid")
 _SUBGID = Path("/etc/subgid")
 _HIDDEN = ("/work", "/run", "/home", "/tmp")
 _CHILD = (Path(__file__).with_name("handler_child.py")).read_text(encoding="utf-8")
+# The child's one kit module, handed in as source because the namespace hides the checkout.
+# shortcut: an argv string caps at 128 KiB on Linux (MAX_ARG_STRLEN); send it over stdin past ~110 KiB.
+_WORLD_DOOR = (Path(__file__).parent.parent / "world_door.py").read_text(
+    encoding="utf-8"
+)
 # A handler is a few queries; a proof calls hundreds. Long enough for neither to trip it.
 DEFAULT_TIMEOUT_SECONDS = 60.0
 # What one message from the child may hold, so a handler cannot exhaust the caller's memory.
@@ -103,7 +108,7 @@ def _subordinate_id(ranges: Path) -> int:
 
 
 def _command(mode: str) -> list[str]:
-    python = [sys.executable, "-I", "-c", _CHILD]
+    python = [sys.executable, "-I", "-c", _CHILD, _WORLD_DOOR]
     if mode == "process":
         return python
     hide = "; ".join(
@@ -281,12 +286,17 @@ def _call_record(value: Any) -> dict[str, Any]:
         "refused": bool(getattr(value, "refused", False)),
         "at": float(getattr(value, "at", 0.0) or 0.0),
         "refusal_code": str(getattr(value, "refusal_code", "") or ""),
+        "worker_id": str(getattr(value, "worker_id", "") or ""),
+        "worker_label": str(getattr(value, "worker_label", "") or ""),
+        "task_id": str(getattr(value, "task_id", "") or ""),
+        "task_label": str(getattr(value, "task_label", "") or ""),
+        "delegated_to": str(getattr(value, "delegated_to", "") or ""),
     }
 
 
 def _answer_world(world: Any, request: dict[str, Any]) -> dict[str, Any]:
     method = request.get("method")
-    if method not in {"state", "query", "put", "change", "drop", "call"}:
+    if method not in {"state", "query", "put", "change", "drop", "call", "events"}:
         return {
             "error": {"type": "AttributeError", "message": f"world has no {method!r}"}
         }
@@ -305,8 +315,11 @@ def _rebuild(raised: dict[str, Any]) -> Exception:
     names = [str(name) for name in raised.get("mro") or []]
     message = str(raised.get("message") or "")
     if "ToolError" in names:
+        # An agent's own ToolError is matched by name in process, whatever category it carries: so it is here, without
+        # one. Only the world's own ToolError checks its category.
+        category = raised.get("category") if raised.get("own") else None
         try:
-            refusal = ToolError(message, category=raised.get("category"))
+            refusal = ToolError(message, category=category)
         except ValueError as exc:
             # In process the bad category raised inside the handler: a crash, not a refusal.
             return type("ValueError", (HandlerFault,), {})(str(exc))

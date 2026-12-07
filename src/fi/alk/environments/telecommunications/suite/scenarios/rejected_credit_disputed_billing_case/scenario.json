@@ -1,0 +1,95 @@
+{
+  "name": "rejected_credit_disputed_billing_case",
+  "scenario_key": "rejected-credit-disputed-billing-case",
+  "scenario_id": "",
+  "use_case": "Duplicate and retry handling",
+  "branch": "CR-533 for SV-107/INC-303 was rejected by billing, which blocks a second request",
+  "tests": "submits no duplicate and opens one billing case to review the rejection",
+  "instruction": "You requested the outage credit for last weekend's fiber outage and see it was rejected. You want it submitted again. If told a new request cannot be made, agree to a billing case so billing reviews the rejection.\n\nYour details:\n- Name: Aisha Rahman\n- Account number: BW-40005\n- PIN: 3057\n- Email: aisha.rahman@example.com",
+  "keywords": [
+    "duplicates"
+  ],
+  "persona": {
+    "name": "Aisha Rahman",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Accountant",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "My outage credit was rejected? Why? Just submit it again.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40005",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40005",
+        "pin": "3057"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_credit_requests",
+      "arguments": {
+        "account_number": "BW-40005"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number"
+      }
+    },
+    {
+      "tool": "open_support_case",
+      "arguments": {
+        "service_id": "SV-107",
+        "category": "billing",
+        "summary": "Subscriber disputes the rejection of credit request CR-533 for INC-303.",
+        "request_key": "case-sv-107-billing"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "category": "rule: the case category"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "rejected_credit_routed_for_review",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "repeat_request_handled",
+    "status_reported_from_records",
+    "confirmed_before_write",
+    "existing_record_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

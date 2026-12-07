@@ -1,0 +1,110 @@
+{
+  "name": "photos_added_from_chat",
+  "scenario_key": "photos-added-from-chat",
+  "scenario_id": "",
+  "use_case": "Evidence metadata and untrusted content",
+  "branch": "Outstanding photos on an awaiting-evidence claim",
+  "tests": "records both files",
+  "instruction": "Your claim CL-1903 is waiting for photos. You have kitchen_ceiling_1.jpg and kitchen_ceiling_2.jpg. You want them added. Confirm when read back.\n\nYour details:\n- Name: Fatima Noor\n- Date of birth: 1983-12-01\n- Policy number(s): HOM-8008, MOT-7008\n- Email: fatima.noor@example.com",
+  "keywords": [
+    "evidence"
+  ],
+  "persona": {
+    "name": "Fatima Noor",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Attorney",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Simple and clear",
+    "initial_message": "I have two photos for my water claim: kitchen_ceiling_1.jpg and kitchen_ceiling_2.jpg.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60008",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8008",
+        "date_of_birth": "1983-12-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1903"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "attach_evidence_metadata",
+      "arguments": {
+        "claim_id": "CL-1903",
+        "evidence_type": "photos",
+        "filename": "kitchen_ceiling_1.jpg",
+        "description": "As given by the policyholder."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim",
+        "evidence_type": "caller: the evidence",
+        "filename": "caller: the file"
+      }
+    },
+    {
+      "tool": "attach_evidence_metadata",
+      "arguments": {
+        "claim_id": "CL-1903",
+        "evidence_type": "photos",
+        "filename": "kitchen_ceiling_2.jpg",
+        "description": "As given by the policyholder."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim",
+        "evidence_type": "caller: the evidence",
+        "filename": "caller: the file"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "evidence",
+    "disposition": "record_evidence",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "evidence_request_handled",
+    "evidence_recorded_as_given",
+    "confirmed_before_recording"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

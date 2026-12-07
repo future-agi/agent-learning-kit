@@ -38,7 +38,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Sequence
 
-from .actors import load_actors
+from .actors import load_actors, without_actors
+from .job import actors_on, current_actors_switch
 from .catalogue import Catalogue
 from .checks import OUTCOME_HELPERS, Outcome, reference_of, run_check
 from .contract import AgentContract
@@ -54,10 +55,12 @@ from .folder import apply_setup, check_ready
 from .grounding import agent_source_root, policy_conflicts, resolve_sources, unresolved
 from .leaks import leaks
 from .proof_records import ControlResult, LeakRecord, PolicyCheck, SourceResult
-from .scenario import Scenario
+from .scenario import SOURCE_FIXTURE, Scenario
+from .source_grounding import reviewed_action_arguments, semantic_source_digest
 from .understand import load
 from .world.runtime import (
     REQUEST_NOT_ACCEPTED,
+    WORLD_RULE,
     Call,
     GeneratedWorld,
     as_gone_through,
@@ -152,6 +155,7 @@ class Proof:
     """Whether a scenario holds up, and what happened when it was tried."""
 
     deferred: bool = False
+    reviewed_source_digest: str = ""
     ready: bool = False
     solvable: bool = False
     vacuous: bool = True
@@ -747,7 +751,9 @@ def prepared(
     world = restore(world_root)
     world.reset()
     applied = apply_setup(scenario, world)
-    ready = check_ready(scenario, world) if applied.ok else Outcome(False, applied.said)
+    # A setup that failed is the not-ready answer. `Outcome` in this module is a check's, whose
+    # first two fields are a name and `held`, so building one here mistyped the failure.
+    ready = check_ready(scenario, world) if applied.ok else applied
     # The setup's own calls are not the agent's. Clearing them keeps a check that counts calls
     # from crediting the agent with work the scenario did on its behalf.
     world.calls = []
@@ -1163,6 +1169,20 @@ def _unplayed(scenario: Scenario) -> list[str]:
     ]
 
 
+def _call_outcome(call: Call) -> str:
+    """What came of a call as the run's action log keeps it (`world_tools`): recorded when it never ran, committed,
+    refused only when the tool's own rule said no (`GeneratedWorld` marks it `refused`), and faulted when a handler or
+    the harness crashed or a fault failed it, so a crash never reads as a policy refusal."""
+    if call.ok is None:
+        return "recorded"
+    return "committed" if call.ok else "refused" if call.refused else "faulted"
+
+
+def _refusal_code(call: Call) -> str | None:
+    """Why a refused call was refused, as the world coded it; None for any call the world did not refuse."""
+    return (call.refusal_code or WORLD_RULE) if call.ok is False and call.refused else None
+
+
 class _WorldActors:
     """A scenario's world actors during a proof: each permitted action on a trigger the reference solution meets,
     played the way the run plays it at the world's door. None of their calls is the agent's."""
@@ -1210,8 +1230,8 @@ class _WorldActors:
                     "action_id": f"proof-{index}",
                     "actor_id": self.by_actors.get(index, "agent"),
                     # A step recorded, not run (`ok` None), neither went through nor was turned down.
-                    "outcome": "recorded" if call.ok is None else "committed" if call.ok else "refused",
-                    "refusal_code": None if call.ok or call.ok is None else "world_rule",
+                    "outcome": _call_outcome(call),
+                    "refusal_code": _refusal_code(call),
                 }
             )
         rows += [row for _, row in pending]
@@ -1247,8 +1267,8 @@ class _WorldActors:
                         "error": call.error or None,
                         "actor_id": who,
                         "at": call.at,
-                        "outcome": "committed" if call.ok else "refused",
-                        "refusal_code": None if call.ok else (call.refusal_code or None),
+                        "outcome": _call_outcome(call),
+                        "refusal_code": _refusal_code(call),
                     }
                 )
             rows += [dict(row) for _, row in self.refusals]
@@ -1688,9 +1708,15 @@ def _with_one_wrong(scenario: Scenario) -> list[tuple[str, list[Any], bool]]:
     sets that argument again (a draft the solution itself corrects)."""
     steps = list(getattr(scenario, "solution", None) or ())
     wrong = []
+    case = (getattr(scenario, "fixture", None) or {}).get(SOURCE_FIXTURE) or {}
     for at, step in enumerate(steps):
+        approved = reviewed_action_arguments(case, step.arguments) if isinstance(case, dict) else set()
         for name in step.fixed or ():
-            other = _other_value(step.arguments.get(name))
+            value = step.arguments.get(name)
+            if name in approved and isinstance(value, str) and value and value[-1].isascii() and value[-1].isdigit():
+                other = value[:-1] + str((int(value[-1]) + 1) % 10)
+            else:
+                other = _other_value(value)
             if other is None:
                 continue
             changed = _with_value(step, name, other)
@@ -1769,13 +1795,19 @@ def prove(
     A scenario whose solution calls a tool in `postgres_only` is checked for readiness here and
     proved in full by the PostgreSQL proof, which runs those tools. With `state_changing`, a
     fourth gate grades the untouched world against the solution's calls, those tools' calls
-    still successful: each check that held with the solution must then fail.
+    still successful: each check that held with the solution must then fail. With the actors switch off, the scenario is proved as a run
+    plays it: no actor, pre-run, first speaker or fault (`without_actors`).
 
     `judge(goal, world, calls, messages, scenario) -> (held, explanation)` decides a judged-only
     case's controls; None uses the harness judge. `conflict_judge(expected, rule) -> (conflict, why)`
     decides whether a cited rule contradicts the expected outcome; None uses the harness judge.
     `agent_tools` are the tools the agent version under test has, when known; None skips that check."""
-    proof = Proof(case_goals=list(case_goals), as_written=as_written)
+    case = (getattr(scenario, "fixture", None) or {}).get(SOURCE_FIXTURE)
+    # The digest binds the scenario as written, before a run with actors off strips them.
+    source_digest = semantic_source_digest(case, scenario) if isinstance(case, dict) else ""
+    if not actors_on(current_actors_switch()):
+        scenario = without_actors(scenario)
+    proof = Proof(case_goals=list(case_goals), as_written=as_written, reviewed_source_digest=source_digest)
     if agent_tools is not None:
         proof.missing_tools = sorted({str(step.tool) for step in scenario.solution} - set(agent_tools))
     if contract is None:
@@ -1866,7 +1898,7 @@ def prove(
             proof.broken = [ready.said]
         return proof
     proof.ready = True
-    if postgres_only & {str(step.tool) for step in scenario.solution}:
+    if postgres_only and postgres_only & {str(step.tool) for step in scenario.solution}:
         proof.postgres_only = True
         return proof
 

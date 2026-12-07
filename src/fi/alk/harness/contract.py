@@ -23,7 +23,15 @@ import typing
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from pydantic.json_schema import SkipJsonSchema
 
 from fi.simulate.agent.wrappers.http_events import (
@@ -38,9 +46,10 @@ from .observations import HttpObservation
 # How a person reaches an agent. This decides how it is later run — voice goes out as a live
 # call, everything else runs locally — so it is defined once and referenced, never retyped.
 MODALITIES = ("voice", "chat", "browser")
-# What an agent needs from the environment it runs in, beside how it is reached. One word today: a
-# browser agent is reached by chat and needs a browser. A list, so a later need adds a word.
-ENVIRONMENT_NEEDS = ("browser",)
+# What an agent needs from the environment it runs in, beside how it is reached:
+# a browser agent needs a browser, and a computer-use agent needs a full Linux desktop (which
+# also provides a browser). Both are reached as chat agents.
+ENVIRONMENT_NEEDS = ("browser", "desktop")
 
 
 class HowItRuns(NamedTuple):
@@ -97,8 +106,43 @@ def _runtime_template_names(value: Any) -> set[str]:
             else set()
         )
     if isinstance(value, str):
-        return set(re.findall(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}", value))
+        return set(re.findall(_RUNTIME_PLACEHOLDER, value))
     return set()
+
+
+# The renderer substitutes ``{{identifier}}`` only. Parsing keeps that rule, so a sealed contract
+# loads as it always did; authoring and save also refuse every other ``{{...}}`` (see
+# ``_unfillable_placeholders``).
+_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
+_RUNTIME_PLACEHOLDER = r"\{\{(" + _IDENTIFIER + r")\}\}"
+_ANY_PLACEHOLDER = r"\{\{([^{}]+)\}\}"
+
+
+def _unfillable_placeholders(interface: RuntimeInterface) -> set[str]:
+    """``{{...}}`` tokens the renderer can never fill, such as ``{{alk.user_message}}`` or
+    ``{{ thread_id }}``: parsing ignores them, so they would reach the agent literally."""
+    templates = [interface.path, interface.headers_template, interface.request_template]
+    for setup in interface.setup_requests:
+        templates += [setup.path, setup.headers_template, setup.body_template]
+    found = set(re.findall(_ANY_PLACEHOLDER, json.dumps(templates, default=str)))
+    return {token for token in found if not re.fullmatch(_IDENTIFIER, token)}
+
+
+def unfillable_placeholder_problem(runtime: Runtime | None) -> str | None:
+    """The problem to send back when a runtime's HTTP interface has a ``{{...}}`` the renderer
+    can never fill; authoring, save and repair refuse it."""
+    interface = runtime.interface if runtime else None
+    if interface is None or interface.kind != "http":
+        return None
+    unfillable = _unfillable_placeholders(interface)
+    if not unfillable:
+        return None
+    return (
+        "runtime_http_request_unknown_placeholders: "
+        + ", ".join(sorted(unfillable))
+        + ": the renderer fills only {{identifier}} inputs; use one it provides, such as "
+        "{{new_message_content}} or {{thread_id}}."
+    )
 
 
 # Voice only, and only two: either the agent placed the call or it answered one.
@@ -363,10 +407,16 @@ class RuleSource(BaseModel):
 
 
 class ModelSource(BaseModel):
-    """The model the agent talks to the person with, and the line its name is written on."""
+    """The model the agent talks to the person with, and the line its name is written on.
+
+    When the code reads the model from an environment variable, ``setting`` is that variable's
+    name in capitals and the statement the cited line starts reads it; ``name`` is then only the
+    default written for it there (empty when there is none), not the model the customer's run
+    uses."""
 
     provider: str = ""
     name: str = ""
+    setting: str = ""
     path: str = ""
     line: int = 0
 
@@ -375,6 +425,15 @@ class ModelSource(BaseModel):
     def _bare_name(cls, value: Any) -> Any:
         # A bare string is the name alone; the save then asks for path and line.
         return {"name": value} if isinstance(value, str) else value
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_setting(self, handler: Any) -> dict[str, Any]:
+        # A model read with no setting writes the same bytes as before the field existed, so its
+        # setup fingerprint is unchanged.
+        data = handler(self)
+        if not data.get("setting"):
+            data.pop("setting", None)
+        return data
 
 
 class DataStore(BaseModel):
@@ -959,9 +1018,13 @@ class Runtime(BaseModel):
     # an otherwise unambiguous Node repository fail the generated-runtime admission path.
     language: str = Field(
         default="",
-        description="Source language. Native process supports Python or Bun with a "
-        "source-declared exact packageManager version and one root bun.lock or bun.lockb. "
-        "Bun requires a matching image toolchain and HTTP command.",
+        description="Source language. Native process supports Python, Bun or Node. Bun needs "
+        "a source-declared exact packageManager bun@x.y.z with one root bun.lock or bun.lockb "
+        "and that exact Bun version in the image. Node supports one npm package: runtime.workdir "
+        "holds package.json with an exact packageManager npm@x.y.z and package-lock.json; npm or "
+        "pnpm workspaces, pnpm and yarn are refused. Node installs without lifecycle scripts and "
+        "runs on the image's Node 22 whatever version the source asks for. Both need an HTTP "
+        "command whose first argument is bun or node.",
     )
     version: str = ""
     install: str = Field(
@@ -999,7 +1062,14 @@ class Runtime(BaseModel):
     )
     service: str = ""
     additional_services: list[str] = Field(default_factory=list, max_length=32)
-    required_environment: dict[str, list[str]] = Field(default_factory=dict)
+    required_environment: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Required environment names keyed by process name, never by environment name: "
+            '{"agent": ["OPENAI_API_KEY", "LIVEKIT_URL"]}. The native control process is agent; '
+            "under Compose a process is its service name. No values."
+        ),
+    )
     secret_files: dict[str, list[RuntimeSecretFile]] = Field(default_factory=dict)
     config_files: dict[str, RuntimeConfigFile] = Field(default_factory=dict)
     directories: list[str] = Field(default_factory=list)
@@ -1289,18 +1359,53 @@ def _reached(one: Dependency) -> str:
     return "; ".join(said)
 
 
+def field_value(payload: Any, field: str) -> Any:
+    """A field's value in a payload under its own name or the first alias that has one, as
+    AgentContract reads it, or None."""
+    if not isinstance(payload, dict):
+        return None
+    for key in (field, *_ALIASES.get(field, ())):
+        value = payload.get(key)
+        if value:
+            return value
+    return None
+
+
 def prompt_quote(payload: Any) -> str:
     """The quote of the prompt as AgentContract reads it from a payload: under its own name or
     the first alias that has one, a list joined by lines. The save holds it before validating."""
-    if not isinstance(payload, dict):
+    value = field_value(payload, "system_prompt_excerpt")
+    if not value:
         return ""
-    for key in ("system_prompt_excerpt", *_ALIASES["system_prompt_excerpt"]):
-        value = payload.get(key)
-        if value:
-            if isinstance(value, list):
-                return "\n".join(str(item) for item in value)
-            return value if isinstance(value, str) else str(value)
-    return ""
+    if isinstance(value, list):
+        return "\n".join(str(item) for item in value)
+    return value if isinstance(value, str) else str(value)
+
+
+def has_text(value: Any) -> bool:
+    """Whether a value holds any text that is not blank: a blank string, or a list of them,
+    holds none."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple)):
+        return any(has_text(item) for item in value)
+    return bool(value)
+
+
+_FLAG = TypeAdapter(bool)
+
+
+def conversational_flag(payload: Any) -> bool:
+    """Whether a payload's agent is conversational, as AgentContract reads the flag: absent or
+    null is its default, true, and "false", "no", "0" or "off" read as false. A value it can't
+    read as either is taken as true here; the save refuses it."""
+    value = payload.get("conversational") if isinstance(payload, dict) else None
+    if value is None:
+        return True
+    try:
+        return _FLAG.validate_python(value)
+    except ValidationError:
+        return True
 
 
 class AgentContract(BaseModel):
@@ -2116,6 +2221,9 @@ def validate_contract(contract: AgentContract) -> list[str]:
     if "browser" in contract.environment_needs and contract.modality != "chat":
         # A browser agent is reached as a chat agent is.
         problems.append(f"environment_needs:browser-needs-chat:{contract.modality}")
+    if "desktop" in contract.environment_needs and contract.modality != "chat":
+        # A computer-use (desktop) agent is reached as a chat agent is.
+        problems.append(f"environment_needs:desktop-needs-chat:{contract.modality}")
     for dependency in contract.dependencies:
         if dependency.reached.dsn_env in {"LIVEKIT_URL", "LIVEKIT_INFERENCE_URL"}:
             problems.append(
@@ -2238,6 +2346,8 @@ def validate_contract(contract: AgentContract) -> list[str]:
             f"duplicate-worker-address-env:{','.join(shared_address)}: two separate workers cannot read one address "
             "variable, or the world cannot tell them apart; record them as shared or give each its own variable."
         )
+    if placeholder_problem := unfillable_placeholder_problem(contract.runtime):
+        problems.append(placeholder_problem)
     worker_ids = [worker.id for worker in contract.workers if worker.id.strip()]
     repeated = sorted({one for one in worker_ids if worker_ids.count(one) > 1})
     if repeated:

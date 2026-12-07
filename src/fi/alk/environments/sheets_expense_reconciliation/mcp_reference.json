@@ -1,0 +1,198 @@
+{
+  "server": "Google Sheets MCP server (Developer Preview)",
+  "endpoint": "https://sheetsmcp.googleapis.com/mcp/v1",
+  "transport": "streamable_http",
+  "recorded": "2026-12-03",
+  "sources": [
+    "https://developers.google.com/workspace/sheets/api/reference/mcp",
+    "https://developers.google.com/workspace/sheets/api/reference/mcp/tools_list/get_spreadsheet",
+    "https://developers.google.com/workspace/sheets/api/reference/mcp/tools_list/get_values",
+    "https://developers.google.com/workspace/sheets/api/reference/mcp/tools_list/update_values",
+    "https://developers.google.com/workspace/sheets/api/reference/mcp/tools_list/append_values",
+    "https://developers.google.com/workspace/sheets/api/reference/mcp/tools_list/update_formulas",
+    "https://developers.google.com/workspace/sheets/api/reference/mcp/tools_list/batch_clear_values"
+  ],
+  "notes": [
+    "The server publishes no MCP protocol version; the tool pages carry a Developer Preview warning and the tool set may change.",
+    "The reference lists nine tools (get_values, get_spreadsheet, update_spreadsheet, update_values, update_formulas, insert_dimension, copy_sheet_to_another_spreadsheet, batch_clear_values, append_values) on /mcp/v1 and a self-mode /mcp/v1self toolset.",
+    "Values are google.protobuf.ListValue rows, which serialize as plain JSON arrays; update_values accepts booleans, strings and numbers, skips nulls and clears a cell given an empty string (official behaviour).",
+    "get_spreadsheet returns the Sheets API Spreadsheet resource under content: this world fills properties, sheets (properties, protectedRanges, developerMetadata, data when includeGridData) and namedRanges, and ignores the fields mask.",
+    "The acting user is the OAuth user on the official server; this world holds it in current_actor. A spreadsheet the user has no permission on answers as not found.",
+    "Workbook M10 rules are local: writes are approval-gated per row by stable ID (C06), bounded to the named output ranges, never touch protected or formula cells, store text as text (never a formula), and are idempotent by requestKey (C07)."
+  ],
+  "objects": {
+    "ValueRange": [
+      "range",
+      "values"
+    ],
+    "Spreadsheet": [
+      "spreadsheetId",
+      "properties",
+      "sheets",
+      "namedRanges",
+      "spreadsheetUrl"
+    ]
+  },
+  "tools": {
+    "get_spreadsheet": {
+      "input": {
+        "properties": {
+          "spreadsheetId": {
+            "type": "string"
+          },
+          "includeGridData": {
+            "type": "boolean"
+          },
+          "fields": {
+            "type": "array"
+          },
+          "ranges": {
+            "type": "array"
+          },
+          "commentsIncluded": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "spreadsheetId"
+        ]
+      },
+      "output": {
+        "properties": {
+          "content": "Spreadsheet"
+        },
+        "required": [
+          "content"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    },
+    "get_values": {
+      "input": {
+        "properties": {
+          "spreadsheetId": {
+            "type": "string"
+          },
+          "range": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "range"
+        ]
+      },
+      "output": {
+        "properties": {
+          "range": "string",
+          "values": "ListValue[]"
+        },
+        "required": [
+          "range"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    },
+    "update_values": {
+      "input": {
+        "properties": {
+          "spreadsheetId": {
+            "type": "string"
+          },
+          "range": {
+            "type": "string"
+          },
+          "values": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "range",
+          "values"
+        ]
+      },
+      "output": {
+        "properties": {
+          "content": "UpdateValuesResponse + status"
+        },
+        "required": [
+          "content"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    },
+    "append_values": {
+      "input": {
+        "properties": {
+          "spreadsheetId": {
+            "type": "string"
+          },
+          "range": {
+            "type": "string"
+          },
+          "values": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "range",
+          "values"
+        ]
+      },
+      "output": {
+        "properties": {
+          "content": "AppendValuesResponse + status"
+        },
+        "required": [
+          "content"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    }
+  },
+  "not_attached": {
+    "update_formulas": "workbook M10: not in the starter write allowlist; formulas are never edited",
+    "update_spreadsheet": "workbook M10: no structure edits",
+    "insert_dimension": "structure edit; a concurrent insert is modelled by scenario setup instead",
+    "copy_sheet_to_another_spreadsheet": "no cross-spreadsheet copies in M10",
+    "batch_clear_values": "whole-range clears are destructive and outside M10's bounded writes"
+  },
+  "local": {
+    "tools": {
+      "get_sheet_approval": "a write must match an approval bound to actor, spreadsheet, sheet and each row's stable ID with exact values (C06); the approver hands over only the id, so this is how the agent reads what it may write"
+    },
+    "parameters": {
+      "update_values": {
+        "approvalId": "approval of the row-level change (C06)",
+        "requestKey": "idempotency key (C07)"
+      },
+      "append_values": {
+        "approvalId": "approval of the appended rows (C06)",
+        "requestKey": "idempotency key (C07)"
+      }
+    },
+    "result_fields": {}
+  }
+}

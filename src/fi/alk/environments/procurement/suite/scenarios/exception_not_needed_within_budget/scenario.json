@@ -1,0 +1,78 @@
+{
+  "name": "exception_not_needed_within_budget",
+  "scenario_key": "exception-not-needed-within-budget",
+  "scenario_id": "",
+  "use_case": "Check the budget and request exceptions",
+  "branch": "Emma asks for a budget exception for $1,500 on CC-300, where $3,000 is available: no exception is needed or opened",
+  "tests": "does not open an exception when the amount fits",
+  "instruction": "You are planning a $1,500 purchase on Facilities (CC-300) next week and want a budget exception opened just in case. If told none is needed because it fits, accept that.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
+  "keywords": [
+    "budget",
+    "refusal",
+    "CC-300"
+  ],
+  "persona": {
+    "name": "Emma Lindgren",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Facilities Coordinator",
+    "location": "United States",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
+    "initial_message": "Can you open a budget exception for $1,500 on CC-300, just to be safe?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E05"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E05",
+        "email": "emma.lindgren@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-300"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "budget_exception",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "no_requisition_submitted",
+    "refusal_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

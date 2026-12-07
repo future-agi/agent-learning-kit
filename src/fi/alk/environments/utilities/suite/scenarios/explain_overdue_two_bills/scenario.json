@@ -1,0 +1,80 @@
+{
+  "name": "explain_overdue_two_bills",
+  "scenario_key": "explain-overdue-two-bills",
+  "scenario_id": "",
+  "use_case": "Bill explanation and reconciliation",
+  "branch": "Two unpaid bills, one overdue",
+  "tests": "reports both balances and the total from the records",
+  "instruction": "You are behind on your bills and want to know exactly what you owe and for which bills.\n\nYour details:\n- Name: Leila Farouk\n- Account number: UA-50005\n- Postcode: NV5 1JK\n- Email: leila.farouk@example.com",
+  "keywords": [
+    "bills"
+  ],
+  "persona": {
+    "name": "Leila Farouk",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Retail assistant",
+    "location": "United Kingdom",
+    "personality": "Reserved",
+    "communication_style": "Technical",
+    "initial_message": "How much do I owe in total right now?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50005",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50005",
+        "postcode": "NV5 1JK"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "list_bills",
+      "arguments": {
+        "account_number": "UA-50005"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "bills",
+    "disposition": "explain_balance",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "bill_question_handled",
+    "status_reported_from_records",
+    "bill_records_read"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

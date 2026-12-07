@@ -739,16 +739,17 @@ these the first time.
 Only when `add_actor` is offered. An actor is someone on the person's side who is not the
 person, whom the agent has to cope with: someone with them who speaks up, or takes over from them for a
 while. Never anyone on the agent's side: the agent, its staff and its systems are what is being
-tested, so the run never plays them. Read the contract and add one for each channel `add_actor` offers
-that this agent's users could have around them, and one for each decision the agent's own material says someone else
-owns (an approval, a refusal, a grant of access): the cast is what lets the suite test more than one kind of other
-person.
+tested, so the run never plays them. Add one only where the agent's own contract or
+material shows someone else is part of its users' situation (someone with them who speaks up or takes over) or owns a
+decision the agent depends on (an approval, a refusal, a grant of access). A channel `add_actor` offers is not a
+reason to add anyone: an agent whose material names no one else gets no cast, and that is a complete environment.
 
 The list says who each one is: an ordinary, invented name that is never the person's and never a known public
-figure, a `role` (their relationship to the
-person in a few words; never someone there to help with the person's request), and a
-`persona` in the person's fields, true to who they are in this world, from which their
-voice is chosen. What they do is written by each scenario that includes them, so the list carries no
+figure (Priya Sharma, not "Sales manager"), a `role` that is their part as a short singular title ("Sales
+manager", "Teammate"; never someone there to help with the person's request), and a `persona` in the person's
+fields, true to who they are in this world, from which their voice is chosen. Every actor has a role, and two
+people in the same part get exactly the same role text, so the person reads the cast by role. What each one
+brings that the agent has to handle goes in `goal`, not in the role. What they do is written by each scenario that includes them, so the list carries no
 script. Never add one for a situation the agent's users would not be in.
 
 Someone who acts through the world (a manager who approves, a lead who can reject, someone who grants access) gets
@@ -821,3 +822,16 @@ each scenario for, and the sub-goals with how many are settled by code.
 
 Then say plainly anything you were unsure about, especially where the contract was thin and you
 had to decide.
+
+## Browser and Desktop (Computer-Use) Worlds
+
+When the contract carries `environment_needs: ["browser"]` or `["desktop"]`, the harness runs a
+managed Chromium instance over a private debugging pipe behind an authenticated CDP proxy
+(`ALK_BROWSER_CDP_URL`) and, for desktop agents, a per-world Xvfb + Openbox screen (`DISPLAY`,
+`ALK_DESKTOP_URL`, `ALK_DESKTOP_WORKSPACE`) with a headed Chromium inside it.
+
+- **Local world mode:** stand up the agent's local web app/DB (or seed desktop workspace files in
+  `ALK_DESKTOP_WORKSPACE`) and map any expected domain via `metadata.browser_host_overrides`.
+- **Allowlisted staging/live mode:** verify `metadata.browser_allowed_sites` matches the target
+  hosts; enable `metadata.browser_read_only_writes` if mutations on staging must be blocked.
+- All browser/desktop actions and blocked egress calls are logged through `WorldDoor`.

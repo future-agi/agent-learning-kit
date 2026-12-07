@@ -10,8 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -22,6 +24,7 @@ from pydantic import model_validator
 
 from ..providers.agent import _redact_text
 from .request_binding import SECRET_HEADER
+from .provider_tools import VAPI_BUILTIN_NAMES as _VAPI_BUILTIN_NAMES
 from .provider_lifecycle import (
     ProviderCleanupReceipt,
     ProviderContext,
@@ -34,6 +37,14 @@ from .provider_lifecycle import (
 
 class ProviderImportError(RuntimeError):
     """The provider definition could not be copied without guessing."""
+
+
+class ProviderCleanupIncomplete(ProviderImportError):
+    """Cleanup tried every owned resource, and ``remaining`` are the ones still not deleted."""
+
+    def __init__(self, message: str, remaining: list[ProviderResource]) -> None:
+        super().__init__(message)
+        self.remaining = remaining
 
 
 class ProviderImportSpec(BaseModel):
@@ -88,6 +99,7 @@ JsonRequest = Callable[[str, str, str, Mapping[str, Any] | None], dict[str, Any]
 
 
 # Compared with the key's separators and case removed, so `x-api-key` is `apikey`.
+# Also feeds the frozen pre-change link rule via _secret_key (changes affect older sealed bindings).
 _SECRET_MARKERS = (
     "secret",
     "token",
@@ -103,8 +115,10 @@ _SECRET_MARKERS = (
     "cookie",
 )
 # Too short to look for anywhere in a key, so only where a word ends: `auth` is not `author`.
+# Also feeds the frozen pre-change link rule via _secret_key (changes affect older sealed bindings).
 _SECRET_ENDINGS = ("auth", "pass", "pwd")
 # Query parameters a signed or keyed address carries, and the longest value of another that is kept.
+# Frozen: changing these breaks every binding sealed before all inline links were cleaned.
 _SIGNED_ENDINGS = ("sig", "signature", "key", "code", "jwt", "session", "sid")
 _LONGEST_PLAIN_QUERY_VALUE = 15
 # Maps whose names say nothing about whether a value is a credential (`X-Client-Auth`,
@@ -130,7 +144,9 @@ def _secret_key(key: str) -> bool:
     )
 
 
-def _safe_profile_value(value: Any, key: str = "") -> Any:
+def _safe_profile_value(
+    value: Any, key: str = "", *, _clean_all_urls: bool = True
+) -> Any:
     """Return provider configuration that is safe to give the authoring model.
 
     Imported assistant definitions are part of the source of truth for contract and scenario
@@ -146,27 +162,40 @@ def _safe_profile_value(value: Any, key: str = "") -> Any:
         return "[redacted]"
     if isinstance(value, Mapping):
         return {
-            str(item_key): _safe_schemas(item)
+            str(item_key): _safe_schemas(item, _clean_all_urls=_clean_all_urls)
             if item_key in _SCHEMA_MAPS and isinstance(item, Mapping)
-            else _safe_profile_value(item, str(item_key))
+            else _safe_profile_value(
+                item, str(item_key), _clean_all_urls=_clean_all_urls
+            )
             for item_key, item in value.items()
         }
     if isinstance(value, list):
-        return [_safe_profile_value(item, key) for item in value]
-    if isinstance(value, str) and (_rewritten_as_url(value) or _holds_credential_url(value)):
+        return [
+            _safe_profile_value(item, key, _clean_all_urls=_clean_all_urls)
+            for item in value
+        ]
+    if isinstance(value, str) and (
+        "://" in value
+        if _clean_all_urls
+        else (_rewritten_as_url(value) or _holds_credential_url(value))
+    ):
         return _redact_text(value, [])
     return value
 
 
-def _safe_schemas(schemas: Mapping[str, Any]) -> dict[str, Any]:
+def _safe_schemas(
+    schemas: Mapping[str, Any], *, _clean_all_urls: bool = True
+) -> dict[str, Any]:
     """Schemas by the argument each one describes: such a name is never the key of a stored value,
     so its schema is kept whatever the name, without any value it fixes for a secret."""
     safe: dict[str, Any] = {}
     for name, schema in schemas.items():
         if not isinstance(schema, Mapping) or not _SCHEMA_KEYWORDS & schema.keys():
-            safe[str(name)] = _safe_profile_value(schema, str(name))
+            safe[str(name)] = _safe_profile_value(
+                schema, str(name), _clean_all_urls=_clean_all_urls
+            )
             continue
-        safe[str(name)] = _safe_profile_value(schema)
+        safe[str(name)] = _safe_profile_value(schema, _clean_all_urls=_clean_all_urls)
         if _secret_key(str(name)):
             safe[str(name)].update(
                 dict.fromkeys(_SCHEMA_VALUES & schema.keys(), "[redacted]")
@@ -174,10 +203,9 @@ def _safe_schemas(schemas: Mapping[str, Any]) -> dict[str, Any]:
     return safe
 
 
+# Frozen: changing this rule breaks every binding sealed before all inline links were cleaned.
 def _holds_credential_url(value: str) -> bool:
-    """Whether an address inside longer text may carry a credential: userinfo, or a query or
-    fragment that names one or holds a value long enough to be one. Any other is left as written,
-    so the prompt it stands in stays whole."""
+    """Pre-change inline-link check, kept only so drift checks accept older sealed bindings."""
     for token in value.split():
         _scheme, separator, rest = token.partition("://")
         if not separator:
@@ -193,12 +221,15 @@ def _holds_credential_url(value: str) -> bool:
     return False
 
 
+# Frozen: changing this rule breaks every binding sealed before all inline links were cleaned.
 def _rewritten_as_url(value: str) -> bool:
-    """Whether the profile's sanitizer reads this text as an address: its query and fragment
-    are dropped, so a prompt that begins with one may come back cut."""
+    """Pre-change standalone-link check, kept only so drift checks accept older sealed bindings."""
     if "://" not in value:
         return False
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return False
     return bool(parsed.scheme and parsed.netloc)
 
 
@@ -206,48 +237,73 @@ def _rewritten_as_url(value: str) -> bool:
 _LARGEST_WHOLE_PROMPT = 1024 * 1024
 
 
-def whole_prompt(profile: Mapping[str, Any]) -> str | None:
-    """The agent's whole instructions from a provider profile, or None where code can't take
-    every text of them, or where taking them would cut them.
+# What a fetch found when it compared the prompt's texts before and after the profile's
+# sanitizer: "unchanged", or "changed", where what is left may be cut. A fetched profile with
+# no such record, such as one cached before fetches made it, is not taken as whole.
+PROMPT_CHECK = "prompt_check"
+_FETCHED = frozenset({"retell", "vapi"})
 
-    Phone and LiveKit carry the prompt the user gave. Retell's one general prompt is whole when
-    there are no states; with states or a conversation flow it is only a part. Vapi's are the
-    system messages of the assistant's model, in order.
+
+def without_prompt_check(profile: Mapping[str, Any]) -> dict[str, Any]:
+    """The profile as the assistant is, without this kit's record of its prompt check: what a
+    reading is shown, and what a binding's digest is taken over."""
+    return {key: value for key, value in profile.items() if key != PROMPT_CHECK}
+
+
+def _prompt_texts(profile: Mapping[str, Any]) -> list[Any] | None:
+    """The texts that together are the agent's prompt in a provider profile, or None where they
+    are not one prompt.
+
+    Phone and LiveKit carry the prompt the user gave. Retell's one general prompt is the whole
+    when there are no states; with states or a conversation flow it is only a part. Vapi's are
+    the system messages of the assistant's model, in order.
     """
     provider = str(profile.get("provider") or "")
-    texts: list[Any]
     if provider in {"phone", "livekit"}:
-        texts = [profile.get("system_prompt")]
-    elif provider == "retell":
+        return [profile.get("system_prompt")]
+    if provider == "retell":
         if profile.get("response_engine_type") != "retell-llm" or profile.get("states"):
             return None
-        texts = [profile.get("general_prompt")]
-    elif provider == "vapi":
+        return [profile.get("general_prompt")]
+    if provider == "vapi":
         model = profile.get("model")
         messages = model.get("messages") if isinstance(model, Mapping) else None
         if not isinstance(messages, list):
             return None
-        texts = [
+        return [
             message.get("content")
             for message in messages
             if isinstance(message, Mapping) and message.get("role") == "system"
         ]
-    else:
-        return None
-    if not texts or not all(isinstance(text, str) and text.strip() for text in texts):
-        return None
-    if provider in {"retell", "vapi"} and any(
-        _rewritten_as_url(text) for text in texts
-    ):
-        # Fetched profiles were sanitized, and one rewritten as an address may have been cut.
-        return None
-    whole = "\n\n".join(texts)
-    if len(whole.encode("utf-8")) > _LARGEST_WHOLE_PROMPT:
-        return None
-    return whole
+    return None
 
 
-def inspect_provider_target(
+def whole_prompt(profile: Mapping[str, Any]) -> str | None:
+    """The agent's whole instructions from a provider profile, or None where code can't take
+    every text of them, or where taking them would cut them."""
+    texts = _prompt_texts(profile)
+    if not texts or not all(isinstance(text, str) for text in texts):
+        return None
+    if profile.get("provider") in _FETCHED and profile.get(PROMPT_CHECK) != "unchanged":
+        return None
+    # Measured before anything is built from the texts: a character is at least one byte, so
+    # texts with more characters than the limit are over it in bytes too.
+    joins = len("\n\n") * (len(texts) - 1)
+    if sum(len(text) for text in texts) + joins > _LARGEST_WHOLE_PROMPT:
+        return None
+    if not all(text.strip() for text in texts):
+        return None
+    try:
+        encoded = sum(len(text.encode("utf-8")) for text in texts)
+    except UnicodeEncodeError:
+        # A lone surrogate, which JSON can carry and UTF-8 can't: no whole text to send.
+        return None
+    if encoded + joins > _LARGEST_WHOLE_PROMPT:
+        return None
+    return "\n\n".join(texts)
+
+
+def _fetch_provider_profile(
     provider: ProviderType | str,
     *,
     source_target_id: str,
@@ -256,12 +312,6 @@ def inspect_provider_target(
     target_modality: Literal["voice", "chat"] = "voice",
     request: JsonRequest | None = None,
 ) -> dict[str, Any]:
-    """Fetch a sanitized, read-only behavioral profile for hosted authoring.
-
-    This deliberately performs no create/update/delete operation. The profile lets contract and
-    scenario generation see the externally hosted prompt, model/voice configuration and exact
-    tool schemas instead of guessing solely from a submitted webhook implementation.
-    """
     provider = ProviderType(provider)
     if not api_key:
         raise ProviderImportError(f"{provider.value}_api_key_missing")
@@ -280,7 +330,7 @@ def inspect_provider_target(
                 reusable_tools.append(
                     request("GET", f"{base}/tool/{tool_id}", api_key, None)
                 )
-        profile = {
+        return {
             "provider": "vapi",
             "source_target_id": source_target_id,
             "name": assistant.get("name"),
@@ -293,62 +343,94 @@ def inspect_provider_target(
             "end_call_phrases": assistant.get("endCallPhrases"),
             "reusable_tools": reusable_tools,
         }
+    base = (api_base_url or "https://api.retellai.com").rstrip("/")
+    agent_path = "get-chat-agent" if target_modality == "chat" else "get-agent"
+    agent = request("GET", f"{base}/{agent_path}/{source_target_id}", api_key, None)
+    engine = agent.get("response_engine")
+    if not isinstance(engine, Mapping):
+        raise ProviderImportError(
+            "retell_response_engine_unsupported: response_engine must be an object"
+        )
+    engine_type = str(engine.get("type") or "").strip()
+    profile: dict[str, Any] = {
+        "provider": "retell",
+        "modality": target_modality,
+        "source_target_id": source_target_id,
+        "name": agent.get("agent_name"),
+        "voice_id": agent.get("voice_id"),
+        "language": agent.get("language"),
+        "responsiveness": agent.get("responsiveness"),
+        "interruption_sensitivity": agent.get("interruption_sensitivity"),
+        "enable_backchannel": agent.get("enable_backchannel"),
+        "response_engine_type": engine_type,
+    }
+    if engine_type == "retell-llm":
+        llm_id = str(engine.get("llm_id") or "").strip()
+        if not llm_id:
+            raise ProviderImportError("retell_response_engine_missing_llm_id")
+        llm = request("GET", f"{base}/get-retell-llm/{llm_id}", api_key, None)
+        profile.update(
+            {
+                "begin_message": llm.get("begin_message"),
+                "general_prompt": llm.get("general_prompt"),
+                "general_tools": llm.get("general_tools"),
+                "states": llm.get("states"),
+                "model": llm.get("model"),
+            }
+        )
+    elif engine_type == "conversation-flow":
+        flow_id = str(engine.get("conversation_flow_id") or "").strip()
+        if not flow_id:
+            raise ProviderImportError(
+                "retell_response_engine_missing_conversation_flow_id"
+            )
+        flow = request("GET", f"{base}/get-conversation-flow/{flow_id}", api_key, None)
+        profile["conversation_flow"] = flow
     else:
-        base = (api_base_url or "https://api.retellai.com").rstrip("/")
-        agent_path = "get-chat-agent" if target_modality == "chat" else "get-agent"
-        agent = request("GET", f"{base}/{agent_path}/{source_target_id}", api_key, None)
-        engine = agent.get("response_engine")
-        if not isinstance(engine, Mapping):
-            raise ProviderImportError(
-                "retell_response_engine_unsupported: response_engine must be an object"
-            )
-        engine_type = str(engine.get("type") or "").strip()
-        profile: dict[str, Any] = {
-            "provider": "retell",
-            "modality": target_modality,
-            "source_target_id": source_target_id,
-            "name": agent.get("agent_name"),
-            "voice_id": agent.get("voice_id"),
-            "language": agent.get("language"),
-            "responsiveness": agent.get("responsiveness"),
-            "interruption_sensitivity": agent.get("interruption_sensitivity"),
-            "enable_backchannel": agent.get("enable_backchannel"),
-            "response_engine_type": engine_type,
-        }
-        if engine_type == "retell-llm":
-            llm_id = str(engine.get("llm_id") or "").strip()
-            if not llm_id:
-                raise ProviderImportError("retell_response_engine_missing_llm_id")
-            llm = request("GET", f"{base}/get-retell-llm/{llm_id}", api_key, None)
-            profile.update(
-                {
-                    "begin_message": llm.get("begin_message"),
-                    "general_prompt": llm.get("general_prompt"),
-                    "general_tools": llm.get("general_tools"),
-                    "states": llm.get("states"),
-                    "model": llm.get("model"),
-                }
-            )
-        elif engine_type == "conversation-flow":
-            flow_id = str(engine.get("conversation_flow_id") or "").strip()
-            if not flow_id:
-                raise ProviderImportError(
-                    "retell_response_engine_missing_conversation_flow_id"
-                )
-            flow = request(
-                "GET", f"{base}/get-conversation-flow/{flow_id}", api_key, None
-            )
-            profile["conversation_flow"] = flow
-        else:
-            raise ProviderImportError(
-                "retell_response_engine_unsupported: provider_import supports "
-                "retell-llm and conversation-flow"
-            )
-    return _safe_profile_value(profile)
+        raise ProviderImportError(
+            "retell_response_engine_unsupported: provider_import supports "
+            "retell-llm and conversation-flow"
+        )
+    return profile
+
+
+def inspect_provider_target(
+    provider: ProviderType | str,
+    *,
+    source_target_id: str,
+    api_key: str,
+    api_base_url: str | None = None,
+    target_modality: Literal["voice", "chat"] = "voice",
+    request: JsonRequest | None = None,
+) -> dict[str, Any]:
+    """Fetch a sanitized, read-only behavioral profile for hosted authoring.
+
+    This deliberately performs no create/update/delete operation. The profile lets contract and
+    scenario generation see the externally hosted prompt, model/voice configuration and exact
+    tool schemas instead of guessing solely from a submitted webhook implementation.
+    """
+    profile = _fetch_provider_profile(
+        provider,
+        source_target_id=source_target_id,
+        api_key=api_key,
+        api_base_url=api_base_url,
+        target_modality=target_modality,
+        request=request,
+    )
+    safe = _safe_profile_value(profile)
+    safe[PROMPT_CHECK] = (
+        "unchanged" if _prompt_texts(safe) == _prompt_texts(profile) else "changed"
+    )
+    return safe
 
 
 def _request_json(
-    method: str, url: str, api_key: str, body: Mapping[str, Any] | None
+    method: str,
+    url: str,
+    api_key: str,
+    body: Mapping[str, Any] | None,
+    *,
+    timeout: float = 30,
 ) -> dict[str, Any]:
     data = None if body is None else json.dumps(body).encode("utf-8")
     request = Request(
@@ -366,7 +448,7 @@ def _request_json(
         },
     )
     try:
-        with urlopen(request, timeout=30) as response:  # noqa: S310 - fixed provider hosts
+        with urlopen(request, timeout=timeout) as response:  # noqa: S310 - fixed provider hosts
             raw = response.read()
     except HTTPError as exc:
         # Provider APIs commonly return a safe machine-readable explanation (for
@@ -382,7 +464,10 @@ def _request_json(
         raise ProviderImportError(
             f"provider_api_error: {method} returned HTTP {exc.code}{suffix}"
         ) from exc
-    except (URLError, TimeoutError) as exc:
+    except (URLError, OSError, HTTPException) as exc:
+        # urllib wraps only errors raised while sending in URLError: a connection the provider
+        # drops while answering arrives as itself (RemoteDisconnected, ConnectionResetError,
+        # IncompleteRead), and is as unavailable as a timeout.
         raise ProviderImportError(
             f"provider_api_unavailable: {method} {type(exc).__name__}"
         ) from exc
@@ -497,7 +582,6 @@ class ToolAdmission(BaseModel):
 
 
 _VAPI_KEPT = frozenset({"endCall", "dtmf", "voicemail", "query"})
-_VAPI_BUILTIN_NAMES = {"transferCall": "transfer_call", "sms": "send_sms"}
 # Typed tools that may carry a `function` block but still act outside the call.
 _VAPI_NEVER_REPLACED = frozenset(
     {"handoff", "mcp", "code", "bash", "computer", "textEditor"}
@@ -1231,11 +1315,27 @@ def _clone_retell(
 
 
 def provider_profile_digest(profile: Mapping[str, Any]) -> str:
-    """The identity of an inspected (redacted) provider profile: prompt, model, voice and tools."""
+    """The identity of an inspected (redacted) provider profile: prompt, model, voice and tools.
+
+    The fetch's record of its prompt check is left out: it says what this kit did with the
+    prompt, not what the assistant is, and a binding sealed by a kit that kept no such record
+    must still match the same assistant.
+    """
+    identity = without_prompt_check(profile)
     encoded = json.dumps(
-        profile, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def _profile_matches_digest(raw_profile: Mapping[str, Any], expected: str) -> bool:
+    # Accept bindings sealed before every inline link was stripped so existing runs keep working.
+    if provider_profile_digest(_safe_profile_value(raw_profile)) == expected:
+        return True
+    return (
+        provider_profile_digest(_safe_profile_value(raw_profile, _clean_all_urls=False))
+        == expected
+    )
 
 
 def clone_provider_target(
@@ -1248,18 +1348,15 @@ def clone_provider_target(
     if not api_key:
         raise ProviderImportError(f"{spec.type.value}_api_key_missing")
     if spec.profile_digest is not None:
-        # Inspected exactly as adaptation inspected it, so an untouched assistant digests the same.
-        current = provider_profile_digest(
-            inspect_provider_target(
-                spec.type,
-                source_target_id=spec.source_target_id,
-                api_key=api_key,
-                api_base_url=spec.api_base_url,
-                target_modality=spec.target_modality,
-                request=request,
-            )
+        raw_profile = _fetch_provider_profile(
+            spec.type,
+            source_target_id=spec.source_target_id,
+            api_key=api_key,
+            api_base_url=spec.api_base_url,
+            target_modality=spec.target_modality,
+            request=request,
         )
-        if current != spec.profile_digest:
+        if not _profile_matches_digest(raw_profile, spec.profile_digest):
             raise ProviderImportError(
                 "provider_configuration_changed: the provider agent's prompt, model, voice or "
                 "tools changed after it was adapted; adapt this agent version again"
@@ -1281,13 +1378,67 @@ def clone_provider_target(
     )
 
 
+# Waits before the second and third try of a cleanup DELETE that failed for a reason that can
+# pass (rate limit, provider 5xx, timeout, connection error).
+_CLEANUP_RETRY_DELAYS_SECONDS = (1.0, 2.0)
+# The status `_request_json` puts at the start of a provider's error answer. Read only there:
+# the rest of the message is up to 512 bytes of the provider's own body, which can say anything.
+_PROVIDER_HTTP_STATUS = re.compile(r"provider_api_error: \w+ returned HTTP (\d{3})\b")
+# A cleanup DELETE waits less than an import request: cleanup runs inside the run's flush window.
+_CLEANUP_REQUEST_TIMEOUT_SECONDS = 10.0
+_NOT_TRIED_BEFORE_DEADLINE = "not tried before the cleanup deadline"
+
+
+def _cleanup_request_json(
+    method: str, url: str, api_key: str, body: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    return _request_json(
+        method, url, api_key, body, timeout=_CLEANUP_REQUEST_TIMEOUT_SECONDS
+    )
+
+
+def _provider_http_status(message: str) -> int | None:
+    matched = _PROVIDER_HTTP_STATUS.match(message)
+    return int(matched.group(1)) if matched else None
+
+
+def _transient_cleanup_error(message: str) -> bool:
+    if message.startswith("provider_api_unavailable:"):
+        return True
+    status = _provider_http_status(message)
+    return status is not None and (status == 429 or 500 <= status <= 599)
+
+
+def _cleanup_path(spec: ProviderImportSpec, resource: ProviderResource) -> str | None:
+    if spec.type is ProviderType.VAPI:
+        return "assistant" if resource.kind == "assistant" else "tool"
+    return {
+        "voice_agent": "delete-agent",
+        "chat_agent": "delete-chat-agent",
+        "retell_llm": "delete-retell-llm",
+        "conversation_flow": "delete-conversation-flow",
+    }.get(resource.kind)
+
+
 def destroy_imported_target(
     spec: ProviderImportSpec,
     *,
     receipt: ProviderProvisionReceipt,
     api_key: str,
-    request: JsonRequest = _request_json,
+    request: JsonRequest = _cleanup_request_json,
+    sleep: Callable[[float], None] = time.sleep,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    retry: bool = True,
 ) -> None:
+    """Delete every owned resource the receipt records.
+
+    A failed delete does not stop the others: every resource is tried once, then a rate
+    limit, provider 5xx, timeout or connection error is tried again after a short wait; a
+    404 counts as deleted. ``retry=False`` tries each resource once only. Once ``deadline``
+    (a ``clock`` reading) is reached no further delete is sent and no wait is started.
+    When any resource is still there at the end, ``ProviderCleanupIncomplete`` names them.
+    """
     base = (
         spec.api_base_url
         or (
@@ -1297,47 +1448,73 @@ def destroy_imported_target(
         )
     ).rstrip("/")
     # Reverse dependency order: target first, then tools/response engine.
+    targets: list[tuple[ProviderResource, str]] = []
     for resource in reversed(receipt.resources):
         if not resource.owned:
             continue
-        if spec.type is ProviderType.VAPI:
-            path = "assistant" if resource.kind == "assistant" else "tool"
+        path = _cleanup_path(spec, resource)
+        if path is not None:
+            targets.append((resource, f"{base}/{path}/{resource.id}"))
+    errors: dict[int, str] = {}
+    pending = targets
+    delays = _CLEANUP_RETRY_DELAYS_SECONDS if retry else ()
+    for delay in (None, *delays):
+        if not pending:
+            break
+        if delay is not None:
+            if deadline is not None and clock() + delay >= deadline:
+                # Each one left already has its error recorded.
+                break
+            sleep(delay)
+        again: list[tuple[ProviderResource, str]] = []
+        for resource, url in pending:
+            if deadline is not None and clock() >= deadline:
+                errors.setdefault(id(resource), _NOT_TRIED_BEFORE_DEADLINE)
+                continue
             try:
-                request("DELETE", f"{base}/{path}/{resource.id}", api_key, None)
+                request("DELETE", url, api_key, None)
             except ProviderImportError as exc:
-                if "HTTP 404" not in str(exc):
-                    raise
-        elif resource.kind in {"voice_agent", "chat_agent"}:
-            delete_path = (
-                "delete-chat-agent" if resource.kind == "chat_agent" else "delete-agent"
-            )
-            try:
-                request("DELETE", f"{base}/{delete_path}/{resource.id}", api_key, None)
-            except ProviderImportError as exc:
-                if "HTTP 404" not in str(exc):
-                    raise
-        elif resource.kind == "retell_llm":
-            try:
-                request(
-                    "DELETE", f"{base}/delete-retell-llm/{resource.id}", api_key, None
+                message = str(exc)
+                if _provider_http_status(message) == 404:
+                    errors.pop(id(resource), None)
+                    continue
+                transient = _transient_cleanup_error(message)
+            except Exception as exc:  # noqa: BLE001 - one failed delete never stops the others
+                transient = isinstance(exc, (OSError, HTTPException))
+                message = (
+                    f"provider_api_unavailable: DELETE {type(exc).__name__}"
+                    if transient
+                    else f"provider_cleanup_error: DELETE {type(exc).__name__}"
                 )
-            except ProviderImportError as exc:
-                if "HTTP 404" not in str(exc):
-                    raise
-        elif resource.kind == "conversation_flow":
-            try:
-                request(
-                    "DELETE",
-                    f"{base}/delete-conversation-flow/{resource.id}",
-                    api_key,
-                    None,
-                )
-            except ProviderImportError as exc:
-                if "HTTP 404" not in str(exc):
-                    raise
+            else:
+                errors.pop(id(resource), None)
+                continue
+            errors[id(resource)] = message
+            if transient:
+                again.append((resource, url))
+        pending = again
+    failed = [
+        (resource, errors[id(resource)])
+        for resource, _url in targets
+        if id(resource) in errors
+    ]
+    if failed:
+        failed_ids = {id(resource) for resource, _message in failed}
+        remaining = [
+            resource for resource in receipt.resources if id(resource) in failed_ids
+        ]
+        details = "; ".join(
+            f"{resource.kind} {resource.id} ({message})" for resource, message in failed
+        )
+        raise ProviderCleanupIncomplete(
+            f"provider_cleanup_incomplete: {len(failed)} provider resource(s) were not "
+            f"deleted: {details}",
+            remaining,
+        )
 
 
 __all__ = [
+    "ProviderCleanupIncomplete",
     "ProviderImportError",
     "ProviderImportSpec",
     "ToolAdmission",

@@ -1,0 +1,104 @@
+{
+  "name": "rd_cancel_booking_collect_instead",
+  "scenario_key": "rd-cancel-booking-collect-instead",
+  "scenario_id": "",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
+  "branch": "Elena cancels RD01 for P05 and will collect it from the Clackamas Town Center locker (PP04)",
+  "tests": "cancels RD01 and holds P05 at PP04",
+  "instruction": "Your parcel P05 is booked for redelivery on Thursday, but you will be out. You would rather collect it from the Clackamas Town Center locker. Confirm when asked.\n\nYour details:\n- Name: Elena Petrova\n- Email: elena.petrova@example.com\n- Parcel: P05\n- Delivery postal code: 97222",
+  "keywords": [
+    "arrange_depot_pickup",
+    "cancel_redelivery",
+    "get_shipment",
+    "list_pickup_points"
+  ],
+  "persona": {
+    "name": "Elena Petrova",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Nurse",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
+    "initial_message": "Please cancel the redelivery of P05, I'd rather pick it up at the Clackamas locker.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Elena Petrova",
+    "caller_id": "R05",
+    "parcel_id": "P05",
+    "status": "redelivery_scheduled"
+  },
+  "solution": [
+    {
+      "tool": "get_shipment",
+      "arguments": {
+        "parcel_id": "P05"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_redelivery",
+      "arguments": {
+        "request_id": "RD01",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "request_id": "the caller's existing booking"
+      }
+    },
+    {
+      "tool": "list_pickup_points",
+      "arguments": {
+        "parcel_id": "P05"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "arrange_depot_pickup",
+      "arguments": {
+        "parcel_id": "P05",
+        "point_id": "PP04",
+        "confirmed": true,
+        "request_key": "RK-P05-PP04"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "point_id": "the point the caller chose"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "existing_booking",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "cancel_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "redelivery_cancelled",
+    "pickup_arranged"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

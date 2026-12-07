@@ -56,7 +56,7 @@ def relocate_runtime_files(build: Path, runtime: Path) -> None:
                 path.write_bytes(data.replace(old.encode(), new.encode()))
 
 
-def materialize_config_resources(root, config_files, directories, secrets):
+def materialize_config_resources(root, config_files, directories, secrets, addresses):
     """Write declared dotenv files only into a private runtime copy, never a build."""
     import json
 
@@ -77,7 +77,14 @@ def materialize_config_resources(root, config_files, directories, secrets):
         if relative in config_files and path.exists():
             raise OSError("runtime config would overwrite a source file")
     for relative, resource in config_files.items():
-        values = dict(resource.values)
+        values = {
+            name: addresses.get(name, value)
+            if value == "{{WORLD_DATABASE_URL}}"
+            else value
+            for name, value in resource.values.items()
+        }
+        if "{{WORLD_DATABASE_URL}}" in values.values():
+            raise OSError("runtime config database address missing")
         for name, alias in resource.secret_aliases.items():
             value = secrets.get(alias)
             if (
