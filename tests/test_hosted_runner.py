@@ -250,6 +250,89 @@ def _mock_streaming_client(monkeypatch, seen, *, result_status: int = 200):
     monkeypatch.setattr(httpx, "Client", client_factory)
 
 
+@pytest.mark.parametrize(
+    ("stream", "upload_error", "failed_ids"),
+    [
+        (False, "timeout", []),
+        (True, "timeout", []),
+        (False, "invalid-json", ["ce-1"]),
+        (False, "timeout", ["ce-0", "ce-1", "ce-2"]),
+    ],
+    ids=["batch", "stream", "partial-patch-failure", "all-patches-fail"],
+)
+def test_recording_failure_does_not_prevent_result_patch(
+    tmp_path, monkeypatch, caplog, stream, upload_error, failed_ids
+):
+    from types import SimpleNamespace
+
+    from fi.simulate.results import futureagi
+
+    ids = ["ce-0", "ce-1", "ce-2"]
+    uploads = []
+    patches = {}
+
+    def handler(request):
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/test-executions/"):
+            return httpx.Response(200, json={"test_execution_id": "te-1"})
+        if request.method == "POST" and path.endswith("/batch/"):
+            return httpx.Response(200, json={"call_execution_ids": ids})
+        call_id = path.split("/")[-3]
+        if request.method == "POST" and path.endswith("/recording/"):
+            uploads.append(call_id)
+            if call_id == "ce-0":
+                if upload_error == "timeout":
+                    raise httpx.ReadTimeout("recording timeout", request=request)
+                return httpx.Response(200, content=b"not json")
+            return httpx.Response(200, json={"recording_url": f"https://example.test/{call_id}.wav"})
+        if request.method == "PATCH" and path.endswith("/result/"):
+            patches[call_id] = json.loads(request.content)
+            if call_id in failed_ids:
+                raise httpx.ReadTimeout("result timeout", request=request)
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        futureagi, "_open_client",
+        lambda url, *_: httpx.Client(base_url=url, transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setenv("FI_INTERNAL_SUBMIT_SECRET", "test-token")
+    for name in futureagi._TEST_EXECUTION_ID_ENV:
+        monkeypatch.delenv(name, raising=False)
+    sink = FutureAGIResultSink(
+        root=tmp_path, api_url="https://example.test", run_test_id="rt-1",
+        test_execution_id="te-1" if stream else None,
+    )
+    spec = _chat_spec("callable", {"target": "x:y"})
+    sink.prepare(spec)
+    path = tmp_path / "combined.wav"
+    path.write_bytes(b"audio")
+    cases = [_canonical_case(i) for i in range(3)]
+    for case in cases:
+        case.result.audio_combined_path = str(path)
+    report = SimpleNamespace(
+        run_id=spec.run_id, report_hash="h", test_cases=cases, artifacts=SimpleNamespace(entries=[])
+    )
+
+    if stream:
+        assert sink.begin_stream(spec)
+        sink.submit_case(0, cases[0])
+        assert sink._streamed_indices == {0}
+        outcome = sink.finalize_stream(report)
+    else:
+        outcome = sink.submit(report)
+
+    assert uploads == ids
+    assert list(patches) == ids
+    assert "recording_url" not in patches["ce-0"]
+    assert patches["ce-2"]["recording_url"] == "https://example.test/ce-2.wav"
+    assert "recording upload failed" in caplog.messages
+    assert outcome["status"] == ("failed" if failed_ids == ids else "submitted")
+    assert outcome["allocated_call_executions"] == ids
+    assert outcome["submitted_call_executions"] == [key for key in ids if key not in failed_ids]
+    assert [row["call_execution_id"] for row in outcome["failed_call_executions"]] == failed_ids
+
+
 def test_sink_streams_each_case_and_finalizes_submitted(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
