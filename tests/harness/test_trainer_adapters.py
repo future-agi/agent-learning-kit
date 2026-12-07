@@ -83,6 +83,15 @@ def test_label_is_none_for_ungraded_never_zero() -> None:
             _result(None, graded=False, sub_goals={"a": True}),
             None,
         ),  # no label: dropped, not shaped
+        (
+            _result(0.0, sub_goals={"a": True, "b": True, "c": None}),
+            0.0,
+        ),  # server failed it (a duplicate write) though every decided sub-goal read met
+        (
+            _result(None, graded=False, sub_goals={"a": True, "b": True, "c": True, "d": False}),
+            None,
+        ),  # 3 of 4 met but ungraded: dropped
+        (_result(0.0, sub_goals={"a": True, "b": True, "c": True, "d": False}), 0.75),
     ],
 )
 def test_subgoal_mean(result, expected) -> None:

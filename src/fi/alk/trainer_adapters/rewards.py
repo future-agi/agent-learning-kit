@@ -17,4 +17,8 @@ def subgoal_mean(result: EpisodeResult) -> float | None:
     decided = [met for met in result.sub_goals.values() if met is not None]
     if not decided:
         return None
+    if result.reward == 0.0 and all(decided):
+        # The server failed a trial whose sub-goals all read met (a duplicate write): its
+        # verdict wins, never full credit.
+        return 0.0
     return sum(1.0 for met in decided if met) / len(decided)
