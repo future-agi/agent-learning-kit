@@ -30,6 +30,7 @@ from .catalogue import (
     validate_sub_goal,
 )
 from .contract import validate_contract
+from .folder import read_all
 from .outbound import _redact_validation_error
 from .proofs import load_proofs, record_proof, record_unprovable
 from .prove import (
@@ -237,6 +238,14 @@ def retire_sub_goal(
         return f"No scenario names {name}; nothing to retire."
     for one in touched:
         one.sub_goals = [goal for goal in one.sub_goals if goal != name]
+        controls = []
+        for control in one.negative_controls:
+            if name in control.must_fail:
+                control.must_fail = [goal for goal in control.must_fail if goal != name]
+                if not control.must_fail:
+                    continue
+            controls.append(control)
+        one.negative_controls = controls
     write_scenarios(kept, workspace, catalogue)
     empty = [one.name for one in touched if not one.sub_goals]
     return f"{name} dropped from {len(touched)} scenario(s): {why}" + (
@@ -425,7 +434,14 @@ def suite_gate(
     earlier = load_proofs(workspace)
     catalogue = load_catalogue(workspace)
     tools = _contract_tools(workspace)
-    scenarios = load_scenarios(workspace)
+    unreadable: list[str] = []
+    scenarios = read_all(workspace, unreadable=unreadable)
+    if unreadable:
+        # Settle which keys left the suite only after every folder can be identified.
+        return [
+            _problem(name, "scenario_folder", "could not load the saved scenario")
+            for name in unreadable
+        ], [], []
     present = {one.scenario_key for one in scenarios}
     before = set(earlier) if started_with is None else set(started_with)
     left_out = [
@@ -827,16 +843,17 @@ def report_update(
             started_with=started_with,
             new_sub_goals=list(nudge.get("new_sub_goals") or []),
         )
-        problems, left_out, restored_rows, restore_failed = _settle_drops(
-            workspace,
-            nudge,
-            problems,
-            left_out,
-            before=before,
-            restored=restored or {},
-            unrestorable=unrestorable or [],
-        )
-        warnings.extend(unproved_without_control(workspace))
+        if not any(one["kind"] == "scenario_folder" for one in problems):
+            problems, left_out, restored_rows, restore_failed = _settle_drops(
+                workspace,
+                nudge,
+                problems,
+                left_out,
+                before=before,
+                restored=restored or {},
+                unrestorable=unrestorable or [],
+            )
+            warnings.extend(unproved_without_control(workspace))
     write_result(
         workspace,
         nudge_id=str(nudge.get("nudge_id") or ""),

@@ -521,6 +521,7 @@ def binding_problems(
     fixtures: Mapping[str, Any],
     aliases: Mapping[str, Mapping[str, str]],
     environment_tools: Sequence[ToolDefinition],
+    database_reader_tools: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Every reason a `tool_routed` binding cannot be sealed (§2.4.2); empty when it can."""
     problems: list[str] = []
@@ -559,8 +560,14 @@ def binding_problems(
         if not entry.steps:
             problems.append(f"{entry.agent_tool}: a mapped entry has no steps")
         seen: set[str] = set()
+        wrote = False
         for step in entry.steps:
             where = f"{entry.agent_tool}.{step.id}"
+            if wrote and step.tool in database_reader_tools:
+                problems.append(
+                    f"{where}: attached database reader {step.tool!r} needs a separate "
+                    "call after a state-changing step"
+                )
             if step.id in seen:
                 problems.append(f"{where}: step id is not unique in the entry")
             tool = environment.get(step.tool)
@@ -569,6 +576,7 @@ def binding_problems(
                     f"{where}: tool {step.tool!r} is not in the environment"
                 )
             else:
+                wrote = wrote or tool.mutates_state
                 properties = set((tool.parameters.get("properties") or {}).keys())
                 for name in sorted(set(step.arguments) - properties):
                     problems.append(
