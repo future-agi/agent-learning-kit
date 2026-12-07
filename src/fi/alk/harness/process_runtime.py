@@ -334,6 +334,7 @@ class PortPlan:
     fixed_ports: dict[str, int]
     effective_instances: int
     degraded_reason: str | None
+    port_offset: int = 0
 
     def is_job_shared(self, process_name: str) -> bool:
         return process_name in self.job_shared
@@ -343,11 +344,68 @@ class PortPlan:
             return self.fixed_ports[process_name]
         ordinal = self.ordinals[process_name]
         if process_name in self.job_shared:
-            return _JOB_SHARED_BASE + ordinal
-        return _PER_WORLD_BASE + _PER_WORLD_STRIDE * world_index + ordinal
+            return _JOB_SHARED_BASE + self.port_offset + ordinal
+        return _PER_WORLD_BASE + self.port_offset + _PER_WORLD_STRIDE * world_index + ordinal
 
 
-def plan_ports(manifest: EnvironmentBundleV2, *, instances: int) -> PortPlan:
+def _is_loopback_port_free(port: int) -> bool:
+    """Return True if ``127.0.0.1:port`` can be bound right now."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def _select_available_port_offset(
+    *,
+    ordinals: Mapping[str, int],
+    job_shared: frozenset[str],
+    fixed_ports: Mapping[str, int],
+    effective_instances: int,
+) -> int:
+    """Choose a non-colliding port offset when multiple local jobs share one host.
+
+    Returns ``0`` whenever the canonical ``14000/15000`` range is free so single-job runs and
+    unit tests keep the exact §2b port assignments."""
+    candidate_offsets = (
+        0,
+        2000,
+        4000,
+        6000,
+        8000,
+        12000,
+        16000,
+        20000,
+        24000,
+        28000,
+        32000,
+        36000,
+    )
+    for offset in candidate_offsets:
+        ports_to_check: list[int] = []
+        for proc_name, ordinal in ordinals.items():
+            if proc_name in fixed_ports:
+                continue
+            if proc_name in job_shared:
+                ports_to_check.append(_JOB_SHARED_BASE + offset + ordinal)
+            else:
+                for world_idx in range(effective_instances):
+                    ports_to_check.append(
+                        _PER_WORLD_BASE + offset + _PER_WORLD_STRIDE * world_idx + ordinal
+                    )
+        if all(_is_loopback_port_free(port) for port in ports_to_check):
+            return offset
+    return 0
+
+
+def plan_ports(
+    manifest: EnvironmentBundleV2,
+    *,
+    instances: int,
+    avoid_in_use: bool = False,
+) -> PortPlan:
     """C1 §2 consumability-aware allocation. `fixed_port` splits by `fixed_port_consumable`:
 
     - **code-fixed** (`fixed_port_consumable=False`): today's semantics — forces
@@ -398,12 +456,23 @@ def plan_ports(manifest: EnvironmentBundleV2, *, instances: int) -> PortPlan:
                         f"consumable {name}: formula port {formula} collides with its declared "
                         f"value {declared} (a band edit broke the fixed_port_reserved guard)",
                     )
+    port_offset = (
+        _select_available_port_offset(
+            ordinals=ordinals,
+            job_shared=job_shared,
+            fixed_ports=fixed_ports,
+            effective_instances=effective_instances,
+        )
+        if avoid_in_use
+        else 0
+    )
     return PortPlan(
         ordinals=ordinals,
         job_shared=job_shared,
         fixed_ports=fixed_ports,
         effective_instances=effective_instances,
         degraded_reason="fixed_port" if code_fixed_ports and instances > 1 else None,
+        port_offset=port_offset,
     )
 
 
@@ -10038,7 +10107,9 @@ class ProcessRuntimeProvider:
             )
 
             # STAGE 3 — port plan (C1 §2), with the post-clamp/post-scan ceiling, NEVER raw W.
-            port_plan = plan_ports(bundle, instances=ceiling)
+            # Avoid already-bound loopback ports so multiple concurrent local runs on one host
+            # never collide on 127.0.0.1:14000 (world-db) or 15000.
+            port_plan = plan_ports(bundle, instances=ceiling, avoid_in_use=True)
             if port_plan.effective_instances < ceiling:
                 # A code-fixed `fixed_port` forced effective 1 inside plan_ports (§1/§2). The
                 # PIPELINE appends the ledger entry; the PortPlan carries only the legacy string.

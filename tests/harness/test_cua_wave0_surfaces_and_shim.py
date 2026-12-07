@@ -1178,3 +1178,22 @@ def test_resolve_postgres_binary_finds_ubuntu_lib_postgresql(tmp_path, monkeypat
 
     monkeypatch.setattr(process_runtime, "Path", _patched_path)
     assert process_runtime._resolve_postgres_binary("initdb") == str(fake_initdb)
+
+
+def test_select_available_port_offset_avoids_bound_14000():
+    """Concurrent local jobs on the same VM must not collide on 127.0.0.1:14000."""
+    import socket
+    from fi.alk.harness.process_runtime import _JOB_SHARED_BASE, _select_available_port_offset
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        holder.bind(("127.0.0.1", _JOB_SHARED_BASE))
+        holder.listen(1)
+        offset = _select_available_port_offset(
+            ordinals={"world-db": 0, "agent": 1},
+            job_shared=frozenset({"world-db"}),
+            fixed_ports={},
+            effective_instances=2,
+        )
+        assert offset >= 2000
+        assert _JOB_SHARED_BASE + offset != _JOB_SHARED_BASE

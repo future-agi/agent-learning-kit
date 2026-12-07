@@ -4763,9 +4763,9 @@ def resolve_environment_plan(
             if (
                 service_node
                 and service_name == control_name
-                and contract_interface_kind != "http"
+                and contract_interface_kind not in {"http", "command", "mcp"}
             ):
-                # As in the native lane: only an HTTP route reaches a Node control service.
+                # Only HTTP, command (subprocess bridge), or MCP stdio routes reach a Node control service.
                 raise BundleAuthorError("runtime_node_http_interface_required")
             # A Node control service, declared or inferred, starts in runtime.workdir when that folder
             # is inside its build context; else in the context, as every Compose service does on dev.
@@ -5052,7 +5052,7 @@ def resolve_environment_plan(
                     "ALK_CALLBACK_ENTRYPOINT": callback_entrypoint,
                 }
             )
-        if js_runtime and not (is_http_runtime or is_mcp_adapter):
+        if js_runtime and not (is_http_runtime or is_command_adapter or is_mcp_adapter):
             raise BundleAuthorError(f"runtime_{js_runtime}_http_interface_required")
         process = _plan_source_process(
             root,
@@ -5084,7 +5084,7 @@ def resolve_environment_plan(
             run_override=(
                 None
                 if is_callback
-                or is_command_adapter
+                or (is_command_adapter and not js_runtime)
                 or (is_mcp_adapter and not js_runtime)
                 or is_graph
                 # A framework server runs as the sandbox needs it (`langgraph dev` without its file watcher).
@@ -5114,8 +5114,12 @@ def resolve_environment_plan(
                 }
             )
         if is_command_adapter:
-            command = _submitted_command(process, runtime_command)
-            python_command = process.run_command
+            command = (
+                process.run_command
+                if js_runtime
+                else _submitted_command(process, runtime_command)
+            )
+            python_command = ["python3"] if js_runtime else process.run_command
             adapter_env = {
                 **process.environment,
                 "PORT": "{{PORT_agent}}",
