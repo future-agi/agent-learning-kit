@@ -132,6 +132,8 @@ A token obtained from the application's own login API may be supplied explicitly
 Transport-routing headers, including Host and Proxy-Authorization, are rejected.
 
 Setup may POST, PUT, PATCH or DELETE. Ready and outcome checks may only GET or HEAD through `request`.
+Choose endpoints that leave the world unchanged, even on GET or HEAD. On a store-backed hosted
+world, the read-only handle rejects a request that changes the checkpointed state and restores that state.
 For a source-reviewed POST read operation declared in the sealed contract's `runtime.observations`,
 use `world.observe(name, parameters)` instead. It returns the same bounded response shape.
 The declaration fixes the capability, path and JSON body. Parameters replace entire scalar leaves

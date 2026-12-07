@@ -4,10 +4,11 @@ import random
 
 import pytest
 
-from fi.alk.harness.world.handle import HostedWorld
-from fi.alk.harness.world.stores.postgres import AttachedPostgresStore
-import test_observation_http_sessions as sessions
 import test_named_observations as named
+import test_observation_http_sessions as sessions
+from fi.alk.bench._docker import docker_available
+from fi.alk.harness.world.handle import HostedWorld
+from fi.alk.harness.world.stores.postgres import PostgresStore
 
 application = sessions.application
 phase = sessions.phase
@@ -16,24 +17,34 @@ SETUP, READY = sessions.SETUP, sessions.READY
 CATALOGUE = named.CATALOGUE
 
 
-def hosted(tmp_path, endpoints, observations=None):
-    return HostedWorld(
-        AttachedPostgresStore("postgresql://unused/unused"),
-        0,
-        random.Random(0),
-        {},
-        _validate_baseline=False,
-        workspace_roots={"files": tmp_path.resolve()},
-        endpoints=endpoints,
-        observations=observations,
-    )
+@pytest.fixture
+def postgres_store(monkeypatch):
+    pytest.importorskip("psycopg")
+    if not docker_available():
+        pytest.skip("docker daemon unavailable")
+    monkeypatch.delenv("ALK_POSTGRES_DSN", raising=False)
+    store = PostgresStore(version="16")
+    try:
+        store.start()
+        yield store
+    finally:
+        store.stop()
 
 
 def test_real_process_workers_combine_files_http_and_private_auth(
-    application, phase, tmp_path, caplog
+    application, phase, tmp_path, caplog, postgres_store
 ):
     address, secrets, requests = application
-    world = hosted(tmp_path, {"app": address})
+    workspace = tmp_path / "files"
+    workspace.mkdir()
+    world = HostedWorld(
+        postgres_store,
+        0,
+        random.Random(0),
+        {},
+        workspace_roots={"files": workspace},
+        endpoints={"app": address},
+    )
     caplog.set_level(logging.INFO, logger="fi.alk.harness.hosted_scheduler")
     assert (
         phase(

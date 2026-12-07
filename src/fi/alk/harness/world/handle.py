@@ -618,11 +618,18 @@ class ReadOnlyWorld(HttpObservationHandle):
     def read_file(self, workspace: str, path: str) -> str:
         return self.__world.read_file(workspace, path)
 
+    def request(self, capability, method, path, **kwargs):
+        return self._guard_http(
+            self._http_client.request, capability, method, path, **kwargs
+        )
+
     def observe(self, name, parameters=None):
+        return self._guard_http(self._http_client.observe, name, parameters)
+
+    def _guard_http(self, operation, *args, **kwargs):
         checkpoint = self.__world.checkpoint()
-        changed = False
         try:
-            result = self._http_client.observe(name, parameters)
+            result = operation(*args, **kwargs)
         finally:
             changed = self.__world.checkpoint() != checkpoint
             if changed:

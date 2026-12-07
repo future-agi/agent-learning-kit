@@ -210,13 +210,22 @@ def probe(
     should make it appear in a listing is judgement about this agent, not something derivable
     from a schema.
     """
-    report = ProbeReport()
     kind = kind or for_contract(contract)
-
-    # Every probe runs from the same starting world. Probes mutate, so without reverting
-    # between them each one inherits the debris of the last and a check expecting three rows
-    # finds seven. That is a fault in the harness, not in the world being checked.
     baseline = world.checkpoint()
+    try:
+        report = _probe_tools(world, contract, kind, baseline)
+        for index, sequence in enumerate(sequences):
+            world.revert(baseline)
+            report.results.append(_run_sequence(world, sequence, index))
+        return report
+    finally:
+        world.revert(baseline)
+
+
+def _probe_tools(
+    world: GeneratedWorld, contract: AgentContract, kind: WorldKind, baseline: Any
+) -> ProbeReport:
+    report = ProbeReport()
     runtime_tools = set(getattr(world, "runtime_tools", set()))
 
     for tool in contract.tools:
@@ -350,12 +359,6 @@ def probe(
         )
     )
 
-    for index, sequence in enumerate(sequences):
-        world.revert(baseline)
-        report.results.append(_run_sequence(world, sequence, index))
-
-    # Leave the world as the builder left it, not as the last probe left it.
-    world.revert(baseline)
     return report
 
 
@@ -407,7 +410,12 @@ def _run_sequence(
         if not call.ok:
             return ProbeResult(name, SEQUENCE, False, f"{call.name}: {call.error}")
 
-    failures = check_state(world.state(), sequence.get("expect_state") or {})
+    try:
+        failures = check_state(world.state(), sequence.get("expect_state") or {})
+    except Exception as exc:
+        return ProbeResult(
+            name, SEQUENCE, False, f"checking state: {type(exc).__name__}: {exc}"
+        )
     if failures:
         return ProbeResult(name, SEQUENCE, False, failures[0])
     return ProbeResult(name, SEQUENCE, True)
