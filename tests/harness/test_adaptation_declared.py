@@ -431,6 +431,55 @@ def _binding(
     )
 
 
+def test_attached_database_query_must_precede_a_booking_in_one_call(tmp_path):
+    from fi.alk.environments.appointment_booking.build import build_environment
+    from fi.alk.harness.releases import load_tools, seal_agent_binding
+
+    root = tmp_path / "environment"
+    build_environment(root)
+    tools = load_tools(root)
+    book = next(tool for tool in tools if tool.name == "book_appointment")
+    agent_tool = {
+        "name": "book_and_list",
+        "description": "Book and list slots.",
+        "parameters": book.parameters,
+    }
+    book_step = {
+        "id": "book",
+        "tool": book.name,
+        "arguments": {name: {"arg": name} for name in book.parameters["required"]},
+    }
+    query = ToolDefinition(
+        name="sql__query",
+        description="List slots.",
+        parameters={
+            "type": "object",
+            "properties": {"sql": {"type": "string"}},
+            "required": ["sql"],
+        },
+        mutates_state=False,
+    )
+    read_step = {
+        "id": "list", "tool": query.name, "arguments": {"sql": {"fixture": "slots"}}
+    }
+
+    def seal(steps):
+        binding = _binding(
+            {"agent_tool": agent_tool["name"], "steps": steps},
+            agent_tools=[agent_tool],
+            fixtures={"slots": "SELECT * FROM slots"},
+        )
+        seal_agent_binding(
+            binding.model_dump(mode="json"),
+            environment_root=root,
+            environment_tools=[*tools, query],
+        )
+
+    seal([read_step, book_step])
+    with pytest.raises(ReleaseError, match=r"book_and_list\.list: attached database reader"):
+        seal([book_step, read_step])
+
+
 SCHEDULE = _tool(
     "schedule_visit",
     {

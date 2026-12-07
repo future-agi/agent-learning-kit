@@ -246,8 +246,8 @@ def write_index(scenarios: list[Scenario], destination: Path) -> Path:
     return path
 
 
-def read_all(destination: Path) -> list[Scenario]:
-    """Every scenario on disk, read from the folders."""
+def read_all(destination: Path, *, unreadable: list[str] | None = None) -> list[Scenario]:
+    """Read the suite and optionally collect the folder names that could not be loaded."""
     root = Path(destination) / SCENARIOS
     if not root.exists():
         return []
@@ -258,11 +258,11 @@ def read_all(destination: Path) -> list[Scenario]:
         try:
             scenario = read_folder(destination, folder.name)
         except Exception:
-            # A folder we cannot read is skipped rather than crashing the stage: the rest of the
-            # suite is still usable, and the gap shows up as a missing scenario.
-            continue
+            scenario = None
         if scenario is not None:
             found.append(scenario)
+        elif unreadable is not None:
+            unreadable.append(folder.name)
     return found
 
 

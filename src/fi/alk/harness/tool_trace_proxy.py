@@ -228,6 +228,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         self._enter()
 
+    do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = do_POST  # noqa: N815 - BaseHTTPRequestHandler API
+
     def _call(self) -> ToolCall:
         size = int(self.headers.get("content-length") or 0)
         body = self.rfile.read(size) if size else b""
@@ -310,9 +312,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(outcome.status)
         if outcome.content_type:
             self.send_header("content-type", outcome.content_type)
-        self.send_header("content-length", str(len(content)))
+        if self.command != "HEAD":
+            self.send_header("content-length", str(len(content)))
         self.end_headers()
-        self.wfile.write(content)
+        if self.command != "HEAD":
+            self.wfile.write(content)
 
     def _reply(self, status: int, payload: object) -> None:
         self._reply_raw(status, json.dumps(payload).encode())
@@ -322,7 +326,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(content)))
         self.end_headers()
-        self.wfile.write(content)
+        if self.command != "HEAD":
+            self.wfile.write(content)
 
 
 if __name__ == "__main__":

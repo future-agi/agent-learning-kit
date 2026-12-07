@@ -1901,12 +1901,16 @@ def seal_agent_binding(
             load_tools(Path(environment_root))
             if environment_tools is None
             else environment_tools,
+            servers=load_servers(Path(environment_root)),
         )
     return _sealed(binding)  # type: ignore[return-value]
 
 
 def check_tool_routed(
-    binding: AgentBindingV1, environment_tools: Sequence[ToolDefinition]
+    binding: AgentBindingV1,
+    environment_tools: Sequence[ToolDefinition],
+    *,
+    servers: Sequence[AttachedServer] = (),
 ) -> None:
     """Refuse a `tool_routed` binding that breaks §2.4.2, listing every reason, one per line."""
     if problems := binding_problems(
@@ -1915,6 +1919,12 @@ def check_tool_routed(
         fixtures=binding.fixtures,
         aliases=binding.aliases,
         environment_tools=environment_tools,
+        database_reader_tools=frozenset(
+            name
+            for server in servers
+            if server.attach.database_reader is not None
+            for name in server.tool_names()
+        ),
     ):
         raise ReleaseError("binding_invalid", "\n".join(problems))
 
