@@ -326,6 +326,15 @@ def _golden() -> dict:
     return json.loads(GOLDEN.read_text())
 
 
+def _callback_golden(name: str) -> dict:
+    # The command keeps its launch arguments; the inline bridge is the kit source being shipped.
+    before = _golden()[name]
+    command = before["run_command"]
+    assert command[-2] == "-c" and "def _load_callback()" in command[-1]
+    adapter = HERE.parents[1] / "src/fi/alk/harness/callback_http_adapter.py"
+    return {**before, "run_command": [*command[:-1], adapter.read_text(encoding="utf-8")]}
+
+
 def _callback_cases() -> list[str]:
     """The cases served by the callback adapter. None declares a runtime command, so the build now switches their
     framework spans on."""
@@ -392,7 +401,7 @@ def test_the_callback_cases_are_the_ones_the_span_switch_reaches():
 def test_a_callback_bundle_differs_only_by_the_span_switch(tmp_path, name):
     """Its environment is the one it had plus the switch, with the same tracer bindings; nothing else moves but the
     trace version, which a bundle whose spans are on carries."""
-    before, after = _golden()[name], run_case(cases()[name], tmp_path)
+    before, after = _callback_golden(name), run_case(cases()[name], tmp_path)
     assert {k: after["control_environment"][k] for k in _CALLBACK_SPAN_ENVIRONMENT} == _CALLBACK_SPAN_ENVIRONMENT
     assert after["control_environment"].get("ALK_TOOL_TRACE_BINDINGS") == before["control_environment"].get(
         "ALK_TOOL_TRACE_BINDINGS"
@@ -402,7 +411,8 @@ def test_a_callback_bundle_differs_only_by_the_span_switch(tmp_path, name):
 
 
 def test_the_agents_sdk_reading_changes_as_designed(tmp_path):
-    before, after = _golden()["agents_sdk_12_nov_reading"], run_case(cases()["agents_sdk_12_nov_reading"], tmp_path)
+    name = "agents_sdk_12_nov_reading"
+    before, after = _callback_golden(name), run_case(cases()[name], tmp_path)
     assert [m for _, m, _ in before["saved_entries"]] == ["examples.harness.openai_agents_support.agent"] * 3
     assert [(mode, module) for mode, module, _ in after["saved_entries"]] == [("unreachable", "agent")] * 3
     assert "ALK_TOOL_TRACE_BINDINGS" not in before["control_environment"]
@@ -429,7 +439,7 @@ def test_an_unreachable_entry_that_names_its_module_saves_as_it_did_and_is_now_t
     """Condition 2: the platform will see these contracts grade differently, since the calls are
     now recorded. The saved contract, the run command and the handlers don't move; the module is
     bound as saved (so a root-relative name stays as the process carries it)."""
-    before, after = _golden()[name], run_case(cases()[name], tmp_path)
+    before, after = _callback_golden(name), run_case(cases()[name], tmp_path)
     assert after["saved_sha"] == before["saved_sha"]
     assert after["sealed_sha"] == before["sealed_sha"]
     assert "ALK_TOOL_TRACE_BINDINGS" not in before["control_environment"]

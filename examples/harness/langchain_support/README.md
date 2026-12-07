@@ -18,9 +18,8 @@ which is how LangChain deploys an agent. The kit runs it with its LangGraph adap
   records each call made to the three tool functions, including the ones made from a worker
   thread.
 
-The agent and its model are built once, at import. They are not built per turn, and not run
-through the kit's callback bridge: that bridge runs each request in an event loop of its own,
-and a client built once would carry its connections into a loop that has closed.
+The agent and its model are built once, at import. Each turn uses the same model client
+on the LangGraph adapter's event loop.
 
 ## Environment
 

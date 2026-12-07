@@ -3783,6 +3783,13 @@ def resolve_environment_plan(
         if subfolder and callback_entrypoint:
             module = callback_entrypoint.partition(":")[0].replace(".", "/")
             _install_root_for(root, run_folder, run_folder / f"{module}.py")
+        if is_command_adapter or is_graph:
+            from .chat_call_runner import _chat_target_timeout_seconds, agent_chat_timeout_seconds
+
+            deadline = agent_chat_timeout_seconds(job) or _chat_target_timeout_seconds()
+            key = "ALK_LANGGRAPH_TIMEOUT_SECONDS" if is_graph else "ALK_SUBPROCESS_TIMEOUT_SECONDS"
+            # Leave time for the bridge to send its response before the caller's deadline.
+            environment[key] = str(deadline - min(1.0, deadline / 10))
         if is_graph:
             environment.update(
                 {
