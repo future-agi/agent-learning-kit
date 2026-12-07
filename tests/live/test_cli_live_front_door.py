@@ -272,6 +272,19 @@ def test_exit_policy_void_rate_above_half_exits_one_with_void_finding(
     assert payload["scenarios"][0]["scored"] is False
 
 
+def test_provider_void_is_unscored_and_retains_its_layer(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_LEARNING_LIVE_LANGCHAIN", "1")
+    run = _stub_lane_payload("void")
+    run["live_lane"]["per_repeat"] = [{"failure_layer": "provider", "quarantined": True}] * 2
+    _install_lane_stub(monkeypatch, {"s1": run})
+    _, payload = _run_cli(tmp_path, _write_manifest(tmp_path, _LANGCHAIN_STANZA))
+
+    row = payload["scenarios"][0]
+    assert row["verdict"] == "void"
+    assert row["scored"] is False
+    assert row["failure_layer"] == "provider"
+
+
 def test_exit_policy_void_rate_at_or_below_half_exits_zero_but_keeps_finding(
     tmp_path, monkeypatch
 ):

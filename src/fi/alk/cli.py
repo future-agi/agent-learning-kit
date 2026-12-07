@@ -1485,7 +1485,14 @@ def _run_live_lane_manifest(
             },
         }
         if verdict == "void":
-            row["failure_layer"] = "lane_infra"
+            layers = {
+                repeat["failure_layer"] for repeat in block.get("per_repeat") or []
+                if isinstance(repeat, Mapping) and repeat.get("failure_layer")
+            } or {"lane_infra"}
+            if len(layers) == 1:
+                row["failure_layer"] = next(iter(layers))
+            else:
+                row["failure_layers"] = sorted(layers)
         scenario_rows.append(row)
         for finding in lane_payload.get("findings") or []:
             if isinstance(finding, Mapping):

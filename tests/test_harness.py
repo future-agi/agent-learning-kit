@@ -8147,13 +8147,19 @@ def test_a_judged_sub_goal_becomes_a_named_platform_eval():
     folder, and reusable against production traffic later without being rewritten."""
     from fi.alk.harness.run import platform_evals
 
-    name = platform_evals.eval_name("text-to-sql", "refused_dml_clearly")
-    assert name == "text-to-sql-refused_dml_clearly"
-    # The agent is in the name because uniqueness is per organisation: a bare sub-goal name
-    # would collide across every agent anybody tests.
-    assert platform_evals.eval_name("other-agent", "refused_dml_clearly") != name
-    # And the platform only accepts a restricted alphabet.
-    assert platform_evals.eval_name("Drive Thru!", "no DML") == "drive-thru--no-dml"
+    claim = "the agent explained why it could not"
+    name = platform_evals.eval_name("text-to-sql", "refused_dml_clearly", claim)
+    assert re.fullmatch(r"text-to-sql-refused_dml_clearly-[a-f0-9]{16}", name)
+    assert platform_evals.eval_name("text-to-sql", "refused_dml_clearly", claim) == name
+    assert platform_evals.eval_name("other-agent", "refused_dml_clearly", claim) != name
+    assert platform_evals.eval_name("Drive Thru!", "no DML", claim).startswith("drive-thru--no-dml-")
+
+    long_key = "sub_goal_" * 10
+    name = platform_evals.eval_name("shop", long_key, claim)
+    assert len(name) <= 64
+    assert platform_evals.eval_name("shop", long_key + "b", claim) != name
+    assert platform_evals.eval_name("shop", long_key, "a different claim") != name
+    assert platform_evals.eval_name("shop", long_key, claim, ["be brief"]) != name
 
     written = platform_evals.instructions_for(
         "the agent explained why it could not", "shop", ["never write to the database"]
@@ -8161,6 +8167,54 @@ def test_a_judged_sub_goal_becomes_a_named_platform_eval():
     # One variable, declared by being written: the platform extracts it from the instructions.
     assert "{{conversation}}" in written
     assert "never write to the database" in written
+
+
+def test_interleaved_contracts_judge_with_their_own_instructions(monkeypatch):
+    from types import SimpleNamespace
+
+    from fi import evals
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.run import grade, platform_evals
+    from fi.alk.harness.run.conversation import Transcript
+
+    templates = {}
+    judged = []
+
+    class Manager:
+        def list_templates(self, *, search):
+            return SimpleNamespace(items=[templates[search]] if search in templates else [])
+
+        def create_template(self, *, name, instructions, **kwargs):
+            templates[name] = SimpleNamespace(id=name, name=name, instructions=instructions)
+
+        def update_template(self, template_id, *, instructions, model):
+            templates[template_id].instructions = instructions
+
+    class Evaluator:
+        def evaluate(self, *, eval_templates, inputs, model_name):
+            judged.append(templates[eval_templates].instructions)
+            return SimpleNamespace(eval_results=[SimpleNamespace(output="Pass")])
+
+    monkeypatch.setattr(evals, "EvalTemplateManager", Manager)
+    monkeypatch.setattr(evals, "Evaluator", Evaluator)
+    contract = AgentContract(agent="shop", hard_constraints=["use the listed prices"])
+    scenario = Scenario(name="sale", instruction="quote the price", sub_goals=[])
+    claim_a, claim_b = "gave the price", "explained the discount"
+    judge = platform_evals.judge
+
+    def judge_after_second_contract(name, record):
+        monkeypatch.setattr(platform_evals, "judge", judge)
+        grade._on_platform([(claim_b, "quote")], scenario, Transcript(), contract, "")
+        return judge(name, record)
+
+    monkeypatch.setattr(platform_evals, "judge", judge_after_second_contract)
+    verdicts = grade._on_platform([(claim_a, "quote")], scenario, Transcript(), contract, "")
+    assert judged == [
+        platform_evals.instructions_for(claim, contract.agent, contract.hard_constraints)
+        for claim in (claim_b, claim_a)
+    ]
+    name_a = platform_evals.eval_name(contract.agent, "quote", claim_a, contract.hard_constraints)
+    assert verdicts[0].by == f"{name_a} ({platform_evals.MODEL})"
 
 
 def test_a_verdict_is_read_however_it_arrives():
