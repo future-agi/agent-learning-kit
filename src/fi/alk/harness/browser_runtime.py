@@ -70,6 +70,43 @@ def read_simulated_sites(
     return tuple(sites.items())
 
 
+def read_surface_config(
+    work_directory: Path,
+    *,
+    bundle_metadata: Mapping[str, Any] | None = None,
+) -> Any:
+    """Fail-loud reader for ``SurfaceConfig`` (browser sites, simulated sites, local world, viewport,
+    host overrides, read-only writes, storage state, desktop) from ``job.json`` + sealed bundle metadata.
+
+    Returns ``None`` when neither the job nor the bundle declares any browser or desktop surface.
+    Malformed ``job.json`` or invalid surface fields fail the spawn loudly via ``ProcessRuntimeError``.
+    """
+    from .browser_environment import SIMULATED_SITES, SitesProblem, surface_config
+    from .process_runtime import read_job_json
+
+    bundle_sim = read_simulated_sites(bundle_metadata)
+    raw = read_job_json(work_directory, _browser_unknown)
+    if raw is None and not bundle_sim:
+        return None
+    metadata: dict[str, Any] = (
+        dict(raw["metadata"])
+        if isinstance(raw, dict) and isinstance(raw.get("metadata"), dict)
+        else {}
+    )
+    if bundle_sim:
+        bundle_entries = [{"host": host, "capability": cap} for host, cap in bundle_sim]
+        existing_sim = metadata.get(SIMULATED_SITES)
+        if existing_sim is None:
+            metadata[SIMULATED_SITES] = bundle_entries
+        elif isinstance(existing_sim, list):
+            metadata[SIMULATED_SITES] = [*existing_sim, *bundle_entries]
+    try:
+        cfg = surface_config(metadata)
+    except SitesProblem as problem:
+        raise _browser_unknown(problem.failure.message) from problem
+    return cfg if (cfg.has_browser or cfg.has_desktop) else None
+
+
 def read_browser_allowed_sites(
     work_directory: Path,
     *,
@@ -153,11 +190,35 @@ def contract_needs_browser(bundle_dir: Path | None) -> bool:
 
 
 def has_browser_sites(context: SpawnContext) -> bool:
-    return context.browser_allowed_sites is not None or bool(context.simulated_sites)
+    cfg = getattr(context, "surface_config", None)
+    return (
+        context.browser_allowed_sites is not None
+        or bool(context.simulated_sites)
+        or (cfg is not None and (cfg.has_browser or cfg.has_desktop))
+    )
 
 
 def browser_started(context: SpawnContext) -> bool:
+    cfg = getattr(context, "surface_config", None)
+    if cfg is not None and (cfg.has_desktop or cfg.local_world):
+        return True
     return has_browser_sites(context) and context.needs_browser
+
+
+def _local_world_http_ports(endpoints: Mapping[str, RuntimeEndpoint]) -> tuple[int, ...]:
+    ports: list[int] = []
+    for ep in endpoints.values():
+        if ep.protocol != "http":
+            continue
+        parsed = urlsplit(ep.address)
+        host = (parsed.hostname or "").strip().lower()
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if host in ("127.0.0.1", "localhost", "::1") and port is not None and 1 <= port <= 65535:
+            ports.append(port)
+    return tuple(dict.fromkeys(ports))
 
 
 def simulated_site_routes(
@@ -213,11 +274,15 @@ def simulated_site_routes(
 def world_browser_environment(
     context: SpawnContext, world_index: int, endpoints: dict[str, RuntimeEndpoint]
 ) -> dict[str, str]:
-    """The browser's address for the agent's process: the world's browser, started anew on an empty profile at each
-    spawn of the world; nothing where the environment gives the agent no browser."""
+    """The browser/desktop address for the agent's process: single lifecycle owner for both browser
+    and desktop worlds, always fronted by a refusing ``BrowserProxy``."""
+    cfg = getattr(context, "surface_config", None)
+    if cfg is not None and cfg.has_desktop:
+        return _world_desktop_environment(context, world_index, endpoints, cfg)
     if not browser_started(context):
         return {}
     routes = simulated_site_routes(context, world_index, endpoints)
+    local_ports = _local_world_http_ports(endpoints) if (cfg is not None and cfg.local_world) else ()
     browser = context.browsers.get(world_index)
     if browser is None:
         database = next(
@@ -229,7 +294,11 @@ def world_browser_environment(
                 "browser: the world has no postgres endpoint to hold its action log; the browser's refused sites are "
                 "refused but not recorded"
             )
-        make = context.browser_factory or kit_browser_factory(context)
+        make = context.browser_factory or (
+            kit_browser_factory(context, allow_local_world_ports=local_ports)
+            if local_ports
+            else kit_browser_factory(context)
+        )
         try:
             browser = make(world_index, log)
         except OSError as exc:
@@ -264,13 +333,92 @@ def world_browser_environment(
     return browser.environment()
 
 
-def kit_browser_factory(context: SpawnContext) -> Callable[[int, Any], Any]:
-    """Makes a world's `KitBrowser`: Chromium from the image, run as the agent's user through the context's runner,
+def _world_desktop_environment(
+    context: SpawnContext,
+    world_index: int,
+    endpoints: dict[str, RuntimeEndpoint],
+    cfg: Any,
+) -> dict[str, str]:
+    """Start or reuse a world's ``DesktopSession`` fronted by a refusing ``BrowserProxy``."""
+    from .desktop_door import DesktopSession
+    from .kit_browser import BrowserProxy
+    from .process_runtime import _resolve_process_user
+
+    desktop = context.desktops.get(world_index)
+    if desktop is None:
+        database = next(
+            (one for one in endpoints.values() if one.protocol == "postgres"), None
+        )
+        log = PostgresLog(database.address) if database is not None else None
+        routes = simulated_site_routes(context, world_index, endpoints)
+        local_ports = _local_world_http_ports(endpoints) if cfg.local_world else ()
+        sim_hosts = {host.strip().lower().rstrip(".") for host, _ in context.simulated_sites}
+        live_sites = tuple(
+            site
+            for site in (context.browser_allowed_sites or cfg.allowed_sites or ())
+            if site.strip().lower().rstrip(".") not in sim_hosts
+        )
+        proxy = BrowserProxy(
+            live_sites,
+            log,
+            routes=routes,
+            host_overrides=dict(cfg.host_overrides),
+            read_only_writes=bool(cfg.read_only_writes),
+            allow_local_world_ports=local_ports,
+        )
+        user = _resolve_process_user(
+            ProcessUser.SVC_AGENT,
+            resolver=context.user_resolver,
+            require=context.require_declared_user,
+            process_name="desktop",
+            stage="desktop",
+            domain=FailureDomain.INFRASTRUCTURE,
+        )
+        uid = user.pw_uid if user is not None else None
+        gid = user.pw_gid if user is not None else None
+        world_dir = context.work_directory / "worlds" / f"w{world_index}"
+        desktop = DesktopSession(
+            world_dir,
+            width=cfg.desktop.width,
+            height=cfg.desktop.height,
+            proxy_url=proxy.url,
+            host_overrides=dict(cfg.host_overrides),
+            storage_state_path=cfg.storage_state,
+            enable_vnc=cfg.desktop.enable_vnc,
+            start_browser=True,
+            uid=uid,
+            gid=gid,
+            log=log,
+        )
+        desktop._owned_proxy = proxy  # type: ignore[attr-defined]
+        context.desktops[world_index] = desktop
+        try:
+            desktop.start()
+        except BaseException:
+            context.desktops.pop(world_index, None)
+            try:
+                desktop.close()
+            finally:
+                proxy.close()
+            raise
+    env = dict(desktop.environment())
+    if cfg.first_page:
+        env["BROWSER_FIRST_PAGE"] = cfg.first_page
+    return env
+
+
+def kit_browser_factory(
+    context: SpawnContext,
+    *,
+    allow_local_world_ports: tuple[int, ...] = (),
+) -> Callable[[int, Any], Any]:
+    """Makes a world's `KitBrowser`: Chromium over private `--remote-debugging-pipe` + `CdpProxy`,
     with its profile in the world's scratch and its state where only the kit writes."""
     from .kit_browser import KitBrowser, chromium_binary
     from .process_runtime import (
         _resolve_process_user,
         _terminate_and_wait,
+        default_process_runner,
         world_scratch_dir,
     )
 
@@ -289,17 +437,25 @@ def kit_browser_factory(context: SpawnContext) -> Callable[[int, Any], Any]:
     )
     uid = user.pw_uid if user is not None else None
     gid = user.pw_gid if user is not None else None
+    cfg = getattr(context, "surface_config", None)
+    use_custom_runner = context.runner is not default_process_runner
 
     def make(world_index: int, log: Any) -> Any:
         state = context.work_directory / "browser-state" / f"w{world_index}.json"
         state.parent.mkdir(parents=True, exist_ok=True)
 
-        def launch(
-            argv: list[str], cwd: Path, env: dict[str, str], log_path: Path
-        ) -> Any:
-            return context.runner(
-                argv, cwd=cwd, env=env, log_path=log_path, user=uid, group=gid
-            )
+        launch_fn = None
+        stop_fn = None
+        if use_custom_runner:
+            def launch(
+                argv: list[str], cwd: Path, env: dict[str, str], log_path: Path
+            ) -> Any:
+                return context.runner(
+                    argv, cwd=cwd, env=env, log_path=log_path, user=uid, group=gid
+                )
+
+            launch_fn = launch
+            stop_fn = lambda handle: _terminate_and_wait(handle)  # noqa: E731
 
         def prepare(profile: Path) -> None:
             # The profile is the agent's, and so is the browser's log, which the runner hands to the user it starts
@@ -310,9 +466,10 @@ def kit_browser_factory(context: SpawnContext) -> Callable[[int, Any], Any]:
         sim_hosts = {
             host.strip().lower().rstrip(".") for host, _ in context.simulated_sites
         }
+        raw_sites = context.browser_allowed_sites or (cfg.allowed_sites if cfg is not None else ())
         live_sites = tuple(
             site
-            for site in (context.browser_allowed_sites or ())
+            for site in (raw_sites or ())
             if site.strip().lower().rstrip(".") not in sim_hosts
         )
         return KitBrowser(
@@ -323,8 +480,17 @@ def kit_browser_factory(context: SpawnContext) -> Callable[[int, Any], Any]:
                 context.work_directory, world_index, KIT_BROWSER_FOLDER
             ),
             state_path=state,
-            launch=launch,
-            stop=lambda handle: _terminate_and_wait(handle),
+            launch=launch_fn,
+            stop=stop_fn,
+            host_overrides=dict(cfg.host_overrides) if cfg is not None else None,
+            read_only_writes=bool(cfg.read_only_writes) if cfg is not None else False,
+            allow_local_world_ports=allow_local_world_ports,
+            width=cfg.viewport_width if cfg is not None else 1280,
+            height=cfg.viewport_height if cfg is not None else 800,
+            storage_state_path=cfg.storage_state if cfg is not None else None,
+            first_page=cfg.first_page if cfg is not None else None,
+            uid=uid,
+            gid=gid,
             prepare=prepare,
             retain_log=context.retain_process_log,
         )
@@ -336,10 +502,55 @@ def browser_metadata(context: SpawnContext, world_index: int) -> dict[str, Any]:
     """What the world's runtime says of its browser, for the trial's notices."""
     if not has_browser_sites(context):
         return {}
-    if not context.needs_browser:
+    if not browser_started(context):
         return {"browser": {"state": "not_started"}}
     browser = context.browsers.get(world_index)
-    return {"browser": browser.metadata()} if browser is not None else {}
+    if browser is not None:
+        return {"browser": browser.metadata()}
+    return {}
+
+
+def reset_world_surface(context: SpawnContext, world_index: int) -> None:
+    """Reset per-world browser/desktop surface and proxy logs between scenarios. Logged, never raised."""
+    desktop = context.desktops.get(world_index)
+    if desktop is not None:
+        try:
+            desktop.reset()
+        except Exception:  # noqa: BLE001 - one surface reset failure must not abort world reset
+            logger.warning(
+                "world %s: desktop reset failed; continuing world reset",
+                world_index,
+                exc_info=True,
+            )
+        owned_proxy = getattr(desktop, "_owned_proxy", None)
+        if owned_proxy is not None:
+            try:
+                owned_proxy.clear_requests_log()
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "world %s: desktop proxy log clear failed", world_index, exc_info=True
+                )
+    else:
+        browser = context.browsers.get(world_index)
+        if browser is not None:
+            reset_fn = getattr(browser, "reset", None)
+            if callable(reset_fn):
+                try:
+                    reset_fn()
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "world %s: browser reset failed; continuing world reset",
+                        world_index,
+                        exc_info=True,
+                    )
+    proxy = context.egress_proxies.get(world_index)
+    if proxy is not None:
+        try:
+            proxy.clear_requests_log()
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "world %s: egress proxy log clear failed", world_index, exc_info=True
+            )
 
 
 def stop_browser(context: SpawnContext, world_index: int) -> None:
@@ -358,7 +569,29 @@ def stop_browser(context: SpawnContext, world_index: int) -> None:
 
 
 def close_browsers(context: SpawnContext, world_index: int | None = None) -> None:
-    """Stop one world's browser, or every world's, and close its proxy and relay. Logged, never raised."""
+    """Stop one world's browser/desktop, or every world's, and close its proxy and CDP proxy. Logged, never raised."""
+    for index in [world_index] if world_index is not None else list(context.desktops):
+        desktop = context.desktops.pop(index, None)
+        if desktop is None:
+            continue
+        owned_proxy = getattr(desktop, "_owned_proxy", None)
+        try:
+            desktop.close()
+        except Exception:  # noqa: BLE001 - teardown reaches the end whatever one desktop does
+            logger.warning(
+                "teardown: the desktop of world %s did not close cleanly",
+                index,
+                exc_info=True,
+            )
+        if owned_proxy is not None:
+            try:
+                owned_proxy.close()
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "teardown: the desktop proxy of world %s did not close cleanly",
+                    index,
+                    exc_info=True,
+                )
     for index in [world_index] if world_index is not None else list(context.browsers):
         browser = context.browsers.pop(index, None)
         if browser is None:

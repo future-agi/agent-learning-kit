@@ -68,7 +68,25 @@ def test_catalog_contains_four_authentic_public_benchmarks_and_canonical_fields(
         "tau-bench-retail",
         "tau-bench-airline",
         "tau2-bench",
+        "tau2-bench-retail",
+        "tau2-bench-airline",
+        "tau2-bench-banking-knowledge",
         "terminal-bench",
+        "bfcl-v3-simple",
+        "bfcl-v3-multiple",
+        "bfcl-v3-parallel",
+        "bfcl-v3-multi-turn",
+        "toolbench-g1-g3",
+        "reasoning-core-symbolic",
+        "gsm8k",
+        "math-500",
+        "humaneval-plus",
+        "mbpp-plus",
+        "terminal-bench-2",
+        "endless-terminals",
+        "ctf-security-bench",
+        "swe-bench-verified",
+        "swe-rebench-v2",
     }
     assert "acme-private-support-bench" not in specs
 
@@ -1075,16 +1093,20 @@ def test_cli_public_benchmarks_end_to_end(
     assert cli_main(["public-benchmarks", "list", "--json"]) == 0
     listed = json.loads(capsys.readouterr().out)
     ids = {b["id"] for b in listed["benchmarks"]}
-    assert ids == {
+    assert {
         "tau-bench-retail",
         "tau-bench-airline",
         "tau2-bench",
         "terminal-bench",
-    }
+        "swe-bench-verified",
+        "bfcl-v3-parallel",
+        "terminal-bench-2",
+    }.issubset(ids)
+    assert len(ids) == 22
 
     assert cli_main(["bench", "public", "list", "--json"]) == 0
     alias_listed = json.loads(capsys.readouterr().out)
-    assert len(alias_listed["benchmarks"]) == 4
+    assert len(alias_listed["benchmarks"]) == 22
 
     rc = cli_main(
         [

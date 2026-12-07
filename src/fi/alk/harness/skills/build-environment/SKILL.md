@@ -822,3 +822,16 @@ each scenario for, and the sub-goals with how many are settled by code.
 
 Then say plainly anything you were unsure about, especially where the contract was thin and you
 had to decide.
+
+## Browser and Desktop (Computer-Use) Worlds
+
+When the contract carries `environment_needs: ["browser"]` or `["desktop"]`, the harness runs a
+managed Chromium instance over a private debugging pipe behind an authenticated CDP proxy
+(`ALK_BROWSER_CDP_URL`) and, for desktop agents, a per-world Xvfb + Openbox screen (`DISPLAY`,
+`ALK_DESKTOP_URL`, `ALK_DESKTOP_WORKSPACE`) with a headed Chromium inside it.
+
+- **Local world mode:** stand up the agent's local web app/DB (or seed desktop workspace files in
+  `ALK_DESKTOP_WORKSPACE`) and map any expected domain via `metadata.browser_host_overrides`.
+- **Allowlisted staging/live mode:** verify `metadata.browser_allowed_sites` matches the target
+  hosts; enable `metadata.browser_read_only_writes` if mutations on staging must be blocked.
+- All browser/desktop actions and blocked egress calls are logged through `WorldDoor`.

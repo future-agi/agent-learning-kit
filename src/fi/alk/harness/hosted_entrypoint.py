@@ -766,10 +766,11 @@ class ProcessWorldFactory:
     a container's own lifecycle, matching a hosted world where `ProcessRuntimeProvider` already
     owns the postgres process."""
 
-    def __init__(self, work_directory: Path, bundle_dir: Path | None = None) -> None:
+    def __init__(self, work_directory: Path, bundle_dir: Path | None = None, *, surface_lookup: Any = None) -> None:
         from .world.observation import load_observations
 
         self._work_directory = work_directory
+        self._surface_lookup = surface_lookup
         self._observations = load_observations(bundle_dir)
         # A release's scenario code is authored with its environment, so it runs isolated; a
         # submitted agent's runs as it always did.
@@ -783,16 +784,28 @@ class ProcessWorldFactory:
         row_counts = row_counts_for_capability(build_output, endpoint.capability)
         # The world's own SQL runs as its role; the harness keeps its own address for a snapshot and a restore.
         store = attached_world_store(endpoint)
+        browser, desktop = (
+            self._surface_lookup(runtime.world_index)
+            if self._surface_lookup is not None
+            else (None, None)
+        )
+        workspace_roots = dict(runtime.metadata.get("workspace_roots", {}))
+        if desktop is not None:
+            workspace_roots.setdefault("desktop", str(desktop.workspace_dir))
+        if browser is not None:
+            workspace_roots.setdefault("downloads", str(browser.downloads_dir))
         return await asyncio.to_thread(
             HostedWorld,
             store,
             runtime.world_index,
             rng,
             row_counts,
-            workspace_roots=runtime.metadata.get("workspace_roots", {}),
+            workspace_roots=workspace_roots,
             endpoints=http_endpoints(runtime),
             observations=self._observations,
             isolated=self._from_release,
+            browser=browser,
+            desktop=desktop,
         )
 
 
@@ -1189,6 +1202,10 @@ _ARTIFACT_LEVEL_FORBIDDEN_KINDS: dict[ArtifactLevel, frozenset[ob.ArtifactKind]]
             ob.ArtifactKind.RECORDING_STEREO,
             ob.ArtifactKind.RECORDING_CUSTOMER,
             ob.ArtifactKind.RECORDING_ASSISTANT,
+            ob.ArtifactKind.RECORDING_VIDEO,
+            ob.ArtifactKind.VISUAL_TIMELINE,
+            ob.ArtifactKind.SCREENSHOT,
+            ob.ArtifactKind.CUA_GUARDS,
             ob.ArtifactKind.TRACE,
             ob.ArtifactKind.TOOL_TRACE,
             ob.ArtifactKind.TRANSCRIPT,
@@ -1202,6 +1219,10 @@ _ARTIFACT_LEVEL_FORBIDDEN_KINDS: dict[ArtifactLevel, frozenset[ob.ArtifactKind]]
             ob.ArtifactKind.RECORDING_STEREO,
             ob.ArtifactKind.RECORDING_CUSTOMER,
             ob.ArtifactKind.RECORDING_ASSISTANT,
+            ob.ArtifactKind.RECORDING_VIDEO,
+            ob.ArtifactKind.VISUAL_TIMELINE,
+            ob.ArtifactKind.SCREENSHOT,
+            ob.ArtifactKind.CUA_GUARDS,
             ob.ArtifactKind.OTHER,
         }
     ),
@@ -4258,6 +4279,8 @@ async def run_job(
             monotonic_clock=deps.monotonic_clock,
         )
         from .benchmark_world_dispatch import (
+            _compute_verifier_source_digest,
+            _verify_expected_suite_digest,
             build_hosted_benchmark_agent_driver,
             build_hosted_tau2_user_simulator_driver,
             is_benchmark_world_release,
@@ -4268,6 +4291,7 @@ async def run_job(
             bundle_dir if is_benchmark_world_release(bundle_dir) else None
         )
         benchmark_suite_path: Path | None = None
+        benchmark_expected_suite_digest: str | None = None
         benchmark_agent_driver = None
         benchmark_user_simulator_driver = None
         if benchmark_release_path is not None:
@@ -4278,6 +4302,30 @@ async def run_job(
                 bundle_dir / "user_simulator"
             ).is_dir():
                 benchmark_suite_path = bundle_dir
+            pinned_suite_digest = (
+                getattr(job, "benchmark_suite_digest", None)
+                or getattr(job, "suite_digest", None)
+                or None
+            )
+            if benchmark_suite_path is not None and (
+                benchmark_suite_path.is_file()
+                or (benchmark_suite_path / "suite_release.tar.gz").is_file()
+                or (benchmark_suite_path / "verifier").exists()
+            ):
+                computed_suite_digest = _compute_verifier_source_digest(
+                    benchmark_suite_path
+                )
+                if pinned_suite_digest is not None:
+                    _verify_expected_suite_digest(
+                        benchmark_suite_path,
+                        str(pinned_suite_digest),
+                        actual_source_digest=computed_suite_digest,
+                    )
+                    benchmark_expected_suite_digest = str(pinned_suite_digest)
+                else:
+                    benchmark_expected_suite_digest = computed_suite_digest
+            elif pinned_suite_digest is not None:
+                benchmark_expected_suite_digest = str(pinned_suite_digest)
             benchmark_agent_driver = build_hosted_benchmark_agent_driver(
                 call_runner,
                 scenarios=scenarios,
@@ -4304,6 +4352,7 @@ async def run_job(
             worker_names=contract_worker_names(bundle_dir),
             benchmark_release_path=benchmark_release_path,
             benchmark_suite_path=benchmark_suite_path,
+            benchmark_expected_suite_digest=benchmark_expected_suite_digest,
             benchmark_agent_driver=benchmark_agent_driver,
             benchmark_user_simulator_driver=benchmark_user_simulator_driver,
         )

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from fi.alk.harness import provider_import
 from fi.alk.harness.provider_import import (
     ProviderImportError,
     ProviderImportSpec,
@@ -284,6 +285,81 @@ def _legacy_retell_profile_with_inline_links() -> dict:
     }
 
 
+def _retell_context() -> ProviderContext:
+    return ProviderContext(
+        attempt_id="attempt-1",
+        world_id="0",
+        provider="retell",
+        public_base_url="https://world.example",
+        event_url="https://world.example/provider/events",
+        tool_base_url="https://world.example/provider/tools",
+        provider_resource_prefix="alk-attempt-1-w0",
+        idempotency_key="attempt-1:0:retell",
+        expires_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+
+def _retell_spec(digest: str) -> ProviderImportSpec:
+    return ProviderImportSpec(
+        type="retell",
+        source_target_id="source-agent",
+        public_capability="tools",
+        environment_tools=[],
+        profile_digest=digest,
+    )
+
+
+def _assert_legacy_retell_state_prompt(
+    live_state_prompt: str,
+    legacy_state_prompt: str,
+    opposite_state_prompt: str | None,
+) -> None:
+    # general_prompt keeps ?x=1 in the hand-written old profile so the primary digest never
+    # matches and clone_provider_target always evaluates state_prompt through the frozen old rule.
+    legacy_profile = {
+        **_legacy_retell_profile_with_inline_links(),
+        "states": [{"name": "intake", "state_prompt": legacy_state_prompt}],
+    }
+    legacy_digest = provider_profile_digest(legacy_profile)
+    inspect_request, _ = _retell_with_inline_links(state_prompt=live_state_prompt)
+    new_digest = provider_profile_digest(
+        inspect_provider_target(
+            "retell",
+            source_target_id="source-agent",
+            api_key="key",
+            request=inspect_request,
+        )
+    )
+    assert legacy_digest != new_digest
+
+    request, _ = _retell_with_inline_links(state_prompt=live_state_prompt)
+    receipt = clone_provider_target(
+        _retell_spec(legacy_digest),
+        context=_retell_context(),
+        api_key="key",
+        request=request,
+    )
+    assert receipt.target.id == "cloned-agent"
+
+    if opposite_state_prompt is not None:
+        opposite_profile = {
+            **_legacy_retell_profile_with_inline_links(),
+            "states": [{"name": "intake", "state_prompt": opposite_state_prompt}],
+        }
+        refused_request, refused_calls = _retell_with_inline_links(
+            state_prompt=live_state_prompt
+        )
+        with pytest.raises(ProviderImportError) as raised:
+            clone_provider_target(
+                _retell_spec(provider_profile_digest(opposite_profile)),
+                context=_retell_context(),
+                api_key="key",
+                request=refused_request,
+            )
+        assert str(raised.value).startswith("provider_configuration_changed")
+        assert not [call for call in refused_calls if call[0] != "GET"]
+
+
 def test_a_vapi_binding_sealed_before_inline_links_were_cleaned_still_runs():
     legacy_digest = provider_profile_digest(_legacy_vapi_profile_with_inline_links())
     inspect_request, _ = _vapi_with_inline_links()
@@ -319,27 +395,12 @@ def test_a_retell_binding_sealed_before_inline_links_were_cleaned_still_runs():
     )
     assert legacy_digest != new_digest
 
-    retell_context = ProviderContext(
-        attempt_id="attempt-1",
-        world_id="0",
-        provider="retell",
-        public_base_url="https://world.example",
-        event_url="https://world.example/provider/events",
-        tool_base_url="https://world.example/provider/tools",
-        provider_resource_prefix="alk-attempt-1-w0",
-        idempotency_key="attempt-1:0:retell",
-        expires_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-    )
-    spec = ProviderImportSpec(
-        type="retell",
-        source_target_id="source-agent",
-        public_capability="tools",
-        environment_tools=[],
-        profile_digest=legacy_digest,
-    )
     request, calls = _retell_with_inline_links()
     receipt = clone_provider_target(
-        spec, context=retell_context, api_key="key", request=request
+        _retell_spec(legacy_digest),
+        context=_retell_context(),
+        api_key="key",
+        request=request,
     )
     assert receipt.target.id == "cloned-agent"
     assert [method for method, _ in calls] == [
@@ -439,26 +500,102 @@ def test_a_legacy_sealed_binding_with_inline_credential_and_plain_query_links_st
     )
     assert legacy_digest != new_digest
 
-    retell_context = ProviderContext(
-        attempt_id="attempt-1",
-        world_id="0",
-        provider="retell",
-        public_base_url="https://world.example",
-        event_url="https://world.example/provider/events",
-        tool_base_url="https://world.example/provider/tools",
-        provider_resource_prefix="alk-attempt-1-w0",
-        idempotency_key="attempt-1:0:retell",
-        expires_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-    )
-    spec = ProviderImportSpec(
-        type="retell",
-        source_target_id="source-agent",
-        public_capability="tools",
-        environment_tools=[],
-        profile_digest=legacy_digest,
-    )
     request, _ = _retell_with_inline_links(state_prompt=live_state_prompt)
     receipt = clone_provider_target(
-        spec, context=retell_context, api_key="key", request=request
+        _retell_spec(legacy_digest),
+        context=_retell_context(),
+        api_key="key",
+        request=request,
     )
     assert receipt.target.id == "cloned-agent"
+
+
+@pytest.mark.parametrize(
+    ("live_state_prompt", "legacy_state_prompt", "opposite_state_prompt"),
+    [
+        (
+            "https://acme.example/kb?x=1 lists the policy.",
+            "https://acme.example/kb lists the policy.",
+            "https://acme.example/kb?x=1 lists the policy.",
+        ),
+        (
+            "Post to https://bot:pw@hooks.example/call after intake.",
+            "Post to https://hooks.example/call after intake.",
+            "Post to https://bot:pw@hooks.example/call after intake.",
+        ),
+        (
+            "Check https://hooks.example/call?token=abc after intake.",
+            "Check https://hooks.example/call after intake.",
+            "Check https://hooks.example/call?token=abc after intake.",
+        ),
+        (
+            "Check https://hooks.example/call?page=1&sig=abc after intake.",
+            "Check https://hooks.example/call after intake.",
+            "Check https://hooks.example/call?page=1&sig=abc after intake.",
+        ),
+        (
+            "Check https://hooks.example/call?ref=1234567890123456 after intake.",
+            "Check https://hooks.example/call after intake.",
+            "Check https://hooks.example/call?ref=1234567890123456 after intake.",
+        ),
+        (
+            "Check https://hooks.example/call#1234567890123456 after intake.",
+            "Check https://hooks.example/call after intake.",
+            "Check https://hooks.example/call#1234567890123456 after intake.",
+        ),
+        (
+            "Check https://hooks.example/call?ref=123456789012345 after intake.",
+            "Check https://hooks.example/call?ref=123456789012345 after intake.",
+            "Check https://hooks.example/call after intake.",
+        ),
+        # Discriminating case for the "left as written" branch: changing the old rule to clean
+        # plain inline links strips ?page=2 and breaks this digest.
+        (
+            "See https://acme.example/kb?page=2 after intake.",
+            "See https://acme.example/kb?page=2 after intake.",
+            "See https://acme.example/kb after intake.",
+        ),
+        # Guard confirming a query-free link also passes through unchanged under the fallback.
+        (
+            "See https://acme.example/kb after intake.",
+            "See https://acme.example/kb after intake.",
+            None,
+        ),
+    ],
+    ids=[
+        "starts-with-link",
+        "user-part",
+        "secret-query-name",
+        "signed-query-name",
+        "long-query-value",
+        "long-bare-fragment",
+        "max-plain-query-value-kept",
+        "short-plain-query-left-as-written",
+        "plain-link-left-as-written",
+    ],
+)
+def test_a_legacy_sealed_binding_pins_every_branch_of_the_old_link_rule(
+    live_state_prompt, legacy_state_prompt, opposite_state_prompt
+):
+    _assert_legacy_retell_state_prompt(
+        live_state_prompt, legacy_state_prompt, opposite_state_prompt
+    )
+
+
+_FROZEN_SIGNED_ENDINGS = ("sig", "signature", "key", "code", "jwt", "session", "sid")
+
+
+def test_the_old_link_rule_signed_query_endings_list_is_exact():
+    assert provider_import._SIGNED_ENDINGS == _FROZEN_SIGNED_ENDINGS
+
+
+@pytest.mark.parametrize("ending", _FROZEN_SIGNED_ENDINGS)
+def test_a_legacy_sealed_binding_pins_every_signed_query_ending(ending):
+    live_state_prompt = (
+        f"Check https://hooks.example/call?page=1&{ending}=abc after intake."
+    )
+    _assert_legacy_retell_state_prompt(
+        live_state_prompt,
+        "Check https://hooks.example/call after intake.",
+        live_state_prompt,
+    )
