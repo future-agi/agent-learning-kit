@@ -2973,11 +2973,37 @@ def _dispatch_metadata(
 # never executed in this module's own test lane (§0: assumed on PATH, never required in tests).
 
 
+def _resolve_postgres_binary(name: str) -> str:
+    """Resolve ``initdb``/``postgres`` even on Ubuntu/Debian/Homebrew hosts where PostgreSQL
+    installs server binaries outside ``PATH`` (e.g. ``/usr/lib/postgresql/16/bin``)."""
+    if shutil.which(name):
+        return name
+    search_roots = (
+        Path("/usr/lib/postgresql"),
+        Path("/opt/homebrew/opt"),
+        Path("/usr/local/opt"),
+    )
+    candidates: list[Path] = []
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for entry in root.iterdir():
+            if root.name != "postgresql" and not entry.name.startswith("postgresql"):
+                continue
+            binary = entry / "bin" / name
+            if binary.is_file() and os.access(binary, os.X_OK):
+                candidates.append(binary)
+    if candidates:
+        candidates.sort(key=lambda p: p.as_posix())
+        return str(candidates[-1])
+    return name
+
+
 def postgres_bootstrap_argv(
     *, data_dir: Path, credentials: EngineCredentials, pwfile: Path
 ) -> list[str]:
     return [
-        "initdb",
+        _resolve_postgres_binary("initdb"),
         "-D",
         str(data_dir),
         "-U",
@@ -3004,7 +3030,7 @@ def postgres_daemon_argv(*, data_dir: Path, port: int) -> list[str]:
     # canary, probes) — nothing ever dials the unix socket, so `-k ""` closes that listening
     # surface entirely instead of leaving it open at `data_dir` unused.
     return [
-        "postgres",
+        _resolve_postgres_binary("postgres"),
         "-D",
         str(data_dir),
         "-p",

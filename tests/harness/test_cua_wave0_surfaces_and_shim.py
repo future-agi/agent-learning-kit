@@ -1154,3 +1154,27 @@ def test_g10_memory_admission_estimates_by_environment_needs(tmp_path: Path) -> 
         fake_bundle, bundle_dir, work_dir
     )
     assert set(resolved) == {"browser", "desktop"}
+
+
+def test_resolve_postgres_binary_finds_ubuntu_lib_postgresql(tmp_path, monkeypatch):
+    """On Ubuntu/Debian hosts where initdb/postgres live in /usr/lib/postgresql/*/bin outside PATH,
+    postgres_bootstrap_argv and postgres_daemon_argv resolve them cleanly."""
+    import shutil
+    from fi.alk.harness import process_runtime
+
+    fake_pg = tmp_path / "usr" / "lib" / "postgresql" / "16" / "bin"
+    fake_pg.mkdir(parents=True)
+    fake_initdb = fake_pg / "initdb"
+    fake_initdb.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_initdb.chmod(0o755)
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    orig_path = process_runtime.Path
+
+    def _patched_path(value):
+        if str(value) == "/usr/lib/postgresql":
+            return tmp_path / "usr" / "lib" / "postgresql"
+        return orig_path(value)
+
+    monkeypatch.setattr(process_runtime, "Path", _patched_path)
+    assert process_runtime._resolve_postgres_binary("initdb") == str(fake_initdb)
