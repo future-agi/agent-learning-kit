@@ -1,3 +1,21 @@
+---
+kind: agent-learning.docs-page.v1
+track: reference
+objective: reliability
+stage: simulate
+backing:
+  - examples/sdk_simulation_contract.py
+artifact_kinds: []
+commands:
+  - agent-learn doctor
+postcondition: python -c "from fi.alk.harness.outbound import BEST_EFFORT_V14_EVENT_TYPES; assert len(BEST_EFFORT_V14_EVENT_TYPES) == 6; print('ok')"
+claims: []
+doctor_checks:
+  - missing_engine_modules
+  - public_boundary_passed
+opt_in_lane: false
+---
+
 # Hosted Outbound Event Vocabulary (v1.4)
 
 Hosted harness workers (`alk-harness-worker`, `fi.alk.harness.hosted_entrypoint`) report
@@ -52,11 +70,11 @@ run visibility only.
 | Type | Payload fields | Emitted | Flush |
 |---|---|---|---|
 | `heartbeat` | `{active: [scenario_key], queued: int >= 0}` (`active` capped at 5000 items and trimmed to fit 32 KiB) | Every `5 s` while the job runs, including during provisioning | Immediate |
-| `scenario_turn` | `{scenario_key, turn: int >= 0, role: "caller"\|"agent"\|"worker"\|"system", participant: str <= 120, start_ms: int >= 0, end_ms: int\|null, text: str <= 4000, truncated: bool, interrupted: bool, tool_calls: [{id, name, status: "pending"\|"ok"\|"error", latency_ms: int\|null, args_preview: str <= 500, result_preview: str <= 500}], handoff: {from, to}\|null}` | After each completed turn (voice utterance end, chat message, incremental tool-trace / MCP updates) | Periodic (`<= 2 s`) |
+| `scenario_turn` | `{scenario_key, turn: int >= 0, role: "caller"\|"agent"\|"worker"\|"system", participant: str <= 120, start_ms: int >= 0, end_ms: int\|null, text: str <= 4000, truncated: bool, interrupted: bool, tool_calls: [{id, name, status: "pending"\|"ok"\|"error", latency_ms: int\|null, args_preview: str <= 500, result_preview: str <= 500}], handoff: {from, to}\|null}` (`tool_calls[].status` moves from `pending` to `ok` or `error`; `latency_ms` is `null` while `pending`) | After each completed turn (voice utterance end, chat message, incremental tool-trace / MCP updates) | Periodic (`<= 2 s`) |
 | `scenario_grading` | `{scenario_key}` | When a trial call ends and grading begins across voice, chat, and MCP paths | Immediate |
 | `provider_paused` | `{provider: str <= 64, status_code: 429\|503, retry_after_s: int 0..3600, queued: int >= 0}` | When Vapi or Retell returns a retryable `429`/`503` that pauses new call dispatch | Immediate |
 | `provider_resumed` | `{provider: str <= 64}` | When the provider cooldown expires and call dispatch resumes | Immediate |
-| `call_monitor` | Vapi: `{scenario_key, provider: "vapi", listen_url: wss?://..., expires_at: RFC3339\|null}`<br>LiveKit: `{scenario_key, provider: "livekit", room_name: str, livekit_url: wss?://..., expires_at: RFC3339\|null}` | Right after `call_connected` when Vapi returns a live `listenUrl` (hosted `CALL_MONITOR` active) or when a LiveKit voice simulation room is connected (universal live listen-in across voice providers) | Immediate |
+| `call_monitor` | Vapi: `{scenario_key, provider: "vapi", listen_url: wss?://..., expires_at: RFC3339\|null}`<br>LiveKit: `{scenario_key, provider: "livekit", room_name: str, livekit_url: wss?://..., expires_at: RFC3339\|null}` | Right after `call_connected` when Vapi returns a live `listenUrl` (hosted `CALL_MONITOR` active) or when a LiveKit voice simulation room is connected (live listen-in for voice simulations hosted in a LiveKit room) | Immediate |
 
 Secret redaction (`redact_outbound_text`) runs on `scenario_turn` free-text fields
 (`text`, `participant`, `tool_calls[].{id,name,args_preview,result_preview}`, and
@@ -69,7 +87,7 @@ meet field limits or the `32 KiB` payload budget, `truncated` is set to `true`.
 - **Code:** `provider_rate_limited`
 - **Failure domain:** `connectivity` (`FailureDomain.CONNECTIVITY` in both
   `hosted_scheduler.py` and `usage.py`)
-- **Ownership and billing:** platform/connectivity fault — never scored as an agent
+- **Ownership and billing:** platform/connectivity fault: never scored as an agent
   failure and not billed.
 - **Runtime behavior:** Vapi and Retell bridges surface `retryable` and parsed
   `Retry-After` headers (clamped to `0..3600 s`) on `429`/`503`. The scheduler coordinates
@@ -129,8 +147,10 @@ stall, or block the run:
   is injected on Vapi calls only when the hosted `CALL_MONITOR` callback is active so
   local/CLI runs do not alter assistant `monitorPlan` configuration.
 - **LiveKit (`provider: "livekit"`):** carries `room_name`, `livekit_url` (`ws://` or
-  `wss://`), and `expires_at` (`RFC3339|null`) for universal live listen-in across voice
-  providers hosted in a LiveKit room.
+  `wss://`), and `expires_at` (`RFC3339|null`) to provide live listen-in for voice
+  simulations hosted in a LiveKit room.
+
+The Future AGI platform offers Listen live only for Vapi and LiveKit calls in this release.
 
 ALK enforces the following handling rules inside the guest sandbox:
 
@@ -155,5 +175,7 @@ ALK enforces the following handling rules inside the guest sandbox:
   error codes or rejection messages before returning rejection entries, emitting `log`
   events, or writing Python logs.
 - **Platform counterpart:** Per `api_contracts/harness/outbound-channels.md`, platform
-  ingestion redacts `listen_url` before persisting `HostedHarnessEvent.payload` to the
-  database and stores the raw URL only in ephemeral Redis cache capped to call duration.
+  ingestion redacts `listen_url`, `room_name`, and `livekit_url` before storing the event
+  in `HostedHarnessEvent.payload` (`{scenario_key, provider, expires_at, redacted: true}`),
+  and keeps them only in an ephemeral Redis cache capped to the call (TTL at most call
+  duration, max `3600 s`, deleted on trial end or cancel).

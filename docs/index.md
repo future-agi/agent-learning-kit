@@ -79,7 +79,7 @@ protocols, harness engineering), this maps that vocabulary onto kit surfaces:
 | memory | [optimize/memory-targets](optimize/memory-targets.md) · [simulate/memory](simulate/memory.md) |
 | skills / tools | [prove/actions](prove/actions.md) · [redteam/first-campaign](redteam/first-campaign.md) |
 | protocol | [frameworks/mcp](frameworks/mcp.md) · [frameworks/a2a](frameworks/a2a.md) · [frameworks/openenv](frameworks/openenv.md) |
-| harness | [prove/release-check-in-your-ci](prove/release-check-in-your-ci.md) · [quickstart pages](quickstart/golden-path-ci.md) |
+| harness | [prove/release-check-in-your-ci](prove/release-check-in-your-ci.md) · [quickstart pages](quickstart/golden-path-ci.md) · [simulate/provider-hosted-targets](simulate/provider-hosted-targets.md) · [reference/hosted-outbound-channels](reference/hosted-outbound-channels.md) |
 
 ## How these docs stay honest
 
@@ -89,9 +89,11 @@ release-check` re-verifies all of it on every release: a page whose backing
 object stops running cannot ship. Superlative phrasing is linted the same way —
 a claim appears in prose only when a named release gate licenses it in the
 same run. The artifact contract is cataloged in
-[reference/artifacts.md](reference/artifacts.md); the release proof objects are
-described in the README's [Project Status](../README.md#project-status)
-section.
+[reference/artifacts.md](reference/artifacts.md), the hosted harness outbound
+event vocabulary (v1.4) in
+[reference/hosted-outbound-channels.md](reference/hosted-outbound-channels.md),
+and the release proof objects are described in the README's
+[Project Status](../README.md#project-status) section.
 
 Framework coverage wording, copied verbatim from the [README](../README.md):
 

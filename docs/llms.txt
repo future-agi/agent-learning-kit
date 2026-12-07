@@ -35,6 +35,7 @@
 - [Orchestration: simulate the graph, not just the agents](docs/simulate/orchestration.md): twin=examples/sdk_framework_adapter_orchestration_trace.py kind=agent-learning.run.v1
 - [Persona Fidelity: did the simulated user behave as declared?](docs/simulate/persona-fidelity.md): twin=examples/sdk_persona_scenario_studio.py kind=agent-learning.persona-calibration.v1
 - [Persona & Scenario Studio: typed test cases you can measure](docs/simulate/persona-scenario-studio.md): twin=examples/sdk_persona_scenario_studio.py kind=agent-learning.persona-library.v1
+- [Vapi and Retell targets in the hosted harness](docs/simulate/provider-hosted-targets.md): twin=examples/sdk_framework_adapter_realtime_trace.py kind=none
 - [The Regression Lifecycle: baseline, compare, promote, replay, shrink](docs/simulate/regression-lifecycle.md): twin=examples/sdk_regression_artifact_suite.py kind=agent-learning.baseline.v1
 - [Simulate Any Framework](docs/simulate/simulate-any-framework.md): twin=examples/sdk_multi_framework_simulation.py kind=agent-learning.suite.v1
 - [The Simulation Spine — One Spec, One Runner](docs/simulate/spec-and-runner.md): twin=examples/sdk_spec_runner_quickstart.py kind=none
@@ -139,3 +140,4 @@
 - [Artifact Reference](docs/reference/artifacts.md): twin=none kind=none
 - [CLI Reference](docs/reference/cli.md): twin=none kind=none
 - [Configuration Reference](docs/reference/configure.md): twin=none kind=none
+- [Hosted Outbound Event Vocabulary (v1.4)](docs/reference/hosted-outbound-channels.md): twin=examples/sdk_simulation_contract.py kind=none
