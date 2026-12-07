@@ -37,6 +37,23 @@ def test_a_fault_the_real_door_applied_says_nothing_in_either_mode(mode):
     assert fault_notices([fault], log.rows(), [_call("apply_discount")]) == []
 
 
+def test_an_after_commit_timeout_on_a_refused_write_is_still_applied_at_the_door():
+    from fi.alk.harness.world_door import DictRoster, Executed, MemoryLog, ToolCall, WorldDoor
+
+    class _Refuse:
+        def run(self, call):
+            return Executed(422, None, error="unknown order")
+
+    fault = {"action": "refunds.create", "on_call": 1, "mode": "timeout_after_commit", "delay_seconds": 0}
+    log = MemoryLog()
+    door = WorldDoor(_Refuse(), log, DictRoster({}), faults=lambda: [fault])
+    outcome = door.enter(ToolCall(action="refunds.create", name="create"))
+
+    assert outcome.status == 504
+    assert log.rows()[0]["outcome"] == "refused"
+    assert fault_notices([fault], log.rows(), [_call("create")]) == []
+
+
 def test_a_fault_the_proxy_applied_under_the_route_s_name_says_nothing():
     fault = {"action": "get_order", "on_call": 1, "mode": "timeout_before_commit"}
     # As the door writes an applied fault: held before commit, with the mode as its reason.
