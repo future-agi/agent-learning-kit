@@ -78,9 +78,7 @@ _TERMINAL_DESCRIPTION = (
 )
 # The customer ending the conversation ends the episode, either way it ended.
 # A conversation that ended on a line to the customer: they left, or it ran out of turns.
-_CONVERSATION_OVER = frozenset(
-    {EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP, EndReason.STEP_LIMIT}
-)
+_CONVERSATION_OVER = frozenset({EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP, EndReason.STEP_LIMIT})
 
 # A release that cannot grade an episode yet yields no decision; that is an ungraded trial.
 _UNGRADED = Decision(
@@ -104,14 +102,7 @@ class OrsError(RuntimeError):
     `code` names a refusal a client may branch on (`lanes_busy`); it leads the wire `detail` as `<code>: <detail>`.
     `headers` go on the response (`Retry-After`)."""
 
-    def __init__(
-        self,
-        status: int,
-        detail: str,
-        *,
-        code: str = "",
-        headers: Mapping[str, str] | None = None,
-    ) -> None:
+    def __init__(self, status: int, detail: str, *, code: str = "", headers: Mapping[str, str] | None = None) -> None:
         super().__init__(detail)
         self.status = status
         self.detail = detail
@@ -183,9 +174,7 @@ class SessionStore:
         # Reapers of different sessions run at once (each holds only its own session's lock) and all trim this.
         self._expired_lock = threading.Lock()
         self.idle_seconds = (
-            float(os.environ.get(SESSION_IDLE_ENV, SESSION_IDLE_SECONDS))
-            if idle_seconds is None
-            else idle_seconds
+            float(os.environ.get(SESSION_IDLE_ENV, SESSION_IDLE_SECONDS)) if idle_seconds is None else idle_seconds
         )
 
     def create(self) -> Session:
@@ -204,19 +193,13 @@ class SessionStore:
             raise OrsError(400, "missing X-Session-ID header")
         session = self._sessions.get(sid)
         if session is None and sid in self._expired:
-            raise OrsError(
-                410,
-                f"session {sid} expired: nothing touched it for {self.idle_seconds:g}s",
-            )
+            raise OrsError(410, f"session {sid} expired: nothing touched it for {self.idle_seconds:g}s")
         if session is None:
             raise OrsError(404, f"unknown session {sid}")
         if session.deleted:
             raise OrsError(410, f"session {sid} was deleted; sessions are not reusable")
         if session.idle(self.idle_seconds):
-            raise OrsError(
-                410,
-                f"session {sid} expired: nothing touched it for {self.idle_seconds:g}s",
-            )
+            raise OrsError(410, f"session {sid} expired: nothing touched it for {self.idle_seconds:g}s")
         session.touch()
         return session
 
@@ -231,9 +214,7 @@ class SessionStore:
         """Give back the episode of every session idle past the limit, and forget it. A session a request is in
         the middle of (its lock is taken) is not idle. Called before each create and by the sandbox's sweep."""
         for session in list(self._sessions.values()):
-            if not session.idle(self.idle_seconds) or not session.lock.acquire(
-                blocking=False
-            ):
+            if not session.idle(self.idle_seconds) or not session.lock.acquire(blocking=False):
                 continue
             try:
                 if session.idle(self.idle_seconds):
@@ -266,9 +247,7 @@ def tasks_response(env_name: str, handles: list[str]) -> dict[str, Any]:
 def prompt_blocks(observation: PublicObservation) -> list[dict[str, Any]]:
     """The prompt as ORS Blocks. Text only here; the spec also allows base64 images."""
     # An episode with a customer has no prompt of its own: the customer's opening is the first block.
-    blocks: list[dict[str, Any]] = (
-        [{"type": "text", "text": observation.prompt}] if observation.prompt else []
-    )
+    blocks: list[dict[str, Any]] = [{"type": "text", "text": observation.prompt}] if observation.prompt else []
     blocks.extend({"type": "text", "text": message} for message in observation.messages)
     return blocks
 
@@ -474,8 +453,7 @@ def _ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
     builds a `ToolSpec` from it and rejects anything else. The schema is the one the hosted chat
     lane gives its agent for the same tool (typed arguments, `required`), so a trainer's model
     reads what a hosted agent reads. The terminal tool takes no argument (`arg` null), which the
-    standard defines as "grades from environment state, not from the message". Nothing else goes
-    in: the reference client rejects any other key (`ListToolsOutput` forbids extras).
+    standard defines as "grades from environment state, not from the message".
     """
     return {
         "tools": [
@@ -529,9 +507,7 @@ def check_unopened(session: Session) -> None:
     """The refusal for a second `/create`, or one on a deleted session. Separate so a route can refuse before building
     a world."""
     if session.deleted:
-        raise OrsError(
-            410, f"session {session.sid} was deleted; sessions are not reusable"
-        )
+        raise OrsError(410, f"session {session.sid} was deleted; sessions are not reusable")
     if session.episode is not None:
         raise OrsError(400, "Session already exists")
 
@@ -551,12 +527,7 @@ def ping(store: SessionStore, sid: str | None) -> dict[str, Any]:
     if not sid:
         raise OrsError(400, "missing X-Session-ID header")
     session = store.get(sid)
-    if (
-        session is None
-        or session.deleted
-        or session.episode is None
-        or session.idle(store.idle_seconds)
-    ):
+    if session is None or session.deleted or session.episode is None or session.idle(store.idle_seconds):
         raise OrsError(404, "Active environment not found")
     session.touch()
     return {"status": "ok"}
@@ -791,13 +762,7 @@ def call_events(
     asked = json.dumps([name, dict(arguments or {})], sort_keys=True, default=str)
     if name and session.requests.setdefault(action_id, asked) != asked:
         # The same id for another action: refused before anything runs, and the first action's result is kept.
-        yield from _emit(
-            json.dumps(
-                run_tool_error(
-                    f"task_id {action_id} was already used for a different action"
-                )
-            )
-        )
+        yield from _emit(json.dumps(run_tool_error(f"task_id {action_id} was already used for a different action")))
         return
     if stored is None:
         try:
@@ -839,9 +804,7 @@ def _run_tool(
     except EpisodeClosed as exc:
         return run_tool_error(str(exc), "episode_finished")
     except ToolNotPermitted as exc:
-        return run_tool_error(
-            str(exc), "input_validation" if name in published else "not_found"
-        )
+        return run_tool_error(str(exc), "input_validation" if name in published else "not_found")
 
     public = receipt.public
     if not public.ok:

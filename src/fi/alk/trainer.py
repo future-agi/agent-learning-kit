@@ -126,6 +126,35 @@ _FATAL_CODES = frozenset({"session_cancelled", "test_split_refused"})
 
 # Transient gateway/proxy errors on plain requests are dropped just like mid-stream transport drops.
 _TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
+_UNCODED_SERVER_CODES = frozenset({None, "", "server_error"})
+
+
+def _is_transient_transport(error: BaseException) -> bool:
+    """True only for mid-flight network/timeout/protocol drops, never config or TLS errors."""
+    if isinstance(
+        error,
+        (
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+        ),
+    ):
+        return True
+    # In requests, SSLError and ProxyError subclass ConnectionError; neither is a transient drop.
+    return isinstance(error, requests.exceptions.ConnectionError) and not isinstance(
+        error, (requests.exceptions.SSLError, requests.exceptions.ProxyError)
+    )
+
+
+def _is_uncoded_transient_http(status: int, body: Any) -> bool:
+    """True when status is 502/503/504 without a specific platform error code."""
+    if status not in _TRANSIENT_HTTP_STATUSES:
+        return False
+    if not isinstance(body, Mapping):
+        return True
+    return body.get("error") in _UNCODED_SERVER_CODES
 
 
 def drop_reason(error: BaseException) -> str | None:
@@ -133,12 +162,13 @@ def drop_reason(error: BaseException) -> str | None:
 
     Dropped: a session that expired or was closed (410), a lost sandbox, the org's session cap outlasting the wait, a
     refused terminal tool, a result that could not be read, an action whose outcome is unknown, and transient transport
-    or gateway errors (502/503/504). Raised: a refused key or route (401, 403), the test split, a cancelled session,
-    and anything this client does not recognise.
+    or uncoded gateway errors (502/503/504). Raised: a refused key or route (401, 403), coded platform 503s (such as
+    ``rl_admissions_closed``), config/TLS/proxy errors, the test split, a cancelled session, and anything this client
+    does not recognise.
     """
     if isinstance(error, ActionAmbiguous):
         return "action_ambiguous"
-    if isinstance(error, (httpx.TransportError, requests.RequestException)):
+    if _is_transient_transport(error):
         return "transport_error"
     if not isinstance(error, TrainerError):
         return None
@@ -148,7 +178,7 @@ def drop_reason(error: BaseException) -> str | None:
         return error.code
     if error.status == 410:
         return error.code or "session_closed"
-    if error.status in _TRANSIENT_HTTP_STATUSES:
+    if error.status in _TRANSIENT_HTTP_STATUSES and error.code in _UNCODED_SERVER_CODES:
         return "transport_error"
     return None
 
@@ -682,17 +712,17 @@ class Episode:
         return result  # type: ignore[return-value]
 
     def _get_once(self, url: str) -> Any:
-        """Idempotent GET with one retry on a transient transport or 502/503/504 error."""
+        """Idempotent GET with one retry on a transient transport or uncoded 502/503/504 error."""
         for attempt in range(2):
             try:
                 status, body = self._transport.request(
                     "GET", url, headers=self._headers
                 )
-            except (httpx.TransportError, requests.RequestException):
-                if attempt == 0:
+            except Exception as exc:
+                if attempt == 0 and _is_transient_transport(exc):
                     continue
                 raise
-            if status in _TRANSIENT_HTTP_STATUSES and attempt == 0:
+            if attempt == 0 and _is_uncoded_transient_http(status, body):
                 continue
             self._raise_for(status, body)
             return body
@@ -1006,6 +1036,8 @@ def episode(
     """
     if (index is None) == (task is None):
         raise TrainerError("give exactly one of index= or task=")
+    if keepalive_seconds is not None and keepalive_seconds <= 0:
+        raise ValueError("keepalive_seconds must be positive or None")
 
     base = _root(base_url)
     # A session plays one environment, named when it opens: ORS leaves that to the deployment.

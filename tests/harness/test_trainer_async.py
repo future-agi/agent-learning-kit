@@ -692,3 +692,66 @@ def test_keepalive_uses_dedicated_transport_for_requests_and_validates_interval(
     finally:
         injected.close()
     assert len(seen_transports) == 1 and seen_transports[0] is not injected
+
+
+def test_drop_reason_narrows_transport_and_coded_5xx() -> None:
+    """R5-B1: config/TLS/proxy errors and coded 503s (e.g. rl_admissions_closed) raise; only transient drops drop."""
+    import httpx
+    import requests
+    from fi.alk.trainer import TrainerError, drop_reason
+
+    for non_transient in (
+        requests.exceptions.MissingSchema("no scheme"),
+        requests.exceptions.InvalidURL("bad url"),
+        requests.exceptions.InvalidHeader("bad header"),
+        requests.exceptions.SSLError("bad cert"),
+        requests.exceptions.ProxyError("bad proxy"),
+        httpx.UnsupportedProtocol("bad proto"),
+        httpx.LocalProtocolError("local proto"),
+        httpx.ProxyError("bad proxy"),
+        TrainerError("admissions closed", code="rl_admissions_closed", status=503),
+        TrainerError("stage failed", code="sandbox_stage_failed", status=503),
+    ):
+        assert drop_reason(non_transient) is None, type(non_transient)
+
+    req = httpx.Request("GET", "https://example.invalid")
+    for transient in (
+        requests.exceptions.Timeout("timeout"),
+        requests.exceptions.ConnectionError("reset"),
+        requests.exceptions.ChunkedEncodingError("chunked"),
+        httpx.ReadTimeout("read timeout", request=req),
+        httpx.ConnectError("connect", request=req),
+        httpx.ReadError("read", request=req),
+        httpx.WriteError("write", request=req),
+        httpx.RemoteProtocolError("remote", request=req),
+        TrainerError("bad gateway", status=502),
+        TrainerError("unavailable", code="", status=503),
+        TrainerError("server error", code="server_error", status=504),
+    ):
+        assert drop_reason(transient) == "transport_error", type(transient)
+
+
+def test_keepalive_validated_before_opening_session() -> None:
+    """R5-N1: keepalive_seconds <= 0 fails before /create_session is called."""
+
+    class NeverCalled:
+        def request(self, *a, **k):
+            raise AssertionError("request should not be called")
+
+        def stream(self, *a, **k):
+            raise AssertionError("stream should not be called")
+
+    with pytest.raises(ValueError, match="keepalive_seconds"):
+        with episode(
+            ENV, index=0, transport=NeverCalled(), keepalive_seconds=0, **KEYS
+        ):
+            pass
+
+    async def bad_async() -> None:
+        async with async_episode(
+            ENV, index=0, transport=NeverCalled(), keepalive_seconds=-5, **KEYS
+        ):
+            pass
+
+    with pytest.raises(ValueError, match="keepalive_seconds"):
+        asyncio.run(bad_async())

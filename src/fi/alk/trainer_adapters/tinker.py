@@ -39,6 +39,7 @@ from ._core import (
     SessionGate,
     act,
     classify,
+    clean_speech_text,
     label,
     neutral_rewards,
 )
@@ -85,7 +86,9 @@ class FutureAgiMessageEnv(MessageEnv):
 
     async def _lost(self, error: BaseException) -> None:
         try:
-            self.dropped = classify(error)  # re-raises what must stop the run
+            self.dropped = classify(
+                error, gate=self.gate
+            )  # re-raises what must stop the run
         finally:
             await self._close()
 
@@ -125,18 +128,17 @@ class FutureAgiMessageEnv(MessageEnv):
                 }
                 for t in list(listing.get("tools") or [])
             ]
-            prefix = list(self.renderer.create_conversation_prefix_with_tools(specs))
-            if self._speech_tool:
-                prefix.insert(
-                    0,
-                    {
-                        "role": "system",
-                        "content": (
-                            f"This is a conversational environment. Always call the `{self._speech_tool}` "
-                            "tool to speak to the user instead of replying in plain text."
-                        ),
-                    },
+            system_prompt = (
+                f"This is a conversational environment. Always call the `{self._speech_tool}` "
+                "tool to speak to the user instead of replying in plain text."
+                if self._speech_tool
+                else ""
+            )
+            prefix = list(
+                self.renderer.create_conversation_prefix_with_tools(
+                    specs, system_prompt=system_prompt
                 )
+            )
             self.history = [*prefix, {"role": "user", "content": prompt}]
         except Exception as error:
             if self._stack is None:
@@ -149,6 +151,8 @@ class FutureAgiMessageEnv(MessageEnv):
         try:
             if self._episode is not None and self.dropped is None:
                 self.label = label(await self._episode.finish(), self.reward_fn)
+                if self.label is not None:
+                    self.gate.record_success()
         except Exception as error:
             await self._lost(error)
         finally:
@@ -169,7 +173,7 @@ class FutureAgiMessageEnv(MessageEnv):
         if self._episode is None:
             return await self._end()
         if not calls:
-            content = str(message.get("content") or "").strip()
+            content = clean_speech_text(str(message.get("content") or ""))
             if not self._speech_tool or not content:
                 return await self._end()
             try:
@@ -179,14 +183,7 @@ class FutureAgiMessageEnv(MessageEnv):
             except Exception as error:
                 await self._lost(error)
                 return await self._end()
-            self.history.append(
-                {
-                    "role": "tool",
-                    "content": text,
-                    "tool_call_id": "",
-                    "name": self._speech_tool,
-                }
-            )
+            self.history.append({"role": "user", "content": text})
             if ended or self._turns >= self.max_turns:
                 return await self._end()
             return MessageStepResult(

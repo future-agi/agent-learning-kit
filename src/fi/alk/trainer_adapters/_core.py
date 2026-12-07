@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 import warnings
 from contextlib import asynccontextmanager, contextmanager
@@ -24,11 +25,14 @@ ORG_SESSION_LIMIT = 20
 EVALUATION_SESSION_DEFAULT = 8
 TRAINING_SESSION_SHARE = ORG_SESSION_LIMIT - EVALUATION_SESSION_DEFAULT
 # Sessions one process holds at once, unless the trainer says otherwise: all of training's share.
+DEFAULT_MAX_CONSECUTIVE_DROPS = 10
 DEFAULT_MAX_CONCURRENT_SESSIONS = TRAINING_SESSION_SHARE
 # The code a cancelled session answers with: the run was stopped on our side, so carrying on is pointless.
 CANCELLED_CODE = "session_cancelled"
 # A process asked for more sessions at once than its cap, from a caller that cannot wait (see ``SessionGate.claim``).
 GATE_FULL_CODE = "max_concurrent_sessions_exceeded"
+# Consecutive dropped episodes tripped the process's breaker so a broken run stops instead of spinning silently.
+CONSECUTIVE_DROPS_CODE = "consecutive_drops_exceeded"
 
 RewardFn = Callable[[EpisodeResult], "float | None"]
 
@@ -44,11 +48,12 @@ class Dropped:
     reason: str
 
 
-def classify(error: BaseException) -> Dropped:
+def classify(error: BaseException, *, gate: "SessionGate | None" = None) -> Dropped:
     """Turn a failed episode into a dropped sample, or re-raise what must reach the trainer.
 
     Cancellation is re-raised untouched. A cancelled session raises ``RunStopped``. A refused key or route, the test
-    split, and anything unrecognised are re-raised as they are.
+    split, and anything unrecognised are re-raised as they are. When ``gate`` is given, consecutive drops are counted
+    and trip the breaker past ``max_consecutive_drops``.
     """
     if isinstance(error, TrainerError) and error.code == CANCELLED_CODE:
         raise RunStopped(
@@ -57,6 +62,8 @@ def classify(error: BaseException) -> Dropped:
     reason = drop_reason(error)
     if reason is None:
         raise error
+    if gate is not None:
+        gate.record_drop(reason)
     return Dropped(reason)
 
 
@@ -130,9 +137,16 @@ class SessionGate:
     _shared: "SessionGate | None" = None
     _shared_lock = threading.Lock()
 
-    def __init__(self, limit: int = DEFAULT_MAX_CONCURRENT_SESSIONS) -> None:
+    def __init__(
+        self,
+        limit: int = DEFAULT_MAX_CONCURRENT_SESSIONS,
+        *,
+        max_consecutive_drops: int = DEFAULT_MAX_CONSECUTIVE_DROPS,
+    ) -> None:
         if limit < 1:
             raise ValueError("max_concurrent_sessions must be at least 1")
+        if max_consecutive_drops < 0:
+            raise ValueError("max_consecutive_drops must be non-negative")
         if limit > ORG_SESSION_LIMIT:
             warnings.warn(
                 f"max_concurrent_sessions={limit} is above the organisation's {ORG_SESSION_LIMIT} live sessions; "
@@ -140,26 +154,63 @@ class SessionGate:
                 stacklevel=3,
             )
         self.limit = limit
+        self.max_consecutive_drops = max_consecutive_drops
         # One count for the whole process, whether a slot is taken from a thread or from an event loop.
         self._cond = threading.Condition()
         self.active = 0
         self.peak = 0
+        self._consecutive_drops = 0
 
     @classmethod
-    def for_process(cls, limit: int = DEFAULT_MAX_CONCURRENT_SESSIONS) -> "SessionGate":
+    def for_process(
+        cls,
+        limit: int = DEFAULT_MAX_CONCURRENT_SESSIONS,
+        *,
+        max_consecutive_drops: int | None = None,
+    ) -> "SessionGate":
         """The process's gate, always the same object. Asked for a lower limit, it lowers it (with a warning)."""
         with cls._shared_lock:
             gate = cls._shared
             if gate is None:
-                gate = cls._shared = SessionGate(limit)
-            elif limit < gate.limit:
-                warnings.warn(
-                    f"this process's sessions are already capped at {gate.limit}; lowering it to {limit}",
-                    stacklevel=2,
+                gate = cls._shared = SessionGate(
+                    limit,
+                    max_consecutive_drops=(
+                        DEFAULT_MAX_CONSECUTIVE_DROPS
+                        if max_consecutive_drops is None
+                        else max_consecutive_drops
+                    ),
                 )
-                with gate._cond:
-                    gate.limit = limit
+            else:
+                if limit < gate.limit:
+                    warnings.warn(
+                        f"this process's sessions are already capped at {gate.limit}; lowering it to {limit}",
+                        stacklevel=2,
+                    )
+                    with gate._cond:
+                        gate.limit = limit
+                if max_consecutive_drops is not None:
+                    if max_consecutive_drops < 0:
+                        raise ValueError("max_consecutive_drops must be non-negative")
+                    with gate._cond:
+                        gate.max_consecutive_drops = max_consecutive_drops
             return gate
+
+    def record_success(self) -> None:
+        """Reset the consecutive-drop counter after a graded episode."""
+        with self._cond:
+            self._consecutive_drops = 0
+
+    def record_drop(self, reason: str) -> None:
+        """Count a dropped episode and raise ``TrainerError`` if consecutive drops reach the threshold."""
+        with self._cond:
+            self._consecutive_drops += 1
+            count = self._consecutive_drops
+            threshold = self.max_consecutive_drops
+        if threshold > 0 and count >= threshold:
+            raise TrainerError(
+                f"{count} consecutive episodes dropped (last: {reason}); stopping so the run does not spin on dead samples",
+                code=CONSECUTIVE_DROPS_CODE,
+            )
 
     @classmethod
     def _reset_for_tests(cls) -> None:
@@ -217,6 +268,24 @@ class SessionGate:
             self._exit()
 
 
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_LEADING_CLOSE_THINK = re.compile(r"^.*?</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
+_TOOL_CALL_BLOCK = re.compile(r"<tool_call>.*?</tool_call>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_TOOL_CALL = re.compile(r"<tool_call>.*$", re.IGNORECASE | re.DOTALL)
+
+
+def clean_speech_text(text: str) -> str:
+    """Strip reasoning blocks and unparsed tool markup before forwarding plain text to ``speech_tool``."""
+    cleaned = _THINK_BLOCK.sub("", text)
+    if "</think>" in cleaned.lower():
+        cleaned = _LEADING_CLOSE_THINK.sub("", cleaned)
+    cleaned = _UNCLOSED_THINK.sub("", cleaned)
+    cleaned = _TOOL_CALL_BLOCK.sub("", cleaned)
+    cleaned = _UNCLOSED_TOOL_CALL.sub("", cleaned)
+    return cleaned.strip()
+
+
 def parse_arguments(arguments: Any) -> dict[str, Any] | str:
     """A model's tool arguments as a dict, or the reason they could not be read (fed back to the model)."""
     if isinstance(arguments, Mapping):
@@ -255,6 +324,8 @@ async def act(episode: Any, name: str, arguments: Any) -> tuple[str, bool]:
 __all__ = [
     "ActionAmbiguous",
     "CANCELLED_CODE",
+    "CONSECUTIVE_DROPS_CODE",
+    "DEFAULT_MAX_CONSECUTIVE_DROPS",
     "DEFAULT_MAX_CONCURRENT_SESSIONS",
     "Dropped",
     "EVALUATION_SESSION_DEFAULT",
@@ -264,6 +335,7 @@ __all__ = [
     "SessionGate",
     "act",
     "classify",
+    "clean_speech_text",
     "label",
     "observation",
     "parse_arguments",
