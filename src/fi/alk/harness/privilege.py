@@ -22,6 +22,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import sys
 from collections.abc import Callable, Mapping
 from enum import Enum
 from pathlib import Path
@@ -153,3 +154,43 @@ def writable_harness_source(roots: list[Path] | None = None) -> list[str]:
             if not path.is_symlink() and os.access(path, os.W_OK):
                 found.append(str(path))
     return found
+
+
+_PR_SET_NO_NEW_PRIVS = 38
+
+
+def _load_prctl():
+    if not sys.platform.startswith("linux"):
+        return None, None
+    import ctypes
+    import ctypes.util
+
+    lib_name = ctypes.util.find_library("c")
+    libc = (
+        ctypes.CDLL(lib_name, use_errno=True)
+        if lib_name
+        else ctypes.CDLL(None, use_errno=True)
+    )
+    fn = libc.prctl
+    fn.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    fn.restype = ctypes.c_int
+    return fn, ctypes.get_errno
+
+
+# Loaded once at import time in the parent so preexec_fn never calls dlopen after fork().
+_PRCTL_FN, _GET_ERRNO = _load_prctl()
+
+
+def set_no_new_privs() -> None:
+    """Lock PR_SET_NO_NEW_PRIVS on Linux so setuid/setgid binaries cannot elevate privileges."""
+    if _PRCTL_FN is None or _GET_ERRNO is None:
+        return
+    if _PRCTL_FN(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = _GET_ERRNO()
+        raise OSError(err, os.strerror(err), "prctl(PR_SET_NO_NEW_PRIVS)")

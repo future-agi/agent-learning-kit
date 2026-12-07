@@ -399,6 +399,13 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             ),
         ),
         (
+            "root-locked-and-no-su-setuid",
+            (
+                "passwd -S root | awk '{exit ($2 != \"L\" && $2 != \"LK\")}' && "
+                "test ! -u /bin/su && test ! -u /usr/bin/newgrp && test ! -u /usr/bin/chsh"
+            ),
+        ),
+        (
             "alk-import",
             (
                 "python -c 'import fi.alk.harness.hosted_entrypoint, "

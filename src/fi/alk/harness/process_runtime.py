@@ -1707,18 +1707,6 @@ _TRANSIENT_BUILD_NETWORK_MARKERS = (
 )
 
 
-def _set_no_new_privs() -> None:
-    """Lock NO_NEW_PRIVS on Linux so setuid/setgid binaries (su, sudo) cannot elevate privileges."""
-    if not sys.platform.startswith("linux"):
-        return
-    import ctypes
-
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    if libc.prctl(38, 1, 0, 0, 0) != 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err), "prctl(PR_SET_NO_NEW_PRIVS)")
-
-
 def _as_declared_user(kwargs: dict[str, Any]) -> dict[str, Any]:
     """The Popen arguments for a process ALK runs on a customer's behalf.
 
@@ -1728,6 +1716,8 @@ def _as_declared_user(kwargs: dict[str, Any]) -> dict[str, Any]:
     fails closed instead of running customer code as the harness. Without isolation every
     process is the harness's own user, and nothing changes.
     """
+    from .privilege import set_no_new_privs
+
     if isolation_mode() is not IsolationMode.PER_USER:
         return kwargs
     if kwargs.get("user") is None:
@@ -1741,7 +1731,7 @@ def _as_declared_user(kwargs: dict[str, Any]) -> dict[str, Any]:
     existing_preexec = kwargs.get("preexec_fn")
 
     def _preexec() -> None:
-        _set_no_new_privs()
+        set_no_new_privs()
         if existing_preexec is not None:
             existing_preexec()
 

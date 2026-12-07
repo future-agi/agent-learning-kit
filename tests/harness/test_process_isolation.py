@@ -775,7 +775,19 @@ def test_agent_user_cannot_read_suite(per_user):
 
 def test_as_declared_user_sets_no_new_privs_preexec(per_user, monkeypatch):
     called = []
-    monkeypatch.setattr(pr, "_set_no_new_privs", lambda: called.append("no_new_privs"))
+    monkeypatch.setattr(privilege, "set_no_new_privs", lambda: called.append("no_new_privs"))
     result = pr._as_declared_user({"user": 2001, "group": 2001, "preexec_fn": lambda: called.append("existing")})
     result["preexec_fn"]()
     assert called == ["no_new_privs", "existing"]
+
+
+def test_desktop_and_browser_launchers_set_no_new_privs(monkeypatch):
+    from fi.alk.harness import browser_door, desktop_door
+
+    assert "prctl(38, 1, 0, 0, 0)" in browser_door._PIPE_EXEC_HELPER
+    monkeypatch.setattr(desktop_door, "can_drop_privileges", lambda: True)
+    session = desktop_door.DesktopSession.__new__(desktop_door.DesktopSession)
+    session._uid = 2001
+    session._gid = 2001
+    assert session._popen_kwargs({})["preexec_fn"] is privilege.set_no_new_privs
+    assert session._run_as_agent_kwargs({})["preexec_fn"] is privilege.set_no_new_privs
