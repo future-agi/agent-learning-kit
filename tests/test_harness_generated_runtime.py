@@ -1978,6 +1978,42 @@ def test_an_admitted_value_compose_also_reads_is_skipped_and_named(
     assert "canary" not in logged
 
 
+@pytest.mark.parametrize(
+    "record",
+    ["", "{", "null", "{}", '{"source":".","compose_file":"","project":"test","services":null}'],
+    ids=["empty", "truncated", "null", "missing-fields", "invalid-field"],
+)
+def test_environment_status_reports_invalid_record(tmp_path: Path, capsys, record: str) -> None:
+    from fi.alk.harness import cli
+
+    target = tmp_path / provisioning.MANIFEST
+    target.write_text(record, encoding="utf-8")
+
+    assert cli.main(["environment", "status", "--out", str(tmp_path)]) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    [message] = output.err.splitlines()
+    assert str(target) in message and "restore" in message
+    assert "Traceback" not in message
+
+
+def test_environment_save_preserves_record_if_replace_fails(tmp_path: Path, monkeypatch) -> None:
+    environment = _compose_environment(tmp_path)
+    target = environment.save(tmp_path / "session")
+    original = target.read_bytes()
+    environment.running = not environment.running
+
+    def refuse_replace(temporary, destination):
+        assert Path(temporary).parent == target.parent and destination == target
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", refuse_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        environment.save(target.parent)
+    assert target.read_bytes() == original
+    assert list(target.parent.iterdir()) == [target]
+
+
 def test_an_environment_record_with_a_field_this_kit_does_not_know_still_loads(
     tmp_path: Path,
 ) -> None:
