@@ -64,6 +64,7 @@ from .hosted_scheduler import (
     WorldPool,
     WorldProvisioner,
 )
+from .agent_skills import job_skills
 from .job import (
     ArtifactLevel,
     ExecutionMode,
@@ -253,10 +254,8 @@ _SIMULATOR_SECRET_ALIASES = frozenset(
 )
 
 
-# =================================================================================================
-# Boot -- job.json + capabilities.json (§0.2/§0.4; outbound-channels.md Authentication).
-# =================================================================================================
-
+# ==========================================================================================# Boot -- job.json + capabilities.json (§0.2/§0.4; outbound-channels.md Authentication).
+# ==========================================================================================
 
 def load_job(job_path: Path) -> HarnessJob:
     """§0.2: `/work/job.json` is the provisioner's job-identity and configuration source."""
@@ -392,10 +391,8 @@ def load_simulator_secret_values(path: Path) -> dict[str, str]:
     }
 
 
-# =================================================================================================
-# Bundle source -- §2 bundle authoring is not this module's (or built anywhere yet); injectable.
-# =================================================================================================
-
+# ==========================================================================================# Bundle source -- §2 bundle authoring is not this module's (or built anywhere yet); injectable.
+# ==========================================================================================
 
 class BundleUnavailableError(RuntimeError):
     """Raised by a `BundleSource` when no bundle could be produced/located. Mapped the same way as
@@ -528,13 +525,11 @@ def close_actor_files(bundle_dir: Path, *, chown: user_files.Chown = user_files.
         path.chmod(0o600)
 
 
-# =================================================================================================
-# Scenario source -- generation is a separate contract (in review, not available here); the
+# ==========================================================================================# Scenario source -- generation is a separate contract (in review, not available here); the
 # pre-allocation CALL is this module's (ScenariosClient below). Injectable for the same reason as
 # BundleSource: the glue between "generated scenarios" and "pre-allocated against the platform" can
 # only be finished once that contract's payload shape lands.
-# =================================================================================================
-
+# ==========================================================================================
 
 class ScenarioSourceNotWired(RuntimeError):
     """The default `ScenarioSource` — no Scenario Generation Contract implementation exists in this
@@ -574,11 +569,9 @@ class NotWiredScenarioSource:
         )
 
 
-# =================================================================================================
-# WorldFactory -- real HostedWorld instances, fed by build.json's row counts (never
+# ==========================================================================================# WorldFactory -- real HostedWorld instances, fed by build.json's row counts (never
 # a partial map).
-# =================================================================================================
-
+# ==========================================================================================
 
 class WorldFactoryError(RuntimeError):
     """The provisioner handed back a runtime this factory cannot build a `World` for — a bug
@@ -793,11 +786,9 @@ class ProcessWorldFactory:
         )
 
 
-# =================================================================================================
-# CallRunner -- the real voice track. Explicit LiveKit jobs and auto-discovered voice contracts
+# ==========================================================================================# CallRunner -- the real voice track. Explicit LiveKit jobs and auto-discovered voice contracts
 # use it.  Explicit Vapi/Retell jobs remain outside the repository-hosted runner.
-# =================================================================================================
-
+# ==========================================================================================
 
 class CallRunnerNotWired(RuntimeError):
     """Raised by `NotWiredCallRunner`. `hosted_scheduler._execute` treats any exception out of
@@ -933,12 +924,10 @@ def _default_build_call_runner(
     return NotWiredCallRunner()
 
 
-# =================================================================================================
-# Scenario pre-allocation -- a thin client against endpoints.scenarios (outbound-channels.md v1.3
+# ==========================================================================================# Scenario pre-allocation -- a thin client against endpoints.scenarios (outbound-channels.md v1.3
 # Authentication: bearer + X-Harness-Fence, `{"result": {...}}` envelope, job-scoped idempotent).
 # Previously unowned; owned by this module now.
-# =================================================================================================
-
+# ==========================================================================================
 
 class ScenarioPreallocationError(RuntimeError):
     def __init__(self, error: ob.ChannelError | None) -> None:
@@ -1152,13 +1141,11 @@ class ScenariosClient:
         return result
 
 
-# =================================================================================================
-# OutboundPort adapter -- the real emit pipeline: redact -> capabilities.event_builder() ->
+# ==========================================================================================# OutboundPort adapter -- the real emit pipeline: redact -> capabilities.event_builder() ->
 # spool.append -> EventsClient.flush(). Also: baseline_frozen/parallelism_degraded from build.json,
 # terminal events (exactly one, last), artifact-before-receipt ordering,
 # and RunResult.aborted -> TerminalFailure(infrastructure, running, "world_pool_exhausted").
-# =================================================================================================
-
+# ==========================================================================================
 
 _TERMINAL_FAILURE_MESSAGE_MAX_CHARS = 4096  # an unbounded `failure.message` can blow
 # EVENT_PAYLOAD_MAX_BYTES and hard-reject the WHOLE terminal event; log is the only event type
@@ -1712,6 +1699,9 @@ class OutboundAdapter:
             target_metrics = getattr(receipt.call, "target_metrics", None)
             if target_metrics:
                 call["target_metrics"] = target_metrics
+            skill_usage = getattr(receipt.call, "skill_usage", None)
+            if skill_usage:
+                call["skill_usage"] = dict(skill_usage)
             duplicate_commits = getattr(receipt.call, "duplicate_commits", 0)
             if duplicate_commits:
                 call["duplicate_commits"] = duplicate_commits
@@ -2167,12 +2157,10 @@ def _evaluation_wire(evaluation: Any) -> dict[str, Any]:
     }
 
 
-# =================================================================================================
-# Cancellation -- spine §0 step 7 / outbound-channels.md "Cancellation signal": the gateway writes
+# ==========================================================================================# Cancellation -- spine §0 step 7 / outbound-channels.md "Cancellation signal": the gateway writes
 # `cancel_path` then sends SIGTERM; the guest stops LAUNCHING new scenarios (not killing what's
 # already running) and starts the 120s flush window.
-# =================================================================================================
-
+# ==========================================================================================
 
 class CancelState:
     def __init__(self, path: Path) -> None:
@@ -2273,11 +2261,9 @@ def resolve_hosted_public_url(
     return url
 
 
-# =================================================================================================
-# Dependency injection -- every seam a test needs to replace with a fake, gathered in one place so
+# ==========================================================================================# Dependency injection -- every seam a test needs to replace with a fake, gathered in one place so
 # `run_job` itself stays pure orchestration.
-# =================================================================================================
-
+# ==========================================================================================
 
 @dataclass
 class HostedEntrypointDeps:
@@ -2369,8 +2355,7 @@ class HostedEntrypointDeps:
         return load_simulator_secret_values(self.simulator_secrets_path)
 
 
-# =================================================================================================
-# Scenario-entry validation at fetch (defense against karthik-integration-changes.md K1): the
+# ==========================================================================================# Scenario-entry validation at fetch (defense against karthik-integration-changes.md K1): the
 # Scenario Generation Contract's own model may not carry `scenario_key` (or may hand back some
 # other malformed shape) by the time `scenario_source.build()` returns it here, and
 # `hosted_scheduler.py` reads `scenario.scenario_key`/`.sub_goals`/`.setup`/`.ready` at its own
@@ -2379,8 +2364,7 @@ class HostedEntrypointDeps:
 # a nonzero exit that reads as an infrastructure crash. Checked here with `getattr` (never direct
 # attribute access) so a malformed entry is caught at the seam, before the scheduler ever touches
 # it -- one bad entry fails the whole job as a typed FAILED terminal instead of crashing the guest.
-# =================================================================================================
-
+# ==========================================================================================
 # No closed-vocabulary code names this defect specifically (the §2e/§2f tables are bundle/process
 # concerns, not scenario-content ones) -- `scenario_preallocation_failed` is this module's own
 # existing code for "the scenario set is not viable for this attempt," already scoped to stage
@@ -2426,10 +2410,8 @@ def _validate_scenarios(scenarios: Sequence[Any]) -> str | None:
     return None
 
 
-# =================================================================================================
-# Orchestration -- steps 1-8, in order.
-# =================================================================================================
-
+# ==========================================================================================# Orchestration -- steps 1-8, in order.
+# ==========================================================================================
 
 async def run_job(
     job_path: Path,
@@ -3261,6 +3243,8 @@ async def run_job(
             joint_judge=functools.partial(
                 _judge_sub_goals_jointly, agent_instructions=_agent_instructions(job, bundle_dir)
             ),
+            skills=job_skills(work_directory),
+            instrumentation=_bundle_contract_value(bundle_dir, "instrumentation"),
             worker_processes=_worker_processes(bundle_dir),
             worker_names=contract_worker_names(bundle_dir),
             benchmark_release_path=benchmark_release_path,
@@ -3322,12 +3306,10 @@ async def run_job(
         restore_sigterm()
 
 
-# =================================================================================================
-# CLI -- spine §0 step 5's frozen invocation line:
+# ==========================================================================================# CLI -- spine §0 step 5's frozen invocation line:
 # `python -m fi.alk.harness.hosted_entrypoint /work/job.json --source /work/source --output
 # /work/artifacts`
-# =================================================================================================
-
+# ==========================================================================================
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="alk-harness-worker")
