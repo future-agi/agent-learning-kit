@@ -716,10 +716,10 @@ class RuntimeInterface(BaseModel):
         default="",
         description="Generated chat supports http, callable, or command. Use callable only "
         "for a source-exported agent_callback. Use command only for a noninteractive "
-        "entrypoint consuming stdin, an argv prompt ({{new_message_content}}), a file path "
-        "argument ({{input_file}}), or ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the "
-        "response on stdout. Interactive CLIs, startup commands, ACP, and WebSocket are not "
-        "supported generated chat ingress.",
+        "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
+        "({{new_message_content}}), a file path argument ({{input_file}}), or "
+        "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the response on stdout. Interactive "
+        "CLIs, startup commands, ACP, and WebSocket are not supported generated chat ingress.",
     )
     protocol: str = Field(
         default="fi.alk",
