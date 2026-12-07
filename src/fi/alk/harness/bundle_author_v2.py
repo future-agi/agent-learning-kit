@@ -5791,6 +5791,13 @@ def _package_process_sources(
                 and "ALK_MCP_COMMAND" in process.environment
             ):
                 command = json.loads(process.environment["ALK_MCP_COMMAND"])
+            elif (
+                command[:2] == ["python3", "-c"]
+                and len(command) == 3
+                and command[2] == _subprocess_adapter_source()
+                and "ALK_SUBPROCESS_COMMAND" in process.environment
+            ):
+                command = json.loads(process.environment["ALK_SUBPROCESS_COMMAND"])
             if (
                 tuple(command[: len(_SOURCE_PROCESS_WRAPPER)])
                 == _SOURCE_PROCESS_WRAPPER
