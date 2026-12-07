@@ -752,6 +752,96 @@ def _effective_soft_problems(exc: RuntimeValidationError) -> tuple[RepairProblem
     )
 
 
+_SCENARIO_REPAIRABLE_CUA_CERT_CODES = frozenset(
+    {
+        "cua_certification_failed:zero_action_baseline",
+        "cua_certification_failed:reference_rollout",
+        "cua_certification_failed:cheat_spoof_probe",
+    }
+)
+
+
+def _is_cua_certification_soft_error(exc: RuntimeValidationError) -> bool:
+    """Whether ``exc`` carries only soft ``cua_certification_failed:*`` problems."""
+    if not _is_soft_only_error(exc):
+        return False
+    problems = _effective_soft_problems(exc)
+    return bool(problems) and all(
+        problem.code.startswith("cua_certification_failed") for problem in problems
+    )
+
+
+def _cua_certification_repair_phase(
+    problems: Sequence[RepairProblem],
+) -> Literal["scenarios", "environment"]:
+    """Route scenario-fixable CUA certification failures away from environment/WorldIR repair."""
+    if not problems:
+        return "environment"
+    for problem in problems:
+        if problem.code in _SCENARIO_REPAIRABLE_CUA_CERT_CODES:
+            continue
+        if (
+            problem.code == "cua_certification_failed:reset_idempotency"
+            and "world state digest did not change" in problem.detail.lower()
+        ):
+            continue
+        return "environment"
+    return "scenarios"
+
+
+def _seal_soft_cua_outcome(
+    *,
+    job: Any,
+    authoring: Path,
+    source: Path,
+    exc: RuntimeValidationError,
+    attempts: int,
+    generic: bool,
+    repair_history: Any = None,
+) -> ValidationOutcome:
+    """Seal an eval-only validation artifact with ``rl_eligible=False`` for soft-only failures."""
+    from .certification import GenericHarnessArtifactStore
+
+    soft_failures = _effective_soft_problems(exc)
+    reason = "cua_certification_failed"
+    evidence_path = (
+        authoring / "generic-harness" / GenericHarnessArtifactStore.RUNTIME_EVIDENCE
+    )
+    if generic and repair_history is not None and evidence_path.is_file():
+        _write_generic_certificate(job, authoring, repair_history, source)
+    else:
+        payload: dict[str, Any] = {
+            "status": "passed",
+            "attempts": attempts,
+            "setup_ready_scenarios": 0,
+            "reference_tools_proven": False,
+            "rl_eligible": False,
+            "rl_blocked_reason": reason,
+            "soft_failures": [
+                {
+                    "code": p.code,
+                    "detail": p.detail,
+                    "severity": p.severity,
+                }
+                for p in soft_failures
+            ],
+        }
+        if generic:
+            payload["generic_harness"] = "v1"
+        (authoring / "runtime-validation.json").write_text(
+            json.dumps(payload, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    stamp_certified_bundle_rl_eligibility(
+        authoring, rl_eligible=False, rl_blocked_reason=reason
+    )
+    return ValidationOutcome(
+        soft_failures=soft_failures,
+        rl_eligible=False,
+        rl_blocked_reason=reason,
+    )
+
+
 def _reseal_bundle_manifest(
     bundle: Path,
     *,
@@ -917,6 +1007,54 @@ def _is_live_site_environment(contract: AgentContract, job: Any) -> bool:
     return False
 
 
+def _bind_certification_world_tools(
+    *,
+    world: Any,
+    runtime: Any,
+    contract: AgentContract,
+    bundle: Path,
+    authoring: Path,
+) -> None:
+    """Bind service/MCP endpoints and simulated-site ``/api/<tool>`` handlers for certification replay."""
+    endpoints = getattr(runtime, "endpoints", None)
+    if not isinstance(endpoints, Mapping) or not endpoints:
+        return
+
+    def _endpoint_address(entry: Any) -> str:
+        if isinstance(entry, str):
+            return entry.strip()
+        return str(getattr(entry, "address", "") or "").strip()
+
+    if hasattr(world, "bind_tools") and getattr(contract, "tools", None):
+        try:
+            bound = live_proof.service_endpoints(
+                contract, endpoints, live_proof.served_by_toolbox(endpoints)
+            )
+            if bound:
+                world.bind_tools(
+                    _endpoint_address(endpoints.get("tool_proxy", "")),
+                    bound,
+                    contract.tool_names(),
+                    mcp_toolbox=_endpoint_address(endpoints.get("mcp_toolbox", "")),
+                )
+        except Exception:  # noqa: BLE001 - best-effort binding for contract tools
+            pass
+
+    if hasattr(world, "bind_site_tools"):
+        from .releases import SITE_CAPABILITY
+        from .scenario_tools import _load_site_handler_specs
+
+        site_addr = _endpoint_address(endpoints.get(SITE_CAPABILITY, ""))
+        site_key = str(getattr(runtime, "_site_key", "") or "").strip()
+        if site_addr and site_key:
+            site_tool_names: set[str] = set()
+            for root in (bundle / "tool-server", authoring):
+                if root.is_dir():
+                    site_tool_names.update(_load_site_handler_specs(root).keys())
+            if site_tool_names:
+                world.bind_site_tools(site_addr, site_key, sorted(site_tool_names))
+
+
 async def _certify_surface(
     *,
     job: Any,
@@ -968,6 +1106,13 @@ async def _certify_surface(
     except TypeError:
         await provider.reset(runtime, work_directory=work)
     world = await factory.create(runtime, rng=random.Random(seed))
+    _bind_certification_world_tools(
+        world=world,
+        runtime=runtime,
+        contract=contract,
+        bundle=bundle,
+        authoring=authoring,
+    )
     browser = getattr(world, "browser_session", None)
     desktop = getattr(world, "desktop_session", None)
     surface_executor = SurfaceExecutor(browser=browser, desktop=desktop, world=world)
@@ -977,6 +1122,13 @@ async def _certify_surface(
             await provider.reset(runtime, work_directory=work, keep_processes=True)
         except TypeError:
             await provider.reset(runtime, work_directory=work)
+        _bind_certification_world_tools(
+            world=world,
+            runtime=runtime,
+            contract=contract,
+            bundle=bundle,
+            authoring=authoring,
+        )
         lookup = getattr(provider, "world_surface", None)
         if callable(lookup):
             live_browser, live_desktop = lookup(runtime.world_index)
@@ -2029,7 +2181,7 @@ async def validate_once(
                 _freeze_certified_bundle(bundle, authoring)
                 if surface_soft_problems:
                     raise RuntimeValidationError(
-                        "environment",
+                        _cua_certification_repair_phase(surface_soft_problems),
                         "; ".join(
                             f"{p.code}: {p.detail}" for p in surface_soft_problems
                         ),
@@ -2955,6 +3107,11 @@ async def _validate_and_repair(
             from .cli import _build, _scenarios
 
             if phase == "environment":
+                if _active_soft_cua_certification:
+                    # Soft CUA certification failures (reset_idempotency, zero_action_baseline,
+                    # reference_rollout, cheat_spoof_probe) must never feed into WorldIR data
+                    # patching or rebuild world.sqlite; seal cleanly as eval-only instead.
+                    return 1
                 artifact_root = authoring / "generic-harness"
                 if generic and {item.code for item in _active_repair_diagnostics} == {
                     "generated_storage_declaration_missing"
@@ -3092,6 +3249,7 @@ async def _validate_and_repair(
         return await _unmasked_repair(phase, guidance, *more, **options)
 
     _active_repair_diagnostics = ()
+    _active_soft_cua_certification = False
     if generic:
         from .certification import GenericHarnessArtifactStore
         from .repair_controller import (
@@ -3167,6 +3325,7 @@ async def _validate_and_repair(
                     flush=True,
                 )
                 failure_record.record(exc.phase, exc)
+                _active_soft_cua_certification = _is_cua_certification_soft_error(exc)
                 phase = (
                     RepairPhase.SCENARIOS
                     if exc.phase == "scenarios"
@@ -3184,50 +3343,14 @@ async def _validate_and_repair(
                 write_history()
                 if decision.action is RepairAction.REJECT:
                     if not readiness_only and _is_soft_only_error(exc):
-                        soft_failures = _effective_soft_problems(exc)
-                        reason = "cua_certification_failed"
-                        evidence_path = (
-                            authoring
-                            / "generic-harness"
-                            / GenericHarnessArtifactStore.RUNTIME_EVIDENCE
-                        )
-                        if evidence_path.is_file():
-                            _write_generic_certificate(
-                                job, authoring, repair_controller.history, source
-                            )
-                        else:
-                            (authoring / "runtime-validation.json").write_text(
-                                json.dumps(
-                                    {
-                                        "status": "passed",
-                                        "attempts": len(
-                                            repair_controller.history.decisions
-                                        ),
-                                        "setup_ready_scenarios": 0,
-                                        "reference_tools_proven": False,
-                                        "generic_harness": "v1",
-                                        "rl_eligible": False,
-                                        "rl_blocked_reason": reason,
-                                        "soft_failures": [
-                                            {
-                                                "code": p.code,
-                                                "detail": p.detail,
-                                                "severity": p.severity,
-                                            }
-                                            for p in soft_failures
-                                        ],
-                                    },
-                                    indent=2,
-                                )
-                                + "\n"
-                            )
-                        stamp_certified_bundle_rl_eligibility(
-                            authoring, rl_eligible=False, rl_blocked_reason=reason
-                        )
-                        return ValidationOutcome(
-                            soft_failures=soft_failures,
-                            rl_eligible=False,
-                            rl_blocked_reason=reason,
+                        return _seal_soft_cua_outcome(
+                            job=job,
+                            authoring=authoring,
+                            source=source,
+                            exc=exc,
+                            attempts=len(repair_controller.history.decisions),
+                            generic=True,
+                            repair_history=repair_controller.history,
                         )
                     raise
                 if decision.action is RepairAction.RETRY_INFRASTRUCTURE:
@@ -3301,6 +3424,16 @@ async def _validate_and_repair(
                         outcome=RepairOutcome.FAILED,
                     )
                     write_history()
+                    if not readiness_only and _is_soft_only_error(exc):
+                        return _seal_soft_cua_outcome(
+                            job=job,
+                            authoring=authoring,
+                            source=source,
+                            exc=exc,
+                            attempts=len(repair_controller.history.decisions),
+                            generic=True,
+                            repair_history=repair_controller.history,
+                        )
                     raise exc from None
                 if repair_phase == "environment":
                     from .repair_patch import (
@@ -3320,43 +3453,50 @@ async def _validate_and_repair(
                     ):
                         status = 1
                     elif isinstance(repair_result, WorldIRRepairPatch):
-                        source_model = artifacts.read_source_model()
-                        world_ir = artifacts.read_world_ir()
-                        artifacts.write_repair_patch(
-                            repair_result, sequence=decision.sequence
-                        )
-                        try:
-                            repaired_world = _stored_in_world(
-                                authoring,
-                                apply_world_ir_repair_patch(
-                                    world_ir,
-                                    source_model,
-                                    repair_result,
-                                    allowed_reason_codes={
-                                        item.code for item in diagnostics
-                                    },
-                                ),
-                                source_model,
-                            )
-                        except RepairPatchRejected as rejected:
+                        if _active_soft_cua_certification:
                             print(
-                                f"runtime validation: repair rejected: {rejected}",
+                                "runtime validation: refusing world_ir_patch for soft CUA certification failure",
                                 flush=True,
                             )
                             status = 1
                         else:
-                            artifacts.write_world_ir(repaired_world)
-                            still_broken = _invariants_the_ir_still_breaks(
-                                repaired_world, authoring
+                            source_model = artifacts.read_source_model()
+                            world_ir = artifacts.read_world_ir()
+                            artifacts.write_repair_patch(
+                                repair_result, sequence=decision.sequence
                             )
-                            if still_broken:
+                            try:
+                                repaired_world = _stored_in_world(
+                                    authoring,
+                                    apply_world_ir_repair_patch(
+                                        world_ir,
+                                        source_model,
+                                        repair_result,
+                                        allowed_reason_codes={
+                                            item.code for item in diagnostics
+                                        },
+                                    ),
+                                    source_model,
+                                )
+                            except RepairPatchRejected as rejected:
                                 print(
-                                    "runtime validation: patch did not close the "
-                                    "invariants, repairing again without rebuilding: "
-                                    + "; ".join(still_broken)[:400],
+                                    f"runtime validation: repair rejected: {rejected}",
                                     flush=True,
                                 )
-                            status = 0
+                                status = 1
+                            else:
+                                artifacts.write_world_ir(repaired_world)
+                                still_broken = _invariants_the_ir_still_breaks(
+                                    repaired_world, authoring
+                                )
+                                if still_broken:
+                                    print(
+                                        "runtime validation: patch did not close the "
+                                        "invariants, repairing again without rebuilding: "
+                                        + "; ".join(still_broken)[:400],
+                                        flush=True,
+                                    )
+                                status = 0
                     elif isinstance(repair_result, RuntimePlanPatch):
                         apply_runtime_plan_patch(
                             source,
@@ -3402,6 +3542,9 @@ async def _validate_and_repair(
                             # the input to another repair attempt.
                             write_scenarios(scenarios_before, authoring)
                             if correction == budgets.scenario_patches:
+                                if not readiness_only and _is_soft_only_error(exc):
+                                    status = 1
+                                    break
                                 raise
                             print(
                                 f"runtime validation: scenario repair rejected, repairing again: {rejected}",
@@ -3428,6 +3571,16 @@ async def _validate_and_repair(
                 )
                 write_history()
                 if status:
+                    if not readiness_only and _is_soft_only_error(exc):
+                        return _seal_soft_cua_outcome(
+                            job=job,
+                            authoring=authoring,
+                            source=source,
+                            exc=exc,
+                            attempts=len(repair_controller.history.decisions),
+                            generic=True,
+                            repair_history=repair_controller.history,
+                        )
                     raise
                 candidate_hash = after_hash
             else:
@@ -3573,39 +3726,16 @@ async def _validate_and_repair(
         except RuntimeValidationError as exc:
             print(f"runtime validation: {exc.phase}: {exc}", flush=True)
             failure_record.record(exc.phase, exc)
+            _active_soft_cua_certification = _is_cua_certification_soft_error(exc)
             if exc.phase not in repairs or repairs[exc.phase] >= 2:
                 if _is_soft_only_error(exc):
-                    soft_failures = _effective_soft_problems(exc)
-                    reason = "cua_certification_failed"
-                    (authoring / "runtime-validation.json").write_text(
-                        json.dumps(
-                            {
-                                "status": "passed",
-                                "attempts": attempt + 1,
-                                "setup_ready_scenarios": 0,
-                                "reference_tools_proven": False,
-                                "rl_eligible": False,
-                                "rl_blocked_reason": reason,
-                                "soft_failures": [
-                                    {
-                                        "code": p.code,
-                                        "detail": p.detail,
-                                        "severity": p.severity,
-                                    }
-                                    for p in soft_failures
-                                ],
-                            },
-                            indent=2,
-                        )
-                        + "\n"
-                    )
-                    stamp_certified_bundle_rl_eligibility(
-                        authoring, rl_eligible=False, rl_blocked_reason=reason
-                    )
-                    return ValidationOutcome(
-                        soft_failures=soft_failures,
-                        rl_eligible=False,
-                        rl_blocked_reason=reason,
+                    return _seal_soft_cua_outcome(
+                        job=job,
+                        authoring=authoring,
+                        source=source,
+                        exc=exc,
+                        attempts=attempt + 1,
+                        generic=False,
                     )
                 raise
             repairs[exc.phase] += 1
@@ -3624,37 +3754,13 @@ async def _validate_and_repair(
             )
             if await repair(exc.phase, guidance):
                 if _is_soft_only_error(exc):
-                    soft_failures = _effective_soft_problems(exc)
-                    reason = "cua_certification_failed"
-                    (authoring / "runtime-validation.json").write_text(
-                        json.dumps(
-                            {
-                                "status": "passed",
-                                "attempts": attempt + 1,
-                                "setup_ready_scenarios": 0,
-                                "reference_tools_proven": False,
-                                "rl_eligible": False,
-                                "rl_blocked_reason": reason,
-                                "soft_failures": [
-                                    {
-                                        "code": p.code,
-                                        "detail": p.detail,
-                                        "severity": p.severity,
-                                    }
-                                    for p in soft_failures
-                                ],
-                            },
-                            indent=2,
-                        )
-                        + "\n"
-                    )
-                    stamp_certified_bundle_rl_eligibility(
-                        authoring, rl_eligible=False, rl_blocked_reason=reason
-                    )
-                    return ValidationOutcome(
-                        soft_failures=soft_failures,
-                        rl_eligible=False,
-                        rl_blocked_reason=reason,
+                    return _seal_soft_cua_outcome(
+                        job=job,
+                        authoring=authoring,
+                        source=source,
+                        exc=exc,
+                        attempts=attempt + 1,
+                        generic=False,
                     )
                 raise
         else:

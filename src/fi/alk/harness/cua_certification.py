@@ -422,6 +422,8 @@ async def _replay_solution(
 ) -> list[str]:
     """Deterministically replay ``scenario.solution`` through the world door / surface executor."""
     errors: list[str] = []
+    ran_browser_action = False
+    ran_world_call = False
     for idx, step in enumerate(getattr(scenario, "solution", ()) or ()):
         tool = str(getattr(step, "tool", "") or "")
         arguments = dict(getattr(step, "arguments", None) or {})
@@ -431,12 +433,15 @@ async def _replay_solution(
             if (tool.startswith("browser_") or tool.startswith("desktop_")) and hasattr(
                 executor, "run_agent_action"
             ):
+                if tool.startswith("browser_"):
+                    ran_browser_action = True
                 res = await asyncio.to_thread(
                     executor.run_agent_action, tool, arguments
                 )
                 if isinstance(res, Mapping) and res.get("ok") is False:
                     errors.append(f"step[{idx}] {tool}: {res.get('error') or 'failed'}")
             elif hasattr(world, "call"):
+                ran_world_call = True
                 outcome = await asyncio.to_thread(world.call, tool, arguments)
                 if hasattr(outcome, "ok") and not outcome.ok:
                     errors.append(
@@ -456,7 +461,12 @@ async def _replay_solution(
         if st is not None
         else None
     )
-    if browser is not None and start_url and hasattr(browser, "navigate"):
+    if (
+        browser is not None
+        and start_url
+        and hasattr(browser, "navigate")
+        and (ran_world_call or not ran_browser_action)
+    ):
         await asyncio.to_thread(browser.navigate, start_url)
     return errors
 

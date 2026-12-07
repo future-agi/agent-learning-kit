@@ -525,3 +525,127 @@ def test_zero_action_baseline_ignores_passive_guard_and_fails_guard_only(
     by_name_only = {c.name: c for c in report_guard_only.checks}
     assert by_name_only["zero_action_baseline"].status is CheckStatus.FAILED
     assert report_guard_only.certified is False
+
+
+def test_hosted_world_bind_site_tools_replays_site_handler_with_site_key() -> None:
+    import random
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fi.alk.harness.releases import SITE_KEY_HEADER
+    from fi.alk.harness.world.handle import HostedWorld
+
+    received: list[dict[str, Any]] = []
+
+    class _SiteHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            key = self.headers.get(SITE_KEY_HEADER) or ""
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received.append({"path": self.path, "key": key, "body": body})
+            if key != "secret-site-key":
+                payload = json.dumps({"ok": False, "error": "forbidden"}).encode(
+                    "utf-8"
+                )
+                self.send_response(403)
+            else:
+                payload = json.dumps(
+                    {
+                        "ok": True,
+                        "result": {"id": body["ticket_id"], "status": "assigned"},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SiteHandler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    class _DummyStore:
+        def state(self) -> dict[str, Any]:
+            return {}
+
+    try:
+        world = HostedWorld(
+            _DummyStore(),
+            0,
+            random.Random(0),
+            {},
+            _validate_baseline=False,
+        )
+        world.bind_site_tools(
+            f"http://127.0.0.1:{port}",
+            "secret-site-key",
+            ["assign_ticket"],
+        )
+        call = world.call(
+            "assign_ticket", {"ticket_id": "TKT-101", "assignee": "Alex Rivera"}
+        )
+        assert call.ok is True
+        assert call.refused is False
+        assert call.result == {"id": "TKT-101", "status": "assigned"}
+        assert received == [
+            {
+                "path": "/api/assign_ticket",
+                "key": "secret-site-key",
+                "body": {"ticket_id": "TKT-101", "assignee": "Alex Rivera"},
+            }
+        ]
+    finally:
+        server.shutdown()
+
+
+def test_replay_solution_preserves_final_url_for_pure_browser_steps(
+    tmp_path: Path,
+) -> None:
+    world = _FakeWorld(
+        base_rows=[{"id": "ORD-1", "status": "pending"}],
+        downloads_dir=tmp_path / "dl_ui",
+    )
+
+    class _RecordingExecutor:
+        def __init__(self, browser: _FakeBrowser) -> None:
+            self._browser = browser
+            self.actions: list[tuple[str, dict[str, Any]]] = []
+
+        def _resolve_browser(self) -> _FakeBrowser:
+            return self._browser
+
+        def run_agent_action(
+            self, tool: str, arguments: dict[str, Any]
+        ) -> dict[str, Any]:
+            self.actions.append((tool, arguments))
+            if tool == "browser_navigate":
+                self._browser.navigate(str(arguments["url"]))
+            return {"ok": True}
+
+    executor = _RecordingExecutor(world.browser_session)  # type: ignore[arg-type]
+    scenario = _make_scenario(
+        start_url="http://portal.acme.test/",
+        solution=[
+            Step(
+                tool="browser_navigate",
+                arguments={"url": "http://portal.acme.test/orders/ORD-1"},
+            ),
+            Step(tool="browser_click", arguments={"selector": "#approve"}),
+        ],
+    )
+    errors = asyncio.run(
+        cua_certification._replay_solution(
+            scenario,
+            world=world,
+            executor=executor,  # type: ignore[arg-type]
+            browser=world.browser_session,
+        )
+    )
+    assert errors == []
+    # Pure browser_* trajectory must stay on the final navigated URL rather than resetting to start_url
+    assert world.browser_session is not None
+    assert world.browser_session.current_url() == "http://portal.acme.test/orders/ORD-1"

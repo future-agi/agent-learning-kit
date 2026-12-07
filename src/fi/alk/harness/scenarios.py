@@ -54,6 +54,7 @@ from .scenario_tools import (
     journalled,
     load_scenarios,
     scenario_tools,
+    surface_world_context,
     world_summary,
     write_scenarios,
 )
@@ -162,6 +163,7 @@ def writer_worker(
             instructions=(
                 f"## This agent\n\n{contract.brief(with_data=True, sample_rows=3)}"
                 f"\n\n## Its world\n\n{world_summary(destination)}"
+                f"{surface_world_context(contract, destination)}"
                 f"\n\n{load_skill(SKILL)}"
                 + discovered_skills(
                     modality=contract.modality,
@@ -327,6 +329,7 @@ def open_stage(
         system_prompt=(
             f"## This agent\n\n{contract.brief(with_data=True, sample_rows=3)}"
             f"\n\n## Its world\n\n{world_summary(destination)}"
+            f"{surface_world_context(contract, destination)}"
             + f"\n\n{load_skill(SKILL)}"
             + f"\n\n{load_skill(PLAN_SKILL, preamble=False)}"
             # Whatever this kind of agent adds on top. A file under skills/kinds/ that
@@ -795,7 +798,12 @@ def callers_for(
 
 
 def brief_for(
-    contract: AgentContract, mine: Slice, siblings: list[Slice], callers: str
+    contract: AgentContract,
+    mine: Slice,
+    siblings: list[Slice],
+    callers: str,
+    *,
+    destination: Path | None = None,
 ) -> str:
     """What one writer is told: its share, what everyone else holds, and the bar.
 
@@ -869,6 +877,11 @@ def brief_for(
         "Whoever asked for this collects the suite and writes it."
         + callers
         + _surface_brief_paragraph(contract)
+        + (
+            surface_world_context(contract, destination)
+            if destination is not None
+            else ""
+        )
     )
 
 
@@ -916,6 +929,7 @@ async def _write_slice(
         system_prompt=(
             f"## This agent\n\n{contract.brief(with_data=True)}"
             f"\n\n## Its world\n\n{world_summary(destination)}"
+            f"{surface_world_context(contract, destination)}"
             f"\n\n{load_skill(SKILL)}"
             # Whatever this kind of agent adds on top. A file under skills/kinds/ that
             # declares `applies_to: modality=<kind>` is appended here, so supporting a

@@ -22,6 +22,8 @@ import os
 import re
 import logging
 from collections import Counter
+from collections.abc import Mapping
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
 from urllib.parse import urlparse
@@ -2418,9 +2420,23 @@ def _steps_the_contract_refuses(
     }
     if not tools:
         return []
+    env_needs = {
+        str(need).strip().lower()
+        for need in (contract.get("environment_needs") or ())
+        if str(need).strip()
+    }
+    site_handlers: set[str] = (
+        set(_load_site_handler_specs(Path(world_root)).keys()) if env_needs else set()
+    )
     wrong = []
     for step in scenario.solution if steps is None else steps:
         if step.tool in attached:
+            continue
+        if env_needs and (
+            step.tool in site_handlers
+            or ("browser" in env_needs and step.tool.startswith("browser_"))
+            or ("desktop" in env_needs and step.tool.startswith("desktop_"))
+        ):
             continue
         spec = tools.get(step.tool)
         if spec is None:
@@ -2926,25 +2942,112 @@ def _surface_scenario_problems(
                 f"{disallowed_spec_kinds}"
             )
     else:
-        db_specs = [
-            spec
-            for spec in st.verifier_specs
-            if isinstance(spec, dict)
-            and str(spec.get("kind") or "").strip().lower() == "db"
-        ]
-        if db_specs:
-            world_tables = _world_schema_tables(world_root, contract)
-            for spec in db_specs:
-                table = str(spec.get("table") or "").strip()
-                if table and table not in world_tables:
-                    problems.append(
-                        f"surface_db_table_unknown: db verifier spec references unknown table "
-                        f"{table!r} (known: {sorted(world_tables)})"
+        if not scenario.solution:
+            problems.append(
+                "surface_solution_required: simulated browser/desktop scenarios must include a "
+                "non-empty solution (world/site handler calls from tools.json or "
+                "browser_*/desktop_* steps) so reference_rollout can prove the scenario"
+            )
+        specs = [spec for spec in st.verifier_specs if isinstance(spec, Mapping)]
+        if not specs:
+            problems.append(
+                "surface_verifier_specs_required: simulated browser/desktop scenarios must "
+                "declare at least one concrete entry in surface_task.verifier_specs "
+                "(e.g., row-level db with table/where/expected, or dom/file/download/url assertion)"
+            )
+        else:
+            goal_specs = [
+                spec
+                for spec in specs
+                if str(spec.get("kind") or spec.get("type") or "").strip().lower()
+                != "guard"
+            ]
+            if not goal_specs:
+                problems.append(
+                    "surface_verifier_specs_required: surface_task.verifier_specs must include "
+                    "at least one non-guard goal verifier spec (db, dom, file, download, "
+                    "network, url, or visual)"
+                )
+            world_tables: set[str] | None = None
+            for spec in specs:
+                kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
+                spec_name = str(spec.get("name") or spec.get("table") or kind or "spec")
+                if kind == "db":
+                    if world_tables is None:
+                        world_tables = _world_schema_tables(world_root, contract)
+                    table = str(spec.get("table") or "").strip()
+                    if table and table not in world_tables:
+                        problems.append(
+                            f"surface_db_table_unknown: db verifier spec references unknown table "
+                            f"{table!r} (known: {sorted(world_tables)})"
+                        )
+                    elif not table:
+                        problems.append(
+                            "surface_db_table_unknown: row-level db verifier spec must declare a known table"
+                        )
+                    has_where = isinstance(spec.get("where"), Mapping) and bool(
+                        spec.get("where")
                     )
-                elif not table and (spec.get("where") or spec.get("expected")):
-                    problems.append(
-                        "surface_db_table_unknown: row-level db verifier spec must declare a known table"
+                    has_expected = isinstance(spec.get("expected"), Mapping) and bool(
+                        spec.get("expected")
                     )
+                    if not (has_where and has_expected):
+                        problems.append(
+                            f"surface_db_verifier_spec_weak: db verifier spec {spec_name!r} "
+                            "must declare non-empty row-level `where` and `expected` mappings "
+                            "(table-only min_changes fails row_level_db_truth)"
+                        )
+                elif kind == "dom":
+                    if not any(
+                        str(spec.get(field) or "").strip()
+                        for field in ("contains", "url_contains", "selector")
+                    ):
+                        problems.append(
+                            f"surface_verifier_spec_incomplete: dom verifier spec {spec_name!r} "
+                            "must declare non-empty `contains`, `url_contains`, or `selector`"
+                        )
+                elif kind == "url":
+                    if not any(
+                        str(spec.get(field) or "").strip()
+                        for field in ("url_contains", "contains")
+                    ):
+                        problems.append(
+                            f"surface_verifier_spec_incomplete: url verifier spec {spec_name!r} "
+                            "must declare non-empty `url_contains` or `contains`"
+                        )
+                elif kind == "file":
+                    if not any(
+                        str(spec.get(field) or "").strip()
+                        for field in ("path", "filename")
+                    ):
+                        problems.append(
+                            f"surface_verifier_spec_incomplete: file verifier spec {spec_name!r} "
+                            "must declare non-empty `path` or `filename`"
+                        )
+                elif kind == "download":
+                    if not any(
+                        str(spec.get(field) or "").strip()
+                        for field in ("filename", "name_contains")
+                    ):
+                        problems.append(
+                            f"surface_verifier_spec_incomplete: download verifier spec {spec_name!r} "
+                            "must declare non-empty `filename` or `name_contains`"
+                        )
+                elif kind == "network":
+                    if not str(spec.get("url_contains") or "").strip():
+                        problems.append(
+                            f"surface_verifier_spec_incomplete: network verifier spec {spec_name!r} "
+                            "must declare non-empty `url_contains`"
+                        )
+                elif kind == "visual":
+                    if not any(
+                        str(spec.get(field) or "").strip()
+                        for field in ("rubric", "criteria")
+                    ):
+                        problems.append(
+                            f"surface_verifier_spec_incomplete: visual verifier spec {spec_name!r} "
+                            "must declare non-empty `rubric` or `criteria`"
+                        )
 
     if st.input_files:
         written = _written_surface_files(scenario.setup_code)
@@ -3936,7 +4039,10 @@ def scenario_tools(
     )
     async def inspect_world(args: dict[str, Any]) -> dict[str, Any]:
         if native_runtime(world_root) or not args.get("table"):
-            return _ok(world_summary(world_root))
+            summary = world_summary(world_root)
+            if not native_runtime(world_root):
+                summary += surface_world_context(contract, world_root)
+            return _ok(summary)
         world = restore(world_root)
         try:
             state = world.state()
@@ -6302,6 +6408,343 @@ def world_summary(world_root: Path) -> str:
         return prefix + workspace_context + "\n".join(lines)
     finally:
         world.close()
+
+
+_SITE_PARAM_FORMAT_LIMIT = 8
+_SURFACE_SAMPLE_ROWS_PER_TABLE = 5
+_SURFACE_SAMPLE_ROW_CHARS = 240
+_SURFACE_HTML_MAX_FILES = 5
+_SURFACE_HTML_MAX_FORMS = 20
+
+
+def _load_site_handler_specs(world_root: Path) -> dict[str, dict[str, Any]]:
+    """Read authoring site/world handler specs from ``tools.json`` and ``handlers/*.py``."""
+    specs: dict[str, dict[str, Any]] = {}
+    tools_path = Path(world_root) / "tools.json"
+    if tools_path.is_file():
+        try:
+            raw = json.loads(tools_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        entries: list[Any] = []
+        if isinstance(raw, list):
+            entries = raw
+        elif isinstance(raw, dict):
+            if isinstance(raw.get("tools"), list):
+                entries = raw["tools"]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            fn = (
+                entry.get("function")
+                if isinstance(entry.get("function"), dict)
+                else entry
+            )
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            specs[name] = {
+                "name": name,
+                "description": str(fn.get("description") or "").strip(),
+                "parameters": fn.get("parameters")
+                if isinstance(fn.get("parameters"), dict)
+                else {},
+                "mutates_state": entry.get("mutates_state"),
+            }
+    for handlers_dir in (
+        Path(world_root) / "handlers",
+        Path(world_root) / "world" / "handlers",
+    ):
+        if not handlers_dir.is_dir():
+            continue
+        for py_file in sorted(handlers_dir.glob("*.py")):
+            stem = py_file.stem.strip()
+            if not stem or stem.startswith("_") or stem in specs:
+                continue
+            specs[stem] = {
+                "name": stem,
+                "description": "",
+                "parameters": {},
+                "mutates_state": None,
+            }
+    return specs
+
+
+def _format_handler_spec_line(name: str, spec: Mapping[str, Any]) -> str:
+    params = (
+        spec.get("parameters") if isinstance(spec.get("parameters"), Mapping) else {}
+    )
+    props = (
+        params.get("properties")
+        if isinstance(params.get("properties"), Mapping)
+        else {}
+    )
+    required = {str(r) for r in (params.get("required") or ())}
+    arg_parts: list[str] = []
+    for arg_name, raw_schema in list(props.items())[:_SITE_PARAM_FORMAT_LIMIT]:
+        schema_map = raw_schema if isinstance(raw_schema, Mapping) else {}
+        arg_type = str(schema_map.get("type") or "any")
+        enum_vals = schema_map.get("enum")
+        enum_suffix = (
+            f" enum={list(enum_vals)[:6]}"
+            if isinstance(enum_vals, (list, tuple)) and enum_vals
+            else ""
+        )
+        req_mark = "*" if str(arg_name) in required else ""
+        arg_parts.append(f"{arg_name}{req_mark}: {arg_type}{enum_suffix}")
+    if len(props) > _SITE_PARAM_FORMAT_LIMIT:
+        arg_parts.append(f"+{len(props) - _SITE_PARAM_FORMAT_LIMIT} more")
+    sig = f"{name}({', '.join(arg_parts)})"
+    desc = str(spec.get("description") or "").strip()
+    if desc and desc != name:
+        return f"  - `{sig}` — {desc[:180]}"
+    return f"  - `{sig}`"
+
+
+class _SiteHtmlSummaryParser(HTMLParser):
+    """Extract routes, data collections, forms, and input/button selectors from site HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.routes: list[str] = []
+        self.collections: list[str] = []
+        self.forms: list[dict[str, Any]] = []
+        self.standalone_controls: list[str] = []
+        self._current_form: dict[str, Any] | None = None
+        self._in_button = False
+        self._button_attrs: dict[str, str] = {}
+        self._button_text_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        coll = attr_map.get("data-collection", "").strip()
+        if coll and coll not in self.collections:
+            self.collections.append(coll)
+        if tag_l == "a":
+            route = (attr_map.get("data-nav") or attr_map.get("href") or "").strip()
+            if route and not route.startswith("#") and route not in self.routes:
+                self.routes.append(route)
+        elif tag_l == "form":
+            self._current_form = {
+                "tool": attr_map.get("data-tool", "").strip(),
+                "id": attr_map.get("id", "").strip(),
+                "action": attr_map.get("action", "").strip(),
+                "inputs": [],
+                "buttons": [],
+            }
+        elif tag_l in {"input", "select", "textarea"}:
+            selector = self._format_control(tag_l, attr_map)
+            if selector:
+                if self._current_form is not None:
+                    self._current_form["inputs"].append(selector)
+                elif len(self.standalone_controls) < 16:
+                    self.standalone_controls.append(selector)
+        elif tag_l == "button":
+            self._in_button = True
+            self._button_attrs = attr_map
+            self._button_text_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_button:
+            self._button_text_parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if tag_l == "button" and self._in_button:
+            label = " ".join("".join(self._button_text_parts).split()).strip()
+            btn_id = self._button_attrs.get("id", "").strip()
+            btn_type = self._button_attrs.get("type", "").strip()
+            parts: list[str] = []
+            if btn_id:
+                parts.append(f"#{btn_id}")
+            elif btn_type:
+                parts.append(f'button[type="{btn_type}"]')
+            else:
+                parts.append("button")
+            if label:
+                parts.append(f'"{label[:40]}"')
+            rendered = " ".join(parts)
+            if self._current_form is not None:
+                self._current_form["buttons"].append(rendered)
+            elif len(self.standalone_controls) < 16:
+                self.standalone_controls.append(rendered)
+            self._in_button = False
+            self._button_attrs = {}
+            self._button_text_parts = []
+        elif tag_l == "form" and self._current_form is not None:
+            if len(self.forms) < _SURFACE_HTML_MAX_FORMS:
+                self.forms.append(self._current_form)
+            self._current_form = None
+
+    @staticmethod
+    def _format_control(tag: str, attrs: dict[str, str]) -> str:
+        ctrl_id = attrs.get("id", "").strip()
+        name = attrs.get("name", "").strip()
+        ctrl_type = attrs.get("type", "").strip()
+        if not ctrl_id and not name:
+            return ""
+        sel = f"#{ctrl_id}" if ctrl_id else f'{tag}[name="{name}"]'
+        extras: list[str] = []
+        if name and ctrl_id:
+            extras.append(f"name={name}")
+        if ctrl_type and ctrl_type != "text":
+            extras.append(f"type={ctrl_type}")
+        return f"{sel} ({', '.join(extras)})" if extras else sel
+
+
+def _summarize_site_directory(world_root: Path) -> list[str]:
+    """Build a concise summary of ``site.json`` and HTML routes/forms/selectors under ``site/``."""
+    lines: list[str] = []
+    site_manifest = Path(world_root) / "site.json"
+    if site_manifest.is_file():
+        try:
+            meta = json.loads(site_manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = None
+        if isinstance(meta, dict):
+            host = str(meta.get("host") or "").strip()
+            name = str(meta.get("name") or "").strip()
+            if host:
+                label = f"{name} — " if name else ""
+                lines.append(f"  Site: {label}http://{host}/")
+    site_dir = Path(world_root) / "site"
+    if not site_dir.is_dir():
+        return lines
+    html_files: list[Path] = []
+    index_html = site_dir / "index.html"
+    if index_html.is_file():
+        html_files.append(index_html)
+    for extra in sorted(site_dir.rglob("*.html")):
+        if extra != index_html and len(html_files) < _SURFACE_HTML_MAX_FILES:
+            html_files.append(extra)
+    for html_path in html_files:
+        try:
+            text = html_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        parser = _SiteHtmlSummaryParser()
+        try:
+            parser.feed(text)
+        except Exception:  # noqa: BLE001 - malformed HTML should not break context
+            continue
+        rel = html_path.relative_to(site_dir).as_posix()
+        if parser.routes:
+            lines.append(f"  {rel} routes: {', '.join(parser.routes[:12])}")
+        if parser.collections:
+            lines.append(
+                f"  {rel} data collections: {', '.join(parser.collections[:12])}"
+            )
+        for form in parser.forms:
+            header_parts: list[str] = []
+            if form["tool"]:
+                header_parts.append(f'form[data-tool="{form["tool"]}"]')
+            elif form["id"]:
+                header_parts.append(f"form#{form['id']}")
+            elif form["action"]:
+                header_parts.append(f'form[action="{form["action"]}"]')
+            else:
+                header_parts.append("form")
+            inputs = ", ".join(form["inputs"][:8]) or "none"
+            buttons = ", ".join(form["buttons"][:3])
+            btn_suffix = f" | submit: {buttons}" if buttons else ""
+            lines.append(f"  {rel} {header_parts[0]}: inputs=[{inputs}]{btn_suffix}")
+        if parser.standalone_controls:
+            lines.append(
+                f"  {rel} controls: {', '.join(parser.standalone_controls[:10])}"
+            )
+    return lines
+
+
+def _summarize_seeded_db_samples(world_root: Path) -> list[str]:
+    """Return compact sample rows per domain table from ``world.sqlite`` for CUA grounding."""
+    if native_runtime(world_root):
+        return []
+    try:
+        world = restore(world_root)
+    except Exception:  # noqa: BLE001 - tests or live-site worlds may lack world.sqlite
+        return []
+    try:
+        state = world.state()
+    except Exception:  # noqa: BLE001
+        return []
+    finally:
+        world.close()
+    lines: list[str] = []
+    for table, raw_rows in sorted(state.items()):
+        tname = str(table)
+        if tname.startswith(("_alk_", "sqlite_")):
+            continue
+        rows = (
+            list(raw_rows.values())
+            if isinstance(raw_rows, dict)
+            else list(raw_rows or [])
+        )
+        if not rows:
+            continue
+        sample = rows[:_SURFACE_SAMPLE_ROWS_PER_TABLE]
+        lines.append(f"  {tname} ({len(rows)} seeded rows; showing {len(sample)}):")
+        for row in sample:
+            rendered = json.dumps(row, sort_keys=True, default=str)
+            if len(rendered) > _SURFACE_SAMPLE_ROW_CHARS:
+                rendered = rendered[: _SURFACE_SAMPLE_ROW_CHARS - 3] + "..."
+            lines.append(f"    {rendered}")
+    return lines
+
+
+def surface_world_context(contract: AgentContract | None, world_root: Path) -> str:
+    """Return CUA-only world grounding (site handlers, site HTML selectors, seeded sample rows).
+
+    Returns ``""`` immediately for voice/chat contracts (no ``browser``/``desktop`` in
+    ``environment_needs``), keeping non-CUA writer prompts and briefs byte-identical.
+    """
+    if contract is None:
+        return ""
+    needs = {
+        str(need).strip().lower()
+        for need in (getattr(contract, "environment_needs", None) or ())
+        if str(need).strip()
+    }
+    if not (needs & {"browser", "desktop"}):
+        return ""
+
+    sections: list[str] = []
+    root = Path(world_root)
+    contract_tool_names = set(contract.tool_names())
+    site_handlers = _load_site_handler_specs(root)
+    extra_handlers = {
+        name: spec
+        for name, spec in site_handlers.items()
+        if name not in contract_tool_names
+    }
+    shown_handlers = site_handlers if not contract_tool_names else extra_handlers
+    if shown_handlers:
+        handler_lines = [
+            "SITE / WORLD BACKEND HANDLERS (from `tools.json` / `handlers/*.py` — callable in "
+            "`solution` steps and testable via `try_calls` and `cua_certification` `reference_rollout`):"
+        ]
+        for name in sorted(shown_handlers):
+            handler_lines.append(_format_handler_spec_line(name, shown_handlers[name]))
+        sections.append("\n".join(handler_lines))
+
+    site_lines = _summarize_site_directory(root)
+    if site_lines:
+        sections.append(
+            "SIMULATED SITE ROUTES, FORMS & SELECTORS (from `site/`):\n"
+            + "\n".join(site_lines)
+        )
+
+    sample_lines = _summarize_seeded_db_samples(root)
+    if sample_lines:
+        sections.append(
+            "SEEDED DATABASE SAMPLE ROWS (use these real IDs in `instruction`, `solution`, "
+            "and `surface_task.verifier_specs`, or insert scenario-owned rows via `world.put(...)` "
+            "in `setup_code` — never invent unseeded IDs):\n" + "\n".join(sample_lines)
+        )
+
+    if not sections:
+        return ""
+    return "\n\n## Simulated site & world surface\n\n" + "\n\n".join(sections)
 
 
 _CLAIMS_A_RECORD = re.compile(

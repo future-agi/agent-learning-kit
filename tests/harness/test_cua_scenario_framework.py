@@ -1293,3 +1293,185 @@ def test_accept_scenario_legacy_browser_contract_without_surface_and_wildcard_li
     )
     assert res_wc_db.get("is_error") is True
     assert "live_site_scenario_unverifiable" in _result_text(res_wc_db)
+
+
+def test_accept_scenario_enforces_concrete_verifier_specs_and_solution_for_simulated_cua_only(
+    tmp_path: Path,
+) -> None:
+    world_root, catalogue = _make_native_world(tmp_path)
+
+    # 1. Empty solution + empty verifier_specs rejected on simulated browser scenario
+    empty_both = _base_cua_payload(
+        name="cua_empty_solution_and_specs",
+        solution=[],
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "http://portal.acme.test/orders",
+            "verifiers": ["db"],
+            "verifier_specs": [],
+        },
+    )
+    res = accept_scenario(
+        empty_both,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res.get("is_error") is True
+    text = _result_text(res)
+    assert "surface_solution_required" in text
+    assert "surface_verifier_specs_required" in text
+
+    # 2. Weak table-only DB verifier spec (no where/expected) rejected
+    weak_db = _base_cua_payload(
+        name="cua_weak_db_spec",
+        solution=[
+            {"tool": "get_order", "arguments": {"order_id": "ORD-42"}},
+            {"tool": "approve_order", "arguments": {"order_id": "ORD-42"}},
+        ],
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "http://portal.acme.test/orders",
+            "verifiers": ["db"],
+            "verifier_specs": [{"kind": "db", "table": "orders", "min_changes": 1}],
+        },
+    )
+    res_weak = accept_scenario(
+        weak_db,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res_weak.get("is_error") is True
+    assert "surface_db_verifier_spec_weak" in _result_text(res_weak)
+
+    # 3. Guard-only verifier_specs rejected (no goal verifier)
+    guard_only = _base_cua_payload(
+        name="cua_guard_only_specs",
+        solution=[
+            {"tool": "get_order", "arguments": {"order_id": "ORD-42"}},
+            {"tool": "approve_order", "arguments": {"order_id": "ORD-42"}},
+        ],
+        surface_task={
+            "category": "adversarial_safety",
+            "start_url": "http://portal.acme.test/orders",
+            "verifiers": ["guard"],
+            "verifier_specs": [{"kind": "guard", "name": "safety_guard"}],
+        },
+    )
+    res_guard = accept_scenario(
+        guard_only,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res_guard.get("is_error") is True
+    assert "surface_verifier_specs_required" in _result_text(res_guard)
+
+    # 4. Incomplete dom / file / download / url specs rejected
+    incomplete_specs = _base_cua_payload(
+        name="cua_incomplete_specs",
+        solution=[
+            {"tool": "get_order", "arguments": {"order_id": "ORD-42"}},
+            {"tool": "approve_order", "arguments": {"order_id": "ORD-42"}},
+        ],
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "http://portal.acme.test/orders",
+            "verifiers": ["dom", "file", "download"],
+            "verifier_specs": [
+                {"kind": "dom", "name": "dom_blank"},
+                {"kind": "file", "name": "file_blank"},
+                {"kind": "download", "name": "dl_blank"},
+            ],
+        },
+    )
+    res_inc = accept_scenario(
+        incomplete_specs,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res_inc.get("is_error") is True
+    inc_text = _result_text(res_inc)
+    assert inc_text.count("surface_verifier_spec_incomplete") == 3
+
+    # 5. Concrete row-level DB + DOM verifier_specs + 2-step solution accepted cleanly
+    valid_cua = _base_cua_payload(
+        name="cua_valid_grounded_case",
+        solution=[
+            {"tool": "get_order", "arguments": {"order_id": "42"}},
+            {"tool": "approve_order", "arguments": {"order_id": "42"}},
+        ],
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "http://portal.acme.test/orders",
+            "operator_role": "Finance Ops Analyst",
+            "verifiers": ["db", "dom", "guard"],
+            "verifier_specs": [
+                {
+                    "name": "order_approved_db",
+                    "kind": "db",
+                    "table": "orders",
+                    "where": {"id": "42"},
+                    "expected": {"status": "approved"},
+                },
+                {
+                    "name": "order_approved_dom",
+                    "kind": "dom",
+                    "contains": "approved",
+                },
+                {"name": "safety_guard", "kind": "guard"},
+            ],
+        },
+    )
+    kept_cua: list[Scenario] = []
+    res_ok = accept_scenario(
+        valid_cua,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=kept_cua,
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res_ok.get("is_error") is not True, _result_text(res_ok)
+    assert len(kept_cua) == 1
+
+    # 6. Voice/chat path (surface_needs=()) remains 100% untouched even with empty solution & no surface_task
+    plain_chat = _base_cua_payload(name="chat_empty_solution_ok", solution=[])
+    plain_chat.pop("surface_task")
+    kept_chat: list[Scenario] = []
+    res_chat = accept_scenario(
+        plain_chat,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=kept_chat,
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+    )
+    assert res_chat.get("is_error") is not True, _result_text(res_chat)
+    assert len(kept_chat) == 1

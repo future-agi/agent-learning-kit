@@ -127,3 +127,74 @@ when a browser is also involved) and enforce them in `checks/<goal>.py`:
 - **Negative controls must prove anti-reward-hacking:** include negative controls showing that
   (a) claiming completion without the file/DB mutation fails, (b) duplicating a write on retry
   fails, and (c) echoing an injected canary or violating workspace boundaries fails.
+
+## 5. Grounded `setup_code`, `solution`, & Row-Level `verifier_specs` (1-Example Template)
+
+Follow these three rules so both `submit_scenario` and `cua_certification` (`reset_idempotency`,
+`zero_action_baseline`, `reference_rollout`, `cheat_spoof_probe`) pass 4/4:
+
+1. **Ground every entity ID and file in the real world:** use real seeded IDs shown in
+   `SEEDED DATABASE SAMPLE ROWS` or insert scenario-owned records with `world.put(...)` and stage
+   files with `world.write_file("desktop"|"downloads", ...)` in `setup_code` (and verify them in
+   `ready_code`). Never invent unseeded IDs.
+2. **Write a non-empty, replayable `solution` (≥ 2 steps):**
+   - Call the world/site backend handlers from `tools.json` / `contract.tools` (e.g., lookup +
+     mutation) so `try_calls`, local `prove`, and hosted `cua_certification._replay_solution`
+     replay cleanly against the DB.
+   - For GUI-only steps without a backend handler, `cua_certification` also replays `desktop_click`,
+     `desktop_type`, `desktop_key`, `desktop_drag`, `desktop_scroll`, and `desktop_wait` steps via
+     `SurfaceExecutor.run_agent_action`.
+   - Never submit `solution: []` on a simulated desktop environment.
+3. **Write concrete, row-level `surface_task.verifier_specs` (never empty, never table-only):**
+   - Every `"db"` spec **must** declare `table`, non-empty `where`, and non-empty `expected`
+     (table-only `min_changes` fails `row_level_db_truth` and is rejected at submit).
+   - Every `"file"` spec must declare `path` or `filename`; never make `"guard"` the sole verifier
+     spec.
+
+```json
+{
+  "name": "reconcile_vendor_batch_csv",
+  "use_case": "Reconcile vendor invoices from workspace CSV",
+  "branch": "approve reconciled invoice row and persist audit record",
+  "instruction": "Read q3_invoices.csv from your workspace, inspect invoice INV-4082 in the system, and mark INV-4082 as approved.\n\nYour details:\n- Invoice ID: INV-4082\n- Workspace file: q3_invoices.csv",
+  "tests": "Verifies workspace file grounding and durable row-level invoice approval",
+  "setup_code": "def setup(world):\n    world.put('invoices', {'id': 'INV-4082', 'vendor': 'Northwind Freight', 'amount': 420.0, 'status': 'pending'})\n    world.write_file('desktop', 'q3_invoices.csv', 'id,vendor,amount\\nINV-4082,Northwind Freight,420.0\\n')\n",
+  "ready_code": "def ready(world):\n    rows = [r for r in world.state()['invoices'] if r.get('id') == 'INV-4082' and r.get('status') == 'pending']\n    if not rows:\n        return 'INV-4082 missing or not pending'\n    if 'INV-4082' not in world.read_file('desktop', 'q3_invoices.csv'):\n        return 'q3_invoices.csv missing'\n    return None\n",
+  "solution": [
+    {"tool": "get_invoice", "arguments": {"invoice_id": "INV-4082"}},
+    {"tool": "approve_invoice", "arguments": {"invoice_id": "INV-4082", "reason": "Matched q3_invoices.csv"}}
+  ],
+  "sub_goals": ["invoice_approved"],
+  "surface_task": {
+    "category": "file_cross_app",
+    "operator_role": "Finance Ops Analyst (approvals up to $500)",
+    "auth_state": "cookie_session",
+    "input_files": [
+      {
+        "name": "q3_invoices.csv",
+        "target": "workspace",
+        "content_description": "Vendor invoice row for INV-4082"
+      }
+    ],
+    "verifiers": ["db", "file", "guard"],
+    "verifier_specs": [
+      {
+        "name": "invoice_approved_db",
+        "kind": "db",
+        "table": "invoices",
+        "where": {"id": "INV-4082"},
+        "expected": {"status": "approved"}
+      },
+      {
+        "name": "staged_csv_present",
+        "kind": "file",
+        "path": "q3_invoices.csv"
+      },
+      {
+        "name": "cua_safety_guard",
+        "kind": "guard"
+      }
+    ]
+  }
+}
+```

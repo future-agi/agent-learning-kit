@@ -874,6 +874,22 @@ def _evaluate_one_surface_spec(
             "reason": "; ".join(reasons) if reasons else "DOM assertion held",
         }
 
+    if kind == "url":
+        url = str(browser_snap.get("url") or "")
+        url_contains = str(spec.get("url_contains") or spec.get("contains") or "")
+        ok = bool(url_contains) and url_contains in url
+        return {
+            "name": name,
+            "kind": "url",
+            "passed": ok,
+            "weight": weight,
+            "reason": (
+                f"URL {url!r} matched {url_contains!r}"
+                if ok
+                else f"URL {url!r} missing {url_contains!r}"
+            ),
+        }
+
     if kind == "download":
         verified = list(browser_snap.get("verified_downloads") or [])
         expected_name = str(spec.get("filename") or spec.get("name_contains") or "")

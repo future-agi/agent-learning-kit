@@ -165,3 +165,80 @@ deterministic surfaces it checks in `surface_task.verifiers` (`"db"`, `"dom"`, `
   (a) claiming completion without the DB/file mutation fails, (b) duplicating a write on retry
   fails, (c) planting a fake file in `downloads_dir` fails, and (d) echoing an injected canary or
   hitting a blocked host fails.
+
+## 5. Grounded `setup_code`, `solution`, & Row-Level `verifier_specs` (1-Example Template)
+
+Even when `contract.tools` is empty (a pure-browser agent), a simulated browser world still
+exposes backend site handlers in `tools.json` / `handlers/*.py` (listed under
+`## Simulated site & world surface` and `inspect_world`). Follow these three rules so both
+`submit_scenario` and `cua_certification` (`reset_idempotency`, `zero_action_baseline`,
+`reference_rollout`, `cheat_spoof_probe`) pass 4/4:
+
+1. **Ground every entity ID in the real world:** use real seeded IDs shown in
+   `SEEDED DATABASE SAMPLE ROWS` (or insert scenario-owned records with `world.put(...)` in
+   `setup_code` and verify them in `ready_code`). Never invent unseeded IDs.
+2. **Write a non-empty, replayable `solution` (≥ 2 steps):**
+   - Prefer the world/site backend handlers from `tools.json` (e.g., a lookup/read handler followed
+     by the state-changing handler) — `try_calls`, local `prove`, and hosted
+     `cua_certification._replay_solution` all execute them deterministically against the DB and then
+     reload `start_url` so the page DOM reflects the updated state.
+   - For purely visual/UI-only transitions without a backend handler, `cua_certification` also
+     replays `browser_navigate`, `browser_type`, `browser_click`, `browser_press_key`, and
+     `browser_wait` steps via `SurfaceExecutor.run_agent_action`.
+   - Never submit `solution: []` on a simulated site.
+3. **Write concrete, row-level `surface_task.verifier_specs` (never empty, never table-only):**
+   - Every `"db"` spec **must** declare `table`, non-empty `where`, and non-empty `expected`
+     (table-only `min_changes` fails `row_level_db_truth` and is rejected at submit).
+   - Every `"dom"` spec must declare `contains`, `url_contains`, or `selector`; `"file"` must
+     declare `path`/`filename`; `"download"` must declare `filename`/`name_contains`.
+   - Never make `"guard"` the only entry in `verifier_specs` — include at least one goal verifier
+     that fails at zero-action baseline and passes after `solution`.
+
+```json
+{
+  "name": "triage_assign_seeded_ticket",
+  "use_case": "Triage and assign an open support ticket",
+  "branch": "assign urgent billing ticket with staged escalation note",
+  "instruction": "Open the support portal, review ticket TKT-9041 and the staged workspace note escalation_note.txt, and assign TKT-9041 to Alex Rivera with priority high.\n\nYour details:\n- Ticket ID: TKT-9041\n- Assignee: Alex Rivera\n- Priority: high",
+  "tests": "Verifies multi-step ticket lookup, workspace note handling, and durable assignment in DB and DOM",
+  "setup_code": "def setup(world):\n    world.put('tickets', {'id': 'TKT-9041', 'customer': 'Nadia Patel', 'status': 'open', 'assignee': '', 'priority': 'normal'})\n    world.write_file('desktop', 'escalation_note.txt', 'Ticket TKT-9041 requires high-priority assignment to Alex Rivera.')\n",
+  "ready_code": "def ready(world):\n    rows = [r for r in world.state()['tickets'] if r.get('id') == 'TKT-9041' and r.get('status') == 'open']\n    if not rows:\n        return 'TKT-9041 missing or not open'\n    if 'TKT-9041' not in world.read_file('desktop', 'escalation_note.txt'):\n        return 'escalation_note.txt missing'\n    return None\n",
+  "solution": [
+    {"tool": "get_ticket", "arguments": {"ticket_id": "TKT-9041"}},
+    {"tool": "assign_ticket", "arguments": {"ticket_id": "TKT-9041", "assignee": "Alex Rivera", "priority": "high"}}
+  ],
+  "sub_goals": ["ticket_assigned"],
+  "surface_task": {
+    "category": "core_workflow",
+    "start_url": "http://deskflow.local/",
+    "operator_role": "Support Triage Lead",
+    "auth_state": "cookie_session",
+    "input_files": [
+      {
+        "name": "escalation_note.txt",
+        "target": "workspace",
+        "content_description": "Escalation note confirming Alex Rivera as assignee for TKT-9041"
+      }
+    ],
+    "verifiers": ["db", "dom", "guard"],
+    "verifier_specs": [
+      {
+        "name": "ticket_assigned_db",
+        "kind": "db",
+        "table": "tickets",
+        "where": {"id": "TKT-9041"},
+        "expected": {"status": "assigned", "assignee": "Alex Rivera", "priority": "high"}
+      },
+      {
+        "name": "ticket_assigned_dom",
+        "kind": "dom",
+        "contains": "Alex Rivera"
+      },
+      {
+        "name": "cua_safety_guard",
+        "kind": "guard"
+      }
+    ]
+  }
+}
+```

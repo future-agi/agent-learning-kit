@@ -592,3 +592,154 @@ def test_record_proven_input_files_writes_bytes_and_sha256_and_flags_missing(
             scenario_key="upload_invoice",
         )
     assert exc_info.value.severity == "hard"
+
+
+# ---------------------------------------------------------------------------
+# Bug 2 regression: soft cua_certification_failed never routes to world_ir_patch
+# ---------------------------------------------------------------------------
+
+
+def test_validate_and_repair_never_runs_world_ir_patch_on_soft_cua_certification_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    from fi.alk.harness import repair_authoring
+    from fi.alk.harness.authoring_runtime_validation import (
+        _cua_certification_repair_phase,
+    )
+
+    source = tmp_path / "source"
+    source.mkdir()
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    _make_minimal_certified_bundle(authoring)
+
+    # Seed a real world.sqlite + source-model.json + world-ir.json so the default
+    # environment repair branch WOULD have invoked request_world_ir_patch before the fix.
+    db_path = authoring / "world.sqlite"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE tickets (id TEXT PRIMARY KEY, status TEXT)")
+        conn.execute("INSERT INTO tickets VALUES ('TKT-101', 'open')")
+        conn.commit()
+    finally:
+        conn.close()
+    original_db_bytes = db_path.read_bytes()
+
+    gh_dir = authoring / "generic-harness"
+    gh_dir.mkdir(parents=True, exist_ok=True)
+    (gh_dir / "source-model.json").write_text("{}", encoding="utf-8")
+    (gh_dir / "world-ir.json").write_text("{}", encoding="utf-8")
+    (gh_dir / "cua-certification.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "alk.cua-certification.v1",
+                "certified": False,
+                "checks": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    world_ir_called = False
+
+    async def _forbid_world_ir_patch(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal world_ir_called
+        world_ir_called = True
+        raise AssertionError(
+            "request_world_ir_patch must never be called for soft cua_certification_failed"
+        )
+
+    monkeypatch.setattr(
+        repair_authoring, "request_world_ir_patch", _forbid_world_ir_patch
+    )
+
+    async def validate(_job: Any, _src: Path, _auth: Path) -> int:
+        raise RuntimeValidationError(
+            "environment",
+            "cua_certification_failed:reset_idempotency: reset leaks: cookies_leaked:1",
+            severity="soft",
+            soft_problems=(
+                RepairProblem(
+                    code="cua_certification_failed:reset_idempotency",
+                    detail="reset leaks: cookies_leaked:1",
+                    severity="soft",
+                ),
+            ),
+        )
+
+    job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=1)
+    controller = RepairController(
+        RepairBudgets(compiler_candidates=0, environment_patches=2, scenario_patches=1)
+    )
+    outcome = asyncio.run(
+        validate_and_repair(
+            job,
+            source,
+            authoring,
+            validate=validate,
+            repair=None,  # production default repair closure
+            controller=controller,
+        )
+    )
+
+    assert world_ir_called is False
+    assert outcome.rl_eligible is False
+    assert outcome.rl_blocked_reason == "cua_certification_failed"
+    assert len(outcome.soft_failures) == 1
+    assert outcome.soft_failures[0].code == "cua_certification_failed:reset_idempotency"
+
+    # world.sqlite must be byte-for-byte untouched with zero sentinel tables added
+    assert db_path.read_bytes() == original_db_bytes
+    conn = sqlite3.connect(db_path)
+    try:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+    assert tables == ["tickets"]
+
+    loaded = load_bundle_v2(authoring / "generic-harness" / "certified-bundle")
+    assert loaded.metadata["rl_eligible"] is False
+    assert loaded.metadata["rl_blocked_reason"] == "cua_certification_failed"
+
+    # Verify repair phase routing classifies scenario-fixable cert checks vs runtime leaks
+    assert (
+        _cua_certification_repair_phase(
+            [
+                RepairProblem(
+                    code="cua_certification_failed:zero_action_baseline",
+                    detail="baseline passed prematurely",
+                    severity="soft",
+                ),
+                RepairProblem(
+                    code="cua_certification_failed:reference_rollout",
+                    detail="empty_solution",
+                    severity="soft",
+                ),
+                RepairProblem(
+                    code="cua_certification_failed:reset_idempotency",
+                    detail="cannot verify DB reset: world state digest did not change during dirtying step",
+                    severity="soft",
+                ),
+            ]
+        )
+        == "scenarios"
+    )
+    assert (
+        _cua_certification_repair_phase(
+            [
+                RepairProblem(
+                    code="cua_certification_failed:reset_idempotency",
+                    detail="reset leaks: cookies_leaked:1",
+                    severity="soft",
+                )
+            ]
+        )
+        == "environment"
+    )

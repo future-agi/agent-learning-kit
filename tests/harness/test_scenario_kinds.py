@@ -297,3 +297,200 @@ def test_scenario_source_presented_includes_surface_task_only_for_cua(
     assert "surface_task" not in _presented(
         {"name": "chat", "instruction": "hi"}, scenario_key="chat"
     )
+
+
+# ---------------------------------------------------------------------------
+# Pure-browser CUA world grounding (tools.json, site HTML, seeded DB rows)
+# ---------------------------------------------------------------------------
+
+
+def _build_pure_browser_world(world_root: Path) -> None:
+    import json
+    import sqlite3
+
+    world_root.mkdir(parents=True, exist_ok=True)
+    db_path = world_root / "world.sqlite"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE tickets (id TEXT PRIMARY KEY, customer TEXT, status TEXT, assignee TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO tickets VALUES ('TKT-101', 'Nadia Patel', 'open', '')"
+        )
+        conn.execute("INSERT INTO tickets VALUES ('TKT-102', 'Owen Park', 'open', '')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    (world_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "store": "sqlite",
+                "database": "world.sqlite",
+                "tools": ["get_ticket", "assign_ticket"],
+                "provenance": "environment",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    handlers_dir = world_root / "handlers"
+    handlers_dir.mkdir(exist_ok=True)
+    (handlers_dir / "get_ticket.py").write_text(
+        "def handle(args, db):\n    return db.one('SELECT * FROM tickets WHERE id = ?', [args['ticket_id']])\n",
+        encoding="utf-8",
+    )
+    (handlers_dir / "assign_ticket.py").write_text(
+        "def handle(args, db):\n"
+        "    db.execute('UPDATE tickets SET status = ?, assignee = ? WHERE id = ?', ['assigned', args['assignee'], args['ticket_id']])\n"
+        "    return db.one('SELECT * FROM tickets WHERE id = ?', [args['ticket_id']])\n",
+        encoding="utf-8",
+    )
+    (world_root / "tools.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "get_ticket",
+                    "description": "Fetch one support ticket by ID.",
+                    "mutates_state": False,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"ticket_id": {"type": "string"}},
+                        "required": ["ticket_id"],
+                    },
+                },
+                {
+                    "name": "assign_ticket",
+                    "description": "Assign an open support ticket to an agent.",
+                    "mutates_state": True,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "ticket_id": {"type": "string"},
+                            "assignee": {"type": "string"},
+                        },
+                        "required": ["ticket_id", "assignee"],
+                    },
+                },
+            ],
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (world_root / "site.json").write_text(
+        json.dumps({"name": "DeskFlow", "host": "deskflow.local"}),
+        encoding="utf-8",
+    )
+    site_dir = world_root / "site"
+    site_dir.mkdir(exist_ok=True)
+    (site_dir / "index.html").write_text(
+        "<!doctype html><html><body>"
+        '<nav><a href="/" data-nav="/">Overview</a><a href="/tickets" data-nav="/tickets">tickets</a></nav>'
+        '<section data-collection="tickets"></section>'
+        '<form class="tool-form" data-tool="assign_ticket">'
+        '<input id="tool-assign_ticket-ticket_id" name="ticket_id" type="text">'
+        '<input id="tool-assign_ticket-assignee" name="assignee" type="text">'
+        '<button type="submit">Run assign_ticket</button>'
+        "</form>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+
+
+def test_pure_browser_world_surfaces_handlers_selectors_and_seeded_rows_without_altering_voice_chat(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import asyncio
+
+    from fi.alk.harness import scenarios as scenarios_mod
+    from fi.alk.harness.scenario_tools import scenario_tools, surface_world_context
+
+    world_root = tmp_path / "deskflow"
+    _build_pure_browser_world(world_root)
+
+    monkeypatch.setattr(scenarios_mod, "world_summary", lambda _dest: "tickets: 2 rows")
+    server = ToolServer(name="scenario", version="0.1.0", tools=[])
+
+    # Pure-browser contract: contract.tools == []
+    browser_contract = AgentContract(
+        agent="deskflow-agent",
+        modality="chat",
+        tools=[],
+        environment_needs=["browser"],
+    )
+    chat_contract = AgentContract(agent="deskflow-agent", modality="chat", tools=[])
+    voice_contract = AgentContract(agent="deskflow-agent", modality="voice", tools=[])
+
+    # Voice & Chat return empty surface_world_context and keep briefs/instructions byte-identical
+    assert surface_world_context(chat_contract, world_root) == ""
+    assert surface_world_context(voice_contract, world_root) == ""
+
+    mine = Slice(use_case="Triage tickets", count=2)
+    chat_brief_no_dest = brief_for(chat_contract, mine, [mine], "")
+    chat_brief_with_dest = brief_for(
+        chat_contract, mine, [mine], "", destination=world_root
+    )
+    assert chat_brief_with_dest == chat_brief_no_dest
+
+    voice_brief_no_dest = brief_for(voice_contract, mine, [mine], "")
+    voice_brief_with_dest = brief_for(
+        voice_contract, mine, [mine], "", destination=world_root
+    )
+    assert voice_brief_with_dest == voice_brief_no_dest
+
+    # Browser contract surfaces tools.json handlers, site HTML selectors/routes, and seeded DB rows
+    ctx = surface_world_context(browser_contract, world_root)
+    for expected in (
+        "Simulated site & world surface",
+        "assign_ticket",
+        "get_ticket",
+        "ticket_id*: string",
+        "http://deskflow.local/",
+        "/tickets",
+        'form[data-tool="assign_ticket"]',
+        "#tool-assign_ticket-ticket_id",
+        "TKT-101",
+        "Nadia Patel",
+    ):
+        assert expected in ctx, f"missing {expected!r} in surface_world_context"
+
+    browser_worker = writer_worker(browser_contract, world_root, server, budget=100)[
+        WRITER
+    ]
+    assert "assign_ticket" in browser_worker.instructions
+    assert "#tool-assign_ticket-ticket_id" in browser_worker.instructions
+    assert "TKT-101" in browser_worker.instructions
+
+    chat_worker_empty = writer_worker(chat_contract, tmp_path, server, budget=100)[
+        WRITER
+    ]
+    chat_worker_with_site = writer_worker(
+        chat_contract, world_root, server, budget=100
+    )[WRITER]
+    # Replace only the catalogue path segment (which embeds destination) to verify byte-identical body
+    assert (
+        chat_worker_with_site.instructions.replace(str(world_root), str(tmp_path))
+        == chat_worker_empty.instructions
+    )
+
+    # inspect_world({}) also includes surface_world_context for browser contracts
+    tool_srv, _kept = scenario_tools(
+        browser_contract, world_root, world_root, wanted=2, can_save=False
+    )
+    inspect_tool = next(t for t in tool_srv.tools if t.name == "inspect_world")
+    inspected = asyncio.run(inspect_tool.handler({}))
+    inspect_text = inspected["content"][0]["text"]
+    assert "assign_ticket" in inspect_text
+    assert "TKT-101" in inspect_text
+    assert "#tool-assign_ticket-ticket_id" in inspect_text
+
+    # Browser and desktop kind files include grounded template + row-level verifier guidance
+    browser_kind = (SKILLS_ROOT / "kinds" / "browser.md").read_text(encoding="utf-8")
+    desktop_kind = (SKILLS_ROOT / "kinds" / "desktop.md").read_text(encoding="utf-8")
+    for text in (browser_kind, desktop_kind):
+        assert '"verifier_specs"' in text
+        assert '"where"' in text
+        assert '"expected"' in text
+        assert "row_level_db_truth" in text
+        assert '"solution"' in text
