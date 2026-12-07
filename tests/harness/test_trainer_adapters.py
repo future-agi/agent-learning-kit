@@ -21,7 +21,7 @@ import pytest
 import torch
 from trainer_fakes import KEYS, TERMINAL, AsyncService, Service
 
-from fi.alk.trainer import EpisodeResult
+from fi.alk.trainer import EpisodeResult, TrainerError
 from fi.alk.trainer_adapters import (
     SessionGate,
     TokenTrace,
@@ -267,6 +267,16 @@ def test_trl_refused_key_and_cancelled_run_reach_the_trainer() -> None:
     service.refuse_call = (410, {"error": "session_cancelled"})
     with pytest.raises(RunStopped):
         env.refund(order_id="ORD-1")
+
+
+def test_trl_an_isolation_outage_stops_the_run_instead_of_dropping_every_sample() -> None:
+    service = Service()
+    env = _trl_env(service)
+    env.reset(task="h1")
+    service.refuse_call = (410, {"error": "sandbox_isolation_unavailable"})
+    with pytest.raises(TrainerError) as stopped:
+        env.refund(order_id="ORD-1")
+    assert stopped.value.code == "sandbox_isolation_unavailable"
 
 
 # --- stand-ins for verl 0.9.0 and tinker-cookbook 0.8.0 ---------------------------------------------------------

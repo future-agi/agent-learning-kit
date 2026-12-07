@@ -284,6 +284,7 @@ def test_a_boot_that_never_finishes_is_not_reported_as_the_session_cap(
         (TrainerError("route", status=403), None),
         (TrainerError("test", code="test_split_refused", status=403), None),
         (TrainerError("cancelled", code="session_cancelled", status=410), None),
+        (TrainerError("outage", code="sandbox_isolation_unavailable", status=410), None),
         (TrainerError("other", status=400), None),
         (TrainerError("refused", code="terminal_refused"), "terminal_refused"),
         (TrainerError("unreadable", code="result_unreadable"), "result_unreadable"),
