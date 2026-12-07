@@ -44,6 +44,7 @@ refund is a real second refund.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import uuid
@@ -56,6 +57,8 @@ from urllib.parse import quote
 import requests
 
 from .config import current_config, get_api_key, get_secret_key
+
+logger = logging.getLogger(__name__)
 
 # Our own field on a terminal result, carrying what the standard cannot express.
 GRADING_FIELD = "futureagi_grading"
@@ -100,8 +103,14 @@ class TrainerError(RuntimeError):
         self.status = status
 
 
+# The terminal tool was refused (for one, the finishing call already landed but its reply was lost), or an action's
+# result could not be parsed. One episode's grade is lost; the run is fine.
+TERMINAL_REFUSED_CODE = "terminal_refused"
+RESULT_UNREADABLE_CODE = "result_unreadable"
 # A sample that hit one of these lost its episode, not its label: a trainer drops it and carries on.
-_DROP_CODES = frozenset({"session_expired", "sandbox_lost", SESSION_LIMIT_CODE})
+_DROP_CODES = frozenset(
+    {"session_expired", "sandbox_lost", SESSION_LIMIT_CODE, TERMINAL_REFUSED_CODE, RESULT_UNREADABLE_CODE}
+)
 # These end the run: the trainer's key, its access or its run are no longer valid, so carrying on would only fail again.
 _FATAL_CODES = frozenset({"session_cancelled", "test_split_refused"})
 
@@ -109,8 +118,8 @@ _FATAL_CODES = frozenset({"session_cancelled", "test_split_refused"})
 def drop_reason(error: BaseException) -> str | None:
     """Why a failed episode should be dropped as a sample, or ``None`` when the error must reach the trainer.
 
-    Dropped: a session that expired or was closed (410), a lost sandbox, the org's session cap outlasting the wait, and
-    an action whose outcome is unknown. Raised: a refused key or route (401, 403), the test split, a cancelled session,
+    Dropped: a session that expired or was closed (410), a lost sandbox, the org's session cap outlasting the wait, a
+    refused terminal tool, a result that could not be read, and an action whose outcome is unknown. Raised: a refused key or route (401, 403), the test split, a cancelled session,
     and anything this client does not recognise.
     """
     if isinstance(error, ActionAmbiguous):
@@ -233,6 +242,9 @@ class RequestsTransport:
         self.timeout = timeout
         self.create_timeout = create_timeout
         self._session = requests.Session()
+
+    def close(self) -> None:
+        self._session.close()
 
     def _timeout_for(self, url: str) -> float:
         """`/create` and `/create_session` open a world on our side, which takes longer than any other call."""
@@ -466,7 +478,8 @@ class _Keepalive:
             return False
         try:
             self._transport.request("POST", self._url, headers=self._headers)
-        except Exception:  # noqa: BLE001 - a lost ping is reported by the next real call
+        except Exception as exc:  # noqa: BLE001 - a lost ping is reported by the next real call
+            logger.warning("keepalive ping failed: %s", exc)
             return False
         self.pings += 1
         self._tracked.touch()
@@ -629,7 +642,7 @@ class Episode:
         try:
             return json.loads(final)
         except ValueError as exc:
-            raise TrainerError(f"the result could not be read: {exc}") from exc
+            raise TrainerError(f"the result could not be read: {exc}", code=RESULT_UNREADABLE_CODE) from exc
 
     @staticmethod
     def _to_result(tool: str, payload: Mapping[str, Any]) -> ToolResult:
@@ -681,7 +694,7 @@ class Episode:
         if payload is None:
             result = self._ended
         elif not payload.get("ok"):
-            raise TrainerError(f"the terminal tool was refused: {payload.get('error')}")
+            raise TrainerError(f"the terminal tool was refused: {payload.get('error')}", code=TERMINAL_REFUSED_CODE)
         else:
             result = self._episode_result(payload)
         if unreleased is not None:
@@ -848,6 +861,7 @@ def episode(
         opening["index"] = index
     in_session = {**headers, "X-Session-ID": session_id}
     keepalive: _Keepalive | None = None
+    ping_transport: RequestsTransport | None = None
     try:
         status, body = client.request("POST", f"{base}/create", headers=in_session, json_body=opening)
         Episode._raise_for(status, body)
@@ -862,12 +876,13 @@ def episode(
         # Only once the world is open: before that the "starting" wait covers the boot, and a ping has nothing to reach.
         if keepalive_seconds:
             # Its own transport: a requests.Session is not thread-safe. An injected transport (tests) is used as given.
+            ping_transport = RequestsTransport(timeout=30.0) if transport is None else None
             keepalive = _Keepalive(
                 url=f"{base}/ping",
                 headers=in_session,
                 every=keepalive_seconds,
                 tracked=tracked,
-                transport=transport or RequestsTransport(timeout=30.0),
+                transport=transport or ping_transport,  # type: ignore[arg-type]
             )
             keepalive.start()
         try:
@@ -875,6 +890,8 @@ def episode(
         finally:
             if keepalive is not None:
                 keepalive.stop()
+            if ping_transport is not None:
+                ping_transport.close()
             open_episode._close_quietly()
     finally:
         # The session holds a sandbox until it closes; left open, it idles until it expires.

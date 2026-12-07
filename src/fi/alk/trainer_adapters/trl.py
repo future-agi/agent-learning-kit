@@ -13,6 +13,12 @@ TRL creates one instance per rollout, calls ``reset(**row)`` to open the episode
 methods as tools, and reads ``get_reward()`` as a reward column. An ungraded or lost episode returns ``None``; TRL keeps
 such a row out of its group's mean and std and gives it no advantage (``grpo_trainer.py`` ``unscorable_mask``), as long
 as no other reward function scores that row. Do not add a reward function that returns a number for every row.
+
+TRL opens every rollout of a generation batch before it scores any, so each one holds a live session at once. Keep the
+generation batch per process (``per_device_train_batch_size x steps_per_generation``) at most
+``max_concurrent_sessions``, and the total across all processes below 20: the organisation's 20 live sessions are
+shared with any running test evaluations (which take up to 8 by default), so leave room for them. Past the cap,
+``reset`` raises a ``TrainerError`` saying so rather than waiting for a slot that only this same thread could free.
 """
 
 from __future__ import annotations
@@ -25,12 +31,31 @@ from contextlib import ExitStack
 from typing import Any, Mapping
 
 from .. import trainer as sdk
-from ._core import DEFAULT_MAX_CONCURRENT_SESSIONS, Dropped, RewardFn, SessionGate, classify, label, observation
+from ._core import (
+    DEFAULT_MAX_CONCURRENT_SESSIONS,
+    ORG_SESSION_LIMIT,
+    Dropped,
+    RewardFn,
+    SessionGate,
+    classify,
+    label,
+    observation,
+)
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _JSON_TYPES: Mapping[str, type] = {"string": str, "integer": int, "number": float, "boolean": bool, "array": list,
                                    "object": dict}
 _RESERVED = {"reset", "get_reward"}
+
+
+def _too_many(limit: int) -> str:
+    return (
+        f"this batch opens more episodes in one process than max_concurrent_sessions={limit}; TRL opens every "
+        "rollout of a generation batch before it scores any, so lower per_device_train_batch_size x "
+        "steps_per_generation (the generation batch per process) to at most the cap. The organisation's "
+        f"{ORG_SESSION_LIMIT} live sessions are counted across all processes and shared with any running test "
+        "evaluations, so keep the total below that and leave room for them"
+    )
 
 
 class FutureAgiEnvironment:
@@ -62,8 +87,9 @@ class FutureAgiEnvironment:
         self._close()
         self._ended, self.dropped, self.result = False, None, None
         stack = ExitStack()
+        # Never wait here: TRL resets the whole batch on one thread before any get_reward frees a slot.
+        stack.enter_context(self.gate.claim(_too_many(self.gate.limit)))
         try:
-            stack.enter_context(self.gate.sync_slot())
             opening: dict[str, Any] = {"task": task} if task is not None else {"index": int(task_index or 0)}
             self._episode = stack.enter_context(
                 sdk.episode(self.environment, split=self.split, **opening, **dict(self.sdk_options))

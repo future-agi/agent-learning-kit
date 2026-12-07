@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 import warnings
@@ -35,6 +36,8 @@ from .trainer import (
     _STARTING_PATIENCE,
     _STREAM_READ_TIMEOUT,
     DEFAULT_KEEPALIVE_SECONDS,
+    RESULT_UNREADABLE_CODE,
+    TERMINAL_REFUSED_CODE,
     ActionAmbiguous,
     BackendStarting,
     Episode,
@@ -48,6 +51,8 @@ from .trainer import (
     _starting,
     _waited_too_long,
 )
+
+logger = logging.getLogger(__name__)
 
 # Swapped out in tests so they never sleep for real.
 _now = time.monotonic
@@ -288,7 +293,7 @@ class AsyncEpisode:
         try:
             return json.loads(final)
         except ValueError as exc:
-            raise TrainerError(f"the result could not be read: {exc}") from exc
+            raise TrainerError(f"the result could not be read: {exc}", code=RESULT_UNREADABLE_CODE) from exc
 
     async def finish(self) -> EpisodeResult:
         """Grade the episode and release it. Safe to call once."""
@@ -314,7 +319,7 @@ class AsyncEpisode:
         if payload is None:
             result = self._ended
         elif not payload.get("ok"):
-            raise TrainerError(f"the terminal tool was refused: {payload.get('error')}")
+            raise TrainerError(f"the terminal tool was refused: {payload.get('error')}", code=TERMINAL_REFUSED_CODE)
         else:
             result = Episode._episode_result(payload)
         if unreleased is not None:
@@ -329,9 +334,18 @@ async def _release(
     *,
     episode_open: bool,
     owned: HttpxAsyncTransport | None = None,
+    pinger: "asyncio.Task[None] | None" = None,
 ) -> None:
-    """Free the episode, then the session's sandbox (``/delete`` frees only the episode, so both are always sent), then
-    close the connection pool this episode opened."""
+    """Stop the keepalive, free the episode, then the session's sandbox (``/delete`` frees only the episode, so both are
+    always sent), then close the connection pool this episode opened."""
+    if pinger is not None:
+        pinger.cancel()
+        try:
+            await pinger
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - its pings already log; the release must still run
+            logger.warning("keepalive ended with an error: %s", exc)
     try:
         await _release_session(client, base, in_session, episode_open=episode_open)
     finally:
@@ -345,8 +359,8 @@ async def _release_session(
     if episode_open:
         try:
             await client.request("POST", f"{base}/delete", headers=in_session)
-        except Exception:  # noqa: BLE001 - the session must still be closed
-            pass
+        except Exception as exc:  # noqa: BLE001 - the session must still be closed
+            logger.warning("the episode could not be released before closing its session: %s", exc)
     try:
         status, _ = await client.request("POST", f"{base}/delete_session", headers=in_session)
     except Exception as exc:  # noqa: BLE001 - the episode's own outcome matters more
@@ -365,8 +379,8 @@ async def _keepalive(client: _AsyncPatient, url: str, headers: Mapping[str, str]
             continue
         try:
             await client.request("POST", url, headers=headers)
-        except Exception:  # noqa: BLE001 - the next real call reports an expired session with its code
-            pass
+        except Exception as exc:  # noqa: BLE001 - the next real call reports an expired session with its code
+            logger.warning("keepalive ping failed: %s", exc)
 
 
 async def async_tasks(
@@ -427,7 +441,12 @@ async def async_episode(
         if not session_id:
             raise TrainerError("the service did not return a session id")
     except BaseException:
-        if owned is not None:
+        if session_id:
+            # The session exists even though the stream did not finish (a cancel, a dropped connection): close it,
+            # or it holds a sandbox until it idles out.
+            in_session = {**headers, "X-Session-ID": session_id}
+            await _shielded(_release(client, base, in_session, episode_open=False, owned=owned))
+        elif owned is not None:
             await asyncio.shield(owned.aclose())
         raise
 
@@ -450,17 +469,19 @@ async def async_episode(
             pinger = asyncio.ensure_future(_keepalive(client, f"{base}/ping", in_session, keepalive_seconds))
         yield open_episode
     finally:
-        if pinger is not None:
-            pinger.cancel()
         episode_open = open_episode is not None and not open_episode._finished
         if open_episode is not None:
             open_episode._finished = True
-        # One shielded coroutine, so a second cancellation cannot stop it between the two calls.
-        closing = asyncio.ensure_future(_release(client, base, in_session, episode_open=episode_open, owned=owned))
-        try:
-            await asyncio.shield(closing)
-        except BaseException:
-            # Cancelled while closing: the shielded task carries on and finishes the release on its own.
-            if not closing.done():
-                closing.add_done_callback(lambda _: None)
-            raise
+        await _shielded(_release(client, base, in_session, episode_open=episode_open, owned=owned, pinger=pinger))
+
+
+async def _shielded(release: Any) -> None:
+    """Run a release as one shielded task, so a second cancellation cannot stop it between its calls."""
+    closing = asyncio.ensure_future(release)
+    try:
+        await asyncio.shield(closing)
+    except BaseException:
+        # Cancelled while closing: the shielded task carries on and finishes the release on its own.
+        if not closing.done():
+            closing.add_done_callback(lambda _: None)
+        raise

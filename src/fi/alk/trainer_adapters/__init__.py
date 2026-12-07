@@ -12,10 +12,13 @@ The rules every adapter keeps, from ``_core``:
 * An ungraded episode is never a 0.0. It is dropped from the update: no gradient, and no effect on the other samples'
   advantages.
 * An episode that fails in a way that loses only that episode (an expired or lost session, an action whose outcome is
-  unknown, the organisation's session cap outlasting the wait) is a dropped sample too. A refused key, the test split or
+  unknown, a refused terminal tool, a result that cannot be read, the organisation's session cap outlasting the wait)
+  is a dropped sample too. A refused key, the test split or
   a cancelled session stops the run.
 * ``max_concurrent_sessions`` (default 16) caps the sessions one process holds. An organisation holds at most 20 live
-  sessions across all its processes, so with several processes set it to 20 divided by their number.
+  sessions across all its processes, so with several processes set it to 20 divided by their number. Those 20 are
+  shared with any running test evaluations (up to 8 by default), so leave room for them. veRL splits the 20 across
+  its agent-loop workers by default; TRL refuses a generation batch larger than the cap rather than wait.
 """
 
 from ._core import (

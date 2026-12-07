@@ -18,6 +18,8 @@ DEFAULT_MAX_CONCURRENT_SESSIONS = 16
 ORG_SESSION_LIMIT = 20
 # The code a cancelled session answers with: the run was stopped on our side, so carrying on is pointless.
 CANCELLED_CODE = "session_cancelled"
+# A process asked for more sessions at once than its cap, from a caller that cannot wait (see ``SessionGate.claim``).
+GATE_FULL_CODE = "max_concurrent_sessions_exceeded"
 
 RewardFn = Callable[[EpisodeResult], "float | None"]
 
@@ -67,8 +69,9 @@ def group_advantages(
 ) -> list[float]:
     """GRPO advantages with dead samples left out of their group's mean and std, and given 0.
 
-    ``live`` is False for a sample with no label (its tokens are all masked). A group with one live sample gets 0,
-    as GRPO gives a single-sample group.
+    ``live`` is False for a sample with no label (its tokens are all masked). A group with one live sample gets 0:
+    with nothing to compare it to, it carries no signal. veRL's own GRPO differs here (it uses mean 0, std 1, so the
+    advantage is the raw score); 0 is the safer choice when the other samples were dropped rather than scored.
     """
     by_group: dict[Any, list[float]] = {}
     for score, alive, group in zip(scores, live, groups):
@@ -95,7 +98,8 @@ def group_advantages(
 class SessionGate:
     """Caps the sessions one process holds. One gate per process, shared by every adapter instance in it.
 
-    The organisation's cap is per organisation, not per process: with N processes use ``20 // N``.
+    The organisation's cap is per organisation, not per process: with N processes use ``20 // N``. Those 20 are also
+    shared with any running test evaluations (up to 8 by default), so leave room for them.
     """
 
     _shared: "SessionGate | None" = None
@@ -156,6 +160,20 @@ class SessionGate:
         while not self._try_enter():
             await asyncio.sleep(delay)
             delay = min(delay * 2, 0.5)
+        try:
+            yield
+        finally:
+            self._exit()
+
+    @contextmanager
+    def claim(self, too_many: str) -> Iterator[None]:
+        """Take a slot now or raise ``TrainerError(too_many)``; never waits.
+
+        For a caller that opens many episodes on one thread before closing any (TRL resets a whole batch first):
+        waiting there could only ever deadlock, because the slot it waits for is freed later on the same thread.
+        """
+        if not self._try_enter():
+            raise TrainerError(too_many, code=GATE_FULL_CODE)
         try:
             yield
         finally:

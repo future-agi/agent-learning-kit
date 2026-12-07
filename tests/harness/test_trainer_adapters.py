@@ -452,3 +452,80 @@ def test_a_tool_whose_argument_is_a_python_keyword_is_skipped_with_a_warning() -
 def test_a_cap_above_the_org_limit_warns() -> None:
     with pytest.warns(UserWarning, match="20 live sessions"):
         SessionGate(32)
+
+
+# --- review round 1 ----------------------------------------------------------------------------------------------
+
+
+def test_trl_reset_order_past_the_cap_refuses_instead_of_hanging() -> None:
+    """TRL resets the whole generation batch on one thread before any get_reward frees a slot."""
+    import threading
+
+    from fi.alk.trainer import TrainerError
+
+    service = Service(reward=1.0)
+    envs = [_trl_env(service, max_concurrent_sessions=2) for _ in range(3)]
+    probed = service.paths().count("create_session")  # environment_factory reads the tool list once per class
+    outcome: dict[str, Any] = {}
+
+    def batch():
+        try:
+            for env in envs:
+                env.reset(task="h1")
+        except TrainerError as error:
+            outcome["error"] = error
+
+    worker = threading.Thread(target=batch, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "reset waited for a slot only this same thread could free"
+    error = outcome["error"]
+    assert error.code == "max_concurrent_sessions_exceeded"
+    assert "per_device_train_batch_size x steps_per_generation" in str(error) and "max_concurrent_sessions=2" in str(error)
+    assert service.paths().count("create_session") - probed == 2, "the refused rollout opened no session"
+    assert envs[0].get_reward() == 1.0
+    assert "Refund order" in envs[2].reset(task="h1"), "a slot freed by get_reward is taken again"
+
+
+def test_tinker_cleanup_closes_an_episode_the_cookbook_ended_itself(tinker) -> None:
+    service = Service()
+    builder = tinker.FutureAgiEnvGroupBuilder(
+        ENV, _Renderer(), {"task": "h1"}, group_size=2,
+        sdk_options={"transport": AsyncService(service), "keepalive_seconds": None, **KEYS})
+
+    async def go():
+        envs = await builder.make_envs()
+        for env in envs:
+            await env.message_env.initial_observation()
+        # EnvFromMessageEnv ends both (max tokens, parse error) without stepping the message envs again.
+        gate = envs[0].message_env.gate
+        held = gate.active
+        await builder.cleanup()
+        await builder.cleanup()  # idempotent
+        return envs, held, gate.active
+
+    envs, held, after = asyncio.run(go())
+    assert (held, after) == (2, 0)
+    assert service.paths().count("delete_session") == 2 and service.paths().count("delete") == 2
+    assert [(e.message_env.label, e.message_env.dropped.reason) for e in envs] == [(None, "ended_by_trainer")] * 2
+
+
+def test_tinker_and_verl_drop_a_refused_terminal_tool(tinker, verl) -> None:
+    refused = Service()
+    refused.terminal = lambda: {"ok": False, "error": "episode_finished"}
+    env, step = asyncio.run(_tinker_rollout(tinker, refused))
+    assert step.episode_done and env.label is None and env.dropped.reason == "terminal_refused"
+    again = Service()
+    again.terminal = lambda: {"ok": False, "error": "episode_finished"}
+    out = _verl_loop(verl, again)
+    assert out.extra_fields == {"fi_graded": False} and set(out.response_mask) == {0}
+
+
+@pytest.mark.parametrize(("num_workers", "override", "expected"), [(8, None, 2), (1, None, 20), (40, None, 1),
+                                                                    (None, None, 16), (8, 3, 3)])
+def test_verl_splits_the_org_cap_across_agent_loop_workers(verl, num_workers, override, expected) -> None:
+    agent = SimpleNamespace(num_workers=num_workers)
+    loop = verl.FutureAgiAgentLoop(
+        rollout_config=SimpleNamespace(response_length=64, multi_turn=SimpleNamespace(format="hermes"), agent=agent),
+        tokenizer=SimpleNamespace(eos_token_id=0), max_concurrent_sessions=override)
+    assert loop.gate.limit == expected

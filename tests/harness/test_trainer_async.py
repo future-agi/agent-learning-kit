@@ -232,6 +232,8 @@ def test_a_boot_that_never_finishes_is_not_reported_as_the_session_cap(monkeypat
         (TrainerError("test", code="test_split_refused", status=403), None),
         (TrainerError("cancelled", code="session_cancelled", status=410), None),
         (TrainerError("other", status=400), None),
+        (TrainerError("refused", code="terminal_refused"), "terminal_refused"),
+        (TrainerError("unreadable", code="result_unreadable"), "result_unreadable"),
         (ValueError("bug"), None),
     ],
 )
@@ -285,3 +287,121 @@ def test_no_unreleased_warning_on_a_clean_async_finish() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert _run(go()).usable
+
+
+# --- review round 1 ----------------------------------------------------------------------------------------------
+
+
+def test_a_cancel_after_the_session_id_but_before_create_still_closes_the_session() -> None:
+    class SlowCreateSession(AsyncService):
+        """Sends the session id, then keeps the stream open: the window before ``/create``."""
+
+        async def stream(self, method, url, *, headers, json_body=None):
+            if url.endswith("/create_session"):
+                self.inner.calls.append((url, json_body))
+                yield "task_id", "sid-1"
+                self.entered["sid"] = asyncio.Event()
+                await asyncio.Event().wait()
+            else:
+                async for event in super().stream(method, url, headers=headers, json_body=json_body):
+                    yield event
+
+    fake = SlowCreateSession()
+
+    async def go():
+        async def rollout():
+            async with async_episode(ENV, index=0, transport=fake, keepalive_seconds=None, **KEYS):
+                pass
+
+        task = asyncio.ensure_future(rollout())
+        while "sid" not in fake.entered:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    _run(go())
+    assert fake.inner.paths() == ["create_session", "delete_session"], "the session id exists, so it must be closed"
+
+
+def test_the_keepalive_task_has_finished_before_the_session_is_closed(monkeypatch) -> None:
+    service = Service()
+    order: list[str] = []
+
+    async def slow_to_stop(*_):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)
+            order.append("keepalive stopped")
+            raise
+
+    original = service.request
+
+    def recording(method, url, **kwargs):
+        if url.endswith("/delete_session"):
+            order.append("delete_session")
+        return original(method, url, **kwargs)
+
+    service.request = recording
+    monkeypatch.setattr(trainer_async, "_keepalive", slow_to_stop)
+
+    async def go():
+        async with async_episode(ENV, index=0, transport=AsyncService(service), keepalive_seconds=60.0, **KEYS):
+            await asyncio.sleep(0)
+
+    _run(go())
+    assert order == ["keepalive stopped", "delete_session"], "a cancelled pinger left pending outlives the release"
+
+
+def test_a_refused_terminal_tool_is_a_dropped_sample_not_a_stopped_run() -> None:
+    service = Service()
+    service.terminal = lambda: {"ok": False, "error": "episode_finished"}
+
+    async def go():
+        async with async_episode(ENV, index=0, transport=AsyncService(service), keepalive_seconds=None, **KEYS) as ep:
+            await ep.finish()
+
+    with pytest.raises(TrainerError) as error:
+        _run(go())
+    assert drop_reason(error.value) == "terminal_refused"
+    with pytest.raises(TrainerError) as sync_error:
+        with episode(ENV, index=0, transport=service, keepalive_seconds=None, **KEYS) as ep:
+            ep.finish()
+    assert drop_reason(sync_error.value) == "terminal_refused"
+
+
+def test_failed_pings_are_logged_sync_and_async(caplog) -> None:
+    service = Service()
+    service.starting["/ping"] = RuntimeError("ping refused")
+
+    async def go():
+        async with async_episode(ENV, index=0, transport=AsyncService(service), keepalive_seconds=0.05, **KEYS):
+            await asyncio.sleep(0.2)
+
+    with caplog.at_level("WARNING"):
+        _run(go())
+        with episode(ENV, index=0, transport=service, keepalive_seconds=0.05, **KEYS):
+            time.sleep(0.3)
+    failed = [r for r in caplog.records if "keepalive ping failed" in r.getMessage()]
+    assert {r.name for r in failed} == {"fi.alk.trainer", "fi.alk.trainer_async"}
+
+
+def test_the_sync_keepalive_closes_the_connection_pool_it_opened(monkeypatch) -> None:
+    made: list = []
+
+    class Pool(Service):
+        def __init__(self, timeout=None, create_timeout=None):
+            super().__init__()
+            self.timeout, self.closed = timeout, 0
+            made.append(self)
+
+        def close(self):
+            self.closed += 1
+
+    monkeypatch.setattr(sync_sdk, "RequestsTransport", Pool)
+    for _ in range(3):
+        with episode(ENV, index=0, keepalive_seconds=60.0, **KEYS):
+            pass
+    pings = [p for p in made if p.timeout == 30.0]
+    assert len(pings) == 3 and [p.closed for p in pings] == [1, 1, 1]

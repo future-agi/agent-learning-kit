@@ -10,6 +10,12 @@ veRL 0.9 runs multi-turn rollouts as agent loops (``verl.experimental.agent_loop
   ``fi_grpo`` leaves it out and gives it 0.
 
 The loop trains on the exact tokens sampled: tool and simulated-person turns are masked out (``TokenTrace``).
+
+Sessions: veRL runs ``actor_rollout_ref.rollout.agent.num_workers`` agent-loop workers (8 by default), each its own
+process. Each worker holds at most ``20 // num_workers`` live sessions by default (2 with 8 workers), so together they
+stay within the organisation's 20. Those 20 are shared with any running test evaluations (which take up to 8 by
+default), so while evaluations run, set a lower cap to leave room for them: give ``max_concurrent_sessions`` in the
+loop's entry in the agent loop config file (``agent_loop_config_path``), or set it on a subclass.
 """
 
 from __future__ import annotations
@@ -26,26 +32,48 @@ except ImportError as exc:  # pragma: no cover - exercised only without the extr
     raise ImportError("the veRL adapter needs verl==0.9.0: pip install 'agent-learning-kit[trainer-verl]'") from exc
 
 from .. import trainer_async as sdk
-from ._core import DEFAULT_MAX_CONCURRENT_SESSIONS, SessionGate, act, classify, group_advantages, label
+from ._core import (
+    DEFAULT_MAX_CONCURRENT_SESSIONS,
+    ORG_SESSION_LIMIT,
+    SessionGate,
+    act,
+    classify,
+    group_advantages,
+    label,
+)
 from .tito import TokenTrace
 
 AGENT_NAME = "futureagi"
+
+
+def sessions_per_worker(num_workers: int | None) -> int:
+    """Each agent-loop worker is its own process with its own gate, so the organisation's cap is split between them.
+
+    The organisation's 20 are also shared with any running test evaluations; lower the cap to leave room for them.
+    """
+    if not num_workers:
+        return DEFAULT_MAX_CONCURRENT_SESSIONS
+    return max(1, ORG_SESSION_LIMIT // int(num_workers))
 
 
 @register(AGENT_NAME)
 class FutureAgiAgentLoop(AgentLoopBase):
     """One episode per rollout. Options come from ``actor_rollout_ref.rollout.agent`` / the row's ``extra_info``."""
 
-    max_concurrent_sessions = DEFAULT_MAX_CONCURRENT_SESSIONS
+    # None: the organisation's cap split across veRL's agent-loop worker processes (see ``sessions_per_worker``).
+    max_concurrent_sessions: int | None = None
     max_turns = 30
     # Passed to ``async_episode`` (base_url, api_key, ...). Keys default to FI_API_KEY / FI_SECRET_KEY.
     sdk_options: dict[str, Any] = {}
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, max_concurrent_sessions: int | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.response_length = self.rollout_config.response_length
         self.tool_parser = ToolParser.get_tool_parser(self.rollout_config.multi_turn.format, self.tokenizer)
-        self.gate = SessionGate.for_process(self.max_concurrent_sessions)
+        limit = max_concurrent_sessions or self.max_concurrent_sessions
+        if limit is None:
+            limit = sessions_per_worker(getattr(getattr(self.rollout_config, "agent", None), "num_workers", None))
+        self.gate = SessionGate.for_process(limit)
 
     async def run(self, sampling_params: dict[str, Any], **kwargs: Any) -> AgentLoopOutput:
         info = kwargs.get("extra_info") or {}

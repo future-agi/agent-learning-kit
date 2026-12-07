@@ -7,10 +7,15 @@ The cookbook centres each group's total rewards on their plain mean (``data_proc
 "no label" value, so an ungraded or lost episode is handled here: its total is set to the mean of the graded totals,
 which leaves every other advantage unchanged, and its tokens are masked (``PARSE_ERROR_MASKED_METRIC_KEY``), so it
 trains on nothing.
+
+``max_concurrent_sessions`` (default 16) caps the live sessions this process holds. The organisation's 20 live sessions
+are counted across all processes and shared with any running test evaluations (up to 8 by default), so leave room for
+them. The builder's ``cleanup`` closes every episode of the group, including one the cookbook ended itself.
 """
 
 from __future__ import annotations
 
+import logging
 from contextlib import AsyncExitStack
 from typing import Any, Mapping, Sequence
 
@@ -32,7 +37,11 @@ from ._core import (
     neutral_rewards,
 )
 
+logger = logging.getLogger(__name__)
+
 _UNAVAILABLE = "The environment could not be opened for this task."
+# Why a sample the cookbook ended on its own (max tokens, parse error, context overflow) carries no label.
+ENDED_BY_TRAINER = "ended_by_trainer"
 
 
 class FutureAgiMessageEnv(MessageEnv):
@@ -57,6 +66,17 @@ class FutureAgiMessageEnv(MessageEnv):
         stack, self._stack, self._episode = self._stack, None, None
         if stack is not None:
             await stack.aclose()
+
+    async def close(self) -> None:
+        """Release the slot and the session if the episode is still open. Safe to call more than once.
+
+        ``EnvFromMessageEnv`` ends an episode itself (max tokens, a parse error, context overflow) without stepping this
+        env again, so ``_end`` never runs; the group builder's ``cleanup`` calls this instead. Such an episode is never
+        graded: it keeps no label and is masked like any other dropped sample.
+        """
+        if self._stack is not None and self.dropped is None and self.label is None:
+            self.dropped = Dropped(ENDED_BY_TRAINER)
+        await self._close()
 
     async def initial_observation(self) -> list[dict[str, Any]]:
         stack = AsyncExitStack()
@@ -117,12 +137,23 @@ class FutureAgiEnvGroupBuilder(EnvGroupBuilder):
                  max_concurrent_sessions: int = DEFAULT_MAX_CONCURRENT_SESSIONS, **env_options: Any) -> None:
         self.environment, self.renderer, self.opening = environment, renderer, dict(opening)
         self.group_size, self.max_concurrent_sessions, self.env_options = group_size, max_concurrent_sessions, env_options
+        self._message_envs: list[FutureAgiMessageEnv] = []
 
     async def make_envs(self) -> Sequence[Any]:
         gate = SessionGate.for_process(self.max_concurrent_sessions)
-        return [EnvFromMessageEnv(self.renderer, FutureAgiMessageEnv(
-            self.environment, self.renderer, self.opening, gate=gate, **self.env_options))
-            for _ in range(self.group_size)]
+        made = [FutureAgiMessageEnv(self.environment, self.renderer, self.opening, gate=gate, **self.env_options)
+                for _ in range(self.group_size)]
+        self._message_envs.extend(made)
+        return [EnvFromMessageEnv(self.renderer, env) for env in made]
+
+    async def cleanup(self) -> None:
+        """Close every episode this builder opened. The cookbook calls it after each group, however the group ended."""
+        envs, self._message_envs = self._message_envs, []
+        for env in envs:
+            try:
+                await env.close()
+            except Exception as error:  # noqa: BLE001 - one failed close must not leave the others open
+                logger.warning("a Future AGI episode could not be closed: %s", error)
 
     async def compute_group_rewards(self, trajectory_group: list[Any], env_group: Sequence[Any]) -> list[tuple[float, dict]]:
         labels = [env.message_env.label for env in env_group]
