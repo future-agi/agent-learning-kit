@@ -744,6 +744,8 @@ def test_agent_user_cannot_read_suite(per_user):
             "    results['environ'] = 'read'\n"
             "except PermissionError:\n"
             "    results['environ'] = 'PermissionError'\n"
+            "status = open('/proc/self/status').read()\n"
+            "results['no_new_privs'] = next((l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('NoNewPrivs:')), '')\n"
             "print(json.dumps(results))\n"
         )
         kwargs = pr._as_declared_user({"user": agent.pw_uid, "group": agent.pw_gid})
@@ -764,7 +766,16 @@ def test_agent_user_cannot_read_suite(per_user):
         assert done.returncode == 0, done.stderr
         results = json.loads(done.stdout.strip())
         assert results["control"] == "ok"
+        assert results["no_new_privs"] == "1"
         for f in files:
             assert results[str(f)] == "PermissionError"
         assert results["listdir"] == "PermissionError"
         assert results["environ"] == "PermissionError"
+
+
+def test_as_declared_user_sets_no_new_privs_preexec(per_user, monkeypatch):
+    called = []
+    monkeypatch.setattr(pr, "_set_no_new_privs", lambda: called.append("no_new_privs"))
+    result = pr._as_declared_user({"user": 2001, "group": 2001, "preexec_fn": lambda: called.append("existing")})
+    result["preexec_fn"]()
+    assert called == ["no_new_privs", "existing"]
