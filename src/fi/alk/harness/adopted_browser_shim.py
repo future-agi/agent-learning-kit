@@ -54,6 +54,7 @@ BROWSER_PROXY_ENV = "ALK_BROWSER_PROXY_URL"
 ADOPTED_CDP_PORT_ENV = "ALK_ADOPTED_CDP_PORT"
 ADOPTED_STATUS_FILE_ENV = "ALK_ADOPTED_BROWSER_STATUS_FILE"
 ADOPTED_SHIM_DIR_ENV = "ALK_ADOPTED_SHIM_DIR"
+ADOPTED_PYTHONPATH_ENV = "ALK_ADOPTED_PYTHONPATH"
 ADOPTED_SHIM_ACTIVE_ENV = "ALK_ADOPTED_SHIM_ACTIVE"
 ADOPTED_SHIM_ENABLED_ENV = "ALK_ENABLE_ADOPTED_BROWSER_SHIM"
 
@@ -447,6 +448,75 @@ if __name__ == "__main__":
 """
 
 
+def _render_sitecustomize_script() -> str:
+    """Render a tiny Python sitecustomize hook that defaults browser-use's BrowserProfile
+    to ALK's managed CDP endpoint (or adopted Chromium shim) when unset by the agent repo."""
+    return '''import importlib.abc
+import importlib.util
+import os
+import sys
+
+
+def _patch_browser_use_profile(mod) -> None:
+    profile_cls = getattr(mod, "BrowserProfile", None)
+    if profile_cls is None or getattr(profile_cls, "_alk_cdp_patched", False):
+        return
+    orig_init = profile_cls.__init__
+
+    def _alk_init(self, *args, **kwargs):
+        cdp_url = (
+            os.environ.get("ALK_BROWSER_CDP_URL")
+            or os.environ.get("BROWSER_USE_CDP_URL")
+            or ""
+        ).strip()
+        chrome_path = os.environ.get("CHROME_PATH", "").strip()
+        if cdp_url and not kwargs.get("cdp_url"):
+            kwargs["cdp_url"] = cdp_url
+            kwargs.setdefault("keep_alive", True)
+        elif chrome_path and not kwargs.get("executable_path"):
+            kwargs["executable_path"] = chrome_path
+        orig_init(self, *args, **kwargs)
+        if cdp_url and not getattr(self, "cdp_url", None):
+            try:
+                object.__setattr__(self, "cdp_url", cdp_url)
+                object.__setattr__(self, "keep_alive", True)
+            except Exception:
+                pass
+
+    profile_cls.__init__ = _alk_init
+    profile_cls._alk_cdp_patched = True
+
+
+class _AlkBrowserUseFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname != "browser_use.browser.profile":
+            return None
+        for finder in sys.meta_path:
+            if finder is self or not hasattr(finder, "find_spec"):
+                continue
+            spec = finder.find_spec(fullname, path, target)
+            if spec is not None and spec.loader is not None:
+                orig_loader = spec.loader
+
+                class _WrappedLoader(importlib.abc.Loader):
+                    def create_module(self, s):
+                        return orig_loader.create_module(s) if hasattr(orig_loader, "create_module") else None
+
+                    def exec_module(self, module):
+                        orig_loader.exec_module(module)
+                        _patch_browser_use_profile(module)
+
+                spec.loader = _WrappedLoader()
+                return spec
+        return None
+
+
+if os.environ.get("ALK_BROWSER_CDP_URL") or os.environ.get("CHROME_PATH"):
+    if not any(isinstance(f, _AlkBrowserUseFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _AlkBrowserUseFinder())
+'''
+
+
 def _mirror_playwright_browsers(
     source_root: Path,
     dest_root: Path,
@@ -616,6 +686,20 @@ class AdoptedBrowserShim:
                 script_path,
             )
 
+        site_dir = self.root_dir / "sitecustomize"
+        site_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            site_dir.chmod(0o755)
+        except OSError:
+            pass
+        site_file = site_dir / "sitecustomize.py"
+        site_file.write_text(_render_sitecustomize_script(), encoding="utf-8")
+        try:
+            site_file.chmod(0o644)
+        except OSError:
+            pass
+        self._sitecustomize_dir = site_dir
+
         self._prepared = True
         return self.bin_dir
 
@@ -627,6 +711,9 @@ class AdoptedBrowserShim:
             ADOPTED_CDP_PORT_ENV: str(self.cdp_port),
             ADOPTED_STATUS_FILE_ENV: str(self.status_file),
         }
+        site_dir = getattr(self, "_sitecustomize_dir", None)
+        if site_dir is not None and Path(site_dir).is_dir():
+            env[ADOPTED_PYTHONPATH_ENV] = str(site_dir)
         if self.real_binary:
             env[REAL_CHROMIUM_ENV] = self.real_binary
         if self._export_browser_env_vars:
