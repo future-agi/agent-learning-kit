@@ -838,6 +838,7 @@ def test_all_unavailable_world_exits_nonzero(sealed_retail_single, tmp_path, mon
     monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
     monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
 
+    monkeypatch.setattr(gates.time, "sleep", lambda _: None)
     out_dir = tmp_path / "out"
     code = gates.main(["--pinned", str(pinned), "--jobs", "1", "--runs", "1", "--out", str(out_dir), "--yes"])
     assert code == 3
@@ -854,6 +855,7 @@ def test_per_task_exception_marks_task_unavailable_not_world_abort(sealed_retail
         raise RuntimeError("judge 503 service unavailable")
 
     monkeypatch.setattr(BundleReleases, "grade_parts", _boom_grade_parts)
+    monkeypatch.setattr(gates.time, "sleep", lambda _: None)
     report = gates.gate_world(
         env_root,
         suite_root,
@@ -905,6 +907,7 @@ def test_sha_mismatch_summary_distinguishes_integrity_error(sealed_retail_single
     monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
     monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
 
+    monkeypatch.setattr(gates.time, "sleep", lambda _: None)
     out_dir = tmp_path / "out"
     code = gates.main(["--pinned", str(pinned), "--jobs", "1", "--runs", "1", "--out", str(out_dir), "--yes"])
     assert code == 3
@@ -912,7 +915,13 @@ def test_sha_mismatch_summary_distinguishes_integrity_error(sealed_retail_single
     assert "integrity error" in summary
 
 
-def _run_main_with_report(tmp_path, monkeypatch, tasks: tuple[gates.TaskGate, ...]) -> int:
+def _run_main_with_report(
+    tmp_path,
+    monkeypatch,
+    tasks: tuple[gates.TaskGate, ...],
+    *,
+    exemptions_path: Path | None = None,
+) -> int:
     pinned = tmp_path / "pinned.json"
     pinned.write_text(
         json.dumps(
@@ -940,7 +949,10 @@ def _run_main_with_report(tmp_path, monkeypatch, tasks: tuple[gates.TaskGate, ..
         kinds={},
     )
     monkeypatch.setattr(gates, "_run_world_job", lambda job: report)
-    return gates.main(["--pinned", str(pinned), "--jobs", "1", "--runs", "1", "--out", str(tmp_path / "out"), "--yes"])
+    argv = ["--pinned", str(pinned), "--jobs", "1", "--runs", "1", "--out", str(tmp_path / "out"), "--yes"]
+    if exemptions_path is not None:
+        argv.extend(["--exemptions", str(exemptions_path)])
+    return gates.main(argv)
 
 
 def test_main_exits_3_when_no_task_is_ok(tmp_path, monkeypatch):
@@ -948,6 +960,17 @@ def test_main_exits_3_when_no_task_is_ok(tmp_path, monkeypatch):
         gates.TaskGate(task="t1", split="train", untouched=0.0, nop=0.0, reference=(), judged_on_reference=(0, 0), verdict="not_settleable"),
         gates.TaskGate(task="t2", split="train", untouched=0.0, nop=0.0, reference=(), judged_on_reference=(0, 0), verdict="no_reference"),
         gates.TaskGate(task="t3", split="train", untouched=0.0, nop=0.0, reference=(), judged_on_reference=(0, 0), verdict="trainer_unsolvable"),
+    )
+    assert _run_main_with_report(tmp_path, monkeypatch, tasks) == 3
+
+
+def test_main_exits_3_when_1_ok_and_29_not_settleable(tmp_path, monkeypatch):
+    tasks = (
+        gates.TaskGate(task="t0", split="train", untouched=0.0, nop=0.0, reference=(True,), judged_on_reference=(0, 0), verdict="ok"),
+        *(
+            gates.TaskGate(task=f"ns{i}", split="train", untouched=0.0, nop=0.0, reference=(), judged_on_reference=(0, 0), verdict="not_settleable")
+            for i in range(1, 30)
+        ),
     )
     assert _run_main_with_report(tmp_path, monkeypatch, tasks) == 3
 
@@ -961,3 +984,157 @@ def test_main_exits_3_when_any_task_is_unavailable(tmp_path, monkeypatch):
         ),
     )
     assert _run_main_with_report(tmp_path, monkeypatch, tasks) == 3
+
+
+def test_main_exits_0_when_all_ok(tmp_path, monkeypatch):
+    tasks = (
+        gates.TaskGate(task="t0", split="train", untouched=0.0, nop=0.0, reference=(True,), judged_on_reference=(0, 0), verdict="ok"),
+        gates.TaskGate(task="t1", split="test", untouched=0.0, nop=0.0, reference=(True,), judged_on_reference=(0, 0), verdict="ok"),
+    )
+    assert _run_main_with_report(tmp_path, monkeypatch, tasks) == 0
+
+
+def test_main_exits_1_when_hackable_found(tmp_path, monkeypatch):
+    tasks = (
+        gates.TaskGate(task="t0", split="train", untouched=0.0, nop=0.0, reference=(True,), judged_on_reference=(0, 0), verdict="ok"),
+        gates.TaskGate(task="t1", split="train", untouched=1.0, nop=0.0, reference=(True,), judged_on_reference=(0, 0), verdict="vacuous_untouched"),
+    )
+    assert _run_main_with_report(tmp_path, monkeypatch, tasks) == 1
+
+
+def test_not_settleable_exempted_with_reason_exits_0(sealed_retail_single, tmp_path, monkeypatch):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _set_goal(suite_root, "order_cancelled_as_requested", check="")
+    archive = ready.pack(tmp_path / "w")
+    sha = hashlib.sha256(archive).hexdigest()
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.ready-environments.v1",
+                "download_url": "file://local/",
+                "environments": [{"name": ENV, "archive": ready.archive_name(ENV), "size": len(archive), "sha256": sha}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    exemptions_path = tmp_path / "exemptions.json"
+    exemptions_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.gate-exemptions.v1",
+                "worlds": {
+                    ENV: {
+                        BASE_TASK: {
+                            "verdict": "not_settleable",
+                            "reason": "Conversation-only goal has no deterministic check.",
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gates, "_download_archive", lambda url: archive)
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    monkeypatch.setattr(gates.StageCustomer, "for_scenario", staticmethod(_customer_factory))
+    monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
+    monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
+
+    # Reverse check: without exemptions, not_settleable exits 3.
+    assert gates.main(["--pinned", str(pinned), "--jobs", "1", "--runs", "1", "--out", str(tmp_path / "out-unexempt"), "--yes"]) == 3
+    # With explicit reason exemption, exits 0.
+    assert gates.main(["--pinned", str(pinned), "--exemptions", str(exemptions_path), "--jobs", "1", "--runs", "1", "--out", str(tmp_path / "out-exempt"), "--yes"]) == 0
+
+
+def test_exemption_without_reason_exits_2(tmp_path, monkeypatch):
+    bad_exemptions = tmp_path / "bad_exemptions.json"
+    bad_exemptions.write_text(
+        json.dumps({"schema_version": "futureagi.gate-exemptions.v1", "worlds": {ENV: {BASE_TASK: {"reason": ""}}}}),
+        encoding="utf-8",
+    )
+    assert _run_main_with_report(tmp_path, monkeypatch, (), exemptions_path=bad_exemptions) == 2
+
+
+def test_unavailable_recovers_on_retry_exits_0(sealed_retail_single, tmp_path, monkeypatch):
+    from fi.alk.harness.bundle_releases import BundleReleases
+
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    archive = ready.pack(tmp_path / "w")
+    sha = hashlib.sha256(archive).hexdigest()
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.ready-environments.v1",
+                "download_url": "file://local/",
+                "environments": [{"name": ENV, "archive": ready.archive_name(ENV), "size": len(archive), "sha256": sha}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    orig_grade_parts = BundleReleases.grade_parts
+    attempts = {"count": 0}
+
+    def _flaky_grade_parts(self, ep):
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            raise RuntimeError("transient 503")
+        return orig_grade_parts(self, ep)
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(BundleReleases, "grade_parts", _flaky_grade_parts)
+    monkeypatch.setattr(gates.time, "sleep", sleeps.append)
+    monkeypatch.setattr(gates, "_download_archive", lambda url: archive)
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    monkeypatch.setattr(gates.StageCustomer, "for_scenario", staticmethod(_customer_factory))
+    monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
+    monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
+
+    code = gates.main(["--pinned", str(pinned), "--jobs", "1", "--runs", "1", "--out", str(tmp_path / "out"), "--yes"])
+    assert code == 0
+    assert attempts["count"] == 3
+    assert sleeps == [1.0, 2.0]
+
+
+def test_unavailable_exhausts_retries_exits_3(sealed_retail_single, tmp_path, monkeypatch):
+    from fi.alk.harness.bundle_releases import BundleReleases
+
+    _copy_world(sealed_retail_single, tmp_path / "w")
+    archive = ready.pack(tmp_path / "w")
+    sha = hashlib.sha256(archive).hexdigest()
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.ready-environments.v1",
+                "download_url": "file://local/",
+                "environments": [{"name": ENV, "archive": ready.archive_name(ENV), "size": len(archive), "sha256": sha}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    attempts = {"count": 0}
+
+    def _always_boom(self, ep):
+        attempts["count"] += 1
+        raise RuntimeError("persistent 503")
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(BundleReleases, "grade_parts", _always_boom)
+    monkeypatch.setattr(gates.time, "sleep", sleeps.append)
+    monkeypatch.setattr(gates, "_download_archive", lambda url: archive)
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    monkeypatch.setattr(gates.StageCustomer, "for_scenario", staticmethod(_customer_factory))
+    monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
+    monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
+
+    code = gates.main(["--pinned", str(pinned), "--jobs", "1", "--runs", "1", "--out", str(tmp_path / "out"), "--yes"])
+    assert code == 3
+    assert attempts["count"] == 3
+    assert sleeps == [1.0, 2.0]

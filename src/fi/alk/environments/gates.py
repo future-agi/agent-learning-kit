@@ -1,4 +1,19 @@
-"""Release gates over the pinned published ready worlds (TH-13812)."""
+"""Release gates over the pinned published ready worlds (TH-13812).
+
+Gate rule (fail-closed):
+- Every task must reach ``ok``, or be listed in the per-world exemption file
+  (``gate_exemptions.json`` by default, or ``--exemptions``) with a non-empty ``reason``.
+- ``unavailable`` tasks are retried twice with exponential backoff before recording the
+  final task verdict.
+- Exit codes:
+  - ``0``: every task is ``ok`` or explicitly exempted.
+  - ``1``: hackable / fatal verdict found (``vacuous_untouched``, ``vacuous_nop``,
+    ``reference_fails``, or ``flaky`` / ``check_broken`` on ``test`` when a roster is used).
+  - ``2``: CLI, input, manifest, or exemption-file error, or no world loaded.
+  - ``3``: unverified (any unexempted ``not_settleable``, ``no_reference``,
+    ``trainer_unsolvable``, or non-fatal ``flaky`` / ``check_broken``, any ``unavailable``
+    task remaining after retries, or any unavailable world — re-run or exempt).
+"""
 
 from __future__ import annotations
 
@@ -12,9 +27,10 @@ import os
 import sys
 import tarfile
 import tempfile
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 import httpx
 
@@ -27,8 +43,48 @@ from fi.alk.harness.judge import judge_sub_goal
 from fi.alk.harness.terminal_verdict import reward_for
 
 
+DEFAULT_EXEMPTIONS = Path(__file__).with_name("gate_exemptions.json")
+EXEMPTABLE_VERDICTS = frozenset(
+    {"not_settleable", "no_reference", "trainer_unsolvable", "flaky", "check_broken"}
+)
+
+
 class GateInputError(ValueError):
     """Raised when gate inputs or published artefact checks fail (exit 2)."""
+
+
+def load_exemptions(path: Path) -> dict[str, dict[str, dict[str, str]]]:
+    """Load per-world gate exemptions; every entry must carry a non-empty `reason`."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise GateInputError(f"could not read exemptions file {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise GateInputError(f"exemptions file {path} must be a JSON object")
+    if raw.get("schema_version") not in (None, "futureagi.gate-exemptions.v1"):
+        raise GateInputError(f"unsupported exemptions schema: {raw.get('schema_version')}")
+    worlds_raw = raw.get("worlds") or {}
+    if not isinstance(worlds_raw, dict):
+        raise GateInputError(f"exemptions 'worlds' in {path} must be an object")
+    out: dict[str, dict[str, dict[str, str]]] = {}
+    for world_name, entries in worlds_raw.items():
+        if not isinstance(entries, dict):
+            raise GateInputError(f"exemptions for world {world_name!r} must be an object")
+        world_map: dict[str, dict[str, str]] = {}
+        for task_name, entry in entries.items():
+            if not isinstance(entry, dict):
+                raise GateInputError(
+                    f"exemption for {world_name!r}/{task_name!r} must be an object"
+                )
+            reason = str(entry.get("reason") or "").strip()
+            if not reason:
+                raise GateInputError(
+                    f"exemption for {world_name!r}/{task_name!r} must include a non-empty 'reason'"
+                )
+            verdict = str(entry.get("verdict") or "").strip()
+            world_map[str(task_name)] = {"reason": reason, "verdict": verdict}
+        out[str(world_name)] = world_map
+    return out
 
 
 @dataclass(frozen=True)
@@ -41,6 +97,8 @@ class TaskGate:
     judged_on_reference: tuple[int, int]
     verdict: str
     detail: str = ""
+    exempted: bool = False
+    exemption_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -58,11 +116,14 @@ class GateReport:
     def all_unavailable(self) -> bool:
         return not self.tasks or all(task.verdict == "unavailable" for task in self.tasks)
 
-    def any_unavailable(self) -> bool:
-        return any(task.verdict == "unavailable" for task in self.tasks)
-
-    def no_ok_tasks(self) -> bool:
-        return not any(task.verdict == "ok" for task in self.tasks)
+    def unverified(self) -> bool:
+        """True when any task is `unavailable` or unexempted non-`ok` (or no tasks ran)."""
+        if not self.tasks:
+            return True
+        return any(
+            task.verdict == "unavailable" or (task.verdict != "ok" and not task.exempted)
+            for task in self.tasks
+        )
 
     def fatal(self) -> bool:
         for task in self.tasks:
@@ -233,6 +294,154 @@ def _task_verdict(
 _UNSET: Any = object()
 
 
+def _evaluate_task(
+    *,
+    untouched_releases: BundleReleases,
+    releases: BundleReleases,
+    world: str,
+    split: str,
+    task: str,
+    scenario: Any,
+    has_deterministic: bool,
+    judged_goals: set[str],
+    runs: int,
+    exemption: Mapping[str, str] | None = None,
+) -> tuple[TaskGate, int, bool]:
+    # 1. Untouched
+    untouched_val: float | None = None
+    task_error = ""
+    try:
+        ep = untouched_releases.open_episode(world, split=None, index=None, task=task)
+        try:
+            decision = untouched_releases.grade(ep)
+            untouched_val = reward_for(decision) if decision is not None else None
+        finally:
+            ep.close()
+    except TaskUnavailable:
+        untouched_val = None
+    except Exception as exc:
+        untouched_val = None
+        task_error = str(exc)
+
+    # 2. nop
+    timeout_runs = 0
+    task_timed_out = False
+    nop_val: float | None = None
+    try:
+        ep = releases.open_episode(world, split=None, index=None, task=task)
+        try:
+            decision = releases.grade(ep)
+            nop_val = reward_for(decision) if decision is not None else None
+        finally:
+            ep.close()
+    except TaskUnavailable:
+        nop_val = None
+    except CustomerTimeout:
+        nop_val = None
+        timeout_runs += 1
+        task_timed_out = True
+    except Exception as exc:
+        nop_val = None
+        task_error = str(exc)
+
+    # 3. Reference x runs
+    has_solution = bool(scenario.solution)
+    ref_results: list[bool | None] = []
+    judged_held = 0
+    judged_decided = 0
+    check_broken_detail: str | None = None
+    trainer_unsolvable_detail: str | None = None
+
+    if has_solution and has_deterministic:
+        for _ in range(runs):
+            ep = None
+            try:
+                ep = releases.open_episode(world, split=None, index=None, task=task)
+                unsolvable = False
+                for i, step in enumerate(scenario.solution):
+                    if step.environment_arguments:
+                        trainer_unsolvable_detail = (
+                            f"{step.tool} needs environment_arguments"
+                        )
+                        unsolvable = True
+                        break
+                    try:
+                        ep.step(
+                            action_id=f"ref-{i}",
+                            tool=step.tool,
+                            arguments=dict(step.arguments),
+                        )
+                    except (ToolNotPermitted, EpisodeClosed) as exc:
+                        trainer_unsolvable_detail = str(exc)
+                        unsolvable = True
+                        break
+                if unsolvable:
+                    break
+                decision, checked = releases.grade_parts(ep)
+            except CustomerTimeout:
+                ref_results.append(None)
+                timeout_runs += 1
+                task_timed_out = True
+                continue
+            except Exception as exc:
+                ref_results.append(None)
+                task_error = str(exc)
+                continue
+            finally:
+                if ep is not None:
+                    ep.close()
+
+            if decision.failure_code == "check_broken":
+                check_broken_detail = decision.failure_detail or "check_broken"
+                ref_results.append(None)
+                break
+            if not checked:
+                ref_results.append(None)
+            else:
+                ref_results.append(all(checked.values()))
+            if decision.graded and decision.sub_goals:
+                for gname in judged_goals:
+                    val = decision.sub_goals.get(gname)
+                    if val is not None:
+                        judged_decided += 1
+                        if val:
+                            judged_held += 1
+
+    verdict, detail = _task_verdict(
+        untouched=untouched_val,
+        nop=nop_val,
+        has_solution=has_solution,
+        has_deterministic=has_deterministic,
+        check_broken_detail=check_broken_detail,
+        trainer_unsolvable_detail=trainer_unsolvable_detail,
+        ref_results=tuple(ref_results),
+        unavailable_detail=task_error,
+    )
+    exempted = False
+    exemption_reason = ""
+    if exemption and verdict in EXEMPTABLE_VERDICTS:
+        expected_verdict = exemption.get("verdict") or ""
+        if not expected_verdict or expected_verdict == verdict:
+            exempted = True
+            exemption_reason = exemption["reason"]
+    return (
+        TaskGate(
+            task=task,
+            split=split,
+            untouched=untouched_val,
+            nop=nop_val,
+            reference=tuple(ref_results),
+            judged_on_reference=(judged_held, judged_decided),
+            verdict=verdict,
+            detail=detail,
+            exempted=exempted,
+            exemption_reason=exemption_reason,
+        ),
+        timeout_runs,
+        task_timed_out,
+    )
+
+
 def gate_world(
     environment_root: Path,
     suite_root: Path,
@@ -244,6 +453,10 @@ def gate_world(
     customer_factory: Any = _UNSET,
     judge: Any = _UNSET,
     joint_judge: Any = _UNSET,
+    exemptions: Mapping[str, Mapping[str, str]] | None = None,
+    unavailable_retries: int = 2,
+    retry_backoff_seconds: float = 1.0,
+    sleep: Callable[[float], Any] | None = None,
 ) -> GateReport:
     """Run untouched, nop, and N-run reference gates for every task in `world`."""
     if customer_factory is _UNSET:
@@ -252,6 +465,7 @@ def gate_world(
         judge = judge_sub_goal
     if joint_judge is _UNSET:
         joint_judge = judge_sub_goals_jointly
+    sleep_fn = time.sleep if sleep is None else sleep
     counter = _CallCounter()
     rosters = {world: dict(roster)} if roster is not None else None
     counted_customer = counter.wrap_customer_factory(customer_factory)
@@ -307,129 +521,40 @@ def gate_world(
                 elif jud:
                     split_kinds["judge_checked"] += 1
 
-            # 1. Untouched
-            untouched_val: float | None = None
-            task_error = ""
-            try:
-                ep = untouched_releases.open_episode(world, split=None, index=None, task=task)
-                try:
-                    decision = untouched_releases.grade(ep)
-                    untouched_val = reward_for(decision) if decision is not None else None
-                finally:
-                    ep.close()
-            except TaskUnavailable:
-                untouched_val = None
-            except Exception as exc:
-                untouched_val = None
-                task_error = str(exc)
-
-            # 2. nop
-            task_timed_out = False
-            nop_val: float | None = None
-            try:
-                ep = releases.open_episode(world, split=None, index=None, task=task)
-                try:
-                    decision = releases.grade(ep)
-                    nop_val = reward_for(decision) if decision is not None else None
-                finally:
-                    ep.close()
-            except TaskUnavailable:
-                nop_val = None
-            except CustomerTimeout:
-                nop_val = None
-                customer_timeout_runs += 1
-                task_timed_out = True
-            except Exception as exc:
-                nop_val = None
-                task_error = str(exc)
-
-            # 3. Reference x runs
-            has_solution = bool(scenario.solution)
-            ref_results: list[bool | None] = []
-            judged_held = 0
-            judged_decided = 0
-            check_broken_detail: str | None = None
-            trainer_unsolvable_detail: str | None = None
-
-            if has_solution and has_deterministic:
-                for _ in range(runs):
-                    ep = None
-                    try:
-                        ep = releases.open_episode(world, split=None, index=None, task=task)
-                        unsolvable = False
-                        for i, step in enumerate(scenario.solution):
-                            if step.environment_arguments:
-                                trainer_unsolvable_detail = (
-                                    f"{step.tool} needs environment_arguments"
-                                )
-                                unsolvable = True
-                                break
-                            try:
-                                ep.step(
-                                    action_id=f"ref-{i}",
-                                    tool=step.tool,
-                                    arguments=dict(step.arguments),
-                                )
-                            except (ToolNotPermitted, EpisodeClosed) as exc:
-                                trainer_unsolvable_detail = str(exc)
-                                unsolvable = True
-                                break
-                        if unsolvable:
-                            break
-                        decision, checked = releases.grade_parts(ep)
-                    except CustomerTimeout:
-                        ref_results.append(None)
-                        customer_timeout_runs += 1
-                        task_timed_out = True
-                        continue
-                    except Exception as exc:
-                        ref_results.append(None)
-                        task_error = str(exc)
-                        continue
-                    finally:
-                        if ep is not None:
-                            ep.close()
-
-                    if decision.failure_code == "check_broken":
-                        check_broken_detail = decision.failure_detail or "check_broken"
-                        ref_results.append(None)
-                        break
-                    if not checked:
-                        ref_results.append(None)
-                    else:
-                        ref_results.append(all(checked.values()))
-                    if decision.graded and decision.sub_goals:
-                        for gname in judged_goals:
-                            val = decision.sub_goals.get(gname)
-                            if val is not None:
-                                judged_decided += 1
-                                if val:
-                                    judged_held += 1
-
+            exemption = exemptions.get(task) if exemptions else None
+            task_gate, timeout_runs, task_timed_out = _evaluate_task(
+                untouched_releases=untouched_releases,
+                releases=releases,
+                world=world,
+                split=split,
+                task=task,
+                scenario=scenario,
+                has_deterministic=has_deterministic,
+                judged_goals=judged_goals,
+                runs=runs,
+                exemption=exemption,
+            )
+            for attempt in range(unavailable_retries):
+                if task_gate.verdict != "unavailable":
+                    break
+                if retry_backoff_seconds > 0:
+                    sleep_fn(retry_backoff_seconds * (2**attempt))
+                task_gate, timeout_runs, task_timed_out = _evaluate_task(
+                    untouched_releases=untouched_releases,
+                    releases=releases,
+                    world=world,
+                    split=split,
+                    task=task,
+                    scenario=scenario,
+                    has_deterministic=has_deterministic,
+                    judged_goals=judged_goals,
+                    runs=runs,
+                    exemption=exemption,
+                )
+            customer_timeout_runs += timeout_runs
             if task_timed_out:
                 customer_timeout_tasks += 1
-            verdict, detail = _task_verdict(
-                untouched=untouched_val,
-                nop=nop_val,
-                has_solution=has_solution,
-                has_deterministic=has_deterministic,
-                check_broken_detail=check_broken_detail,
-                trainer_unsolvable_detail=trainer_unsolvable_detail,
-                ref_results=tuple(ref_results),
-                unavailable_detail=task_error,
-            )
-            tasks_out.append(
-                TaskGate(
-                    task=task,
-                    split=split,
-                    untouched=untouched_val,
-                    nop=nop_val,
-                    reference=tuple(ref_results),
-                    judged_on_reference=(judged_held, judged_decided),
-                    verdict=verdict,
-                    detail=detail,
-                )
-            )
+            tasks_out.append(task_gate)
 
     return GateReport(
         world=world,
@@ -444,8 +569,10 @@ def gate_world(
     )
 
 
-def _run_world_job(args: tuple[Path, str, Path, int, dict[str, str] | None]) -> GateReport | tuple[str, str]:
-    pinned, world, scratch, runs, roster = args
+def _run_world_job(
+    args: tuple[Path, str, Path, int, dict[str, str] | None, Mapping[str, Mapping[str, str]] | None],
+) -> GateReport | tuple[str, str]:
+    pinned, world, scratch, runs, roster, world_exemptions = args
     try:
         env_root, suite_root, sha = load_published(pinned, world, scratch)
         return gate_world(
@@ -455,6 +582,7 @@ def _run_world_job(args: tuple[Path, str, Path, int, dict[str, str] | None]) -> 
             runs=runs,
             roster=roster,
             archive_sha256=sha,
+            exemptions=world_exemptions,
         )
     except GateInputError as exc:
         return world, f"integrity mismatch: {exc}"
@@ -467,14 +595,15 @@ def _format_summary(reports: list[GateReport], unavailable_worlds: list[tuple[st
     if not roster_used:
         lines.append("no platform roster: flaky is not fatal")
         lines.append("")
-    lines.append("| World | Tasks | Fatal | Ok | Unavailable | Customer Timeouts (tasks/runs) | Calls |")
-    lines.append("|---|---|---|---|---|---|---|")
+    lines.append("| World | Tasks | Fatal | Ok | Exempted | Unavailable | Customer Timeouts (tasks/runs) | Calls |")
+    lines.append("|---|---|---|---|---|---|---|---|")
     for report in reports:
         ok_count = sum(1 for t in report.tasks if t.verdict == "ok")
+        exempted_count = sum(1 for t in report.tasks if t.exempted)
         unavail_count = sum(1 for t in report.tasks if t.verdict == "unavailable")
         lines.append(
             f"| {report.world} | {len(report.tasks)} | {'yes' if report.fatal() else 'no'} | "
-            f"{ok_count} | {unavail_count} | {report.customer_timeout_tasks}/{report.customer_timeout_runs} | {report.calls} |"
+            f"{ok_count} | {exempted_count} | {unavail_count} | {report.customer_timeout_tasks}/{report.customer_timeout_runs} | {report.calls} |"
         )
         if report.all_unavailable():
             lines.append(f"  0 measured tasks: all {len(report.tasks)} tasks unavailable")
@@ -482,16 +611,23 @@ def _format_summary(reports: list[GateReport], unavailable_worlds: list[tuple[st
             lines.append(f"  judge unavailable: {unavail_count} tasks")
     for world, reason in unavailable_worlds:
         label = "integrity error" if reason.startswith("integrity mismatch:") else "unavailable"
-        lines.append(f"| {world} | 0 | no | 0 | {label} ({reason}) | 0/0 | 0 |")
+        lines.append(f"| {world} | 0 | no | 0 | 0 | {label} ({reason}) | 0/0 | 0 |")
     return "\n".join(lines) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for release gates.
+
+    Every task must be ``ok`` or explicitly exempted with a ``reason`` in ``--exemptions``
+    (default: ``gate_exemptions.json``). ``unavailable`` tasks are retried twice with backoff.
+    Exit codes: 0 = every task ``ok`` or exempted, 1 = hackable/fatal verdict,
+    2 = CLI/input/exemption error or no world loaded, 3 = unverified (re-run or exempt).
+    """
     parser = argparse.ArgumentParser(
         description="Run release gates over pinned published worlds.",
         epilog=(
-            "Exit codes: 0 = clean, 1 = fatal verdict, "
-            "2 = bad input or no world loaded, 3 = one or more worlds unavailable or unverified."
+            "Exit codes: 0 = every task ok or exempted, 1 = hackable/fatal verdict, "
+            "2 = CLI/input error or no world loaded, 3 = unverified (re-run or exempt)."
         ),
     )
     parser.add_argument(
@@ -501,6 +637,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--world", action="append", default=[])
     parser.add_argument("--roster", type=Path, default=None)
+    parser.add_argument("--exemptions", type=Path, default=DEFAULT_EXEMPTIONS)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--jobs", type=int, default=9)
     parser.add_argument("--out", type=Path, required=True)
@@ -513,6 +650,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if not os.getenv("AGENTCC_BASE_URL") or not os.getenv("AGENTCC_API_KEY"):
         print("AGENTCC_BASE_URL and AGENTCC_API_KEY must be set.", file=sys.stderr)
+        return 2
+
+    try:
+        exemptions_by_world = load_exemptions(args.exemptions)
+    except GateInputError as exc:
+        print(str(exc), file=sys.stderr)
         return 2
 
     try:
@@ -555,7 +698,10 @@ def main(argv: list[str] | None = None) -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="alk-gates-"))
-    jobs = [(args.pinned, w, scratch, args.runs, rosters[w]) for w in worlds]
+    jobs = [
+        (args.pinned, w, scratch, args.runs, rosters[w], exemptions_by_world.get(w))
+        for w in worlds
+    ]
 
     reports: list[GateReport] = []
     unavailable_worlds: list[tuple[str, str]] = []
@@ -601,7 +747,7 @@ def main(argv: list[str] | None = None) -> int:
     (args.out / "summary.md").write_text(summary, encoding="utf-8")
     if any(r.fatal() for r in reports):
         return 1
-    if unavailable_worlds or any(r.any_unavailable() or r.no_ok_tasks() for r in reports):
+    if unavailable_worlds or any(r.unverified() for r in reports):
         return 3
     return 0
 
