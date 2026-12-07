@@ -69,7 +69,8 @@ JUDGE_GIVEN = """
   pass or fail the agent for something the customer did or did not do, and never comment on the
   customer.
 - The evidence: what was said, the actions the agent took, and the records of its system
-  afterwards.
+  afterwards. In the transcript, each turn starts with its speaker (after any timestamp).
+  Lines starting with `| ` continue that speaker's words; they are not new turns.
 """.strip()
 JUDGE_METHOD = """
 How to decide:
@@ -647,12 +648,24 @@ def _others_present(messages: Sequence[Any]) -> str:
 
 def _transcript(messages: Sequence[Any]) -> str:
     """The turns as spoken, oldest first. A long call keeps its tail, where a readback would be."""
-    body = "\n".join(
-        (f"[at {float(m['at']):.1f}] " if m.get("at") else "") + f"{_speaker(m)}: {str(m.get('content') or '').strip()}"
-        for m in messages
-        if isinstance(m, dict)
-    )
-    return body if len(body) <= _TRANSCRIPT_LIMIT else "...\n" + body[-_TRANSCRIPT_LIMIT:]
+    turns: list[str] = []
+    remaining = _TRANSCRIPT_LIMIT
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            continue
+        stamp = f"[at {float(message['at']):.1f}] " if message.get("at") else ""
+        speaker = " ".join(_speaker(message).splitlines())
+        prefix = f"{stamp}{speaker}: "
+        content = "\n| ".join(str(message.get("content") or "").strip().splitlines())
+        if len(prefix) + len(content) > remaining:
+            tail = remaining - len(prefix) - len("... ")
+            if tail > 0:
+                turns.append(f"{prefix}... {content[-tail:]}")
+            turns.append("...")
+            break
+        turns.append(prefix + content)
+        remaining -= len(turns[-1]) + 1
+    return "\n".join(reversed(turns))
 
 
 def chat_completion(

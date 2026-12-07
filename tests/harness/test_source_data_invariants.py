@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -233,6 +234,21 @@ def test_all_failing_relationships_are_reported_in_one_repair_set():
         asyncio.run(subject.check_invariants(world, [declaration(), second]))
     assert "aliases resolve to source records" in str(failed.value)
     assert "every alias has a corresponding label" in str(failed.value)
+
+
+def test_invariant_timeout_reports_the_check_name_and_sql(monkeypatch):
+    def slow_query(sql):
+        time.sleep(0.05)
+        return []
+
+    monkeypatch.setattr(subject, "_CHECK_TIMEOUT_SECONDS", 0.001)
+    check = {**declaration(), "name": "slow"}
+    with pytest.raises(ValueError) as failed:
+        asyncio.run(subject.check_invariants(SimpleNamespace(query=slow_query), [check]))
+
+    message = str(failed.value)
+    assert "'slow' timed out" in message
+    assert check["violations_sql"] in message
 
 
 def test_validation_queries_cannot_change_the_database():
@@ -600,6 +616,31 @@ def test_postgres_invariant_sql_runs_on_a_sqlite_world_with_json_arrays():
         connection.execute(
             subject.sqlite_dialect("SELECT a FROM unnest(ARRAY[1]) AS a")
         )
+
+
+@pytest.mark.parametrize("pg_type", ["numeric", "decimal", "float", "real", "DOUBLE PRECISION"])
+def test_sqlite_numeric_cast_preserves_fractional_division(pg_type):
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.executescript(
+            "CREATE TABLE orders (id INTEGER, paid_cents INTEGER, total_cents INTEGER);"
+            "INSERT INTO orders VALUES (1, 60, 100);"
+        )
+        sql = f"SELECT id FROM orders WHERE paid_cents::{pg_type} / total_cents < 0.5"
+        assert connection.execute(subject.sqlite_dialect(sql)).fetchall() == []
+    finally:
+        connection.close()
+
+
+def test_sqlite_leaves_unsupported_casts_for_the_database_to_refuse():
+    connection = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            connection.execute(subject.sqlite_dialect("SELECT 1::interval"))
+        sql = '''SELECT 'x::numeric' AS "value::numeric"'''
+        assert subject.sqlite_dialect(sql) == sql
+    finally:
+        connection.close()
 
 
 SEED = """INSERT INTO market_config (market, cash_supported, currency, surge_multiplier, available_products) VALUES
