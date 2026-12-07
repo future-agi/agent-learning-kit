@@ -1,7 +1,12 @@
 import pytest
 from pydantic import ValidationError
 
-from fi.alk.harness.contract import AgentContract, RuntimeInterface, validate_contract
+from fi.alk.harness.contract import (
+    AgentContract,
+    RuntimeInterface,
+    _unfillable_placeholders,
+    validate_contract,
+)
 
 
 def test_response_path_schema_describes_supported_selector_in_authoring_and_repair(tmp_path):
@@ -44,11 +49,25 @@ def test_adk_request_template_rejects_a_placeholder_the_renderer_cannot_fill(pla
             },
         }
 
-    with pytest.raises(ValidationError, match="runtime_http_request_unknown_placeholders") as raised:
-        RuntimeInterface.model_validate(adk(placeholder))
-    assert placeholder.strip("{}") in str(raised.value)
+    # A sealed contract is parsed again on every call, so parsing still loads it; authoring and
+    # save refuse it, naming the token.
+    contract = AgentContract.model_validate(
+        {
+            "agent": "memory",
+            "real_use_cases": ["remember a preference"],
+            "runtime": {"interface": adk(placeholder)},
+        }
+    )
+    problems = [
+        p for p in validate_contract(contract) if "runtime_http_request_unknown_placeholders" in p
+    ]
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(
+        f"runtime_http_request_unknown_placeholders: {placeholder.strip('{}')}:"
+    ), problems
 
     interface = RuntimeInterface.model_validate(adk("{{new_message_content}}"))
+    assert _unfillable_placeholders(interface) == set()
     body = _render_template(
         interface.request_template, {"thread_id": "t1", "new_message_content": "Where is my order?"}
     )

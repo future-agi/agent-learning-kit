@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import PurePosixPath
 
 import pytest
@@ -125,6 +126,34 @@ def test_runtime_patch_rejects_unsupported_chat_without_writing(tmp_path, interf
         "interface": RuntimeInterface.model_validate(interface) if interface is not None else None,
     })})
     with pytest.raises(ValueError, match="chat-interface"):
+        apply_runtime_plan_patch(
+            tmp_path, path, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+        )
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("placeholder", ["{{alk.user_message}}", "{{ new_message_content }}"])
+def test_runtime_patch_refuses_a_placeholder_the_renderer_cannot_fill(tmp_path, placeholder):
+    # Parsing no longer refuses it (a sealed contract is parsed on every call), so repair must.
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("print('agent')\n")
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    path = tmp_path / "contract.json"
+    path.write_text(contract.model_dump_json())
+    original = path.read_bytes()
+    patch = _patch(contract)
+    patch = patch.model_copy(update={"runtime": patch.runtime.model_copy(update={
+        "interface": RuntimeInterface.model_validate({
+            "kind": "http", "port": 8080, "path": "/run", "protocol": "json_template",
+            "request_template": {"message": placeholder},
+        }),
+    })})
+    with pytest.raises(
+        ValueError,
+        match=f"runtime_http_request_unknown_placeholders: {re.escape(placeholder.strip('{}'))}:",
+    ):
         apply_runtime_plan_patch(
             tmp_path, path, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
         )
