@@ -196,11 +196,9 @@ _CONFIG_ENDINGS = tuple(".config" + suffix for suffix in _SCRIPT_SUFFIXES)
 _CLIENTS: dict[tuple[str, ...], tuple[str, tuple[str, ...]]] = {
     ("OpenAI",): ("openai", ("OPENAI_API_KEY",)),
     ("AsyncOpenAI",): ("openai", ("OPENAI_API_KEY",)),
-    ("ChatOpenAI",): ("openai", ("OPENAI_API_KEY",)),
     ("AzureOpenAI",): ("openai", ()),
     ("Anthropic",): ("anthropic", ("ANTHROPIC_API_KEY",)),
     ("AsyncAnthropic",): ("anthropic", ("ANTHROPIC_API_KEY",)),
-    ("ChatAnthropic",): ("anthropic", ("ANTHROPIC_API_KEY",)),
     # Either name: the credential check offers the two as one choice.
     ("genai", "Client"): ("google_genai", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
     ("Mistral",): ("mistral", ("MISTRAL_API_KEY",)),
@@ -209,6 +207,10 @@ _CLIENTS: dict[tuple[str, ...], tuple[str, tuple[str, ...]]] = {
     ("Groq",): ("groq", ("GROQ_API_KEY",)),
     ("litellm", "completion"): ("litellm", ()),
     ("litellm", "acompletion"): ("litellm", ()),
+}
+_MODEL_KEYS: dict[tuple[str, ...], tuple[str, ...]] = {
+    ("ChatOpenAI",): ("OPENAI_API_KEY",),
+    ("ChatAnthropic",): ("ANTHROPIC_API_KEY",),
 }
 # A client given its key, or put in Vertex AI mode, in its call reads no key for itself.
 _KEY_ARGUMENTS = (["api_key"], ["vertexai"])
@@ -724,6 +726,10 @@ class _OwnReader:
                 sdk, self._client_keys = client
                 if len(self.clients) < _NAMES_PER_FILE:
                     self.clients.setdefault(sdk, line)
+            else:
+                self._client_keys = _MODEL_KEYS.get(tuple(parts[-2:])) or _MODEL_KEYS.get(
+                    tuple(parts[-1:])
+                )
             if parts in _SETTING_CALLS:
                 # `_setting` takes the bracket, so it is counted here.
                 self._depth += 1

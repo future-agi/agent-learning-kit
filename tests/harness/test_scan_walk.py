@@ -2900,6 +2900,27 @@ def test_a_side_helper_that_only_calls_a_model_is_dropped_beside_any_agent_outsi
     }
 
 
+def test_a_side_helper_in_another_project_is_not_dropped_by_an_unrelated_project(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "app/pyproject.toml": "",
+            "app/main.py": GRAPH,
+            "other/pyproject.toml": "",
+            "other/examples/chat.py": CLIENT,
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert {agent.entry: agent.sign for agent in result.agents} == {
+        "app/main.py": "framework",
+        "other/examples/chat.py": "client",
+    }
+
+
 def test_an_examples_only_repository_still_lists_its_helpers(tmp_path: Path) -> None:
     _write(
         tmp_path,
@@ -2949,6 +2970,26 @@ def test_operating_system_variables_are_never_setting_names(tmp_path: Path) -> N
     assert scan_walk._OS_ENVIRONMENT.isdisjoint(scan_walk._SDK_SETTINGS)
 
 
+def test_app_setting_names_outside_os_list_are_kept(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "bot.py": GRAPH
+            + "import os\n"
+            + "os.getenv('USERNAME')\n"
+            + "os.getenv('LANGUAGE')\n"
+            + "os.getenv('HOSTNAME')\n"
+            + "os.getenv('LANG')\n",
+        },
+    )
+
+    found = _three_routes(tmp_path, "bot.py", "")
+
+    assert found == dict.fromkeys(
+        ("walk", "description", "upload"), ("HOSTNAME", "LANGUAGE", "USERNAME")
+    )
+
+
 @pytest.mark.parametrize(
     ("code", "expected"),
     [
@@ -2984,6 +3025,30 @@ def test_operating_system_variables_are_never_setting_names(tmp_path: Path) -> N
             "from openai import OpenAI\nOpenAI(api_key=key)\nOpenAI(timeout=wrap(30))\n",
             ("OPENAI_API_KEY",),
         ),
+        (
+            "from openai import OpenAI\nOpenAI(api_key=None)\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from openai import OpenAI\nOpenAI(api_key='')\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from google import genai\ngenai.Client(vertexai=False)\n",
+            ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        ),
+        (
+            "from langchain_openai import ChatOpenAI\nChatOpenAI()\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from langchain_anthropic import ChatAnthropic\nChatAnthropic()\n",
+            ("ANTHROPIC_API_KEY",),
+        ),
+        (
+            "from langchain_openai import ChatOpenAI\nChatOpenAI(api_key=my_key)\n",
+            (),
+        ),
     ],
     ids=[
         "openai",
@@ -3001,6 +3066,12 @@ def test_operating_system_variables_are_never_setting_names(tmp_path: Path) -> N
         "explicit_key",
         "explicit_sdk_name",
         "one_keyed_one_not",
+        "none_api_key",
+        "empty_api_key",
+        "google_genai_vertex_false",
+        "langchain_chat_openai",
+        "langchain_chat_anthropic",
+        "langchain_chat_openai_keyed",
     ],
 )
 def test_a_client_or_framework_adds_the_key_it_reads_for_itself(
@@ -3040,6 +3111,35 @@ def test_a_vertex_flag_in_the_code_drops_the_google_keys(tmp_path: Path) -> None
     [agent] = _walk(tmp_path).agents
 
     assert agent.env_names == ("GOOGLE_GENAI_USE_VERTEXAI",)
+
+
+def test_a_false_vertex_flag_in_a_template_still_asks_for_google_keys(tmp_path: Path) -> None:
+    false_dir = tmp_path / "false_flag"
+    true_dir = tmp_path / "true_flag"
+    client = "from google import genai\ngenai.Client()\n"
+    _write(
+        false_dir,
+        {
+            "bot.py": client,
+            ".env.example": "GOOGLE_GENAI_USE_VERTEXAI=false\n",
+        },
+    )
+    _write(
+        true_dir,
+        {
+            "bot.py": client,
+            ".env.example": "GOOGLE_GENAI_USE_VERTEXAI=true\n",
+        },
+    )
+
+    [false_agent] = _walk(false_dir).agents
+    [true_agent] = _walk(true_dir).agents
+
+    assert set(false_agent.env_names) == {
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    }
+    assert set(true_agent.env_names) == {"GOOGLE_GENAI_USE_VERTEXAI"}
 
 
 def test_tools_listed_by_name_are_counted_once_beside_decorated_ones(tmp_path: Path) -> None:
