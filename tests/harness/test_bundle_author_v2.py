@@ -3970,8 +3970,10 @@ def test_non_livekit_control_has_no_worker_knob_env(tmp_path: Path) -> None:
 
 
 def test_chat_command_runtime_compiles_generic_subprocess_bridge(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
+    monkeypatch.delenv("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS", raising=False)
+    monkeypatch.setenv("ALK_CHAT_TARGET_TIMEOUT_SECONDS", "120")
     source = tmp_path / "source"
     source.mkdir()
     (source / "requirements.txt").write_text("\n", encoding="utf-8")
@@ -3983,20 +3985,15 @@ def test_chat_command_runtime_compiles_generic_subprocess_bridge(
         database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
 
     output = tmp_path / "bundle"
-    manifest = author_bundle_v2(
-        source=source,
-        job=_job(
-            connector="auto",
-            metadata={"generic_harness_v1": True},
-        ),
-        authoring=authoring,
-        output=output,
-    )
+    job = _job(connector="auto", metadata={"generic_harness_v1": True})
+    job.agent.config["chat_call_timeout_seconds"] = 600
+    manifest = author_bundle_v2(source=source, job=job, authoring=authoring, output=output)
 
     agent = next(process for process in manifest.processes if process.name == "agent")
     assert agent.source_origin == "bundle"
     assert agent.working_directory == "generated/source/agent"
     assert agent.fixed_port is None
+    assert float(agent.environment["ALK_SUBPROCESS_TIMEOUT_SECONDS"]) == 599
     assert agent.environment["ALK_SUBPROCESS_COMMAND"] == json.dumps(
         [".venv/bin/python", "main.py"]
     )
@@ -4005,6 +4002,46 @@ def test_chat_command_runtime_compiles_generic_subprocess_bridge(
     sealed_contract = json.loads((output / "contract.json").read_text(encoding="utf-8"))
     assert sealed_contract["runtime"]["interface"] == interface
     preflight_bundle(output, manifest, parallelism=1, secret_refs={})
+
+
+def test_command_bridge_serves_a_two_minute_turn(tmp_path: Path, monkeypatch) -> None:
+    import runpy
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    monkeypatch.delenv("ALK_CHAT_TARGET_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("ALK_SUBPROCESS_TIMEOUT_SECONDS", raising=False)
+    (tmp_path / "main.py").write_text("import time\ntime.sleep(120)\nprint('ok')\n")
+    plan = resolve_environment_plan(
+        tmp_path, _job(connector="auto"), contract_modality="chat",
+        contract_interface_kind="command", contract_runtime={"command": ["python", "main.py"]},
+    )
+    agent = next(process for process in plan.processes if process.name == plan.control_service)
+    for key, value in agent.environment.items():
+        monkeypatch.setenv(key, value)
+    bridge = tmp_path / "bridge.py"
+    bridge.write_text(agent.run_command[-1], encoding="utf-8")
+    handler = runpy.run_path(str(bridge))["Handler"]
+
+    # Model the command's elapsed time without making the test wait two minutes.
+    def run(argv, *, timeout, **kwargs):
+        if timeout < 120:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        server.timeout = 5
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/invoke"
+            with urllib.request.urlopen(url, data=b"{}", timeout=5) as response:
+                assert response.status == 200
+                assert json.load(response) == {"content": "ok"}
+        finally:
+            thread.join()
 
 
 @pytest.mark.parametrize(
@@ -4063,7 +4100,8 @@ def test_chat_command_without_supported_interface_requires_runtime_repair(
     assert not (output / "contract.json").exists()
 
 
-def test_declared_langgraph_graph_compiles_without_agent_script(tmp_path: Path) -> None:
+def test_declared_langgraph_graph_compiles_without_agent_script(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("ALK_CHAT_TARGET_TIMEOUT_SECONDS", "180")
     source = tmp_path / "source"
     graph_source = source / "src" / "example" / "graph.py"
     graph_source.parent.mkdir(parents=True)
@@ -4091,6 +4129,7 @@ def test_declared_langgraph_graph_compiles_without_agent_script(tmp_path: Path) 
 
     agent = next(process for process in manifest.processes if process.name == "agent")
     assert agent.environment["ALK_LANGGRAPH_ENTRYPOINT"] == "src/example/graph.py:graph"
+    assert float(agent.environment["ALK_LANGGRAPH_TIMEOUT_SECONDS"]) == 179
     assert agent.fixed_port is None
     assert "ThreadingHTTPServer" in agent.run_command[-1]
     sealed_contract = json.loads((output / "contract.json").read_text())

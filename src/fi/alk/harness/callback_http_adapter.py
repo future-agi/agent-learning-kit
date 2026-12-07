@@ -13,6 +13,7 @@ import inspect
 import json
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -32,9 +33,6 @@ def _load_callback() -> Any:
     return callback
 
 
-CALLBACK = _load_callback()
-
-
 def _json_body(value: Any) -> dict[str, Any]:
     if hasattr(value, "model_dump"):
         body = value.model_dump(mode="json", exclude_none=True)
@@ -48,14 +46,23 @@ def _json_body(value: Any) -> dict[str, Any]:
     return body
 
 
-def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
-    result = CALLBACK(AgentInput.model_validate(payload))
-    if inspect.isawaitable(result):
-        result = asyncio.run(result)
-    return _json_body(result)
+async def _await_result(result: Any) -> Any:
+    try:
+        return await result
+    except (SystemExit, KeyboardInterrupt) as exc:
+        raise RuntimeError(f"the callback raised {type(exc).__name__}") from exc
 
 
 class Handler(BaseHTTPRequestHandler):
+    callback: Any
+    loop: asyncio.AbstractEventLoop
+
+    def _invoke(self, payload: dict[str, Any]) -> dict[str, Any]:
+        result = self.callback(AgentInput.model_validate(payload))
+        if inspect.isawaitable(result):
+            result = asyncio.run_coroutine_threadsafe(_await_result(result), self.loop).result()
+        return _json_body(result)
+
     def _respond(self, status: int, body: dict[str, Any]) -> None:
         encoded = json.dumps(body, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
@@ -82,7 +89,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(payload, dict):
                 raise TypeError("request body must be a JSON object")
-            self._respond(200, _invoke(payload))
+            self._respond(200, self._invoke(payload))
             status = 200
         except Exception as exc:  # noqa: BLE001 - target errors cross the HTTP seam
             error_type = type(exc).__name__
@@ -105,7 +112,23 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        # Import on the main thread, with the same loop available at import and on every turn.
+        Handler.loop = loop
+        Handler.callback = staticmethod(_load_callback())
+        with ThreadingHTTPServer(("0.0.0.0", port), Handler) as server:
+            listener = threading.Thread(target=server.serve_forever, daemon=True)
+            listener.start()
+            try:
+                loop.run_forever()
+            finally:
+                server.shutdown()
+                listener.join()
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
 
 
 if __name__ == "__main__":
