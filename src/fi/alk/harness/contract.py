@@ -105,10 +105,26 @@ def _runtime_template_names(value: Any) -> set[str]:
             else set()
         )
     if isinstance(value, str):
-        # Every ``{{...}}``, not only the identifiers the renderer substitutes: ``{{alk.user_message}}``
-        # or ``{{ thread_id }}`` would otherwise pass as no placeholder and reach the agent literally.
-        return set(re.findall(r"\{\{([^{}]+)\}\}", value))
+        return set(re.findall(_RUNTIME_PLACEHOLDER, value))
     return set()
+
+
+# The renderer substitutes ``{{identifier}}`` only. Parsing keeps that rule, so a sealed contract
+# loads as it always did; authoring and save also refuse every other ``{{...}}`` (see
+# ``_unfillable_placeholders``).
+_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
+_RUNTIME_PLACEHOLDER = r"\{\{(" + _IDENTIFIER + r")\}\}"
+_ANY_PLACEHOLDER = r"\{\{([^{}]+)\}\}"
+
+
+def _unfillable_placeholders(interface: RuntimeInterface) -> set[str]:
+    """``{{...}}`` tokens the renderer can never fill, such as ``{{alk.user_message}}`` or
+    ``{{ thread_id }}``: parsing ignores them, so they would reach the agent literally."""
+    templates = [interface.path, interface.headers_template, interface.request_template]
+    for setup in interface.setup_requests:
+        templates += [setup.path, setup.headers_template, setup.body_template]
+    found = set(re.findall(_ANY_PLACEHOLDER, json.dumps(templates, default=str)))
+    return {token for token in found if not re.fullmatch(_IDENTIFIER, token)}
 
 
 # Voice only, and only two: either the agent placed the call or it answered one.
@@ -2309,6 +2325,16 @@ def validate_contract(contract: AgentContract) -> list[str]:
             f"duplicate-worker-address-env:{','.join(shared_address)}: two separate workers cannot read one address "
             "variable, or the world cannot tell them apart; record them as shared or give each its own variable."
         )
+    interface = contract.runtime.interface if contract.runtime else None
+    if interface is not None and interface.kind == "http":
+        unfillable = _unfillable_placeholders(interface)
+        if unfillable:
+            problems.append(
+                "runtime_http_request_unknown_placeholders: "
+                + ", ".join(sorted(unfillable))
+                + ": the renderer fills only {{identifier}} inputs; use one it provides, such as "
+                "{{new_message_content}} or {{thread_id}}."
+            )
     worker_ids = [worker.id for worker in contract.workers if worker.id.strip()]
     repeated = sorted({one for one in worker_ids if worker_ids.count(one) > 1})
     if repeated:
