@@ -323,9 +323,25 @@ class AsyncEpisode:
 
 
 async def _release(
+    client: _AsyncPatient,
+    base: str,
+    in_session: Mapping[str, str],
+    *,
+    episode_open: bool,
+    owned: HttpxAsyncTransport | None = None,
+) -> None:
+    """Free the episode, then the session's sandbox (``/delete`` frees only the episode, so both are always sent), then
+    close the connection pool this episode opened."""
+    try:
+        await _release_session(client, base, in_session, episode_open=episode_open)
+    finally:
+        if owned is not None:
+            await owned.aclose()
+
+
+async def _release_session(
     client: _AsyncPatient, base: str, in_session: Mapping[str, str], *, episode_open: bool
 ) -> None:
-    """Free the episode, then the session's sandbox: ``/delete`` frees only the episode, so both are always sent."""
     if episode_open:
         try:
             await client.request("POST", f"{base}/delete", headers=in_session)
@@ -364,10 +380,15 @@ async def async_tasks(
 ) -> list[str]:
     """The task handles in one split, as ``trainer.tasks``."""
     base = _root(base_url)
-    client = _AsyncPatient(transport or HttpxAsyncTransport())
-    status, body = await client.request(
-        "POST", f"{base}/{environment}/tasks", headers=_headers(api_key, secret_key), json_body={"split": split}
-    )
+    owned = HttpxAsyncTransport() if transport is None else None
+    client = _AsyncPatient(transport or owned)  # type: ignore[arg-type]
+    try:
+        status, body = await client.request(
+            "POST", f"{base}/{environment}/tasks", headers=_headers(api_key, secret_key), json_body={"split": split}
+        )
+    finally:
+        if owned is not None:
+            await owned.aclose()
     Episode._raise_for(status, body)
     return list((body or {}).get("tasks") or [])
 
@@ -394,14 +415,21 @@ async def async_episode(
         raise TrainerError("give exactly one of index= or task=")
     base = _root(base_url)
     headers = {**_headers(api_key, secret_key), "X-Deployment": environment}
-    client = _AsyncPatient(transport or HttpxAsyncTransport(create_timeout=create_timeout))
+    # A transport made here is closed here, after the release; one passed in belongs to the caller.
+    owned = HttpxAsyncTransport(create_timeout=create_timeout) if transport is None else None
+    client = _AsyncPatient(transport or owned)  # type: ignore[arg-type]
 
     session_id = ""
-    async for name, data in client.stream("POST", f"{base}/create_session", headers=headers):
-        if name == "task_id" and not session_id:
-            session_id = data.strip()
-    if not session_id:
-        raise TrainerError("the service did not return a session id")
+    try:
+        async for name, data in client.stream("POST", f"{base}/create_session", headers=headers):
+            if name == "task_id" and not session_id:
+                session_id = data.strip()
+        if not session_id:
+            raise TrainerError("the service did not return a session id")
+    except BaseException:
+        if owned is not None:
+            await asyncio.shield(owned.aclose())
+        raise
 
     opening: dict[str, Any] = {"env_name": environment}
     if task is not None:
@@ -428,7 +456,7 @@ async def async_episode(
         if open_episode is not None:
             open_episode._finished = True
         # One shielded coroutine, so a second cancellation cannot stop it between the two calls.
-        closing = asyncio.ensure_future(_release(client, base, in_session, episode_open=episode_open))
+        closing = asyncio.ensure_future(_release(client, base, in_session, episode_open=episode_open, owned=owned))
         try:
             await asyncio.shield(closing)
         except BaseException:

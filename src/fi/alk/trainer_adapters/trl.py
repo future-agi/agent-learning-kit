@@ -18,7 +18,9 @@ as no other reward function scores that row. Do not add a reward function that r
 from __future__ import annotations
 
 import inspect
+import keyword
 import re
+import warnings
 from contextlib import ExitStack
 from typing import Any, Mapping
 
@@ -104,7 +106,10 @@ def _tool_method(spec: Mapping[str, Any]) -> Any:
     properties: Mapping[str, Mapping[str, Any]] = schema.get("properties") or {}
     required = set(schema.get("required") or [])
     ordered = sorted(properties.items(), key=lambda item: item[0] not in required)
-    if not all(_IDENTIFIER.match(p) for p, _ in ordered):
+    unusable = [p for p, _ in ordered if not _IDENTIFIER.match(p) or keyword.iskeyword(p) or p == "self"]
+    if unusable:
+        warnings.warn(f"tool {name!r} is not offered to the model: argument names {unusable} cannot be Python "
+                      "parameters", stacklevel=3)
         return None
     params = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD)]
     annotations: dict[str, Any] = {"return": str}
@@ -150,9 +155,12 @@ def environment_factory(
     }
     for spec in tools:
         name = str(spec.get("name") or "")
-        if name and name not in _RESERVED and name != terminal and _IDENTIFIER.match(name):
-            if (method := _tool_method(spec)) is not None:
-                namespace[name] = method
+        if not name or name == terminal:
+            continue
+        if name in _RESERVED or not _IDENTIFIER.match(name) or keyword.iskeyword(name):
+            warnings.warn(f"tool {name!r} is not offered to the model: its name cannot be a Python method", stacklevel=2)
+        elif (method := _tool_method(spec)) is not None:
+            namespace[name] = method
     return type(f"FutureAgi_{re.sub(r'[^A-Za-z0-9]', '_', environment)}", (FutureAgiEnvironment,), namespace)
 
 

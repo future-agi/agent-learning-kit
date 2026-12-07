@@ -247,6 +247,36 @@ def test_a_410_on_a_call_stream_keeps_its_code_and_status() -> None:
         sync_sdk._refuse_stream(502, "bad gateway")
 
 
+def test_the_connection_pool_an_episode_opens_is_closed_however_it_ends(monkeypatch) -> None:
+    """Thousands of rollouts must not leak a connection pool each."""
+    made: list = []
+
+    class Pool(AsyncService):
+        def __init__(self, **_):
+            super().__init__()
+            self.closed = 0
+            made.append(self)
+
+        async def aclose(self):
+            self.closed += 1
+
+    monkeypatch.setattr(trainer_async, "HttpxAsyncTransport", Pool)
+
+    async def finished():
+        async with async_episode(ENV, index=0, keepalive_seconds=None, **KEYS) as ep:
+            await ep.finish()
+
+    async def failing():
+        async with async_episode(ENV, index=0, keepalive_seconds=None, **KEYS):
+            raise RuntimeError("the trainer step failed")
+
+    _run(finished())
+    with pytest.raises(RuntimeError):
+        _run(failing())
+    _run(async_tasks(ENV, **KEYS))
+    assert [p.closed for p in made] == [1, 1, 1]
+
+
 def test_no_unreleased_warning_on_a_clean_async_finish() -> None:
     async def go():
         async with async_episode(ENV, index=0, transport=AsyncService(), keepalive_seconds=None, **KEYS) as ep:

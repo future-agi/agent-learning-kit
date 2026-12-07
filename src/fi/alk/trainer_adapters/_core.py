@@ -111,15 +111,14 @@ class SessionGate:
                 stacklevel=3,
             )
         self.limit = limit
-        self._threads = threading.BoundedSemaphore(limit)
-        self._loops: dict[int, asyncio.Semaphore] = {}
-        self._lock = threading.Lock()
+        # One count for the whole process, whether a slot is taken from a thread or from an event loop.
+        self._cond = threading.Condition()
         self.active = 0
         self.peak = 0
 
     @classmethod
     def for_process(cls, limit: int = DEFAULT_MAX_CONCURRENT_SESSIONS) -> "SessionGate":
-        """The process's gate. A second adapter asking for a different limit gets the smaller of the two."""
+        """The process's gate, always the same object. Asked for a lower limit, it lowers it (with a warning)."""
         with cls._shared_lock:
             gate = cls._shared
             if gate is None:
@@ -129,42 +128,50 @@ class SessionGate:
                     f"this process's sessions are already capped at {gate.limit}; lowering it to {limit}",
                     stacklevel=2,
                 )
-                gate = cls._shared = SessionGate(limit)
+                with gate._cond:
+                    gate.limit = limit
             return gate
 
     @classmethod
     def _reset_for_tests(cls) -> None:
         cls._shared = None
 
-    def _enter(self) -> None:
-        with self._lock:
+    def _try_enter(self) -> bool:
+        with self._cond:
+            if self.active >= self.limit:
+                return False
             self.active += 1
             self.peak = max(self.peak, self.active)
+            return True
 
     def _exit(self) -> None:
-        with self._lock:
+        with self._cond:
             self.active -= 1
+            self._cond.notify()
 
     @asynccontextmanager
     async def slot(self) -> AsyncIterator[None]:
-        loop = id(asyncio.get_running_loop())
-        with self._lock:
-            sem = self._loops.setdefault(loop, asyncio.Semaphore(self.limit))
-        async with sem:
-            self._enter()
-            try:
-                yield
-            finally:
-                self._exit()
+        # Polled rather than awaited on a loop-bound primitive, so threads and any number of loops share one count.
+        delay = 0.005
+        while not self._try_enter():
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 0.5)
+        try:
+            yield
+        finally:
+            self._exit()
 
     @contextmanager
     def sync_slot(self) -> Iterator[None]:
-        with self._threads:
-            self._enter()
-            try:
-                yield
-            finally:
-                self._exit()
+        with self._cond:
+            while self.active >= self.limit:
+                self._cond.wait(timeout=0.5)
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            yield
+        finally:
+            self._exit()
 
 
 def parse_arguments(arguments: Any) -> dict[str, Any] | str:

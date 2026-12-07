@@ -393,7 +393,7 @@ def test_two_adapter_instances_share_one_process_cap() -> None:
     assert first.gate is second.gate and first.gate.limit == 16
     with pytest.warns(UserWarning):
         third = environment_factory(ENV, tools=[], max_concurrent_sessions=5, transport=Service(), **KEYS)
-    assert third.gate.limit == 5
+    assert third.gate is first.gate and first.gate.limit == 5, "a lower cap must reach classes made before it"
 
     gate_a, gate_b = SessionGate.for_process(5), SessionGate.for_process(5)
 
@@ -406,6 +406,47 @@ def test_two_adapter_instances_share_one_process_cap() -> None:
 
     asyncio.run(go())
     assert gate_a is gate_b and gate_a.peak == 5
+
+
+def test_threads_and_event_loops_share_one_count() -> None:
+    import threading
+    import time
+
+    gate = SessionGate.for_process(4)
+    stop = threading.Event()
+
+    def hold_sync():
+        with gate.sync_slot():
+            stop.wait(0.2)
+
+    threads = [threading.Thread(target=hold_sync) for _ in range(3)]
+    for t in threads:
+        t.start()
+    time.sleep(0.05)
+
+    async def hold_async():
+        async with gate.slot():
+            await asyncio.sleep(0.05)
+
+    async def go():
+        await asyncio.gather(*(hold_async() for _ in range(6)))
+
+    asyncio.run(go())
+    for t in threads:
+        t.join()
+    assert gate.peak == 4 and gate.active == 0
+
+
+def test_a_tool_whose_argument_is_a_python_keyword_is_skipped_with_a_warning() -> None:
+    from fi.alk.trainer_adapters.trl import environment_factory
+
+    tools = [{"name": "book", "input_schema": {"properties": {"from": {"type": "string"}}}},
+             {"name": "class", "input_schema": {}},
+             {"name": "refund", "input_schema": {"properties": {"order_id": {"type": "string"}}}}]
+    with pytest.warns(UserWarning) as caught:
+        cls = environment_factory(ENV, tools=tools, transport=Service(), **KEYS)
+    assert hasattr(cls, "refund") and not hasattr(cls, "book")
+    assert len(caught) == 2
 
 
 def test_a_cap_above_the_org_limit_warns() -> None:

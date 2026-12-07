@@ -508,6 +508,11 @@ class Episode:
     # --- reading the episode -----------------------------------------------------------
 
     @property
+    def session_id(self) -> str:
+        """The session this episode runs in, as the platform's session list names it."""
+        return self._session_id
+
+    @property
     def terminal_tool(self) -> str | None:
         """The tool that ends the episode and returns its reward, as the environment advertises it."""
         if self._terminal_tool is None:
