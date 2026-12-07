@@ -508,7 +508,7 @@ def test_bulk_instrumentation_reports_only_confirmed_state_changes():
     assert manager.uninstrument_all() == []
 
 
-def _assert_error_span(exporter, expected, *, type_only=False):
+def _assert_error_span(exporter, expected):
     from opentelemetry.trace import StatusCode
 
     (span,) = exporter.get_finished_spans()
@@ -516,18 +516,10 @@ def _assert_error_span(exporter, expected, *, type_only=False):
     assert span.status.description == expected
     (event,) = span.events  # no second, raw SDK-generated event
     assert event.name == "exception"
-    if type_only:
-        # Provider create calls: the event names the type only, like the streamed path.
-        assert dict(event.attributes) == {"exception.type": "ValueError"}
-    else:
-        assert event.attributes["exception.type"] == "ValueError"
-        assert event.attributes.get("exception.message") == expected
-    assert "exception.stacktrace" not in event.attributes
+    # The event names the type only; any text the policy permits is in the status.
+    assert dict(event.attributes) == {"exception.type": "ValueError"}
     assert EMAIL not in span.to_json() and ACCOUNT not in span.to_json()
-
-
-# Provider create calls (chat, messages, legacy completions) share the response_span path.
-_PROVIDER_CREATE = ("chat", "messages", "legacy")
+    return span
 
 
 @pytest.mark.parametrize(
@@ -564,9 +556,7 @@ def test_client_errors_reach_callers_but_export_only_redacted_text(publish_polic
         if is_async:
             asyncio.run(result)
     assert caught.value is error
-    _assert_error_span(
-        exporter, "[REDACTED] [REDACTED] additional detail"[:25], type_only=endpoint in _PROVIDER_CREATE,
-    )
+    _assert_error_span(exporter, "[REDACTED] [REDACTED] additional detail"[:25])
 
 
 @pytest.mark.parametrize("context", ["manual","eval", "eval-context", "guardrail"])
@@ -624,10 +614,108 @@ def test_unsafe_error_text_is_omitted_without_losing_the_failure(publish_policy,
         call = inst.wrap_method(fail, "custom.generate")
     with pytest.raises(ValueError, match="jane"):
         call(None, model="m")
-    if endpoint == "chat":
-        _assert_error_span(exporter, "Call failed: ValueError", type_only=True)
-    else:
-        _assert_error_span(exporter, None)
+    _assert_error_span(exporter, "Call failed: ValueError")
+
+
+# Span types outside the provider create calls; each follows the same error-text rule.
+_FAILING_SPANS = (
+    "embeddings", "embeddings-async", "base", "base-async", "manual", "guardrail", "eval",
+    "eval-context",
+)
+_PROVIDER_ERROR = f"{ACCOUNT} provider detail"
+
+
+def _fail_in_span(kind, monkeypatch, during=lambda: None):
+    """Fail one call inside a span of the given type; `during` runs in the call before it raises."""
+    from opentelemetry import trace
+
+    from fi.evals.otel import enrichment, trace_llm_call
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+    monkeypatch.setattr(enrichment, "_auto_enrichment_enabled", True)
+    error = ValueError(_PROVIDER_ERROR)
+
+    def fail(*args, **kwargs):
+        during()
+        raise error
+
+    async def fail_async(*args, **kwargs):
+        fail()
+
+    with pytest.raises(ValueError) as caught:
+        if kind.startswith(("embeddings", "base")):
+            is_async = kind.endswith("-async")
+            original = fail_async if is_async else fail
+            if kind.startswith("embeddings"):
+                inst = OpenAIInstrumentor()
+                call = inst._wrap_embeddings_create(original, is_async)
+            else:
+                inst = _CustomInstrumentor()
+                wrap = inst.wrap_async_method if is_async else inst.wrap_method
+                call = wrap(original, "custom.generate")
+            inst._tracer = provider.get_tracer("test")
+            result = call(None, model="m", input="hi")
+            if is_async:
+                asyncio.run(result)
+        elif kind == "guardrail":
+            from fi.evals.guardrails.base import _trace_guardrail
+
+            @_trace_guardrail
+            def screen(_self, content):
+                fail()
+
+            screen(None, "hi")
+        else:
+            span_context = {
+                "manual": trace_llm_call,
+                "eval": enrichment.create_evaluation_span,
+                "eval-context": enrichment.EvaluationSpanContext,
+            }[kind]
+            with span_context("test"):
+                fail()
+    assert caught.value is error
+    return exporter
+
+
+@pytest.mark.parametrize("kind", _FAILING_SPANS)
+@pytest.mark.parametrize("allowed", [False, True], ids=["default-policy", "policy-allows"])
+def test_failed_span_exports_error_text_only_when_the_policy_allows(
+    publish_policy, monkeypatch, kind, allowed,
+):
+    if allowed:
+        # Capture is on and redaction rules are set, so filtered error text is allowed.
+        publish_policy(ContentConfig(redact_patterns=[ACCOUNT_PATTERN]))
+    exporter = _fail_in_span(kind, monkeypatch)
+    expected = "[REDACTED] provider detail" if allowed else "Call failed: ValueError"
+    span = _assert_error_span(exporter, expected)
+    if not allowed:
+        assert "provider detail" not in span.to_json()
+
+
+@pytest.mark.parametrize("kind", _FAILING_SPANS)
+@pytest.mark.parametrize("allowed_at_start", [False, True], ids=["default-first", "allowing-first"])
+def test_failed_span_error_text_follows_the_policy_at_call_start(
+    publish_policy, monkeypatch, kind, allowed_at_start,
+):
+    allowing = ContentConfig(redact_patterns=[ACCOUNT_PATTERN])
+    if allowed_at_start:
+        publish_policy(allowing)
+
+    def switch():
+        # The policy changes inside the call; the span keeps the decision taken when it started.
+        if allowed_at_start:
+            reset_content_policy()
+        else:
+            publish_policy(allowing)
+
+    exporter = _fail_in_span(kind, monkeypatch, during=switch)
+    expected = "[REDACTED] provider detail" if allowed_at_start else "Call failed: ValueError"
+    span = _assert_error_span(exporter, expected)
+    if not allowed_at_start:
+        assert "provider detail" not in span.to_json()
 
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])

@@ -403,23 +403,21 @@ def is_tracing_enabled() -> bool:
     return _is_initialized and _tracer_provider is not None
 
 
-def _record_span_error(span, error, capture_prompts=None, capture_completions=None):
+def _record_span_error(span, error, error_filter=None):
     if not OTEL_AVAILABLE:
         return
-    from opentelemetry.trace import Status, StatusCode
+    # Imported here: the instrumentors package imports this module.
+    from .instrumentors._stream import _failure, _record_failure
 
-    # A provider error may quote either side of a conversation. Never pass the
-    # exception to record_exception: its traceback can include source and chained errors.
-    message = content_policy.apply_error(error, capture_prompts, capture_completions)
-    span.set_status(Status(StatusCode.ERROR, message))
-    attributes = {"exception.type": type(error).__qualname__}
-    if message is not None:
-        attributes["exception.message"] = message
-    span.add_event("exception", attributes=attributes)
+    # The same rule as provider create calls: the status carries the error text only
+    # when the request's error filter allows it, else the type; the event names the type.
+    _record_failure(span, _failure(error, error_filter, "Call failed"), error)
 
 
 @contextmanager
 def _start_span(tracer, name, *, attributes=None, capture_prompts=None, capture_completions=None):
+    # The error text decision uses the policy in force when the span starts.
+    error_filter = content_policy.stream_filters(capture_prompts, capture_completions).error
     # Otherwise OTEL records the escaping exception again, without redaction.
     with tracer.start_as_current_span(
         name, attributes=attributes, record_exception=False, set_status_on_exception=False
@@ -428,7 +426,7 @@ def _start_span(tracer, name, *, attributes=None, capture_prompts=None, capture_
             yield span
         except BaseException as error:
             try:
-                _record_span_error(span, error, capture_prompts, capture_completions)
+                _record_span_error(span, error, error_filter)
             except Exception:
                 logger.debug("Could not record the span failure")
             raise
