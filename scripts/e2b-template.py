@@ -700,6 +700,38 @@ def certify_template(
         for label, command in _base_checks(catalog, compose_profile=compose_profile):
             _sandbox_command(sandbox, command, label=label)
             checks.append(label)
+        _sandbox_command(
+            sandbox,
+            (
+                "python -c 'from fi.alk.harness.privilege import set_no_new_privs; "
+                "set_no_new_privs(); "
+                "s = open(\"/proc/self/status\").read(); "
+                "assert next(l.split(\":\", 1)[1].strip() for l in s.splitlines() "
+                "if l.startswith(\"NoNewPrivs:\")) == \"1\"'"
+            ),
+            label="svc-agent-no-new-privs",
+            user="svc-agent",
+        )
+        checks.append("svc-agent-no-new-privs")
+        _sandbox_command(
+            sandbox,
+            (
+                "python -c 'from fi.alk.harness.world.handler_host import run_handler; "
+                "from fi.alk.harness.world.runtime import Db, GeneratedWorld; "
+                "w = GeneratedWorld(\":memory:\", kind=\"sqlite\"); "
+                "out = run_handler("
+                "\"def handle(a, d): "
+                "s = open(\\\"/proc/self/status\\\").read(); "
+                "return {\\\"uid\\\": __import__(\\\"os\\\").getuid(), "
+                "\\\"nnp\\\": next((l.split(\\\":\\\", 1)[1].strip() "
+                "for l in s.splitlines() if l.startswith(\\\"NoNewPrivs:\\\")), \\\"\\\")}\", "
+                "\"probe\", {}, Db(w.store), mode=\"namespace\"); "
+                "assert out == {\"uid\": 0, \"nnp\": \"1\"}, out'"
+            ),
+            label="svc-tools-handler-namespace",
+            user="svc-tools",
+        )
+        checks.append("svc-tools-handler-namespace")
         if surface == "desktop":
             for label, command in _desktop_checks():
                 _sandbox_command(sandbox, command, label=label)

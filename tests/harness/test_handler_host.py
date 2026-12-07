@@ -354,6 +354,24 @@ def test_the_mapped_ids_come_from_the_callers_own_range(monkeypatch, tmp_path):
         mapped(2001)
 
 
+def test_namespace_command_sets_no_new_privs_inside_unshare(monkeypatch, tmp_path):
+    subuid, subgid = tmp_path / "subuid", tmp_path / "subgid"
+    subuid.write_text("svc-tools:655360:1\n")
+    subgid.write_text("svc-tools:655360:1\n")
+    monkeypatch.setattr(handler_host, "_SUBUID", subuid)
+    monkeypatch.setattr(handler_host, "_SUBGID", subgid)
+    monkeypatch.setattr(handler_host.os, "getuid", lambda: 2002)
+    monkeypatch.setattr(
+        handler_host.pwd,
+        "getpwuid",
+        lambda uid: types.SimpleNamespace(pw_name="svc-tools"),
+    )
+    cmd = handler_host._command("namespace")
+    assert "setpriv" in cmd
+    idx = cmd.index("setpriv")
+    assert cmd[idx : idx + 2] == ["setpriv", "--no-new-privs"]
+
+
 def test_the_hosted_image_gives_every_user_that_runs_handlers_a_range_of_its_own():
     from pathlib import Path
 

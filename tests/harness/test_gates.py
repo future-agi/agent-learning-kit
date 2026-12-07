@@ -759,3 +759,154 @@ def test_customer_timeout_marks_run_unavailable_not_world_abort(sealed_retail_si
     assert report.customer_timeout_runs == 3  # 1 nop + 2 reference runs
     assert report.customer_timeout_tasks == 1
     assert report.fatal() is False
+
+
+def test_runs_less_than_one_exits_2(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(json.dumps({"environments": [{"name": ENV}]}), encoding="utf-8")
+    code = gates.main(
+        ["--pinned", str(pinned), "--runs", "0", "--out", str(tmp_path / "out"), "--yes"]
+    )
+    assert code == 2
+
+
+def test_malformed_roster_exits_2(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(json.dumps({"environments": [{"name": ENV}]}), encoding="utf-8")
+    roster_dir = tmp_path / "rosters"
+    roster_dir.mkdir()
+    (roster_dir / f"{ENV}.json").write_text("{not valid json", encoding="utf-8")
+    code = gates.main(
+        [
+            "--pinned",
+            str(pinned),
+            "--roster",
+            str(roster_dir),
+            "--out",
+            str(tmp_path / "out"),
+            "--yes",
+        ]
+    )
+    assert code == 2
+
+
+def test_all_unavailable_world_exits_nonzero(sealed_retail_single, tmp_path, monkeypatch):
+    from fi.alk.harness.episode_customer import CustomerTimeout
+
+    _copy_world(sealed_retail_single, tmp_path / "w")
+    archive = ready.pack(tmp_path / "w")
+    sha = hashlib.sha256(archive).hexdigest()
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.ready-environments.v1",
+                "download_url": "file://local/",
+                "environments": [
+                    {
+                        "name": ENV,
+                        "archive": ready.archive_name(ENV),
+                        "size": len(archive),
+                        "sha256": sha,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gates, "_download_archive", lambda url: archive)
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+
+    class _TimeoutCustomer:
+        def opening(self) -> str:
+            raise CustomerTimeout("timeout")
+
+        def reply(self, agent_text: str) -> str:
+            raise CustomerTimeout("timeout")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        gates.StageCustomer, "for_scenario", staticmethod(lambda *a, **kw: _TimeoutCustomer())
+    )
+    monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
+    monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
+
+    out_dir = tmp_path / "out"
+    code = gates.main(["--pinned", str(pinned), "--jobs", "1", "--runs", "1", "--out", str(out_dir), "--yes"])
+    assert code == 3
+    summary = (out_dir / "summary.md").read_text(encoding="utf-8")
+    assert "0 measured tasks" in summary
+
+
+def test_per_task_exception_marks_task_unavailable_not_world_abort(sealed_retail_single, tmp_path, monkeypatch):
+    from fi.alk.harness.bundle_releases import BundleReleases
+
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+
+    def _boom_grade_parts(self, ep):
+        raise RuntimeError("judge 503 service unavailable")
+
+    monkeypatch.setattr(BundleReleases, "grade_parts", _boom_grade_parts)
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=2,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert len(report.tasks) == 1
+    assert report.tasks[0].verdict == "unavailable"
+    assert "503" in report.tasks[0].detail
+    assert report.all_unavailable() is True
+
+
+def test_sha_mismatch_summary_distinguishes_integrity_error(sealed_retail_single, tmp_path, monkeypatch):
+    _copy_world(sealed_retail_single, tmp_path / "w")
+    archive = ready.pack(tmp_path / "w")
+    sha = hashlib.sha256(archive).hexdigest()
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.ready-environments.v1",
+                "download_url": "file://local/",
+                "environments": [
+                    {
+                        "name": ENV,
+                        "archive": ready.archive_name(ENV),
+                        "size": len(archive),
+                        "sha256": sha,
+                    },
+                    {
+                        "name": "bad_sha_world",
+                        "archive": ready.archive_name("bad_sha_world"),
+                        "size": len(archive),
+                        "sha256": "0" * 64,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gates, "_download_archive", lambda url: archive)
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    monkeypatch.setattr(gates.StageCustomer, "for_scenario", staticmethod(_customer_factory))
+    monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
+    monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
+
+    out_dir = tmp_path / "out"
+    code = gates.main(["--pinned", str(pinned), "--jobs", "1", "--runs", "1", "--out", str(out_dir), "--yes"])
+    assert code == 3
+    summary = (out_dir / "summary.md").read_text(encoding="utf-8")
+    assert "integrity error" in summary

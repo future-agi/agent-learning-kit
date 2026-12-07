@@ -773,12 +773,24 @@ def test_agent_user_cannot_read_suite(per_user):
         assert results["environ"] == "PermissionError"
 
 
-def test_as_declared_user_sets_no_new_privs_preexec(per_user, monkeypatch):
+def test_as_declared_user_sets_no_new_privs_only_for_svc_agent(per_user, monkeypatch):
     called = []
     monkeypatch.setattr(privilege, "set_no_new_privs", lambda: called.append("no_new_privs"))
-    result = pr._as_declared_user({"user": 2001, "group": 2001, "preexec_fn": lambda: called.append("existing")})
-    result["preexec_fn"]()
+    agent_result = pr._as_declared_user(
+        {"user": 2001, "group": 2001, "preexec_fn": lambda: called.append("existing")}
+    )
+    agent_result["preexec_fn"]()
     assert called == ["no_new_privs", "existing"]
+
+    called.clear()
+    tools_result = pr._as_declared_user({"user": 2002, "group": 2002})
+    assert "preexec_fn" not in tools_result
+
+    tools_with_preexec = pr._as_declared_user(
+        {"user": 2002, "group": 2002, "preexec_fn": lambda: called.append("tools_existing")}
+    )
+    tools_with_preexec["preexec_fn"]()
+    assert called == ["tools_existing"]
 
 
 def test_desktop_and_browser_launchers_set_no_new_privs(monkeypatch):

@@ -128,6 +128,8 @@ def _command(mode: str) -> list[str]:
         "-ec",
         f'{hide}; exec "$@"',
         "handler-child",
+        "setpriv",
+        "--no-new-privs",
         *python,
     ]
 

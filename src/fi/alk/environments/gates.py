@@ -55,6 +55,9 @@ class GateReport:
     customer_timeout_runs: int = 0
     customer_timeout_tasks: int = 0
 
+    def all_unavailable(self) -> bool:
+        return not self.tasks or all(task.verdict == "unavailable" for task in self.tasks)
+
     def fatal(self) -> bool:
         for task in self.tasks:
             if task.verdict in {"vacuous_untouched", "vacuous_nop", "reference_fails"}:
@@ -196,6 +199,7 @@ def _task_verdict(
     check_broken_detail: str | None,
     trainer_unsolvable_detail: str | None,
     ref_results: tuple[bool | None, ...],
+    unavailable_detail: str = "",
 ) -> tuple[str, str]:
     if untouched == 1.0:
         return "vacuous_untouched", ""
@@ -210,7 +214,7 @@ def _task_verdict(
     if not has_deterministic:
         return "not_settleable", ""
     if all(result is None for result in ref_results):
-        return "unavailable", ""
+        return "unavailable", unavailable_detail
     decided = [result for result in ref_results if result is not None]
     if not any(decided):
         return "reference_fails", ""
@@ -299,6 +303,7 @@ def gate_world(
 
             # 1. Untouched
             untouched_val: float | None = None
+            task_error = ""
             try:
                 ep = untouched_releases.open_episode(world, split=None, index=None, task=task)
                 try:
@@ -308,6 +313,9 @@ def gate_world(
                     ep.close()
             except TaskUnavailable:
                 untouched_val = None
+            except Exception as exc:
+                untouched_val = None
+                task_error = str(exc)
 
             # 2. nop
             task_timed_out = False
@@ -325,6 +333,9 @@ def gate_world(
                 nop_val = None
                 customer_timeout_runs += 1
                 task_timed_out = True
+            except Exception as exc:
+                nop_val = None
+                task_error = str(exc)
 
             # 3. Reference x runs
             has_solution = bool(scenario.solution)
@@ -365,6 +376,10 @@ def gate_world(
                         customer_timeout_runs += 1
                         task_timed_out = True
                         continue
+                    except Exception as exc:
+                        ref_results.append(None)
+                        task_error = str(exc)
+                        continue
                     finally:
                         if ep is not None:
                             ep.close()
@@ -395,6 +410,7 @@ def gate_world(
                 check_broken_detail=check_broken_detail,
                 trainer_unsolvable_detail=trainer_unsolvable_detail,
                 ref_results=tuple(ref_results),
+                unavailable_detail=task_error,
             )
             tasks_out.append(
                 TaskGate(
@@ -434,6 +450,8 @@ def _run_world_job(args: tuple[Path, str, Path, int, dict[str, str] | None]) -> 
             roster=roster,
             archive_sha256=sha,
         )
+    except GateInputError as exc:
+        return world, f"integrity mismatch: {exc}"
     except Exception as exc:
         return world, str(exc)
 
@@ -452,10 +470,13 @@ def _format_summary(reports: list[GateReport], unavailable_worlds: list[tuple[st
             f"| {report.world} | {len(report.tasks)} | {'yes' if report.fatal() else 'no'} | "
             f"{ok_count} | {unavail_count} | {report.customer_timeout_tasks}/{report.customer_timeout_runs} | {report.calls} |"
         )
-        if unavail_count:
+        if report.all_unavailable():
+            lines.append(f"  0 measured tasks: all {len(report.tasks)} tasks unavailable")
+        elif unavail_count:
             lines.append(f"  judge unavailable: {unavail_count} tasks")
     for world, reason in unavailable_worlds:
-        lines.append(f"| {world} | 0 | no | 0 | unavailable ({reason}) | 0/0 | 0 |")
+        label = "integrity error" if reason.startswith("integrity mismatch:") else "unavailable"
+        lines.append(f"| {world} | 0 | no | 0 | {label} ({reason}) | 0/0 | 0 |")
     return "\n".join(lines) + "\n"
 
 
@@ -480,17 +501,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--yes", action="store_true")
     args = parser.parse_args(argv)
 
+    if args.runs < 1:
+        print(f"--runs must be >= 1 (got {args.runs}).", file=sys.stderr)
+        return 2
+
     if not os.getenv("AGENTCC_BASE_URL") or not os.getenv("AGENTCC_API_KEY"):
         print("AGENTCC_BASE_URL and AGENTCC_API_KEY must be set.", file=sys.stderr)
         return 2
 
     try:
         manifest = json.loads(args.pinned.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        all_worlds = [str(e["name"]) for e in manifest.get("environments") or []]
+    except (OSError, json.JSONDecodeError, AttributeError, KeyError, TypeError) as exc:
         print(f"Could not read pinned file {args.pinned}: {exc}", file=sys.stderr)
         return 2
 
-    all_worlds = [str(e["name"]) for e in manifest.get("environments") or []]
     worlds = args.world or all_worlds
     if not worlds or any(w not in all_worlds for w in worlds):
         print("No valid worlds selected.", file=sys.stderr)
@@ -503,7 +528,14 @@ def main(argv: list[str] | None = None) -> int:
             if not rfile.exists():
                 print(f"Missing roster file: {rfile}", file=sys.stderr)
                 return 2
-            rosters[w] = json.loads(rfile.read_text(encoding="utf-8"))
+            try:
+                parsed_roster = json.loads(rfile.read_text(encoding="utf-8"))
+                if not isinstance(parsed_roster, dict):
+                    raise ValueError("roster must be a JSON object")
+                rosters[w] = {str(k): str(v) for k, v in parsed_roster.items()}
+            except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                print(f"Could not read roster file {rfile}: {exc}", file=sys.stderr)
+                return 2
         else:
             rosters[w] = None
 
@@ -563,7 +595,7 @@ def main(argv: list[str] | None = None) -> int:
     (args.out / "summary.md").write_text(summary, encoding="utf-8")
     if any(r.fatal() for r in reports):
         return 1
-    if unavailable_worlds:
+    if unavailable_worlds or any(r.all_unavailable() for r in reports):
         return 3
     return 0
 

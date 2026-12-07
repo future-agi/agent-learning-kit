@@ -1707,11 +1707,22 @@ _TRANSIENT_BUILD_NETWORK_MARKERS = (
 )
 
 
+def _is_agent_user(user: Any) -> bool:
+    if user == ProcessUser.SVC_AGENT.value:
+        return True
+    if isinstance(user, int) and not isinstance(user, bool):
+        entry = default_user_resolver(ProcessUser.SVC_AGENT.value)
+        return user == (entry.pw_uid if entry is not None else 2001)
+    return False
+
+
 def _as_declared_user(kwargs: dict[str, Any]) -> dict[str, Any]:
     """The Popen arguments for a process ALK runs on a customer's behalf.
 
     Under per-user isolation the process gets no supplementary groups, so it inherits no group
-    access to the harness's files, ``PR_SET_NO_NEW_PRIVS`` so setuid binaries cannot elevate,
+    access to the harness's files, ``PR_SET_NO_NEW_PRIVS`` on ``svc-agent`` so setuid binaries
+    cannot elevate (world tool servers like ``svc-tools`` keep setuid available for ``newuidmap``
+    user-namespace isolation and lock ``NO_NEW_PRIVS`` inside the namespace via ``setpriv``),
     and the usual umask back. One without a declared user is refused, so a missed call site
     fails closed instead of running customer code as the harness. Without isolation every
     process is the harness's own user, and nothing changes.
@@ -1720,7 +1731,8 @@ def _as_declared_user(kwargs: dict[str, Any]) -> dict[str, Any]:
 
     if isolation_mode() is not IsolationMode.PER_USER:
         return kwargs
-    if kwargs.get("user") is None:
+    user = kwargs.get("user")
+    if user is None:
         # `internal_`: every call site passes a declared user, so reaching here is a bug.
         raise ProcessRuntimeError(
             "spawn",
@@ -1728,6 +1740,9 @@ def _as_declared_user(kwargs: dict[str, Any]) -> dict[str, Any]:
             "per-user isolation is on, and this process has no declared user",
             domain=FailureDomain.INFRASTRUCTURE,
         )
+    result = {"extra_groups": [], "umask": 0o022, **kwargs}
+    if not _is_agent_user(user):
+        return result
     existing_preexec = kwargs.get("preexec_fn")
 
     def _preexec() -> None:
@@ -1735,7 +1750,7 @@ def _as_declared_user(kwargs: dict[str, Any]) -> dict[str, Any]:
         if existing_preexec is not None:
             existing_preexec()
 
-    return {"extra_groups": [], "umask": 0o022, **kwargs, "preexec_fn": _preexec}
+    return {**result, "preexec_fn": _preexec}
 
 
 def declared_user_run(
