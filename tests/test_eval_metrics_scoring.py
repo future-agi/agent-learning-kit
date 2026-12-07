@@ -9,12 +9,19 @@ that expects 0.0 also checks the reason, so an input that fails validation
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 
 import pytest
 
 from fi.evals.metrics.agents import ToolSelectionAccuracy, TrajectoryScore
 from fi.evals.metrics.function_calling import FunctionCallAccuracy
-from fi.evals.metrics.structured import SchemaCompliance, StructuredInput
+from fi.evals.metrics.structured import (
+    JSONInput,
+    JSONValidation,
+    SchemaCompliance,
+    StructuredInput,
+    StructuredOutputScore,
+)
 
 
 def _score(metric, **inputs) -> float:
@@ -267,3 +274,79 @@ def test_schema_compliance_compliant_and_missing_field_scores_unchanged():
     assert result["schema_valid"] is False
     # 4 counted fields, 1 missing: 0.2 + 0.3 + 0.3 * 0.75 + 0.2
     assert result["output"] == pytest.approx(0.925)
+
+
+# --- json_validation value compare (default coerce mode) --------------------
+
+
+def _json_value_result(response, expected):
+    """Return compute_one's dict (with value_match); evaluate must agree."""
+    metric = JSONValidation()
+    result = metric.compute_one(
+        JSONInput(response=json.dumps(response), expected=expected)
+    )
+    assert _score(
+        metric, response=json.dumps(response), expected=expected
+    ) == pytest.approx(result["output"])
+    return result
+
+
+@pytest.mark.parametrize(
+    "response, expected",
+    [
+        ({"amount": 100.99}, {"amount": 100}),
+        ({"approved": "false"}, {"approved": True}),
+        ({"approved": "no"}, {"approved": True}),
+        ({"approved": 1}, {"approved": True}),
+        ({"count": True}, {"count": 1}),
+        ({"items": {"a": 1}}, {"items": ["a"]}),
+    ],
+)
+def test_json_validation_lossy_coercion_is_a_value_mismatch(response, expected):
+    result = _json_value_result(response, expected)
+    assert result["value_match"] is False
+    # syntax weight only
+    assert result["output"] == pytest.approx(0.3)
+
+
+@pytest.mark.parametrize(
+    "response, expected",
+    [
+        ({"approved": "false"}, {"approved": False}),
+        ({"approved": "TRUE"}, {"approved": True}),
+        ({"amount": 100.0}, {"amount": 100}),
+        ({"amount": "100"}, {"amount": 100}),
+        ({"amount": 100}, {"amount": 100.0}),
+        ({"amount": "2.5"}, {"amount": 2.5}),
+        ({"code": 7}, {"code": "7"}),
+    ],
+)
+def test_json_validation_lossless_coercion_still_matches(response, expected):
+    result = _json_value_result(response, expected)
+    assert result["value_match"] is True
+    assert result["output"] == 1.0
+
+
+def test_structured_output_score_values_dimension_rejects_lossy_coercion():
+    metric = StructuredOutputScore()
+    response = json.dumps({"amount": 100.99, "approved": "false"})
+    expected = {"amount": 100, "approved": True}
+    result = metric.compute_one(
+        StructuredInput(response=response, format="json", expected=expected)
+    )
+    assert result["breakdown"]["values"] == 0.0
+    # syntax 0.2 + values 0.1 * 0.0
+    assert result["output"] == pytest.approx(0.2)
+    assert _score(
+        metric, response=response, format="json", expected=expected
+    ) == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize(
+    ("actual", "expected"),
+    [([1, 2], (1, 2)), ({"a": 1}, OrderedDict(a=1))],
+)
+def test_json_value_compare_keeps_sequence_and_mapping_containers(actual, expected):
+    from fi.evals.metrics.structured.validators.base import BaseValidator
+
+    assert BaseValidator._coerce(actual, expected) == expected

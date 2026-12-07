@@ -85,6 +85,42 @@ class BaseValidator(ABC):
             parsed=parsed,
         )
 
+    @staticmethod
+    def _coerce(actual: Any, expected: Any) -> Any:
+        """Convert ``actual`` to ``type(expected)`` only when nothing is lost.
+
+        Raises ValueError or TypeError for a lossy or ambiguous conversion,
+        such as 100.99 to int, "no" to bool, 1 to bool or a dict to a list.
+        """
+        target = type(expected)
+        if target is str:
+            if isinstance(actual, (dict, list)):
+                raise TypeError("containers are not coerced to str")
+            return str(actual)
+        if isinstance(actual, bool):
+            raise TypeError("bool is only coerced to str")
+        if target is bool:
+            text = actual.strip().lower() if isinstance(actual, str) else None
+            if text not in ("true", "false"):
+                raise ValueError("only 'true' or 'false' coerce to bool")
+            return text == "true"
+        if target is int:
+            if isinstance(actual, float):
+                if not actual.is_integer():
+                    raise ValueError("non-integral number")
+                return int(actual)
+            if isinstance(actual, str):
+                return int(actual)
+        if target is float and isinstance(actual, (int, str)):
+            return float(actual)
+        # A sequence or mapping keeps its items: a JSON list against an
+        # expected tuple, or a dict against a dict subclass, is still compared.
+        if isinstance(expected, (list, tuple)) and isinstance(actual, (list, tuple)):
+            return target(actual)
+        if isinstance(expected, dict) and isinstance(actual, dict):
+            return target(actual)
+        raise TypeError(f"{type(actual).__name__} is not coerced to {target.__name__}")
+
     def _compare_values(
         self,
         actual: Any,
@@ -123,8 +159,8 @@ class BaseValidator(ABC):
             elif mode == ValidationMode.COERCE:
                 # Try to coerce
                 try:
-                    actual = type(expected)(actual)
-                except (ValueError, TypeError):
+                    actual = self._coerce(actual, expected)
+                except (ValueError, TypeError, OverflowError):
                     errors.append(ValidationError(
                         path=path,
                         message=f"Cannot coerce {type(actual).__name__} to {type(expected).__name__}",
