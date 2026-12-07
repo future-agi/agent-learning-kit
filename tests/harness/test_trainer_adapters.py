@@ -1438,3 +1438,109 @@ def test_clean_speech_text_strips_additional_reasoning_and_tool_markup(
     from fi.alk.trainer_adapters._core import clean_speech_text
 
     assert clean_speech_text(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (500, "<html><body>500 Internal Server Error</body></html>"),
+        (500, {"detail": "server error"}),
+        (500, {"error": "", "message": "empty code"}),
+        (500, {"error": "server_error", "message": "transient"}),
+    ],
+)
+def test_uncoded_and_server_error_500_drop_and_trip_breaker(
+    status: int, body: Any
+) -> None:
+    """R8-B1: uncoded/HTML/server_error 500 drops as transport_error and counts toward the SessionGate breaker."""
+    from fi.alk.trainer import Episode
+
+    gate = SessionGate(1, max_consecutive_drops=3)
+    for _ in range(2):
+        with pytest.raises(TrainerError) as exc_info:
+            Episode._raise_for(status, body)
+        assert classify(exc_info.value, gate=gate) == Dropped("transport_error")
+
+    with pytest.raises(TrainerError) as exc_info:
+        Episode._raise_for(status, body)
+    with pytest.raises(TrainerError) as tripped:
+        classify(exc_info.value, gate=gate)
+    assert tripped.value.code == CONSECUTIVE_DROPS_CODE
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (500, {"error": "internal_bug", "message": "bug", "retryable": False}),
+        (501, "not implemented"),
+        (501, {"error": "server_error", "message": "not implemented"}),
+    ],
+)
+def test_coded_500_and_501_remain_fatal(status: int, body: Any) -> None:
+    """R8-B1: coded non-retryable 500 and 501 raise TrainerError fatally rather than dropping."""
+    from fi.alk.trainer import Episode, drop_reason
+
+    gate = SessionGate(1, max_consecutive_drops=3)
+    with pytest.raises(TrainerError) as exc_info:
+        Episode._raise_for(status, body)
+    assert drop_reason(exc_info.value) is None
+    with pytest.raises(TrainerError) as raised:
+        classify(exc_info.value, gate=gate)
+    assert raised.value is exc_info.value
+
+
+def test_verl_and_tinker_raise_harness_too_old_when_speech_tool_missing(
+    verl, tinker
+) -> None:
+    """R8-S1: missing speech_tool key in task_tools listing raises TrainerError instead of silent non-conversational."""
+    svc = Service(reward=0.5)
+    orig_req = svc.request
+
+    def without_speech_key(method, url, **kwargs):
+        status, body = orig_req(method, url, **kwargs)
+        if "/task_tools" in url and isinstance(body, dict):
+            body.pop("speech_tool", None)
+        return status, body
+
+    svc.request = without_speech_key  # type: ignore[method-assign]
+    asvc = AsyncService(svc)
+
+    # 1. veRL
+    prev_sdk_options = verl.FutureAgiAgentLoop.sdk_options
+    verl.FutureAgiAgentLoop.sdk_options = {
+        "transport": asvc,
+        "keepalive_seconds": None,
+        **KEYS,
+    }
+    try:
+        loop = verl.FutureAgiAgentLoop(
+            config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator="fi_grpo")),
+            rollout_config=SimpleNamespace(
+                response_length=64, multi_turn=SimpleNamespace(format="hermes")
+            ),
+            tokenizer=SimpleNamespace(eos_token_id=0),
+            server_manager=SimpleNamespace(),
+            turn_separator=[],
+            apply_chat_template=lambda *a, **kw: None,
+        )
+        with pytest.raises(
+            TrainerError, match="harness too old, update the environment template"
+        ):
+            asyncio.run(
+                loop.run({}, extra_info={"fi_environment": ENV, "fi_task": "h1"})
+            )
+    finally:
+        verl.FutureAgiAgentLoop.sdk_options = prev_sdk_options
+
+    # 2. Tinker
+    env = tinker.FutureAgiMessageEnv(
+        ENV,
+        _Renderer(),
+        {"task": "h1"},
+        gate=SessionGate(4),
+        sdk_options={"transport": asvc, "keepalive_seconds": None, **KEYS},
+    )
+    with pytest.raises(
+        TrainerError, match="harness too old, update the environment template"
+    ):
+        asyncio.run(env.initial_observation())

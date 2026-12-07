@@ -80,6 +80,21 @@ def classify(error: BaseException, *, gate: "SessionGate | None" = None) -> Drop
     return Dropped(reason)
 
 
+def speech_tool_from_listing(listing: Mapping[str, Any]) -> str | None:
+    """Return the speech tool name from ``task_tools``, or raise when the harness is too old."""
+    if "speech_tool" not in listing:
+        raise TrainerError(
+            "harness too old, update the environment template: task_tools listing is missing 'speech_tool'"
+        )
+    entry = listing["speech_tool"]
+    if entry is None:
+        return None
+    if isinstance(entry, Mapping):
+        name = entry.get("name")
+        return str(name) if name else None
+    return None
+
+
 def label(
     result: EpisodeResult | None, reward_fn: RewardFn | None = None
 ) -> float | None:

@@ -53,6 +53,7 @@ from ._core import (
     clean_speech_text,
     group_advantages,
     label,
+    speech_tool_from_listing,
 )
 from .tito import TokenTrace
 
@@ -156,7 +157,7 @@ class FutureAgiAgentLoop(AgentLoopBase):
             ):
                 listing = await episode._listing(format="openai")
                 tools = list(listing.get("tools") or [])
-                speech_tool = (listing.get("speech_tool") or {}).get("name")
+                speech_tool = speech_tool_from_listing(listing)
                 messages: list[dict[str, Any]] = []
                 if speech_tool:
                     messages.append(

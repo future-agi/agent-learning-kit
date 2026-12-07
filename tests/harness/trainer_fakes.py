@@ -91,6 +91,7 @@ class Service:
                     {"name": TERMINAL, "description": "End.", "input_schema": {}},
                 ],
                 "terminal_tool": {"name": TERMINAL},
+                "speech_tool": None,
             }
         if url.endswith("/tasks"):
             return 200, {"tasks": ["h1", "h2"]}
