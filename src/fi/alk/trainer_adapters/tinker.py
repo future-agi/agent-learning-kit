@@ -8,7 +8,7 @@ The cookbook centres each group's total rewards on their plain mean (``data_proc
 which leaves every other advantage unchanged, and its tokens are masked (``PARSE_ERROR_MASKED_METRIC_KEY``), so it
 trains on nothing.
 
-``max_concurrent_sessions`` (default 16) caps the live sessions this process holds. The organisation's 20 live sessions
+``max_concurrent_sessions`` (default 12) caps the live sessions this process holds. The organisation's 20 live sessions
 are counted across all processes and shared with test evaluations, which use up to 8 by default, so training gets 12
 while evaluations use their default 8. The builder's ``cleanup`` closes every episode of the group, including one the cookbook ended itself.
 """

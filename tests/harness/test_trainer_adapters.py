@@ -513,7 +513,7 @@ def test_two_adapter_instances_share_one_process_cap() -> None:
 
     first = environment_factory(ENV, tools=[], transport=Service(), **KEYS)
     second = environment_factory("other@base", tools=[], transport=Service(), **KEYS)
-    assert first.gate is second.gate and first.gate.limit == 16
+    assert first.gate is second.gate and first.gate.limit == 12
     with pytest.warns(UserWarning):
         third = environment_factory(
             ENV, tools=[], max_concurrent_sessions=5, transport=Service(), **KEYS
@@ -704,3 +704,18 @@ def test_verl_splits_the_org_cap_across_agent_loop_workers(
         max_concurrent_sessions=override,
     )
     assert loop.gate.limit == expected
+
+
+def test_trl_and_tinker_default_to_trainings_12_of_the_orgs_20(tinker) -> None:
+    """Test evaluations use up to 8 of the organisation's 20 by default, so a trainer plans for the other 12."""
+    from fi.alk.trainer_adapters.trl import environment_factory
+
+    assert (
+        environment_factory(ENV, tools=[], transport=Service(), **KEYS).gate.limit == 12
+    )
+    SessionGate._reset_for_tests()
+    builder = tinker.FutureAgiEnvGroupBuilder(
+        ENV, _Renderer(), {"task": "h1"}, group_size=1
+    )
+    envs = asyncio.run(builder.make_envs())
+    assert envs[0].message_env.gate.limit == 12

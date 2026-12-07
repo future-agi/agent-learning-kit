@@ -18,13 +18,13 @@ from ..trainer import (
     drop_reason,
 )
 
-# Sessions one process holds at once, unless the trainer says otherwise.
-DEFAULT_MAX_CONCURRENT_SESSIONS = 16
 # Live sessions an organisation holds across all its processes (HTTP 429 rl_session_limit past it).
 ORG_SESSION_LIMIT = 20
 # Test evaluations share those 20 and use up to 8 of them by default, so training plans for the other 12.
 EVALUATION_SESSION_DEFAULT = 8
 TRAINING_SESSION_SHARE = ORG_SESSION_LIMIT - EVALUATION_SESSION_DEFAULT
+# Sessions one process holds at once, unless the trainer says otherwise: all of training's share.
+DEFAULT_MAX_CONCURRENT_SESSIONS = TRAINING_SESSION_SHARE
 # The code a cancelled session answers with: the run was stopped on our side, so carrying on is pointless.
 CANCELLED_CODE = "session_cancelled"
 # A process asked for more sessions at once than its cap, from a caller that cannot wait (see ``SessionGate.claim``).
