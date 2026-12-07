@@ -2889,7 +2889,7 @@ def world_tools(
                     parts = parts[:-1]
                 slug = "-".join((parts or ["app"])[:2])[:50].strip("-") or "app"
                 site_host = f"{slug}.test"
-                if bare_host and bare_host not in {"localhost", "127.0.0.1", "::1"}:
+                if bare_host and "*" not in bare_host and bare_host not in {"localhost", "127.0.0.1", "::1"}:
                     aliased_from = bare_host
                     job_file = destination / "job.json"
                     if job_file.is_file():

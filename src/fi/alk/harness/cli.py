@@ -1099,7 +1099,7 @@ def _auto_enable_local_certified_surfaces(destination: Path, job: Any) -> None:
         if not raw_host:
             continue
         bare_host = raw_host.split("://")[-1].split("/", 1)[0].split(":", 1)[0].lower()
-        if not bare_host or bare_host in {"localhost", "127.0.0.1", "::1"}:
+        if not bare_host or "*" in bare_host or bare_host in {"localhost", "127.0.0.1", "::1"}:
             continue
         try:
             validate_site_host(bare_host)
