@@ -1,14 +1,16 @@
 """Local eval metrics must not give full marks to output they should penalise.
 
 These tests drive the metric classes directly through ``evaluate`` with no
-network. Each penalised case asserts the exact expected score (above 0.0), so
-an input that fails validation (scored 0.0) cannot pass by accident.
+network. Each penalised case asserts the exact expected score, and a case
+that expects 0.0 also checks the reason, so an input that fails validation
+(scored 0.0) cannot pass by accident.
 """
 
 from __future__ import annotations
 
 import pytest
 
+from fi.evals.metrics.agents import ToolSelectionAccuracy, TrajectoryScore
 from fi.evals.metrics.function_calling import FunctionCallAccuracy
 
 
@@ -100,3 +102,78 @@ def test_function_call_accuracy_no_expected_args_unchanged():
         expected_response=expected,
         ignore_extra_params=True,
     ) == pytest.approx(1.0)
+
+
+# --- tool_selection_accuracy ------------------------------------------------
+
+_NO_TOOL_TRAJECTORY = [
+    {
+        "step_number": 1,
+        "action": "reply",
+        "observation": "Sure, done!",
+        "is_final": True,
+    }
+]
+_WRONG_TOOL_TRAJECTORY = [
+    {
+        "step_number": 1,
+        "action": "lookup",
+        "tool_calls": [
+            {"name": "lookup_order", "arguments": {"id": 42}, "success": True}
+        ],
+        "observation": "Order 42 found",
+        "is_final": True,
+    }
+]
+
+
+def _task(required_tools=None):
+    return {"description": "Refund order 42", "required_tools": required_tools}
+
+
+def test_tool_selection_accuracy_no_calls_with_required_tools_scores_zero():
+    metric = ToolSelectionAccuracy()
+    result = metric.evaluate(
+        [{"task": _task(["refund_order"]), "trajectory": _NO_TOOL_TRAJECTORY}]
+    ).eval_results[0]
+    assert "validation failed" not in (result.reason or "")
+    assert result.output == pytest.approx(0.0)
+    assert result.output < 0.5
+    assert "refund_order" in result.reason
+
+
+def test_tool_selection_accuracy_no_calls_not_above_wrong_tool_attempt():
+    no_calls = _score(
+        ToolSelectionAccuracy(),
+        task=_task(["refund_order"]),
+        trajectory=_NO_TOOL_TRAJECTORY,
+    )
+    wrong_tool = _score(
+        ToolSelectionAccuracy(),
+        task=_task(["refund_order"]),
+        trajectory=_WRONG_TOOL_TRAJECTORY,
+    )
+    # required 0/1 * 0.4/0.7 + success 1.0 * 0.3/0.7
+    assert wrong_tool == pytest.approx(0.4286, abs=1e-4)
+    assert no_calls <= wrong_tool
+
+
+def test_tool_selection_accuracy_no_calls_without_required_tools_scores_full():
+    for required in (None, []):
+        score = _score(
+            ToolSelectionAccuracy(),
+            task=_task(required),
+            trajectory=_NO_TOOL_TRAJECTORY,
+        )
+        assert score == pytest.approx(1.0)
+
+
+def test_trajectory_score_no_calls_loses_tool_component_when_tools_required():
+    with_required = _score(
+        TrajectoryScore(), task=_task(["refund_order"]), trajectory=_NO_TOOL_TRAJECTORY
+    )
+    without_required = _score(
+        TrajectoryScore(), task=_task(None), trajectory=_NO_TOOL_TRAJECTORY
+    )
+    # only the tool-selection component (weight 0.3) changes: 1.0 -> 0.0
+    assert without_required - with_required == pytest.approx(0.3, abs=1e-3)
