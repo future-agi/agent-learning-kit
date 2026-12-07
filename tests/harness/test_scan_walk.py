@@ -197,6 +197,23 @@ def test_the_token_pass_writes_no_warnings(
     assert "Warning" not in capfd.readouterr().err
 
 
+@pytest.mark.parametrize("entry", ["app/agent.py", "examples/demo/agent.py"])
+def test_a_fixture_runner_is_not_another_agent(tmp_path: Path, entry: str) -> None:
+    _write(
+        tmp_path,
+        {
+            entry: "from google.adk.agents import Agent\nroot_agent = Agent(name='demo')\n",
+            "tests/test_runner.py": (
+                "from google.adk.runners import InMemoryRunner as Runner\n"
+                "def test_run(agent):\n"
+                "    runner = Runner(agent=agent)\n"
+            ),
+        },
+    )
+
+    assert _entries(_walk(tmp_path)) == [entry]
+
+
 def test_a_relative_import_joins_the_sub_agent(tmp_path: Path) -> None:
     _write(
         tmp_path,

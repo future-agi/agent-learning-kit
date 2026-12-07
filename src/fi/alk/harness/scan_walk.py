@@ -36,6 +36,7 @@ from .framework_detection import (
     _has_long_line,
     _is_side_file,
     _is_side_part,
+    _is_test_file,
     _OverBudget,
     _own_modules,
     _read_file,
@@ -269,6 +270,7 @@ class _Facts:
     """What one Python file showed: small tuples, never its tokens."""
 
     builds: tuple[tuple[str, int], ...]
+    runner_only: bool
     # A chat model on its own, which the framework check already counts as its framework.
     models: tuple[tuple[str, int], ...]
     found_any: bool
@@ -729,6 +731,7 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
     )
     return _Facts(
         builds=tuple(builds),
+        runner_only=bool(builds) and not scan.has_non_runner_build,
         models=tuple(models),
         found_any=bool(scan.found),
         openai_agents=openai_agents,
@@ -902,6 +905,10 @@ class _Projects:
 
 
 def _sign(path: str, facts: _Facts, graph_files: dict[str, str]) -> Sign | None:
+    if facts.runner_only:
+        *folders, name = path.split("/")
+        if _is_test_file(name) or "test" in folders or "tests" in folders:
+            return "graph" if path in graph_files else None
     if facts.builds:
         return "framework"
     if path in graph_files:
