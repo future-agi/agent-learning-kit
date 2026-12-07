@@ -267,7 +267,6 @@ DOM_MUTATION_JS_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_DOM_MUTATION_RE = DOM_MUTATION_JS_RE
 
 _IPT_SYNONYMS: dict[str, list[str]] = {
     "submit": ["Confirm", "Send", "Submit Form"],
@@ -557,7 +556,7 @@ def _compact_cdp_params(method: str, params: Mapping[str, Any]) -> dict[str, Any
             "length": len(expr),
             "sha256_prefix": hashlib.sha256(expr.encode("utf-8")).hexdigest()[:12],
         }
-        matches = sorted({m.group(0).strip()[:40] for m in _DOM_MUTATION_RE.finditer(expr)})
+        matches = sorted({m.group(0).strip()[:40] for m in DOM_MUTATION_JS_RE.finditer(expr)})
         if matches:
             summary["dom_write_suspect"] = True
             summary["dom_write_patterns"] = matches[:5]
