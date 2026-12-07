@@ -18,7 +18,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-import torch
 from trainer_fakes import KEYS, TERMINAL, AsyncService, Service
 
 from fi.alk.trainer import EpisodeResult
@@ -170,6 +169,7 @@ def test_tinker_neutral_reward_leaves_the_graded_advantages_unchanged() -> None:
 
 
 def test_verl_estimator_math_leaves_the_dead_sample_out_of_mean_and_std() -> None:
+    torch = pytest.importorskip("torch")
     scores, groups = [1.0, 0.0, 0.0, 1.0, 1.0], ["a", "a", "a", "a", "b"]
     live = [True, False, True, True, True]
     got = group_advantages(scores, live, groups)
@@ -184,11 +184,29 @@ def test_verl_estimator_math_leaves_the_dead_sample_out_of_mean_and_std() -> Non
 
 
 def test_trl_none_reward_is_out_of_the_group_mean_and_std() -> None:
-    """H2. Mirrors TRL 1.19 ``grpo_trainer.py`` (None->NaN at 1745, unscorable_mask and nanmean/nanstd at 2926-2944,
-    nan_to_num at 2981) with one reward column, the adapter's ``get_reward``."""
+    """H2. Drives ``FutureAgiEnvironment.get_reward()`` across graded and ungraded/lost episodes, then mirrors
+    TRL 1.19 ``grpo_trainer.py`` (None->NaN, unscorable_mask, nanmean/nanstd, nan_to_num)."""
+    torch = pytest.importorskip("torch")
 
-    def advantages(values: list[float | None]) -> list[float]:
-        per_func = torch.tensor([[float("nan") if v is None else v] for v in values])
+    def run_trl_reward(service: Service) -> float | None:
+        env = _trl_env(service)
+        env.reset(task="h1")
+        env._call("refund", {"order_id": "ORD-1"})
+        return env.get_reward()
+
+    lost = Service()
+    lost.refuse_call = (410, {"error": "session_expired"})
+    values = [
+        run_trl_reward(Service(reward=1.0)),
+        run_trl_reward(Service(reward=None, graded=False)),
+        run_trl_reward(lost),
+        run_trl_reward(Service(reward=0.0)),
+        run_trl_reward(Service(reward=1.0)),
+    ]
+    assert values == [1.0, None, None, 0.0, 1.0]
+
+    def advantages(vals: list[float | None]) -> list[float]:
+        per_func = torch.tensor([[float("nan") if v is None else v] for v in vals])
         unscorable = torch.isnan(per_func).all(dim=1)
         rewards = per_func.nansum(dim=1)
         rewards[unscorable] = torch.nan
@@ -197,10 +215,10 @@ def test_trl_none_reward_is_out_of_the_group_mean_and_std() -> None:
         std = live.std()
         return torch.nan_to_num((rewards - mean) / (std + 1e-4), nan=0.0).tolist()
 
-    with_none = advantages([1.0, None, 0.0, 1.0])
+    with_none = advantages(values)
     without = advantages([1.0, 0.0, 1.0])
-    assert with_none[1] == 0.0
-    assert [with_none[0], with_none[2], with_none[3]] == pytest.approx(without)
+    assert with_none[1] == 0.0 and with_none[2] == 0.0
+    assert [with_none[0], with_none[3], with_none[4]] == pytest.approx(without)
     as_zero = advantages([1.0, 0.0, 0.0, 1.0])
     assert as_zero[0] != pytest.approx(without[0]), (
         "a 0.0 in place of None would have moved the others"
@@ -471,6 +489,7 @@ def _verl_loop(verl, service: Service):
         **KEYS,
     }
     loop = verl.FutureAgiAgentLoop(
+        config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator="fi_grpo")),
         rollout_config=SimpleNamespace(
             response_length=64, multi_turn=SimpleNamespace(format="hermes")
         ),
@@ -508,6 +527,7 @@ def test_verl_ungraded_and_lost_samples_are_fully_masked(verl) -> None:
 
 
 def test_verl_fi_grpo_estimator_on_tensors(verl) -> None:
+    torch = pytest.importorskip("torch")
     rewards = torch.tensor([[0.0, 1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 1.0]])
     mask = torch.tensor([[1, 1], [0, 0], [1, 1], [1, 1]])
     adv, _ = verl.compute_fi_grpo_advantage(rewards, mask, index=["a"] * 4)
@@ -710,6 +730,7 @@ def test_verl_splits_the_org_cap_across_agent_loop_workers(
 ) -> None:
     agent = SimpleNamespace(num_workers=num_workers)
     loop = verl.FutureAgiAgentLoop(
+        config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator="fi_grpo")),
         rollout_config=SimpleNamespace(
             response_length=64, multi_turn=SimpleNamespace(format="hermes"), agent=agent
         ),
@@ -732,3 +753,257 @@ def test_trl_and_tinker_default_to_trainings_12_of_the_orgs_20(tinker) -> None:
     )
     envs = asyncio.run(builder.make_envs())
     assert envs[0].message_env.gate.limit == 12
+
+
+def test_act_and_trl_call_do_not_collide_with_tool_or_spoof_action_id() -> None:
+    """P1.1: model args containing 'tool' or '_action_id' neither raise TypeError nor spoof task_id."""
+    from fi.alk.trainer_adapters._core import act
+
+    svc = Service()
+    env = _trl_env(svc)
+    env.reset(task="h1")
+    obs = env._call(
+        "refund", {"tool": "shadow", "_action_id": "spoofed", "order_id": "ORD-1"}
+    )
+    assert "refunded" in obs
+    env.get_reward()
+    call_body = next(body for url, body in svc.calls if url.endswith("/call"))
+    assert call_body["input"] == {
+        "tool": "shadow",
+        "_action_id": "spoofed",
+        "order_id": "ORD-1",
+    }
+    assert call_body["task_id"] != "spoofed"
+
+    async def run_act() -> None:
+        from fi.alk import trainer_async as rl
+
+        asvc = AsyncService()
+        async with rl.async_episode(
+            ENV, index=0, transport=asvc, keepalive_seconds=None, **KEYS
+        ) as ep:
+            text, ended = await act(
+                ep,
+                "refund",
+                '{"tool": "shadow", "_action_id": "spoofed", "order_id": "ORD-1"}',
+            )
+            assert "refunded" in text and ended is False
+        body = next(b for url, b in asvc.inner.calls if url.endswith("/call"))
+        assert body["input"] == {
+            "tool": "shadow",
+            "_action_id": "spoofed",
+            "order_id": "ORD-1",
+        }
+        assert body["task_id"] != "spoofed"
+
+    asyncio.run(run_act())
+
+
+def test_adapters_drop_on_502_503_504_and_transport_errors(verl, tinker) -> None:
+    """P1.2: 502/503/504 on /create and ReadTimeout on /prompt drop the episode rather than crashing."""
+    import httpx
+    import requests
+
+    # TRL: 502 on /create drops instead of raising
+    bad_gw = Service()
+    env = _trl_env(bad_gw)
+    bad_gw.refuse["/create"] = (502, {"detail": "bad gateway"})
+    assert env.reset(task="h1") is None
+    assert env.dropped is not None and env.dropped.reason == "transport_error"
+    assert env.get_reward() is None
+
+    # TRL: ReadTimeout on /prompt (even after retry) drops instead of raising
+    timeout_svc = Service()
+    env2 = _trl_env(timeout_svc)
+    orig_req = timeout_svc.request
+
+    def always_timeout(method, url, **kwargs):
+        if url.endswith("/prompt"):
+            raise requests.ReadTimeout("read timed out")
+        return orig_req(method, url, **kwargs)
+
+    timeout_svc.request = always_timeout  # type: ignore[method-assign]
+    assert env2.reset(task="h1") is None
+    assert env2.dropped is not None and env2.dropped.reason == "transport_error"
+    assert env2.get_reward() is None
+
+    # veRL: httpx.ReadTimeout on /prompt drops cleanly
+    verl_timeout = Service()
+    orig_vreq = verl_timeout.request
+
+    def verl_always_timeout(method, url, **kwargs):
+        if url.endswith("/prompt"):
+            raise httpx.ReadTimeout("async read timed out")
+        return orig_vreq(method, url, **kwargs)
+
+    verl_timeout.request = verl_always_timeout  # type: ignore[method-assign]
+    out = _verl_loop(verl, verl_timeout)
+    assert out.extra_fields == {"fi_graded": False} and set(out.response_mask) == {0}
+
+
+def test_verl_worker_registration_config_and_fail_fast_non_fi_grpo(verl) -> None:
+    """P1.3: bundled agent_loop_config.yaml + register_verl() hook + fail-fast when adv_estimator != fi_grpo."""
+    from pathlib import Path
+
+    import yaml
+
+    cfg_path = Path(verl.AGENT_LOOP_CONFIG_PATH)
+    assert cfg_path.is_file()
+    entries = yaml.safe_load(cfg_path.read_text())
+    assert entries == [
+        {
+            "name": "futureagi",
+            "_target_": "fi.alk.trainer_adapters.verl.FutureAgiAgentLoop",
+        }
+    ]
+    verl.register_verl()
+    assert set(verl.registered) == {"futureagi", "fi_grpo"}
+
+    for bad_cfg in (
+        None,
+        SimpleNamespace(algorithm=SimpleNamespace(adv_estimator="grpo")),
+    ):
+        with pytest.raises(ValueError, match="fi_grpo"):
+            verl.FutureAgiAgentLoop(
+                config=bad_cfg,
+                rollout_config=SimpleNamespace(
+                    response_length=64, multi_turn=SimpleNamespace(format="hermes")
+                ),
+                tokenizer=SimpleNamespace(eos_token_id=0),
+            )
+
+
+def test_trl_and_tinker_close_session_even_when_classify_raises(tinker) -> None:
+    """P2.1: fatal errors in classify() still close the episode and release SessionGate."""
+    SessionGate._reset_for_tests()
+    refused = Service()
+    env = _trl_env(refused, max_concurrent_sessions=1)
+    refused.refuse["/create"] = (401, {"error": "unauthorized"})
+    with pytest.raises(Exception) as err:
+        env.reset(task="h1")
+    assert getattr(err.value, "status", None) == 401
+    with env.gate.claim("slot leaked"):
+        pass
+
+    async def run_tinker() -> None:
+        SessionGate._reset_for_tests()
+        asvc = AsyncService()
+        asvc.inner.refuse_call = (410, {"error": "session_cancelled"})
+        builder = tinker.FutureAgiEnvGroupBuilder(
+            ENV,
+            _Renderer(),
+            {"task": "h1"},
+            group_size=1,
+            max_concurrent_sessions=1,
+            sdk_options={"transport": asvc, "keepalive_seconds": None, **KEYS},
+        )
+        [tinker_env] = await builder.make_envs()
+        msg_env = tinker_env.message_env
+        await msg_env.initial_observation()
+        with pytest.raises(RunStopped):
+            await msg_env.step(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [_tool_call("refund", {"order_id": "1"})],
+                }
+            )
+        async with msg_env.gate.slot():
+            pass
+        assert asvc.inner.paths()[-1] == "delete_session"
+
+    asyncio.run(run_tinker())
+
+
+def test_verl_response_logprobs_is_none_when_server_returns_none(verl) -> None:
+    """P2.3: response_logprobs is None (never padded 0.0s) when server omits log_probs."""
+    trace = TokenTrace()
+    trace.add_prompt([1, 2])
+    trace.add_model([10, 11], None)
+    trace.add_environment([20])
+    assert trace.response_logprobs is None
+
+    turns = iter([SimpleNamespace(token_ids=[13], log_probs=None)])
+
+    async def generate(**_):
+        return next(turns)
+
+    async def apply_chat_template(messages, tools=None, remove_system_prompt=False):
+        return [7, 7] if remove_system_prompt else [1, 2, 3]
+
+    verl.FutureAgiAgentLoop.sdk_options = {
+        "transport": AsyncService(Service(reward=1.0)),
+        "keepalive_seconds": None,
+        **KEYS,
+    }
+    loop = verl.FutureAgiAgentLoop(
+        config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator="fi_grpo")),
+        rollout_config=SimpleNamespace(
+            response_length=64, multi_turn=SimpleNamespace(format="hermes")
+        ),
+        tokenizer=SimpleNamespace(eos_token_id=0),
+        server_manager=SimpleNamespace(generate=generate),
+        turn_separator=[],
+        apply_chat_template=apply_chat_template,
+    )
+    out = asyncio.run(loop.run({}, extra_info={"fi_environment": ENV, "fi_task": "h1"}))
+    assert out.response_logprobs is None
+
+
+def test_verl_conversational_speech_tool_prompt_and_reward_fn(verl) -> None:
+    """P2.6: veRL prepends speech-tool system prompt, forwards plain text to speech_tool, and runs reward_fn."""
+    svc = Service(reward=0.5)
+    orig_req = svc.request
+
+    def with_speech(method, url, **kwargs):
+        status, body = orig_req(method, url, **kwargs)
+        if "/task_tools" in url and isinstance(body, dict):
+            body["speech_tool"] = {"name": "say"}
+        return status, body
+
+    svc.request = with_speech  # type: ignore[method-assign]
+    asvc = AsyncService(svc)
+    seen_messages: list[list[dict[str, Any]]] = []
+    turns = iter(
+        [
+            SimpleNamespace(token_ids=[99], log_probs=[-0.1]),
+            SimpleNamespace(token_ids=[13], log_probs=[-0.2]),
+        ]
+    )
+
+    async def generate(**_):
+        return next(turns)
+
+    async def apply_chat_template(messages, tools=None, remove_system_prompt=False):
+        if not remove_system_prompt:
+            seen_messages.append(list(messages))
+        return [7, 7] if remove_system_prompt else [1, 2, 3]
+
+    verl.FutureAgiAgentLoop.sdk_options = {
+        "transport": asvc,
+        "keepalive_seconds": None,
+        **KEYS,
+    }
+    loop = verl.FutureAgiAgentLoop(
+        config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator="fi_grpo")),
+        rollout_config=SimpleNamespace(
+            response_length=64, multi_turn=SimpleNamespace(format="hermes")
+        ),
+        tokenizer=SimpleNamespace(
+            eos_token_id=0, decode=lambda ids, **kw: "Hello!" if 99 in ids else ""
+        ),
+        server_manager=SimpleNamespace(generate=generate),
+        turn_separator=[],
+        apply_chat_template=apply_chat_template,
+        reward_fn=lambda res: float(res.reward or 0.0) * 2.0,
+    )
+    out = asyncio.run(loop.run({}, extra_info={"fi_environment": ENV, "fi_task": "h1"}))
+    assert seen_messages and seen_messages[0][0]["role"] == "system"
+    assert "say" in seen_messages[0][0]["content"]
+    assert any(
+        url.endswith("/call")
+        and body.get("name") == "say"
+        and body.get("input") == {"message": "Hello!"}
+        for url, body in svc.calls
+    )
+    assert out.reward_score == 1.0

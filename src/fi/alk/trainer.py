@@ -54,6 +54,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Mapping, Protocol
 from urllib.parse import quote
 
+import httpx
 import requests
 
 from .config import current_config, get_api_key, get_secret_key
@@ -123,15 +124,22 @@ _DROP_CODES = frozenset(
 _FATAL_CODES = frozenset({"session_cancelled", "test_split_refused"})
 
 
+# Transient gateway/proxy errors on plain requests are dropped just like mid-stream transport drops.
+_TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
+
+
 def drop_reason(error: BaseException) -> str | None:
     """Why a failed episode should be dropped as a sample, or ``None`` when the error must reach the trainer.
 
     Dropped: a session that expired or was closed (410), a lost sandbox, the org's session cap outlasting the wait, a
-    refused terminal tool, a result that could not be read, and an action whose outcome is unknown. Raised: a refused key or route (401, 403), the test split, a cancelled session,
+    refused terminal tool, a result that could not be read, an action whose outcome is unknown, and transient transport
+    or gateway errors (502/503/504). Raised: a refused key or route (401, 403), the test split, a cancelled session,
     and anything this client does not recognise.
     """
     if isinstance(error, ActionAmbiguous):
         return "action_ambiguous"
+    if isinstance(error, (httpx.TransportError, requests.RequestException)):
+        return "transport_error"
     if not isinstance(error, TrainerError):
         return None
     if error.code in _FATAL_CODES or error.status in (401, 403):
@@ -140,6 +148,8 @@ def drop_reason(error: BaseException) -> str | None:
         return error.code
     if error.status == 410:
         return error.code or "session_closed"
+    if error.status in _TRANSIENT_HTTP_STATUSES:
+        return "transport_error"
     return None
 
 
@@ -562,6 +572,7 @@ class _Keepalive:
             self._transport.request("POST", self._url, headers=self._headers)
         except Exception as exc:  # noqa: BLE001 - a lost ping is reported by the next real call
             logger.warning("keepalive ping failed: %s", exc)
+            self._tracked.touch()
             return False
         self.pings += 1
         self._tracked.touch()
@@ -614,17 +625,83 @@ class Episode:
             self._listing()
         return self._terminal_tool
 
-    def prompt(self) -> str:
-        """The task, and anything the simulated person has said so far."""
-        status, body = self._transport.request(
-            "GET", f"{self._base}/{self._environment}/prompt", headers=self._headers
-        )
-        self._raise_for(status, body)
+    @staticmethod
+    def _parse_prompt(body: Any) -> str:
         blocks = body if isinstance(body, list) else []
         return "\n".join(
             str(block.get("text") or "")
             for block in blocks
             if block.get("type") == "text"
+        )
+
+    @staticmethod
+    def _tools_query(format: str | None = None) -> str:  # noqa: A002
+        return f"?format={quote(format, safe='')}" if format else ""
+
+    @staticmethod
+    def _validate_call(finished: bool, ended: EpisodeResult | None) -> None:
+        if finished:
+            raise TrainerError("this episode is finished; open a new one")
+        if ended is not None:
+            raise TrainerError(
+                "the conversation has ended; call finish() to collect the reward"
+            )
+
+    @staticmethod
+    def _parse_stream_json(final: str | None, action_id: str) -> dict[str, Any]:
+        if final is None:
+            raise ActionAmbiguous(
+                f"the stream for action {action_id} ended without a result"
+            )
+        try:
+            return json.loads(final)
+        except ValueError as exc:
+            raise TrainerError(
+                f"the result could not be read: {exc}", code=RESULT_UNREADABLE_CODE
+            ) from exc
+
+    @staticmethod
+    def _finish_result(
+        payload: Mapping[str, Any] | None,
+        ended: EpisodeResult | None,
+        unreleased: str | None,
+    ) -> EpisodeResult:
+        if payload is None:
+            result = ended
+        elif not payload.get("ok"):
+            raise TrainerError(
+                f"the terminal tool was refused: {payload.get('error')}",
+                code=TERMINAL_REFUSED_CODE,
+            )
+        else:
+            result = Episode._episode_result(payload)
+        if unreleased is not None:
+            warnings.warn(
+                f"the episode was graded but not released: {unreleased}", stacklevel=2
+            )
+        return result  # type: ignore[return-value]
+
+    def _get_once(self, url: str) -> Any:
+        """Idempotent GET with one retry on a transient transport or 502/503/504 error."""
+        for attempt in range(2):
+            try:
+                status, body = self._transport.request(
+                    "GET", url, headers=self._headers
+                )
+            except (httpx.TransportError, requests.RequestException):
+                if attempt == 0:
+                    continue
+                raise
+            if status in _TRANSIENT_HTTP_STATUSES and attempt == 0:
+                continue
+            self._raise_for(status, body)
+            return body
+        raise AssertionError("unreachable")
+
+    def prompt(self) -> str:
+        """The task, and anything the simulated person has said so far."""
+        return self._parse_prompt(
+            self._get_once(f"{self._base}/{self._environment}/prompt")
         )
 
     def tools(self, format: str | None = None) -> list[dict[str, Any]]:  # noqa: A002
@@ -639,36 +716,34 @@ class Episode:
         return list(listing.get("tools") or [])
 
     def _listing(self, format: str | None = None) -> Mapping[str, Any]:  # noqa: A002
-        query = f"?format={quote(format)}" if format else ""
-        status, body = self._transport.request(
-            "GET",
-            f"{self._base}/{self._environment}/task_tools{query}",
-            headers=self._headers,
-        )
-        self._raise_for(status, body)
+        query = self._tools_query(format)
+        body = self._get_once(f"{self._base}/{self._environment}/task_tools{query}")
         listing = body if isinstance(body, Mapping) else {}
         self._terminal_tool = (listing.get("terminal_tool") or {}).get("name")
         return listing
 
     # --- acting ------------------------------------------------------------------------
 
-    def call(
-        self, tool: str, *, _action_id: str | None = None, **arguments: Any
-    ) -> ToolResult:
+    def call(self, tool: str, /, **arguments: Any) -> ToolResult:
         """Run one tool and return what it gave back.
 
         A failed action is a ``ToolResult`` with ``ok=False``, not an exception: a refusal is
         something a model should be able to see and respond to, the same way a person would.
         """
-        if self._finished:
-            raise TrainerError("this episode is finished; open a new one")
-        if self._ended is not None:
-            raise TrainerError(
-                "the conversation has ended; call finish() to collect the reward"
-            )
-        action_id = _action_id or uuid.uuid4().hex
-        self._last_action = (action_id, tool, arguments)
-        return self._settle(tool, self._run(tool, arguments, action_id))
+        return self._call(tool, arguments)
+
+    def _call(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        action_id: str | None = None,
+    ) -> ToolResult:
+        self._validate_call(self._finished, self._ended)
+        aid = action_id or uuid.uuid4().hex
+        args = dict(arguments)
+        self._last_action = (aid, tool, args)
+        return self._settle(tool, self._run(tool, args, aid))
 
     def _settle(self, tool: str, payload: Mapping[str, Any]) -> ToolResult:
         result = self._to_result(tool, payload)
@@ -727,16 +802,7 @@ class Episode:
             if reconnecting:
                 raise ActionAmbiguous(raised)
             return self._run(tool, arguments, action_id, reconnecting=True)
-        if final is None:
-            raise ActionAmbiguous(
-                f"the stream for action {action_id} ended without a result"
-            )
-        try:
-            return json.loads(final)
-        except ValueError as exc:
-            raise TrainerError(
-                f"the result could not be read: {exc}", code=RESULT_UNREADABLE_CODE
-            ) from exc
+        return self._parse_stream_json(final, action_id)
 
     @staticmethod
     def _to_result(tool: str, payload: Mapping[str, Any]) -> ToolResult:
@@ -791,20 +857,7 @@ class Episode:
             except (TrainerError, requests.RequestException) as exc:
                 # The grade is already in hand: failing to release the episode must not lose it.
                 unreleased = str(exc)
-        if payload is None:
-            result = self._ended
-        elif not payload.get("ok"):
-            raise TrainerError(
-                f"the terminal tool was refused: {payload.get('error')}",
-                code=TERMINAL_REFUSED_CODE,
-            )
-        else:
-            result = self._episode_result(payload)
-        if unreleased is not None:
-            warnings.warn(
-                f"the episode was graded but not released: {unreleased}", stacklevel=2
-            )
-        return result  # type: ignore[return-value]
+        return self._finish_result(payload, self._ended, unreleased)
 
     @staticmethod
     def _episode_result(payload: Mapping[str, Any]) -> EpisodeResult:
@@ -1031,10 +1084,16 @@ def _open_episode(
             headers=headers,
             transport=client,
         )
+        if keepalive_seconds is not None and keepalive_seconds <= 0:
+            raise ValueError("keepalive_seconds must be positive or None")
         # Only once the world is open: before that the "starting" wait covers the boot, and a ping has nothing to reach.
         if keepalive_seconds:
-            # Its own transport: a requests.Session is not thread-safe. An injected transport (tests) is used as given.
-            ping_transport = RequestsTransport(timeout=30.0) if own_pings else None
+            # Its own transport: a requests.Session is not thread-safe. Fake transports (tests) are used as given.
+            ping_transport = (
+                RequestsTransport(timeout=30.0)
+                if own_pings or isinstance(transport, RequestsTransport)
+                else None
+            )
             keepalive = _Keepalive(
                 url=f"{base}/ping",
                 headers=in_session,

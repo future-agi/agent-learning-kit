@@ -21,6 +21,8 @@ class TokenTrace:
     completion_ids: list[int] = field(default_factory=list)
     logprobs: list[float] = field(default_factory=list)
     mask: list[int] = field(default_factory=list)
+    _missing_logprobs: bool = field(default=False, init=False, repr=False)
+    _saw_model: bool = field(default=False, init=False, repr=False)
 
     def add_prompt(self, ids: Sequence[int]) -> None:
         """The opening prompt. Only before the first completion token."""
@@ -34,11 +36,21 @@ class TokenTrace:
         """Tokens the policy sampled, with their sampling log-probs. These are trained on."""
         if logprobs is not None and len(logprobs) != len(ids):
             raise ValueError(f"{len(ids)} tokens but {len(logprobs)} log-probs")
+        self._saw_model = True
         self.completion_ids.extend(int(i) for i in ids)
-        self.logprobs.extend(
-            float(x) for x in logprobs
-        ) if logprobs is not None else self.logprobs.extend(0.0 for _ in ids)
+        if logprobs is not None:
+            self.logprobs.extend(float(x) for x in logprobs)
+        else:
+            self._missing_logprobs = True
+            self.logprobs.extend(0.0 for _ in ids)
         self.mask.extend(1 for _ in ids)
+
+    @property
+    def response_logprobs(self) -> list[float] | None:
+        """The sampled log-probs, or ``None`` when any model turn had no log-probs (never fake 0.0s)."""
+        if not self._saw_model or self._missing_logprobs:
+            return None
+        return list(self.logprobs)
 
     def add_environment(self, ids: Sequence[int]) -> None:
         """Tokens the environment produced (tool output, the simulated person, turn markup). Never trained on."""

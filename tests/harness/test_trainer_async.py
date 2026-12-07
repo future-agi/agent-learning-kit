@@ -7,7 +7,9 @@ import asyncio
 import time
 import warnings
 
+import httpx
 import pytest
+import requests
 from trainer_fakes import KEYS, TERMINAL, AsyncService, Service
 
 from fi.alk import trainer as sync_sdk
@@ -287,6 +289,11 @@ def test_a_boot_that_never_finishes_is_not_reported_as_the_session_cap(
         (TrainerError("other", status=400), None),
         (TrainerError("refused", code="terminal_refused"), "terminal_refused"),
         (TrainerError("unreadable", code="result_unreadable"), "result_unreadable"),
+        (httpx.ReadTimeout("timed out"), "transport_error"),
+        (requests.ReadTimeout("timed out"), "transport_error"),
+        (TrainerError("bad gateway", status=502), "transport_error"),
+        (TrainerError("unavailable", status=503), "transport_error"),
+        (TrainerError("gateway timeout", status=504), "transport_error"),
         (ValueError("bug"), None),
     ],
 )
@@ -537,3 +544,151 @@ def test_the_sync_episode_closes_its_own_connection_pool_however_it_ends(
         with episode(ENV, index=0, keepalive_seconds=None, **KEYS):
             pass
     assert [p.closed for p in made] == [1, 1, 1]
+
+
+def test_call_allows_tool_kwarg_and_ignores_spoofed_action_id() -> None:
+    """P1.1: ``tool`` is positional-only and ``_action_id`` in model args is forwarded as input, not task_id."""
+    sync_service = Service()
+    with episode(
+        ENV, index=0, transport=sync_service, keepalive_seconds=None, **KEYS
+    ) as ep:
+        res = ep.call("my_tool", tool="nested_tool", _action_id="spoofed")
+        assert res.ok is True
+    call_body = next(body for url, body in sync_service.calls if url.endswith("/call"))
+    assert call_body["name"] == "my_tool"
+    assert call_body["input"] == {"tool": "nested_tool", "_action_id": "spoofed"}
+    assert call_body["task_id"] != "spoofed"
+
+    async def run_async() -> None:
+        async_service = AsyncService()
+        async with async_episode(
+            ENV, index=0, transport=async_service, keepalive_seconds=None, **KEYS
+        ) as ep:
+            res = await ep.call("my_tool", tool="nested_tool", _action_id="spoofed")
+            assert res.ok is True
+        body = next(b for url, b in async_service.inner.calls if url.endswith("/call"))
+        assert body["name"] == "my_tool"
+        assert body["input"] == {"tool": "nested_tool", "_action_id": "spoofed"}
+        assert body["task_id"] != "spoofed"
+
+    asyncio.run(run_async())
+
+
+def test_idempotent_gets_retry_once_and_url_encode_format() -> None:
+    """P1.2 & P2.2: /prompt and /task_tools retry once on transient errors/502-504, and format is quoted."""
+    service = Service()
+    prompt_attempts = 0
+    original = service.request
+
+    def flaky_prompt(method, url, **kwargs):
+        nonlocal prompt_attempts
+        if url.endswith("/prompt"):
+            prompt_attempts += 1
+            if prompt_attempts == 1:
+                raise requests.ReadTimeout("transient read timeout")
+        return original(method, url, **kwargs)
+
+    service.request = flaky_prompt  # type: ignore[method-assign]
+    with episode(ENV, index=0, transport=service, keepalive_seconds=None, **KEYS) as ep:
+        assert "Refund order ORD-1" in ep.prompt()
+    assert prompt_attempts == 2
+
+    async def run_async() -> None:
+        async_service = AsyncService()
+        tools_attempts = 0
+        orig = async_service.request
+
+        async def flaky_tools(method, url, **kwargs):
+            nonlocal tools_attempts
+            if "/task_tools" in url:
+                tools_attempts += 1
+                if tools_attempts == 1:
+                    return 502, {"detail": "bad gateway"}
+            return await orig(method, url, **kwargs)
+
+        async_service.request = flaky_tools  # type: ignore[method-assign]
+        async with async_episode(
+            ENV, index=0, transport=async_service, keepalive_seconds=None, **KEYS
+        ) as ep:
+            tools = await ep.tools("openai&extra=1")
+            assert tools
+        assert tools_attempts == 2
+        assert any(
+            "?format=openai%26extra%3D1" in url for url, _ in async_service.inner.calls
+        )
+
+    asyncio.run(run_async())
+
+
+def test_keepalive_uses_dedicated_transport_for_requests_and_validates_interval(
+    monkeypatch,
+) -> None:
+    """P2.4 & P3: injected RequestsTransport gets its own ping transport; non-positive keepalive fails."""
+    with pytest.raises(ValueError, match="keepalive_seconds"):
+        with episode(ENV, index=0, transport=Service(), keepalive_seconds=0, **KEYS):
+            pass
+
+    async def bad_async() -> None:
+        async with async_episode(
+            ENV, index=0, transport=AsyncService(), keepalive_seconds=-1, **KEYS
+        ):
+            pass
+
+    with pytest.raises(ValueError, match="keepalive_seconds"):
+        asyncio.run(bad_async())
+
+    # HttpxAsyncTransport.aclose() does not close a caller-injected client.
+    class FakeClient:
+        closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    from fi.alk import trainer_async as async_sdk
+
+    external = FakeClient()
+    transport = async_sdk.HttpxAsyncTransport(client=external)  # type: ignore[arg-type]
+    asyncio.run(transport.aclose())
+    assert external.closed is False
+
+    # Sync _Keepalive touches tracked on failed ping to back off.
+    class FailingTransport:
+        def request(self, *a, **k):
+            raise RuntimeError("ping down")
+
+    tracked = sync_sdk._Tracked(FailingTransport())  # type: ignore[arg-type]
+    tracked._last = sync_sdk._now() - 10.0
+    ka = sync_sdk._Keepalive(
+        url="https://example.invalid/ping",
+        headers={},
+        every=5.0,
+        tracked=tracked,
+        transport=FailingTransport(),  # type: ignore[arg-type]
+    )
+    assert ka.tick() is False
+    assert (tracked.quiet_for() or 0.0) < 1.0
+
+    # Injected RequestsTransport gets its own ping transport instead of sharing requests.Session across threads.
+    seen_transports: list[object] = []
+    orig_ka = sync_sdk._Keepalive
+
+    class CaptureKeepalive(orig_ka):  # type: ignore[misc]
+        def __init__(self, **kw):
+            seen_transports.append(kw["transport"])
+            super().__init__(**kw)
+
+        def start(self) -> None:
+            return None
+
+    monkeypatch.setattr(sync_sdk, "_Keepalive", CaptureKeepalive)
+    injected = sync_sdk.RequestsTransport()
+    try:
+        # Patch injected.request/stream to delegate to Service without touching network.
+        svc = Service()
+        injected.request = svc.request  # type: ignore[method-assign]
+        injected.stream = svc.stream  # type: ignore[method-assign]
+        with episode(ENV, index=0, transport=injected, keepalive_seconds=5.0, **KEYS):
+            pass
+    finally:
+        injected.close()
+    assert len(seen_transports) == 1 and seen_transports[0] is not injected

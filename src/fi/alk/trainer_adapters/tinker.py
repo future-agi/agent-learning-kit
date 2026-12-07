@@ -80,11 +80,14 @@ class FutureAgiMessageEnv(MessageEnv):
         self.label: float | None = None
         self._stack: AsyncExitStack | None = None
         self._episode: Any = None
+        self._speech_tool: str | None = None
         self._turns = 0
 
     async def _lost(self, error: BaseException) -> None:
-        self.dropped = classify(error)  # re-raises what must stop the run
-        await self._close()
+        try:
+            self.dropped = classify(error)  # re-raises what must stop the run
+        finally:
+            await self._close()
 
     async def _close(self) -> None:
         stack, self._stack, self._episode = self._stack, None, None
@@ -111,6 +114,8 @@ class FutureAgiMessageEnv(MessageEnv):
             )
             self._stack = stack
             prompt = await self._episode.prompt()
+            listing = await self._episode._listing()
+            self._speech_tool = (listing.get("speech_tool") or {}).get("name")
             specs = [
                 {
                     "name": t["name"],
@@ -118,12 +123,21 @@ class FutureAgiMessageEnv(MessageEnv):
                     "parameters": t.get("input_schema")
                     or {"type": "object", "properties": {}},
                 }
-                for t in await self._episode.tools()
+                for t in list(listing.get("tools") or [])
             ]
-            self.history = [
-                *self.renderer.create_conversation_prefix_with_tools(specs),
-                {"role": "user", "content": prompt},
-            ]
+            prefix = list(self.renderer.create_conversation_prefix_with_tools(specs))
+            if self._speech_tool:
+                prefix.insert(
+                    0,
+                    {
+                        "role": "system",
+                        "content": (
+                            f"This is a conversational environment. Always call the `{self._speech_tool}` "
+                            "tool to speak to the user instead of replying in plain text."
+                        ),
+                    },
+                )
+            self.history = [*prefix, {"role": "user", "content": prompt}]
         except Exception as error:
             if self._stack is None:
                 await stack.aclose()
@@ -152,8 +166,32 @@ class FutureAgiMessageEnv(MessageEnv):
         self.history.append(message)
         self._turns += 1
         calls = list(message.get("tool_calls") or [])
-        if self._episode is None or not calls:
+        if self._episode is None:
             return await self._end()
+        if not calls:
+            content = str(message.get("content") or "").strip()
+            if not self._speech_tool or not content:
+                return await self._end()
+            try:
+                text, ended = await act(
+                    self._episode, self._speech_tool, {"message": content}
+                )
+            except Exception as error:
+                await self._lost(error)
+                return await self._end()
+            self.history.append(
+                {
+                    "role": "tool",
+                    "content": text,
+                    "tool_call_id": "",
+                    "name": self._speech_tool,
+                }
+            )
+            if ended or self._turns >= self.max_turns:
+                return await self._end()
+            return MessageStepResult(
+                reward=0.0, episode_done=False, next_messages=self.history
+            )
         ended = False
         for call in calls:
             try:
