@@ -506,7 +506,10 @@ async def _check_reset_idempotency(
             scenario, world=world, executor=executor, browser=browser
         )
         dirty_db = _world_digest(world)
-        if dirty_db == baseline_db:
+        db_mutated = dirty_db != baseline_db
+        # Stateful DB worlds must prove DB dirtying; stateless desktop worlds (0 DB tables)
+        # verify reset idempotency via desktop workspace/browser surface state below.
+        if not db_mutated and desktop is None:
             return CertificationCheckResult(
                 name="reset_idempotency",
                 status=CheckStatus.FAILED,
@@ -525,7 +528,7 @@ async def _check_reset_idempotency(
             if st is not None
             else None
         )
-        dirty_confirmed: list[str] = ["db_mutated"]
+        dirty_confirmed: list[str] = ["db_mutated"] if db_mutated else []
         if browser is not None and start_url:
             await asyncio.to_thread(browser.navigate, start_url)
             if hasattr(browser, "evaluate"):
@@ -563,6 +566,14 @@ async def _check_reset_idempotency(
             ws.mkdir(parents=True, exist_ok=True)
             (ws / "__alk_cert_dirty.txt").write_text("dirty", encoding="utf-8")
             dirty_confirmed.append("workspace_file")
+        if not dirty_confirmed:
+            return CertificationCheckResult(
+                name="reset_idempotency",
+                status=CheckStatus.FAILED,
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                detail="cannot verify reset: neither DB nor desktop/browser state changed during dirtying step",
+                evidence={"baseline_db": baseline_db, "dirty_db": dirty_db},
+            )
 
         await reset()
         browser, desktop, egress = _resolve_surfaces(world, executor)

@@ -1338,17 +1338,20 @@ def _prepare_runtime_work(
 ) -> Path:
     """Lay out a disposable runtime workspace: the job's sizes and a private copy of the secrets."""
     runtime = getattr(job, "runtime", None)
-    (work / "job.json").write_text(
-        json.dumps(
-            {
-                "job_id": getattr(job, "job_id", ""),
-                "runtime": {
-                    "cpu_units": getattr(runtime, "cpu_units", 1),
-                    "memory_mb": getattr(runtime, "memory_mb", 512),
-                },
-            }
-        )
-    )
+    metadata = getattr(job, "metadata", None)
+    security = getattr(job, "security", None)
+    payload: dict[str, Any] = {
+        "job_id": getattr(job, "job_id", ""),
+        "runtime": {
+            "cpu_units": getattr(runtime, "cpu_units", 1),
+            "memory_mb": getattr(runtime, "memory_mb", 512),
+        },
+    }
+    if isinstance(metadata, Mapping) and metadata:
+        payload["metadata"] = dict(metadata)
+    if security is not None and hasattr(security, "model_dump"):
+        payload["security"] = security.model_dump(mode="json")
+    (work / "job.json").write_text(json.dumps(payload), encoding="utf-8")
     if local_runtime:
         # Child processes drop to svc-* identities. They need search permission on the
         # disposable workspace parent in order to reach their individually chowned trees;

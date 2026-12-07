@@ -5247,6 +5247,42 @@ def resolve_environment_plan(
                 if alias not in target_names and database not in (key, alias):
                     raise BundleAuthorError("runtime_config_target_reference_required")
             resources[relative] = resource
+        needs_root_widening = False
+        for path in runtime_model.directories:
+            try:
+                Path(path).relative_to(process.working_directory)
+            except ValueError as exc:
+                candidate = (root / path).resolve()
+                if (
+                    process.working_directory != "."
+                    and not Path(path).is_absolute()
+                    and ".." not in Path(path).parts
+                    and candidate.is_relative_to(root.resolve())
+                ):
+                    needs_root_widening = True
+                else:
+                    raise BundleAuthorError(
+                        "runtime_directory_outside_process_source"
+                    ) from exc
+        if needs_root_widening:
+            old_wd = process.working_directory
+            old_wd_path = Path(old_wd)
+            resources = {
+                (old_wd_path / rel).as_posix(): resource
+                for rel, resource in resources.items()
+            }
+            wrapped_builds = [
+                [*_SOURCE_PROCESS_WRAPPER, old_wd, *cmd]
+                for cmd in process.build_commands
+            ]
+            wrapped_run = [*_SOURCE_PROCESS_WRAPPER, old_wd, *process.run_command]
+            process = process.model_copy(
+                update={
+                    "working_directory": ".",
+                    "build_commands": wrapped_builds,
+                    "run_command": wrapped_run,
+                }
+            )
         for path in runtime_model.directories:
             try:
                 directories.append(

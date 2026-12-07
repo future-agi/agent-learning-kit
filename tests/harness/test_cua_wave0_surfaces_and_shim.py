@@ -1197,3 +1197,43 @@ def test_select_available_port_offset_avoids_bound_14000():
         )
         assert offset >= 2000
         assert _JOB_SHARED_BASE + offset != _JOB_SHARED_BASE
+
+
+def test_prepare_runtime_work_preserves_surface_metadata_and_security(tmp_path):
+    """_prepare_runtime_work must copy job.metadata (desktop_environment, browser_local_world,
+    site_host_aliases) into work/job.json so validation & CUA certification actually start surfaces."""
+    import json
+    from fi.alk.harness.authoring_runtime_validation import _prepare_runtime_work
+    from fi.alk.harness.job import (
+        AgentConnection,
+        ExecutionMode,
+        HarnessJob,
+        RepositorySource,
+        SandboxSecurityPolicy,
+        SourceKind,
+    )
+    from fi.simulate.runtime.spec import RuntimeRequirements
+
+    secrets_path = tmp_path / "secrets.json"
+    secrets_path.write_text("{}", encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    job = HarnessJob(
+        job_id="desk-1",
+        run_id="desk-1",
+        execution=ExecutionMode.LOCAL,
+        source=RepositorySource(kind=SourceKind.LOCAL_REPOSITORY, local_path=str(tmp_path)),
+        agent=AgentConnection(connector="auto"),
+        runtime=RuntimeRequirements(parallelism=1, cpu_units=8, memory_mb=32000),
+        security=SandboxSecurityPolicy(allowed_egress_domains=["gateway.futureagi.com"]),
+        metadata={
+            "desktop_environment": {"enabled": True, "width": 1280, "height": 800, "local_world": True},
+            "site_host_aliases": {"dle.plaksha.edu.in": "dle-plaksha.test"},
+        },
+    )
+    _prepare_runtime_work(job, work, secrets_path, local_runtime=True)
+    written = json.loads((work / "job.json").read_text(encoding="utf-8"))
+    assert written["runtime"] == {"cpu_units": 8, "memory_mb": 32000}
+    assert written["metadata"]["desktop_environment"]["enabled"] is True
+    assert written["metadata"]["site_host_aliases"] == {"dle.plaksha.edu.in": "dle-plaksha.test"}
+    assert written["security"]["allowed_egress_domains"] == ["gateway.futureagi.com"]
