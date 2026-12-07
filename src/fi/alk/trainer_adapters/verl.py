@@ -23,6 +23,7 @@ agent loop config file (``agent_loop_config_path``), or set it on a subclass.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from pathlib import Path
 from typing import Any, Mapping
@@ -54,6 +55,8 @@ from ._core import (
     label,
 )
 from .tito import TokenTrace
+
+logger = logging.getLogger(__name__)
 
 AGENT_NAME = "futureagi"
 AGENT_LOOP_CONFIG_PATH = str(Path(__file__).with_name("agent_loop_config.yaml"))
@@ -197,6 +200,10 @@ class FutureAgiAgentLoop(AgentLoopBase):
                         )
                         decoded = clean_speech_text(raw_text) if speech_tool else ""
                         if not decoded:
+                            if speech_tool and raw_text.strip():
+                                logger.info(
+                                    "ending episode: plain-text turn contained only reasoning/tool markup"
+                                )
                             break
                         text, ended = await act(
                             episode, speech_tool, {"message": decoded}

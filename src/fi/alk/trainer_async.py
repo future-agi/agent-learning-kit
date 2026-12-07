@@ -44,8 +44,8 @@ from .trainer import (
     TrainerError,
     _classify_stream_error,
     _headers,
+    _is_transient_http,
     _is_transient_transport,
-    _is_uncoded_transient_http,
     _refuse_stream,
     _root,
     _starting,
@@ -278,7 +278,7 @@ class AsyncEpisode:
                     continue
                 raise
             status, body = response
-            if attempt == 0 and _is_uncoded_transient_http(status, body):
+            if attempt == 0 and _is_transient_http(status, body):
                 continue
             Episode._raise_for(status, body)
             return body

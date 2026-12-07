@@ -142,7 +142,7 @@ class FutureAgiEnvironment:
         except Exception as error:
             try:
                 self._lost(error)
-            except BaseException:
+            except Exception:
                 # TRL catches tool exceptions and feeds str(e) back to the model; hold the fatal error
                 # and re-raise it from get_reward() so auth/cancellation errors stop the run without leaking.
                 return "error: the episode ended"

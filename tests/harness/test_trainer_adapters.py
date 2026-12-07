@@ -1360,3 +1360,97 @@ def test_adapters_stream_create_session_error_classification(tinker) -> None:
             await env_proto.initial_observation()
 
     asyncio.run(check_tinker())
+
+
+def test_breaker_default_threshold_survives_concurrent_blip_and_trips_with_cause() -> (
+    None
+):
+    """R6-B2 & R6-S1: default breaker threshold exceeds concurrency (12), survives one blip, and names last cause."""
+    import httpx
+
+    gate = SessionGate(12)
+    assert gate.max_consecutive_drops == 36
+    # A full batch of 12 concurrent ReadTimeouts must NOT trip the breaker.
+    for i in range(12):
+        assert classify(httpx.ReadTimeout(f"timeout-{i}"), gate=gate) == Dropped(
+            "transport_error"
+        )
+    gate.record_success()
+
+    # Sustained outage (36 consecutive drops) trips the breaker and includes the last cause.
+    for i in range(35):
+        classify(httpx.ReadTimeout(f"outage-{i}"), gate=gate)
+    with pytest.raises(TrainerError) as tripped:
+        classify(httpx.ReadTimeout("upstream timed out on /call"), gate=gate)
+    assert tripped.value.code == CONSECUTIVE_DROPS_CODE
+    assert "upstream timed out on /call" in str(tripped.value)
+
+
+def test_connect_errors_raise_until_first_success_then_drop() -> None:
+    """R6-S1: wrong host / refused port raises TrainerError at startup; after one success, transient connects drop."""
+    import ssl
+    import httpx
+
+    gate = SessionGate(4)
+    with pytest.raises(TrainerError, match="could not connect"):
+        classify(httpx.ConnectError("Name or service not known"), gate=gate)
+
+    gate.record_success()
+    assert classify(httpx.ConnectError("temporary reset"), gate=gate) == Dropped(
+        "transport_error"
+    )
+
+    tls_err = httpx.ConnectError("TLS failed")
+    tls_err.__cause__ = ssl.SSLCertVerificationError("self-signed cert")
+    with pytest.raises(httpx.ConnectError):
+        classify(tls_err, gate=gate)
+
+
+def test_trl_call_does_not_swallow_keyboard_interrupt() -> None:
+    """R6-S3: KeyboardInterrupt during _lost() must propagate, not be deferred to get_reward()."""
+    from fi.alk.trainer_adapters import trl
+
+    svc = Service(reward=1.0)
+    Env = trl.environment_factory(
+        ENV,
+        tools=[
+            {
+                "name": "refund",
+                "description": "refund",
+                "input_schema": {"type": "object", "properties": {}},
+            }
+        ],
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    env = Env()
+    assert env.reset(task="h1") is not None
+    env._episode._call = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
+    env._lost = lambda _err: (_ for _ in ()).throw(KeyboardInterrupt())  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        env._call("refund", {})
+    env._close()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("<think>plan</think>Hello!", "Hello!"),
+        ("<thought>plan</thought>Hello!", "Hello!"),
+        ("<reasoning>step 1</reasoning>\nHello!", "Hello!"),
+        ("<scratchpad>notes</scratchpad>Hello!", "Hello!"),
+        ("<reflection>check</reflection>Hello!", "Hello!"),
+        ("prefix</thought>Hello!", "Hello!"),
+        ("Hello!<function_call>{}</function_call>", "Hello!"),
+        ("<invoke name='say'>hi</invoke>", ""),
+        ("<reasoning>only thinking", ""),
+    ],
+)
+def test_clean_speech_text_strips_additional_reasoning_and_tool_markup(
+    raw: str, expected: str
+) -> None:
+    """R6-S4: clean_speech_text strips common reasoning and tool-call XML blocks."""
+    from fi.alk.trainer_adapters._core import clean_speech_text
+
+    assert clean_speech_text(raw) == expected
