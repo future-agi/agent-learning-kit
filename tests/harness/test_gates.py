@@ -451,7 +451,7 @@ def test_flaky_without_roster_not_fatal(sealed_retail_single, tmp_path, monkeypa
 
     out_dir = tmp_path / "out"
     code = gates.main(["--pinned", str(pinned), "--world", ENV, "--runs", "4", "--jobs", "1", "--out", str(out_dir), "--yes"])
-    assert code == 0
+    assert code == 3  # not fatal (1), but 0 ok tasks -> unverified (3)
     summary = (out_dir / "summary.md").read_text(encoding="utf-8")
     assert "no platform roster: flaky is not fatal" in summary
 
@@ -910,3 +910,54 @@ def test_sha_mismatch_summary_distinguishes_integrity_error(sealed_retail_single
     assert code == 3
     summary = (out_dir / "summary.md").read_text(encoding="utf-8")
     assert "integrity error" in summary
+
+
+def _run_main_with_report(tmp_path, monkeypatch, tasks: tuple[gates.TaskGate, ...]) -> int:
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.ready-environments.v1",
+                "download_url": "file://local/",
+                "environments": [
+                    {
+                        "name": ENV,
+                        "archive": ready.archive_name(ENV),
+                        "size": 1,
+                        "sha256": "a" * 64,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    report = gates.GateReport(
+        world=ENV,
+        archive_sha256="a" * 64,
+        tasks=tasks,
+        kinds={},
+    )
+    monkeypatch.setattr(gates, "_run_world_job", lambda job: report)
+    return gates.main(["--pinned", str(pinned), "--jobs", "1", "--runs", "1", "--out", str(tmp_path / "out"), "--yes"])
+
+
+def test_main_exits_3_when_no_task_is_ok(tmp_path, monkeypatch):
+    tasks = (
+        gates.TaskGate(task="t1", split="train", untouched=0.0, nop=0.0, reference=(), judged_on_reference=(0, 0), verdict="not_settleable"),
+        gates.TaskGate(task="t2", split="train", untouched=0.0, nop=0.0, reference=(), judged_on_reference=(0, 0), verdict="no_reference"),
+        gates.TaskGate(task="t3", split="train", untouched=0.0, nop=0.0, reference=(), judged_on_reference=(0, 0), verdict="trainer_unsolvable"),
+    )
+    assert _run_main_with_report(tmp_path, monkeypatch, tasks) == 3
+
+
+def test_main_exits_3_when_any_task_is_unavailable(tmp_path, monkeypatch):
+    tasks = (
+        gates.TaskGate(task="t0", split="train", untouched=0.0, nop=0.0, reference=(True,), judged_on_reference=(0, 0), verdict="ok"),
+        *(
+            gates.TaskGate(task=f"u{i}", split="train", untouched=None, nop=None, reference=(None,), judged_on_reference=(0, 0), verdict="unavailable")
+            for i in range(1, 30)
+        ),
+    )
+    assert _run_main_with_report(tmp_path, monkeypatch, tasks) == 3

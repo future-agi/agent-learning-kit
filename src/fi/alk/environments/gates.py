@@ -58,6 +58,12 @@ class GateReport:
     def all_unavailable(self) -> bool:
         return not self.tasks or all(task.verdict == "unavailable" for task in self.tasks)
 
+    def any_unavailable(self) -> bool:
+        return any(task.verdict == "unavailable" for task in self.tasks)
+
+    def no_ok_tasks(self) -> bool:
+        return not any(task.verdict == "ok" for task in self.tasks)
+
     def fatal(self) -> bool:
         for task in self.tasks:
             if task.verdict in {"vacuous_untouched", "vacuous_nop", "reference_fails"}:
@@ -485,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Run release gates over pinned published worlds.",
         epilog=(
             "Exit codes: 0 = clean, 1 = fatal verdict, "
-            "2 = bad input or no world loaded, 3 = one or more worlds unavailable."
+            "2 = bad input or no world loaded, 3 = one or more worlds unavailable or unverified."
         ),
     )
     parser.add_argument(
@@ -595,7 +601,7 @@ def main(argv: list[str] | None = None) -> int:
     (args.out / "summary.md").write_text(summary, encoding="utf-8")
     if any(r.fatal() for r in reports):
         return 1
-    if unavailable_worlds or any(r.all_unavailable() for r in reports):
+    if unavailable_worlds or any(r.any_unavailable() or r.no_ok_tasks() for r in reports):
         return 3
     return 0
 

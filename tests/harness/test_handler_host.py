@@ -379,6 +379,7 @@ def test_the_hosted_image_gives_every_user_that_runs_handlers_a_range_of_its_own
 
     image = (Path(__file__).parents[2] / "Dockerfile.hosted").read_text()
     for name in ("subuid", "subgid"):
+        assert f"grep -v '^svc-' /etc/{name}" in image
         (line,) = [one for one in image.splitlines() if f">> /etc/{name}" in one]
         entries = line.split("printf '")[1].split("'")[0].split("\\n")
         ranges = {
@@ -387,10 +388,18 @@ def test_the_hosted_image_gives_every_user_that_runs_handlers_a_range_of_its_own
         }
         # The builder and prover, and the user `compose_bundle` runs a release's tool server as.
         assert set(ranges) == {"svc-control", ProcessUser.SVC_TOOLS.value}
-        # useradd gives each user made here 65536 ids of its own from 100000 up, after the base
-        # image's one.
-        handed_out = range(100000, 100000 + 65536 * (1 + image.count("useradd --uid")))
-        assert not set(ranges[ProcessUser.SVC_TOOLS.value]) & set(handed_out)
+        assert not set(ranges["svc-control"]) & set(ranges[ProcessUser.SVC_TOOLS.value])
+        # Base image allocates 100000:65536 to ubuntu; explicit ranges stay clear of it.
+        base_range = range(100000, 100000 + 65536)
+        assert not set(ranges["svc-control"]) & set(base_range)
+        assert not set(ranges[ProcessUser.SVC_TOOLS.value]) & set(base_range)
+
+
+def test_handler_isolation_defaults_off(monkeypatch):
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    assert handler_host.isolation_mode() is None
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "")
+    assert handler_host.isolation_mode() is None
 
 
 def test_the_handler_process_failing_is_never_a_refusal_whatever_the_signature_names():
