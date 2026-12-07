@@ -189,7 +189,7 @@ ENV PATH="/opt/alk-venv/bin:/usr/lib/postgresql/16/bin:/opt/erlang/bin:/opt/rabb
 
 # Defence in depth: lock root's password and strip setuid from interactive elevation tools.
 RUN passwd -l root \
-    && chmod u-s /bin/su /usr/bin/newgrp /usr/bin/chsh /usr/bin/chfn /usr/bin/gpasswd 2>/dev/null || true
+    && (chmod u-s /bin/su /usr/bin/newgrp /usr/bin/chsh /usr/bin/chfn /usr/bin/gpasswd 2>/dev/null || true)
 
 USER svc-control
 WORKDIR /work

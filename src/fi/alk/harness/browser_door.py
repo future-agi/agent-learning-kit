@@ -667,12 +667,13 @@ _PIPE_EXEC_HELPER = (
     "        except OSError:\n"
     "            pass\n"
     "if sys.platform.startswith('linux'):\n"
+    "    libc = ctypes.CDLL(None)\n"
     "    try:\n"
-    "        libc = ctypes.CDLL(None)\n"
     "        libc.prctl(4, 0, 0, 0, 0)\n"
-    "        libc.prctl(38, 1, 0, 0, 0)\n"
     "    except Exception:\n"
     "        pass\n"
+    "    if libc.prctl(38, 1, 0, 0, 0) != 0:\n"
+    "        sys.exit(1)\n"
     "os.execv(argv[0], argv)\n"
 )
 
