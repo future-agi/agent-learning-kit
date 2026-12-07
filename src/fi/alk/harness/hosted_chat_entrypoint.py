@@ -239,6 +239,8 @@ _LEDGER = ".futureagi-ledger.json"
 _LEDGER_NOTES = 40
 # One install at a time: an opening cancelled mid-install leaves its thread running.
 _SEED_LOCK = threading.Lock()
+_SEED_ACCEPTANCE_TIMEOUT_SECONDS = 120.0
+_SEED_ACCEPTANCE_POLL_SECONDS = 0.1
 # Tools whose effect the person confirms before it happens.
 _NEEDS_CONFIRMATION = frozenset(
     {
@@ -993,7 +995,13 @@ class HostedChatRuntime:
         else:
             # A reading the platform handed this build is used before anything opens.
             await asyncio.to_thread(self._take_seed)
+            from .seed_contract import seed_beside
+
             contract = load_contract(self.workspace)
+            if contract is None and seed_beside(self.workspace).exists() and (
+                (self.workspace / FAILURE_FILE).exists() or self._build_is_over()
+            ):
+                raise RuntimeError("The build stopped before the approved design could be used.")
             self._opened_with = self._what_exists()
             if not self._opened_with[1]:
                 if contract is not None:
@@ -2639,8 +2647,8 @@ class HostedChatRuntime:
                 if self._seed_outcome is not None and not os.path.lexists(self.workspace / SEED_RESULT):
                     write_result(self.workspace, *self._seed_outcome)
                 return
-            self._seed_taken = True
             self._seed_outcome = self._decide_seed()
+            self._seed_taken = True
             if self._seed_outcome is not None:
                 write_result(self.workspace, *self._seed_outcome)
 
@@ -2678,10 +2686,10 @@ class HostedChatRuntime:
             # Not a fresh seeded build: the build command refused, the workspace was restored,
             # or a reading of the builder's own has saved.
             return None
-        elif not (self.workspace / SEED_ACCEPTED).is_file():
-            # Opened before the build command accepted it, so this build reads the agent itself.
-            return "not_accepted", []
         else:
+            # The controller and conversation start independently. A missing mark can mean
+            # validation has not run yet; it must not consume this build's approved design.
+            self._wait_for_seed_acceptance()
             outcome = self._use_seed(seed)
         try:
             # Consumed whatever the outcome, so nothing but this opening ever acts on it.
@@ -2689,6 +2697,36 @@ class HostedChatRuntime:
         except OSError as exc:
             print_trace(exc)
         return outcome
+
+    def _wait_for_seed_acceptance(self) -> None:
+        from .seed_contract import SEED_ACCEPTED, write_result
+
+        deadline = time.monotonic() + _SEED_ACCEPTANCE_TIMEOUT_SECONDS
+        waiting = False
+        while True:
+            # A refusal/cancellation wins even if a controller left its acceptance mark.
+            if (self.workspace / FAILURE_FILE).exists() or self._build_is_over():
+                raise RuntimeError("The build stopped before the approved design could be used.")
+            if (self.workspace / SEED_ACCEPTED).is_file():
+                return
+            if not waiting:
+                print("seed contract: waiting for controller acceptance", file=sys.stderr, flush=True)
+                waiting = True
+            if time.monotonic() >= deadline:
+                message = "The build controller did not accept the approved design in time. Retry the build."
+                write_result(self.workspace, "acceptance_timeout")
+                write_failure_file(
+                    HarnessFailure(
+                        domain=FailureDomain.PLATFORM_SYNC,
+                        stage=HarnessStage.UNDERSTANDING_AGENT,
+                        code="seed_acceptance_timeout",
+                        message=message,
+                        retryable=True,
+                    ),
+                    self.workspace,
+                )
+                raise RuntimeError(message)
+            time.sleep(_SEED_ACCEPTANCE_POLL_SECONDS)
 
     def _use_seed(self, seed: Path) -> tuple[str, list[str]]:
         from pydantic import ValidationError
