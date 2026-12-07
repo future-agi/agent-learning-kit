@@ -1078,3 +1078,23 @@ def test_auto_enable_local_certified_surfaces_browser_desktop_and_host_aliases(
     assert isinstance(desk_job.metadata["desktop_environment"], dict)
     assert desk_job.metadata["desktop_environment"]["enabled"] is True
     assert environment_failure(desk_contract, desk_job.metadata) is None
+
+
+def test_local_host_runtime_limits_satisfies_cua_admission():
+    """alk harness auto --certified populates host cpu_units & memory_mb so CUA admission never
+    clamps a multi-core host down to Pydantic's 1 vCPU / 512 MiB defaults."""
+    from fi.alk.harness.cli import _local_host_runtime_limits
+    from fi.alk.harness.process_runtime import admit_parallelism
+
+    cpus, mem_mb = _local_host_runtime_limits()
+    assert cpus >= 2
+    assert mem_mb >= 4096
+    admitted = admit_parallelism(
+        2,
+        cpu_observed=float(cpus),
+        mem_observed_gib=mem_mb / 1024.0,
+        cpu_declared=float(cpus),
+        mem_declared_gib=mem_mb / 1024.0,
+        environment_needs=("browser",),
+    )
+    assert admitted >= 1

@@ -1010,6 +1010,31 @@ def _write_adjustment_status(
         stream.flush()
 
 
+def _local_host_runtime_limits() -> tuple[int, int]:
+    """Return ``(cpu_units, memory_mb)`` for the local host so ``alk harness auto --certified``
+    does not clamp an 8-vCPU / 32 GiB host to Pydantic's 1 vCPU / 512 MiB default."""
+    cpus = max(2, int(os.cpu_count() or 2))
+    mem_mb: int | None = None
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemTotal:"):
+                    mem_mb = int(line.split()[1]) // 1024
+                    break
+        except (OSError, ValueError, IndexError):
+            mem_mb = None
+    if mem_mb is None:
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+                mem_mb = (pages * page_size) // (1024 * 1024)
+        except (AttributeError, OSError, ValueError):
+            mem_mb = None
+    return cpus, max(4096, int(mem_mb or 8192))
+
+
 def _slug_simulated_site_host(raw_host: str, fallback_name: str = "") -> str:
     """Derive a valid reserved-TLD ``*.test`` simulated host from a real host or name."""
     host_only = raw_host.strip().lower()
@@ -1158,6 +1183,7 @@ async def _auto(args: argparse.Namespace) -> int:
                 "local_world": True,
                 "record_video": True,
             }
+        host_cpus, host_mem_mb = _local_host_runtime_limits()
         certified_job = HarnessJob(
             job_id=destination.name,
             run_id=destination.name,
@@ -1172,7 +1198,9 @@ async def _auto(args: argparse.Namespace) -> int:
             ),
             scenario_count=args.count,
             runtime=RuntimeRequirements(
-                parallelism=max(1, int(getattr(args, "parallelism", 1) or 1))
+                parallelism=max(1, int(getattr(args, "parallelism", 1) or 1)),
+                cpu_units=host_cpus,
+                memory_mb=host_mem_mb,
             ),
             security=SandboxSecurityPolicy(allowed_egress_domains=egress_hosts),
             metadata=metadata,

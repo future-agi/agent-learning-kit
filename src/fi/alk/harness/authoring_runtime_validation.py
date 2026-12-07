@@ -677,6 +677,13 @@ def _needs_runtime_plan_repair(diagnostics) -> bool:
 
     if is_chat_setup_investigation(diagnostics):
         return True
+    for diagnostic in diagnostics or ():
+        blob = " ".join(
+            str(getattr(diagnostic, attr, "") or "")
+            for attr in ("code", "summary", "detail", "message")
+        )
+        if "resource_capacity_unavailable" in blob:
+            return False
     runtime_codes = {
         "generated_runtime_plan_invalid",
         "chat_ingress_configuration_invalid",
