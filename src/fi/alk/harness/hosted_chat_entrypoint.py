@@ -39,12 +39,12 @@ from .backends import (
     tool_server,
 )
 from .catalogue import load_catalogue
-from .job import publish_actors_switch
+from .job import FailureDomain, HarnessFailure, HarnessStage, publish_actors_switch
 from .releases import ReleaseError
 from .reviewed_build import PIN_FILE, ReviewedBuild, prepare_reviewed_build
 from .chat_policy import EffectiveChatPolicy, apply_chat_policy, load_chat_policy
 from .dropped import restore_note
-from .failure_file import FAILURE_FILE
+from .failure_file import FAILURE_FILE, write_failure_file
 from .hosted_conversation import (
     _UNAVAILABLE_BUDGET_SECONDS,
     ConversationClient,
@@ -2395,6 +2395,9 @@ class HostedChatRuntime:
                         continue
                     break
                 await self._handle(pending[0])
+        except ConversationLeaseEnded as ended:
+            self._leave_build_with_lost_lease(ended)
+            raise
         finally:
             self.stopping.set()
             activity_task.cancel()
@@ -2405,6 +2408,32 @@ class HostedChatRuntime:
             if self._view_proof is not None:
                 self._view_proof.close()
             self._design_cluster.close()
+
+    def _leave_build_with_lost_lease(self, ended: ConversationLeaseEnded) -> None:
+        """A build whose lease the platform says has expired can never report again: no one in the sandbox
+        can renew it. Its failure is written where the waiting build reads it, so the build exits now
+        (conversation_lease_lost) instead of waiting out its whole deadline. A bearer the platform calls
+        invalid was replaced by a newer start, which owns the build, so this process only stops."""
+        if (
+            not self._control_only()
+            or self._side_chat()
+            or (self.workspace / _BUILD_FINISHED).is_file()
+            or "expired" not in str(ended)
+        ):
+            return
+        try:
+            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
+        except ValueError:
+            stage = HarnessStage.GENERATING_ENVIRONMENT
+        write_failure_file(
+            HarnessFailure(
+                domain=FailureDomain.PLATFORM_SYNC,
+                stage=stage,
+                code="conversation_lease_lost",
+                message="The build's conversation lease expired, so it could no longer report to the platform",
+            ),
+            self.workspace,
+        )
 
     async def _carry_on(self) -> bool:
         """While the environment is being built, keep the harness at it until it calls

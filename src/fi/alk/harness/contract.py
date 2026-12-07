@@ -105,7 +105,9 @@ def _runtime_template_names(value: Any) -> set[str]:
             else set()
         )
     if isinstance(value, str):
-        return set(re.findall(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}", value))
+        # Every ``{{...}}``, not only the identifiers the renderer substitutes: ``{{alk.user_message}}``
+        # or ``{{ thread_id }}`` would otherwise pass as no placeholder and reach the agent literally.
+        return set(re.findall(r"\{\{([^{}]+)\}\}", value))
     return set()
 
 
@@ -1026,7 +1028,14 @@ class Runtime(BaseModel):
     )
     service: str = ""
     additional_services: list[str] = Field(default_factory=list, max_length=32)
-    required_environment: dict[str, list[str]] = Field(default_factory=dict)
+    required_environment: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Required environment names keyed by process name, never by environment name: "
+            '{"agent": ["OPENAI_API_KEY", "LIVEKIT_URL"]}. The native control process is agent; '
+            "under Compose a process is its service name. No values."
+        ),
+    )
     secret_files: dict[str, list[RuntimeSecretFile]] = Field(default_factory=dict)
     config_files: dict[str, RuntimeConfigFile] = Field(default_factory=dict)
     directories: list[str] = Field(default_factory=list)
