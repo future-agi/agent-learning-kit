@@ -77,7 +77,7 @@ class Service:
                 {"type": "text", "text": "Refund order ORD-1 if policy allows."}
             ]
         if url.endswith("/task_tools") or "/task_tools?" in url:
-            return 200, {
+            body: dict[str, Any] = {
                 "tools": [
                     {
                         "name": "refund",
@@ -91,8 +91,10 @@ class Service:
                     {"name": TERMINAL, "description": "End.", "input_schema": {}},
                 ],
                 "terminal_tool": {"name": TERMINAL},
-                "speech_tool": None,
             }
+            if "?format=" in url and not url.endswith("?format=ors"):
+                body["speech_tool"] = None
+            return 200, body
         if url.endswith("/tasks"):
             return 200, {"tasks": ["h1", "h2"]}
         return 200, {"sid": "sid"}

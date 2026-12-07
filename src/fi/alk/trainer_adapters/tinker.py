@@ -119,7 +119,8 @@ class FutureAgiMessageEnv(MessageEnv):
             self._stack = stack
             prompt = await self._episode.prompt()
             listing = await self._episode._listing()
-            self._speech_tool = speech_tool_from_listing(listing)
+            speech_listing = await self._episode._listing(format="openai")
+            self._speech_tool = speech_tool_from_listing(speech_listing)
             specs = [
                 {
                     "name": t["name"],

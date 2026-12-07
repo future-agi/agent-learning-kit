@@ -1544,3 +1544,47 @@ def test_verl_and_tinker_raise_harness_too_old_when_speech_tool_missing(
         TrainerError, match="harness too old, update the environment template"
     ):
         asyncio.run(env.initial_observation())
+
+
+@pytest.mark.parametrize("speech_tool", [None, "say"])
+def test_tinker_succeeds_against_real_ors_adapter_tools_response(
+    tinker, speech_tool: str | None
+) -> None:
+    """R9-B1: Tinker reads speech_tool from format=openai against real ors_adapter.tools_response (ors has no speech_tool)."""
+    from urllib.parse import parse_qs, urlparse
+
+    from fi.alk.harness.ors_adapter import PublicTool, tools_response
+
+    tools = [
+        PublicTool(
+            "refund",
+            "Refund an order.",
+            {"type": "object", "properties": {"order_id": {"type": "string"}}},
+        ),
+        PublicTool("finish", "End.", {"type": "object", "properties": {}}),
+    ]
+    assert "speech_tool" not in tools_response(tools, "ors", speech_tool=speech_tool)
+    assert "speech_tool" in tools_response(tools, "openai", speech_tool=speech_tool)
+
+    svc = Service(reward=1.0)
+    orig_req = svc.request
+
+    def real_ors_task_tools(method, url, **kwargs):
+        if "/task_tools" in url:
+            qs = parse_qs(urlparse(url).query)
+            fmt = qs["format"][0] if "format" in qs else None
+            return 200, tools_response(tools, fmt, speech_tool=speech_tool)
+        return orig_req(method, url, **kwargs)
+
+    svc.request = real_ors_task_tools  # type: ignore[method-assign]
+    env = tinker.FutureAgiMessageEnv(
+        ENV,
+        _Renderer(),
+        {"task": "h1"},
+        gate=SessionGate(4),
+        sdk_options={"transport": AsyncService(svc), "keepalive_seconds": None, **KEYS},
+    )
+    history = asyncio.run(env.initial_observation())
+    assert history
+    assert env._speech_tool == speech_tool
+    asyncio.run(env.close())
