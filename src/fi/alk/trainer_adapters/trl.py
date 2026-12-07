@@ -90,8 +90,10 @@ class FutureAgiEnvironment:
             stack.close()
 
     def _lost(self, error: BaseException) -> None:
-        self.dropped = classify(error)  # re-raises what must stop the run
-        self._close()
+        try:
+            self.dropped = classify(error)  # re-raises what must stop the run
+        finally:
+            self._close()
 
     def reset(
         self, task_index: int | None = None, task: str | None = None, **_: Any
@@ -125,7 +127,7 @@ class FutureAgiEnvironment:
         if self._episode is None or self._ended:
             return "error: this episode is over; no more tool calls"
         try:
-            result = self._episode.call(tool, **arguments)
+            result = self._episode._call(tool, arguments)
         except Exception as error:
             self._lost(error)
             return "error: the episode was lost"

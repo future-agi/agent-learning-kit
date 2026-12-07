@@ -20,7 +20,6 @@ releases its episode and its session: both calls run in one shielded coroutine f
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 import uuid
@@ -29,15 +28,15 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Mapping, Protocol
 
 import httpx
+import requests
 
 from .trainer import (
     _DEFAULT_CREATE_TIMEOUT,
     _DEFAULT_TIMEOUT,
     _STARTING_PATIENCE,
     _STREAM_READ_TIMEOUT,
+    _TRANSIENT_HTTP_STATUSES,
     DEFAULT_KEEPALIVE_SECONDS,
-    RESULT_UNREADABLE_CODE,
-    TERMINAL_REFUSED_CODE,
     ActionAmbiguous,
     BackendStarting,
     Episode,
@@ -94,6 +93,7 @@ class HttpxAsyncTransport:
     ) -> None:
         self.timeout = timeout
         self.create_timeout = create_timeout
+        self._owns_client = client is None
         self._client = client or httpx.AsyncClient()
 
     def _timeout_for(self, url: str) -> float:
@@ -104,7 +104,8 @@ class HttpxAsyncTransport:
         )
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._owns_client:
+            await self._client.aclose()
 
     async def request(
         self,
@@ -263,17 +264,28 @@ class AsyncEpisode:
             await self._listing()
         return self._terminal_tool
 
+    async def _get_once(self, url: str) -> Any:
+        """Idempotent GET with one retry on a transient transport or 502/503/504 error."""
+        for attempt in range(2):
+            try:
+                response = await self._transport.request(
+                    "GET", url, headers=self._headers
+                )
+            except (httpx.TransportError, requests.RequestException):
+                if attempt == 0:
+                    continue
+                raise
+            status, body = response
+            if status in _TRANSIENT_HTTP_STATUSES and attempt == 0:
+                continue
+            Episode._raise_for(status, body)
+            return body
+        raise AssertionError("unreachable")
+
     async def prompt(self) -> str:
         """The task, and anything the simulated person has said so far."""
-        status, body = await self._transport.request(
-            "GET", f"{self._base}/{self._environment}/prompt", headers=self._headers
-        )
-        Episode._raise_for(status, body)
-        blocks = body if isinstance(body, list) else []
-        return "\n".join(
-            str(block.get("text") or "")
-            for block in blocks
-            if block.get("type") == "text"
+        return Episode._parse_prompt(
+            await self._get_once(f"{self._base}/{self._environment}/prompt")
         )
 
     async def tools(self, format: str | None = None) -> list[dict[str, Any]]:  # noqa: A002
@@ -282,30 +294,30 @@ class AsyncEpisode:
         return list(listing.get("tools") or [])
 
     async def _listing(self, format: str | None = None) -> Mapping[str, Any]:  # noqa: A002
-        query = f"?format={format}" if format else ""
-        status, body = await self._transport.request(
-            "GET",
-            f"{self._base}/{self._environment}/task_tools{query}",
-            headers=self._headers,
+        query = Episode._tools_query(format)
+        body = await self._get_once(
+            f"{self._base}/{self._environment}/task_tools{query}"
         )
-        Episode._raise_for(status, body)
         listing = body if isinstance(body, Mapping) else {}
         self._terminal_tool = (listing.get("terminal_tool") or {}).get("name")
         return listing
 
-    async def call(
-        self, tool: str, *, _action_id: str | None = None, **arguments: Any
-    ) -> ToolResult:
+    async def call(self, tool: str, /, **arguments: Any) -> ToolResult:
         """Run one tool. A refusal is a ``ToolResult`` with ``ok=False``, as in the sync client."""
-        if self._finished:
-            raise TrainerError("this episode is finished; open a new one")
-        if self._ended is not None:
-            raise TrainerError(
-                "the conversation has ended; call finish() to collect the reward"
-            )
-        action_id = _action_id or uuid.uuid4().hex
-        self._last_action = (action_id, tool, arguments)
-        return self._settle(tool, await self._run(tool, arguments, action_id))
+        return await self._call(tool, arguments)
+
+    async def _call(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        action_id: str | None = None,
+    ) -> ToolResult:
+        Episode._validate_call(self._finished, self._ended)
+        aid = action_id or uuid.uuid4().hex
+        args = dict(arguments)
+        self._last_action = (aid, tool, args)
+        return self._settle(tool, await self._run(tool, args, aid))
 
     def _settle(self, tool: str, payload: Mapping[str, Any]) -> ToolResult:
         result = Episode._to_result(tool, payload)
@@ -354,16 +366,7 @@ class AsyncEpisode:
             if reconnecting:
                 raise ActionAmbiguous(raised)
             return await self._run(tool, arguments, action_id, reconnecting=True)
-        if final is None:
-            raise ActionAmbiguous(
-                f"the stream for action {action_id} ended without a result"
-            )
-        try:
-            return json.loads(final)
-        except ValueError as exc:
-            raise TrainerError(
-                f"the result could not be read: {exc}", code=RESULT_UNREADABLE_CODE
-            ) from exc
+        return Episode._parse_stream_json(final, action_id)
 
     async def finish(self) -> EpisodeResult:
         """Grade the episode and release it. Safe to call once."""
@@ -390,20 +393,7 @@ class AsyncEpisode:
                 Episode._raise_for(status, body)
             except (TrainerError, httpx.HTTPError) as exc:
                 unreleased = str(exc)
-        if payload is None:
-            result = self._ended
-        elif not payload.get("ok"):
-            raise TrainerError(
-                f"the terminal tool was refused: {payload.get('error')}",
-                code=TERMINAL_REFUSED_CODE,
-            )
-        else:
-            result = Episode._episode_result(payload)
-        if unreleased is not None:
-            warnings.warn(
-                f"the episode was graded but not released: {unreleased}", stacklevel=2
-            )
-        return result  # type: ignore[return-value]
+        return Episode._finish_result(payload, self._ended, unreleased)
 
 
 async def _release(
@@ -571,6 +561,8 @@ async def async_episode(
             headers=headers,
             transport=client,
         )
+        if keepalive_seconds is not None and keepalive_seconds <= 0:
+            raise ValueError("keepalive_seconds must be positive or None")
         if keepalive_seconds:
             pinger = asyncio.ensure_future(
                 _keepalive(client, f"{base}/ping", in_session, keepalive_seconds)
@@ -592,6 +584,15 @@ async def async_episode(
         )
 
 
+_PENDING_CLOSES: set[asyncio.Task[Any]] = set()
+
+
+def _on_close_done(task: asyncio.Task[Any]) -> None:
+    _PENDING_CLOSES.discard(task)
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        logger.warning("background episode release failed: %s", exc)
+
+
 async def _shielded(release: Any) -> None:
     """Run a release as one shielded task, so a second cancellation cannot stop it between its calls."""
     closing = asyncio.ensure_future(release)
@@ -600,5 +601,6 @@ async def _shielded(release: Any) -> None:
     except BaseException:
         # Cancelled while closing: the shielded task carries on and finishes the release on its own.
         if not closing.done():
-            closing.add_done_callback(lambda _: None)
+            _PENDING_CLOSES.add(closing)
+            closing.add_done_callback(_on_close_done)
         raise

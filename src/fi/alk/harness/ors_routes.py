@@ -53,7 +53,12 @@ class Releases(Protocol):
     def task_handles(self, environment: str, split: str) -> list[str]: ...
 
     def open_episode(
-        self, environment: str, *, split: str | None, index: int | None, task: str | None
+        self,
+        environment: str,
+        *,
+        split: str | None,
+        index: int | None,
+        task: str | None,
     ) -> Episode:
         """Resolve the task server-side and build its episode.
 
@@ -76,16 +81,23 @@ class Releases(Protocol):
 
 def _refuse(exc: OrsError) -> HTTPException:
     detail = f"{exc.code}: {exc.detail}" if exc.code else exc.detail
-    return HTTPException(status_code=exc.status, detail=detail, headers=exc.headers or None)
+    return HTTPException(
+        status_code=exc.status, detail=detail, headers=exc.headers or None
+    )
 
 
-def _shaped(tools: Sequence[PublicTool], fmt: str | None, **speech: Any) -> dict[str, Any]:
+def _shaped(
+    tools: Sequence[PublicTool],
+    fmt: str | None,
+    *,
+    speech_tool: str | None = ors_adapter._UNSET,
+) -> dict[str, Any]:
     """The tools in the asked format; an unknown format is a 400 that lists the supported ones.
 
     ``speech_tool=`` (a name, or None for no conversation) is passed only where an episode is known.
     """
     try:
-        return ors_adapter.tools_response(tools, fmt, **speech)
+        return ors_adapter.tools_response(tools, fmt, speech_tool=speech_tool)
     except ors_adapter.UnknownToolFormat as exc:
         raise HTTPException(
             status_code=400,
@@ -215,9 +227,12 @@ def ors_router(
         has_index = body.split is not None and body.index is not None
         if has_task == has_index or (body.split is None) != (body.index is None):
             raise HTTPException(
-                status_code=400, detail="give exactly one of task_spec, or split with index"
+                status_code=400,
+                detail="give exactly one of task_spec, or split with index",
             )
-        if not has_task and body.split not in [one.name for one in releases.splits(environment)]:
+        if not has_task and body.split not in [
+            one.name for one in releases.splits(environment)
+        ]:
             raise HTTPException(status_code=400, detail="Invalid split")
         # One create or teardown at a time per session: two creates would each lease a lane for a session that can
         # hold one, and a delete beside a create would forget a lane the create is still taking.
@@ -241,7 +256,9 @@ def ors_router(
                 detail = f"unknown task: {exc}" if has_task else "Invalid index"
                 raise HTTPException(status_code=400, detail=detail) from exc
             try:
-                return ors_adapter.create_episode(session, episode)  # closes the episode if it refuses
+                return ors_adapter.create_episode(
+                    session, episode
+                )  # closes the episode if it refuses
             except OrsError as exc:
                 raise _refuse(exc) from exc
 
@@ -271,7 +288,9 @@ def ors_router(
         body: _ToolCall,
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> StreamingResponse:
-        _episode(x_session_id)  # refuse before streaming: a status code can't follow a 200
+        _episode(
+            x_session_id
+        )  # refuse before streaming: a status code can't follow a 200
         session = _session(x_session_id)
 
         def stream() -> Iterator[str]:
@@ -284,7 +303,9 @@ def ors_router(
             )
 
         # The spec says a server returns SSE regardless of the Accept header.
-        return StreamingResponse(stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+        return StreamingResponse(
+            stream(), media_type="text/event-stream", headers=_SSE_HEADERS
+        )
 
     # --- finishing ---------------------------------------------------------------------
 
@@ -314,12 +335,16 @@ def ors_router(
         # 308 keeps the method and body, which a POST to /call needs.
         target = f"/{_environment(None)}{request.url.path}"
         return RedirectResponse(
-            f"{target}?{request.url.query}" if request.url.query else target, status_code=308
+            f"{target}?{request.url.query}" if request.url.query else target,
+            status_code=308,
         )
 
     for path in ("/splits", "/tasks", "/tools", "/task_tools", "/prompt", "/call"):
         router.add_api_route(
-            path, _to_default_environment, methods=["GET", "POST"], include_in_schema=False
+            path,
+            _to_default_environment,
+            methods=["GET", "POST"],
+            include_in_schema=False,
         )
 
     return router

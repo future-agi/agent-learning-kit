@@ -248,7 +248,7 @@ async def act(episode: Any, name: str, arguments: Any) -> tuple[str, bool]:
     parsed = parse_arguments(arguments)
     if isinstance(parsed, str):
         return f"error: {parsed}", False
-    result = await episode.call(name, **parsed)
+    result = await episode._call(name, parsed)
     return observation(result), result.finished
 
 
