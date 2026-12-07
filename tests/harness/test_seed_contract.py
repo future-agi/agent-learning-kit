@@ -1123,6 +1123,60 @@ def test_builder_waits_for_controller_acceptance(tmp_path, monkeypatch, capsys):
     assert "waiting for controller acceptance" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("refuse_start", [False, True], ids=["accepted", "refused"])
+def test_waiting_builder_requires_the_final_starting_check(tmp_path, monkeypatch, refuse_start):
+    from fi.alk.harness.job import FailureDomain, HarnessFailure, HarnessStage
+
+    runtime = _real_world(_builder(tmp_path, monkeypatch, marker=False))
+    calls = _watch_authoring(monkeypatch)
+    checked = []
+    validate = seed_contract.validate_seed
+
+    def validate_first(path, output):
+        result = validate(path, output)
+        assert result is None
+        checked.append("seed")
+        return result
+
+    def starting_check(*_args):
+        assert checked == ["seed"]
+        checked.append("starting")
+        # The controller has validated the seed, but must not release the waiting builder.
+        assert not _marker(tmp_path).exists()
+        assert not (runtime.workspace / "contract.json").exists()
+        assert not runtime.order
+        if refuse_start:
+            return HarnessFailure(
+                domain=FailureDomain.PLATFORM_SYNC,
+                stage=HarnessStage.UNDERSTANDING_AGENT,
+                code="starting_environment_unavailable",
+                message="The starting environment is unavailable.",
+                retryable=False,
+            )
+        return None
+
+    def controller_runs(_seconds):
+        assert _build(tmp_path, *_seeded(tmp_path)) == (EXIT_REFUSED if refuse_start else 0)
+
+    monkeypatch.setattr(seed_contract, "validate_seed", validate_first)
+    monkeypatch.setattr(authoring_entrypoint, "_starting_environment_failure", starting_check)
+    monkeypatch.setattr("fi.alk.harness.hosted_chat_entrypoint.time.sleep", controller_runs)
+    if refuse_start:
+        with pytest.raises(RuntimeError, match="build stopped"):
+            _open(runtime)
+        assert not runtime.order
+        assert not (runtime.workspace / "contract.json").exists()
+        assert not (runtime.workspace / SEED_RESULT).exists()
+        assert not _marker(tmp_path).exists()
+        assert json.loads((runtime.workspace / "failure.json").read_text())["code"] == "starting_environment_unavailable"
+        assert calls == []
+    else:
+        assert _open(runtime).contract is not None
+        assert _outcome(tmp_path) == {"seed": "used", "differs": []}
+        assert calls == ["compose", "await"]
+    assert checked == ["seed", "starting"]
+
+
 @pytest.mark.parametrize("stop", ["refused", "canceled", "failed"])
 def test_controller_stop_while_waiting_never_opens_a_reading(tmp_path, monkeypatch, stop):
     runtime = _real_world(_builder(tmp_path, monkeypatch, marker=False))
