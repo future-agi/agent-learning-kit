@@ -1,0 +1,224 @@
+"""Tests for the embedded subprocess HTTP bridge (`subprocess_http_adapter.py`)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from fi.alk.harness.bundle_author_v2 import _subprocess_adapter_source
+
+
+def _start_adapter(monkeypatch, command: list[str], input_spec: dict | None = None):
+    monkeypatch.setenv("ALK_SUBPROCESS_COMMAND", json.dumps(command))
+    if input_spec is None:
+        monkeypatch.delenv("ALK_SUBPROCESS_INPUT", raising=False)
+    else:
+        monkeypatch.setenv("ALK_SUBPROCESS_INPUT", json.dumps(input_spec))
+    namespace = {"__name__": "compiled_command_bridge"}
+    exec(_subprocess_adapter_source(), namespace)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), namespace["Handler"])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _post_invoke(server: ThreadingHTTPServer, content: str) -> tuple[int, dict]:
+    port = server.server_address[1]
+    body = json.dumps(
+        {
+            "thread_id": "t1",
+            "messages": [{"role": "user", "content": content}],
+            "new_message": {"role": "user", "content": content},
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/invoke",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
+def test_temp_file_mode_invokes_argparse_file_cli_and_cleans_up_temp_dir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cli_script = tmp_path / "file_cli.py"
+    cli_script.write_text(
+        "import argparse, json, os, stat\n"
+        "from pathlib import Path\n"
+        "parser = argparse.ArgumentParser()\n"
+        "sub = parser.add_subparsers(dest='cmd', required=True)\n"
+        "run_parser = sub.add_parser('run')\n"
+        "run_parser.add_argument('transcripts', nargs='+', type=Path)\n"
+        "args = parser.parse_args()\n"
+        "path = args.transcripts[0]\n"
+        "dir_mode = stat.S_IMODE(path.parent.stat().st_mode)\n"
+        "print(json.dumps({\n"
+        "    'filename': path.name,\n"
+        "    'parent': str(path.parent),\n"
+        "    'dir_mode': dir_mode,\n"
+        "    'text': path.read_text(encoding='utf-8'),\n"
+        "    'env_msg': os.environ.get('ALK_USER_MESSAGE'),\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    server, thread = _start_adapter(
+        monkeypatch,
+        command=[sys.executable, str(cli_script), "run"],
+        input_spec={"mode": "temp_file", "arg_index": 3, "filename": "transcript.txt"},
+    )
+    try:
+        transcript = "Meeting: Standup\nAttendees: Priya Nair\n\nPriya: I'll fix CI."
+        status, body = _post_invoke(server, transcript)
+        assert status == 200
+        payload = json.loads(body["content"])
+        assert payload["filename"] == "transcript.txt"
+        assert payload["text"] == transcript
+        assert payload["env_msg"] == transcript
+        assert payload["dir_mode"] == 0o700
+        assert not Path(payload["parent"]).exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_temp_file_mode_cleans_up_temp_dir_on_command_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    failing_cli = tmp_path / "fail_cli.py"
+    failing_cli.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "path = Path(sys.argv[1])\n"
+        "sys.stderr.write(f'TEMP_DIR={path.parent}\\n')\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    server, thread = _start_adapter(
+        monkeypatch,
+        command=[sys.executable, str(failing_cli)],
+        input_spec={"mode": "temp_file", "arg_index": 2, "filename": "input.txt"},
+    )
+    try:
+        status, body = _post_invoke(server, "some transcript")
+        assert status == 500
+        assert "submitted command exited 2" in body["error"]
+        marker = "TEMP_DIR="
+        assert marker in body["error"]
+        temp_dir = body["error"].split(marker, 1)[1].splitlines()[0].strip()
+        assert not Path(temp_dir).exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_argv_mode_passes_message_as_literal_argv_without_shell_expansion(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cli_script = tmp_path / "argv_cli.py"
+    cli_script.write_text(
+        "import json, sys\n"
+        "print(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}))\n",
+        encoding="utf-8",
+    )
+    server, thread = _start_adapter(
+        monkeypatch,
+        command=[sys.executable, str(cli_script), "--prompt", "--json"],
+        input_spec={"mode": "argv", "arg_index": 3},
+    )
+    try:
+        hostile_message = "hello; echo pwned && $HOME\n'quoted' \"double\""
+        status, body = _post_invoke(server, hostile_message)
+        assert status == 200
+        payload = json.loads(body["content"])
+        assert payload["argv"] == ["--prompt", hostile_message, "--json"]
+        assert payload["stdin"] == ""
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_stdin_text_mode_pipes_raw_utterance(tmp_path: Path, monkeypatch) -> None:
+    cli_script = tmp_path / "stdin_cli.py"
+    cli_script.write_text(
+        "import json, os, sys\n"
+        "print(json.dumps({'stdin': sys.stdin.read(), 'env_msg': os.environ.get('ALK_USER_MESSAGE')}))\n",
+        encoding="utf-8",
+    )
+    server, thread = _start_adapter(
+        monkeypatch,
+        command=[sys.executable, str(cli_script)],
+        input_spec={"mode": "stdin_text"},
+    )
+    try:
+        status, body = _post_invoke(server, "raw plain text input")
+        assert status == 200
+        payload = json.loads(body["content"])
+        assert payload["stdin"] == "raw plain text input"
+        assert payload["env_msg"] == "raw plain text input"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_stdin_json_default_when_alk_subprocess_input_unset(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cli_script = tmp_path / "json_cli.py"
+    cli_script.write_text(
+        "import json, sys\n"
+        "data = json.loads(sys.stdin.read())\n"
+        "print(data['new_message']['content'])\n",
+        encoding="utf-8",
+    )
+    server, thread = _start_adapter(
+        monkeypatch,
+        command=[sys.executable, str(cli_script)],
+        input_spec=None,
+    )
+    try:
+        status, body = _post_invoke(server, "legacy json turn")
+        assert status == 200
+        assert body["content"] == "legacy json turn"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "bad_input_spec",
+    [
+        {"mode": "unknown_mode"},
+        {"mode": "temp_file", "arg_index": 0, "filename": "input.txt"},
+        {"mode": "temp_file", "arg_index": True, "filename": "input.txt"},
+        {"mode": "temp_file", "arg_index": 99, "filename": "input.txt"},
+        {"mode": "temp_file", "arg_index": 2, "filename": "../escape.txt"},
+        {"mode": "temp_file", "arg_index": 2, "filename": ""},
+        {"mode": "argv", "arg_index": 2, "filename": "x.txt"},
+        {"mode": "argv", "arg_index": 0},
+        {"mode": "argv"},
+    ],
+)
+def test_adapter_fails_closed_on_invalid_input_spec(monkeypatch, bad_input_spec) -> None:
+    monkeypatch.setenv("ALK_SUBPROCESS_COMMAND", json.dumps([sys.executable, "main.py"]))
+    monkeypatch.setenv("ALK_SUBPROCESS_INPUT", json.dumps(bad_input_spec))
+    namespace = {"__name__": "compiled_command_bridge"}
+    with pytest.raises(RuntimeError, match="ALK_SUBPROCESS_INPUT"):
+        exec(_subprocess_adapter_source(), namespace)

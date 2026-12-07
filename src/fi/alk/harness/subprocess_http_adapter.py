@@ -2,7 +2,8 @@
 
 This is the lowest-common-denominator runtime boundary for a repository that ships a runnable
 command but no server or importable ``agent_callback``.  The submitted command remains the code
-under test.  Each turn is supplied both as JSON on stdin and through explicit environment
+under test.  Each turn is supplied via ``ALK_SUBPROCESS_INPUT`` (JSON stdin by default, raw text
+stdin, a literal argv slot, or a private per-turn temp file path) alongside explicit environment
 variables, and its stdout is returned as the assistant response.
 
 Repositories can opt into the richer callback or HTTP contracts without using this adapter.
@@ -15,12 +16,26 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
+from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+class InputMode(str, Enum):
+    STDIN_JSON = "stdin_json"
+    STDIN_TEXT = "stdin_text"
+    ARGV = "argv"
+    TEMP_FILE = "temp_file"
+
+
+_VALID_MODES = frozenset(member.value for member in InputMode)
 
 
 def _command() -> list[str]:
@@ -32,7 +47,47 @@ def _command() -> list[str]:
     return value
 
 
+def _input_spec(command: list[str]) -> dict[str, Any]:
+    raw = os.environ.get("ALK_SUBPROCESS_INPUT", "").strip()
+    if not raw:
+        return {"mode": InputMode.STDIN_JSON}
+    try:
+        spec = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"ALK_SUBPROCESS_INPUT must be valid JSON: {exc}") from exc
+    if not isinstance(spec, dict):
+        raise RuntimeError("ALK_SUBPROCESS_INPUT must be a JSON object")
+    raw_mode = spec.get("mode")
+    if not isinstance(raw_mode, str) or raw_mode not in _VALID_MODES:
+        raise RuntimeError(f"ALK_SUBPROCESS_INPUT has unsupported mode: {raw_mode!r}")
+    mode = InputMode(raw_mode)
+    normalized: dict[str, Any] = {"mode": mode}
+    if mode in {InputMode.ARGV, InputMode.TEMP_FILE}:
+        arg_index = spec.get("arg_index")
+        if (
+            isinstance(arg_index, bool)
+            or not isinstance(arg_index, int)
+            or arg_index < 1
+            or arg_index > len(command)
+        ):
+            raise RuntimeError(
+                f"ALK_SUBPROCESS_INPUT arg_index must be an int in [1, {len(command)}]"
+            )
+        normalized["arg_index"] = arg_index
+    if mode is InputMode.TEMP_FILE:
+        filename = spec.get("filename")
+        if filename is None:
+            filename = "input.txt"
+        if not isinstance(filename, str) or not _FILENAME_PATTERN.fullmatch(filename):
+            raise RuntimeError(f"ALK_SUBPROCESS_INPUT filename is invalid: {filename!r}")
+        normalized["filename"] = filename
+    elif spec.get("filename") is not None:
+        raise RuntimeError("ALK_SUBPROCESS_INPUT filename is only valid for temp_file mode")
+    return normalized
+
+
 COMMAND = _command()
+INPUT_SPEC = _input_spec(COMMAND)
 
 
 def _response_text(stdout: str, stderr: str) -> str:
@@ -73,15 +128,41 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
         "ALK_MESSAGES_JSON": json.dumps(messages, separators=(",", ":"), ensure_ascii=False),
     }
     timeout = float(os.environ.get("ALK_SUBPROCESS_TIMEOUT_SECONDS", "110"))
-    completed = subprocess.run(  # noqa: S603 - argv is sealed in the bundle manifest
-        COMMAND,
-        input=encoded,
-        text=True,
-        capture_output=True,
-        env=environment,
-        timeout=timeout,
-        check=False,
-    )
+    mode = INPUT_SPEC["mode"]
+    temp_dir: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if mode is InputMode.TEMP_FILE:
+            temp_dir = tempfile.TemporaryDirectory(prefix="alk-input-")
+            os.chmod(temp_dir.name, 0o700)
+            input_path = Path(temp_dir.name) / INPUT_SPEC["filename"]
+            input_path.write_text(utterance, encoding="utf-8")
+            os.chmod(input_path, 0o600)
+            arg_index = INPUT_SPEC["arg_index"]
+            argv = [*COMMAND[:arg_index], str(input_path), *COMMAND[arg_index:]]
+            stdin_payload = ""
+        elif mode is InputMode.ARGV:
+            arg_index = INPUT_SPEC["arg_index"]
+            argv = [*COMMAND[:arg_index], utterance, *COMMAND[arg_index:]]
+            stdin_payload = ""
+        elif mode is InputMode.STDIN_TEXT:
+            argv = COMMAND
+            stdin_payload = utterance
+        else:
+            argv = COMMAND
+            stdin_payload = encoded
+
+        completed = subprocess.run(  # noqa: S603 - argv is sealed in the bundle manifest
+            argv,
+            input=stdin_payload,
+            text=True,
+            capture_output=True,
+            env=environment,
+            timeout=timeout,
+            check=False,
+        )
+    finally:
+        if temp_dir is not None:
+            temp_dir.cleanup()
     if completed.returncode:
         streams = [
             (name, output)

@@ -336,6 +336,23 @@ Find, in roughly this order:
    HTTP, the runtime command must start the long-running web or API server the source documents
    for it, never a terminal REPL that reads a console.
 
+   **Noninteractive CLI agents (`kind: "command"`).** When a repository ships a noninteractive
+   one-shot CLI (and no HTTP server, `agent_callback`, or `langgraph.json`), declare
+   `interface: {"kind": "command", "protocol": "fi.alk", "command_input": ...}` and set
+   `conversational: false` if it processes a single input task per run:
+   - **File-argument CLI** (e.g. `argparse` / `click` taking a file path like `python -m m2a.cli run <file>`):
+     put `"{{input_file}}"` as the exact argv element where the file path goes and set
+     `command_input: {"mode": "temp_file", "filename": "transcript.txt"}` (using the extension the
+     CLI expects). ALK writes each turn's input to a private per-turn temp file, passes its path,
+     and cleans it up afterward.
+   - **Argv-prompt CLI** (e.g. `python agent.py --prompt <text>`): put `"{{new_message_content}}"`
+     as the exact argv element and set `command_input: {"mode": "argv"}`.
+   - **Plain-stdin CLI** (reads raw text from `sys.stdin`): set `command_input: {"mode": "stdin_text"}`
+     with a literal `command`.
+   - **ALK JSON stdin / `ALK_USER_MESSAGE` CLI**: omit `command_input` (defaults to `stdin_json`).
+   Never use `kind: "command"` for an interactive `input()` REPL, and never embed placeholders
+   inside a flag string (`--file={{input_file}}`) or in `command[0]`.
+
    **A LangGraph app comes first.** Before choosing a command or an HTTP interface, look for a
    `langgraph.json` that names a graph. When the requirements the app installs have no
    `langgraph-cli` (and no Compose file or Dockerfile of the app installs it), `langgraph dev` and

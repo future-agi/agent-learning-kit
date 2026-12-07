@@ -50,6 +50,8 @@ from .contract import (
     prompt_quote,
     CALL_DIRECTIONS,
     AgentContract,
+    CommandInput,
+    CommandInputMode,
     Runtime,
     RuntimeInterface,
     ToolEntry,
@@ -1952,6 +1954,23 @@ def contract_tools(
                                 "completed_tools": CompletedToolRows.model_json_schema(),
                                 "completed_tool_events": events_schema,
                                 "local_auth": LocalHttpAuth.model_json_schema(),
+                                "command_input": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "description": RuntimeInterface.model_fields["command_input"].description,
+                                    "properties": {
+                                        "mode": {
+                                            "type": "string",
+                                            "enum": [member.value for member in CommandInputMode],
+                                            "description": CommandInput.model_fields["mode"].description,
+                                        },
+                                        "filename": {
+                                            "type": "string",
+                                            "pattern": r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+                                            "description": CommandInput.model_fields["filename"].description,
+                                        },
+                                    },
+                                },
                                 "setup_secrets": {
                                     "type": "object",
                                     "additionalProperties": {"type": "string"},
