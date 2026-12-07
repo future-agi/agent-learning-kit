@@ -572,3 +572,87 @@ def test_mid_string_try_again_message_stays_whole_in_stopped_batch_reason(
     unrun = result.eval_results[1]
     assert unrun.output is None
     assert server_message in unrun.reason
+
+
+@pytest.mark.parametrize("status", [402, 429])
+@pytest.mark.parametrize("size", [1, 3])
+def test_refusal_stop_filling_batch_returns_exact_size_and_stopped_status(status, size):
+    texts = [f"item-{i}" for i in range(size)]
+    with _FakeBackend([_denial(status, completed=size)]) as backend:
+        result = _evaluate(backend, texts)
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == size
+    assert [r.eval_id for r in result.eval_results] == [f"eval-{i}" for i in range(size)]
+    assert all(r.output == "Passed" for r in result.eval_results)
+    assert result.stopped_status_code == status
+
+
+@pytest.mark.parametrize("size", [1, 3])
+def test_500_stop_filling_batch_returns_exact_size_and_stopped_status(size):
+    reply = (
+        500,
+        {
+            "status": False,
+            "code": "server_error",
+            "message": "stopped after grading",
+            "completed_results": [_completed(i) for i in range(size)],
+            "failed_index": size,
+        },
+    )
+    texts = [f"item-{i}" for i in range(size)]
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, texts)
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == size
+    assert [r.eval_id for r in result.eval_results] == [f"eval-{i}" for i in range(size)]
+    assert all(r.output == "Passed" for r in result.eval_results)
+    assert result.stopped_status_code == 500
+
+
+@pytest.mark.parametrize("status", [400, 402, 429, 500])
+def test_partial_stop_sets_stopped_status_and_keeps_unrun_row_status(status):
+    reply = (
+        status,
+        {
+            "status": False,
+            "message": f"stopped with {status}",
+            "completed_results": [_completed(0), _completed(1)],
+            "failed_index": 2,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert [r.eval_id for r in result.eval_results[:2]] == ["eval-0", "eval-1"]
+    assert result.eval_results[2].output is None
+    assert result.eval_results[2].status_code == status
+    assert result.stopped_status_code == status
+
+
+def test_200_and_generic_failure_leave_stopped_status_code_none():
+    ok_reply = (
+        200,
+        {"status": True, "result": [{"evaluations": [_completed(0)]}]},
+    )
+    with _FakeBackend([ok_reply]) as backend:
+        ok_result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(ok_result.eval_results) == 1
+    assert ok_result.eval_results[0].output == "Passed"
+    assert ok_result.stopped_status_code is None
+
+    bad_request_reply = (400, {"status": False, "message": "bad input"})
+    with _FakeBackend([bad_request_reply]) as backend:
+        err_result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(err_result.eval_results) == 1
+    assert err_result.eval_results[0].output is None
+    assert err_result.eval_results[0].status_code == 400
+    assert err_result.stopped_status_code is None
+
