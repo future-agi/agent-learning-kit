@@ -175,12 +175,17 @@ def _evaluator_only_texts(world_root: Path | None) -> list[tuple[str, str]]:
     return texts
 
 
+def _field(record: Any, name: str) -> Any:
+    return record.get(name) if isinstance(record, Mapping) else getattr(record, name, None)
+
+
 def _takes_part(scenario: Scenario, actor: Mapping[str, Any]) -> bool:
     actor_id = actor.get("id")
-    start = getattr(scenario, "starts_with", None)
-    if isinstance(start, dict) and start.get("actor") == actor_id:
+    if not actor_id:
+        return False
+    if _field(getattr(scenario, "starts_with", None), "actor") == actor_id:
         return True
-    return any(isinstance(one, dict) and one.get("id") == actor_id for one in getattr(scenario, "actors", None) or [])
+    return any(_field(one, "id") == actor_id for one in getattr(scenario, "actors", None) or [])
 
 
 def leaks(
@@ -242,14 +247,17 @@ def leaks(
     conversational = getattr(contract, "conversational", True) if contract is not None else True
     agent_fields = [("persona.initial_message", initial)]
     agent_fields += [(f"variables.{key}", text) for key, value in variables.items() for text in _strings(value)]
-    if not conversational:
+    start = getattr(scenario, "starts_with", None)
+    if start is not None:
+        agent_fields.append(("starts_with.text", _field(start, "text") or ""))
+    elif not conversational:
         agent_fields.append(("instruction", instruction))
     visible += [("tested agent", field_name, text) for field_name, text in agent_fields]
     for actor in actors or []:
         if not isinstance(actor, dict) or not _takes_part(scenario, actor):
             continue
         label = str(actor.get("name") or actor.get("id") or "actor")
-        for key in ("instructions", "instruction", "brief", "knowledge"):
+        for key in ("instructions", "instruction", "brief", "prompt", "knowledge"):
             for text in _strings(actor.get(key)):
                 visible.append(("actor", f"{label}.{key}", text))
 
@@ -266,9 +274,10 @@ def leaks(
         if not tokens:
             continue
         sources = list(grader)
-        if who == "tested agent" and conversational and field_name == "persona.initial_message":
-            # On a conversational agent the instruction is the simulated person's; repeating it as the
-            # opening message hands the whole hidden instruction to the tested agent.
+        if who == "tested agent" and (
+            field_name == "starts_with.text" or (conversational and field_name == "persona.initial_message")
+        ):
+            # An opening message should not repeat the hidden instruction.
             sources.append(("instruction", instruction))
         for grader_field, grader_text in sources:
             grader_tokens = _tokens(grader_text)

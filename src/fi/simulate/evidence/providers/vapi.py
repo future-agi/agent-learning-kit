@@ -95,6 +95,8 @@ class VapiEvidenceSource:
         try:
             if not call_id and self._config.call_id_source == "polling_window":
                 call_id = await self._locate_call_id()
+                if not call_id:
+                    return self._unavailable("vapi_call_not_matched")
             if not call_id:
                 return self._unavailable("vapi_call_id_missing")
             call_payload = await self._poll_call(call_id)
@@ -125,6 +127,8 @@ class VapiEvidenceSource:
         deadline = (
             asyncio.get_running_loop().time() + self._config.poll_deadline_seconds
         )
+        callee = self._context.callee_phone
+        callee_id = await self._resolve_phone_number_id(callee) if callee else None
         while True:
             response = await self._client.get("/call", params=params)
             response.raise_for_status()
@@ -135,7 +139,8 @@ class VapiEvidenceSource:
                 if _matches_call_numbers(
                     call,
                     caller=self._context.caller_phone,
-                    callee=self._context.callee_phone,
+                    callee=callee,
+                    callee_id=callee_id,
                 )
             ]
             if matches:
@@ -151,6 +156,32 @@ class VapiEvidenceSource:
             if asyncio.get_running_loop().time() >= deadline:
                 return None
             await asyncio.sleep(self._config.poll_interval_seconds)
+
+    async def _resolve_phone_number_id(self, callee: str) -> str | None:
+        target = _normalized_phone(callee)
+        if not target:
+            return None
+        try:
+            response = await self._client.get("/phone-number", params={"limit": 1000})
+            response.raise_for_status()
+            numbers = response.json()
+        except (httpx.HTTPError, ValueError):
+            return None
+        if not isinstance(numbers, list):
+            return None
+        for phone in numbers:
+            if not isinstance(phone, dict):
+                continue
+            number = phone.get("number")
+            phone_id = phone.get("id")
+            if (
+                isinstance(number, str)
+                and _normalized_phone(number) == target
+                and isinstance(phone_id, str)
+                and phone_id.strip()
+            ):
+                return phone_id
+        return None
 
     async def _poll_call(self, call_id: str) -> dict[str, Any]:
         deadline = (
@@ -299,22 +330,22 @@ def _matches_call_numbers(
     *,
     caller: str | None,
     callee: str | None,
+    callee_id: str | None,
 ) -> bool:
     if caller:
         customer = payload.get("customer") or {}
         if _normalized_phone(customer.get("number")) != _normalized_phone(caller):
             return False
     if callee:
-        phone_number = payload.get("phoneNumber") or {}
-        target_number = (
-            phone_number.get("number")
+        phone_number = payload.get("phoneNumber")
+        target_number = _normalized_phone(
+            (phone_number.get("number") if isinstance(phone_number, dict) else None)
             or payload.get("phoneNumberNumber")
             or payload.get("toNumber")
         )
-        if target_number and _normalized_phone(target_number) != _normalized_phone(
-            callee
-        ):
-            return False
+        if target_number and target_number == _normalized_phone(callee):
+            return True
+        return callee_id is not None and payload.get("phoneNumberId") == callee_id
     return True
 
 

@@ -113,11 +113,14 @@ class RetellEvidenceSource:
     async def _locate_and_fetch_call(self) -> dict[str, Any] | None:
         assert self._context is not None
         context = self._context
+        deadline = (
+            asyncio.get_running_loop().time() + self._config.poll_deadline_seconds
+        )
         if (
             self._config.call_id_source in _HINT_CALL_ID_SOURCES
             and context.call_id_hint
         ):
-            return await self._poll_call(context.call_id_hint)
+            return await self._poll_call(context.call_id_hint, deadline)
         window = self._config.polling_window_seconds
         if not window:
             return None
@@ -137,9 +140,7 @@ class RetellEvidenceSource:
                 "op": "eq",
                 "value": context.caller_phone,
             }
-        deadline = (
-            asyncio.get_running_loop().time() + self._config.poll_deadline_seconds
-        )
+        started_ms = int(started.timestamp() * 1000)
         while True:
             response = await self._client.post(
                 "/v3/list-calls",
@@ -147,32 +148,22 @@ class RetellEvidenceSource:
             )
             response.raise_for_status()
             payload = response.json()
-            candidates = _select_calls(payload)
-            terminal = [
+            candidates = (
                 item
-                for item in candidates
-                if str(item.get("call_status") or "").lower() in _TERMINAL_STATUSES
-            ]
-            if terminal:
-                # Fetch the full call payload for the newest terminal match.
-                terminal.sort(
-                    key=lambda item: (
-                        item.get("end_timestamp") or item.get("start_timestamp") or 0
-                    ),
-                    reverse=True,
-                )
-                call_id = terminal[0].get("call_id")
-                if call_id:
-                    return await self._get_call(str(call_id))
+                for item in _select_calls(payload)
+                if item.get("call_id")
+                and isinstance(item.get("start_timestamp"), (int, float))
+                and started_ms <= item["start_timestamp"] <= upper
+            )
+            newest = max(candidates, key=lambda item: item["start_timestamp"], default=None)
+            if newest is not None:
+                return await self._poll_call(str(newest["call_id"]), deadline)
             if asyncio.get_running_loop().time() >= deadline:
                 return None
             await asyncio.sleep(self._config.poll_interval_seconds)
 
-    async def _poll_call(self, call_id: str) -> dict[str, Any] | None:
-        # Mirrors vapi._poll_call: Retell fills transcript/recording asynchronously.
-        deadline = (
-            asyncio.get_running_loop().time() + self._config.poll_deadline_seconds
-        )
+    async def _poll_call(self, call_id: str, deadline: float) -> dict[str, Any] | None:
+        # Retell fills transcript/recording asynchronously.
         while True:
             payload = await self._get_call(call_id)
             if payload is None:

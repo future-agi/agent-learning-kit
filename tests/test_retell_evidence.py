@@ -119,8 +119,10 @@ def test_retell_originator_response_uses_exact_call_id(tmp_path) -> None:
     assert requested_paths == ["/v2/get-call/call_retell_123"]
 
 
-def test_retell_polling_uses_v3_typed_filters(tmp_path) -> None:
+def test_retell_polling_window_polls_the_newest_call_by_start_time(tmp_path) -> None:
     requests: list[httpx.Request] = []
+    started = datetime(2026, 7, 30, 10, 0, tzinfo=timezone.utc)
+    started_ms = int(started.timestamp() * 1000)
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
@@ -130,46 +132,65 @@ def test_retell_polling_uses_v3_typed_filters(tmp_path) -> None:
                 json={
                     "calls": [
                         {
+                            "call_id": "earlier_dial",
+                            "call_status": "not_connected",
+                            "start_timestamp": started_ms + 1_000,
+                        },
+                        {
                             "call_id": "call_retell_456",
+                            "call_status": "ongoing",
+                            "start_timestamp": started_ms + 3_000,
+                        },
+                        {
+                            "call_id": "previous",
                             "call_status": "ended",
-                            "end_timestamp": 1_753_881_600_000,
-                        }
+                            "start_timestamp": started_ms - 40_000,
+                            "end_timestamp": started_ms + 5_000,
+                        },
                     ]
                 },
             )
         if request.url.path == "/v2/get-call/call_retell_456":
-            return httpx.Response(200, json={"call_id": "call_retell_456"})
+            status = "ongoing" if len(requests) == 2 else "ended"
+            return httpx.Response(
+                200, json={"call_id": "call_retell_456", "call_status": status}
+            )
         raise AssertionError(request.url.path)
 
-    async def run() -> dict:
-        client = httpx.AsyncClient(
+    async def run():
+        async with httpx.AsyncClient(
             base_url="https://api.retellai.com",
             transport=httpx.MockTransport(handler),
-        )
-        source = RetellEvidenceSource(
-            ProviderEvidenceConfig(
-                provider="retell",
-                call_id_source="polling_window",
-                polling_window_seconds=60,
-            ),
-            api_key="test-key",
-            client=client,
-        )
-        await source.connect(
-            EvidenceContext(
-                run_id="run_retell",
-                test_case_id="case_retell",
-                case_directory=tmp_path,
-                started_at=datetime(2026, 7, 30, 10, 0, tzinfo=timezone.utc),
-                caller_phone="+14155550100",
+        ) as client:
+            source = RetellEvidenceSource(
+                ProviderEvidenceConfig(
+                    provider="retell",
+                    call_id_source="polling_window",
+                    polling_window_seconds=60,
+                    poll_interval_seconds=0.01,
+                ),
+                api_key="test-key",
+                client=client,
             )
-        )
-        payload = await source._locate_and_fetch_call()
-        await client.aclose()
-        assert payload is not None
-        return payload
+            await source.connect(
+                EvidenceContext(
+                    run_id="run_retell",
+                    test_case_id="case_retell",
+                    case_directory=tmp_path,
+                    started_at=started,
+                    caller_phone="+14155550100",
+                )
+            )
+            return await source.fetch_final()
 
-    assert asyncio.run(run()) == {"call_id": "call_retell_456"}
+    result = asyncio.run(run())
+    assert result.summary.available
+    assert result.summary.metadata["call_id"] == "call_retell_456"
+    assert [request.url.path for request in requests] == [
+        "/v3/list-calls",
+        "/v2/get-call/call_retell_456",
+        "/v2/get-call/call_retell_456",
+    ]
     request_payload = json.loads(requests[0].content)
     filters = request_payload["filter_criteria"]
     assert filters["start_timestamp"]["type"] == "range"

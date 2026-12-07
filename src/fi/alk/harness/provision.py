@@ -25,7 +25,8 @@ import sys
 import tempfile
 import time
 import uuid
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Any
 from urllib import error as urllib_error
@@ -33,8 +34,8 @@ from urllib import request as urllib_request
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import yaml
+from pydantic import TypeAdapter, ValidationError
 
-from .packaging import PackagingKind, inspect_packaging
 from .generated_runtime import (
     GENERATED_DOCKERFILE,
     GeneratedRuntimeError,
@@ -42,18 +43,20 @@ from .generated_runtime import (
     can_generate_runtime,
     prepare_generated_runtime,
 )
+from .json_file import write_json_atomic
 from .livekit_source import infer_livekit_agent_name_from_source
-from .service_catalog import address, profile_for
+from .packaging import PackagingKind, inspect_packaging
 from .secrets import (
     CONTROLLER_CONNECTION_NAMES,
     RUNTIME_CONFIGURATION_NAMES_ENV,
     agent_value_name_reserved,
     client_name_reserved,
-    tool_credential_name,
     controller_name_reserved,
-    target_provider_aliases,
     runtime_configuration_value,
+    target_provider_aliases,
+    tool_credential_name,
 )
+from .service_catalog import address, profile_for
 
 logger = logging.getLogger(__name__)
 
@@ -130,21 +133,30 @@ class ProvisionedEnvironment:
     skipped_setting_names: list[str] = field(default_factory=list)
 
     def save(self, destination: Path) -> Path:
-        destination.mkdir(parents=True, exist_ok=True)
         target = destination / MANIFEST
-        target.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        write_json_atomic(target, asdict(self), sort_keys=False)
         return target
 
     @classmethod
     def load(cls, destination: Path) -> ProvisionedEnvironment | None:
         target = Path(destination) / MANIFEST
-        if not target.exists():
+        try:
+            record = target.read_bytes()
+        except FileNotFoundError:
             return None
-        record = json.loads(target.read_text(encoding="utf-8"))
-        # Keep the fields this kit knows: a newer kit may have written more (a rolled-back
-        # template reading a newer kit's record), and that must not stop the job.
-        known = {item.name for item in fields(cls)}
-        return cls(**{key: value for key, value in record.items() if key in known})
+        try:
+            # Validate known fields and ignore additions made by a newer kit.
+            return cls._record_adapter().validate_json(record, strict=True)
+        except ValidationError as exc:
+            raise ProvisionError(
+                f"Invalid environment record at {target}; restore it from a backup "
+                "or provision the environment in a new output directory."
+            ) from exc
+
+    @classmethod
+    @cache
+    def _record_adapter(cls) -> TypeAdapter[ProvisionedEnvironment]:
+        return TypeAdapter(cls)
 
 
 def compose_file(source: str | Path) -> Path | None:

@@ -1746,7 +1746,7 @@ def load_world_actors(world_root: Path) -> list[dict[str, Any]]:
     except (OSError, ValueError) as exc:
         logger.info("actors not read for the proof, so no actor's view is checked: %s", type(exc).__name__)
         return []
-    return [one if isinstance(one, dict) else getattr(one, "model_dump", lambda: {})() for one in loaded or []]
+    return [actor.model_dump() for actor in loaded.actors]
 
 
 def prove(
