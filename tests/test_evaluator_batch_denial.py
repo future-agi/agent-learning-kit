@@ -789,6 +789,35 @@ def test_explicit_is_async_false_blocks_on_a_batch():
     assert [r.eval_id for r in result.eval_results] == ["eval-0", "eval-1"]
 
 
+def test_guardrail_scanner_sends_one_blocking_request_and_never_polls(monkeypatch):
+    # A guardrail answers within its own timeout, so its eval is sent with
+    # is_async=False: one blocking POST, no poll GET and no poll sleep.
+    from fi.evals.core import cloud_registry
+    from fi.evals.guardrails.scanners.eval_delegate import EvalCategory, EvalDelegateScanner
+
+    clock = _FakeClock()
+    with _FakeBackend([_ran(1)]) as backend:
+        # Cached registry entry: no registry GET, so any GET here would be a poll.
+        monkeypatch.setitem(
+            cloud_registry._CACHE,
+            cloud_registry._cache_key(backend.url, API_KEY),
+            {"toxicity": {"name": "toxicity", "config": {"required_keys": ["output"]}}},
+        )
+        scanner = EvalDelegateScanner(categories=[EvalCategory.TOXICITY], prefer_local=False)
+        scanner._cloud_evaluator = _evaluator(backend, clock)
+        result = scanner.scan("Hello, have a pleasant day.")
+
+    assert len(backend.posts) == 1
+    assert backend.posts[0]["is_async"] is False
+    assert backend.posts[0]["eval_name"] == "toxicity"
+    assert backend.posts[0]["inputs"] == {"output": "Hello, have a pleasant day."}
+    assert backend.gets == []
+    assert clock.sleeps == []
+    # The blocking answer reached the scanner as a real verdict.
+    assert result.passed
+    assert result.metadata["category_results"]["toxicity"]["source"] == "cloud"
+
+
 def test_single_agent_row_with_cached_metadata_is_sent_once_as_async_and_polled(monkeypatch):
     from fi.evals.core import cloud_registry
 
@@ -987,6 +1016,38 @@ def test_post_first_hop_connect_failure_is_sent_again(no_sleep, failure):
     response = _client(session).request(_config(HttpMethod.POST))
     assert response.status_code == 200
     assert len(session.sends) == 2
+
+
+def test_evaluate_post_resent_after_a_first_hop_connect_failure_keeps_its_idempotency_key(
+    no_sleep, monkeypatch
+):
+    # The first POST attempt is refused before anything is sent; the retry goes
+    # to the fake server. Both attempts must carry the one key evaluate() minted.
+    first_attempt_keys: list[str | None] = []
+
+    def refused(kwargs):
+        # Copied now: the client may reuse (or change) the same headers dict.
+        first_attempt_keys.append(kwargs["headers"].get("Idempotency-Key"))
+        return _refused(kwargs)
+
+    def forwarded(kwargs):
+        return requests.request(**kwargs)
+
+    polls = {"row-0": [_row("row-0", "completed", "Passed")]}
+    with _FakeBackend([_accepted("row-0")], polls) as backend:
+        evaluator = _evaluator(backend)
+        session = _ScriptedSession(refused, forwarded)
+        monkeypatch.setattr(evaluator, "_session", session)
+        result = _evaluate(backend, ["a"], evaluator=evaluator)
+
+    # The refused POST, its retry, then the one poll.
+    assert [send["method"] for send in session.sends] == ["POST", "POST", "GET"]
+    assert len(backend.posts) == 1  # only the retry reached the server
+    key, = first_attempt_keys
+    assert key is not None and str(uuid.UUID(key)) == key and uuid.UUID(key).version == 4
+    assert backend.post_keys == [key]
+    assert backend.gets == ["row-0"] and backend.get_keys == [None]
+    assert [(r.eval_id, r.output) for r in result.eval_results] == [("row-0", "Passed")]
 
 
 def test_post_connect_failure_on_a_redirect_hop_is_sent_once(no_sleep):

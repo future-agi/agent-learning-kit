@@ -1,5 +1,5 @@
 import { Evaluator, EvalResponseHandler } from '../evaluator';
-import { HttpMethod, ResponseHandler } from '../core';
+import { BoundedExecutor, HttpClient, HttpMethod, ResponseHandler } from '../core';
 
 import axios from 'axios';
 import { __clearRegistryCache, loadRegistry } from '../core/cloudRegistry.js';
@@ -261,7 +261,7 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         const [config, handler] = mockRequest.mock.calls[0];
         expect(config.method).toBe(HttpMethod.POST);
         expect(config.json.is_async).toBe(false);
-        expect(config.retry_attempts).toBeUndefined();
+        expect(config.retry_attempts).toBe(1);
         expect(config.headers).toEqual({ 'Idempotency-Key': expect.stringMatching(UUID_V4) });
         expect(handler).toBe(EvalResponseHandler);
         expect(getCalls).toEqual([]);
@@ -378,8 +378,39 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(typeof mockRequest.mock.calls[0][1]).toBe('function');
         // Both explicit values carry a key on their single POST.
         expect(mockRequest.mock.calls[0][0].headers).toEqual({ 'Idempotency-Key': expect.stringMatching(UUID_V4) });
-        expect(mockRequest.mock.calls[0][0].retry_attempts).toBeUndefined();
+        // Neither explicit value lets the transport resend the evaluation.
+        expect(mockRequest.mock.calls[0][0].retry_attempts).toBe(1);
         expect(sleeps).toEqual([]);
+    });
+
+    it.each([
+        { kind: 'transport timeout', reply: () => Promise.reject(new Error('timeout of 200ms exceeded')) },
+        { kind: 'HTTP 503', reply: () => Promise.resolve({ status: 503, data: {} }) },
+    ])('sends an explicit isAsync=false POST exactly once through the real transport on a $kind', async ({ reply }) => {
+        // The real HttpClient.request retry loop over a stub axios instance.
+        const axiosRequest = jest.fn(reply);
+        const transport = {
+            _axiosInstance: { request: axiosRequest },
+            _executor: new BoundedExecutor(1, 1),
+            _defaultTimeout: 200, _defaultRetryAttempts: 3, _defaultRetryDelay: 1,
+        };
+        const realRequest = (config: any, handler?: any) => HttpClient.prototype.request.call(transport as any, config, handler);
+
+        // Control: without retry_attempts this transport sends the same POST three times.
+        await expect(realRequest({ method: HttpMethod.POST, url: EVAL_URL, json: {} }, EvalResponseHandler)).rejects.toThrow();
+        expect(axiosRequest).toHaveBeenCalledTimes(3);
+        axiosRequest.mockClear();
+
+        mockRequest.mockImplementation(realRequest);
+        const result = await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
+
+        expect(posts()).toHaveLength(1);
+        expect(axiosRequest).toHaveBeenCalledTimes(1);
+        expect(getCalls).toEqual([]);
+        expect(result).toEqual({
+            eval_results: [{ name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_REQUEST_FAILED', runtime: 0 }],
+            status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE', warnings: [],
+        });
     });
 
     it('backs off 2 s to 10 s and stops at one 600 s deadline without raising', async () => {
@@ -568,5 +599,41 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(result.eval_results[0]).toEqual({ name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_RESULT_INVALID', runtime: 0 });
         expect(result.eval_results[1]).toMatchObject({ eval_id: 'id-b', output: 0.4 });
         expect(result.status).toBe('incomplete');
+    });
+
+    const emptyInputs = { query: [] as string[], response: [] as string[] };
+
+    it.each([
+        { label: 'one acknowledgement', ids: ['id-a'], polls: ['id-a', 'id-a'] },
+        { label: 'two acknowledgements', ids: ['id-a', 'id-b'], polls: ['id-a', 'id-b', 'id-a'] },
+    ])('polls what the backend acknowledged for an empty input list: $label', async ({ ids, polls }) => {
+        route(ack(ids), { 'id-a': [pending, completed('id-a', 0.6)], 'id-b': [completed('id-b', 0.7)] });
+
+        const result = await evaluator.evaluate('factual_accuracy', emptyInputs);
+
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0][0]).toMatchObject({ json: { is_async: true, inputs: emptyInputs }, retry_attempts: 1 });
+        expect(getCalls.map(call => call.id)).toEqual(polls);
+        // One row per acknowledgement, in acknowledgement order, each with its eval_id.
+        expect(result.eval_results.map(row => [row?.eval_id, row?.output, row?.reason, row?.failure]))
+            .toEqual(ids.map(id => [id, id === 'id-a' ? 0.6 : 0.7, 'EVALUATION_COMPLETED', false]));
+        expect(result.status).toBe('completed');
+        expect(result.reasonCode).toBe('EVALUATION_COMPLETED');
+    });
+
+    it.each([
+        { kind: 'an empty id list', post: ack([]) },
+        { kind: 'an empty result', post: { status: true, result: [] } },
+    ])('reports an empty input list acknowledged with $kind as an explicit failure, never an empty completed', async ({ post }) => {
+        route(post, {});
+
+        const result = await evaluator.evaluate('factual_accuracy', emptyInputs);
+
+        expect(posts()).toHaveLength(1);
+        expect(getCalls).toEqual([]);
+        expect(result).toEqual({
+            eval_results: [{ name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_RESULT_INVALID', runtime: 0 }],
+            status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE', warnings: [],
+        });
     });
 });

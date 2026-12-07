@@ -510,12 +510,14 @@ export class Evaluator extends APIKeyAuth {
         }
 
         try {
+            // Exactly one submission: the transport must not resend this POST.
             const response = await this.request(
                 {
                     method: HttpMethod.POST,
                     url: `${this.baseUrl}/${Routes.evaluatev2}`,
                     json: finalApiPayload,
                     timeout: timeoutMs,
+                    retry_attempts: 1,
                     headers,
                 },
                 EvalResponseHandler
@@ -565,7 +567,12 @@ export class Evaluator extends APIKeyAuth {
         const groups = body.result;
         const evaluations = Array.isArray(groups) && groups.length === 1 && groups[0] && typeof groups[0] === 'object'
             ? groups[0].evaluations : undefined;
-        const rowCount = inputRowCount(payload.inputs);
+        const inputRows = inputRowCount(payload.inputs);
+        // An empty batch polls whatever the backend acknowledged (one slot per
+        // acknowledged entry, in order) rather than dropping it. With nothing
+        // acknowledged either, report an explicit failure, never an empty success.
+        const rowCount = inputRows > 0 ? inputRows : Array.isArray(evaluations) ? evaluations.length : 0;
+        if (rowCount === 0) return notSubmitted('EVALUATION_RESULT_INVALID');
 
         // The submitted batch determines the slots, not the number of ids returned.
         type RowState = 'pending' | 'completed' | 'failed' | 'incomplete';
