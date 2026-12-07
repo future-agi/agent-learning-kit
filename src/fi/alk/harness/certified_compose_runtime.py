@@ -33,6 +33,32 @@ class ComposeRuntimeError(RuntimeError):
     pass
 
 
+def _services_healthy(services: dict, status: str) -> bool:
+    """Only dependencies awaited for successful completion may exit cleanly."""
+    one_shots = {
+        name
+        for service in services.values()
+        if isinstance(dependencies := service.get("depends_on"), dict)
+        for name, dependency in dependencies.items()
+        if isinstance(dependency, dict) and dependency.get("condition") == "service_completed_successfully"
+    }
+    # Compose versions emit either an array or one JSON object per line.
+    if status.lstrip().startswith("["):
+        rows = json.loads(status)
+    else:
+        rows = [json.loads(line) for line in status.splitlines() if line.strip()]
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(name := row.get("Service"), str):
+            return False
+        if row.get("State") != "running" and not (
+            name in one_shots and row.get("State") == "exited" and str(row.get("ExitCode")) == "0"
+        ):
+            return False
+        seen.add(name)
+    return seen == set(services)
+
+
 def _bundle_context_excludes(bundle: EnvironmentBundleV2) -> tuple[str, ...]:
     value = getattr(bundle, "metadata", {}).get("context_excludes") or []
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
@@ -1177,18 +1203,13 @@ class CertifiedComposeRuntimeProvider:
 
         def check():
             try:
-                running = self._command(
-                    directory,
-                    runtime.runtime_id,
-                    "ps",
-                    "--status",
-                    "running",
-                    "--services",
-                ).splitlines()
-                valid = set(running) == set(self._document["services"]) and all(
+                status = self._command(
+                    directory, runtime.runtime_id, "ps", "--all", "--format", "json", private_output=True
+                )
+                valid = _services_healthy(self._document["services"], status) and all(
                     self._probe(runtime, bundle, probe) for probe in bundle.readiness
                 )
-            except (ComposeRuntimeError, OSError, subprocess.TimeoutExpired):
+            except (ComposeRuntimeError, OSError, json.JSONDecodeError, subprocess.TimeoutExpired):
                 valid = False
             runtime.state = RuntimeState.READY if valid else RuntimeState.UNHEALTHY
             return valid

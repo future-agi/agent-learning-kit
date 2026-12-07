@@ -563,7 +563,11 @@ async def _environment(args: argparse.Namespace) -> int:
 
     print(f"environment: {environment.project}")
     print(f"services:    {', '.join(environment.services)}")
-    print(f"ready in:    {environment.provision_seconds:.3f}s")
+    if args.action == "status":
+        print(f"state: {'running' if environment.running else 'stopped'}")
+        print(f"last provisioned in: {environment.provision_seconds:.3f}s")
+    else:
+        print(f"ready in:    {environment.provision_seconds:.3f}s")
     for name, value in sorted(environment.overrides.items()):
         print(f"set:         {name}={value}")
     return 0

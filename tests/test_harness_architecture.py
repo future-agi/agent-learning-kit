@@ -901,6 +901,22 @@ def test_environment_plan_rejects_a_validly_shaped_but_changed_decision(
         load_environment_plan(root, bundle=bundle)
 
 
+@pytest.mark.parametrize(("running", "state"), [(True, "running"), (False, "stopped")])
+def test_environment_status_reports_recorded_state_and_last_provision_time(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], running: bool, state: str
+) -> None:
+    from fi.alk.harness import cli
+    from fi.alk.harness.provision import ProvisionedEnvironment
+
+    ProvisionedEnvironment(
+        source=".", compose_file="compose.yml", project="demo", running=running, provision_seconds=2.0
+    ).save(tmp_path)
+    assert asyncio.run(cli._environment(SimpleNamespace(action="status", out=tmp_path))) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert f"state: {state}" in lines
+    assert "last provisioned in: 2.000s" in lines
+
+
 def test_environment_up_from_bundle_ignores_a_later_source_change(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

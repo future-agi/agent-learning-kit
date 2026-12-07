@@ -1546,9 +1546,11 @@ def collect_seam_calls(
         found: list[Call] = []
         if seam is EvidenceSeam.HTTP_TOOL:
             found = list(_collect_http_tool_calls(runtime))
-        elif seam is EvidenceSeam.TOOL_TRACE:
-            # The bundle's seed creates the table, so a missing one is a failed capture too. The file's span lines
-            # still count when the database cannot be read.
+        elif seam is EvidenceSeam.TOOL_TRACE and (
+            runtime.metadata.get("observation_mode") != "native" or _find_postgres_endpoint(runtime) is not None
+        ):
+            # A native world without a database reports calls in the agent's responses.
+            # When a database is expected, its trace table must be readable.
             try:
                 found = list(collect_tool_trace_calls(runtime, strict=strict))
             except ToolCaptureFailed as exc:
