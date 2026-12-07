@@ -131,11 +131,12 @@ interface EvalResult {
    * - `'EVALUATION_RESULT_INVALID'`: the row was missing, malformed or not finished.
    * - `'EVALUATION_REQUEST_FAILED'`: the evaluation request did not complete.
    *
-   * `'EVALUATION_INCOMPLETE'` marks a row still pending: from `evaluate()` when
-   * an omitted-`isAsync` batch row is not finished by the poll deadline (the
-   * row keeps its `eval_id`), or from parsing a response with
-   * `EvalResponseHandler` directly. Local evaluator results carry
-   * the local metric's own reason string.
+   * `'EVALUATION_INCOMPLETE'` marks a row still pending, from parsing a
+   * response with `EvalResponseHandler` directly. When an omitted-`isAsync`
+   * row is not finished by the poll deadline, `evaluate()` gives it a reason
+   * that starts with `'EVALUATION_INCOMPLETE: timed out after 600 seconds'`
+   * and names its `eval_id` (also kept in the `eval_id` field). Local
+   * evaluator results carry the local metric's own reason string.
    */
   reason?: string;
   /** Backend failure message on a failed async poll. Read explicitly; not included in JSON diagnostics. */
@@ -357,20 +358,20 @@ interface EvaluateOptions {
   /**
    * Sends `is_async` to the backend.
    *
-   * When omitted: if the first input value in the payload is an array of
-   * length greater than one, the batch is submitted once with `is_async: true`.
+   * When omitted (the default): every call, a single row or a batch, is
+   * submitted once with `is_async: true` and an `Idempotency-Key` header.
    * Each returned row is polled (2 s backoff growing to 10 s, one 600 s deadline
-   * for the whole batch). `evaluate()` resolves to the same `BatchRunResult`
-   * shape, rows in input order. A row still running at the deadline comes
-   * back with `reason: 'EVALUATION_INCOMPLETE'` and its `eval_id`, so it can
-   * be polled later with `Evaluator.getExecution(id)`; the batch `status` is
-   * then `'incomplete'`. A single row of any template uses one blocking request.
+   * for the whole call). `evaluate()` resolves to the same `BatchRunResult`
+   * shape a blocking request gives, rows in input order. A row still running
+   * at the deadline comes back failed with no output, its `eval_id`, and a
+   * `reason` saying it timed out after 600 seconds and naming the `eval_id`,
+   * so it can be fetched later with `Evaluator.getExecution(id)`; the batch
+   * `status` is then `'incomplete'`. The submission is never re-sent.
    *
-   * `false`: one blocking request, as before.
+   * `false`: one blocking request, as before, with an `Idempotency-Key` header.
    *
-   * For long agent evaluations, pass `isAsync: true` and poll for the result
-   * with `Evaluator.getExecution(id)` if you have the ID. Explicit `true`
-   * does not poll or return a handle: a pending row comes back with reason
+   * `true`: one request, unchanged. Explicit `true` does not poll or return a
+   * handle: a pending row comes back with reason
    * `'EVALUATION_RESULT_INVALID'` and no `eval_id`, and the batch status is
    * `'incomplete'`. To receive a pollable handle, use `Evaluator.submit()`
    * instead, then call `Execution.wait()`.

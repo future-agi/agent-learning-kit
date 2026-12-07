@@ -11,10 +11,11 @@ that an eval POST is never sent twice once it may have reached the server: the
 server finishes (and bills) an eval even when the client stops waiting. Only a
 connect failure on the first hop, with no response received, is sent again.
 
-With ``is_async`` omitted, a batch of more than one row is sent once with
-``is_async=True`` and each row is then polled with GET until it finishes or one
-batch deadline passes; the fake server scripts those GETs per eval_id and the
-evaluator's clock and sleep are replaced so no test waits in real time.
+With ``is_async`` omitted, every evaluation (a single row or a batch) is sent
+once with ``is_async=True`` and each row is then polled with GET until it
+finishes or one deadline for the call passes; the fake server scripts those
+GETs per eval_id and the evaluator's clock and sleep are replaced so no test
+waits in real time. ``is_async=False`` stays one blocking request.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import uuid
 from concurrent.futures import TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -86,6 +88,9 @@ class _FakeBackend:
         self.polls = polls or {}
         self.posts: list[dict] = []
         self.gets: list[str] = []
+        # The Idempotency-Key header of each eval POST and each GET (None when absent).
+        self.post_keys: list[str | None] = []
+        self.get_keys: list[str | None] = []
         backend = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -96,12 +101,14 @@ class _FakeBackend:
                     self._send(404, {"status": False, "message": "not found"})
                     return
                 backend.posts.append(body)
-                index = min(len(backend.posts), len(backend.replies)) - 1
+                backend.post_keys.append(self.headers.get("Idempotency-Key"))
+                index =min(len(backend.posts), len(backend.replies)) - 1
                 self._send(*backend.replies[index])
 
             def do_GET(self):
                 # The client may send a body even on a GET; read it all.
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                backend.get_keys.append(self.headers.get("Idempotency-Key"))
                 url = urlsplit(self.path)
                 if url.path != EVAL_ROUTE:
                     backend.gets.append(url.path)
@@ -164,17 +171,30 @@ class _FakeClock:
         self.now += seconds
 
 
-def _evaluate(backend: _FakeBackend, inputs: list[str] | dict, clock: _FakeClock | None = None, **options):
+def _evaluator(backend: _FakeBackend, clock: _FakeClock | None = None) -> Evaluator:
     evaluator = Evaluator(
         fi_api_key=API_KEY,
         fi_secret_key="synthetic-secret-key",
         fi_base_url=backend.url,
         timeout=10,
     )
-    # A polled batch never waits in real time.
+    # A polled evaluation never waits in real time.
     clock = clock or _FakeClock()
     evaluator._clock = clock.monotonic
     evaluator._sleep = clock.sleep
+    return evaluator
+
+
+def _evaluate(
+    backend: _FakeBackend,
+    inputs: list[str] | dict,
+    clock: _FakeClock | None = None,
+    *,
+    evaluator: Evaluator | None = None,
+    **options,
+):
+    if evaluator is None:
+        evaluator = _evaluator(backend, clock)
     options.setdefault("skip_input_mapping", True)
     return evaluator.evaluate(
         eval_templates=EVAL_NAME,
@@ -235,10 +255,13 @@ def test_batch_denied_at_first_item_marks_every_item_refused_without_resending()
     assert all("rate limit" in r.reason for r in result.eval_results)
 
 
-def test_unparseable_blocking_reply_reaches_the_engine():
+@pytest.mark.parametrize("is_async, sent", [(None, True), (False, False)], ids=["default", "sync"])
+def test_unparseable_post_reply_reaches_the_engine(is_async, sent):
     with _FakeBackend([(200, b"{")]) as backend:
-        batch = _evaluate(backend, ["a"])
+        batch = _evaluate(backend, ["a"], is_async=is_async)
 
+    assert [post["is_async"] for post in backend.posts] == [sent]
+    assert backend.gets == []
     result = _extract_result(EVAL_NAME, batch, 1.0)
     assert result.status == "failed" and result.score is None
     assert result.error and result.error == result.reason == batch.eval_results[0].reason
@@ -256,14 +279,16 @@ def test_server_error_is_not_resent():
     assert result.eval_results[0].output is None
 
 
+@pytest.mark.parametrize("is_async, sent", [(None, True), (False, False)], ids=["default", "sync"])
 @pytest.mark.parametrize("status, reason", [
     (402, "quota exhausted"), (429, "slow down"), (403, "Invalid FI Client Authentication"),
 ])
-def test_blocking_refusal_is_sent_once_and_reaches_the_engine(status, reason):
+def test_single_row_refusal_is_sent_once_and_reaches_the_engine(status, reason, is_async, sent):
     with _FakeBackend([(status, {"status": False, "message": reason})]) as backend:
-        batch = _evaluate(backend, ["a"])
+        batch = _evaluate(backend, ["a"], is_async=is_async)
 
-    assert [post["is_async"] for post in backend.posts] == [False]
+    assert [post["is_async"] for post in backend.posts] == [sent]
+    assert backend.gets == []
     row, = batch.eval_results
     assert row.output is None and row.status_code == status
     result = _extract_result(EVAL_NAME, batch, 1.0)
@@ -307,7 +332,7 @@ def test_connect_failure_after_a_redirect_is_not_resent():
     assert result.eval_results[0].output is None
 
 
-# is_async omitted: only batches of more than one row are submitted async and polled.
+# is_async omitted: every evaluation, a single row included, is submitted async and polled.
 
 
 def _accepted(*eval_ids: str) -> tuple[int, dict]:
@@ -566,17 +591,106 @@ def test_missing_acknowledgement_slot_does_not_shift_later_ids():
 
 @pytest.mark.parametrize("inputs", [
     {"text": ["a"]}, {"text": "string"}, {"text": {"a": 1, "b": 2}},
-    {"text": None}, {"text": []}, {"text": "scalar", "other": ["a", "b"]},
+    {"text": None}, {"text": "scalar", "other": ["a", "b"]},
 ])
-def test_single_row_with_is_async_omitted_stays_one_blocking_request(inputs):
-    with _FakeBackend([_ran(1)]) as backend:
-        result = _evaluate(backend, inputs)
+def test_single_row_with_is_async_omitted_is_sent_once_as_async_and_polled(inputs):
+    polls = {"row-0": [_running(), _row("row-0", "completed", "Passed")]}
+    clock = _FakeClock()
+    with _FakeBackend([_accepted("row-0")], polls) as backend:
+        result = _evaluate(backend, inputs, clock)
 
     assert len(backend.posts) == 1
-    assert backend.posts[0]["is_async"] is False
-    assert backend.gets == []
-    assert [r.output for r in result.eval_results] == ["Passed"]
+    assert backend.posts[0]["is_async"] is True
+    assert backend.gets == ["row-0", "row-0"]
+    assert clock.sleeps == [2.0, 4.0]
+    assert [(r.eval_id, r.output) for r in result.eval_results] == [("row-0", "Passed")]
     assert result.eval_results[0].poll_failure is None
+
+
+def test_single_row_polled_by_default_has_the_blocking_result_shape():
+    record = _row("row-0", "completed", "Passed")[1]["result"]["result"]
+    blocking_reply = (200, {"status": True, "result": [{"evaluations": [record]}]})
+    with _FakeBackend([blocking_reply]) as backend:
+        blocking = _evaluate(backend, ["a"], is_async=False)
+    assert [post["is_async"] for post in backend.posts] == [False]
+
+    polls = {"row-0": [_running(), _row("row-0", "completed", "Passed")]}
+    with _FakeBackend([_accepted("row-0")], polls) as backend:
+        polled = _evaluate(backend, ["a"])
+    assert [post["is_async"] for post in backend.posts] == [True]
+    assert backend.gets == ["row-0", "row-0"]
+
+    assert type(polled) is type(blocking) is BatchRunResult
+    assert len(polled.eval_results) == len(blocking.eval_results) == 1
+    polled_row, = (row.model_dump() for row in polled.eval_results)
+    blocking_row, = (row.model_dump() for row in blocking.eval_results)
+    assert list(polled_row) == list(blocking_row)
+    assert polled_row == blocking_row
+    assert {k: type(v) for k, v in polled_row.items()} == {k: type(v) for k, v in blocking_row.items()}
+    assert polled.eval_results[0].poll_failure is blocking.eval_results[0].poll_failure is None
+
+
+def test_single_row_with_explicit_is_async_false_is_one_blocking_request():
+    clock = _FakeClock()
+    with _FakeBackend([_ran(1)]) as backend:
+        result = _evaluate(backend, ["a"], clock, is_async=False)
+
+    assert [post["is_async"] for post in backend.posts] == [False]
+    assert backend.gets == []
+    assert clock.sleeps == []
+    assert [(r.eval_id, r.output) for r in result.eval_results] == [("eval-0", "Passed")]
+
+
+def test_single_row_unfinished_at_the_deadline_times_out_with_its_eval_id():
+    clock = _FakeClock()
+    with _FakeBackend([_accepted("row-0")], {"row-0": [_running()]}) as backend:
+        result = _evaluate(backend, ["a"], clock)
+
+    # Sent once, never again after the timeout; polled until the deadline.
+    assert [post["is_async"] for post in backend.posts] == [True]
+    assert len(backend.gets) > 1 and set(backend.gets) == {"row-0"}
+    assert clock.now <= 600
+    row, = result.eval_results
+    assert row.output is None and row.eval_id == "row-0"
+    assert row.poll_failure == "unfinished" and row.status_code is None
+    assert "timed out after 600 seconds" in row.reason
+    assert "get_eval_result('row-0')" in row.reason
+    engine = _extract_result(EVAL_NAME, result, 1.0)
+    assert engine.status == "failed" and engine.error == row.reason
+
+
+@pytest.mark.parametrize("ids", [[], ["row-0"]], ids=["no-ack", "one-ack"])
+def test_empty_batch_with_is_async_omitted_is_sent_once_as_async(ids):
+    # No rows by the backend's count: whatever it acknowledges is polled, nothing is dropped.
+    polls = {i: [_row(i, "completed", "Passed")] for i in ids}
+    with _FakeBackend([_accepted(*ids)], polls) as backend:
+        result = _evaluate(backend, {"text": []})
+
+    assert [post["is_async"] for post in backend.posts] == [True]
+    assert backend.gets == ids
+    assert [(r.eval_id, r.output) for r in result.eval_results] == [(i, "Passed") for i in ids]
+
+
+def test_idempotency_key_is_a_new_uuid_per_call_on_the_post_only():
+    replies = [_accepted("row-0"), _accepted("row-1"), _ran(1), _accepted("row-2")]
+    polls = {
+        "row-0": [_running(), _row("row-0", "completed", "Passed")],
+        "row-1": [_row("row-1", "completed", "Passed")],
+    }
+    with _FakeBackend(replies, polls) as backend:
+        evaluator = _evaluator(backend)  # one client for every call
+        _evaluate(backend, ["a"], evaluator=evaluator)
+        _evaluate(backend, ["a"], evaluator=evaluator)
+        _evaluate(backend, ["a"], evaluator=evaluator, is_async=False)
+        _evaluate(backend, ["a"], evaluator=evaluator, is_async=True)
+
+    assert [post["is_async"] for post in backend.posts] == [True, True, False, True]
+    keys = backend.post_keys[:3]
+    assert all(k is not None and str(uuid.UUID(k)) == k and uuid.UUID(k).version == 4 for k in keys)
+    assert len(set(keys)) == 3  # never reused across calls
+    assert backend.post_keys[3] is None  # an explicit is_async=True submit is unchanged
+    assert backend.gets == ["row-0", "row-0", "row-1"]
+    assert backend.get_keys == [None, None, None]
 
 
 def test_explicit_is_async_true_returns_only_the_acknowledgement():
@@ -600,10 +714,11 @@ def test_explicit_is_async_false_blocks_on_a_batch():
     assert [r.eval_id for r in result.eval_results] == ["eval-0", "eval-1"]
 
 
-def test_single_agent_row_with_cached_metadata_stays_one_blocking_request(monkeypatch):
+def test_single_agent_row_with_cached_metadata_is_sent_once_as_async_and_polled(monkeypatch):
     from fi.evals.core import cloud_registry
 
-    with _FakeBackend([_ran(1)]) as backend:
+    polls = {"row-0": [_row("row-0", "completed", "Passed")]}
+    with _FakeBackend([_accepted("row-0")], polls) as backend:
         monkeypatch.setitem(
             cloud_registry._CACHE,
             cloud_registry._cache_key(backend.url, API_KEY),
@@ -615,8 +730,8 @@ def test_single_agent_row_with_cached_metadata_stays_one_blocking_request(monkey
         result = _evaluate(backend, ["a"], skip_input_mapping=False)
 
     assert len(backend.posts) == 1
-    assert backend.posts[0]["is_async"] is False
-    assert backend.gets == []
+    assert backend.posts[0]["is_async"] is True
+    assert backend.gets == ["row-0"]
     assert [r.output for r in result.eval_results] == ["Passed"]
 
 
@@ -635,7 +750,7 @@ def test_unsupported_local_metric_reaches_the_engine():
 
 
 @pytest.mark.parametrize("failure, reason", [
-    ("unfinished", "Evaluation row-0 did not finish within 600s (last status: processing)."),
+    ("unfinished", "Evaluation row-0 timed out after 600 seconds and did not finish (last status: processing)."),
     ("failed", "Worker stopped"),
     ("invalid", "EVALUATION_RESULT_INVALID: invalid result for evaluation row-0."),
     ("request_error", "Could not read the result of evaluation row-0: HTTP 403."),
@@ -749,19 +864,23 @@ def _config(method: HttpMethod) -> RequestConfig:
     )
 
 
+@pytest.mark.parametrize("is_async, sent", [(None, True), (False, False)], ids=["default", "sync"])
 @pytest.mark.parametrize("timeout_error, reason", [
     (FutureTimeout(), "Evaluation timed out after 1s"),
     (requests.ReadTimeout("read timed out"), "read timed out"),
 ])
-def test_blocking_timeout_reaches_the_engine(monkeypatch, timeout_error, reason):
+def test_post_timeout_reaches_the_engine(monkeypatch, timeout_error, reason, is_async, sent):
     evaluator = Evaluator(
         fi_api_key=API_KEY, fi_secret_key="synthetic-secret-key", fi_base_url="http://127.0.0.1:9"
     )
     session = _ScriptedSession(timeout_error)
     monkeypatch.setattr(evaluator, "_session", session)
-    batch = evaluator.evaluate(EVAL_NAME, {"text": "a"}, timeout=1, skip_input_mapping=True)
+    batch = evaluator.evaluate(
+        EVAL_NAME, {"text": "a"}, timeout=1, is_async=is_async, skip_input_mapping=True
+    )
 
-    assert [send["json"]["is_async"] for send in session.sends] == [False]
+    # Sent once, with no poll: a POST that timed out is never sent again.
+    assert [(send["method"], send["json"]["is_async"]) for send in session.sends] == [("POST", sent)]
     result = _extract_result(EVAL_NAME, batch, 1.0)
     assert result.status == "failed" and result.score is None
     assert result.error == result.reason == reason

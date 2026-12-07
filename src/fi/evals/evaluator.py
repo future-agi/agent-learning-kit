@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
 from typing import Any, Dict, List, Optional, Union
 
@@ -16,9 +17,9 @@ from fi.evals.types import BatchRunResult, EvalResult, _exception_failure
 from fi.utils.errors import EvaluationBatchDenied, EvaluationRefused, InvalidAuthError
 from fi.utils.routes import Routes
 
-# When is_async is omitted, a batch (more than one row) is sent once with
-# is_async=True and each row is polled: backoff from 2 s up to 10 s, with one
-# deadline for the whole batch.
+# When is_async is omitted, every evaluation (a single row or a batch) is sent
+# once with is_async=True and each row is polled: backoff from 2 s up to 10 s,
+# with one deadline for the whole call.
 _ASYNC_POLL_DEADLINE = 600.0
 _ASYNC_POLL_FIRST_DELAY = 2.0
 _ASYNC_POLL_MAX_DELAY = 10.0
@@ -292,23 +293,23 @@ class Evaluator(APIKeyAuth):
             model_name: Optional model name to use for the evaluation for Future AGI Agents
             span_id: Optional span_id to attach to the evaluation. If not provided, it will be retrieved from the OpenTelemetry context if available.
             custom_eval_name: Optional custom evaluation name to use for the evaluation. If not provided, eval will not be added to the span.
-            is_async: Leave unset (the default) to let the SDK choose: a batch
-                (more than one row, counted as the backend does: the length
-                of the first input value when it is a list) is sent once as an
-                async evaluation and every row is polled until it finishes,
-                for at most 600 s in total; a single row of any template,
-                agent templates included, is evaluated in one blocking
-                request. ``True`` returns only the acknowledgement (each row's
-                ``eval_id``, no output); fetch the result later with
-                :py:meth:`get_eval_result` or :py:meth:`get_execution`.
-                ``False`` always blocks on one request. For long agent
-                evaluations pass ``is_async=True`` and poll with
-                :py:meth:`get_eval_result`.
+            is_async: Leave unset (the default) and every evaluation, a
+                single row or a batch (rows counted as the backend does: the
+                length of the first input value when it is a list), is sent
+                once as an async evaluation and every row is polled until it
+                finishes, for at most 600 s in total. The result has the same
+                shape as a blocking evaluation. ``True`` returns only the
+                acknowledgement (each row's ``eval_id``, no output); fetch the
+                result later with :py:meth:`get_eval_result` or
+                :py:meth:`get_execution`. ``False`` blocks on one request.
+                The evaluation POST of an unset or ``False`` call carries an
+                ``Idempotency-Key`` header, a new UUID4 for each call.
         Returns:
             BatchRunResult containing evaluation results, one per row in input
-            order. A polled row that has not finished by the deadline, or
-            whose status cannot be read, has ``output=None``, its ``eval_id``
-            and a reason naming that id; it is not sent again.
+            order. A polled row that has not finished by the deadline has
+            ``output=None``, its ``eval_id`` and a reason saying it timed out
+            after the deadline and naming that id; a row whose status cannot
+            be read also names its id. Neither is sent again.
 
         Raises:
             ValidationError: If the inputs do not match the evaluation templates
@@ -405,12 +406,18 @@ class Evaluator(APIKeyAuth):
         if isinstance(inputs, dict):
             inputs = {k: _coerce_to_api_input(v) for k, v in inputs.items()}
 
-        # With is_async omitted, a batch is sent once as async and its rows
-        # are polled; a single row of any template stays one blocking
-        # request. An explicit value is sent as given.
+        # With is_async omitted, every evaluation (a single row included) is
+        # sent once as async and its rows are polled. An explicit value is
+        # sent as given: False is one blocking request, True returns the
+        # acknowledgement.
         row_count = _batch_size(inputs)
-        poll_rows = is_async is None and row_count > 1
+        poll_rows = is_async is None
         send_async = bool(is_async) or poll_rows
+        # One key per evaluate() call, on the evaluation POST only (never on
+        # the polls). A connect retry of that POST reuses it.
+        post_headers = (
+            {"Idempotency-Key": str(uuid.uuid4())} if not is_async else None
+        )
 
         final_api_payload = {
             "eval_name": eval_name,
@@ -439,6 +446,7 @@ class Evaluator(APIKeyAuth):
                     method=HttpMethod.POST,
                     url=f"{self._base_url}/{Routes.evaluatev2.value}",
                     json=final_api_payload,
+                    headers=post_headers,
                     timeout=timeout or self._default_timeout,
                 ),
                 response_handler=_AsyncAckResponseHandler if poll_rows else EvalResponseHandler,
@@ -449,8 +457,11 @@ class Evaluator(APIKeyAuth):
                 try:
                     response: BatchRunResult = future.result(timeout=timeout or self._default_timeout)
                     if poll_rows:
-                        accepted = response.eval_results[:row_count]
-                        accepted.extend([None] * (row_count - len(accepted)))
+                        # An empty batch (row_count 0) polls whatever the
+                        # backend acknowledged rather than dropping it.
+                        size = row_count or len(response.eval_results)
+                        accepted = response.eval_results[:size]
+                        accepted.extend([None] * (size - len(accepted)))
                     else:
                         all_results.extend(response.eval_results)
                 except (TimeoutError, FutureTimeout):
@@ -553,12 +564,13 @@ class Evaluator(APIKeyAuth):
         eval_name: str,
         request_timeout: float,
     ) -> List[EvalResult]:
-        """Poll every accepted row until it finishes or the batch deadline passes.
+        """Poll every accepted row until it finishes or the call's deadline passes.
 
         Returns one result per accepted row, in the same order. Never raises
         and never sends the evaluation again: a row still running at the
         deadline comes back with ``output=None``, its ``eval_id`` and a reason
-        naming that id, so the caller can fetch it later.
+        saying it timed out after the deadline and naming that id, so the
+        caller can fetch it later.
         """
         deadline = self._clock() + _ASYNC_POLL_DEADLINE
         results: List[Optional[EvalResult]] = [None] * len(accepted)
@@ -599,18 +611,19 @@ class Evaluator(APIKeyAuth):
                     results[index] = row
                     del pending[index]
 
+        waited = int(_ASYNC_POLL_DEADLINE)
         for index, eval_id in pending.items():
             logging.getLogger(__name__).warning(
-                f"Evaluation {eval_id} did not finish within "
-                f"{int(_ASYNC_POLL_DEADLINE)}s (last status: {last_status[index]})"
+                f"Evaluation {eval_id} timed out after {waited} seconds and "
+                f"did not finish (last status: {last_status[index]})"
             )
             results[index] = EvalResult(
                 name=names[index],
                 output=None,
                 poll_failure="unfinished",
                 reason=(
-                    f"Evaluation {eval_id} did not finish within "
-                    f"{int(_ASYNC_POLL_DEADLINE)}s (last status: {last_status[index]}). "
+                    f"Evaluation {eval_id} timed out after {waited} seconds and "
+                    f"did not finish (last status: {last_status[index]}). "
                     f"It was not sent again; fetch it later with get_eval_result('{eval_id}')."
                 ),
                 runtime=0,

@@ -13,9 +13,10 @@ Typical usage::
     mgr = EvalTemplateManager()
 
     # --- Single eval: real backend async via is_async=True ---
-    # By default, evaluate() polls only batches of more than one row.
-    # A single row blocks for any template. For long agent evaluations,
-    # pass is_async=True and poll for the result, or use submit() for a handle.
+    # By default, evaluate() sends every evaluation (a single row included)
+    # as async and polls it for up to 600 s; is_async=False blocks on one
+    # request. To get the eval_id back at once, pass is_async=True and poll
+    # for the result, or use submit() for a handle.
     handle = ev.submit("tone", {"output": "I love this!"})
     handle.wait()                # polls until completion
     print(handle.result.output)  # -> "love"

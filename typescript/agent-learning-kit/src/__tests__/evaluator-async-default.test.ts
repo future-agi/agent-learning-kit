@@ -1,4 +1,4 @@
-import { Evaluator } from '../evaluator';
+import { Evaluator, EvalResponseHandler } from '../evaluator';
 import { HttpMethod, ResponseHandler } from '../core';
 
 import axios from 'axios';
@@ -29,6 +29,10 @@ jest.mock('../core', () => {
 const EVAL_URL = 'https://api.futureagi.com/sdk/api/v1/new-eval/';
 const DEADLINE_MS = 600_000;
 const batchInputs = { query: ['q1', 'q2'], response: ['r1', 'r2'] };
+const singleInputs = { query: 'q', response: 'r' };
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const timedOut = (id: string) =>
+    `EVALUATION_INCOMPLETE: timed out after 600 seconds; fetch eval_id ${id} later with Evaluator.getExecution()`;
 
 type Reply = { status: number; data: any } | Error;
 
@@ -110,6 +114,7 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
             },
             timeout: NaN,
             retry_attempts: 1,
+            headers: { 'Idempotency-Key': expect.stringMatching(UUID_V4) },
         });
         expect(getCalls.map(call => call.id)).toEqual(['id-a', 'id-b', 'id-a', 'id-a']);
         const get = mockRequest.mock.calls.find(call => call[0].method === HttpMethod.GET)!;
@@ -126,27 +131,127 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
     it.each([
         { kind: 'string', first: 'a multi-character query' },
         { kind: 'dict', first: { a: 'one', b: 'two' } },
-    ])('counts a $kind first input as one blocking row', async ({ first }) => {
-        mockRequest.mockResolvedValue({ eval_results: [{ name: 'factual_accuracy', output: 1, reason: '', runtime: 0 }] });
+    ])('counts a $kind first input as one row, submitted async and polled once', async ({ first }) => {
+        route(ack(['id-a']), { 'id-a': [completed('id-a', 1)] });
 
         // The runtime also accepts native objects and serializes them for the API.
         const result = await evaluator.evaluate('factual_accuracy', { query: first as any, response: 'r' });
 
-        expect(mockRequest).toHaveBeenCalledTimes(1);
-        expect(mockRequest.mock.calls[0][0].json.is_async).toBe(false);
-        expect(mockRequest.mock.calls[0][0].retry_attempts).toBeUndefined();
-        expect(typeof mockRequest.mock.calls[0][1]).toBe('function');
-        expect(sleeps).toEqual([]);
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0][0].json.is_async).toBe(true);
+        expect(posts()[0][0].retry_attempts).toBe(1);
+        expect(posts()[0]).toHaveLength(1);
+        // One row, not one per character or key.
+        expect(getCalls.map(call => call.id)).toEqual(['id-a']);
+        expect(sleeps).toEqual([2000]);
+        expect(result.eval_results).toHaveLength(1);
         expect(result.status).toBe('completed');
     });
 
     it('treats a single row with one list-valued field as a single row', async () => {
-        mockRequest.mockResolvedValue({ eval_results: [{ name: 'factual_accuracy', output: 1, reason: '', runtime: 0 }] });
+        route(ack(['id-a']), { 'id-a': [completed('id-a', 1)] });
 
-        await evaluator.evaluate('factual_accuracy', { query: 'q', response: ['r1', 'r2'] });
+        const result = await evaluator.evaluate('factual_accuracy', { query: 'q', response: ['r1', 'r2'] });
+
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0][0].json.is_async).toBe(true);
+        expect(getCalls.map(call => call.id)).toEqual(['id-a']);
+        expect(result.eval_results).toHaveLength(1);
+    });
+
+    it('submits a single row once as async, polls until complete, and returns the blocking shape', async () => {
+        route(ack(['id-a']), { 'id-a': [pending, processing, completed('id-a', 0.8)] });
+
+        const polled = await evaluator.evaluate('factual_accuracy', singleInputs, { modelName: 'test-model' });
+
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0]).toHaveLength(1);
+        expect(posts()[0][0]).toEqual({
+            method: HttpMethod.POST,
+            url: EVAL_URL,
+            json: {
+                eval_name: 'factual_accuracy', inputs: { query: ['q'], response: ['r'] }, model: 'test-model', span_id: undefined,
+                custom_eval_name: undefined, trace_eval: false, is_async: true, error_localizer: false,
+            },
+            timeout: NaN,
+            retry_attempts: 1,
+            headers: { 'Idempotency-Key': expect.stringMatching(UUID_V4) },
+        });
+        expect(getCalls.map(call => call.id)).toEqual(['id-a', 'id-a', 'id-a']);
+        expect(sleeps).toEqual([2000, 4000, 8000]);
+
+        // The same verdict from one blocking request, parsed by the real response handler.
+        mockRequest.mockReset();
+        mockRequest.mockImplementation(async (config: any, handler?: any) => {
+            if (config.method !== HttpMethod.POST) throw new Error('unexpected GET');
+            return ResponseHandler.parse({ status: 200, data: { status: true, result: [{ evaluations: [{
+                eval_id: 'id-a', name: 'factual_accuracy', reason: 'BACKEND_REASON_TEXT', runtime: 1.5,
+                model: 'turing_flash', output_type: 'score', value: 0.8, error_localizer_enabled: false,
+            }] }] } } as any, handler);
+        });
+        const blocking = await evaluator.evaluate('factual_accuracy', singleInputs, { modelName: 'test-model', isAsync: false });
+
+        expect(polled).toEqual(blocking);
+        expect(polled.eval_results[0]).toHaveProperty('error_localizer', null);
+        expect(polled).toMatchObject({ status: 'completed', reasonCode: 'EVALUATION_COMPLETED', warnings: [] });
+        expect(polled.eval_results[0]).toMatchObject({ eval_id: 'id-a', output: 0.8, reason: 'EVALUATION_COMPLETED', failure: false, runtime: 1.5 });
+    });
+
+    it('sends a single row with isAsync=false as one blocking request and never polls', async () => {
+        mockRequest.mockImplementation(async (config: any, handler?: any) => {
+            if (config.method !== HttpMethod.POST) throw new Error('unexpected GET');
+            return ResponseHandler.parse({ status: 200, data: { status: true, result: [{ evaluations: [
+                { eval_id: 'id-a', name: 'factual_accuracy', output_type: 'score', value: 0.8 },
+            ] }] } } as any, handler);
+        });
+
+        const result = await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
 
         expect(mockRequest).toHaveBeenCalledTimes(1);
-        expect(mockRequest.mock.calls[0][0].json.is_async).toBe(false);
+        const [config, handler] = mockRequest.mock.calls[0];
+        expect(config.method).toBe(HttpMethod.POST);
+        expect(config.json.is_async).toBe(false);
+        expect(config.retry_attempts).toBeUndefined();
+        expect(config.headers).toEqual({ 'Idempotency-Key': expect.stringMatching(UUID_V4) });
+        expect(handler).toBe(EvalResponseHandler);
+        expect(getCalls).toEqual([]);
+        expect(sleeps).toEqual([]);
+        expect(result.status).toBe('completed');
+        expect(result.eval_results[0]).toMatchObject({ eval_id: 'id-a', output: 0.8 });
+    });
+
+    it('reports a single row still running at the deadline as timed out with its eval_id, posting once', async () => {
+        route(ack(['id-a']), { 'id-a': [pending] });
+
+        const result = await evaluator.evaluate('factual_accuracy', singleInputs);
+
+        expect(posts()).toHaveLength(1);
+        expect(getCalls.length).toBeGreaterThan(0);
+        expect(getCalls.every(call => call.id === 'id-a' && call.at < DEADLINE_MS)).toBe(true);
+        expect(sleeps.reduce((sum, ms) => sum + ms, 0)).toBe(DEADLINE_MS);
+        expect(result.status).toBe('incomplete');
+        expect(result.reasonCode).toBe('EVALUATION_INCOMPLETE');
+        expect(result.eval_results).toEqual([
+            { name: 'factual_accuracy', output: null, failure: true, reason: timedOut('id-a'), runtime: 0, eval_id: 'id-a' },
+        ]);
+        expect(result.eval_results[0]?.reason).toContain('timed out after 600 seconds');
+        expect(result.eval_results[0]?.reason).toContain('id-a');
+    });
+
+    it('sends a fresh UUID Idempotency-Key on each POST and none on the GET polls', async () => {
+        route(ack(['id-a']), { 'id-a': [pending, completed('id-a', 0.5)] });
+
+        await evaluator.evaluate('factual_accuracy', singleInputs);
+        await evaluator.evaluate('factual_accuracy', singleInputs);
+        await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
+
+        const keys = posts().map(call => call[0].headers?.['Idempotency-Key']);
+        expect(keys).toHaveLength(3);
+        for (const key of keys) expect(key).toMatch(UUID_V4);
+        expect(new Set(keys).size).toBe(3);
+        const gets = mockRequest.mock.calls.filter(call => call[0].method === HttpMethod.GET);
+        expect(gets.length).toBeGreaterThanOrEqual(3);
+        for (const get of gets) expect(get[0]).not.toHaveProperty('headers');
     });
 
     it('counts rows from the first mapped payload input, not the shortest input', async () => {
@@ -160,17 +265,18 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(getCalls.map(call => call.id)).toEqual(['id-a', 'id-b']);
     });
 
-    it('keeps a single agent row on one blocking request even with cached agent metadata', async () => {
+    it('submits a single agent row async and polls it once, using cached agent metadata', async () => {
         const registry = await loadRegistry({ baseUrl: 'https://api.futureagi.com' });
         expect(registry.agent_fixture.eval_type).toBe('agent');
         (axios.get as jest.Mock).mockClear();
-        mockRequest.mockResolvedValue({ eval_results: [{ name: 'agent_fixture', eval_id: 'id-agent', output: 0.7, runtime: 0 }] });
+        route(ack(['id-agent']), { 'id-agent': [completed('id-agent', 0.7)] });
 
         const result = await evaluator.evaluate('agent_fixture', { query: 'q', response: 'r' });
 
         expect(axios.get).not.toHaveBeenCalled();
-        expect(mockRequest).toHaveBeenCalledTimes(1);
-        expect(mockRequest.mock.calls[0][0]).toMatchObject({ method: HttpMethod.POST, json: { is_async: false } });
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0][0]).toMatchObject({ method: HttpMethod.POST, json: { eval_name: 'agent_fixture', is_async: true } });
+        expect(getCalls.map(call => call.id)).toEqual(['id-agent']);
         expect(result.eval_results).toHaveLength(1);
         expect(result.eval_results[0]).toMatchObject({ eval_id: 'id-agent', output: 0.7 });
     });
@@ -183,6 +289,9 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(mockRequest).toHaveBeenCalledTimes(1);
         expect(mockRequest.mock.calls[0][0].json.is_async).toBe(isAsync);
         expect(typeof mockRequest.mock.calls[0][1]).toBe('function');
+        // Explicit true keeps its request exactly as before; explicit false carries a key.
+        if (isAsync) expect(mockRequest.mock.calls[0][0]).not.toHaveProperty('headers');
+        else expect(mockRequest.mock.calls[0][0].headers).toEqual({ 'Idempotency-Key': expect.stringMatching(UUID_V4) });
         expect(sleeps).toEqual([]);
     });
 
@@ -202,8 +311,8 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(result.status).toBe('incomplete');
         expect(result.reasonCode).toBe('EVALUATION_INCOMPLETE');
         expect(result.eval_results).toEqual([
-            { name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_INCOMPLETE', runtime: 0, eval_id: 'id-a' },
-            { name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_INCOMPLETE', runtime: 0, eval_id: 'id-b' },
+            { name: 'factual_accuracy', output: null, failure: true, reason: timedOut('id-a'), runtime: 0, eval_id: 'id-a' },
+            { name: 'factual_accuracy', output: null, failure: true, reason: timedOut('id-b'), runtime: 0, eval_id: 'id-b' },
         ]);
     });
 

@@ -17,9 +17,10 @@ import {
 import { mapInputsToBackend } from './core/cloudRegistry.js';
 import { snapshotBoundary } from './local/autoeval/types.js';
 import { performance } from 'node:perf_hooks';
+import { randomUUID } from 'node:crypto';
 
-// Multi-row batches default to one async submission and per-row polling
-// under a single overall deadline.
+// With isAsync omitted, every evaluate() call (one row or many) is one async
+// submission followed by per-row polling under a single overall deadline.
 const ASYNC_POLL_DEADLINE_MS = 600_000;
 const ASYNC_POLL_INITIAL_DELAY_MS = 2_000;
 const ASYNC_POLL_MAX_DELAY_MS = 10_000;
@@ -486,8 +487,14 @@ export class Evaluator extends APIKeyAuth {
 
         const timeoutMs = timeout !== undefined ? timeout * 1000 : this.defaultTimeout * 1000;
 
-        if (isAsync === undefined && inputRowCount(transformedApiInputs) > 1) {
-            return this._evaluateAsyncBatch(evalName, { ...finalApiPayload, is_async: true }, timeoutMs, warnings);
+        // One fresh key per call (each template of a multi-template call is its
+        // own call). Sent on the submitting POST only, never on the GET polls.
+        // Explicit isAsync=true keeps its request exactly as before.
+        const headers = isAsync === true ? undefined : { 'Idempotency-Key': randomUUID() };
+
+        // Omitted isAsync: submit asynchronously and poll, for any row count.
+        if (isAsync === undefined) {
+            return this._evaluateAsyncBatch(evalName, { ...finalApiPayload, is_async: true }, timeoutMs, warnings, headers!);
         }
 
         try {
@@ -497,6 +504,7 @@ export class Evaluator extends APIKeyAuth {
                     url: `${this.baseUrl}/${Routes.evaluatev2}`,
                     json: finalApiPayload,
                     timeout: timeoutMs,
+                    ...(headers ? { headers } : {}),
                 },
                 EvalResponseHandler
             ) as BatchRunResult;
@@ -509,13 +517,15 @@ export class Evaluator extends APIKeyAuth {
         }
     }
 
-    // One async submission, then a status poll per returned row id under one
-    // overall deadline. Never raises: every outcome maps onto a result row.
+    // One async submission (a single row or a batch), then a status poll per
+    // returned row id under one overall deadline. Never raises and never
+    // resubmits: every outcome maps onto a result row.
     private async _evaluateAsyncBatch(
         evalName: string,
         payload: Record<string, any>,
         timeoutMs: number,
         warnings: NonNullable<BatchRunResult['warnings']>,
+        headers: Record<string, string>,
     ): Promise<BatchRunResult> {
         const notSubmitted = (reason: string): BatchRunResult => ({
             eval_results: [{ name: evalName, output: null, failure: true, reason, runtime: 0 }],
@@ -530,6 +540,7 @@ export class Evaluator extends APIKeyAuth {
                 json: payload,
                 timeout: timeoutMs,
                 retry_attempts: 1,
+                headers,
             });
             body = responseData(raw, 'EVALUATION_RESULT_INVALID');
         } catch {
@@ -560,7 +571,7 @@ export class Evaluator extends APIKeyAuth {
             states.push(id === undefined ? 'incomplete' : 'pending');
         }
 
-        // One monotonic deadline for the whole batch; every sleep and every
+        // One monotonic deadline for the whole call; every sleep and every
         // GET is bounded by the time left.
         const deadline = this._pollNow() + ASYNC_POLL_DEADLINE_MS;
         const timeLeft = () => deadline - this._pollNow();
@@ -582,8 +593,13 @@ export class Evaluator extends APIKeyAuth {
         }
         for (let i = 0; i < ids.length; i++) {
             if (states[i] !== 'pending') continue;
-            // Not finished by the deadline: keep the id so the caller can poll it later.
-            rows[i] = { name: names[i], output: null, failure: true, reason: 'EVALUATION_INCOMPLETE', runtime: 0, eval_id: ids[i] };
+            // Not finished by the deadline: keep the id so the caller can fetch it
+            // later. The POST is never sent again.
+            rows[i] = {
+                name: names[i], output: null, failure: true, runtime: 0, eval_id: ids[i],
+                reason: `EVALUATION_INCOMPLETE: timed out after ${ASYNC_POLL_DEADLINE_MS / 1000} seconds; ` +
+                    `fetch eval_id ${ids[i]} later with Evaluator.getExecution()`,
+            };
             states[i] = 'incomplete';
         }
 
@@ -653,14 +669,27 @@ export class Evaluator extends APIKeyAuth {
             return row;
         };
         if (hasRecord && parentState !== 'incomplete') {
+            // Same normalisation as the blocking response handler, so a polled
+            // row has the shape a blocking call returns for the same verdict.
+            let metadata = inner.metadata;
+            if (typeof metadata === 'string') {
+                try { metadata = JSON.parse(metadata); } catch { metadata = undefined; }
+            }
             const batch = completedBatch({ eval_results: [{
                 ...inner,
+                metadata,
                 output: 'output' in inner ? inner.output : inner.value,
                 ...(failedVerdict ? { eval_status: 'failed' } : {}),
             }] });
             const parsed = batch.eval_results[0];
             if (parsed && (batch.status === 'completed' || batch.status === 'failed')) {
-                const row = { ...parsed, name: parsed.name ?? name, eval_id: evalId };
+                const row: EvalResult = {
+                    ...parsed, name: parsed.name ?? name, eval_id: evalId,
+                    error_localizer: parsed.error_localizer ?? null,
+                    metrics: Array.isArray(parsed.metrics)
+                        ? parsed.metrics.map((m: any): EvalResultMetric => ({ id: m?.id, value: m?.value }))
+                        : undefined,
+                };
                 // An execution failure has no verdict, even if its record contains a value.
                 if (status === 'failed') row.output = null;
                 return { row: failedVerdict ? withFailureDetails(row) : row, state: batch.status };
