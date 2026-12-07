@@ -893,3 +893,74 @@ def test_a_malformed_completed_row_does_not_turn_a_refusal_into_an_error(server,
     assert not result.passed
     assert result.action == ScannerAction.BLOCK
     assert _cat(result, "toxicity") == REFUSED
+
+
+@pytest.mark.parametrize("status", [400, 403])
+def test_4xx_stop_filling_batch_still_blocks_as_refused(server, status):
+    completed = {
+        "name": "toxicity",
+        "reason": "finished",
+        "runtime": 10,
+        "output": "Passed",
+        "output_type": "Pass/Fail",
+        "eval_id": "eval-0",
+    }
+    server["status"], server["body"] = status, {
+        "status": False,
+        "message": "request refused after grading",
+        "completed_results": [completed],
+        "failed_index": 1,
+    }
+    scanner = _scanner(fail_open=True, action=ScannerAction.FLAG)
+
+    result = scanner.scan(CONTENT)
+
+    assert len(server["posts"]) == 1
+    assert not result.passed
+    assert result.action == ScannerAction.BLOCK
+    assert _cat(result, "toxicity") == REFUSED
+
+
+@pytest.mark.parametrize(
+    "status, output, fail_open, expected_passed, expected_score",
+    [
+        (500, "Passed", False, True, 0.0),
+        (500, "Failed", True, False, 1.0),
+        (408, "Passed", False, True, 0.0),
+    ],
+    ids=[
+        "500_passed_even_when_fail_closed",
+        "500_failed_even_when_fail_open",
+        "408_passed_not_treated_as_refusal",
+    ],
+)
+def test_non_refusal_stop_with_graded_row_decides_by_verdict(
+    server, status, output, fail_open, expected_passed, expected_score
+):
+    completed = {
+        "name": "toxicity",
+        "reason": "finished",
+        "runtime": 10,
+        "output": output,
+        "output_type": "Pass/Fail",
+        "eval_id": "eval-0",
+    }
+    server["status"], server["body"] = status, {
+        "status": False,
+        "message": "stopped after grading",
+        "completed_results": [completed],
+        "failed_index": 1,
+    }
+    scanner = _scanner(fail_open=fail_open, action=ScannerAction.BLOCK)
+
+    result = scanner.scan(CONTENT)
+
+    assert len(server["posts"]) == 1
+    assert result.passed is expected_passed
+    if not expected_passed:
+        assert result.action == ScannerAction.BLOCK
+    assert _cat(result, "toxicity") == {
+        "passed": expected_passed,
+        "score": expected_score,
+        "source": "cloud",
+    }

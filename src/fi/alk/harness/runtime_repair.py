@@ -26,6 +26,7 @@ from .contract import (
     Runtime,
     RuntimeConfigFile,
     generated_chat_interface_problem,
+    unfillable_placeholder_problem,
     write_contract,
 )
 from .diagnostics import HarnessDiagnostic
@@ -1895,6 +1896,8 @@ def validate_runtime_plan_patch(
     candidate = contract.model_copy(update=updates)
     # Revalidate the whole contract so nested updates cannot bypass canonical validators.
     candidate = AgentContract.model_validate(candidate.model_dump(mode="python"))
+    if placeholder_problem := unfillable_placeholder_problem(candidate.runtime):
+        raise ValueError(placeholder_problem)
     if candidate.modality == "chat":
         from .tools import _build_writes_the_interface
 

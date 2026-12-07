@@ -167,8 +167,10 @@ Find, in roughly this order:
      browser and a list of sites. It takes its task in words and answers in words, so it is run as
      a chat agent is: record how it is reached (its endpoint, its runtime) exactly as for chat.
    - **computer_use** if it carries out that work through a screen instead: it reads pixels and
-     moves a mouse and keyboard, through a computer-use tool or a desktop library. This stops the
-     build as not supported.
+     moves a mouse and keyboard, through a computer-use tool or a desktop library (Anthropic/OpenAI/
+     Gemini computer use, pyautogui, e2b-desktop, xdotool). It runs in a Linux desktop environment
+     (screen, mouse/keyboard, local files, and headed browser) and takes its task in words, so
+     record how it is reached (its endpoint, its runtime) exactly as for chat.
    - **crawler** if it fetches pages by rule with no model choosing each step (Scrapy, Crawlee,
      Firecrawl and the like). This stops the build as not supported.
 

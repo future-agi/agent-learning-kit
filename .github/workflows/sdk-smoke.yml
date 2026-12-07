@@ -215,7 +215,11 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          python -m pytest -q -rs tests/harness/test_kit_browser_chromium.py | tee chromium.out
+          python -m pytest -q -rs \
+            tests/harness/test_kit_browser_chromium.py \
+            tests/harness/test_browser_desktop_doors.py \
+            tests/harness/test_beyond_sota_cua.py \
+            -k "not desktop" | tee chromium.out
           ! grep -q "skipped" chromium.out
       - name: Show how each browser that failed to start began its output
         if: failure()
@@ -225,6 +229,42 @@ jobs:
           find /tmp/pytest-of-"$(id -un)" -name browser.log -size +0 2>/dev/null | head -n 5 | while read -r log; do
             echo "== $log"; head -n 60 "$log"
           done
+
+  cua-desktop-xvfb:
+    # Real Xvfb + Openbox + xdotool + scrot + headed Chromium desktop CUA tests; fails if anything skips.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install desktop X11 runtime dependencies and Playwright Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb openbox xauth xdotool scrot wmctrl xclip ffmpeg x11-utils
+          PLAYWRIGHT_VERSION=$(sed -n 's/^ARG PLAYWRIGHT_VERSION=//p' Dockerfile.hosted)
+          test -n "$PLAYWRIGHT_VERSION"
+          websockets=$(python -c "import tomllib; print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package'] if p['name'] == 'websockets'))")
+          python -m pip install . pytest "websockets==$websockets" "playwright==$PLAYWRIGHT_VERSION"
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright" python -m playwright install --with-deps --no-shell chromium
+          chrome=$(find "$RUNNER_TEMP/ms-playwright" -path '*/chrome-linux*/chrome' -type f | head -n 1)
+          test -n "$chrome"
+          echo "ALK_CHROMIUM=$chrome" >> "$GITHUB_ENV"
+          "$chrome" --version
+      - name: Run live desktop Xvfb tests, failing if they skip
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs \
+            tests/harness/test_browser_desktop_doors.py \
+            tests/harness/test_browser_desktop_e2e.py \
+            -k "desktop" | tee desktop.out
+          ! grep -q "skipped" desktop.out
 
   clean-install:
     # Install, doctor, the local simulation and the suites that need their own SDK versions. The
