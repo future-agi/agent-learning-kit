@@ -42,6 +42,7 @@ from .trainer import (
     SseParser,
     ToolResult,
     TrainerError,
+    _classify_stream_error,
     _headers,
     _is_transient_transport,
     _is_uncoded_transient_http,
@@ -162,9 +163,10 @@ class HttpxAsyncTransport:
                 if (event := parser.feed("")) is not None:
                     yield event
         except httpx.HTTPError as exc:
-            raise ActionAmbiguous(
-                f"the connection dropped before the result arrived: {exc}"
-            ) from exc
+            classified = _classify_stream_error(exc, url)
+            if classified is exc:
+                raise
+            raise classified from exc
 
 
 class _AsyncPatient:

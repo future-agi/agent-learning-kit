@@ -306,8 +306,10 @@ def test_a_410_on_a_call_stream_keeps_its_code_and_status() -> None:
     with pytest.raises(TrainerError) as error:
         sync_sdk._refuse_stream(410, '{"error": "session_expired", "message": "idle"}')
     assert (error.value.code, error.value.status) == ("session_expired", 410)
-    with pytest.raises(ActionAmbiguous):
+    with pytest.raises(TrainerError) as bad_gw:
         sync_sdk._refuse_stream(502, "bad gateway")
+    assert bad_gw.value.status == 502
+    assert drop_reason(bad_gw.value) == "transport_error"
 
 
 def test_the_connection_pool_an_episode_opens_is_closed_however_it_ends(
@@ -756,3 +758,98 @@ def test_keepalive_validated_before_opening_session() -> None:
 
     with pytest.raises(ValueError, match="keepalive_seconds"):
         asyncio.run(bad_async())
+
+
+def test_refuse_stream_parses_coded_503_and_uncoded_502_and_500() -> None:
+    """R2: _refuse_stream parses JSON on 5xx so coded 503 raises, uncoded 502 is transport_error, 500 is ambiguous."""
+    with pytest.raises(TrainerError) as closed:
+        sync_sdk._refuse_stream(
+            503, '{"error": "rl_admissions_closed", "message": "admissions closed"}'
+        )
+    assert not isinstance(closed.value, ActionAmbiguous)
+    assert (closed.value.code, closed.value.status) == ("rl_admissions_closed", 503)
+    assert drop_reason(closed.value) is None
+
+    with pytest.raises(TrainerError) as gw:
+        sync_sdk._refuse_stream(502, '{"detail": "bad gateway"}')
+    assert not isinstance(gw.value, ActionAmbiguous)
+    assert gw.value.status == 502
+    assert drop_reason(gw.value) == "transport_error"
+
+    with pytest.raises(ActionAmbiguous):
+        sync_sdk._refuse_stream(500, "internal server error")
+
+
+def test_stream_transport_errors_sync_and_async(monkeypatch) -> None:
+    """R2: streaming config/TLS errors raise TrainerError; /create_session transient errors drop as transport_error."""
+    import httpx
+    import requests
+
+    from fi.alk.trainer_async import HttpxAsyncTransport
+
+    sync_transport = sync_sdk.RequestsTransport()
+    for fatal_exc in (
+        requests.exceptions.MissingSchema("no scheme"),
+        requests.exceptions.SSLError("bad cert"),
+    ):
+        monkeypatch.setattr(
+            sync_transport._session,
+            "request",
+            lambda *a, exc=fatal_exc, **k: (_ for _ in ()).throw(exc),
+        )
+        with pytest.raises(TrainerError) as caught:
+            list(
+                sync_transport.stream(
+                    "POST", "https://example.invalid/create_session", headers={}
+                )
+            )
+        assert not isinstance(caught.value, ActionAmbiguous)
+        assert drop_reason(caught.value) is None
+
+    monkeypatch.setattr(
+        sync_transport._session,
+        "request",
+        lambda *a, **k: (_ for _ in ()).throw(
+            requests.exceptions.ConnectionError("refused")
+        ),
+    )
+    with pytest.raises(requests.exceptions.ConnectionError) as sync_conn:
+        list(
+            sync_transport.stream(
+                "POST", "https://example.invalid/create_session", headers={}
+            )
+        )
+    assert drop_reason(sync_conn.value) == "transport_error"
+
+    async def check_async() -> None:
+        class _StreamErrClient:
+            def __init__(self, exc: BaseException) -> None:
+                self._exc = exc
+
+            def stream(self, *a, **k):
+                raise self._exc
+
+            async def aclose(self) -> None:
+                pass
+
+        for fatal_exc in (httpx.UnsupportedProtocol("bad proto"),):
+            transport = HttpxAsyncTransport(client=_StreamErrClient(fatal_exc))  # type: ignore[arg-type]
+            with pytest.raises(TrainerError) as caught:
+                async for _ in transport.stream(
+                    "POST", "https://example.invalid/create_session", headers={}
+                ):
+                    pass
+            assert not isinstance(caught.value, ActionAmbiguous)
+            assert drop_reason(caught.value) is None
+
+        req = httpx.Request("POST", "https://example.invalid/create_session")
+        connect_exc = httpx.ConnectError("refused", request=req)
+        transport = HttpxAsyncTransport(client=_StreamErrClient(connect_exc))  # type: ignore[arg-type]
+        with pytest.raises(httpx.ConnectError) as async_conn:
+            async for _ in transport.stream(
+                "POST", "https://example.invalid/create_session", headers={}
+            ):
+                pass
+        assert drop_reason(async_conn.value) == "transport_error"
+
+    asyncio.run(check_async())

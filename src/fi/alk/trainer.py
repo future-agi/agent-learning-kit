@@ -149,13 +149,40 @@ def _is_transient_transport(error: BaseException) -> bool:
     )
 
 
+def _extract_error_code(body: Any) -> str | None:
+    fields = body if isinstance(body, Mapping) else {}
+    if isinstance(fields.get("detail"), Mapping):
+        fields = fields["detail"]
+    code = fields.get("error")
+    return str(code) if code is not None else None
+
+
 def _is_uncoded_transient_http(status: int, body: Any) -> bool:
     """True when status is 502/503/504 without a specific platform error code."""
     if status not in _TRANSIENT_HTTP_STATUSES:
         return False
-    if not isinstance(body, Mapping):
-        return True
-    return body.get("error") in _UNCODED_SERVER_CODES
+    return _extract_error_code(body) in _UNCODED_SERVER_CODES
+
+
+def _is_connect_before_send(exc: BaseException) -> bool:
+    """True for connection errors that failed before any request bytes were sent."""
+    return isinstance(
+        exc,
+        (
+            requests.exceptions.ConnectTimeout,
+            httpx.ConnectTimeout,
+            httpx.ConnectError,
+        ),
+    )
+
+
+def _classify_stream_error(exc: BaseException, url: str) -> BaseException:
+    """Classify a transport exception raised during ``stream()``."""
+    if not _is_transient_transport(exc):
+        return TrainerError(f"the request failed before reaching the service: {exc}")
+    if not url.rstrip("/").endswith("/call") or _is_connect_before_send(exc):
+        return exc
+    return ActionAmbiguous(f"the connection dropped before the result arrived: {exc}")
 
 
 def drop_reason(error: BaseException) -> str | None:
@@ -355,9 +382,10 @@ class RequestsTransport:
         try:
             yield from self._events(method, url, headers=headers, json_body=json_body)
         except requests.RequestException as exc:
-            raise ActionAmbiguous(
-                f"the connection dropped before the result arrived: {exc}"
-            ) from exc
+            classified = _classify_stream_error(exc, url)
+            if classified is exc:
+                raise
+            raise classified from exc
 
     def _events(
         self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any
@@ -380,14 +408,25 @@ class RequestsTransport:
 
 
 def _refuse_stream(status: int, text: str) -> None:
-    """A stream refused before its first event. A 5xx may have come after the action landed, so it is ambiguous; a 4xx
-    is not, and keeps the service's code and status (a 410 session_expired must read as one)."""
-    if status >= 500:
-        raise ActionAmbiguous(f"the service refused with {status}: {text}")
+    """A stream refused before its first event.
+
+    Parses JSON payloads even on 5xx so coded platform errors (such as ``rl_admissions_closed``)
+    and uncoded transient gateway statuses (502/503/504) keep their exact classification. Other
+    uncoded 5xx responses remain ambiguous.
+    """
     try:
         body: Any = json.loads(text)
     except ValueError:
         body = {"detail": text}
+    code = _extract_error_code(body)
+    if (
+        status >= 500
+        and status not in _TRANSIENT_HTTP_STATUSES
+        and code in _UNCODED_SERVER_CODES
+    ):
+        raise ActionAmbiguous(
+            f"the service refused with {status}: {text}", status=status
+        )
     Episode._raise_for(status, body)
     raise TrainerError(f"the service refused with {status}: {text}", status=status)
 

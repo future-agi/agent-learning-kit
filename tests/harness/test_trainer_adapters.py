@@ -1180,3 +1180,183 @@ def test_verl_strips_think_and_unparsed_tool_call_before_speaking(verl) -> None:
         and body.get("input") == {"message": "Hi there!"}
         for url, body in svc.calls
     )
+
+
+def test_adapters_stream_create_session_error_classification(tinker) -> None:
+    """R2: streaming /create_session 503 rl_admissions_closed and MissingSchema/SSLError raise; 502 drops as transport_error."""
+    import httpx
+    import requests
+
+    from fi.alk.trainer import RequestsTransport
+    from fi.alk.trainer_adapters import trl
+    from fi.alk.trainer_async import HttpxAsyncTransport
+
+    class _StreamResponse:
+        def __init__(self, status_code: int, text: str) -> None:
+            self.status_code = status_code
+            self.text = text
+            self.headers: dict[str, str] = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def iter_lines(self, decode_unicode=True):
+            return iter(())
+
+    # 1. TRL (RequestsTransport): 503 rl_admissions_closed raises TrainerError
+    sync_t = RequestsTransport()
+    sync_t._session = type(
+        "S",
+        (),
+        {
+            "request": lambda self, *a, **k: _StreamResponse(
+                503, '{"error": "rl_admissions_closed", "message": "closed"}'
+            ),
+            "close": lambda self: None,
+        },
+    )()  # type: ignore[assignment]
+    Env = trl.environment_factory(
+        ENV, tools=[], transport=sync_t, keepalive_seconds=None, **KEYS
+    )
+    with pytest.raises(TrainerError) as closed_err:
+        Env().reset(task="h1")
+    assert closed_err.value.code == "rl_admissions_closed"
+
+    # 2. TRL (RequestsTransport): 502 drops as Dropped("transport_error")
+    sync_t2 = RequestsTransport()
+    sync_t2._session = type(
+        "S",
+        (),
+        {
+            "request": lambda self, *a, **k: _StreamResponse(502, "bad gateway"),
+            "close": lambda self: None,
+        },
+    )()  # type: ignore[assignment]
+    Env2 = trl.environment_factory(
+        ENV, tools=[], transport=sync_t2, keepalive_seconds=None, **KEYS
+    )
+    env2 = Env2()
+    assert env2.reset(task="h1") is None
+    assert env2.dropped == Dropped("transport_error")
+
+    # 3. TRL (RequestsTransport): MissingSchema/SSLError raises TrainerError
+    for fatal_exc in (
+        requests.exceptions.MissingSchema("no scheme"),
+        requests.exceptions.SSLError("bad cert"),
+    ):
+        sync_t3 = RequestsTransport()
+        sync_t3._session = type(
+            "S",
+            (),
+            {
+                "request": lambda self, *a, exc=fatal_exc, **k: (_ for _ in ()).throw(
+                    exc
+                ),
+                "close": lambda self: None,
+            },
+        )()  # type: ignore[assignment]
+        Env3 = trl.environment_factory(
+            ENV, tools=[], transport=sync_t3, keepalive_seconds=None, **KEYS
+        )
+        with pytest.raises(TrainerError):
+            Env3().reset(task="h1")
+
+    # 4. Tinker (HttpxAsyncTransport): 503 rl_admissions_closed raises, 502 drops transport_error
+    class _AsyncStreamResponse:
+        def __init__(self, status_code: int, text: str) -> None:
+            self.status_code = status_code
+            self.text = text
+            self.headers: dict[str, str] = {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def aread(self) -> bytes:
+            return self.text.encode()
+
+        async def aiter_lines(self):
+            if False:
+                yield ""
+
+    async def check_tinker() -> None:
+        client_503 = type(
+            "C",
+            (),
+            {
+                "stream": lambda self, *a, **k: _AsyncStreamResponse(
+                    503, '{"error": "rl_admissions_closed", "message": "closed"}'
+                ),
+                "aclose": lambda self: asyncio.sleep(0),
+            },
+        )()
+        client_502 = type(
+            "C",
+            (),
+            {
+                "stream": lambda self, *a, **k: _AsyncStreamResponse(
+                    502, "bad gateway"
+                ),
+                "aclose": lambda self: asyncio.sleep(0),
+            },
+        )()
+        client_proto = type(
+            "C",
+            (),
+            {
+                "stream": lambda self, *a, **k: (_ for _ in ()).throw(
+                    httpx.UnsupportedProtocol("bad proto")
+                ),
+                "aclose": lambda self: asyncio.sleep(0),
+            },
+        )()
+
+        with pytest.raises(TrainerError) as t_closed:
+            env_503 = tinker.FutureAgiMessageEnv(
+                ENV,
+                _Renderer(),
+                {"task": "h1"},
+                gate=SessionGate(4),
+                sdk_options={
+                    "transport": HttpxAsyncTransport(client=client_503),  # type: ignore[arg-type]
+                    "keepalive_seconds": None,
+                    **KEYS,
+                },
+            )
+            await env_503.initial_observation()
+        assert t_closed.value.code == "rl_admissions_closed"
+
+        env_502 = tinker.FutureAgiMessageEnv(
+            ENV,
+            _Renderer(),
+            {"task": "h1"},
+            gate=SessionGate(4),
+            sdk_options={
+                "transport": HttpxAsyncTransport(client=client_502),  # type: ignore[arg-type]
+                "keepalive_seconds": None,
+                **KEYS,
+            },
+        )
+        await env_502.initial_observation()
+        assert env_502.dropped == Dropped("transport_error")
+
+        with pytest.raises(TrainerError):
+            env_proto = tinker.FutureAgiMessageEnv(
+                ENV,
+                _Renderer(),
+                {"task": "h1"},
+                gate=SessionGate(4),
+                sdk_options={
+                    "transport": HttpxAsyncTransport(client=client_proto),  # type: ignore[arg-type]
+                    "keepalive_seconds": None,
+                    **KEYS,
+                },
+            )
+            await env_proto.initial_observation()
+
+    asyncio.run(check_tinker())
