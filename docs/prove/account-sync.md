@@ -52,8 +52,11 @@ only**: `run_id`, kind, phase, verdicts, scores, gate outcomes, semconv
 version, asset hashes. Content — transcripts, prompts, tool I/O — requires
 the same capture+redaction contract the `live_lane_boundary` gate demands on
 captured fixtures; without it, content stays on your machine even with valid
-keys. The single kill switch `AGENT_LEARNING_TELEMETRY=off` overrides keys
-and binds every component, vendored `fi/*` included.
+keys. The single kill switch `AGENT_LEARNING_TELEMETRY=off` (or `0`/`false`)
+always wins: it overrides keys, `--telemetry`, `ALK_TELEMETRY` and
+`AGENT_LEARNING_SYNC`, and binds every component, vendored `fi/*` included.
+`harness auto --on platform` refuses under it (exit 2), because submitting
+sends the agent to the platform.
 
 The failure classes this page targets: a sync surface you cannot inspect
 before bytes leave, content leaving without a redaction contract, and a
@@ -104,7 +107,7 @@ address byte-for-byte.
 
 | Symptom | First-mile class | Doctor check |
 | --- | --- | --- |
-| `sync_enabled` is False with keys exported | `AGENT_LEARNING_TELEMETRY=off` is set — the kill switch overrides keys | `api_key_configured` |
+| `sync_enabled` is False with keys exported | `AGENT_LEARNING_TELEMETRY=off` is set — the kill switch beats keys, `--telemetry` and `ALK_TELEMETRY` | `api_key_configured` |
 | runs never appear in your account though keys are exported | reporting is opt-in — pass `--telemetry auto` or set `ALK_TELEMETRY=auto`; `agent-learn runs sync` uploads already-recorded runs | `api_key_configured` |
 | `runs sync --content` refuses with `capture_contract_missing` | the run has no reviewed capture+redaction map — metadata still syncs | `api_key_configured` |
 | `runs sync` reports `deferred` | collector unreachable — the row stays local and syncs later, idempotently | `public_boundary_passed` |

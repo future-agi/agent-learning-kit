@@ -224,6 +224,19 @@ def test_on_platform_with_telemetry_off_warns(source, tmp_path, monkeypatch, cap
     assert 'a platform run is always recorded on the platform; --telemetry off only skips copying results back' in capsys.readouterr().err
 
 
+@pytest.mark.parametrize('flags', [[], ['--telemetry', 'on'], ['--telemetry', 'auto']])
+def test_on_platform_refuses_under_the_kill_switch(source, tmp_path, monkeypatch, capsys, flags):
+    seen = []
+    async def submit(**kwargs):
+        seen.append(kwargs)
+        return 0
+    monkeypatch.setattr(module, 'submit', submit)
+    monkeypatch.setenv('AGENT_LEARNING_TELEMETRY', 'off')
+    assert cli.main(['auto', '--path', str(source), '--out', str(tmp_path / 'out'), '--on', 'platform', *flags]) == 2
+    assert seen == []
+    assert 'AGENT_LEARNING_TELEMETRY=off' in capsys.readouterr().err
+
+
 def test_telemetry_off_submits_without_copying(source, tmp_path, monkeypatch):
     monkeypatch.setenv('ALK_TELEMETRY', 'off')
     fake = Fake()

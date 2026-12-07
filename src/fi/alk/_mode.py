@@ -5,6 +5,11 @@ ledger and nothing about them is sent, even with Future AGI keys in the shell. `
 (or ``ALK_TELEMETRY=auto``, which a shell profile can make the standing default) reports when keys
 resolve; ``--local-only`` then opts a single run out. Platform execution (``--on platform``, or
 a hosted sandbox worker) is recorded on the platform, so it reports by default.
+
+A set kill switch always wins: ``AGENT_LEARNING_TELEMETRY=off`` (or ``0``/``false``) makes telemetry
+``off`` whatever ``--telemetry``, ``--local-only``, ``ALK_TELEMETRY`` or ``AGENT_LEARNING_SYNC``
+say. ``harness auto --on platform`` refuses under it, since submitting sends the agent to the
+platform; a hosted worker already on the platform still runs, but reports and syncs nothing.
 """
 
 from __future__ import annotations
@@ -49,6 +54,14 @@ NEVER_UPLOADED_PREFIXES = (
 )
 
 
+KILL_SWITCH = "AGENT_LEARNING_TELEMETRY"  # HARNESS_OBSERVABILITY gates tracing only
+
+
+def kill_switch_set(environ: Mapping[str, str] | None = None) -> bool:
+    source = os.environ if environ is None else environ
+    return source.get(KILL_SWITCH, "").strip().lower() in {"off", "0", "false"}
+
+
 def resolve(
     *,
     execution: str | None = None,
@@ -66,11 +79,10 @@ def resolve(
         # A blank variable (CI passing an undefined one through) is unset, not invalid.
         value = argument if argument is not None else (source.get(variable) or "").strip() or None
         origin = "argument" if argument is not None else variable
+        if name == "telemetry" and kill_switch_set(source):
+            # A set kill switch beats every flag and variable, --on platform included (P8-D6).
+            value, origin = "off", KILL_SWITCH
         if value is None and name == "telemetry":
-            for legacy in ("AGENT_LEARNING_TELEMETRY",):  # HARNESS_OBSERVABILITY gates tracing only
-                if source.get(legacy, "").strip().lower() in {"off", "0", "false"}:
-                    value, origin = "off", legacy
-                    break
             sync = source.get("AGENT_LEARNING_SYNC", "").strip().lower()
             if value is None and sync in {"local", "auto"}:
                 value, origin = ("offline" if sync == "local" else "auto"), "AGENT_LEARNING_SYNC"

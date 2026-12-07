@@ -155,7 +155,9 @@ Status date: 2026-06-22. Release candidate: tag `v1.0.0-rc.1`
   instead of a false success.
 - The `telemetry_boundary` gate enforces the contract on every release check:
   local-default, payload redaction, evidence-class honesty, and no unsolicited
-  network emission or stdout side-channel during gated runs.
+  network emission or stdout side-channel during gated runs. A set
+  `AGENT_LEARNING_TELEMETRY=off` always wins over every flag and `ALK_*`
+  variable.
 
 ### Developer experience
 

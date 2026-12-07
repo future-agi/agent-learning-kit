@@ -15,8 +15,23 @@ def test_argument_beats_env():
     assert resolve(telemetry="off", environ={"ALK_TELEMETRY": "on"}).telemetry is Telemetry.OFF
 
 
-def test_alk_env_beats_legacy():
-    assert resolve(environ={"ALK_TELEMETRY": "on", "AGENT_LEARNING_TELEMETRY": "off"}).telemetry is Telemetry.ON
+@pytest.mark.parametrize("kill", ["off", "0", "false", " OFF "])
+@pytest.mark.parametrize("telemetry,environ", [
+    (None, {"ALK_TELEMETRY": "on"}),
+    (None, {"ALK_TELEMETRY": "auto"}),
+    ("on", {}),
+    ("auto", {"ALK_TELEMETRY": "offline"}),
+    (None, {"AGENT_LEARNING_SYNC": "auto"}),
+    (None, {"ALK_EXECUTION": "platform"}),
+])
+def test_a_set_kill_switch_always_wins(kill, telemetry, environ):
+    mode = resolve(telemetry=telemetry, environ={**environ, "AGENT_LEARNING_TELEMETRY": kill})
+    assert mode.telemetry is Telemetry.OFF
+    assert mode.decided_by["telemetry"] == "AGENT_LEARNING_TELEMETRY"
+
+
+def test_a_kill_switch_set_to_anything_else_is_ignored():
+    assert resolve(environ={"ALK_TELEMETRY": "on", "AGENT_LEARNING_TELEMETRY": "on"}).telemetry is Telemetry.ON
 
 
 def test_legacy_off_switch_forces_off():

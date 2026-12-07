@@ -107,7 +107,8 @@ SYNC_STATES = ("local", "metadata", "metadata+content", "queued", "off")
 
 def sync_mode() -> str:
     """The W&B-style telemetry mode (Phase 14). ``off`` when the kill switch is
-    set (it binds everything, P8-D6); otherwise ``auto`` (emit when keys
+    set (it binds everything and beats every flag and ``ALK_*`` variable,
+    P8-D6); otherwise ``auto`` (emit when keys
     resolve) only after an opt-in (``--telemetry auto``, ``ALK_TELEMETRY=auto``
     or ``AGENT_LEARNING_SYNC=auto``), and ``local`` (ledger only; sync is an
     explicit ``agent-learn runs sync``) by default (TH-11282)."""
@@ -121,7 +122,8 @@ def sync_mode() -> str:
 
 def kill_switch_on() -> bool:
     """``AGENT_LEARNING_TELEMETRY=off`` disables ledger + sync, binding every
-    component including vendored ``fi/*`` (P8-D6; the gate's check 1 statically
+    component including vendored ``fi/*`` and beating ``--telemetry``,
+    ``ALK_TELEMETRY`` and ``AGENT_LEARNING_SYNC`` (P8-D6; the gate's check 1 statically
     verifies every emission path routes through this one guard)."""
 
     from fi.alk import _mode
@@ -129,7 +131,7 @@ def kill_switch_on() -> bool:
     try:
         return _mode.current().telemetry is _mode.Telemetry.OFF
     except _mode.ModeError:
-        return os.environ.get(TELEMETRY_ENV, "").strip().lower() == TELEMETRY_OFF_VALUE
+        return _mode.kill_switch_set()
 
 
 def ledger_dir(root: str | Path | None = None) -> Path:

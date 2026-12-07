@@ -86,7 +86,10 @@ default every run stays local (no run or trace reporting, no platform evals,
 no ledger sync), and a keyed run prints one line saying so. Opt in per run
 with `--telemetry auto`, or set `ALK_TELEMETRY=auto` in your shell profile to
 make reporting the default and opt out per run with `--local-only`.
-`configure(telemetry="auto")` does the same from Python.
+`configure(telemetry="auto")` does the same from Python. A set kill switch
+always wins: `AGENT_LEARNING_TELEMETRY=off` (or `0`/`false`) makes telemetry
+`off` whatever `--telemetry`, `configure(telemetry=...)`, `ALK_TELEMETRY` or
+`AGENT_LEARNING_SYNC` say.
 
 ## 4. When it fails
 

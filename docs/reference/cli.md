@@ -104,7 +104,10 @@ is sent, even with `FI_API_KEY` / `FI_SECRET_KEY` in your shell, and a keyed
 run prints `This run stays local · use --telemetry auto to report it to Future
 AGI`. Opt in per run with `--telemetry auto`, or set `ALK_TELEMETRY=auto` in
 your shell profile and opt single runs out with `--local-only`. Keys found
-only in the agent's own `.env` never enable reporting. See
+only in the agent's own `.env` never enable reporting. A set kill switch
+always wins: with `AGENT_LEARNING_TELEMETRY=off` (or `0`/`false`) telemetry is
+`off` whatever `--telemetry`, `ALK_TELEMETRY` or `AGENT_LEARNING_SYNC` say,
+and `harness auto --on platform` exits 2 instead of submitting. See
 [account-sync](../prove/account-sync.md).
 
 `harness auto --on platform` submits the agent to Future AGI and runs it

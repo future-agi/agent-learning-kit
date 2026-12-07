@@ -99,11 +99,22 @@ def test_sync_mode_is_auto_only_when_opted_in(monkeypatch):
     assert _contract.sync_mode() == "auto"
 
 
-@pytest.mark.parametrize("legacy,expected", [("off", True), ("on", False), ("", False)])
+@pytest.mark.parametrize("legacy,expected", [("off", True), ("0", True), ("on", False), ("", False)])
 def test_invalid_mode_kill_switch_falls_back(monkeypatch, legacy, expected):
     monkeypatch.setenv("ALK_TELEMETRY", "invalid")
     monkeypatch.setenv("AGENT_LEARNING_TELEMETRY", legacy)
     assert _contract.kill_switch_on() is expected
+
+
+@pytest.mark.parametrize("opt_in", [{"ALK_TELEMETRY": "on"}, {"ALK_TELEMETRY": "auto"}, {"AGENT_LEARNING_SYNC": "auto"}])
+def test_a_set_kill_switch_beats_every_opt_in(monkeypatch, opt_in):
+    shell_keys(monkeypatch)
+    for name, value in opt_in.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("AGENT_LEARNING_TELEMETRY", "off")
+    assert _contract.kill_switch_on() is True
+    assert _contract.sync_mode() == "off"
+    assert _mode.reporting_blocked()
 
 
 def _finalize_calls(tmp_path, monkeypatch):

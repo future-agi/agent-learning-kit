@@ -2142,6 +2142,11 @@ def main(argv: list[str] | None = None) -> int:
     except _mode.ModeError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    if mode.execution is _mode.Execution.PLATFORM and submits and mode.decided_by["telemetry"] == _mode.KILL_SWITCH:
+        # Submitting uploads the agent and its secrets, so the kill switch cannot allow it.
+        print(f"{_mode.KILL_SWITCH}=off is set, so nothing may be sent to Future AGI and --on platform cannot run; "
+              f"unset it to submit", file=sys.stderr)
+        return 2
     if message := _mode.notice(mode):
         print(message, file=sys.stderr)
     if mode.execution is _mode.Execution.PLATFORM and submits:
