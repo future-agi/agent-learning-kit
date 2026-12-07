@@ -51,7 +51,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 from urllib.parse import quote as urlquote, urlsplit
 
 from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
@@ -108,6 +108,7 @@ from .world_door import (
     SEED_SENTINEL_QUERY,
     PostgresLog,
 )
+from .adopted_browser_shim import ADOPTED_SHIM_DIR_ENV
 from .browser_runtime import (
     browser_metadata,
     browser_started,
@@ -115,8 +116,10 @@ from .browser_runtime import (
     contract_needs_browser,
     read_browser_allowed_sites,
     read_simulated_sites,
+    read_site_host_aliases,
     read_surface_config,
     reset_world_surface,
+    simulated_site_routes,
     stop_browser,
     world_browser_environment,
 )
@@ -441,6 +444,28 @@ _ADMISSION_C_WORLD = 0.6  # vCPU per-world in-call cost (voice tier)
 _ADMISSION_M_WORLD = 0.7  # GiB per-world in-call cost
 _ADMISSION_C_CALL = 0.2  # vCPU per active call
 _ADMISSION_M_CALL = 0.25  # GiB per active call
+_ADMISSION_M_BROWSER_PER_WORLD = 2.5  # GiB per browser world (Chromium + agent + world)
+_ADMISSION_M_DESKTOP_PER_WORLD = (
+    3.5  # GiB per desktop world (Xvfb + WM + Chromium + agent)
+)
+
+
+def admission_memory_per_world_gib(
+    environment_needs: Iterable[str] | None = None,
+) -> float:
+    """Per-world memory estimate (GiB) for C2 §2 admission.
+
+    Voice/Chat stays at ``0.95 GiB`` (``_ADMISSION_M_WORLD + _ADMISSION_M_CALL``);
+    browser worlds reserve ``2.5 GiB`` and desktop worlds reserve ``3.5 GiB``.
+    """
+    needs = {
+        str(n).strip().lower() for n in (environment_needs or ()) if str(n).strip()
+    }
+    if "desktop" in needs:
+        return _ADMISSION_M_DESKTOP_PER_WORLD
+    if "browser" in needs:
+        return _ADMISSION_M_BROWSER_PER_WORLD
+    return _ADMISSION_M_WORLD + _ADMISSION_M_CALL
 
 
 _CGROUP_V2_ROOT = Path("/sys/fs/cgroup")  # the unified-hierarchy mount point.
@@ -585,10 +610,12 @@ def admit_parallelism(
     mem_observed_gib: float | None,
     cpu_declared: float | None,
     mem_declared_gib: float | None,
+    environment_needs: Iterable[str] | None = None,
 ) -> int:
     """Bound slots by CPU and memory; refuse execution when no world fits."""
     import math
 
+    mem_per_world = admission_memory_per_world_gib(environment_needs)
     fits: list[int] = [requested]
     for observed, declared, reserve, cost in (
         (
@@ -601,7 +628,7 @@ def admit_parallelism(
             mem_observed_gib,
             mem_declared_gib,
             _ADMISSION_R_MEM,
-            _ADMISSION_M_WORLD + _ADMISSION_M_CALL,
+            mem_per_world,
         ),
     ):
         bounds = [
@@ -3291,6 +3318,73 @@ def spawn_managed_process(
     )
 
 
+SURFACE_PLACEHOLDER_VARS: frozenset[str] = frozenset(
+    {
+        "ALK_BROWSER_CDP_URL",
+        "BROWSER_USE_CDP_URL",
+        "CDP_URL",
+        "BROWSER_FIRST_PAGE",
+        "DISPLAY",
+        "ALK_DESKTOP_URL",
+        "ALK_DESKTOP_TOKEN",
+        "ALK_DESKTOP_DISPLAY",
+        "WIDTH",
+        "HEIGHT",
+        "DISPLAY_NUM",
+    }
+)
+_SURFACE_PLACEHOLDER_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
+
+
+def expand_surface_placeholders(
+    env: dict[str, str], command: list[str]
+) -> tuple[dict[str, str], list[str]]:
+    """Expand ``${VAR}`` placeholders referencing live browser/desktop surface variables in ``env`` and ``command``.
+
+    Only variables in ``SURFACE_PLACEHOLDER_VARS`` with a resolved live value are expanded;
+    unrelated placeholders and Voice/Chat runs without surface variables are untouched.
+    """
+    surface_values: dict[str, str] = {}
+    for var in SURFACE_PLACEHOLDER_VARS:
+        raw = env.get(var)
+        if isinstance(raw, str) and raw and not _SURFACE_PLACEHOLDER_RE.search(raw):
+            surface_values[var] = raw
+    cdp = surface_values.get("ALK_BROWSER_CDP_URL")
+    if cdp:
+        surface_values.setdefault("BROWSER_USE_CDP_URL", cdp)
+        surface_values.setdefault("CDP_URL", cdp)
+    display = surface_values.get("DISPLAY") or surface_values.get("ALK_DESKTOP_DISPLAY")
+    if display:
+        surface_values.setdefault("DISPLAY", display)
+        surface_values.setdefault("ALK_DESKTOP_DISPLAY", display)
+        if "DISPLAY_NUM" not in surface_values and display.startswith(":"):
+            num = display.lstrip(":").split(".", 1)[0]
+            if num:
+                surface_values["DISPLAY_NUM"] = num
+    if not surface_values:
+        return env, command
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in surface_values:
+            return surface_values[name]
+        return match.group(0)
+
+    expanded_env = {
+        key: (
+            _SURFACE_PLACEHOLDER_RE.sub(_replace, value)
+            if isinstance(value, str) and "${" in value
+            else value
+        )
+        for key, value in env.items()
+    }
+    expanded_command = [
+        _SURFACE_PLACEHOLDER_RE.sub(_replace, arg) if "${" in arg else arg
+        for arg in command
+    ]
+    return expanded_env, expanded_command
+
+
 def spawn_source_process(
     process: SourceProcess,
     *,
@@ -3628,6 +3722,11 @@ def spawn_source_process(
         env[process.local_auth.server_environment] = token
     env = target_provider_environment(env)
     env.update(egress_environment or {})
+    shim_dir = env.get(ADOPTED_SHIM_DIR_ENV, "").strip()
+    if shim_dir:
+        existing_path = env.get("PATH", "").strip()
+        path_parts = [p for p in existing_path.split(os.pathsep) if p and p != shim_dir]
+        env["PATH"] = os.pathsep.join([shim_dir, *path_parts])
     if mark_hook_due:
         # Node loads the hook before the process's own code, in this process and in every Node
         # process it starts; another runtime ignores the name. The process's own options follow.
@@ -3648,6 +3747,7 @@ def spawn_source_process(
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
     command = list(process.run_command)
+    env, command = expand_surface_placeholders(env, command)
     # The plan and the world's address went into the rewritten file; the agent itself needs neither.
     env.pop(STDIO_PLAN_ENV, None)
     env.pop(WORLD_MCP_URL_ENV, None)
@@ -5710,6 +5810,7 @@ class SpawnContext:
     # Validated `(host, capability)` simulated sites from bundle `metadata.simulated_sites`, routed through
     # the world's browser proxy with the per-lease `SITE_KEY`.
     simulated_sites: tuple[tuple[str, str], ...] = ()
+    site_host_aliases: dict[str, str] = field(default_factory=dict)
     surface_config: SurfaceConfig | None = None
     needs_browser: bool = False
     # Single lifecycle owner for each world's browser (`kit_browser.KitBrowser`) and optional desktop (`DesktopSession`).
@@ -8984,7 +9085,15 @@ def _egress_environment(
     logging to the world's action log, with every host of the environment's own processes left off it and let through
     by it, for a client that ignores `NO_PROXY`."""
     cfg = getattr(context, "surface_config", None)
-    needs_surface_proxy = bool(cfg and (cfg.host_overrides or cfg.read_only_writes))
+    host_aliases = dict(getattr(context, "site_host_aliases", None) or {})
+    if not host_aliases:
+        host_aliases = read_site_host_aliases(
+            context.work_directory,
+            bundle_dir=getattr(context, "bundle_dir", None),
+        )
+    needs_surface_proxy = bool(
+        (cfg and (cfg.host_overrides or cfg.read_only_writes)) or host_aliases
+    )
     if context.egress_allowed_hosts is None and not needs_surface_proxy:
         return None
     hosts = {
@@ -8996,6 +9105,11 @@ def _egress_environment(
         context.egress_allowed_hosts
         if context.egress_allowed_hosts is not None
         else (cfg.allowed_sites if cfg else ())
+    )
+    sim_routes = (
+        simulated_site_routes(context, world_index, endpoints)
+        if context.simulated_sites and context.site_keys.get(world_index)
+        else {}
     )
     proxy = context.egress_proxies.get(world_index)
     if proxy is None:
@@ -9012,6 +9126,8 @@ def _egress_environment(
             PostgresLog(database.address) if database is not None else None,
             _egress_tools_by_host(context.bundle_dir),
             host_overrides=dict(cfg.host_overrides) if cfg else None,
+            host_aliases=host_aliases or None,
+            routes=sim_routes or None,
             read_only_writes=bool(cfg.read_only_writes) if cfg else False,
         )
         context.egress_proxies[world_index] = proxy
@@ -9517,7 +9633,55 @@ class ProcessRuntimeProvider:
                 domain=FailureDomain.INFRASTRUCTURE,
             )
 
-    def _run_admission(self, requested: int, work_directory: Path) -> int:
+    @staticmethod
+    def _resolve_admission_environment_needs(
+        bundle: EnvironmentBundleV2,
+        bundle_dir: Path | None,
+        work_directory: Path,
+    ) -> tuple[str, ...]:
+        """Collect surface ``environment_needs`` from bundle metadata, contract, and job.json for admission."""
+        needs: list[str] = []
+        raw_meta_needs = (bundle.metadata or {}).get("environment_needs")
+        if isinstance(raw_meta_needs, (list, tuple, set)):
+            for item in raw_meta_needs:
+                if isinstance(item, str) and item.strip():
+                    norm = item.strip().lower()
+                    if norm not in needs:
+                        needs.append(norm)
+        if bundle_dir is not None:
+            contract_path = Path(bundle_dir) / "contract.json"
+            if contract_path.is_file():
+                try:
+                    raw_contract = json.loads(contract_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    raw_contract = None
+                if isinstance(raw_contract, dict):
+                    c_needs = raw_contract.get("environment_needs")
+                    if isinstance(c_needs, list):
+                        for item in c_needs:
+                            if isinstance(item, str) and item.strip():
+                                norm = item.strip().lower()
+                                if norm not in needs:
+                                    needs.append(norm)
+        job_path = work_directory / "job.json"
+        if job_path.is_file():
+            try:
+                raw_job = json.loads(job_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw_job = None
+            meta = raw_job.get("metadata") if isinstance(raw_job, dict) else None
+            if isinstance(meta, dict) and meta.get("desktop_environment"):
+                if "desktop" not in needs:
+                    needs.append("desktop")
+        return tuple(needs)
+
+    def _run_admission(
+        self,
+        requested: int,
+        work_directory: Path,
+        *,
+        environment_needs: Iterable[str] | None = None,
+    ) -> int:
         """Stage 1 — C2 §2 admission clamp using RUNTIME-OBSERVED sandbox resources with a
         per-dimension DECLARED fallback. Refuses execution if no safe slot fits."""
         try:
@@ -9535,6 +9699,7 @@ class ProcessRuntimeProvider:
             mem_observed_gib=mem_observed,
             cpu_declared=cpu_declared,
             mem_declared_gib=mem_declared,
+            environment_needs=environment_needs,
         )
 
     def _run_pre_plan_scan(
@@ -9818,7 +9983,12 @@ class ProcessRuntimeProvider:
             # requested — attributed to admission alone, so a rebuild whose ceiling is floored by
             # a CARRIED-FORWARD lower ceiling (from a prior world_start_failed etc.) does not
             # spuriously attribute that reduction to `resource_limited`.
-            admitted = self._run_admission(requested, work_directory)
+            admission_env_needs = self._resolve_admission_environment_needs(
+                bundle, bundle_dir, work_directory
+            )
+            admitted = self._run_admission(
+                requested, work_directory, environment_needs=admission_env_needs
+            )
             if is_digest_rebuild and self._effective_ceiling is not None:
                 # C2 §1 rule 3: the ceiling is monotone non-increasing across a rebuild. Clamp the
                 # fresh admission to the CARRIED ceiling BEFORE attributing `resource_limited`, and
@@ -9864,6 +10034,11 @@ class ProcessRuntimeProvider:
             self._diagnostic_work_directory = work_directory
             job_id = _read_job_id(work_directory)
             simulated_sites = read_simulated_sites(bundle.metadata)
+            site_host_aliases = read_site_host_aliases(
+                work_directory,
+                bundle_metadata=bundle.metadata,
+                bundle_dir=bundle_dir,
+            )
             browser_sites = read_browser_allowed_sites(
                 work_directory, bundle_metadata=bundle.metadata
             )
@@ -9887,6 +10062,7 @@ class ProcessRuntimeProvider:
                 ),
                 browser_allowed_sites=browser_sites,
                 simulated_sites=simulated_sites,
+                site_host_aliases=site_host_aliases,
                 surface_config=surface_cfg,
                 # Read only where the job or bundle has sites/surface: a job with no browser never parses the contract for one.
                 needs_browser=contract_needs_browser(bundle_dir)

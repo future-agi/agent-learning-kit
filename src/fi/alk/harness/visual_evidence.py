@@ -16,10 +16,11 @@ import shutil
 import signal
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import zlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,77 @@ RLDS_SCHEMA_VERSION = "alk.rlds-verl.v1"
 # visually distinct. Ignores minor cursor blinks, clock ticks, and antialiasing jitter while
 # immediately flagging real UI state changes.
 DEFAULT_DHASH_THRESHOLD = 2
+DEFAULT_DESKTOP_SAMPLE_INTERVAL_SECONDS = 1.5
+
+
+def _capture_x11_frame(
+    display: str,
+    *,
+    width: int = 1280,
+    height: int = 800,
+    xauthority: str | None = None,
+) -> bytes | None:
+    """Capture one PNG frame from an X11 display via ``scrot`` or ``ffmpeg -f x11grab``."""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "DISPLAY": display,
+    }
+    if xauthority:
+        env["XAUTHORITY"] = xauthority
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        scrot = shutil.which("scrot")
+        if scrot:
+            done = subprocess.run(
+                [scrot, "--overwrite", str(tmp_path)],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if (
+                done.returncode == 0
+                and tmp_path.is_file()
+                and tmp_path.stat().st_size > 0
+            ):
+                return tmp_path.read_bytes()
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            done = subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "x11grab",
+                    "-video_size",
+                    f"{width}x{height}",
+                    "-i",
+                    display,
+                    "-frames:v",
+                    "1",
+                    str(tmp_path),
+                ],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if (
+                done.returncode == 0
+                and tmp_path.is_file()
+                and tmp_path.stat().st_size > 0
+            ):
+                return tmp_path.read_bytes()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return None
 
 
 def _paeth_predictor(a: int, b: int, c: int) -> int:
@@ -314,6 +386,21 @@ class VisualRecorder:
         self._video_proc: subprocess.Popen[bytes] | None = None
         self._video_path: Path | None = None
         self._dhash_threshold = DEFAULT_DHASH_THRESHOLD
+        self._desktop_capture_fn: Callable[[], bytes | None] | None = None
+        self._sampler_stop = threading.Event()
+        self._sampler_thread: threading.Thread | None = None
+        self._sampler_capture_fn: Callable[[], bytes | None] | None = None
+        self._sampler_interval: float = DEFAULT_DESKTOP_SAMPLE_INTERVAL_SECONDS
+        self._sampler_last_png: bytes | None = None
+        self._sampler_last_at: float = 0.0
+        self._last_non_sample_at: float = 0.0
+
+    def set_desktop_capture(
+        self, capture_fn: Callable[[], bytes | None] | None
+    ) -> None:
+        """Bind or clear a live desktop screenshot callable used by timed desktop frame sampling."""
+        with self._lock:
+            self._desktop_capture_fn = capture_fn
 
     @property
     def timeline_path(self) -> Path:
@@ -388,6 +475,8 @@ class VisualRecorder:
                 visual_distance=visual_distance,
             )
             self._entries.append(entry)
+            if action != "sample":
+                self._last_non_sample_at = time.monotonic()
             self._flush_timeline_unlocked()
             return entry.to_dict()
 
@@ -440,6 +529,120 @@ class VisualRecorder:
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         tmp.replace(self.timeline_path)
 
+    def _sample_desktop_once(
+        self,
+        capture_fn: Callable[[], bytes | None],
+        *,
+        interval: float,
+        phase: str = "periodic",
+        force: bool = False,
+    ) -> bool:
+        try:
+            png = capture_fn()
+        except Exception:  # noqa: BLE001
+            return False
+        if not png:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            prev_png = self._sampler_last_png
+            recent_non_sample = (now - self._last_non_sample_at) < (interval * 0.5)
+        if not force and recent_non_sample and prev_png is not None:
+            prev_dhash = compute_dhash(prev_png)
+            curr_dhash = compute_dhash(png)
+            changed, _ = perceptually_changed(
+                prev_dhash,
+                curr_dhash,
+                before_frame=hashlib.sha256(prev_png).hexdigest()[:16],
+                after_frame=hashlib.sha256(png).hexdigest()[:16],
+                threshold=self._dhash_threshold,
+            )
+            if changed is False:
+                return False
+        self.record_step(
+            surface="desktop",
+            action="sample",
+            detail={
+                "source": "desktop_sampler",
+                "phase": phase,
+                "interval_seconds": round(interval, 3),
+            },
+            before_png=prev_png,
+            after_png=png,
+        )
+        with self._lock:
+            self._sampler_last_png = png
+            self._sampler_last_at = now
+        return True
+
+    def start_desktop_sampling(
+        self,
+        *,
+        display: str | None = None,
+        width: int = 1280,
+        height: int = 800,
+        xauthority: str | None = None,
+        interval_seconds: float = DEFAULT_DESKTOP_SAMPLE_INTERVAL_SECONDS,
+        capture_fn: Callable[[], bytes | None] | None = None,
+    ) -> bool:
+        """Start periodic desktop frame sampling so direct pyautogui/xdotool runs produce multi-frame timelines."""
+        interval = float(interval_seconds)
+        if interval <= 0:
+            return False
+        with self._lock:
+            if self._sampler_thread is not None and self._sampler_thread.is_alive():
+                return True
+            effective_capture = capture_fn or self._desktop_capture_fn
+            if effective_capture is None and display:
+                disp = str(display)
+                xauth = xauthority
+
+                def _x11_cap() -> bytes | None:
+                    return _capture_x11_frame(
+                        disp, width=width, height=height, xauthority=xauth
+                    )
+
+                effective_capture = _x11_cap
+            if effective_capture is None:
+                return False
+            self._sampler_stop.clear()
+            self._sampler_capture_fn = effective_capture
+            self._sampler_interval = interval
+
+            def _loop() -> None:
+                # Take an opening sample immediately, then sample periodically until stopped.
+                self._sample_desktop_once(
+                    effective_capture, interval=interval, phase="initial", force=True
+                )
+                while not self._sampler_stop.wait(interval):
+                    self._sample_desktop_once(
+                        effective_capture, interval=interval, phase="periodic"
+                    )
+
+            self._sampler_thread = threading.Thread(
+                target=_loop,
+                name="alk-desktop-frame-sampler",
+                daemon=True,
+            )
+            self._sampler_thread.start()
+            return True
+
+    def stop_desktop_sampling(self, *, capture_final: bool = True) -> None:
+        """Stop periodic desktop frame sampling and optionally capture a closing frame."""
+        self._sampler_stop.set()
+        with self._lock:
+            thread = self._sampler_thread
+            capture_fn = self._sampler_capture_fn
+            interval = self._sampler_interval
+            self._sampler_thread = None
+            self._sampler_capture_fn = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+        if capture_final and capture_fn is not None:
+            self._sample_desktop_once(
+                capture_fn, interval=interval, phase="final", force=True
+            )
+
     def start_desktop_video(
         self,
         *,
@@ -448,8 +651,17 @@ class VisualRecorder:
         height: int = 800,
         fps: int = 4,
         xauthority: str | None = None,
+        sample_interval: float | None = DEFAULT_DESKTOP_SAMPLE_INTERVAL_SECONDS,
     ) -> bool:
-        """Start live X11 screen recording into ``recording.webm`` via ffmpeg."""
+        """Start live X11 screen recording into ``recording.webm`` via ffmpeg, plus timed frame sampling."""
+        if sample_interval is not None and sample_interval > 0:
+            self.start_desktop_sampling(
+                display=display,
+                width=width,
+                height=height,
+                xauthority=xauthority,
+                interval_seconds=sample_interval,
+            )
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             logger.warning("ffmpeg not found; skipping desktop video recording")
@@ -504,8 +716,84 @@ class VisualRecorder:
                 self._video_proc = None
                 return False
 
+    def _extract_video_keyframes_unlocked(
+        self, *, interval_seconds: float = 1.5
+    ) -> None:
+        """Fallback: extract periodic keyframes from ``recording.webm`` when live sampling yielded <= 2 entries."""
+        ffmpeg = shutil.which("ffmpeg")
+        video = self.video_path
+        if not ffmpeg or video is None:
+            return
+        fps_expr = f"1/{max(0.25, float(interval_seconds)):.3f}"
+        with tempfile.TemporaryDirectory(prefix="alk-keyframes-") as tmp_dir:
+            pattern = str(Path(tmp_dir) / "kf_%04d.png")
+            try:
+                done = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(video),
+                        "-vf",
+                        f"fps={fps_expr}",
+                        "-frames:v",
+                        "32",
+                        pattern,
+                    ],
+                    check=False,
+                    timeout=15.0,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if done.returncode != 0:
+                    return
+                extracted = sorted(Path(tmp_dir).glob("kf_*.png"))
+                prev_rel: str | None = (
+                    self._entries[-1].after_frame if self._entries else None
+                )
+                prev_dhash: str | None = (
+                    self._entries[-1].after_dhash if self._entries else None
+                )
+                for idx, kf_path in enumerate(extracted):
+                    raw = kf_path.read_bytes()
+                    after_rel, after_dhash = self._store_frame(raw)
+                    if after_rel is None:
+                        continue
+                    changed, visual_distance = perceptually_changed(
+                        prev_dhash,
+                        after_dhash,
+                        before_frame=prev_rel,
+                        after_frame=after_rel,
+                        threshold=self._dhash_threshold,
+                    )
+                    self._entries.append(
+                        TimelineEntry(
+                            step=len(self._entries) + 1,
+                            at=time.time(),
+                            surface=self._surface or "desktop",
+                            action="sample",
+                            detail={
+                                "source": "video_keyframe",
+                                "frame_index": idx,
+                                "interval_seconds": round(interval_seconds, 3),
+                            },
+                            before_frame=prev_rel,
+                            after_frame=after_rel,
+                            changed=changed,
+                            before_dhash=prev_dhash,
+                            after_dhash=after_dhash,
+                            visual_distance=visual_distance,
+                        )
+                    )
+                    prev_rel, prev_dhash = after_rel, after_dhash
+            except (OSError, subprocess.TimeoutExpired):
+                return
+
     def stop_and_finalize(self) -> dict[str, Any]:
         """Stop live recording (or assemble keyframe WebM for browser-only runs) and write timeline."""
+        self.stop_desktop_sampling(capture_final=True)
         with self._lock:
             proc = self._video_proc
             self._video_proc = None
@@ -527,6 +815,14 @@ class VisualRecorder:
                     proc.wait(timeout=2.0)
 
         with self._lock:
+            if (
+                self._surface == "desktop"
+                and len(self._entries) <= 2
+                and self.video_path is not None
+            ):
+                self._extract_video_keyframes_unlocked(
+                    interval_seconds=self._sampler_interval
+                )
             # For headless browser-only runs without x11grab, assemble a compact WebM from keyframes.
             if self.video_path is None and self._ordered_frames:
                 self._assemble_keyframe_video_unlocked()
@@ -672,6 +968,9 @@ class VisualRecorder:
             self._frame_dhashes.clear()
             self._ordered_frames.clear()
             self._video_path = None
+            self._sampler_last_png = None
+            self._sampler_last_at = 0.0
+            self._last_non_sample_at = 0.0
             for child in self.frames_dir.glob("*"):
                 child.unlink(missing_ok=True)
             for name in ("timeline.json", "recording.webm"):

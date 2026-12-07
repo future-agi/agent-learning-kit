@@ -1,8 +1,9 @@
-"""HTTP bridge embedded into hosted bundles for ``fi.simulate`` callbacks.
+"""HTTP bridge embedded into hosted bundles for Python callable entrypoints.
 
-The bundle producer serializes this module into the process command.  It deliberately uses only
-the standard library plus the submitted agent's own ``fi.simulate`` dependency, so a callback-only
-repository does not need to be modified or taught about the hosted process runtime.
+The bundle producer serializes this module into the process command.  It uses only the standard
+library plus the submitted agent's own optional ``fi.simulate`` dependency, so repositories with
+either a canonical ``agent_callback(agent_input)`` or a generalized ``module:function`` /
+``pkg.mod:Class.method`` entrypoint can run without modification.
 """
 
 from __future__ import annotations
@@ -15,10 +16,30 @@ import os
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from typing import Any
 
 # Main thread only: with livekit installed this import registers plugins.
-from fi.simulate import AgentInput
+try:
+    from fi.simulate import AgentInput
+except Exception:  # noqa: BLE001 - generalized callable repos may not install fi.simulate
+    AgentInput = None
+
+
+_PROMPT_PARAMS = (
+    "prompt",
+    "message",
+    "task",
+    "query",
+    "user_message",
+    "instruction",
+    "goal",
+    "input",
+    "text",
+)
+_MESSAGES_PARAMS = ("messages", "history", "conversation")
+_THREAD_PARAMS = ("thread_id", "session_id", "conversation_id")
+_PAYLOAD_PARAMS = ("payload", "request", "state", "data")
 
 
 def _load_callback() -> Any:
@@ -26,32 +47,262 @@ def _load_callback() -> Any:
     module_name, separator, attribute = target.partition(":")
     if not separator or not module_name or not attribute:
         raise RuntimeError(f"invalid ALK_CALLBACK_ENTRYPOINT: {target!r}")
-    callback = getattr(importlib.import_module(module_name), attribute)
-    if not callable(callback):
+    obj: Any = importlib.import_module(module_name)
+    parts = [part for part in attribute.split(".") if part]
+    if not parts:
+        raise RuntimeError(f"invalid ALK_CALLBACK_ENTRYPOINT: {target!r}")
+    parent: Any = None
+    for part in parts:
+        parent = obj
+        obj = getattr(obj, part)
+    # Support pkg.mod:Class.method (unbound instance method) by instantiating Class().
+    if inspect.isclass(parent) and inspect.isfunction(obj):
+        params = list(inspect.signature(obj).parameters.values())
+        if params and params[0].name == "self":
+            instance = parent()
+            obj = getattr(instance, parts[-1])
+    elif inspect.isclass(obj) and any(
+        "__call__" in cls.__dict__ for cls in obj.__mro__ if cls not in (type, object)
+    ):
+        obj = obj()
+    if not callable(obj):
         raise RuntimeError(f"callback entrypoint is not callable: {target!r}")
-    return callback
+    return obj
 
 
 CALLBACK = _load_callback()
 
 
+def _extract_content_blocks(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        pieces: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                pieces.append(item)
+            elif isinstance(item, dict):
+                if isinstance(item.get("text"), str):
+                    pieces.append(item["text"])
+                elif isinstance(item.get("content"), str):
+                    pieces.append(item["content"])
+        return "\n".join(piece for piece in pieces if piece)
+    return str(value)
+
+
+def _extract_messages_list(items: list[Any]) -> str:
+    for item in reversed(items):
+        if isinstance(item, dict):
+            role = str(item.get("role") or "").lower()
+            if role in {"assistant", "model", "ai"} and "content" in item:
+                text = _extract_content_blocks(item["content"])
+                if text:
+                    return text
+        elif hasattr(item, "content"):
+            text = _extract_content_blocks(getattr(item, "content"))
+            if text:
+                return text
+    if items:
+        last = items[-1]
+        if isinstance(last, dict) and "content" in last:
+            return _extract_content_blocks(last["content"])
+        return str(last)
+    return ""
+
+
 def _json_body(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {"content": ""}
+    if isinstance(value, str):
+        return {"content": value}
     if hasattr(value, "model_dump"):
         body = value.model_dump(mode="json", exclude_none=True)
     elif isinstance(value, dict):
-        body = value
+        body = dict(value)
+        if "content" not in body:
+            for key in (
+                "output",
+                "result",
+                "response",
+                "text",
+                "answer",
+                "final_result",
+            ):
+                if key in body and body[key] is not None:
+                    body["content"] = _extract_content_blocks(body[key])
+                    break
+            else:
+                body["content"] = json.dumps(body, default=str)
+    elif isinstance(value, list):
+        body = {"content": _extract_messages_list(value)}
+    elif callable(getattr(value, "final_result", None)):
+        final = value.final_result()
+        body = {"content": "" if final is None else str(final)}
     else:
-        body = {"content": str(value)}
+        for attr in ("content", "text", "output", "result"):
+            candidate = getattr(value, attr, None)
+            if isinstance(candidate, (str, list)):
+                body = {"content": _extract_content_blocks(candidate)}
+                break
+        else:
+            body = {"content": str(value)}
     if not isinstance(body, dict):
         raise TypeError("callback response must serialize to a JSON object")
     body.setdefault("content", "")
     return body
 
 
+def _utterance_and_messages(
+    payload: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]], str]:
+    raw_messages = payload.get("messages")
+    messages = (
+        [item for item in raw_messages if isinstance(item, dict)]
+        if isinstance(raw_messages, list)
+        else []
+    )
+    new_message = payload.get("new_message")
+    utterance = ""
+    if isinstance(new_message, dict) and new_message.get("content") is not None:
+        utterance = _extract_content_blocks(new_message.get("content"))
+    if not utterance:
+        for item in reversed(messages):
+            if (
+                str(item.get("role") or "").lower() == "user"
+                and item.get("content") is not None
+            ):
+                utterance = _extract_content_blocks(item.get("content"))
+                break
+    if not messages and utterance:
+        messages = [{"role": "user", "content": utterance}]
+    thread_id = str(payload.get("thread_id") or "")
+    return utterance, messages, thread_id
+
+
+def _build_agent_input(payload: dict[str, Any]) -> Any:
+    if AgentInput is not None:
+        return AgentInput.model_validate(payload)
+    utterance, messages, thread_id = _utterance_and_messages(payload)
+    return SimpleNamespace(
+        thread_id=thread_id,
+        messages=messages,
+        new_message=payload.get("new_message")
+        or {"role": "user", "content": utterance},
+        metadata=payload.get("metadata") or {},
+    )
+
+
+def _wants_agent_input(callback: Any, params: list[inspect.Parameter]) -> bool:
+    for param in params:
+        if param.name == "agent_input":
+            return True
+        annotation = param.annotation
+        if annotation is not inspect.Parameter.empty:
+            if AgentInput is not None and annotation is AgentInput:
+                return True
+            if "AgentInput" in str(annotation):
+                return True
+    name = getattr(callback, "__name__", "")
+    positional = [
+        p
+        for p in params
+        if p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return name == "agent_callback" and len(positional) == 1
+
+
+def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
+    utterance, messages, thread_id = _utterance_and_messages(payload)
+    try:
+        sig = inspect.signature(callback)
+    except (TypeError, ValueError):
+        return callback(
+            _build_agent_input(payload) if AgentInput is not None else utterance
+        )
+
+    params = list(sig.parameters.values())
+    if not params:
+        return callback()
+
+    if _wants_agent_input(callback, params):
+        return callback(_build_agent_input(payload))
+
+    param_map = {p.name: p for p in params}
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+    has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+
+    bound_kwargs: dict[str, Any] = {}
+    matched = False
+    for name in _PROMPT_PARAMS:
+        if name in param_map:
+            bound_kwargs[name] = utterance
+            matched = True
+            break
+    for name in _MESSAGES_PARAMS:
+        if name in param_map:
+            bound_kwargs[name] = messages
+            matched = True
+            break
+    for name in _THREAD_PARAMS:
+        if name in param_map:
+            bound_kwargs[name] = thread_id
+            break
+    if not matched:
+        for name in _PAYLOAD_PARAMS:
+            if name in param_map:
+                bound_kwargs[name] = payload
+                matched = True
+                break
+
+    if matched:
+        pos_args: list[Any] = []
+        kw_args: dict[str, Any] = {}
+        for p in params:
+            if p.name in bound_kwargs:
+                if p.kind is inspect.Parameter.POSITIONAL_ONLY:
+                    pos_args.append(bound_kwargs[p.name])
+                else:
+                    kw_args[p.name] = bound_kwargs[p.name]
+        return callback(*pos_args, **kw_args)
+
+    positional = [
+        p
+        for p in params
+        if p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if not positional and has_var_kw:
+        return callback(
+            prompt=utterance,
+            message=utterance,
+            task=utterance,
+            messages=messages,
+            thread_id=thread_id,
+        )
+    if positional or has_var_pos:
+        return callback(utterance)
+    return callback()
+
+
+async def _drain_async_gen(gen: Any) -> Any:
+    last: Any = None
+    async for item in gen:
+        last = item
+    return last
+
+
 def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
-    result = CALLBACK(AgentInput.model_validate(payload))
-    if inspect.isawaitable(result):
+    result = _call_with_introspection(CALLBACK, payload)
+    if inspect.isasyncgen(result):
+        result = asyncio.run(_drain_async_gen(result))
+    elif inspect.isawaitable(result):
         result = asyncio.run(result)
+    elif inspect.isgenerator(result):
+        last: Any = None
+        for item in result:
+            last = item
+        result = last
     return _json_body(result)
 
 

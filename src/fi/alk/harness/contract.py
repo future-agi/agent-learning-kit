@@ -699,17 +699,34 @@ class RuntimeInterface(BaseModel):
 
     kind: str = Field(
         default="",
-        description="Generated chat supports http, callable, or command. Use callable only "
-        "for a source-exported agent_callback. Use command only for a noninteractive "
+        description="Generated chat supports http, callable, command, or mcp. Use callable "
+        "for a source-exported agent_callback or an explicit module:callable entrypoint "
+        "(e.g. pkg.mod:func or pkg.mod:Class.method). Use command for a noninteractive "
         "entrypoint consuming JSON stdin, ALK_USER_MESSAGE, or ALK_MESSAGES_JSON and "
-        "returning the chat response on stdout. Interactive CLIs, startup commands, ACP, "
+        "returning the chat response on stdout. Use mcp for an MCP stdio server command "
+        "invoked via JSON-RPC tools/call. Interactive CLIs, startup commands, ACP, "
         "and WebSocket are not supported generated chat ingress.",
     )
     protocol: str = Field(
         default="fi.alk",
-        description="HTTP supports fi.alk, openai_chat, or json_template. Callable and "
-        "command bridges require fi.alk; they do not translate arbitrary stdin protocols. "
+        description="HTTP supports fi.alk, openai_chat, or json_template. Callable, "
+        "command, and mcp bridges require fi.alk; they do not translate arbitrary stdin protocols. "
         "Use json_template only for a source-owned HTTP JSON API, not ACP or WebSocket.",
+    )
+    entrypoint: str = Field(
+        default="",
+        description="For callable only: optional 'module:function' or 'pkg.mod:Class.method' "
+        "Python import target. Omit to auto-discover a module-level agent_callback.",
+    )
+    mcp_tool: str = Field(
+        default="",
+        description="For mcp stdio only: optional MCP tool name to invoke per turn. "
+        "When omitted, the adapter discovers the tool via tools/list.",
+    )
+    mcp_arg_name: str = Field(
+        default="",
+        description="For mcp stdio only: optional tool argument key for the turn message. "
+        "When omitted, inferred from the tool's inputSchema.",
     )
     model: str | None = Field(
         default=None,
@@ -782,7 +799,11 @@ class RuntimeInterface(BaseModel):
     @classmethod
     def _known_kind(cls, value: str) -> str:
         normalized = str(value or "").strip().lower().replace("-", "_")
-        aliases = {"openai": "http", "openai_compatible": "http"}
+        aliases = {
+            "openai": "http",
+            "openai_compatible": "http",
+            "mcp_stdio": "mcp",
+        }
         return aliases.get(normalized, normalized)
 
     @field_validator("protocol")
@@ -916,7 +937,38 @@ class RuntimeInterface(BaseModel):
             raise ValueError("runtime_websocket_protocol_unsupported: expected fi.alk")
         if self.sse is not None and self.kind != "http":
             raise ValueError("runtime_sse_requires_http")
+        if self.entrypoint:
+            if self.kind != "callable":
+                raise ValueError("runtime_callable_entrypoint_requires_callable")
+            module_part, sep, attr_part = self.entrypoint.strip().partition(":")
+            ident_chain = r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            if (
+                not sep
+                or not re.fullmatch(ident_chain, module_part)
+                or not re.fullmatch(ident_chain, attr_part)
+            ):
+                raise ValueError(
+                    "runtime_callable_entrypoint_invalid: expected module:callable "
+                    "or pkg.mod:Class.method"
+                )
+            self.entrypoint = f"{module_part}:{attr_part}"
+        if self.mcp_tool or self.mcp_arg_name:
+            if self.kind != "mcp":
+                raise ValueError("runtime_mcp_options_require_mcp")
+        if self.kind == "mcp":
+            if self.protocol != "fi.alk":
+                raise ValueError("runtime_mcp_protocol_unsupported: expected fi.alk")
+            if not self.path:
+                self.path = "/invoke"
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_wave0_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for field_name in ("entrypoint", "mcp_tool", "mcp_arg_name"):
+            if not data.get(field_name):
+                data.pop(field_name, None)
+        return data
 
 
 class RuntimeSecretFile(BaseModel):
@@ -1081,11 +1133,12 @@ class Runtime(BaseModel):
         default="",
         description="Source language. Native process supports Python, Bun or Node. Bun needs "
         "a source-declared exact packageManager bun@x.y.z with one root bun.lock or bun.lockb "
-        "and that exact Bun version in the image. Node supports one npm package: runtime.workdir "
-        "holds package.json with an exact packageManager npm@x.y.z and package-lock.json; npm or "
-        "pnpm workspaces, pnpm and yarn are refused. Node installs without lifecycle scripts and "
-        "runs on the image's Node 22 whatever version the source asks for. Both need an HTTP "
-        "command whose first argument is bun or node.",
+        "and that exact Bun version in the image. Node supports npm (package-lock.json with "
+        "packageManager npm@x.y.z) and pnpm (pnpm-lock.yaml, optionally inside a single "
+        "workspace package selected via runtime.workdir); yarn and bare workspace roots are "
+        "refused. Node installs without lifecycle scripts and runs on the image's Node 22 "
+        "whatever version the source asks for. Node supports node (including node --import tsx), "
+        "npx tsx, and pnpm exec tsx commands; Bun needs a command starting with bun.",
     )
     version: str = ""
     install: str = Field(
@@ -1332,7 +1385,7 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
     if interface and (
         interface.kind == "http"
         and interface.protocol in {"fi.alk", "openai_chat", "json_template"}
-        or interface.kind in {"callable", "command"}
+        or interface.kind in {"callable", "command", "mcp"}
         and interface.protocol == "fi.alk"
     ):
         return None
@@ -1343,12 +1396,13 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
     )
     return (
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
-        "supports http with fi.alk, openai_chat, or json_template, and callable or command "
-        "with fi.alk. Callable requires a source-exported agent_callback. Declare command "
-        "only for a proven noninteractive entrypoint consuming JSON stdin, ALK_USER_MESSAGE, "
-        "or ALK_MESSAGES_JSON and returning the chat response on stdout. An interactive CLI, "
-        "startup command, ACP, or WebSocket is not supported generated chat ingress. "
-        "The declared interface must still pass a real chat readiness check."
+        "supports http with fi.alk, openai_chat, or json_template, and callable, command, "
+        "or mcp with fi.alk. Callable supports a source-exported agent_callback or an explicit "
+        "module:function / pkg.mod:Class.method entrypoint. Declare command only for a proven "
+        "noninteractive entrypoint consuming JSON stdin, ALK_USER_MESSAGE, or ALK_MESSAGES_JSON "
+        "and returning the chat response on stdout. Declare mcp for a stdio MCP server command. "
+        "An interactive CLI, startup command, ACP, or WebSocket is not supported generated chat "
+        "ingress. The declared interface must still pass a real chat readiness check."
     )
 
 
@@ -2265,12 +2319,16 @@ def write_contract(
 
 
 def runtime_owns_tools(contract: AgentContract) -> bool:
-    """Whether a submitted voice worker is itself the runnable seam for every tool.
+    """Whether a submitted worker is itself the runnable seam for every tool.
 
     Frameworks commonly create function tools as closures that capture session state; forcing
     those closures to also be importable outside the worker rejects valid agents or encourages
-    the harness to rewrite their behavior.
+    the harness to rewrite their behavior. Browser and desktop agents operate through the
+    surface itself, so their closure tools (e.g. browser-use actions, CrewAI MCPServerAdapter
+    tools) are likewise owned by the runtime.
     """
+    if contract.environment_needs:
+        return True
     return bool(
         contract.modality == "voice"
         and contract.runtime

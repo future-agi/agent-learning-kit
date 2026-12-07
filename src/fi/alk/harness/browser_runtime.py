@@ -7,6 +7,7 @@ meet it. It is kept apart from `process_runtime.py`, which calls it, and imports
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -68,6 +69,69 @@ def read_simulated_sites(
             )
         sites[host] = capability
     return tuple(sites.items())
+
+
+def read_site_host_aliases(
+    work_directory: Path | None,
+    *,
+    bundle_metadata: Mapping[str, Any] | None = None,
+    bundle_dir: Path | None = None,
+) -> dict[str, str]:
+    """Read optional ``{external_host: simulated_site_host}`` aliases from env, contract, bundle, and job metadata.
+
+    Precedence (lowest to highest): ``ALK_SITE_HOST_ALIASES`` env var -> ``contract.json``
+    ``surface.host_aliases`` -> ``bundle.metadata`` -> ``job.json`` ``metadata``.
+    """
+    from .egress_proxy import parse_host_aliases
+    from .process_runtime import read_job_json
+
+    try:
+        aliases = parse_host_aliases(None, include_env=True)
+    except ValueError as exc:
+        raise _browser_unknown(str(exc)) from exc
+
+    def _merge(raw: Any) -> None:
+        if raw is None:
+            return
+        try:
+            aliases.update(parse_host_aliases(raw, include_env=False))
+        except ValueError as exc:
+            raise _browser_unknown(str(exc)) from exc
+
+    if bundle_dir is not None:
+        contract_path = Path(bundle_dir) / "contract.json"
+        if contract_path.is_file():
+            try:
+                contract_raw = json.loads(contract_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                contract_raw = None
+            if isinstance(contract_raw, Mapping):
+                surface_raw = contract_raw.get("surface")
+                if isinstance(surface_raw, Mapping):
+                    _merge(
+                        surface_raw.get("site_host_aliases")
+                        or surface_raw.get("host_aliases")
+                    )
+                _merge(
+                    contract_raw.get("site_host_aliases")
+                    or contract_raw.get("host_aliases")
+                )
+
+    if isinstance(bundle_metadata, Mapping):
+        _merge(
+            bundle_metadata.get("site_host_aliases")
+            or bundle_metadata.get("host_aliases")
+        )
+
+    if work_directory is not None:
+        raw_job = read_job_json(work_directory, _browser_unknown)
+        if isinstance(raw_job, Mapping) and isinstance(
+            raw_job.get("metadata"), Mapping
+        ):
+            meta = raw_job["metadata"]
+            _merge(meta.get("site_host_aliases") or meta.get("host_aliases"))
+
+    return aliases
 
 
 def read_surface_config(
@@ -205,7 +269,9 @@ def browser_started(context: SpawnContext) -> bool:
     return has_browser_sites(context) and context.needs_browser
 
 
-def _local_world_http_ports(endpoints: Mapping[str, RuntimeEndpoint]) -> tuple[int, ...]:
+def _local_world_http_ports(
+    endpoints: Mapping[str, RuntimeEndpoint],
+) -> tuple[int, ...]:
     ports: list[int] = []
     for ep in endpoints.values():
         if ep.protocol != "http":
@@ -216,7 +282,11 @@ def _local_world_http_ports(endpoints: Mapping[str, RuntimeEndpoint]) -> tuple[i
             port = parsed.port
         except ValueError:
             port = None
-        if host in ("127.0.0.1", "localhost", "::1") and port is not None and 1 <= port <= 65535:
+        if (
+            host in ("127.0.0.1", "localhost", "::1")
+            and port is not None
+            and 1 <= port <= 65535
+        ):
             ports.append(port)
     return tuple(dict.fromkeys(ports))
 
@@ -282,7 +352,11 @@ def world_browser_environment(
     if not browser_started(context):
         return {}
     routes = simulated_site_routes(context, world_index, endpoints)
-    local_ports = _local_world_http_ports(endpoints) if (cfg is not None and cfg.local_world) else ()
+    local_ports = (
+        _local_world_http_ports(endpoints)
+        if (cfg is not None and cfg.local_world)
+        else ()
+    )
     browser = context.browsers.get(world_index)
     if browser is None:
         database = next(
@@ -352,17 +426,26 @@ def _world_desktop_environment(
         log = PostgresLog(database.address) if database is not None else None
         routes = simulated_site_routes(context, world_index, endpoints)
         local_ports = _local_world_http_ports(endpoints) if cfg.local_world else ()
-        sim_hosts = {host.strip().lower().rstrip(".") for host, _ in context.simulated_sites}
+        sim_hosts = {
+            host.strip().lower().rstrip(".") for host, _ in context.simulated_sites
+        }
         live_sites = tuple(
             site
             for site in (context.browser_allowed_sites or cfg.allowed_sites or ())
             if site.strip().lower().rstrip(".") not in sim_hosts
         )
+        host_aliases = dict(getattr(context, "site_host_aliases", None) or {})
+        if not host_aliases:
+            host_aliases = read_site_host_aliases(
+                context.work_directory,
+                bundle_dir=getattr(context, "bundle_dir", None),
+            )
         proxy = BrowserProxy(
             live_sites,
             log,
             routes=routes,
             host_overrides=dict(cfg.host_overrides),
+            host_aliases=host_aliases or None,
             read_only_writes=bool(cfg.read_only_writes),
             allow_local_world_ports=local_ports,
         )
@@ -447,6 +530,7 @@ def kit_browser_factory(
         launch_fn = None
         stop_fn = None
         if use_custom_runner:
+
             def launch(
                 argv: list[str], cwd: Path, env: dict[str, str], log_path: Path
             ) -> Any:
@@ -466,12 +550,20 @@ def kit_browser_factory(
         sim_hosts = {
             host.strip().lower().rstrip(".") for host, _ in context.simulated_sites
         }
-        raw_sites = context.browser_allowed_sites or (cfg.allowed_sites if cfg is not None else ())
+        raw_sites = context.browser_allowed_sites or (
+            cfg.allowed_sites if cfg is not None else ()
+        )
         live_sites = tuple(
             site
             for site in (raw_sites or ())
             if site.strip().lower().rstrip(".") not in sim_hosts
         )
+        host_aliases = dict(getattr(context, "site_host_aliases", None) or {})
+        if not host_aliases:
+            host_aliases = read_site_host_aliases(
+                context.work_directory,
+                bundle_dir=getattr(context, "bundle_dir", None),
+            )
         return KitBrowser(
             binary=binary,
             sites=live_sites,
@@ -483,6 +575,7 @@ def kit_browser_factory(
             launch=launch_fn,
             stop=stop_fn,
             host_overrides=dict(cfg.host_overrides) if cfg is not None else None,
+            host_aliases=host_aliases or None,
             read_only_writes=bool(cfg.read_only_writes) if cfg is not None else False,
             allow_local_world_ports=allow_local_world_ports,
             width=cfg.viewport_width if cfg is not None else 1280,
@@ -528,7 +621,9 @@ def reset_world_surface(context: SpawnContext, world_index: int) -> None:
                 owned_proxy.clear_requests_log()
             except Exception:  # noqa: BLE001
                 logger.warning(
-                    "world %s: desktop proxy log clear failed", world_index, exc_info=True
+                    "world %s: desktop proxy log clear failed",
+                    world_index,
+                    exc_info=True,
                 )
     else:
         browser = context.browsers.get(world_index)

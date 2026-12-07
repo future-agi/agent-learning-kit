@@ -31,7 +31,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .browser_door import can_drop_privileges, safe_chown, safe_token_equal, BrowserSession, sanitized_child_env
+from .browser_door import (
+    can_drop_privileges,
+    safe_chown,
+    safe_token_equal,
+    BrowserSession,
+    sanitized_child_env,
+)
 from .visual_evidence import VisualRecorder
 from .world_door import AGENT, ActionLog, Executed, ToolCall, WorldDoor
 
@@ -127,7 +133,16 @@ _KEYSYM_MAP: dict[str, str] = {
     ")": "parenright",
 }
 _MODIFIER_KEYSYMS = frozenset(
-    {"Control_L", "Control_R", "Alt_L", "Alt_R", "Shift_L", "Shift_R", "Super_L", "Super_R"}
+    {
+        "Control_L",
+        "Control_R",
+        "Alt_L",
+        "Alt_R",
+        "Shift_L",
+        "Shift_R",
+        "Super_L",
+        "Super_R",
+    }
 )
 _ALLOWED_KEYSYMS = frozenset(
     {
@@ -205,7 +220,9 @@ def _normalize_key_tokens(raw_keys: Any) -> list[str]:
                 mapped = _normalize_single_key(tok)
                 if mapped:
                     normalized.append(mapped)
-        if len(normalized) >= 2 and all(k in _MODIFIER_KEYSYMS for k in normalized[:-1]):
+        if len(normalized) >= 2 and all(
+            k in _MODIFIER_KEYSYMS for k in normalized[:-1]
+        ):
             return ["+".join(normalized)]
         return normalized
     raw_str = str(raw_keys or "")
@@ -229,7 +246,10 @@ def _allocate_display(start: int = 90, end: int = 290) -> int:
         for num in range(start, end):
             if num in _ALLOCATED_DISPLAYS:
                 continue
-            if Path(f"/tmp/.X11-unix/X{num}").exists() or Path(f"/tmp/.X{num}-lock").exists():
+            if (
+                Path(f"/tmp/.X11-unix/X{num}").exists()
+                or Path(f"/tmp/.X{num}-lock").exists()
+            ):
                 continue
             _ALLOCATED_DISPLAYS.add(num)
             return num
@@ -422,7 +442,11 @@ class DesktopSession:
         self.token = token or secrets.token_urlsafe(24)
         self._log = log
         self._recorder = recorder
-        self.door = WorldDoor(_DesktopDoorExecutor(), log, _DesktopDoorExecutor()) if log is not None else None
+        self.door = (
+            WorldDoor(_DesktopDoorExecutor(), log, _DesktopDoorExecutor())
+            if log is not None
+            else None
+        )
         self._lock = threading.Lock()
         self._action_lock = threading.RLock()
         self._actions: list[dict[str, Any]] = []
@@ -460,7 +484,16 @@ class DesktopSession:
 
     def set_recorder(self, recorder: VisualRecorder | None) -> None:
         with self._lock:
+            prev = self._recorder
             self._recorder = recorder
+        if prev is not None and prev is not recorder:
+            detach = getattr(prev, "set_desktop_capture", None)
+            if callable(detach):
+                detach(None)
+        if recorder is not None:
+            bind = getattr(recorder, "set_desktop_capture", None)
+            if callable(bind):
+                bind(self.screenshot)
         if self.browser is not None:
             self.browser.set_recorder(recorder)
 
@@ -496,7 +529,11 @@ class DesktopSession:
             self._xauth_dir = self.desktop_dir / f".xauth-{secrets.token_hex(12)}"
             xauth_path = self._xauth_dir / ".Xauthority"
             self._xauthority = _create_xauthority(xauth_path, disp)
-            if self._uid is not None and self._gid is not None and can_drop_privileges():
+            if (
+                self._uid is not None
+                and self._gid is not None
+                and can_drop_privileges()
+            ):
                 for path in (self.desktop_dir, self.workspace_dir, self._xauth_dir):
                     safe_chown(path, self._uid, self._gid)
                 if self._xauthority:
@@ -533,13 +570,19 @@ class DesktopSession:
                     # Write an 8-byte RFB DES-auth key atomically at mode 0600 (no cleartext
                     # password on disk or in argv; DES is bijective over 8-byte RFB blocks).
                     auth_file = self.desktop_dir / ".vncauth"
-                    fd = os.open(auth_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    fd = os.open(
+                        auth_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+                    )
                     try:
                         os.write(fd, secrets.token_bytes(8))
                     finally:
                         os.close(fd)
                     self._vnc_auth_file = auth_file
-                    if self._uid is not None and self._gid is not None and can_drop_privileges():
+                    if (
+                        self._uid is not None
+                        and self._gid is not None
+                        and can_drop_privileges()
+                    ):
                         safe_chown(auth_file, self._uid, self._gid)
                     # Bind x11vnc on localhost port 5900 + display_num.
                     self._vnc_port = 5900 + self._display_num
@@ -602,7 +645,13 @@ class DesktopSession:
         popen_kw = self._popen_kwargs(self._x11_env())
         try:
             self._dbus_proc = subprocess.Popen(
-                [dbus_daemon, "--session", f"--address={address}", "--nofork", "--nopidfile"],
+                [
+                    dbus_daemon,
+                    "--session",
+                    f"--address={address}",
+                    "--nofork",
+                    "--nopidfile",
+                ],
                 **popen_kw,
             )
         except OSError as exc:
@@ -665,11 +714,15 @@ class DesktopSession:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self._xvfb_proc is not None and self._xvfb_proc.poll() is not None:
-                raise RuntimeError(f"Xvfb exited early with code {self._xvfb_proc.returncode}")
+                raise RuntimeError(
+                    f"Xvfb exited early with code {self._xvfb_proc.returncode}"
+                )
             if sock_path.exists():
                 return
             time.sleep(0.05)
-        raise TimeoutError(f"Xvfb display {self.display} did not start within {timeout}s")
+        raise TimeoutError(
+            f"Xvfb display {self.display} did not start within {timeout}s"
+        )
 
     def _start_daemon(self) -> None:
         session = self
@@ -785,7 +838,11 @@ class DesktopSession:
                     timeout=5.0,
                     check=False,
                 )
-                if done.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                if (
+                    done.returncode == 0
+                    and tmp_path.is_file()
+                    and tmp_path.stat().st_size > 0
+                ):
                     return tmp_path.read_bytes()
             ffmpeg = shutil.which("ffmpeg")
             if ffmpeg:
@@ -842,10 +899,14 @@ class DesktopSession:
             **self._run_as_agent_kwargs(self._x11_env()),
         )
         if done.returncode != 0:
-            raise RuntimeError(f"xdotool {' '.join(args)} failed: {done.stderr.strip()}")
+            raise RuntimeError(
+                f"xdotool {' '.join(args)} failed: {done.stderr.strip()}"
+            )
         return done.stdout.strip()
 
-    def execute_action(self, payload: Mapping[str, Any], *, actor: str = "harness") -> dict[str, Any]:
+    def execute_action(
+        self, payload: Mapping[str, Any], *, actor: str = "harness"
+    ) -> dict[str, Any]:
         """Execute one desktop action (Claude/OpenAI/Gemini CUA-compatible verbs) serialized under a lock.
 
         ``open_app`` is deliberately NOT offered: an agent with DISPLAY spawns its own apps as
@@ -854,17 +915,24 @@ class DesktopSession:
         with self._action_lock:
             return self._execute_action_locked(payload, actor=actor)
 
-    def _execute_action_locked(self, payload: Mapping[str, Any], *, actor: str = "harness") -> dict[str, Any]:
+    def _execute_action_locked(
+        self, payload: Mapping[str, Any], *, actor: str = "harness"
+    ) -> dict[str, Any]:
         kind = str(payload.get("action") or payload.get("type") or "").strip().lower()
         if not kind:
             raise ValueError("action is required")
 
         before_png = (
             self.screenshot()
-            if (self._recorder is not None and kind not in ("screenshot", "cursor_position"))
+            if (
+                self._recorder is not None
+                and kind not in ("screenshot", "cursor_position")
+            )
             else None
         )
-        normalized_1000 = str(payload.get("coord_space") or "").strip().lower() == "normalized_1000"
+        normalized_1000 = (
+            str(payload.get("coord_space") or "").strip().lower() == "normalized_1000"
+        )
 
         def _scale_x(raw: Any) -> int:
             try:
@@ -875,7 +943,9 @@ class DesktopSession:
                 raise ValueError(f"non-finite x coordinate: {raw!r}")
             scaled = int(v * self.width / 1000) if normalized_1000 else int(v)
             if not (0 <= scaled <= self.width):
-                raise ValueError(f"x coordinate {scaled} out of display bounds [0, {self.width}]")
+                raise ValueError(
+                    f"x coordinate {scaled} out of display bounds [0, {self.width}]"
+                )
             return scaled
 
         def _scale_y(raw: Any) -> int:
@@ -887,19 +957,29 @@ class DesktopSession:
                 raise ValueError(f"non-finite y coordinate: {raw!r}")
             scaled = int(v * self.height / 1000) if normalized_1000 else int(v)
             if not (0 <= scaled <= self.height):
-                raise ValueError(f"y coordinate {scaled} out of display bounds [0, {self.height}]")
+                raise ValueError(
+                    f"y coordinate {scaled} out of display bounds [0, {self.height}]"
+                )
             return scaled
 
         coord = payload.get("coordinate")
         raw_x = (
             payload.get("x")
             if payload.get("x") is not None
-            else (coord[0] if isinstance(coord, (list, tuple)) and len(coord) >= 2 else None)
+            else (
+                coord[0]
+                if isinstance(coord, (list, tuple)) and len(coord) >= 2
+                else None
+            )
         )
         raw_y = (
             payload.get("y")
             if payload.get("y") is not None
-            else (coord[1] if isinstance(coord, (list, tuple)) and len(coord) >= 2 else None)
+            else (
+                coord[1]
+                if isinstance(coord, (list, tuple)) and len(coord) >= 2
+                else None
+            )
         )
         x_val = _scale_x(raw_x) if raw_x is not None else None
         y_val = _scale_y(raw_y) if raw_y is not None else None
@@ -922,11 +1002,22 @@ class DesktopSession:
             y_val = pos.get("y", 0)
             result["x"] = x_val
             result["y"] = y_val
-        elif kind in ("click", "left_click", "right_click", "middle_click", "double_click", "triple_click"):
+        elif kind in (
+            "click",
+            "left_click",
+            "right_click",
+            "middle_click",
+            "double_click",
+            "triple_click",
+        ):
             btn_name = str(payload.get("button") or kind.split("_")[0]).lower()
             btn = _BUTTON_MAP.get(btn_name, "1")
-            repeat = 2 if kind == "double_click" else (3 if kind == "triple_click" else 1)
-            mod_tokens = _normalize_key_tokens(payload.get("key")) if payload.get("key") else []
+            repeat = (
+                2 if kind == "double_click" else (3 if kind == "triple_click" else 1)
+            )
+            mod_tokens = (
+                _normalize_key_tokens(payload.get("key")) if payload.get("key") else []
+            )
             if x_val is not None and y_val is not None:
                 self._xdotool("mousemove", "--", str(x_val), str(y_val))
                 result["x"] = x_val
@@ -949,9 +1040,15 @@ class DesktopSession:
             self._xdotool("mousemove", "--", str(x_val), str(y_val))
             result["x"] = x_val
             result["y"] = y_val
-        elif kind in ("mouse_down", "left_mouse_down", "right_mouse_down", "middle_mouse_down"):
+        elif kind in (
+            "mouse_down",
+            "left_mouse_down",
+            "right_mouse_down",
+            "middle_mouse_down",
+        ):
             btn_name = str(
-                payload.get("button") or (kind.split("_")[0] if kind.endswith("_mouse_down") else "left")
+                payload.get("button")
+                or (kind.split("_")[0] if kind.endswith("_mouse_down") else "left")
             ).lower()
             btn = _BUTTON_MAP.get(btn_name, "1")
             if x_val is not None and y_val is not None:
@@ -963,7 +1060,8 @@ class DesktopSession:
                 self._xdotool("mousedown", "--", btn)
         elif kind in ("mouse_up", "left_mouse_up", "right_mouse_up", "middle_mouse_up"):
             btn_name = str(
-                payload.get("button") or (kind.split("_")[0] if kind.endswith("_mouse_up") else "left")
+                payload.get("button")
+                or (kind.split("_")[0] if kind.endswith("_mouse_up") else "left")
             ).lower()
             btn = _BUTTON_MAP.get(btn_name, "1")
             if x_val is not None and y_val is not None:
@@ -974,19 +1072,30 @@ class DesktopSession:
             else:
                 self._xdotool("mouseup", "--", btn)
         elif kind in ("drag", "left_click_drag"):
-            if "x1" in payload and "y1" in payload and "x2" in payload and "y2" in payload:
+            if (
+                "x1" in payload
+                and "y1" in payload
+                and "x2" in payload
+                and "y2" in payload
+            ):
                 x1, y1 = _scale_x(payload["x1"]), _scale_y(payload["y1"])
                 x2, y2 = _scale_x(payload["x2"]), _scale_y(payload["y2"])
             elif isinstance(payload.get("path"), list) and len(payload["path"]) >= 2:
                 p0, p1 = payload["path"][0], payload["path"][-1]
                 x1, y1 = _scale_x(p0["x"]), _scale_y(p0["y"])
                 x2, y2 = _scale_x(p1["x"]), _scale_y(p1["y"])
-            elif payload.get("start_coordinate") and x_val is not None and y_val is not None:
+            elif (
+                payload.get("start_coordinate")
+                and x_val is not None
+                and y_val is not None
+            ):
                 sc = payload["start_coordinate"]
                 x1, y1 = _scale_x(sc[0]), _scale_y(sc[1])
                 x2, y2 = x_val, y_val
             else:
-                raise ValueError("drag requires x1/y1/x2/y2 (or path or start_coordinate+coordinate)")
+                raise ValueError(
+                    "drag requires x1/y1/x2/y2 (or path or start_coordinate+coordinate)"
+                )
             x_val, y_val = x2, y2
             # Multi-step interpolated drag so HTML5 and GTK drag-and-drop listeners fire reliably.
             self._xdotool("mousemove", "--", str(x1), str(y1))
@@ -1015,7 +1124,15 @@ class DesktopSession:
                 # Chunk long text so xdotool never hits the per-call timeout on >800-char inputs.
                 for offset in range(0, len(text), _TYPE_CHUNK_SIZE):
                     chunk = text[offset : offset + _TYPE_CHUNK_SIZE]
-                    self._xdotool("type", "--clearmodifiers", "--delay", "5", "--", chunk, timeout=15.0)
+                    self._xdotool(
+                        "type",
+                        "--clearmodifiers",
+                        "--delay",
+                        "5",
+                        "--",
+                        chunk,
+                        timeout=15.0,
+                    )
         elif kind in ("key", "keypress"):
             raw_keys = payload.get("key")
             if raw_keys is None:
@@ -1035,12 +1152,29 @@ class DesktopSession:
                 result["y"] = y_val
             scroll_dir = str(payload.get("scroll_direction") or "").strip().lower()
             if scroll_dir in ("up", "down", "left", "right"):
-                dir_btn = {"up": "4", "down": "5", "left": "6", "right": "7"}[scroll_dir]
-                clicks = max(1, min(abs(int(payload.get("scroll_amount", payload.get("clicks", 3)))), 30))
+                dir_btn = {"up": "4", "down": "5", "left": "6", "right": "7"}[
+                    scroll_dir
+                ]
+                clicks = max(
+                    1,
+                    min(
+                        abs(
+                            int(payload.get("scroll_amount", payload.get("clicks", 3)))
+                        ),
+                        30,
+                    ),
+                )
                 self._xdotool("click", "--repeat", str(clicks), "--", dir_btn)
             else:
-                dx_raw = payload.get("dx", payload.get("delta_x", payload.get("scroll_x")))
-                dy_raw = payload.get("dy", payload.get("delta_y", payload.get("scroll_y", payload.get("clicks"))))
+                dx_raw = payload.get(
+                    "dx", payload.get("delta_x", payload.get("scroll_x"))
+                )
+                dy_raw = payload.get(
+                    "dy",
+                    payload.get(
+                        "delta_y", payload.get("scroll_y", payload.get("clicks"))
+                    ),
+                )
                 if dx_raw is not None and int(dx_raw) != 0:
                     dx_val = int(dx_raw)
                     btn_x = "7" if dx_val > 0 else "6"
@@ -1097,13 +1231,22 @@ class DesktopSession:
                 compact_args["length"] = len(str(v or ""))
             elif k in ("key", "keys"):
                 tokens = v if isinstance(v, list) else str(v or "").split()
-                compact_args["keys"] = [tok if len(str(tok)) > 1 else "<char>" for tok in tokens]
+                compact_args["keys"] = [
+                    tok if len(str(tok)) > 1 else "<char>" for tok in tokens
+                ]
             else:
                 compact_args[k] = v
 
         with self._lock:
             if actor == AGENT and len(self._actions) < 2000:
-                self._actions.append({"at": time.time(), "actor": actor, "action": kind, "arguments": compact_args})
+                self._actions.append(
+                    {
+                        "at": time.time(),
+                        "actor": actor,
+                        "action": kind,
+                        "arguments": compact_args,
+                    }
+                )
             recorder = self._recorder
         if actor == AGENT and self.door is not None:
             self.door.enter(
@@ -1148,7 +1291,14 @@ class DesktopSession:
             for line in done.stdout.splitlines():
                 parts = line.split(None, 3)
                 if len(parts) >= 4:
-                    out.append({"id": parts[0], "desktop": parts[1], "host": parts[2], "title": parts[3]})
+                    out.append(
+                        {
+                            "id": parts[0],
+                            "desktop": parts[1],
+                            "host": parts[2],
+                            "title": parts[3],
+                        }
+                    )
             return out
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.warning("wmctrl failed: %s", exc)
@@ -1242,7 +1392,9 @@ class DesktopSession:
                 for xp in candidate_paths:
                     if xp.is_file() and not xp.is_symlink():
                         try:
-                            preserved_xauth.append((xp, xp.read_bytes(), xp.stat().st_mode & 0o777))
+                            preserved_xauth.append(
+                                (xp, xp.read_bytes(), xp.stat().st_mode & 0o777)
+                            )
                         except OSError:
                             pass
                 # Remove current workspace entries except .Xauthority, then materialize saved snapshot cleanly.
@@ -1264,9 +1416,13 @@ class DesktopSession:
                     if rel_path == ".":
                         continue
                     if entry.data is None:
-                        (self.workspace_dir / rel_path).mkdir(parents=True, exist_ok=True)
+                        (self.workspace_dir / rel_path).mkdir(
+                            parents=True, exist_ok=True
+                        )
                     else:
-                        world_files.write(self.workspace_dir, rel_path, entry.data, mode=entry.mode)
+                        world_files.write(
+                            self.workspace_dir, rel_path, entry.data, mode=entry.mode
+                        )
                 for xp, data, mode in preserved_xauth:
                     if not xp.exists():
                         xp.parent.mkdir(parents=True, exist_ok=True)
@@ -1318,7 +1474,9 @@ class DesktopSession:
                 title = (win.get("title") or "").lower()
                 if not wid:
                     continue
-                if self.browser is not None and ("chromium" in title or "chrome" in title or "about:blank" in title):
+                if self.browser is not None and (
+                    "chromium" in title or "chrome" in title or "about:blank" in title
+                ):
                     continue
                 try:
                     subprocess.run(
@@ -1348,8 +1506,17 @@ class DesktopSession:
                 self._actions.clear()
 
     def environment(self) -> dict[str, str]:
+        display_num = (
+            str(self._display_num)
+            if self._display_num is not None
+            else self.display.lstrip(":").split(".", 1)[0]
+        )
         env = {
             "DISPLAY": self.display,
+            "DISPLAY_NUM": display_num,
+            "WIDTH": str(self.width),
+            "HEIGHT": str(self.height),
+            "ALK_DESKTOP_DISPLAY": self.display,
             "ALK_DESKTOP_URL": self.daemon_url,
             "ALK_DESKTOP_TOKEN": self.token,
             "ALK_DESKTOP_WIDTH": str(self.width),
@@ -1367,7 +1534,12 @@ class DesktopSession:
         if self._vnc_port is not None:
             env["ALK_VNC_PORT"] = str(self._vnc_port)
         if self.browser is not None:
-            env.update(self.browser.environment())
+            browser_env = self.browser.environment()
+            env.update(browser_env)
+            cdp_url = browser_env.get("ALK_BROWSER_CDP_URL")
+            if cdp_url:
+                env.setdefault("BROWSER_USE_CDP_URL", cdp_url)
+                env.setdefault("CDP_URL", cdp_url)
         return env
 
     def close(self) -> None:
@@ -1381,7 +1553,13 @@ class DesktopSession:
         if self.browser is not None:
             self.browser.close()
             self.browser = None
-        for proc in (self._vnc_proc, self._wm_proc, self._atspi_proc, self._dbus_proc, self._xvfb_proc):
+        for proc in (
+            self._vnc_proc,
+            self._wm_proc,
+            self._atspi_proc,
+            self._dbus_proc,
+            self._xvfb_proc,
+        ):
             _kill_proc_group(proc)
         self._vnc_proc = None
         if self._vnc_auth_file is not None:

@@ -128,13 +128,22 @@ def _surface_of(contract: AgentContract) -> str:
 
 def _surface_brief_paragraph(contract: AgentContract) -> str:
     """Append CUA-specific guidance to writer briefs without altering voice/chat briefs."""
-    surface = _surface_of(contract)
-    if not surface:
+    needs = tuple(getattr(contract, "environment_needs", None) or ())
+    has_browser = "browser" in needs
+    has_desktop = "desktop" in needs
+    if not has_browser and not has_desktop:
         return ""
+    if has_browser:
+        surface_label = "browser and desktop" if has_desktop else "browser"
+        return (
+            f"\n\nThis agent acts in a {surface_label}. Every scenario must carry a `surface_task` "
+            "with `start_url` on a declared site, ≥1 verifier, and `input_files` for each file "
+            "`setup_code` writes."
+        )
     return (
-        f"\n\nThis agent acts in a {surface}. Every scenario must carry a `surface_task` "
-        "with `start_url` on a declared site, ≥1 verifier, and `input_files` for each file "
-        "`setup_code` writes."
+        "\n\nThis agent acts in a desktop. Every scenario must carry a `surface_task` "
+        "with ≥1 verifier, and `input_files` for each file `setup_code` writes "
+        "(`start_url` is optional on desktop-only contracts)."
     )
 
 

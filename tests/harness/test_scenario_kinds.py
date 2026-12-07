@@ -172,8 +172,8 @@ def test_brief_for_chat_unchanged_and_cua_appends_surface_paragraph() -> None:
     desktop_brief = brief_for(desktop_contract, mine, siblings, callers)
     expected_desktop_para = (
         "\n\nThis agent acts in a desktop. Every scenario must carry a `surface_task` "
-        "with `start_url` on a declared site, ≥1 verifier, and `input_files` for each file "
-        "`setup_code` writes."
+        "with ≥1 verifier, and `input_files` for each file `setup_code` writes "
+        "(`start_url` is optional on desktop-only contracts)."
     )
     assert desktop_brief == chat_brief + expected_desktop_para
 

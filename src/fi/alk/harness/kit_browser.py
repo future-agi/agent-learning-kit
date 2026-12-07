@@ -46,6 +46,11 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from .adopted_browser_shim import (
+    AdoptedBrowserObserver,
+    AdoptedBrowserShim,
+    shim_enabled_by_env,
+)
 from .egress_proxy import (
     _CLIENT_SECONDS,
     _PIECE,
@@ -279,6 +284,7 @@ class BrowserProxy(EgressProxy):
         *,
         routes: Mapping[str, tuple[int, str]] | None = None,
         host_overrides: Mapping[str, str] | None = None,
+        host_aliases: Mapping[str, str] | str | None = None,
         read_only_writes: bool = False,
         allow_local_world_ports: Iterable[int] | None = None,
         running: Callable[[], bool] = lambda: True,
@@ -288,7 +294,9 @@ class BrowserProxy(EgressProxy):
     ) -> None:
         self._routes: dict[str, tuple[int, str]] = _validate_routes(routes)
         self._local_world_ports: frozenset[int] = frozenset(
-            int(p) for p in (allow_local_world_ports or ()) if isinstance(p, int) and 1 <= p <= 65535
+            int(p)
+            for p in (allow_local_world_ports or ())
+            if isinstance(p, int) and 1 <= p <= 65535
         )
         self._running = running
         self._used = used
@@ -297,23 +305,43 @@ class BrowserProxy(EgressProxy):
             sites,
             log,
             host_overrides=host_overrides,
+            host_aliases=host_aliases,
             read_only_writes=read_only_writes,
             resolve=resolve,
         )
 
-    def set_routes(self, routes: Mapping[str, tuple[int, str]] | None) -> None:
-        """Atomically validate and replace simulated-site routes (e.g. after per-lease SITE_KEY rotation)."""
+    def set_routes(
+        self,
+        routes: Mapping[str, tuple[int, str]] | None,
+        *,
+        host_aliases: Mapping[str, str] | str | None = None,
+    ) -> None:
+        """Atomically validate and replace simulated-site routes (and optional host aliases)."""
         self._routes = _validate_routes(routes)
+        if host_aliases is not None:
+            self.set_host_aliases(host_aliases)
 
     def _route_for(self, host: str) -> tuple[int, str] | None:
-        return self._routes.get(_normalize_host(host))
+        normalized = _normalize_host(host)
+        direct = self._routes.get(normalized)
+        if direct is not None:
+            return direct
+        aliased = self.host_aliases.get(normalized)
+        if aliased is not None:
+            return self._routes.get(aliased)
+        return None
 
     def allows(self, host: str) -> bool:
         # Read as the sandbox firewall reads each entry, never wider: a host this let through and the firewall
         # dropped would be in no blocked list. Loopback is admitted ONLY for explicit local-world HTTP ports
-        # (checked again in open()); validated simulated sites and host_overrides route locally.
+        # (checked again in open()); validated simulated sites, aliases, and host_overrides route locally.
         if self._route_for(host) is not None or self.is_overridden(host):
             return True
+        if self.is_aliased(host):
+            target = self.resolve_alias(host)
+            if self._route_for(target) is not None or self.is_overridden(target):
+                return True
+            return any(entry_admits(site, target) for site in self.allowed)
         if self._local_world_ports and _normalize_host(host) in LOOPBACK:
             return True
         return any(entry_admits(site, host) for site in self.allowed)
@@ -351,8 +379,16 @@ class BrowserProxy(EgressProxy):
             raise RefusedAddress(f"{host} is unavailable while the browser is stopped")
         if not _housekeeping(host):
             self._used()
-        target_host, target_port = self.host_overrides[_normalize_host(host)]
-        return socket.create_connection((target_host, target_port), timeout=_CONNECT_SECONDS)
+        norm = _normalize_host(host)
+        target = self.host_overrides.get(norm)
+        if target is None and norm in self.host_aliases:
+            target = self.host_overrides.get(self.host_aliases[norm])
+        if target is None:
+            raise RefusedAddress(f"{host} has no override target")
+        target_host, target_port = target
+        return socket.create_connection(
+            (target_host, target_port), timeout=_CONNECT_SECONDS
+        )
 
     def _open_non_routed(self, host: str, port: int) -> socket.socket:
         if self._running() and not _housekeeping(host):
@@ -391,8 +427,12 @@ class BrowserProxy(EgressProxy):
         if _normalize_host(host) in LOOPBACK:
             if port in self._local_world_ports and self._running():
                 self._used()
-                return socket.create_connection((_normalize_host(host), port), timeout=_CONNECT_SECONDS)
-            raise RefusedAddress(f"{host}:{port} is a loopback address, outside the test world")
+                return socket.create_connection(
+                    (_normalize_host(host), port), timeout=_CONNECT_SECONDS
+                )
+            raise RefusedAddress(
+                f"{host}:{port} is a loopback address, outside the test world"
+            )
         return self._open_non_routed(host, port)
 
     def open_http(self, host: str, port: int) -> tuple[socket.socket, dict[str, str]]:
@@ -659,6 +699,7 @@ class KitBrowser:
         stop: Callable[[Any], None] | None = None,
         routes: Mapping[str, tuple[int, str]] | None = None,
         host_overrides: Mapping[str, str] | None = None,
+        host_aliases: Mapping[str, str] | str | None = None,
         read_only_writes: bool = False,
         allow_local_world_ports: Iterable[int] | None = None,
         width: int = 1280,
@@ -670,6 +711,7 @@ class KitBrowser:
         prepare: Callable[[Path], None] = lambda path: None,
         connect: Callable[[str, int], socket.socket] | None = None,
         retain_log: Callable[[Path], None] | None = None,
+        enable_adopted_shim: bool | None = None,
     ) -> None:
         from .browser_door import CdpProxy
 
@@ -697,6 +739,7 @@ class KitBrowser:
                 log,
                 routes=routes,
                 host_overrides=self._host_overrides,
+                host_aliases=host_aliases,
                 read_only_writes=read_only_writes,
                 allow_local_world_ports=allow_local_world_ports,
                 running=self._tracker.running,
@@ -710,29 +753,93 @@ class KitBrowser:
         self._stop = stop
         self._prepare = prepare
         self._retain_log = retain_log
+        self._enable_adopted_shim = (
+            shim_enabled_by_env()
+            if enable_adopted_shim is None
+            else bool(enable_adopted_shim)
+        )
         self._handle: Any = None
         self._session: Any = None
         self._temporary: Path | None = None
+        self._recorder: Any = None
+        self._adopted_shim: AdoptedBrowserShim | None = None
+        self._adopted_observer: AdoptedBrowserObserver | None = None
 
     @property
     def browser_session(self) -> Any:
         return self._session
 
     @property
+    def adopted_shim(self) -> AdoptedBrowserShim | None:
+        return self._adopted_shim
+
+    @property
+    def adopted_observer(self) -> AdoptedBrowserObserver | None:
+        return self._adopted_observer
+
+    @property
     def cdp_url(self) -> str:
         return self.cdp_proxy.authed_http_url
 
+    def set_recorder(self, recorder: Any | None) -> None:
+        """Bind a ``VisualRecorder`` to both the managed session and the adopted-browser observer."""
+        self._recorder = recorder
+        if self._session is not None:
+            self._session.set_recorder(recorder)
+        if self._adopted_observer is not None:
+            self._adopted_observer.set_recorder(recorder)
+
+    def _on_adopted_launch(self, _status: dict[str, Any]) -> None:
+        self._tracker.on_attach()
+        self._tracker.used()
+
+    def _prepare_adopted_shim(self) -> None:
+        if not self._enable_adopted_shim:
+            return
+        status_file = (
+            self._temporary / "adopted-browser-status.json"
+            if self._temporary is not None
+            else self.directory / ".adopted-shim" / "status" / "adopted.json"
+        )
+        shim = AdoptedBrowserShim(
+            self.directory / ".adopted-shim",
+            real_binary=self.binary,
+            proxy_url=self.proxy.url,
+            status_file=status_file,
+        )
+        shim.prepare()
+        observer = AdoptedBrowserObserver(
+            shim,
+            on_launch=self._on_adopted_launch,
+            recorder=self._recorder,
+        )
+        observer.start()
+        self._adopted_shim = shim
+        self._adopted_observer = observer
+
     def environment(self) -> dict[str, str]:
-        env = {BROWSER_CDP_URL_ENV: self.cdp_proxy.authed_http_url}
+        cdp_url = self.cdp_proxy.authed_http_url
+        env = {
+            BROWSER_CDP_URL_ENV: cdp_url,
+            "BROWSER_USE_CDP_URL": cdp_url,
+            "CDP_URL": cdp_url,
+        }
         if self._session is not None:
             env["ALK_BROWSER_DOWNLOADS"] = str(self._session.downloads_dir)
         if self._first_page:
             env["BROWSER_FIRST_PAGE"] = self._first_page
+        if self._adopted_shim is not None:
+            env.update(self._adopted_shim.environment())
         return env
 
-    def set_routes(self, routes: Mapping[str, tuple[int, str]] | None) -> None:
-        """Update simulated-site routes on this browser's proxy (never exposing SITE_KEY in env)."""
-        self.proxy.set_routes(routes)
+    def set_routes(
+        self,
+        routes: Mapping[str, tuple[int, str]] | None,
+        *,
+        host_aliases: Mapping[str, str] | str | None = None,
+    ) -> None:
+        """Update simulated-site routes (and optional host aliases) on this browser's proxy."""
+        self.proxy.set_routes(routes, host_aliases=host_aliases)
 
     def metadata(self) -> dict[str, str]:
         return {"state": "started", "state_path": str(self._tracker.state_path)}
@@ -783,6 +890,7 @@ class KitBrowser:
                 )
                 raise RuntimeError(f"{what}: {said}" if said else what)
             self._tracker.mark_started()
+            self._prepare_adopted_shim()
             return
 
         # Production & live Chromium path: private --remote-debugging-pipe + CdpProxy.
@@ -815,7 +923,10 @@ class KitBrowser:
                 raise RuntimeError(f"{exc}: {said}" if said else str(exc)) from exc
             raise
         self._session = session
+        if self._recorder is not None:
+            session.set_recorder(self._recorder)
         self._tracker.mark_started()
+        self._prepare_adopted_shim()
 
     def _retain_failure_log(self, log_path: Path) -> None:
         if self._retain_log is not None:
@@ -828,12 +939,18 @@ class KitBrowser:
         """Reset live browser surface and clear browser proxy logs between scenarios."""
         if self._session is not None:
             self._session.reset()
+        if self._adopted_shim is not None:
+            self._adopted_shim.clear_status()
         self.proxy.clear_requests_log()
 
     def stop(self) -> None:
         """Stop the browser. From here no refusal is the agent's until the next browser has started."""
         self._tracker.mark_stopped()
         self.cdp_proxy.release()
+        observer, self._adopted_observer = self._adopted_observer, None
+        self._adopted_shim = None
+        if observer is not None:
+            observer.stop()
         session, self._session = self._session, None
         handle, self._handle = self._handle, None
         try:

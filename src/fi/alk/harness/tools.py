@@ -38,6 +38,7 @@ from .agent_type_check import (
     is_browser,
     modality_text,
     reading_kind,
+    tools_of,
 )
 from .backends import qualified as qualified  # noqa: F401  (re-export; callers import it here)
 from .backends import tool, tool_server
@@ -2295,12 +2296,38 @@ def contract_tools(
                 [second_look.issue(claimed, found, _new_receipt(), cut=cut)]
             )
         # What the agent needs from its environment is set here, after the look, and nowhere
-        # else. A browser agent is reached as a chat agent is, so every chat check below runs.
-        payload.pop("environment_needs", None)
+        # else. A browser or computer-use agent is reached as a chat agent is, so every chat check below runs.
+        raw_requested_needs = payload.pop("environment_needs", None)
         work_kind = reading_kind(claimed)
         if work_kind in ENVIRONMENT_NEED_FOR_KIND:
             payload["modality"] = "chat"
-            payload["environment_needs"] = [ENVIRONMENT_NEED_FOR_KIND[work_kind]]
+            needs_set: set[str] = {ENVIRONMENT_NEED_FOR_KIND[work_kind]}
+            valid_surface_needs = {BROWSER, DESKTOP}
+            requested_valid: set[str] = set()
+            if isinstance(raw_requested_needs, (list, tuple)):
+                requested_valid = {
+                    str(n).strip().lower()
+                    for n in raw_requested_needs
+                    if isinstance(n, str)
+                    and str(n).strip().lower() in valid_surface_needs
+                }
+            # Allow hybrid ["browser", "desktop"] when explicitly declared on a CUA reading or
+            # when the source scan detects both browser and computer-use tools.
+            if requested_valid == valid_surface_needs:
+                needs_set.update(valid_surface_needs)
+            elif tools_of(BROWSER, found) and tools_of(COMPUTER_USE, found):
+                raw_surface = payload.get("surface")
+                desktop_explicit_empty_sites = (
+                    work_kind == COMPUTER_USE
+                    and isinstance(raw_surface, dict)
+                    and "sites" in raw_surface
+                    and not raw_surface.get("sites")
+                )
+                if not desktop_explicit_empty_sites:
+                    needs_set.update(valid_surface_needs)
+            payload["environment_needs"] = [
+                need for need in (BROWSER, DESKTOP) if need in needs_set
+            ]
             _merge_job_surface_defaults(
                 payload,
                 destination=destination,

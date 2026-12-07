@@ -1268,7 +1268,6 @@ def test_tools_found_reads_a_folder_with_test_inside_a_word(tmp_path, folder):
         ("app.spec.ts", 'const tool = "computer_20241022";\n'),
         ("app.test.js", 'const tool = "computer_20241022";\n'),
         ("pnpm-lock.yaml", "playwright: 1\n@playwright/mcp: 1\n"),
-        ("requirements.txt", "playwright\n"),
         ("tests/package.json", json.dumps({"dependencies": {"playwright": "1"}})),
         ("a.py", "# unlike computer_20241022, this only talks\n"),
         (

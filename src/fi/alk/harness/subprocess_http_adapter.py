@@ -21,12 +21,29 @@ from typing import Any
 
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 110.0
+SURFACE_SUBPROCESS_TIMEOUT_SECONDS = 600.0
+
+
+def _subprocess_timeout_seconds() -> float:
+    raw = os.environ.get("ALK_SUBPROCESS_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_SUBPROCESS_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_SUBPROCESS_TIMEOUT_SECONDS
+    return value if value > 0 else DEFAULT_SUBPROCESS_TIMEOUT_SECONDS
 
 
 def _command() -> list[str]:
     value = json.loads(os.environ["ALK_SUBPROCESS_COMMAND"])
-    if not isinstance(value, list) or not value or not all(
-        isinstance(item, str) and item and "\x00" not in item for item in value
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(
+            isinstance(item, str) and item and "\x00" not in item for item in value
+        )
     ):
         raise RuntimeError("ALK_SUBPROCESS_COMMAND must be a non-empty JSON argv array")
     return value
@@ -70,9 +87,11 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
         **os.environ,
         "ALK_AGENT_INPUT_JSON": encoded,
         "ALK_USER_MESSAGE": utterance,
-        "ALK_MESSAGES_JSON": json.dumps(messages, separators=(",", ":"), ensure_ascii=False),
+        "ALK_MESSAGES_JSON": json.dumps(
+            messages, separators=(",", ":"), ensure_ascii=False
+        ),
     }
-    timeout = float(os.environ.get("ALK_SUBPROCESS_TIMEOUT_SECONDS", "110"))
+    timeout = _subprocess_timeout_seconds()
     completed = subprocess.run(  # noqa: S603 - argv is sealed in the bundle manifest
         COMMAND,
         input=encoded,
@@ -85,16 +104,20 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
     if completed.returncode:
         streams = [
             (name, output)
-            for name, output in (("stdout", completed.stdout), ("stderr", completed.stderr))
+            for name, output in (
+                ("stdout", completed.stdout),
+                ("stderr", completed.stderr),
+            )
             if output
         ]
-        detail = "\n".join(
-            f"{name}: {_failure_output(output, limit=2000 // len(streams))}"
-            for name, output in streams
-        ) or "no stdout or stderr"
-        raise RuntimeError(
-            f"submitted command exited {completed.returncode}: {detail}"
+        detail = (
+            "\n".join(
+                f"{name}: {_failure_output(output, limit=2000 // len(streams))}"
+                for name, output in streams
+            )
+            or "no stdout or stderr"
         )
+        raise RuntimeError(f"submitted command exited {completed.returncode}: {detail}")
     return {"content": _response_text(completed.stdout, completed.stderr)}
 
 

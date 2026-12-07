@@ -1265,7 +1265,7 @@ async def _probe_runtime_readiness(
     endpoint = runtime.endpoints.get("target_http")
     if (
         interface is None
-        or interface.kind not in {"http", "callable", "command"}
+        or interface.kind not in {"http", "callable", "command", "mcp"}
         or endpoint is None
     ):
         raise RuntimeValidationError(
@@ -1899,6 +1899,7 @@ async def validate_once(
                         "http",
                         "callable",
                         "command",
+                        "mcp",
                     }:
                         raise RuntimeValidationError(
                             "runtime",

@@ -316,16 +316,23 @@ def open_stage(
             "fields or manufacture shadow state to make checks run locally. Local authoring "
             "does not prove these checks: private runtime readiness and real scenario chats "
             "must verify actual tool execution and outcomes before acceptance."
-            + (
-                "\n\nThis browser agent targets a simulated site declared in contract.surface.sites. "
-                "Create the site's database tables with create_schema and seed realistic baseline "
-                "records with seed, author one backend /api/<name> handler per site key_flow via "
-                "write_site_handler (when contract.tools is empty or the site needs UI actions), "
-                "then call scaffold_site, edit pages with write_site_file if needed, and call "
-                "save_site before save_world."
-                if _requires_simulated_site(contract)
-                else ""
-            )
+        )
+    has_simulated_site = _requires_simulated_site(contract) or bool(
+        contract.environment_needs
+        and getattr(contract, "surface", None) is not None
+        and any(
+            getattr(site, "mode", "simulated") == "simulated"
+            for site in contract.surface.sites
+        )
+    )
+    if has_simulated_site:
+        environment_note += (
+            "\n\nThis browser agent targets a simulated site declared in contract.surface.sites. "
+            "Create the site's database tables with create_schema and seed realistic baseline "
+            "records with seed, author one backend /api/<name> handler per site key_flow via "
+            "write_site_handler (when contract.tools is empty or the site needs UI actions), "
+            "then call scaffold_site, edit pages with write_site_file if needed, and call "
+            "save_site before save_world."
         )
     server, _world = world_tools(
         contract,

@@ -1023,6 +1023,72 @@ async def _auto(args: argparse.Namespace) -> int:
         if args.out
         else artifact_dir(new_id(name))
     )
+    if getattr(args, "certified", False) and getattr(args, "job", None) is None:
+        from fi.simulate.runtime.spec import RuntimeRequirements, SecretRef
+
+        from .executor import HarnessExecutor
+        from .job import (
+            AgentConnection,
+            ExecutionMode,
+            HarnessJob,
+            HarnessStage,
+            RepositorySource,
+            SandboxSecurityPolicy,
+            SourceKind,
+        )
+
+        secret_names = list(
+            dict.fromkeys(
+                [
+                    *(getattr(args, "secret_env", None) or []),
+                    *_declared_connection_env_names(source),
+                ]
+            )
+        )
+        secret_refs = {
+            alias: SecretRef(manager="env", key=alias, purpose="target_provider")
+            for alias in secret_names
+        }
+        agent_config: dict[str, Any] = {}
+        if getattr(args, "target_model", None):
+            agent_config["target_model"] = str(args.target_model)
+        egress_hosts = [
+            str(host).strip()
+            for host in (getattr(args, "egress_host", None) or [])
+            if str(host).strip()
+        ]
+        certified_job = HarnessJob(
+            job_id=destination.name,
+            run_id=destination.name,
+            execution=ExecutionMode.LOCAL,
+            source=RepositorySource(
+                kind=SourceKind.LOCAL_REPOSITORY, local_path=str(source)
+            ),
+            agent=AgentConnection(
+                connector="auto",
+                config=agent_config,
+                secret_refs=secret_refs,
+            ),
+            scenario_count=args.count,
+            runtime=RuntimeRequirements(
+                parallelism=max(1, int(getattr(args, "parallelism", 1) or 1))
+            ),
+            security=SandboxSecurityPolicy(allowed_egress_domains=egress_hosts),
+            metadata={
+                "agent_name": name,
+                "source_kind": args.kind,
+                "environment_value_names": secret_names,
+                "generic_harness_v1": True,
+            },
+        )
+        result = await HarnessExecutor().run(
+            certified_job,
+            source=source,
+            output=destination,
+            model=args.model,
+            run_model=args.run_model,
+        )
+        return 0 if result.stage is HarnessStage.COMPLETED else 1
     # A chat started beside this run may already have put its hidden state here.
     if destination.is_dir() and any(
         not item.name.startswith(".") for item in destination.iterdir()
@@ -1930,6 +1996,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="fresh artifact directory (defaults to a unique session directory)",
     )
     auto.add_argument("--count", type=int, default=10, help="number of scenarios")
+    auto.add_argument(
+        "--certified",
+        action="store_true",
+        help="run the certified Bundle V2 local runtime and record all visual/CUA artifacts",
+    )
+    auto.add_argument(
+        "--parallelism",
+        type=int,
+        default=1,
+        help="number of concurrent world instances for certified local runs",
+    )
+    auto.add_argument(
+        "--secret-env",
+        action="append",
+        default=[],
+        help="environment variable name to forward as a target provider secret (repeatable)",
+    )
+    auto.add_argument(
+        "--egress-host",
+        action="append",
+        default=[],
+        help="external host to allowlist for agent egress (repeatable)",
+    )
+    auto.add_argument(
+        "--target-model",
+        default=None,
+        help="target model name for the submitted agent",
+    )
     auto.add_argument("--model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--run-model", default=None, help=argparse.SUPPRESS)
     auto.set_defaults(run=_auto)
