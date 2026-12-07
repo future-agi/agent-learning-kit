@@ -5458,10 +5458,13 @@ class BuildOutput:
         }
 
 
+def build_output_path(work_directory: Path) -> Path:
+    return work_directory / "artifacts" / "build.json"
+
+
 def write_build_output(work_directory: Path, build_output: BuildOutput) -> Path:
-    artifacts_dir = work_directory / "artifacts"
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    target = artifacts_dir / "build.json"
+    target = build_output_path(work_directory)
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
         json.dumps(build_output.to_json(), indent=2, sort_keys=True) + "\n",
         encoding="utf-8",

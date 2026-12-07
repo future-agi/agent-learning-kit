@@ -5140,6 +5140,30 @@ def test_a_caller_reacts_differently_across_trials_but_the_same_within_one():
 
 
 
+@pytest.mark.parametrize("has_build", [True, False])
+def test_terminal_build_upload_uses_provisioned_bytes_when_present(tmp_path, has_build):
+    build = b'{ "stores": [], "degrade_events": [] }\n'
+    if has_build:
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        (artifacts / "build.json").write_bytes(build)
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+
+    asyncio.run(
+        adapter.ensure_terminal_artifacts(
+            work_directory=tmp_path, stage=HarnessStage.COMPLETED, failure=None
+        )
+    )
+
+    uploaded = [
+        transport.artifacts[call["url"].rstrip("/").rsplit("/", 1)[-1]]
+        for call in transport.calls
+        if call["headers"].get("X-Artifact-Kind") == "build"
+    ]
+    assert uploaded == [build if has_build else b'{"status":"build metadata unavailable"}\n']
+
+
 def test_process_logs_from_close_are_uploaded_before_final_manifest():
     async def scenario():
         class LoggingProvisioner(FakeProvisioner):
