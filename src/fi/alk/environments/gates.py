@@ -52,6 +52,8 @@ class GateReport:
     near_duplicates: tuple[tuple[str, str, float], ...] = ()
     calls: int = 0
     roster_used: bool = False
+    customer_timeout_runs: int = 0
+    customer_timeout_tasks: int = 0
 
     def fatal(self) -> bool:
         for task in self.tasks:
@@ -265,6 +267,8 @@ def gate_world(
     catalogue = loaded.catalogue
     tasks_out: list[TaskGate] = []
     kinds: dict[str, dict[str, int]] = {}
+    customer_timeout_runs = 0
+    customer_timeout_tasks = 0
 
     for split_obj in releases.splits(world):
         split = split_obj.name
@@ -306,6 +310,7 @@ def gate_world(
                 untouched_val = None
 
             # 2. nop
+            task_timed_out = False
             nop_val: float | None = None
             try:
                 ep = releases.open_episode(world, split=None, index=None, task=task)
@@ -314,8 +319,12 @@ def gate_world(
                     nop_val = reward_for(decision) if decision is not None else None
                 finally:
                     ep.close()
-            except (TaskUnavailable, CustomerTimeout):
+            except TaskUnavailable:
                 nop_val = None
+            except CustomerTimeout:
+                nop_val = None
+                customer_timeout_runs += 1
+                task_timed_out = True
 
             # 3. Reference x runs
             has_solution = bool(scenario.solution)
@@ -353,6 +362,8 @@ def gate_world(
                         decision, checked = releases.grade_parts(ep)
                     except CustomerTimeout:
                         ref_results.append(None)
+                        customer_timeout_runs += 1
+                        task_timed_out = True
                         continue
                     finally:
                         if ep is not None:
@@ -374,6 +385,8 @@ def gate_world(
                                 if val:
                                     judged_held += 1
 
+            if task_timed_out:
+                customer_timeout_tasks += 1
             verdict, detail = _task_verdict(
                 untouched=untouched_val,
                 nop=nop_val,
@@ -404,6 +417,8 @@ def gate_world(
         near_duplicates=(),
         calls=counter.calls,
         roster_used=roster is not None,
+        customer_timeout_runs=customer_timeout_runs,
+        customer_timeout_tasks=customer_timeout_tasks,
     )
 
 
@@ -428,18 +443,19 @@ def _format_summary(reports: list[GateReport], unavailable_worlds: list[tuple[st
     if not roster_used:
         lines.append("no platform roster: flaky is not fatal")
         lines.append("")
-    lines.append("| World | Tasks | Fatal | Ok | Unavailable | Calls |")
-    lines.append("|---|---|---|---|---|---|")
+    lines.append("| World | Tasks | Fatal | Ok | Unavailable | Customer Timeouts (tasks/runs) | Calls |")
+    lines.append("|---|---|---|---|---|---|---|")
     for report in reports:
         ok_count = sum(1 for t in report.tasks if t.verdict == "ok")
         unavail_count = sum(1 for t in report.tasks if t.verdict == "unavailable")
         lines.append(
-            f"| {report.world} | {len(report.tasks)} | {'yes' if report.fatal() else 'no'} | {ok_count} | {unavail_count} | {report.calls} |"
+            f"| {report.world} | {len(report.tasks)} | {'yes' if report.fatal() else 'no'} | "
+            f"{ok_count} | {unavail_count} | {report.customer_timeout_tasks}/{report.customer_timeout_runs} | {report.calls} |"
         )
         if unavail_count:
             lines.append(f"  judge unavailable: {unavail_count} tasks")
     for world, reason in unavailable_worlds:
-        lines.append(f"| {world} | 0 | no | 0 | unavailable ({reason}) | 0 |")
+        lines.append(f"| {world} | 0 | no | 0 | unavailable ({reason}) | 0/0 | 0 |")
     return "\n".join(lines) + "\n"
 
 

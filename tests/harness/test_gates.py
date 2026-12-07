@@ -756,4 +756,6 @@ def test_customer_timeout_marks_run_unavailable_not_world_abort(sealed_retail_si
     )
     assert report.tasks[0].verdict == "unavailable"
     assert report.tasks[0].reference == (None, None)
+    assert report.customer_timeout_runs == 3  # 1 nop + 2 reference runs
+    assert report.customer_timeout_tasks == 1
     assert report.fatal() is False
