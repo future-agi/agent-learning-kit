@@ -885,7 +885,19 @@ def _validate_ingress_repair(root, contract, runtime, evidence_files):
     if runtime.command != original.command:
         _validate_ingress_command(root, runtime, evidence_files)
     before, after = original.interface, runtime.interface
-    fields = {"kind", "protocol", "port", "path", "health_path", "request_template", "response_path", "model"}
+    fields = {
+        "kind",
+        "protocol",
+        "port",
+        "path",
+        "health_path",
+        "request_template",
+        "response_path",
+        "model",
+        "entrypoint",
+        "mcp_tool",
+        "mcp_arg_name",
+    }
     if before is None or after is None or before.model_dump(exclude=fields) != after.model_dump(exclude=fields):
         raise ValueError("runtime_repair_ingress_policy_changed")
     if runtime.command == original.command and after == before:
@@ -1553,6 +1565,11 @@ def validate_runtime_plan_patch(
                 and original.interface.protocol == "json_template"
             ):
                 mutable_interface.add("response_path")
+            if (
+                allowed_diagnostic_codes == {"chat_ingress_failed"}
+                and original.interface.kind in {"mcp", "callable"}
+            ):
+                mutable_interface.update({"entrypoint", "mcp_tool", "mcp_arg_name"})
             if runtime.interface.model_dump(
                 exclude=mutable_interface
             ) != original.interface.model_dump(

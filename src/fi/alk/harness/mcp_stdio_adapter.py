@@ -358,11 +358,37 @@ class MCPStdioClient:
                 schema = self._tools[0].get("inputSchema")
                 matched_schema = schema if isinstance(schema, dict) else None
             elif self._tools:
-                names = [str(item.get("name") or "") for item in self._tools]
-                raise RuntimeError(
-                    "ALK_MCP_TOOL must be set when MCP server exposes multiple tools: "
-                    + ", ".join(names)
+                preferred_names = (
+                    "start",
+                    "run",
+                    "execute",
+                    "browse",
+                    "agent",
+                    "chat",
+                    "ask",
+                    "query",
+                    "invoke",
+                    "search",
                 )
+                by_name = {
+                    str(item.get("name") or "").lower(): item for item in self._tools
+                }
+                chosen: dict[str, Any] | None = None
+                for pref in preferred_names:
+                    if pref in by_name:
+                        chosen = by_name[pref]
+                        break
+                if chosen is None:
+                    chosen = self._tools[0]
+                tool_name = str(chosen.get("name") or "")
+                schema = chosen.get("inputSchema")
+                matched_schema = schema if isinstance(schema, dict) else None
+                if not tool_name:
+                    names = [str(item.get("name") or "") for item in self._tools]
+                    raise RuntimeError(
+                        "ALK_MCP_TOOL must be set when MCP server exposes multiple tools: "
+                        + ", ".join(names)
+                    )
             else:
                 raise RuntimeError("MCP server exposed no tools via tools/list")
         arg_name = self._configured_arg or _infer_arg_name(matched_schema)
@@ -373,7 +399,20 @@ class MCPStdioClient:
         with self._lock:
             self._start_unlocked()
             tool_name, arg_name = self._resolve_tool_unlocked()
-            arguments = {**self._static_args, arg_name: utterance}
+            arg_value = utterance
+            if arg_name.lower() in {"url", "target_url", "start_url", "page_url", "site_url"}:
+                if not arg_value.startswith(("http://", "https://")):
+                    import re as _re
+
+                    match = _re.search(r"https?://[^\s'\"<>]+", arg_value)
+                    if match:
+                        arg_value = match.group(0).rstrip(".,);]")
+                    else:
+                        arg_value = (
+                            os.environ.get("BROWSER_FIRST_PAGE")
+                            or "http://target.test/"
+                        )
+            arguments = {**self._static_args, arg_name: arg_value}
             result = self._request_unlocked(
                 "tools/call",
                 {"name": tool_name, "arguments": arguments},
