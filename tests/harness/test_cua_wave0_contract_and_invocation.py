@@ -998,3 +998,83 @@ def test_g4_npm_workspace_package_subdir(tmp_path: Path) -> None:
     assert proc.source_component == "apps/cua-agent"
     assert proc.build_commands[-1] == _NPM_INSTALL
     assert proc.run_command[-4:] == ["node", "--import", "tsx", "index.ts"]
+
+
+def test_auto_enable_local_certified_surfaces_browser_desktop_and_host_aliases(
+    tmp_path, monkeypatch
+):
+    """Local --certified runs auto-enable browser/desktop surface metadata + non-.test aliases
+    once understand writes contract.json so real repos never hit browser/desktop refusal."""
+    import json
+    import shutil
+    from fi.alk.harness.browser_environment import environment_failure
+    from fi.alk.harness.cli import _auto_enable_local_certified_surfaces
+    from fi.alk.harness.contract import AgentContract, SurfaceNeeds, SurfaceSite
+    from fi.alk.harness.job import (
+        AgentConnection,
+        ExecutionMode,
+        HarnessJob,
+        RepositorySource,
+        SourceKind,
+    )
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/Xvfb" if name == "Xvfb" else None)
+
+    # 1. Browser repo with hard-coded real host (e.g. Moodle-Agent)
+    browser_dir = tmp_path / "moodle"
+    browser_dir.mkdir()
+    browser_contract = AgentContract(
+        agent="moodle-agent",
+        one_liner="Moodle assistant",
+        modality="chat",
+        environment_needs=["browser"],
+        surface=SurfaceNeeds(
+            sites=[
+                SurfaceSite(
+                    name="plaksha_moodle",
+                    host="dle.plaksha.edu.in",
+                    mode="simulated",
+                    purpose="Moodle portal",
+                )
+            ]
+        ),
+    )
+    (browser_dir / "contract.json").write_text(browser_contract.model_dump_json(), encoding="utf-8")
+    browser_job = HarnessJob(
+        job_id="moodle-1",
+        run_id="moodle-1",
+        execution=ExecutionMode.LOCAL,
+        source=RepositorySource(kind=SourceKind.LOCAL_REPOSITORY, local_path=str(browser_dir)),
+        agent=AgentConnection(connector="auto"),
+        metadata={"generic_harness_v1": True},
+    )
+    _auto_enable_local_certified_surfaces(browser_dir, browser_job)
+    assert browser_job.metadata["browser_local_world"] is True
+    assert "desktop_environment" not in browser_job.metadata
+    assert browser_job.metadata["site_host_aliases"] == {"dle.plaksha.edu.in": "dle-plaksha.test"}
+    assert environment_failure(browser_contract, browser_job.metadata) is None
+    persisted = json.loads((browser_dir / "job.json").read_text(encoding="utf-8"))
+    assert persisted["metadata"]["browser_local_world"] is True
+
+    # 2. Desktop repo (e.g. computer-use-demo)
+    desk_dir = tmp_path / "cud"
+    desk_dir.mkdir()
+    desk_contract = AgentContract(
+        agent="computer-use-demo",
+        one_liner="Desktop CUA",
+        modality="chat",
+        environment_needs=["desktop"],
+    )
+    (desk_dir / "contract.json").write_text(desk_contract.model_dump_json(), encoding="utf-8")
+    desk_job = HarnessJob(
+        job_id="cud-1",
+        run_id="cud-1",
+        execution=ExecutionMode.LOCAL,
+        source=RepositorySource(kind=SourceKind.LOCAL_REPOSITORY, local_path=str(desk_dir)),
+        agent=AgentConnection(connector="auto"),
+        metadata={"generic_harness_v1": True},
+    )
+    _auto_enable_local_certified_surfaces(desk_dir, desk_job)
+    assert isinstance(desk_job.metadata["desktop_environment"], dict)
+    assert desk_job.metadata["desktop_environment"]["enabled"] is True
+    assert environment_failure(desk_contract, desk_job.metadata) is None

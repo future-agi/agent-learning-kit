@@ -13,6 +13,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+import shutil
 import sys
 import time
 import uuid
@@ -1008,6 +1010,89 @@ def _write_adjustment_status(
         stream.flush()
 
 
+def _slug_simulated_site_host(raw_host: str, fallback_name: str = "") -> str:
+    """Derive a valid reserved-TLD ``*.test`` simulated host from a real host or name."""
+    host_only = raw_host.strip().lower()
+    if "://" in host_only:
+        host_only = host_only.split("://", 1)[1]
+    host_only = host_only.split("/", 1)[0].split(":", 1)[0].strip(".")
+    source = host_only or fallback_name.strip().lower() or "app"
+    # Keep up to 3 clean DNS labels + .test
+    parts = [re.sub(r"[^a-z0-9-]+", "-", seg).strip("-") for seg in source.split(".")]
+    parts = [p for p in parts if p]
+    if parts and parts[-1] in {"test", "example", "invalid", "localhost"}:
+        parts = parts[:-1]
+    if not parts:
+        parts = ["app"]
+    slug = "-".join(parts[:2])[:50].strip("-") or "app"
+    return f"{slug}.test"
+
+
+def _auto_enable_local_certified_surfaces(destination: Path, job: Any) -> None:
+    """Enable local browser/desktop surface metadata + non-.test site aliases for local
+    ``--certified`` runs once ``understand`` saves ``contract.json``."""
+    from .job import ExecutionMode
+
+    if getattr(job, "execution", None) is not ExecutionMode.LOCAL:
+        return
+    meta = getattr(job, "metadata", None)
+    if not isinstance(meta, dict) or meta.get("generic_harness_v1") is not True:
+        return
+    from .contract import how_it_runs
+    from .releases import ReleaseError, validate_site_host
+    from .understand import load as load_contract
+
+    try:
+        contract = load_contract(destination)
+    except (OSError, ValueError):
+        return
+    if contract is None:
+        return
+    needs = tuple(how_it_runs(contract).needs or ())
+    changed = False
+    if "browser" in needs and meta.get("browser_local_world") is not False:
+        if not meta.get("browser_local_world"):
+            meta["browser_local_world"] = True
+            changed = True
+    if "desktop" in needs and meta.get("desktop_environment") is not False:
+        if not meta.get("desktop_environment") and shutil.which("Xvfb"):
+            meta["desktop_environment"] = {
+                "enabled": True,
+                "width": 1280,
+                "height": 800,
+                "local_world": True,
+                "record_video": True,
+            }
+            changed = True
+    surface = getattr(contract, "surface", None)
+    sites = getattr(surface, "sites", None) or ()
+    aliases = dict(meta.get("site_host_aliases") or {})
+    for site in sites:
+        if getattr(site, "mode", None) != "simulated":
+            continue
+        raw_host = str(getattr(site, "host", "") or "").strip()
+        if not raw_host:
+            continue
+        bare_host = raw_host.split("://")[-1].split("/", 1)[0].split(":", 1)[0].lower()
+        if not bare_host or bare_host in {"localhost", "127.0.0.1", "::1"}:
+            continue
+        try:
+            validate_site_host(bare_host)
+        except ReleaseError:
+            target_host = _slug_simulated_site_host(
+                bare_host, str(getattr(site, "name", "") or "")
+            )
+            if bare_host not in aliases:
+                aliases[bare_host] = target_host
+                changed = True
+    if aliases:
+        meta["site_host_aliases"] = aliases
+    if changed:
+        (destination / "job.json").write_text(
+            job.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+
+
 async def _auto(args: argparse.Namespace) -> int:
     """Take one source connection through every stage without operator messages.
 
@@ -1057,6 +1142,22 @@ async def _auto(args: argparse.Namespace) -> int:
             for host in (getattr(args, "egress_host", None) or [])
             if str(host).strip()
         ]
+        metadata: dict[str, Any] = {
+            "agent_name": name,
+            "source_kind": args.kind,
+            "environment_value_names": secret_names,
+            "generic_harness_v1": True,
+        }
+        if getattr(args, "browser_local_world", False):
+            metadata["browser_local_world"] = True
+        if getattr(args, "desktop_environment", False):
+            metadata["desktop_environment"] = {
+                "enabled": True,
+                "width": 1280,
+                "height": 800,
+                "local_world": True,
+                "record_video": True,
+            }
         certified_job = HarnessJob(
             job_id=destination.name,
             run_id=destination.name,
@@ -1074,12 +1175,7 @@ async def _auto(args: argparse.Namespace) -> int:
                 parallelism=max(1, int(getattr(args, "parallelism", 1) or 1))
             ),
             security=SandboxSecurityPolicy(allowed_egress_domains=egress_hosts),
-            metadata={
-                "agent_name": name,
-                "source_kind": args.kind,
-                "environment_value_names": secret_names,
-                "generic_harness_v1": True,
-            },
+            metadata=metadata,
         )
         result = await HarnessExecutor().run(
             certified_job,
@@ -1461,6 +1557,11 @@ async def _auto(args: argparse.Namespace) -> int:
                     )
                     status = 1
             if label == "understand" and not status:
+                # For local certified runs, provision the local browser/desktop surface capability
+                # discovered by `understand` (and auto-alias non-.test simulated site hosts) when
+                # the host has the required binaries, so users do not have to guess surface flags
+                # before ALK inspects the repository.
+                _auto_enable_local_certified_surfaces(destination, job)
                 # The kind is known only now; refused before anything is installed for it.
                 from .browser_environment import refuse_saved_contract
 
@@ -2023,6 +2124,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--target-model",
         default=None,
         help="target model name for the submitted agent",
+    )
+    auto.add_argument(
+        "--browser-local-world",
+        action="store_true",
+        help="explicitly enable a local browser sandbox world for certified runs",
+    )
+    auto.add_argument(
+        "--desktop-environment",
+        action="store_true",
+        help="explicitly enable a local Xvfb desktop environment for certified runs",
     )
     auto.add_argument("--model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--run-model", default=None, help=argparse.SUPPRESS)

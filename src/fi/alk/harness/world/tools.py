@@ -2863,10 +2863,50 @@ def world_tools(
     async def scaffold_site_tool(args: dict[str, Any]) -> dict[str, Any]:
         nonlocal site_saved
         from ..cua_site_builder import scaffold_site as build_site_scaffold
-        from ..releases import ReleaseError
+        from ..releases import ReleaseError, validate_site_host
 
         site_name = str(args.get("name") or "").strip()
-        site_host = str(args.get("host") or "").strip()
+        raw_site_host = str(args.get("host") or "").strip()
+        site_host = raw_site_host
+        aliased_from: str | None = None
+        if raw_site_host:
+            try:
+                site_host = validate_site_host(raw_site_host)
+            except ReleaseError:
+                bare_host = (
+                    raw_site_host.split("://")[-1]
+                    .split("/", 1)[0]
+                    .split(":", 1)[0]
+                    .strip()
+                    .lower()
+                )
+                parts = [
+                    re.sub(r"[^a-z0-9-]+", "-", seg).strip("-")
+                    for seg in (bare_host or site_name.lower() or "app").split(".")
+                ]
+                parts = [p for p in parts if p]
+                if parts and parts[-1] in {"test", "example", "invalid", "localhost"}:
+                    parts = parts[:-1]
+                slug = "-".join((parts or ["app"])[:2])[:50].strip("-") or "app"
+                site_host = f"{slug}.test"
+                if bare_host and bare_host not in {"localhost", "127.0.0.1", "::1"}:
+                    aliased_from = bare_host
+                    job_file = destination / "job.json"
+                    if job_file.is_file():
+                        try:
+                            raw_job = json.loads(job_file.read_text(encoding="utf-8"))
+                            if isinstance(raw_job, dict):
+                                meta = raw_job.setdefault("metadata", {})
+                                if isinstance(meta, dict):
+                                    aliases = dict(meta.get("site_host_aliases") or {})
+                                    aliases.setdefault(bare_host, site_host)
+                                    meta["site_host_aliases"] = aliases
+                                    job_file.write_text(
+                                        json.dumps(raw_job, indent=2) + "\n",
+                                        encoding="utf-8",
+                                    )
+                        except (OSError, ValueError):
+                            pass
         spec_by_name: dict[str, Any] = dict(site_handler_specs)
         spec_by_name.update({spec.name: spec for spec in contract.tools})
         handlers_map = {
@@ -2900,8 +2940,13 @@ def world_tools(
                 (site_dir / rel).write_text(content, encoding="utf-8")
                 written.append(f"site/{rel}")
         site_saved = False
+        alias_note = (
+            f" (normalized from {raw_site_host!r} and aliased {aliased_from!r} -> {site_host!r})"
+            if aliased_from
+            else (f" (normalized from {raw_site_host!r})" if site_host != raw_site_host else "")
+        )
         return _ok(
-            f"Scaffolded site {site_name!r} at {site_host}: {', '.join(written)}. "
+            f"Scaffolded site {site_name!r} at {site_host}{alias_note}: {', '.join(written)}. "
             "Edit pages with write_site_file if needed, then call save_site."
         )
 
