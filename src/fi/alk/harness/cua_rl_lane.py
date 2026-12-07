@@ -484,6 +484,7 @@ class CuaEpisode:
         self._sequence = 0
         self._closed = False
         self._end_reason: EndReason | None = None
+        self._last_guards: dict[str, Any] = {}
         self._replays: dict[str, StepReceipt] = {}
         self._achieved_milestones: set[str] = set()
         self._timeline_steps: list[dict[str, Any]] = []
@@ -711,11 +712,15 @@ class CuaEpisode:
             milestone_specs.extend(m for m in (st_ms or ()) if isinstance(m, Mapping))
         if not milestone_specs:
             return 0.0, []
+        cur_world_state = (
+            self._world.state() if (self._world is not None and hasattr(self._world, "state")) else None
+        )
         sv = evaluate_surface_verifiers(
             {"milestones": milestone_specs},
             browser=self._browser_session(),
             desktop=self.surface if self.mode == "desktop" else None,
             world_diff=self._compute_world_diff(),
+            world_state=cur_world_state,
             visual_evaluator=self._visual_evaluator,
         )
         delta = 0.0
@@ -991,11 +996,15 @@ class CuaEpisode:
                         )
                     )
             if self.task.surface_task is not None:
+                cur_world_state = (
+                    self._world.state() if (self._world is not None and hasattr(self._world, "state")) else None
+                )
                 sv = evaluate_surface_verifiers(
                     self.task.surface_task,
                     browser=self._browser_session(),
                     desktop=self.surface if self.mode == "desktop" else None,
                     world_diff=world_diff,
+                    world_state=cur_world_state,
                     visual_evaluator=self._visual_evaluator,
                 )
                 for ver in sv.get("verifiers") or ():
@@ -1039,6 +1048,7 @@ class CuaEpisode:
                 expects_db_mutation="db" in st_verifiers,
                 expects_verified_download="download" in st_verifiers,
             )
+            self._last_guards = dict(guards)
             if not guards.get("passed_guards", True):
                 sub_goals.append(
                     SubGoalResult(
@@ -1057,6 +1067,11 @@ class CuaEpisode:
                 recs[-1]["terminated"] = True
                 recs[-1]["cua_guards"] = guards
             return decision
+
+    @property
+    def last_guards(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._last_guards)
 
     def freeze(self, reason: EndReason = EndReason.COMPLETED) -> PublicObservation:
         with self._lock:

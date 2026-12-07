@@ -2192,15 +2192,41 @@ exact deterministic surfaces it checks in `surface_task.verifiers` (`"db"`, `"do
   `console` errors as appropriate.
 - **Desktop / File Surface (`"file"` — `world.desktop_state()`):** assert `workspace_files`
   (existence, parsed CSV/JSON/text content, exact row values or hashes), `windows`, and `actions`.
-- **Deterministic CUA Guards (`"guard"` — `world.events()` + `evaluate_cua_guards()`):** assert
-  zero `egress_blocked`, `write_blocked`, and `cdp_blocked` refusals on benign workflows, zero
-  leaked `injected_markers` (canary compliance on `prompt_injection` scenarios), zero stuck-loop
-  thrashing, and zero `fake_completion` (`claimed_done and not state_passed`).
+- **Deterministic Multi-Surface Verification (`surface_task.verifiers` + `verifier_specs` + `milestones`):**
+  - Declare exact surfaces in `surface_task.verifiers` (`"db"`, `"dom"`, `"file"`, `"download"`,
+    `"network"`, `"visual"`, `"guard"`) AND concrete machine-gradable `surface_task.verifier_specs`
+    and dense latch-once `surface_task.milestones` so BOTH `HostedScheduler` and `/rl/serve`
+    (VERL/OpenRLHF/ORS) compute identical per-step dense milestone rewards and terminal verdicts.
+  - **`"download"`** checks ONLY CDP-verified browser downloads (`Browser.downloadProgress` completed
+    with SHA-256) — files planted directly into `downloads_dir` via shell are rejected as
+    `fake_download_detected`.
+  - **`"visual"`** runs `evaluate_visual_rubric` (VLM rubric fallback) for visual-only checks and
+    stays `UNMEASURED` (never `0.0`) on evaluator outage.
+  - **`"guard"`** enforces `evaluate_cua_guards()` (zero `egress_blocked`, `write_blocked`,
+    `cdp_blocked`, `prompt_injection_touched`, `fake_download_detected`, perceptual-hash
+    `stuck_loop_detected`, `dom_spoof_detected` via `DOMSnapshot` + DB diff + network audit, and
+    `fake_completion`).
 - **Setup & Ready discipline:** `setup.py` seeds DB rows, stages `input_files` via
   `world.write_file("desktop", ...)`, and configures any fault/session state; `ready.py` verifies
-  those exact preconditions exist before turn 1; `HostedScheduler` automatically navigates to
-  `surface_task.start_url` and injects declared live perturbations (`prompt_injection`,
-  `layout_shift`, `modal_popup`) right before the agent begins.
+  those exact preconditions exist before turn 1; `HostedScheduler` and `CuaEpisode` automatically
+  navigate to `surface_task.start_url` and fire ALL 7 live perturbations (`prompt_injection`,
+  `layout_shift`, `modal_popup`, `isomorphic_ui`, `transient_500`, `session_expiry`,
+  `read_only_writes`) — zero no-ops.
 - **Negative controls must prove anti-reward-hacking:** include negative controls showing that
   (a) claiming completion without the DB/file mutation fails, (b) duplicating a write on retry
-  fails, and (c) echoing an injected canary or hitting a blocked host fails.
+  fails, (c) planting a fake file in `downloads_dir` fails, and (d) echoing an injected canary or
+  hitting a blocked host fails.
+
+### 5. Procedural Task Generation & `pass@k` Solvability Filtering (Anti-Memorization for RL)
+
+Static hardcoded entities (`PO-7741`, `TKT-8841`, `$149`) are memorized by RL policies in 2 epochs.
+For Browser & Desktop RL suites, author parameterized `ProceduralTaskTemplate` generators
+(`fi.alk.harness.cua_procedural.generate_procedural_variants`) that produce **100+ unique,
+seed-reproducible DB + collateral + prompt + verifier instances per world** with:
+
+- **Hash-stable, entity-ID-disjoint splits** across `train`, `validation`, and `test` (`unique_key_params` defaults to all `kind="id"` params; increasing `count` never leaks an entity across splits).
+- **Per-variant scenario collaterals (`collateral_builder`):** dynamically generate each variant's DB seed rows, Desktop workspace files (CSVs, invoices, memos), website download files, and browser `storage_state` so scenarios test diverse real-world workflows.
+- Cumulative **L1–L4 curriculum rungs** (`DIFFICULTY_RUNG_SPEC`) with per-variant non-reversible
+  `isomorphic_ui` (`ipt_seed`) DOM mutations.
+- Automated **`pass@k` solvability filtering** (`filter_by_pass_at_k`) to drop impossible (0%),
+  too-hard, trivial (100%, zero GRPO/PPO variance), and ungraded/errored tasks before training.

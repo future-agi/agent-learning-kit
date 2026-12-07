@@ -3064,6 +3064,8 @@ class ArtifactKind(str, Enum):
     VISUAL_TIMELINE = "visual_timeline"
     SCREENSHOT = "screenshot"
     CUA_GUARDS = "cua_guards"
+    RLDS_TRAJECTORY = "rlds_trajectory"
+    CUA_CERTIFICATION = "cua_certification"
     TRANSCRIPT = "transcript"
     TOOL_TRACE = "tool_trace"
     # The world's records at a trial's end, with its action log: kept so a fixed check can grade the trial again.

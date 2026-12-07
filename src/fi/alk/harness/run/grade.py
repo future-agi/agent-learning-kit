@@ -821,6 +821,7 @@ def _evaluate_one_surface_spec(
     browser_snap: Mapping[str, Any],
     desktop_snap: Mapping[str, Any],
     world_diff: Mapping[str, Any] | None,
+    world_state: Mapping[str, Any] | None = None,
     cua_guards: Mapping[str, Any] | None,
     surface: Any,
     visual_evaluator: Any = None,
@@ -936,21 +937,55 @@ def _evaluate_one_surface_spec(
         changes = list((world_diff or {}).get("changes") or []) if isinstance(world_diff, Mapping) else []
         table_req = str(spec.get("table") or "")
         min_changes = int(spec.get("min_changes", 1))
-        matched = [
+        where_req = spec.get("where") if isinstance(spec.get("where"), Mapping) else None
+        expected_req = spec.get("expected") if isinstance(spec.get("expected"), Mapping) else None
+        matched_diff = [
             c
             for c in changes
             if isinstance(c, Mapping) and (not table_req or str(c.get("table") or "") == table_req)
         ]
-        ok = len(matched) >= min_changes
+        diff_ok = len(matched_diff) >= min_changes
+        if where_req or expected_req:
+            if not table_req or not isinstance(world_state, Mapping):
+                return {
+                    "name": name,
+                    "kind": "db",
+                    "passed": False,
+                    "weight": weight,
+                    "reason": f"row-level DB check on {table_req!r} requires live world_state",
+                }
+            rows = list(world_state.get(table_req) or [])
+            candidates = [
+                r
+                for r in rows
+                if isinstance(r, Mapping)
+                and all(str(r.get(k)) == str(v) for k, v in (where_req or {}).items())
+            ]
+            row_ok = any(
+                all(str(r.get(k)) == str(v) for k, v in (expected_req or {}).items())
+                for r in candidates
+            )
+            ok = diff_ok and row_ok
+            return {
+                "name": name,
+                "kind": "db",
+                "passed": ok,
+                "weight": weight,
+                "reason": (
+                    f"DB row {dict(where_req or {})} in {table_req} matched {dict(expected_req or {})}"
+                    if ok
+                    else f"DB row check failed on {table_req} where={dict(where_req or {})} expected={dict(expected_req or {})} (diff_ok={diff_ok}, row_ok={row_ok})"
+                ),
+            }
         return {
             "name": name,
             "kind": "db",
-            "passed": ok,
+            "passed": diff_ok,
             "weight": weight,
             "reason": (
-                f"DB diff recorded {len(matched)} change(s)"
-                if ok
-                else f"expected >= {min_changes} DB change(s) on {table_req or 'any table'}, got {len(matched)}"
+                f"DB diff recorded {len(matched_diff)} change(s)"
+                if diff_ok
+                else f"expected >= {min_changes} DB change(s) on {table_req or 'any table'}, got {len(matched_diff)}"
             ),
         }
 
@@ -997,6 +1032,7 @@ def evaluate_surface_verifiers(
     browser: Any = None,
     desktop: Any = None,
     world_diff: Mapping[str, Any] | None = None,
+    world_state: Mapping[str, Any] | None = None,
     cua_guards: Mapping[str, Any] | None = None,
     visual_evaluator: Any = None,
 ) -> dict[str, Any]:
@@ -1037,6 +1073,7 @@ def evaluate_surface_verifiers(
             browser_snap=browser_snap,
             desktop_snap=desktop_snap,
             world_diff=world_diff,
+            world_state=world_state,
             cua_guards=cua_guards,
             surface=active_surface,
             visual_evaluator=visual_evaluator,
@@ -1050,6 +1087,7 @@ def evaluate_surface_verifiers(
             browser_snap=browser_snap,
             desktop_snap=desktop_snap,
             world_diff=world_diff,
+            world_state=world_state,
             cua_guards=cua_guards,
             surface=active_surface,
             visual_evaluator=visual_evaluator,
