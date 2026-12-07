@@ -364,13 +364,18 @@ def _in_format(
 
 
 def tools_response(
-    tools: Sequence[PublicTool], fmt: str | None = None
+    tools: Sequence[PublicTool], fmt: str | None = None, **speech: str | None
 ) -> dict[str, Any]:
     """The tools in the shape the trainer asked for: `ors` (the default), `openai`, `anthropic`
     or `mcp`. An unknown format raises `UnknownToolFormat`, which names the supported ones.
 
     The provider shapes carry the terminal tool inside `tools` as well, with no arguments, so the
     list can be handed to that provider's API as it is; `terminal_tool` still names it.
+
+    `speech_tool=` is given where an episode is known (`task_tools`): the provider shapes then
+    carry `speech_tool`, `{"name": ...}` in the same naming as `tools`, or null with no
+    conversation. The `ors` shape stays the standard's own, which the reference client checks
+    strictly, so it never carries it.
     """
     fmt = (fmt or "ors").strip().lower()
     if fmt not in TOOL_FORMATS:
@@ -387,7 +392,7 @@ def tools_response(
         shaped.append(
             _in_format(terminal["name"], terminal["description"], _NO_ARGUMENTS, fmt)
         )
-        return {"format": fmt, "tools": shaped, "terminal_tool": terminal}
+        return _with_speech({"format": fmt, "tools": shaped, "terminal_tool": terminal}, speech, None)
     # OpenAI and Anthropic accept only [A-Za-z0-9_-]{1,64}; a model calls back with the provider
     # name, which `/call` resolves to the tool's own name.
     provider = {
@@ -407,11 +412,25 @@ def tools_response(
             provider[terminal["name"]], terminal["description"], _NO_ARGUMENTS, fmt
         )
     )
-    return {
-        "format": fmt,
-        "tools": shaped,
-        "terminal_tool": {**terminal, "name": provider[terminal["name"]]},
-    }
+    return _with_speech(
+        {
+            "format": fmt,
+            "tools": shaped,
+            "terminal_tool": {**terminal, "name": provider[terminal["name"]]},
+        },
+        speech,
+        provider,
+    )
+
+
+def _with_speech(
+    shaped: dict[str, Any], speech: Mapping[str, str | None], provider: Mapping[str, str] | None
+) -> dict[str, Any]:
+    """Add `speech_tool` when the caller knows it, renamed as the shaped `tools` are."""
+    if "speech_tool" in speech:
+        name = speech["speech_tool"]
+        shaped["speech_tool"] = None if name is None else {"name": (provider or {}).get(name, name)}
+    return shaped
 
 
 def _ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
@@ -421,7 +440,8 @@ def _ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
     builds a `ToolSpec` from it and rejects anything else. The schema is the one the hosted chat
     lane gives its agent for the same tool (typed arguments, `required`), so a trainer's model
     reads what a hosted agent reads. The terminal tool takes no argument (`arg` null), which the
-    standard defines as "grades from environment state, not from the message".
+    standard defines as "grades from environment state, not from the message". Nothing else goes
+    in: the reference client rejects any other key (`ListToolsOutput` forbids extras).
     """
     return {
         "tools": [

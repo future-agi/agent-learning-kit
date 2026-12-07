@@ -665,3 +665,30 @@ def test_a_grader_that_knows_what_it_scored_says_so() -> None:
     client = _client(_Releases(Decision(status=Status.PASSED, provenance=provenance)))
     grading = _finish(client, _open(client))["output"]["metadata"]["futureagi_grading"]
     assert grading["provenance"] == provenance
+
+
+def test_task_tools_names_the_speech_tool_in_every_format() -> None:
+    """A trainer finds the tool it speaks to the person through without guessing from names."""
+    client = _client(_ReleasesWithCustomer("[DONE]"))
+    sid = _open(client)
+    headers = {"X-Session-ID": sid}
+    for fmt in ("openai", "anthropic", "mcp"):
+        listing = client.get(f"/retail-returns/task_tools?format={fmt}", headers=headers).json()
+        assert listing["speech_tool"] == {"name": "say"}, fmt
+    # The standard's own shape is checked strictly by the reference client, so it stays as it is.
+    assert "speech_tool" not in client.get("/retail-returns/task_tools", headers=headers).json()
+    assert "speech_tool" not in client.get("/retail-returns/tools?format=openai").json(), "no episode, not known"
+    quiet = _client(_Releases())
+    listing = quiet.get(
+        "/retail-returns/task_tools?format=openai", headers={"X-Session-ID": _open(quiet)}
+    ).json()
+    assert listing["speech_tool"] is None
+
+
+def test_the_speech_tool_is_renamed_as_its_provider_name() -> None:
+    from fi.alk.harness import ors_adapter
+
+    tools = [PublicTool("crm.say to", "Speak", {"type": "object", "properties": {}})]
+    listing = ors_adapter.tools_response(tools, "openai", speech_tool="crm.say to")
+    names = {tool["function"]["name"] for tool in listing["tools"]}
+    assert listing["speech_tool"]["name"] in names and listing["speech_tool"]["name"] != "crm.say to"
