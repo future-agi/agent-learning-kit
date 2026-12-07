@@ -96,7 +96,9 @@ class TrainerError(RuntimeError):
     ``rl_session_limit`` or ``rl_admissions_closed``.
     """
 
-    def __init__(self, message: str, *, code: str | None = None, status: int | None = None) -> None:
+    def __init__(
+        self, message: str, *, code: str | None = None, status: int | None = None
+    ) -> None:
         super().__init__(message)
         self.code = code
         # The HTTP status the service answered with, when there was one.
@@ -109,7 +111,13 @@ TERMINAL_REFUSED_CODE = "terminal_refused"
 RESULT_UNREADABLE_CODE = "result_unreadable"
 # A sample that hit one of these lost its episode, not its label: a trainer drops it and carries on.
 _DROP_CODES = frozenset(
-    {"session_expired", "sandbox_lost", SESSION_LIMIT_CODE, TERMINAL_REFUSED_CODE, RESULT_UNREADABLE_CODE}
+    {
+        "session_expired",
+        "sandbox_lost",
+        SESSION_LIMIT_CODE,
+        TERMINAL_REFUSED_CODE,
+        RESULT_UNREADABLE_CODE,
+    }
 )
 # These end the run: the trainer's key, its access or its run are no longer valid, so carrying on would only fail again.
 _FATAL_CODES = frozenset({"session_cancelled", "test_split_refused"})
@@ -225,11 +233,21 @@ class Transport(Protocol):
     """The HTTP calls this client makes. Injectable so a trainer can be tested offline."""
 
     def request(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> tuple[int, Any]: ...
 
     def stream(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> Iterator[tuple[str, str]]:
         """Server-sent events as (event name, raw data). Data is text, not decoded JSON."""
         ...
@@ -238,7 +256,11 @@ class Transport(Protocol):
 class RequestsTransport:
     """The default transport, matching the rest of the SDK's use of ``requests``."""
 
-    def __init__(self, timeout: float = _DEFAULT_TIMEOUT, create_timeout: float = _DEFAULT_CREATE_TIMEOUT) -> None:
+    def __init__(
+        self,
+        timeout: float = _DEFAULT_TIMEOUT,
+        create_timeout: float = _DEFAULT_CREATE_TIMEOUT,
+    ) -> None:
         self.timeout = timeout
         self.create_timeout = create_timeout
         self._session = requests.Session()
@@ -248,13 +270,26 @@ class RequestsTransport:
 
     def _timeout_for(self, url: str) -> float:
         """`/create` and `/create_session` open a world on our side, which takes longer than any other call."""
-        return self.create_timeout if url.rstrip("/").endswith(("/create", "/create_session")) else self.timeout
+        return (
+            self.create_timeout
+            if url.rstrip("/").endswith(("/create", "/create_session"))
+            else self.timeout
+        )
 
     def request(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> tuple[int, Any]:
         response = self._session.request(
-            method, url, headers=dict(headers), json=json_body, timeout=self._timeout_for(url)
+            method,
+            url,
+            headers=dict(headers),
+            json=json_body,
+            timeout=self._timeout_for(url),
         )
         if (starting := _starting(response.status_code, response.headers)) is not None:
             raise starting
@@ -264,7 +299,12 @@ class RequestsTransport:
             return response.status_code, {"detail": response.text}
 
     def stream(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> Iterator[tuple[str, str]]:
         """Server-sent events, yielded as (event name, raw data) as they arrive.
 
@@ -274,7 +314,9 @@ class RequestsTransport:
         try:
             yield from self._events(method, url, headers=headers, json_body=json_body)
         except requests.RequestException as exc:
-            raise ActionAmbiguous(f"the connection dropped before the result arrived: {exc}") from exc
+            raise ActionAmbiguous(
+                f"the connection dropped before the result arrived: {exc}"
+            ) from exc
 
     def _events(
         self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any
@@ -287,7 +329,9 @@ class RequestsTransport:
             timeout=(self.timeout, max(self._timeout_for(url), _STREAM_READ_TIMEOUT)),
             stream=True,
         ) as response:
-            if (starting := _starting(response.status_code, response.headers)) is not None:
+            if (
+                starting := _starting(response.status_code, response.headers)
+            ) is not None:
                 raise starting
             if response.status_code >= 400:
                 _refuse_stream(response.status_code, response.text)
@@ -347,7 +391,9 @@ def _waited_too_long(starting: BackendStarting) -> TrainerError:
             "episodes or lower max_concurrent_sessions",
             code=SESSION_LIMIT_CODE,
         )
-    return TrainerError(f"the session's sandbox was still starting after {_STARTING_PATIENCE:.0f}s")
+    return TrainerError(
+        f"the session's sandbox was still starting after {_STARTING_PATIENCE:.0f}s"
+    )
 
 
 class _Patient:
@@ -369,23 +415,37 @@ class _Patient:
         _sleep(min(max(starting.retry_after, 1.0), remaining))
 
     def request(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> tuple[int, Any]:
         deadline = _now() + _STARTING_PATIENCE
         while True:
             try:
-                return self._inner.request(method, url, headers=headers, json_body=json_body)
+                return self._inner.request(
+                    method, url, headers=headers, json_body=json_body
+                )
             except BackendStarting as starting:
                 self._wait(starting, deadline)
 
     def stream(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> Iterator[tuple[str, str]]:
         deadline = _now() + _STARTING_PATIENCE
         while True:
             yielded = False
             try:
-                for event in self._inner.stream(method, url, headers=headers, json_body=json_body):
+                for event in self._inner.stream(
+                    method, url, headers=headers, json_body=json_body
+                ):
                     yielded = True
                     yield event
                 return
@@ -427,20 +487,34 @@ class _Tracked:
             return None if self._in_flight else _now() - self._last
 
     def request(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> tuple[int, Any]:
         self._begin()
         try:
-            return self._inner.request(method, url, headers=headers, json_body=json_body)
+            return self._inner.request(
+                method, url, headers=headers, json_body=json_body
+            )
         finally:
             self._end()
 
     def stream(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> Iterator[tuple[str, str]]:
         self._begin()
         try:
-            yield from self._inner.stream(method, url, headers=headers, json_body=json_body)
+            yield from self._inner.stream(
+                method, url, headers=headers, json_body=json_body
+            )
         finally:
             self._end()
 
@@ -453,7 +527,13 @@ class _Keepalive:
     """
 
     def __init__(
-        self, *, url: str, headers: Mapping[str, str], every: float, tracked: _Tracked, transport: Transport
+        self,
+        *,
+        url: str,
+        headers: Mapping[str, str],
+        every: float,
+        tracked: _Tracked,
+        transport: Transport,
     ) -> None:
         self._url = url
         self._headers = dict(headers)
@@ -462,7 +542,9 @@ class _Keepalive:
         self._stop = threading.Event()
         self._transport = transport
         self.pings = 0
-        self._thread = threading.Thread(target=self._loop, name="fi-alk-keepalive", daemon=True)
+        self._thread = threading.Thread(
+            target=self._loop, name="fi-alk-keepalive", daemon=True
+        )
 
     def start(self) -> None:
         self._thread.start()
@@ -540,7 +622,9 @@ class Episode:
         self._raise_for(status, body)
         blocks = body if isinstance(body, list) else []
         return "\n".join(
-            str(block.get("text") or "") for block in blocks if block.get("type") == "text"
+            str(block.get("text") or "")
+            for block in blocks
+            if block.get("type") == "text"
         )
 
     def tools(self, format: str | None = None) -> list[dict[str, Any]]:  # noqa: A002
@@ -568,7 +652,9 @@ class Episode:
 
     # --- acting ------------------------------------------------------------------------
 
-    def call(self, tool: str, *, _action_id: str | None = None, **arguments: Any) -> ToolResult:
+    def call(
+        self, tool: str, *, _action_id: str | None = None, **arguments: Any
+    ) -> ToolResult:
         """Run one tool and return what it gave back.
 
         A failed action is a ``ToolResult`` with ``ok=False``, not an exception: a refusal is
@@ -577,7 +663,9 @@ class Episode:
         if self._finished:
             raise TrainerError("this episode is finished; open a new one")
         if self._ended is not None:
-            raise TrainerError("the conversation has ended; call finish() to collect the reward")
+            raise TrainerError(
+                "the conversation has ended; call finish() to collect the reward"
+            )
         action_id = _action_id or uuid.uuid4().hex
         self._last_action = (action_id, tool, arguments)
         return self._settle(tool, self._run(tool, arguments, action_id))
@@ -603,7 +691,9 @@ class Episode:
         if self._last_action is None:
             return None
         action_id, tool, arguments = self._last_action
-        return self._settle(tool, self._run(tool, arguments, action_id, reconnecting=True))
+        return self._settle(
+            tool, self._run(tool, arguments, action_id, reconnecting=True)
+        )
 
     def _run(
         self,
@@ -638,11 +728,15 @@ class Episode:
                 raise ActionAmbiguous(raised)
             return self._run(tool, arguments, action_id, reconnecting=True)
         if final is None:
-            raise ActionAmbiguous(f"the stream for action {action_id} ended without a result")
+            raise ActionAmbiguous(
+                f"the stream for action {action_id} ended without a result"
+            )
         try:
             return json.loads(final)
         except ValueError as exc:
-            raise TrainerError(f"the result could not be read: {exc}", code=RESULT_UNREADABLE_CODE) from exc
+            raise TrainerError(
+                f"the result could not be read: {exc}", code=RESULT_UNREADABLE_CODE
+            ) from exc
 
     @staticmethod
     def _to_result(tool: str, payload: Mapping[str, Any]) -> ToolResult:
@@ -657,12 +751,16 @@ class Episode:
             )
         body = payload.get("output") or {}
         blocks = body.get("blocks") or []
-        text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
+        text = "\n".join(
+            str(b.get("text") or "") for b in blocks if b.get("type") == "text"
+        )
         try:
             output: Any = json.loads(text) if text else None
         except ValueError:
             output = text
-        return ToolResult(tool=tool, ok=True, output=output, finished=bool(body.get("finished")))
+        return ToolResult(
+            tool=tool, ok=True, output=output, finished=bool(body.get("finished"))
+        )
 
     # --- finishing ---------------------------------------------------------------------
 
@@ -680,7 +778,9 @@ class Episode:
                 if self._terminal_tool is None:
                     self._listing()
                 if self._terminal_tool is None:
-                    raise TrainerError("this environment advertises no terminal tool to end an episode")
+                    raise TrainerError(
+                        "this environment advertises no terminal tool to end an episode"
+                    )
                 payload = self._run(self._terminal_tool, {}, uuid.uuid4().hex)
         finally:
             try:
@@ -694,11 +794,16 @@ class Episode:
         if payload is None:
             result = self._ended
         elif not payload.get("ok"):
-            raise TrainerError(f"the terminal tool was refused: {payload.get('error')}", code=TERMINAL_REFUSED_CODE)
+            raise TrainerError(
+                f"the terminal tool was refused: {payload.get('error')}",
+                code=TERMINAL_REFUSED_CODE,
+            )
         else:
             result = self._episode_result(payload)
         if unreleased is not None:
-            warnings.warn(f"the episode was graded but not released: {unreleased}", stacklevel=2)
+            warnings.warn(
+                f"the episode was graded but not released: {unreleased}", stacklevel=2
+            )
         return result  # type: ignore[return-value]
 
     @staticmethod
@@ -732,7 +837,9 @@ class Episode:
             return
         self._finished = True
         try:
-            self._transport.request("POST", f"{self._base}/delete", headers=self._headers)
+            self._transport.request(
+                "POST", f"{self._base}/delete", headers=self._headers
+            )
         except Exception:  # noqa: BLE001 - the original failure matters more than this one
             pass
 
@@ -746,11 +853,19 @@ class Episode:
             # A sandbox refusal with a code of its own, e.g. an unknown tool format.
             fields = fields["detail"]
         code = fields.get("error")
-        said = fields.get("message") or fields.get("detail") or (body if not fields else None)
+        said = (
+            fields.get("message")
+            or fields.get("detail")
+            or (body if not fields else None)
+        )
         named = f"{code}: {said}" if code else said
         if status == 410:
-            raise TrainerError(f"this episode was already closed ({named})", code=code, status=status)
-        raise TrainerError(f"the service refused with {status}: {named}", code=code, status=status)
+            raise TrainerError(
+                f"this episode was already closed ({named})", code=code, status=status
+            )
+        raise TrainerError(
+            f"the service refused with {status}: {named}", code=code, status=status
+        )
 
 
 # --- opening an episode ----------------------------------------------------------------
@@ -765,7 +880,11 @@ def _headers(api_key: str | None, secret_key: str | None) -> dict[str, str]:
             "the RL front door needs your secret key as well as your API key: set FI_SECRET_KEY "
             "or pass secret_key="
         )
-    return {"Content-Type": "application/json", "X-Api-Key": str(key), "X-Secret-Key": secret}
+    return {
+        "Content-Type": "application/json",
+        "X-Api-Key": str(key),
+        "X-Secret-Key": secret,
+    }
 
 
 def _root(base_url: str | None) -> str:
@@ -839,7 +958,9 @@ def episode(
     # A session plays one environment, named when it opens: ORS leaves that to the deployment.
     headers = {**_headers(api_key, secret_key), "X-Deployment": environment}
     # A transport made here is closed here, however the episode ends; one passed in belongs to the caller.
-    owned = RequestsTransport(create_timeout=create_timeout) if transport is None else None
+    owned = (
+        RequestsTransport(create_timeout=create_timeout) if transport is None else None
+    )
     try:
         with _open_episode(
             environment,
@@ -878,7 +999,9 @@ def _open_episode(
     session_id = next(
         (
             data.strip()
-            for name, data in client.stream("POST", f"{base}/create_session", headers=headers)
+            for name, data in client.stream(
+                "POST", f"{base}/create_session", headers=headers
+            )
             if name == "task_id"
         ),
         "",
@@ -896,7 +1019,9 @@ def _open_episode(
     keepalive: _Keepalive | None = None
     ping_transport: RequestsTransport | None = None
     try:
-        status, body = client.request("POST", f"{base}/create", headers=in_session, json_body=opening)
+        status, body = client.request(
+            "POST", f"{base}/create", headers=in_session, json_body=opening
+        )
         Episode._raise_for(status, body)
 
         open_episode = Episode(
@@ -929,12 +1054,16 @@ def _open_episode(
     finally:
         # The session holds a sandbox until it closes; left open, it idles until it expires.
         try:
-            status, _ = client.request("POST", f"{base}/delete_session", headers=in_session)
+            status, _ = client.request(
+                "POST", f"{base}/delete_session", headers=in_session
+            )
         except Exception as exc:  # noqa: BLE001 - the episode's own outcome matters more
             warnings.warn(f"the session could not be closed: {exc}", stacklevel=2)
         else:
             if status >= 400:
-                warnings.warn(f"the session could not be closed: {status}", stacklevel=2)
+                warnings.warn(
+                    f"the session could not be closed: {status}", stacklevel=2
+                )
 
 
 # --- "train my model": we run your agent, your model answers its calls -------------------------
