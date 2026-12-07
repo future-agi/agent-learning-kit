@@ -1150,11 +1150,19 @@ async def _auto(args: argparse.Namespace) -> int:
         try:
             await readiness(job, source, destination)
         except RuntimeValidationError as exc:
+            from .job import FailureCause
+            from .runtime_repair import UNSUPPORTED_CHAT_INGRESS_CODE
+
+            is_unsupported_ingress = exc.cause is FailureCause.CHAT_INGRESS_UNSUPPORTED
             emit(
                 "harness.stage.failed",
                 "runtime_readiness",
-                status=1,
-                code=f"generic_{exc.phase}_validation_failed",
+                status=EXIT_REFUSED if is_unsupported_ingress else 1,
+                code=(
+                    UNSUPPORTED_CHAT_INGRESS_CODE
+                    if is_unsupported_ingress
+                    else f"generic_{exc.phase}_validation_failed"
+                ),
                 detail=str(exc),
             )
             raise

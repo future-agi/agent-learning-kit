@@ -7,10 +7,13 @@ credentials, egress policy, tools and scenarios are outside this repair boundary
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+import os
 import re
 import shlex
+from enum import Enum
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urljoin, urlsplit
@@ -22,6 +25,7 @@ from .backends.base import ToolSpec
 from .backends.files import file_tools, secret_text
 from .contract import (
     AgentContract,
+    CommandInputMode,
     Dependency,
     Runtime,
     RuntimeConfigFile,
@@ -61,6 +65,135 @@ _PACKAGE_RUNNER_SUBCOMMANDS = {
     "yarn": {"dlx"},
 }
 _PACKAGE_RUNNERS = {"npx"}
+_SAFE_RUNNER_FLAGS = frozenset({"--no-sync", "--frozen", "--offline", "--quiet", "-q"})
+UNSUPPORTED_CHAT_INGRESS_CODE = "unsupported_chat_ingress"
+_HTTP_SERVER_IMPORTS = frozenset(
+    {
+        "fastapi",
+        "flask",
+        "starlette",
+        "uvicorn",
+        "aiohttp",
+        "tornado",
+        "sanic",
+        "quart",
+        "litestar",
+        "gradio",
+        "streamlit",
+        "http.server",
+        "socketserver",
+        "werkzeug",
+        "django",
+        "falcon",
+        "bottle",
+        "google.adk",
+        "adk",
+        "mcp",
+        "gunicorn",
+        "hypercorn",
+    }
+)
+_HTTP_HANDLER_NAMES = frozenset(
+    {"BaseHTTPRequestHandler", "HTTPServer", "ThreadingHTTPServer"}
+)
+_NONINTERACTIVE_CLI_IMPORTS = frozenset(
+    {"argparse", "click", "typer", "fire", "docopt"}
+)
+_ALK_ENV_INPUT_VARS = frozenset(
+    {"ALK_USER_MESSAGE", "ALK_MESSAGES_JSON", "ALK_AGENT_INPUT_JSON"}
+)
+_REPL_SKIPPED_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "tests",
+        "test",
+        "build",
+        "dist",
+    }
+)
+_COMPOSE_FILENAMES = (
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yaml",
+    "docker-compose.yml",
+)
+
+
+class RuntimeRepairMode(str, Enum):
+    RUNTIME_PLAN = "runtime_plan"
+    CHAT_INGRESS = "chat_ingress"
+
+
+def _strip_runner_prefix(command: list[str]) -> list[str]:
+    if command and command[0] in {"uv", "poetry"} and command[1:2] == ["run"]:
+        command = command[2:]
+        while command and command[0] in _SAFE_RUNNER_FLAGS:
+            command = command[1:]
+        if command and command[0] == "--":
+            command = command[1:]
+    return command
+
+
+def _nested_dict(mapping: object, *keys: str) -> dict[str, object]:
+    current: object = mapping
+    for key in keys:
+        if not isinstance(current, dict):
+            return {}
+        current = current.get(key)
+    return current if isinstance(current, dict) else {}
+
+
+def _chat_ingress_scope(root: Path, runtime: Runtime | None) -> tuple[Path, Path]:
+    agent_root = (
+        recorded_root(root, runtime.model_dump()).resolve()
+        if runtime is not None
+        else root
+    )
+    callable_folder = agent_root
+    if runtime is not None and runtime.source_subfolder and runtime.workdir:
+        candidate = (root / runtime.workdir).resolve()
+        if candidate.is_relative_to(agent_root) and candidate.is_dir():
+            callable_folder = candidate
+    return agent_root, callable_folder
+
+
+def _normalize_portable_evidence(values: tuple[str, ...]) -> tuple[str, ...]:
+    normalized = []
+    for value in values:
+        path = Path(str(value).strip())
+        if not str(path) or path.is_absolute() or ".." in path.parts:
+            raise ValueError("runtime_repair_evidence_path_must_be_relative")
+        normalized.append(path.as_posix())
+    return tuple(dict.fromkeys(normalized))
+
+
+def _resolve_evidence_files(
+    root: Path,
+    evidence_paths: tuple[str, ...],
+    *,
+    check_secret_list: bool = True,
+) -> list[Path]:
+    evidence_files: list[Path] = []
+    for relative in evidence_paths:
+        evidence = (root / relative).resolve()
+        try:
+            evidence.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("runtime_repair_evidence_escapes_repository") from exc
+        if check_secret_list and secret_text(evidence.relative_to(root).as_posix()):
+            raise ValueError(f"runtime_repair_evidence_kept_out: {relative}")
+        if not evidence.exists():
+            raise ValueError(f"runtime_repair_evidence_missing: {relative}")
+        if evidence.is_file():
+            evidence_files.append(evidence)
+    return evidence_files
 
 
 def _contract_hash(contract: AgentContract) -> str:
@@ -73,7 +206,7 @@ class RuntimePlanPatch(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    mode: Literal["runtime_plan", "chat_ingress"] = "runtime_plan"
+    mode: RuntimeRepairMode = RuntimeRepairMode.RUNTIME_PLAN
     base_contract_hash: str
     runtime: Runtime
     runtime_dependencies: list[Dependency] | None = None
@@ -87,19 +220,27 @@ class RuntimePlanPatch(BaseModel):
     @field_validator("evidence_paths")
     @classmethod
     def _portable_evidence(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        normalized = []
-        for value in values:
-            path = Path(str(value).strip())
-            if not str(path) or path.is_absolute() or ".." in path.parts:
-                raise ValueError("runtime_repair_evidence_path_must_be_relative")
-            normalized.append(path.as_posix())
-        return tuple(dict.fromkeys(normalized))
+        return _normalize_portable_evidence(values)
+
+
+class UnsupportedChatIngressRefusal(BaseModel):
+    """Evidence-backed refusal proving a repository has no supported noninteractive chat ingress."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    evidence_paths: tuple[str, ...] = Field(min_length=1, max_length=32)
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("evidence_paths")
+    @classmethod
+    def _portable_evidence(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _normalize_portable_evidence(values)
 
 
 class _RuntimeSubmission(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["runtime_plan", "chat_ingress"] = "runtime_plan"
+    mode: RuntimeRepairMode = RuntimeRepairMode.RUNTIME_PLAN
     runtime: Runtime
     runtime_dependencies: list[Dependency] | None = None
     evidence_paths: tuple[str, ...] = Field(min_length=1, max_length=32)
@@ -763,13 +904,20 @@ def _repair_progress(event: Event) -> None:
         name = event.tool.rsplit("__", 1)[-1]
         label = (
             name
-            if name in {"Read", "Glob", "Grep", "submit_runtime_plan_patch"}
+            if name
+            in {
+                "Read",
+                "Glob",
+                "Grep",
+                "submit_runtime_plan_patch",
+                "refuse_unsupported_chat_ingress",
+            }
             else "other"
         )
         print(f"runtime repair: {label}", flush=True)
     elif event.kind == RESULT and event.detail.get("is_error"):
         rejection = re.search(
-            r"patch rejected: [A-Za-z]+: ([a-z][a-z0-9_]+)", event.text
+            r"(?:patch|refusal) rejected: [A-Za-z]+: ([a-z][a-z0-9_]+)", event.text
         )
         print(
             f"runtime repair: rejected {rejection.group(1) if rejection else 'tool_error'}",
@@ -777,6 +925,8 @@ def _repair_progress(event: Event) -> None:
         )
     elif event.kind == RESULT and "runtime plan patch accepted" in event.text:
         print("runtime repair: patch accepted", flush=True)
+    elif event.kind == RESULT and "unsupported chat ingress refusal accepted" in event.text:
+        print("runtime repair: refusal accepted", flush=True)
     elif event.kind == DONE:
         outcome = event.detail.get("outcome")
         print(
@@ -832,11 +982,7 @@ def _command_behavior(command):
 def _validate_ingress_command(root, runtime, evidence_files):
     import tomllib
 
-    command = list(runtime.command)
-    if not command:
-        raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
-    if command[0] in {"uv", "poetry"} and command[1:2] == ["run"]:
-        command = command[2:]
+    command = _strip_runner_prefix(list(runtime.command))
     if not command:
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
     launcher = Path(command[0]).name
@@ -864,11 +1010,14 @@ def _validate_ingress_command(root, runtime, evidence_files):
     project = {}
     if pyproject in evidence and pyproject.stat().st_size <= 1_000_000:
         project = tomllib.loads(pyproject.read_text())
-        package_dir = project.get("tool", {}).get("setuptools", {}).get("package-dir", {})
-        if isinstance(package_dir, dict) and isinstance(package_dir.get(""), str):
+        package_dir = _nested_dict(project, "tool", "setuptools", "package-dir")
+        if isinstance(package_dir.get(""), str):
             candidate = (workdir / package_dir[""]).resolve()
             if candidate.is_relative_to(root) and candidate.is_dir():
                 import_roots.add(candidate)
+        src_dir = (workdir / "src").resolve()
+        if src_dir.is_relative_to(root) and src_dir.is_dir():
+            import_roots.add(src_dir)
 
     def module(value):
         name = value.partition(":")[0]
@@ -894,8 +1043,10 @@ def _validate_ingress_command(root, runtime, evidence_files):
             continue
         if path == pyproject:
             body = project
-            scripts = body.get("project", {}).get("scripts", {})
-            scripts = {**body.get("tool", {}).get("poetry", {}).get("scripts", {}), **scripts}
+            scripts = {
+                **_nested_dict(body, "tool", "poetry", "scripts"),
+                **_nested_dict(body, "project", "scripts"),
+            }
             target = scripts.get(launcher)
             target = target.get("reference") if isinstance(target, dict) else target
             if isinstance(target, str) and module(target):
@@ -904,7 +1055,7 @@ def _validate_ingress_command(root, runtime, evidence_files):
             body = json.loads(path.read_text())
             if launcher in {"npm", "pnpm", "yarn", "bun"}:
                 index = 2 if command[1:2] == ["run"] else 1
-                if len(command) > index and command[index] in body.get("scripts", {}):
+                if len(command) > index and command[index] in _nested_dict(body, "scripts"):
                     return
             bins = body.get("bin", {})
             if isinstance(bins, str):
@@ -927,9 +1078,21 @@ def _validate_ingress_repair(root, contract, runtime, evidence_files):
     if runtime.command != original.command:
         _validate_ingress_command(root, runtime, evidence_files)
     before, after = original.interface, runtime.interface
-    fields = {"kind", "protocol", "port", "path", "health_path", "request_template", "response_path", "model"}
+    fields = {
+        "kind",
+        "protocol",
+        "port",
+        "path",
+        "health_path",
+        "request_template",
+        "response_path",
+        "model",
+        "command_input",
+    }
     if before is None or after is None or before.model_dump(exclude=fields) != after.model_dump(exclude=fields):
         raise ValueError("runtime_repair_ingress_policy_changed")
+    if after.kind == "command" and not runtime.command:
+        raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
     if runtime.command == original.command and after == before:
         raise ValueError("runtime_repair_ingress_material_change_required")
     for path in (after.path, after.health_path):
@@ -1353,9 +1516,9 @@ def validate_runtime_plan_patch(
             )
         except SubfolderNotFound as exc:
             raise ValueError(f"runtime_repair_subfolder_not_found: {exc.subfolder}") from exc
-    if patch.mode not in {"runtime_plan", "chat_ingress"}:
+    if patch.mode not in {RuntimeRepairMode.RUNTIME_PLAN, RuntimeRepairMode.CHAT_INGRESS}:
         raise ValueError("runtime_repair_mode_invalid")
-    ingress_repair = patch.mode == "chat_ingress"
+    ingress_repair = patch.mode is RuntimeRepairMode.CHAT_INGRESS
     if ingress_repair and (not allow_ingress_repair or allowed_diagnostic_codes != {"chat_ingress_failed"}):
         raise ValueError("runtime_repair_ingress_repair_not_allowed")
     if patch.base_contract_hash != _contract_hash(contract):
@@ -1370,21 +1533,9 @@ def validate_runtime_plan_patch(
         allowed_diagnostic_codes
     ):
         raise ValueError("runtime_repair_diagnostic_code_not_allowed")
-    evidence_files: list[Path] = []
-    for relative in patch.evidence_paths:
-        evidence = (root / relative).resolve()
-        try:
-            evidence.relative_to(root)
-        except ValueError as exc:
-            raise ValueError("runtime_repair_evidence_escapes_repository") from exc
-        if check_secret_list and secret_text(evidence.relative_to(root).as_posix()):
-            # Judged where it resolves, before it is opened or checked for: a listed file, a link
-            # to one and one that is missing get this same answer, so no guess is ever checked.
-            raise ValueError(f"runtime_repair_evidence_kept_out: {relative}")
-        if not evidence.exists():
-            raise ValueError(f"runtime_repair_evidence_missing: {relative}")
-        if evidence.is_file():
-            evidence_files.append(evidence)
+    evidence_files = _resolve_evidence_files(
+        root, patch.evidence_paths, check_secret_list=check_secret_list
+    )
 
     if check_secret_list and _runtime_names_listed_file(root, patch.runtime, contract.runtime):
         # The same answer as for evidence: a run of a listed file would put its first line in a
@@ -1934,6 +2085,445 @@ def apply_runtime_plan_patch(
     return write_contract(repaired, contract_path.parent)
 
 
+def _resolve_python_command_entrypoint(root: Path, runtime: Runtime) -> Path | None:
+    import tomllib
+
+    workdir = (root / runtime.workdir).resolve() if runtime.workdir else root
+    if not workdir.is_relative_to(root) or not workdir.is_dir():
+        return None
+    command = _strip_runner_prefix(list(runtime.command))
+    if not command:
+        return None
+    launcher = Path(command[0]).name
+
+    import_roots = [workdir]
+    pyproject = workdir / "pyproject.toml"
+    project: dict[str, object] = {}
+    if pyproject.is_file() and pyproject.stat().st_size <= 1_000_000:
+        try:
+            project = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            project = {}
+        package_dir = _nested_dict(project, "tool", "setuptools", "package-dir")
+        if isinstance(package_dir.get(""), str):
+            candidate = (workdir / package_dir[""]).resolve()
+            if candidate.is_relative_to(root) and candidate.is_dir():
+                import_roots.append(candidate)
+    src_dir = (workdir / "src").resolve()
+    if src_dir.is_relative_to(root) and src_dir.is_dir() and src_dir not in import_roots:
+        import_roots.append(src_dir)
+
+    def resolve_module(dotted_name: str) -> Path | None:
+        module_name = dotted_name.partition(":")[0]
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", module_name):
+            return None
+        parts = module_name.split(".")
+        candidates = (
+            Path(*parts).with_suffix(".py"),
+            Path(*parts) / "__main__.py",
+            Path(*parts) / "__init__.py",
+        )
+        for base in import_roots:
+            for relative in candidates:
+                resolved = (base / relative).resolve()
+                if resolved.is_relative_to(root) and resolved.is_file():
+                    return resolved
+        return None
+
+    if launcher.startswith("python"):
+        if len(command) >= 3 and command[1] == "-m":
+            return resolve_module(command[2])
+        if len(command) >= 2 and not command[1].startswith("-"):
+            script_path = (workdir / command[1]).resolve()
+            if (
+                script_path.is_relative_to(root)
+                and script_path.is_file()
+                and script_path.suffix == ".py"
+            ):
+                return script_path
+        return None
+
+    if project:
+        scripts = {
+            **_nested_dict(project, "tool", "poetry", "scripts"),
+            **_nested_dict(project, "project", "scripts"),
+        }
+        target = scripts.get(launcher)
+        target = target.get("reference") if isinstance(target, dict) else target
+        if isinstance(target, str):
+            return resolve_module(target)
+    return None
+
+
+def _is_interactive_repl_module(path: Path) -> bool:
+    try:
+        if path.stat().st_size > 1_000_000:
+            return False
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return False
+
+    sys_names: set[str] = {"sys"}
+    builtins_modules: set[str] = {"builtins"}
+    getpass_modules: set[str] = set()
+    getpass_funcs: set[str] = set()
+    rich_prompt_names: set[str] = set()
+    prompt_toolkit_modules: set[str] = set()
+    prompt_toolkit_funcs: set[str] = set()
+    prompt_toolkit_session_classes: set[str] = set()
+    prompt_session_instances: set[str] = set()
+
+    nodes = list(ast.walk(tree))
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top_level = alias.name.split(".", 1)[0]
+                if top_level in _NONINTERACTIVE_CLI_IMPORTS:
+                    return False
+                if alias.name == "sys":
+                    sys_names.add(alias.asname or "sys")
+                elif alias.name == "builtins":
+                    builtins_modules.add(alias.asname or "builtins")
+                elif alias.name == "getpass":
+                    getpass_modules.add(alias.asname or "getpass")
+                elif alias.name == "prompt_toolkit":
+                    prompt_toolkit_modules.add(alias.asname or "prompt_toolkit")
+                elif top_level == "prompt_toolkit" and alias.asname:
+                    prompt_toolkit_modules.add(alias.asname)
+        elif isinstance(node, ast.ImportFrom):
+            module_name = node.module or ""
+            top_level = module_name.split(".", 1)[0]
+            if module_name == "sys" and any(
+                alias.name in {"stdin", "argv"} for alias in node.names
+            ):
+                return False
+            if top_level in _NONINTERACTIVE_CLI_IMPORTS:
+                return False
+            if module_name == "getpass":
+                for alias in node.names:
+                    if alias.name == "getpass":
+                        getpass_funcs.add(alias.asname or "getpass")
+            elif module_name == "rich.prompt":
+                for alias in node.names:
+                    if alias.name in {"Prompt", "Confirm"}:
+                        rich_prompt_names.add(alias.asname or alias.name)
+            elif top_level == "prompt_toolkit":
+                for alias in node.names:
+                    if alias.name == "prompt":
+                        prompt_toolkit_funcs.add(alias.asname or "prompt")
+                    elif alias.name == "PromptSession":
+                        prompt_toolkit_session_classes.add(
+                            alias.asname or "PromptSession"
+                        )
+
+    def is_prompt_session_constructor(call: ast.Call) -> bool:
+        callee = call.func
+        if isinstance(callee, ast.Name):
+            return callee.id in prompt_toolkit_session_classes
+        if isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+            return (
+                callee.value.id in prompt_toolkit_modules
+                and callee.attr == "PromptSession"
+            )
+        return False
+
+    for node in nodes:
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value in _ALK_ENV_INPUT_VARS
+        ):
+            return False
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in sys_names
+            and node.attr in {"stdin", "argv"}
+        ):
+            return False
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            if is_prompt_session_constructor(node.value):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        prompt_session_instances.add(target.id)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Call)
+            and is_prompt_session_constructor(node.value)
+        ):
+            prompt_session_instances.add(node.target.id)
+
+    def is_prompt_call(call: ast.Call) -> bool:
+        callee = call.func
+        if isinstance(callee, ast.Name):
+            return (
+                callee.id == "input"
+                or callee.id in getpass_funcs
+                or callee.id in prompt_toolkit_funcs
+            )
+        if isinstance(callee, ast.Attribute):
+            if isinstance(callee.value, ast.Name):
+                return (
+                    (callee.value.id in builtins_modules and callee.attr == "input")
+                    or (callee.value.id in getpass_modules and callee.attr == "getpass")
+                    or (callee.value.id in rich_prompt_names and callee.attr == "ask")
+                    or (
+                        callee.value.id in prompt_toolkit_modules
+                        and callee.attr == "prompt"
+                    )
+                    or (
+                        callee.value.id in prompt_session_instances
+                        and callee.attr == "prompt"
+                    )
+                )
+            if isinstance(callee.value, ast.Call) and callee.attr == "prompt":
+                return is_prompt_session_constructor(callee.value)
+        return False
+
+    def iter_scope_calls(scope_nodes: list[ast.AST]) -> list[ast.Call]:
+        calls: list[ast.Call] = []
+        stack = list(scope_nodes)
+        while stack:
+            current = stack.pop()
+            if isinstance(current, ast.Call):
+                calls.append(current)
+            for child in ast.iter_child_nodes(current):
+                if not isinstance(
+                    child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                ):
+                    stack.append(child)
+        return calls
+
+    direct_prompt_functions: set[str] = set()
+    function_callees: dict[str, set[str]] = {}
+
+    def collect_functions(container_nodes: list[ast.AST]) -> None:
+        for node in container_nodes:
+            if isinstance(node, ast.ClassDef):
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                function_calls = iter_scope_calls(node.body)
+                if any(is_prompt_call(call) for call in function_calls):
+                    direct_prompt_functions.add(node.name)
+                function_callees.setdefault(node.name, set()).update(
+                    call.func.id
+                    for call in function_calls
+                    if isinstance(call.func, ast.Name)
+                )
+            collect_functions(list(ast.iter_child_nodes(node)))
+
+    collect_functions(list(tree.body))
+
+    prompting_functions = set(direct_prompt_functions)
+    changed = True
+    while changed:
+        changed = False
+        for function_name, callees in function_callees.items():
+            if function_name not in prompting_functions and callees & prompting_functions:
+                prompting_functions.add(function_name)
+                changed = True
+
+    for node in nodes:
+        if not isinstance(node, (ast.While, ast.For, ast.AsyncFor)):
+            continue
+        for call in iter_scope_calls([node]):
+            if is_prompt_call(call):
+                return True
+            if isinstance(call.func, ast.Name) and call.func.id in prompting_functions:
+                return True
+
+    return False
+
+
+def _repo_has_alternative_chat_ingress(
+    root: Path, agent_root: Path, callable_folder: Path, entrypoint_path: Path
+) -> bool:
+    from .bundle_author_v2 import (
+        BundleAuthorError,
+        _discover_callback_entrypoint,
+        _langgraph_entrypoint,
+    )
+
+    def has_contained_file(folder: Path, filename: str) -> bool:
+        resolved = (folder / filename).resolve()
+        return resolved.is_relative_to(agent_root) and resolved.is_file()
+
+    for scope_folder in dict.fromkeys((callable_folder, agent_root)):
+        if has_contained_file(scope_folder, "langgraph.json") or has_contained_file(
+            scope_folder, "package.json"
+        ):
+            return True
+        if any(has_contained_file(scope_folder, filename) for filename in _COMPOSE_FILENAMES):
+            return True
+    try:
+        if _discover_callback_entrypoint(callable_folder) is not None:
+            return True
+    except BundleAuthorError:
+        return True
+    try:
+        if _langgraph_entrypoint(callable_folder) is not None:
+            return True
+    except BundleAuthorError:
+        return True
+
+    for directory, subdirectories, filenames in os.walk(agent_root):
+        subdirectories[:] = sorted(
+            name
+            for name in subdirectories
+            if name not in _REPL_SKIPPED_DIRS
+            and not name.startswith(".")
+            and not (Path(directory) / name).is_symlink()
+        )
+        for filename in sorted(filenames):
+            if (
+                not filename.endswith(".py")
+                or filename.startswith("test_")
+                or filename.endswith("_test.py")
+                or filename == "conftest.py"
+            ):
+                continue
+            candidate = (Path(directory) / filename).resolve()
+            if not candidate.is_relative_to(agent_root) or not candidate.is_relative_to(root):
+                continue
+            if secret_text(candidate.relative_to(root).as_posix()):
+                continue
+            try:
+                if not candidate.is_file() or candidate.stat().st_size > 1_000_000:
+                    continue
+                tree = ast.parse(candidate.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, SyntaxError):
+                continue
+            is_other_file = candidate != entrypoint_path
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top_level = alias.name.split(".", 1)[0]
+                        if alias.name in _HTTP_SERVER_IMPORTS or top_level in _HTTP_SERVER_IMPORTS:
+                            return True
+                        if is_other_file and top_level in _NONINTERACTIVE_CLI_IMPORTS:
+                            return True
+                elif isinstance(node, ast.ImportFrom):
+                    module_name = node.module or ""
+                    top_level = module_name.split(".", 1)[0]
+                    if module_name in _HTTP_SERVER_IMPORTS or top_level in _HTTP_SERVER_IMPORTS:
+                        return True
+                    if is_other_file and (
+                        top_level in _NONINTERACTIVE_CLI_IMPORTS
+                        or (
+                            module_name == "sys"
+                            and any(alias.name == "stdin" for alias in node.names)
+                        )
+                    ):
+                        return True
+                elif isinstance(node, ast.Name) and node.id in _HTTP_HANDLER_NAMES:
+                    return True
+                elif isinstance(node, ast.Attribute):
+                    if node.attr in _HTTP_HANDLER_NAMES:
+                        return True
+                    if (
+                        is_other_file
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id == "sys"
+                        and node.attr == "stdin"
+                    ):
+                        return True
+                elif (
+                    is_other_file
+                    and isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and node.value in _ALK_ENV_INPUT_VARS
+                ):
+                    return True
+    return False
+
+
+def detect_unsupported_chat_ingress(
+    source_root: Path, contract: AgentContract
+) -> UnsupportedChatIngressRefusal | None:
+    """Detect when a chat command entrypoint is strictly an interactive console REPL."""
+    runtime = contract.runtime
+    if (
+        contract.modality != "chat"
+        or runtime is None
+        or runtime.interface is None
+        or runtime.interface.kind != "command"
+        or not runtime.command
+    ):
+        return None
+    if runtime.interface.command_input is not None and runtime.interface.command_input.mode in {
+        CommandInputMode.ARGV,
+        CommandInputMode.TEMP_FILE,
+    }:
+        return None
+    root = source_root.resolve()
+    agent_root, callable_folder = _chat_ingress_scope(root, runtime)
+    if not agent_root.is_relative_to(root) or not agent_root.is_dir():
+        return None
+    entrypoint_path = _resolve_python_command_entrypoint(root, runtime)
+    if (
+        entrypoint_path is None
+        or not entrypoint_path.is_relative_to(agent_root)
+        or secret_text(entrypoint_path.relative_to(root).as_posix())
+    ):
+        return None
+    if not _is_interactive_repl_module(entrypoint_path):
+        return None
+    if _repo_has_alternative_chat_ingress(root, agent_root, callable_folder, entrypoint_path):
+        return None
+    relative_path = entrypoint_path.relative_to(root).as_posix()
+    return UnsupportedChatIngressRefusal(
+        evidence_paths=(relative_path,),
+        reason=(
+            f"Interactive console REPL detected in {relative_path} (reads interactive "
+            "terminal input in a loop) with no supported HTTP, callable, LangGraph, or "
+            "noninteractive CLI chat ingress."
+        ),
+    )
+
+
+def validate_unsupported_chat_ingress_refusal(
+    source_root: Path,
+    contract: AgentContract,
+    refusal: UnsupportedChatIngressRefusal,
+    *,
+    allowed_diagnostic_codes: set[str],
+    allow_ingress_repair: bool = False,
+    check_secret_list: bool = True,
+) -> UnsupportedChatIngressRefusal:
+    """Validate an evidence-backed unsupported chat ingress refusal fail-closed."""
+    from .bundle_author_v2 import (
+        BundleAuthorError,
+        _discover_callback_entrypoint,
+        _langgraph_entrypoint,
+    )
+
+    if not allow_ingress_repair or allowed_diagnostic_codes != {"chat_ingress_failed"}:
+        raise ValueError("runtime_repair_ingress_refusal_not_allowed")
+    root = source_root.resolve()
+    evidence_files = _resolve_evidence_files(
+        root, refusal.evidence_paths, check_secret_list=check_secret_list
+    )
+    if not evidence_files or len(evidence_files) != len(refusal.evidence_paths):
+        raise ValueError("runtime_repair_ingress_source_evidence_required")
+    agent_root, callable_folder = _chat_ingress_scope(root, contract.runtime)
+    if not agent_root.is_relative_to(root) or not agent_root.is_dir():
+        raise ValueError("runtime_repair_subfolder_not_found")
+    if any(not evidence_file.is_relative_to(agent_root) for evidence_file in evidence_files):
+        raise ValueError("runtime_repair_evidence_escapes_subfolder")
+    try:
+        callback_entrypoint = _discover_callback_entrypoint(callable_folder)
+    except BundleAuthorError:
+        callback_entrypoint = None
+    try:
+        langgraph_entrypoint = _langgraph_entrypoint(callable_folder)
+    except BundleAuthorError:
+        langgraph_entrypoint = None
+    if callback_entrypoint is not None or langgraph_entrypoint is not None:
+        raise ValueError("runtime_repair_supported_callable_entrypoint_exists")
+    return refusal
+
+
 async def request_runtime_plan_patch(
     source_root: Path,
     contract: AgentContract,
@@ -1942,11 +2532,16 @@ async def request_runtime_plan_patch(
     guidance: str = "",
     available_secret_aliases: frozenset[str] = frozenset(),
     allow_ingress_repair: bool = False,
-) -> RuntimePlanPatch | None:
+) -> RuntimePlanPatch | UnsupportedChatIngressRefusal | None:
     """Inspect an unfamiliar repository and submit one constrained runtime-plan revision."""
 
     allowed = {item.code for item in diagnostics}
     setup_investigation = allowed in ({"chat_ingress_failed"}, {"credential_missing"})
+    if allow_ingress_repair and allowed == {"chat_ingress_failed"}:
+        detected_refusal = detect_unsupported_chat_ingress(source_root, contract)
+        if detected_refusal is not None:
+            print("runtime repair: unsupported interactive chat ingress", flush=True)
+            return detected_refusal
     if allowed in ({"chat_ingress_failed"}, {"chat_tool_evidence_unverified"}):
         diagnostic_code = next(iter(allowed))
         candidate = _provider_selector_candidate(
@@ -1984,8 +2579,10 @@ async def request_runtime_plan_patch(
             print("runtime repair: source-declared dependency candidate", flush=True)
             return candidate
     captured: list[RuntimePlanPatch] = []
+    captured_refusal: list[UnsupportedChatIngressRefusal] = []
     submission_schema = _RuntimeSubmission.model_json_schema()
-    if not allow_ingress_repair or allowed != {"chat_ingress_failed"}:
+    can_repair_ingress = allow_ingress_repair and allowed == {"chat_ingress_failed"}
+    if not can_repair_ingress:
         submission_schema["properties"].pop("mode")
     missing_loader = any(
         dependency.engine
@@ -2006,6 +2603,8 @@ async def request_runtime_plan_patch(
     )
     async def submit(arguments: dict[str, object]) -> dict[str, object]:
         try:
+            if captured_refusal:
+                raise ValueError("runtime_repair_refusal_already_submitted")
             submission = _RuntimeSubmission.model_validate(arguments)
             patch = RuntimePlanPatch(
                 mode=submission.mode,
@@ -2043,6 +2642,41 @@ async def request_runtime_plan_patch(
             }
         captured[:] = [patch]
         return {"content": [{"type": "text", "text": "runtime plan patch accepted"}]}
+
+    @tool(
+        "refuse_unsupported_chat_ingress",
+        "Refuse fast when source evidence proves the repository is an interactive console REPL "
+        "or otherwise exposes no supported noninteractive HTTP, callable, LangGraph, or CLI chat ingress.",
+        UnsupportedChatIngressRefusal.model_json_schema(),
+    )
+    async def refuse_ingress(arguments: dict[str, object]) -> dict[str, object]:
+        try:
+            if captured:
+                raise ValueError("runtime_repair_patch_already_submitted")
+            refusal = UnsupportedChatIngressRefusal.model_validate(arguments)
+            validated = validate_unsupported_chat_ingress_refusal(
+                source_root,
+                contract,
+                refusal,
+                allowed_diagnostic_codes=allowed,
+                allow_ingress_repair=allow_ingress_repair,
+            )
+        except Exception as exc:
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"refusal rejected: {type(exc).__name__}: {exc}",
+                    }
+                ],
+                "is_error": True,
+            }
+        captured_refusal[:] = [validated]
+        return {
+            "content": [
+                {"type": "text", "text": "unsupported chat ingress refusal accepted"}
+            ]
+        }
 
     diagnostics_json = [
         item.model_dump(mode="json", exclude={"redacted_message"})
@@ -2118,9 +2752,11 @@ The identical chat request and reset must pass after rebuilding before readiness
         system_prompt += """ Before certification only, you may instead select mode=chat_ingress
 when the generated connection declaration itself is wrong. This is separate from runtime_plan
 setup repair: do not combine the two. Correct only command, interface kind/protocol,
-port/path/health_path, request_template and response_path. Preserve the resolved working directory
+port/path/health_path, request_template, response_path, and command_input (mode/filename for
+kind=command: stdin_json, stdin_text, argv with exact {{new_message_content}} argv token, or
+temp_file with exact {{input_file}} argv token). Preserve the resolved working directory
 and package/component selection; equivalent workdir spelling is allowed. Cite regular source files containing
-the existing launcher, route handler and shared agent invocation. Do not generate a bridge or
+the existing launcher, route handler or CLI entrypoint, and shared agent invocation. Do not generate a bridge or
 replace the agent. Preserve execution/deployment/install selection, dependencies, config, auth,
 secret bindings, known model/profile selectors, tools, failure rules and completed-tool mappings.
 A previously absent API profile may be declared only from its source handler/config evidence;
@@ -2129,7 +2765,10 @@ Do not introduce argv or request overrides for provider, model options, system i
 or agent/config selection. Translate the same canonical conversation without fabricated prompts.
 Source evidence does not statically prove semantic equivalence: rebuilding and the identical
 private conversation with real completed-tool evidence must still pass. Use runtime_plan for
-setup corrections; its existing restrictions remain unchanged."""
+setup corrections; its existing restrictions remain unchanged. If source evidence proves the
+repository is an interactive console REPL (for example an input() loop) or otherwise has no
+supported noninteractive HTTP, callable, LangGraph, or CLI chat ingress, call
+refuse_unsupported_chat_ingress citing the source file(s) and stop."""
     if allowed == {"chat_tool_evidence_unverified"}:
         system_prompt += """ A private tool-workflow conversation captured no completed tool
 execution. This does not prove the target used tools: it may have refused or failed its task.
@@ -2246,7 +2885,8 @@ The private conversation must capture actual completed tool evidence after recom
 
         return inspect
 
-    submission_server = tool_server("runtime_repair", tools=[submit])
+    repair_tools = [submit, refuse_ingress] if can_repair_ingress else [submit]
+    submission_server = tool_server("runtime_repair", tools=repair_tools)
     stage = Stage(
         SessionSpec(
             system_prompt=system_prompt
@@ -2268,7 +2908,7 @@ The private conversation must capture actual completed tool evidence after recom
     )
     async with stage:
         await stage.say(briefing, on_event=_repair_progress)
-    if not captured:
+    if not captured and not captured_refusal:
         decision = Stage(
             SessionSpec(
                 system_prompt=system_prompt
@@ -2291,6 +2931,8 @@ The private conversation must capture actual completed tool evidence after recom
                 + "Submit a validated runtime plan patch now if the evidence justifies one. Otherwise stop without submitting.",
                 on_event=_repair_progress,
             )
+    if captured_refusal:
+        return captured_refusal[0]
     if not captured and (setup_investigation or allowed == {"chat_tool_evidence_unverified"}):
         return None
     if not captured:
@@ -2300,7 +2942,12 @@ The private conversation must capture actual completed tool evidence after recom
 
 __all__ = [
     "RuntimePlanPatch",
+    "RuntimeRepairMode",
+    "UNSUPPORTED_CHAT_INGRESS_CODE",
+    "UnsupportedChatIngressRefusal",
     "apply_runtime_plan_patch",
+    "detect_unsupported_chat_ingress",
     "request_runtime_plan_patch",
     "validate_runtime_plan_patch",
+    "validate_unsupported_chat_ingress_refusal",
 ]

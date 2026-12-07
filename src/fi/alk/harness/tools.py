@@ -329,6 +329,64 @@ def _build_writes_the_interface(
         return False
 
 
+def _callable_entrypoint_problem(
+    runtime: Runtime, source_root: Path, subfolder: str | None
+) -> str | None:
+    """Verify a declared callable chat interface has a source callback or LangGraph entrypoint."""
+    from .bundle_author_v2 import (
+        BundleAuthorError,
+        _discover_callback_entrypoint,
+        _langgraph_entrypoint,
+    )
+
+    root = source_root.resolve()
+    run_folder = (
+        (root / runtime.workdir).resolve() if subfolder and runtime.workdir else root
+    )
+    if not is_within(run_folder, root) or not run_folder.is_dir():
+        return None
+    try:
+        callback_entrypoint = _discover_callback_entrypoint(run_folder)
+    except BundleAuthorError as exc:
+        return (
+            f"callable-entrypoint-invalid: {exc}. Resolve the callback ambiguity, or declare "
+            "runtime.interface.kind='http' for a server or 'command' with command_input for a "
+            "noninteractive CLI."
+        )
+    if callback_entrypoint is not None:
+        return None
+
+    try:
+        langgraph_entrypoint = _langgraph_entrypoint(run_folder)
+    except BundleAuthorError as exc:
+        return (
+            f"callable-entrypoint-invalid: {exc}. Fix langgraph.json, or declare "
+            "runtime.interface.kind='http' for a server or 'command' with command_input for a "
+            "noninteractive CLI."
+        )
+
+    if langgraph_entrypoint is not None:
+        if not runtime.command:
+            return None
+        return (
+            "callable-entrypoint-missing: interface.kind='callable' with runtime.command "
+            "requires a module-level agent_callback. Leave runtime.command empty "
+            "(execution='auto') to serve langgraph.json as callable, or declare "
+            "runtime.interface.kind='http' for a server or 'command' with command_input "
+            "(stdin_json, stdin_text, argv with {{new_message_content}}, or temp_file with "
+            "{{input_file}}) for a noninteractive CLI."
+        )
+
+    return (
+        "callable-entrypoint-missing: interface.kind='callable' requires a module-level "
+        "agent_callback function or a valid single-graph langgraph.json (with empty "
+        "runtime.command), neither of which was found in the repository. Declare "
+        "runtime.interface.kind='http' for a web/API server or 'command' with command_input "
+        "(stdin_json, stdin_text, argv with {{new_message_content}}, or temp_file with "
+        "{{input_file}}) for a noninteractive CLI."
+    )
+
+
 def _contract_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """The payload as the contract is read from it, shared by the quick check and the full one so
     neither refuses what the other accepts. The harness records the folder; one the model wrote
@@ -536,6 +594,7 @@ def _checked_against_source(
             stage_ended(name, None)
     since = len(problems)
     runtime = contract.runtime
+    subfolder_failed = False
     if subfolder and source_root is not None:
         try:
             runtime = Runtime.model_validate(
@@ -561,13 +620,16 @@ def _checked_against_source(
             ):
                 contract = contract.model_copy(update={"tool_entrypoints": rooted})
         except SubfolderNotFound:
+            subfolder_failed = True
             problems.append(
                 f"subfolder_not_found: {subfolder} is not a folder with files in the source, "
                 "so no description of it can be saved."
             )
         except PathLookupsSpent as spent:
+            subfolder_failed = True
             problems.append(str(spent))
         except ValueError as invalid:
+            subfolder_failed = True
             problems.append(str(invalid))
     elif runtime is not None and runtime.source_subfolder:
         runtime = runtime.model_copy(update={"source_subfolder": ""})
@@ -594,6 +656,16 @@ def _checked_against_source(
                 "runtime: the command hands an interpreter its program as an argument "
                 "(-c, -e, -p, --eval, --print); name the source file it runs instead"
             )
+        if (
+            not subfolder_failed
+            and contract.modality == "chat"
+            and runtime.interface is not None
+            and runtime.interface.kind == "callable"
+        ):
+            if callable_problem := _callable_entrypoint_problem(
+                runtime, source_root, subfolder
+            ):
+                problems.append(callable_problem)
     stage_ended("runtime", None)
     if problems:
         return _problems(problems, arrived)
