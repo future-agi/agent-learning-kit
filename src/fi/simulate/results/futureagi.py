@@ -210,21 +210,7 @@ class FutureAGIResultSink:
             return
         call_id = self._stream_call_ids[index]
         try:
-            payload = _build_result_payload(case)
-            recording_url = _maybe_upload_recording(self._stream_client, call_id, case)
-            if recording_url:
-                payload["recording_url"] = recording_url
-            stereo_url = _maybe_upload_stereo_recording(
-                self._stream_client, call_id, case
-            )
-            if stereo_url:
-                payload["stereo_recording_url"] = stereo_url
-            _attach_channel_recordings(self._stream_client, call_id, case, payload)
-            _stamp_result_digest(payload)
-            resp = self._stream_client.patch(
-                f"/simulate/api/alk-simulate/call-executions/{call_id}/result/",
-                json=payload,
-            )
+            resp = _patch_case(self._stream_client, call_id, case)
             if resp.is_error:
                 self._stream_failures[index] = {
                     "index": index,
@@ -301,10 +287,7 @@ class FutureAGIResultSink:
 
         submitted = [self._stream_call_ids[i] for i in sorted(self._streamed_indices)]
         failed = [detail for _, detail in sorted(self._stream_failures.items())]
-        # Every allocated row failing to submit is a failed submission — not a
-        # green job with zero results landed (the batch path signalled this by
-        # letting the exception propagate to ``submit``). Partial failures stay
-        # "submitted": the cases that did land are real.
+        # Partial failures stay "submitted"; if no result landed the submission failed.
         all_failed = (
             bool(report.test_cases)
             and bool(self._stream_call_ids)
@@ -385,14 +368,18 @@ class FutureAGIResultSink:
                 test_execution_id=self._test_execution_id,
             )
             submission.update(outcome)
-            submission["status"] = "submitted"
-            logger.info(
-                "submission ok",
-                extra={
-                    "run_test_id": self._run_test_id,
-                    "test_execution_id": self._test_execution_id,
-                },
-            )
+            if outcome["failed_call_executions"] and not outcome["submitted_call_executions"]:
+                submission["status"] = "failed"
+                submission["reason"] = "batch_all_cases_failed"
+            else:
+                submission["status"] = "submitted"
+                logger.info(
+                    "submission ok",
+                    extra={
+                        "run_test_id": self._run_test_id,
+                        "test_execution_id": self._test_execution_id,
+                    },
+                )
         except Exception as exc:
             submission["status"] = "failed"
             submission["reason"] = f"submission_error: {exc.__class__.__name__}: {exc}"
@@ -541,19 +528,13 @@ def _submit_via_http(
         submitted_ids: list[str] = []
         failed: list[dict[str, Any]] = []
         for call_id, case in zip(call_execution_ids, report.test_cases):
-            payload = _build_result_payload(case)
-            recording_url = _maybe_upload_recording(client, call_id, case)
-            if recording_url:
-                payload["recording_url"] = recording_url
-            stereo_url = _maybe_upload_stereo_recording(client, call_id, case)
-            if stereo_url:
-                payload["stereo_recording_url"] = stereo_url
-            _attach_channel_recordings(client, call_id, case, payload)
-            _stamp_result_digest(payload)
-            resp = client.patch(
-                f"/simulate/api/alk-simulate/call-executions/{call_id}/result/",
-                json=payload,
-            )
+            try:
+                resp = _patch_case(client, call_id, case)
+            except Exception as exc:
+                detail = {"call_execution_id": call_id, "error": type(exc).__name__}
+                failed.append(detail)
+                logger.warning("case submission failed", extra=detail)
+                continue
             if resp.is_error:
                 failed.append(
                     {
@@ -571,6 +552,21 @@ def _submit_via_http(
         "submitted_call_executions": submitted_ids,
         "failed_call_executions": failed,
     }
+
+
+def _patch_case(client: httpx.Client, call_id: str, case: Any) -> httpx.Response:
+    payload = _build_result_payload(case)
+    recording_url = _maybe_upload_recording(client, call_id, case)
+    if recording_url:
+        payload["recording_url"] = recording_url
+    stereo_url = _maybe_upload_stereo_recording(client, call_id, case)
+    if stereo_url:
+        payload["stereo_recording_url"] = stereo_url
+    _attach_channel_recordings(client, call_id, case, payload)
+    _stamp_result_digest(payload)
+    return client.patch(
+        f"/simulate/api/alk-simulate/call-executions/{call_id}/result/", json=payload
+    )
 
 
 def _unwrap(body: Any) -> dict[str, Any]:
@@ -915,27 +911,9 @@ def _maybe_upload_recording(
     if audio_path is None:
         return None
 
-    filename = audio_path.name
-    content_type = _CONTENT_TYPE_BY_EXT.get(
-        audio_path.suffix.lower(), "application/octet-stream"
+    return _upload_audio_file(
+        client, call_execution_id, audio_path, kind=_recording_kind(case.result, audio_path)
     )
-    with audio_path.open("rb") as fh:
-        files = {"file": (filename, fh, content_type)}
-        data = {
-            "filename": filename,
-            "sha256": _sha256_file(audio_path),
-            "kind": _recording_kind(case.result, audio_path),
-        }
-        resp = client.post(
-            f"/simulate/api/alk-simulate/call-executions/{call_execution_id}/recording/",
-            files=files,
-            data=data,
-            timeout=_RECORDING_UPLOAD_TIMEOUT_SECONDS,
-        )
-    if resp.is_error:
-        return None
-    body = _unwrap(resp.json())
-    return body.get("recording_url")
 
 
 def _maybe_upload_stereo_recording(
@@ -955,27 +933,7 @@ def _maybe_upload_stereo_recording(
     if not (path.exists() and path.is_file() and path.stat().st_size > 0):
         return None
 
-    filename = path.name
-    content_type = _CONTENT_TYPE_BY_EXT.get(
-        path.suffix.lower(), "application/octet-stream"
-    )
-    with path.open("rb") as fh:
-        files = {"file": (filename, fh, content_type)}
-        data = {
-            "filename": filename,
-            "sha256": _sha256_file(path),
-            "kind": "stereo",
-        }
-        resp = client.post(
-            f"/simulate/api/alk-simulate/call-executions/{call_execution_id}/recording/",
-            files=files,
-            data=data,
-            timeout=_RECORDING_UPLOAD_TIMEOUT_SECONDS,
-        )
-    if resp.is_error:
-        return None
-    body = _unwrap(resp.json())
-    return body.get("recording_url")
+    return _upload_audio_file(client, call_execution_id, path, kind="stereo")
 
 
 def _upload_audio_file(
@@ -986,18 +944,24 @@ def _upload_audio_file(
     content_type = _CONTENT_TYPE_BY_EXT.get(
         path.suffix.lower(), "application/octet-stream"
     )
-    with path.open("rb") as fh:
-        files = {"file": (filename, fh, content_type)}
-        data = {"filename": filename, "sha256": _sha256_file(path), "kind": kind}
-        resp = client.post(
-            f"/simulate/api/alk-simulate/call-executions/{call_execution_id}/recording/",
-            files=files,
-            data=data,
-            timeout=_RECORDING_UPLOAD_TIMEOUT_SECONDS,
+    try:
+        with path.open("rb") as fh:
+            files = {"file": (filename, fh, content_type)}
+            data = {"filename": filename, "sha256": _sha256_file(path), "kind": kind}
+            resp = client.post(
+                f"/simulate/api/alk-simulate/call-executions/{call_execution_id}/recording/",
+                files=files,
+                data=data,
+                timeout=_RECORDING_UPLOAD_TIMEOUT_SECONDS,
+            )
+        resp.raise_for_status()
+        return _unwrap(resp.json()).get("recording_url")
+    except Exception as exc:
+        logger.warning(
+            "recording upload failed",
+            extra={"call_execution_id": call_execution_id, "kind": kind, "error": type(exc).__name__},
         )
-    if resp.is_error:
         return None
-    return _unwrap(resp.json()).get("recording_url")
 
 
 def _sha256_file(path: Path) -> str:

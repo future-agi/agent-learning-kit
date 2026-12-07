@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -51,7 +52,6 @@ def _provenance_from_job(source_root: Path) -> dict[str, str]:
 
 def source_provenance(source_root: str) -> dict[str, str]:
     """Which commit of which repository this world's tools came from; remote userinfo stripped."""
-    import re
     import subprocess
 
     root = Path(source_root or "")
@@ -369,6 +369,12 @@ def require_source_implementation(path: str | Path) -> None:
         )
 
 
+def _overlay_identifier(name: str) -> str:
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", name):
+        raise ValueError("invalid scenario overlay identifier")
+    return f'"{name}"'
+
+
 def apply_overlay(world: GeneratedWorld, overlay: Mapping[str, Any] | None) -> int:
     """Layer one scenario's own rows onto a restored world.
 
@@ -377,13 +383,14 @@ def apply_overlay(world: GeneratedWorld, overlay: Mapping[str, Any] | None) -> i
     """
     written = 0
     for table, rows in (overlay or {}).items():
+        quoted_table = _overlay_identifier(table)
         for row in rows or []:
             if not isinstance(row, Mapping) or not row:
                 continue
-            columns = ", ".join(row)
+            columns = ", ".join(_overlay_identifier(column) for column in row)
             marks = ", ".join("?" for _ in row)
             world.connection.execute(
-                f"INSERT INTO {table} ({columns}) VALUES ({marks})", list(row.values())
+                f"INSERT INTO {quoted_table} ({columns}) VALUES ({marks})", list(row.values())
             )
             written += 1
     world.connection.commit()
