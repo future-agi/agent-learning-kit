@@ -91,6 +91,12 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
             messages, separators=(",", ":"), ensure_ascii=False
         ),
     }
+    bin_dir = os.path.dirname(sys.executable)
+    if bin_dir:
+        existing_path = environment.get("PATH", "")
+        environment["PATH"] = (
+            f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
+        )
     timeout = _subprocess_timeout_seconds()
     completed = subprocess.run(  # noqa: S603 - argv is sealed in the bundle manifest
         COMMAND,

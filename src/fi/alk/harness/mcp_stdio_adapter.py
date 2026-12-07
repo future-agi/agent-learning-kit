@@ -165,9 +165,31 @@ class MCPStdioClient:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._messages: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self._stderr_lines: list[str] = []
         self._next_id = 0
         self._initialized = False
         self._tools: list[dict[str, Any]] = []
+
+    def _stderr_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        for raw in iter(stream.readline, b""):
+            text = raw.decode("utf-8", errors="replace")
+            try:
+                sys.stderr.write(text)
+                sys.stderr.flush()
+            except OSError:
+                pass
+            self._stderr_lines.append(text)
+            if len(self._stderr_lines) > 80:
+                del self._stderr_lines[:-80]
+
+    def _stderr_tail(self, limit: int = 1600) -> str:
+        joined = "".join(self._stderr_lines).strip()
+        if not joined:
+            return ""
+        return joined[-limit:]
 
     def _reader_loop(self, proc: subprocess.Popen[bytes]) -> None:
         stream = proc.stdout
@@ -214,16 +236,28 @@ class MCPStdioClient:
             return
         self._close_unlocked()
         self._messages = queue.Queue()
+        self._stderr_lines = []
         self._next_id = 0
         self._initialized = False
         self._tools = []
+        child_env = dict(os.environ)
+        bin_dir = os.path.dirname(sys.executable)
+        if bin_dir:
+            existing_path = child_env.get("PATH", "")
+            child_env["PATH"] = (
+                f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
+            )
         self._proc = subprocess.Popen(  # noqa: S603 - argv is sealed in the bundle manifest
             self._command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=sys.stderr,
-            env=dict(os.environ),
+            stderr=subprocess.PIPE,
+            env=child_env,
         )
+        stderr_reader = threading.Thread(
+            target=self._stderr_loop, args=(self._proc,), daemon=True
+        )
+        stderr_reader.start()
         reader = threading.Thread(
             target=self._reader_loop, args=(self._proc,), daemon=True
         )
@@ -294,9 +328,12 @@ class MCPStdioClient:
                 raise TimeoutError(f"mcp stdio request {method!r} timed out") from exc
             if message is None:
                 rc = self._proc.poll() if self._proc is not None else None
+                time.sleep(0.05)
+                stderr_tail = self._stderr_tail()
                 self._close_unlocked()
+                detail = f": stderr: {stderr_tail}" if stderr_tail else ""
                 raise RuntimeError(
-                    f"mcp stdio server exited unexpectedly (returncode={rc})"
+                    f"mcp stdio server exited unexpectedly (returncode={rc}){detail}"
                 )
             if message.get("id") != req_id:
                 continue
