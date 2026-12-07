@@ -303,8 +303,9 @@ def test_trl_an_isolation_outage_stops_the_run_instead_of_dropping_every_sample(
         410,
         {"error": "sandbox_isolation_unavailable", "message": "rebuild the E2B template"},
     )
+    assert env.refund(order_id="ORD-1") == "error: the episode ended"
     with pytest.raises(TrainerError) as stopped:
-        env.refund(order_id="ORD-1")
+        env.get_reward()
     assert stopped.value.code == "sandbox_isolation_unavailable"
 
 
