@@ -82,7 +82,9 @@ def test_undeclared_budget_refusal(tmp_path):
 
 def test_headline_never_best_found(tmp_path):
     m = _manifest(tmp_path)
-    r = run_practice_loop(m)
+    r = run_practice_loop(m, cell_scorer=lambda cell: {
+        "scalar": 1.0, "verdict": "pass", "evidence_class": "local_gate",
+    })
     assert "retention_and_transfer_at_equal_budget" in r
     assert "best_found" not in json.dumps(r)
 

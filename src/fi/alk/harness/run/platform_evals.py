@@ -16,6 +16,7 @@ to send a question a database can answer to a language model.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -38,10 +39,25 @@ MODEL = "turing_large"
 # Names the platform accepts, and which are stable for the same sub-goal on the same agent, so
 # that running a suite twice reuses one eval rather than making a second.
 _ALLOWED = re.compile(r"[^a-z0-9_-]+")
+_MAX_NAME_LENGTH = 64
 
 
 def configured() -> bool:
     return all(os.environ.get(name) for name in KEYS)
+
+
+def _platform_name(raw: str) -> str:
+    slug = _ALLOWED.sub("-", raw.lower()).strip("-")
+    stem = slug.strip("-_")
+    if "-_" in stem or "_-" in stem:
+        stem = re.sub(r"[-_]+", "-", stem)
+    if stem == slug and 0 < len(stem) <= _MAX_NAME_LENGTH:
+        return stem
+
+    # Keep repaired or shortened names distinct even when their prefixes match.
+    suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+    prefix = stem[: _MAX_NAME_LENGTH - len(suffix) - 1].rstrip("-_") or "eval"
+    return f"{prefix}-{suffix}"
 
 
 def eval_name(agent: str, sub_goal: str) -> str:
@@ -51,12 +67,12 @@ def eval_name(agent: str, sub_goal: str) -> str:
     and mean different questions by it. Uniqueness on the platform is per organisation, so a
     bare `refused_clearly` would collide across every agent anybody tests.
     """
-    return _ALLOWED.sub("-", f"{agent}-{sub_goal}".lower()).strip("-")[:64]
+    return _platform_name(f"{agent}-{sub_goal}")
 
 
 def suite_eval_name(agent: str, eval_name: str) -> str:
     """A stable, non-colliding platform name for a suite-wide evaluation."""
-    return _ALLOWED.sub("-", f"{agent}-suite-{eval_name}".lower()).strip("-")[:64]
+    return _platform_name(f"{agent}-suite-{eval_name}")
 
 
 def judge_builtin(name: str, inputs: dict[str, str]) -> dict[str, Any]:
@@ -134,12 +150,10 @@ def ensure(name: str, claim: str, agent: str, rules: list[str] | None = None) ->
         (one for one in getattr(found, "items", []) or [] if one.name == name), None
     )
     if existing is not None:
-        # Same eval, kept at the same name and id, rather than a second one beside it. Its
-        # instructions are the harness's, so when those change the eval on the platform is
-        # behind: an old one silently judging new runs is the failure mode worth avoiding, and
-        # a new name every time would litter the account with near-duplicates.
-        if (getattr(existing, "instructions", "") or "") != wanted:
-            manager.update_template(existing.id, instructions=wanted, model=MODEL)
+        # Refresh the harness instructions while preserving the owner's model and settings.
+        detail = manager.get_template(existing.id)
+        if detail.instructions != wanted:
+            manager.update_template(existing.id, instructions=wanted)
         return True
     try:
         manager.create_template(
