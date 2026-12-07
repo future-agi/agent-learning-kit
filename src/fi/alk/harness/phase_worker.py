@@ -17,6 +17,8 @@ def tuples(value: Any) -> Any:
 
 
 async def main() -> None:
+    from .checks import check_namespace
+    from .isolated_process import CHANNEL_FD_ENV
     from .world.errors import (
         WorldError,
         WorldQueryRejected,
@@ -26,12 +28,11 @@ async def main() -> None:
         WorldUnavailable,
         WorldUsageError,
     )
-    from .checks import check_namespace
-    from .isolated_process import CHANNEL_FD_ENV
     from .world.handle import HostedWorld
     from .world.runtime import Call
     from .world.stores.postgres import AttachedPostgresStore
     from .world.workspace_channel import WorkspaceClient
+    from .world_door import EvidenceUnavailable
 
     payload = json.load(sys.stdin)
     state = payload["world"]
@@ -95,6 +96,7 @@ async def main() -> None:
                 (
                     kind.__name__
                     for kind in (
+                        EvidenceUnavailable,
                         WorldUnavailable,
                         WorldStateTooLarge,
                         WorldReadOnly,

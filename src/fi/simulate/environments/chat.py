@@ -11,6 +11,7 @@ from fi.simulate.environment import (
     EnvironmentAdapter,
     EnvironmentSnapshot,
     ToolExecutionResult,
+    WorldContractEnvironment,
     coerce_environment_adapters,
 )
 from fi.simulate.simulation.fidelity import attach_fidelity
@@ -289,14 +290,16 @@ class ChatEnvironment:
                         payload=response.memory_updates,
                     )
                 )
-            if response.state:
-                memory.setdefault("state", {}).update(response.state)
-                _deep_merge(environment_state, response.state)
+            # Only environment adapters publish the world-contract snapshot used by goal checks.
+            agent_state = {k: v for k, v in (response.state or {}).items() if k != "world_contract"}
+            if agent_state:
+                memory.setdefault("state", {}).update(agent_state)
+                _deep_merge(environment_state, agent_state)
                 events.append(
                     SimulationEvent(
                         type="state_update",
                         name="agent_state_update",
-                        payload=response.state,
+                        payload=agent_state,
                     )
                 )
 
@@ -323,7 +326,7 @@ class ChatEnvironment:
                     scenario_goal,
                     verification_spec,
                     environment_state=environment_state,
-                    world_status=environment_state.get("world_contract") or {},
+                    world_status=_goal_world_status(environment_adapters, environment_state),
                     messages=messages,
                 )
                 for name in verdict["states_reached"]:
@@ -362,13 +365,15 @@ class ChatEnvironment:
                 scenario_goal,
                 verification_spec,
                 environment_state=environment_state,
-                world_status=environment_state.get("world_contract") or {},
+                world_status=_goal_world_status(environment_adapters, environment_state),
                 messages=messages,
             )
             for name in settle["states_reached"]:
                 if name not in goal_states_reached:
                     goal_states_reached.append(name)
             goal_checks.extend(settle["checks"])
+            if settle["stop"] and stop_reason != "goal_failure":
+                stop_reason = settle["stop"]
 
         transcript = self._format_transcript(messages)
         metadata: Dict[str, Any] = {
@@ -545,6 +550,16 @@ def _coerce_event(value: SimulationEvent | Dict[str, Any]) -> SimulationEvent:
     if isinstance(value, SimulationEvent):
         return value
     return SimulationEvent(**value)
+
+
+def _goal_world_status(
+    adapters: List[EnvironmentAdapter], environment_state: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    for adapter in reversed(adapters):
+        if isinstance(adapter, WorldContractEnvironment):
+            return {"invariant_results": adapter.invariant_results, "success_results": adapter.success_results}
+    # Composite adapters publish their world's status in the reserved snapshot.
+    return environment_state.get("world_contract") or {}
 
 
 def _apply_environment_snapshot(

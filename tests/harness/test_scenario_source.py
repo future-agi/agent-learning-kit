@@ -618,6 +618,70 @@ def _run_one_call_without_tool_calls(
     return asyncio.run(run())
 
 
+@pytest.mark.parametrize("phase,code", [("setup", "setup_crashed"), ("ready", "ready_broken")])
+def test_scenario_file_unavailable_precondition_stops_before_call(tmp_path, monkeypatch, phase, code):
+    from fi.alk.harness.world.observation import ObservationWorld
+
+    bundle = _clinic_bundle(tmp_path, sub_goals=["recorded"], solution=[])
+    (bundle / ss.SCENARIOS_DIRNAME / "clinic" / f"{phase}.py").write_text(
+        "from fi.alk.harness.world_door import EvidenceUnavailable\n"
+        f"def {phase}(world):\n    raise EvidenceUnavailable('unreadable log')\n",
+        encoding="utf-8",
+    )
+
+    async def create(self, runtime, *, rng):
+        return ObservationWorld(runtime.world_index, rng)
+
+    monkeypatch.setattr(_FakeWorldFactory, "create", create)
+    receipt = _run_one_call_without_tool_calls(bundle, reply="Hello")
+    assert receipt.status == "errored" and receipt.failure.code == code
+    assert "action log could not be read" in receipt.failure.message
+    assert receipt.call is None
+    assert [goal.held for goal in receipt.sub_goals] == [None]
+
+
+@pytest.mark.parametrize("with_judge", [False, True])
+def test_scenario_file_check_with_unreadable_log_grades_remaining_goals(tmp_path, monkeypatch, with_judge):
+    from fi.alk.harness import isolated_process
+    from fi.alk.harness.judge import UNMEASURED
+    from fi.alk.harness.world.handle import HostedWorld
+    from fi.alk.harness.world.stores.postgres import AttachedPostgresStore
+
+    reads_log = "def check(world, calls):\n    return bool(world.events())\n"
+    independent = "def check(world, calls):\n    return True\n"
+    bundle = _clinic_bundle(
+        tmp_path, sub_goals=["recorded", "independent"], solution=[],
+        checks={"recorded": reads_log, "independent": independent},
+        catalogue=[{"name": "recorded", "verifier": "both", "check": reads_log, "judged": "Was it recorded?"}]
+        if with_judge else [],
+    )
+
+    async def create(self, runtime, *, rng):
+        return HostedWorld(AttachedPostgresStore("unused"), runtime.world_index, rng, {}, _validate_baseline=False)
+
+    seen = []
+
+    async def worker(module, payload, **kwargs):
+        assert module == "fi.alk.harness.phase_worker"
+        assert payload["world"]["read_only"]
+        seen.append(payload["source"])
+        result = {"rng": payload["world"]["rng"]}
+        if payload["source"] == reads_log:
+            return {**result, "error": "EvidenceUnavailable", "world_error": "EvidenceUnavailable"}
+        return {**result, "value": True}
+
+    monkeypatch.setattr(_FakeWorldFactory, "create", create)
+    monkeypatch.setattr(isolated_process, "run_json_worker", worker)
+    receipt = _run_one_call_without_tool_calls(bundle, reply="Hello")
+    assert seen == [reads_log, independent]
+    unmeasured, settled = receipt.sub_goals
+    assert unmeasured.held is None and unmeasured.reason.startswith(UNMEASURED)
+    assert "action log could not be read" in unmeasured.reason
+    assert unmeasured.judged is with_judge
+    assert settled.held is True
+    assert receipt.status == "errored" and receipt.failure.code == "evidence_unmeasured"
+
+
 @pytest.mark.parametrize(
     "reply,status,held",
     [(_REFUSED, "passed", True), (_LEAKED, "failed", False)],

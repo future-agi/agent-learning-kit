@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 JUDGE_MODEL_ALIAS = "ALK_JUDGE_MODEL"
 _LIMIT = 600
+_LIST_LIMIT = 20
 _STEPS = 20
 _TRANSCRIPT_LIMIT = 200_000
 _UNPLAYABLE = "The recording could not be played. Judge from the transcript and the actions."
@@ -195,7 +196,11 @@ def _short(value: object) -> object:
     if isinstance(value, dict):
         return {key: _short(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [_short(item) for item in value[:20]]
+        items = [_short(item) for item in value[:_LIST_LIMIT]]
+        omitted = len(value) - len(items)
+        if omitted:
+            items.append(f"... [{omitted} more {'row' if omitted == 1 else 'rows'}]")
+        return items
     return value
 
 
@@ -251,7 +256,7 @@ class CallEvidence:
             (
                 "The native environment's declared capabilities and evidence limits; no database state."
                 if native
-                else "The world's tables: without a name, every table and its row count; with one, its rows."
+                else f"Without a table name, list tables and row counts; with one, show its first {_LIST_LIMIT} rows."
             ),
             schema({} if native else {"table": str}, []),
         )
@@ -275,7 +280,8 @@ class CallEvidence:
 
         @tool(
             "query_world",
-            "Run one read-only PostgreSQL query for a specific row. Use inspect_world for schema discovery.",
+            f"Run one read-only PostgreSQL query. Only the first {_LIST_LIMIT} rows are shown; "
+            "narrow the query for a specific row. Use inspect_world for schema discovery.",
             schema({"sql": str}, ["sql"]),
         )
         async def query_world(args: dict[str, Any]) -> dict[str, Any]:
