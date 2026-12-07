@@ -343,14 +343,16 @@ class WorldTools:
         provider_call_id: str | None = None,
         tool_call_id: str | None = None,
         remember: bool = False,
+        result_limit: int | None = None,
     ) -> BoundResult:
         """Run one agent call and record its trace rows; never raises for the world's sake.
 
         The call's writes and its trace rows commit in one transaction, so a write the world keeps
         always has its record. A call whose writes are undone still leaves its rows: its effect
-        runs in a savepoint rolled back on its own. With ``remember`` (a provider's operation id
-        in ``tool_call_id``) the outcome is stored in that transaction too, and a repeat delivery
-        of the operation gets the stored outcome without running or tracing it again."""
+        runs in a savepoint rolled back on its own. With ``result_limit``, a rendered success
+        too long for the provider rolls back as an environment fault. With ``remember`` (a
+        provider's operation id in ``tool_call_id``) the outcome is stored in that transaction
+        too, and a repeat delivery gets the stored outcome without running or tracing it again."""
         try:
             with (
                 psycopg.connect(
@@ -384,6 +386,19 @@ class WorldTools:
                         ),
                         environment_tools=self._tools_for(agent_tool),
                     )
+                    if (
+                        result_limit is not None
+                        and outcome.status == "ok"
+                        and len(outcome.content) > result_limit
+                    ):
+                        error = f"the result exceeded the {result_limit:,} character limit"
+                        for operation in outcome.operations:
+                            operation.result = None
+                            operation.status, operation.error = "fault", error
+                        outcome = BoundResult(
+                            "fault", error, error=error, operations=outcome.operations
+                        )
+                        raise psycopg.Rollback(effect)
                     if outcome.status != "ok" and not any(
                         operation.keep_writes for operation in outcome.operations
                     ):

@@ -42,6 +42,28 @@ def test_a_large_result_is_never_read_whole() -> None:
     assert len(result["rows"]) == sql.ROW_CAP
 
 
+def test_fetches_share_one_query_deadline(monkeypatch) -> None:
+    # Model two seconds per row without making PostgreSQL wait. Each row reports the
+    # timeout in force on the backend that fetched it.
+    now = 0.0
+    budgets = []
+    fetchone = psycopg.ServerCursor.fetchone
+
+    def timed_fetch(cursor):
+        nonlocal now
+        row = fetchone(cursor)
+        if row is not None:
+            budgets.append(row[0])
+            now += 2.0
+        return row
+
+    monkeypatch.setattr(sql, "monotonic", lambda: now)
+    monkeypatch.setattr(psycopg.ServerCursor, "fetchone", timed_fetch)
+    with pytest.raises(psycopg.errors.QueryCanceled):
+        sql.query("SELECT current_setting('statement_timeout') FROM generate_series(1, 5)")
+    assert budgets == ["5s", "3s", "1s"]
+
+
 def test_bytes_are_capped_too() -> None:
     result = sql.query("SELECT repeat('x', 100000) AS wide FROM generate_series(1, 50)")
 

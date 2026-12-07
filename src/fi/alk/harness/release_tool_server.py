@@ -47,7 +47,6 @@ from fi.alk.harness.world_tools import WorldTools, attach_servers, load_handlers
 
 RESULT_LIMIT = 15_000
 BINDING_FILE = "binding.json"
-_TOO_LONG = "the result exceeded the 15,000 character limit"
 
 
 def _parsed(raw: Any) -> Any:
@@ -133,6 +132,8 @@ def make_handler(
         arguments: Any,
         call_id: str | None = None,
         tool_id: str | None = None,
+        *,
+        result_limit: int | None = None,
     ) -> Any:
         # Only a bound request is remembered: its tables exist and its ids are the provider's.
         return world.call(
@@ -141,6 +142,7 @@ def make_handler(
             provider_call_id=call_id,
             tool_call_id=tool_id,
             remember=request_binding_on,
+            result_limit=result_limit,
         )
 
     def check_binding(headers: Any, body: Any, requests: list[tuple[str, Any]]) -> None:
@@ -235,7 +237,9 @@ def make_handler(
             elif path.startswith("/tools/"):
                 self._canonical(path.removeprefix("/tools/"), body)
             elif is_tool_path:
-                self._answer_retell(call(path.rsplit("/", 1)[-1], body))
+                self._answer_retell(
+                    call(path.rsplit("/", 1)[-1], body, result_limit=RESULT_LIMIT)
+                )
             else:
                 self._reply(404, {"error": "not found"})
 
@@ -305,14 +309,13 @@ def make_handler(
                     arguments,
                     request_binding.provider_call_id(body),
                     retell_operation_id(body, name, arguments),
+                    result_limit=RESULT_LIMIT,
                 )
             )
 
         def _answer_retell(self, outcome: Any) -> None:
             if outcome.status != "ok":
                 self._reply(200, {"error": outcome.error or outcome.status})
-            elif len(outcome.content) > RESULT_LIMIT:
-                self._reply(200, {"error": _TOO_LONG})
             else:
                 is_json = True
                 try:

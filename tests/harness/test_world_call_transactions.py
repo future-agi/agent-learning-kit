@@ -380,7 +380,12 @@ SECRET, TOKEN = "clone-secret", "bound-token"
 
 
 @pytest.fixture()
-def tool_server(pg_world):
+def request_binding_on() -> bool:
+    return True
+
+
+@pytest.fixture()
+def tool_server(pg_world, request_binding_on):
     from http.server import ThreadingHTTPServer
 
     from fi.alk.harness import request_binding
@@ -388,7 +393,10 @@ def tool_server(pg_world):
 
     tools, url = pg_world
     request_binding.register_active_call(url, token=TOKEN, secret=SECRET, scenario_key="s1")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(tools, "/provider/tools", "/provider/events", request_binding_on=True))
+    handler = make_handler(
+        tools, "/provider/tools", "/provider/events", request_binding_on=request_binding_on
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_address[1]}/provider/tools", url
@@ -429,6 +437,33 @@ def test_a_retried_retell_delivery_of_a_write_runs_once(tool_server) -> None:
     said += [{"role": "tool_call_result", "tool_call_id": "tc-1", "content": json.dumps(answer)}, _invocation("tc-2", "book", first)]
     assert _post(address, _retell("book", first, said)) == {"appointment_id": "AS1", "idempotent": True}
     assert _trace_names(url) == ["book", "book"]
+
+
+@pytest.mark.parametrize("request_binding_on", [False, True])
+def test_oversized_retell_result_rolls_back_as_a_fault(
+    pg_world, tool_server, request_binding_on
+) -> None:
+    world, url = pg_world
+    address, _ = tool_server
+    source = (
+        "def handle(args, db):\n"
+        "    db.execute('INSERT INTO events VALUES (?, ?)', ['E1', 'S1'])\n"
+        "    return 'x' * 20000\n"
+    )
+    world.handlers["book"] = (source, compile(source, "<handler:book>", "exec"))
+    body = _retell("book", {}, [_invocation("tc-1", "book", {})])
+    error = "the result exceeded the 15,000 character limit"
+
+    assert _post(address, body) == {"error": error}
+    if request_binding_on:
+        assert _post(address, body) == {"error": error}
+        assert _execute(url, "SELECT response FROM _alk_tool_responses") == [
+            ({"status": "fault", "result": None, "content": error, "error": error},)
+        ]
+    assert _pg_rows(url) == {"appointments": [], "events": []}
+    assert _execute(url, "SELECT ok, status, result, error FROM _alk_tool_trace") == [
+        (False, "fault", "null", error)
+    ]
 
 
 def test_a_retell_delivery_without_its_invocation_is_not_remembered(tool_server) -> None:

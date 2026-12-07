@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+from time import monotonic
 from typing import Any
 
 import psycopg
@@ -45,9 +46,22 @@ def query(sql: str) -> dict[str, Any]:
         # One cursor holds one statement: a second one after a `;` is refused instead of run. Rows
         # past the caps are never sent.
         with connection.cursor(name="query") as cursor:
+            deadline = monotonic() + STATEMENT_TIMEOUT_MS / 1000
             cursor.execute(sql)
             columns = _distinct([column.name for column in cursor.description or []])
-            while (row := cursor.fetchone()) is not None:
+            while True:
+                # Each FETCH gets only the time left for this query, including the first FETCH
+                # after the cursor is declared. A zero statement_timeout would mean unlimited.
+                remaining_ms = int((deadline - monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    raise psycopg.errors.QueryCanceled("query deadline exceeded")
+                connection.execute(
+                    "SELECT pg_catalog.set_config('statement_timeout', %s, true)",
+                    (str(remaining_ms),),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    break
                 record = dict(zip(columns, row, strict=True))
                 size += len(json.dumps(record, default=str))
                 if len(rows) == ROW_CAP or size > BYTE_CAP:
