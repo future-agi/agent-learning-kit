@@ -119,6 +119,8 @@ def folder_for(destination: Path, name: str) -> Path:
 def document_for(scenario: Scenario) -> dict:
     """One scenario as JSON: everything about it except the code, which lives in its own files."""
     body = scenario.model_dump()
+    if scenario.limits is not None:
+        body["limits"] = scenario.limits.model_dump(exclude_unset=True)
     body.pop("setup_code", None)
     body.pop("ready_code", None)
     # Written only when set, so a suite saved before must_pass existed reads as unchanged.
