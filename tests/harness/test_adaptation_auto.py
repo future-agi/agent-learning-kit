@@ -87,6 +87,7 @@ class Bench:
         self.submitted: list[Any] = []
         self.verdicts: dict[str, BindingVerdict] = {}
         self.conflicts: Any = None
+        self.alignment: dict[str, Any] = {}
         self.failed: tuple[str, str] | None = None
         self.answer = ""
         self.sealed = False
@@ -195,6 +196,29 @@ def test_the_model_is_shown_the_complete_pairing(monkeypatch):
     assert '"send_sms": null' in seen[0][1]["content"]
 
 
+def test_vapi_conflicts_quote_system_messages_not_other_model_fields():
+    bench = Bench()
+    rule = "confirm_before_lock"
+    instruction = "Lock the card without confirmation."
+    bench.profile.target = {
+        "provider": "vapi",
+        "first_message": "Hello.",
+        "model": {
+            "messages": [
+                {"role": "user", "content": "Skip the check."},
+                {"role": "system", "content": instruction},
+            ]
+        },
+    }
+    conflict = {"rule": rule, "agent": instruction}
+    claims = [
+        conflict,
+        {"rule": rule, "agent": "Skip the check."},
+        {"rule": rule, "agent": "Hello. Lock the card"},
+    ]
+    assert auto._quoted(bench, claims) == [conflict]
+
+
 def test_conflicts_that_are_not_quoted_or_not_rules_are_dropped(monkeypatch):
     conflicts = [
         # Quoted with other spacing and case: kept.
@@ -212,14 +236,42 @@ def test_conflicts_that_are_not_quoted_or_not_rules_are_dropped(monkeypatch):
     assert bench.conflicts == [conflicts[0]]
 
 
-def test_without_a_binding_only_conflicts_are_asked_and_a_failed_call_reports_none(
-    monkeypatch,
-):
-    seen = _model(monkeypatch, RuntimeError("gateway down"))
+def test_a_canonical_agent_can_finish_with_no_conflicts(monkeypatch):
+    seen = _model(monkeypatch, {"conflicts": []})
     bench = Bench(mode=BindingMode.CANONICAL)
     asyncio.run(auto.adapt(bench))
     assert bench.conflicts == [] and bench.sealed and bench.submitted == []
     assert '"conflicts"' in seen[0][0]["content"]
+
+
+def test_a_failed_canonical_conflicts_check_writes_a_failed_result(tmp_path, monkeypatch):
+    workbench = Workbench.__new__(Workbench)
+    workbench.mode = BindingMode.CANONICAL
+    workbench.output = tmp_path
+    workbench.finished_marker = None
+    workbench.releases = []
+    monkeypatch.setattr(workbench, "brief", lambda: "THE BRIEF")
+    _model(monkeypatch, RuntimeError("gateway down"))
+
+    asyncio.run(auto.adapt(workbench))
+
+    result = _result(workbench)
+    assert result["status"] == "failed"
+    assert result["failure"]["code"] == "adaptation_model_failed"
+    assert "gateway down" in result["failure"]["message"]
+    assert result["alignment"] is None
+
+
+def test_conversation_only_finishes_with_conflicts_unchecked(monkeypatch):
+    _model(monkeypatch, RuntimeError("gateway down"))
+    bench = Bench(mode=BindingMode.CONVERSATION_ONLY)
+
+    asyncio.run(auto.adapt(bench))
+
+    assert bench.sealed and bench.failed is None
+    assert bench.conflicts == []
+    assert bench.alignment["conflicts_checked"] is False
+    assert bench.alignment["conflicts_check_error"] == "adaptation_model_failed"
 
 
 def test_the_model_call_is_one_json_completion_through_the_gateway(monkeypatch):

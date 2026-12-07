@@ -244,6 +244,7 @@ _ROWS = (
     _other("smolagents", ("smolagents",), ("smolagents",)),
     _other("strands", ("strands",), ("strands-agents",)),
 )
+_RUNNERS = frozenset({"InMemoryRunner", "RealtimeRunner", "Runner"})
 _NAMED_FRAMEWORKS = frozenset(row.result for row in _ROWS if row.label is None)
 _ROW_BY_FRAMEWORK = {row.framework: row for row in _ROWS}
 
@@ -421,6 +422,8 @@ class _FileScan:
         self.aliases: dict[str, set[tuple[str, ...]]] = {}
         self._alias_count = 0
         self.found: dict[tuple[str, str], int] = {}
+        # A runner identifies the framework but takes an agent someone else may have built.
+        self.has_non_runner_build = False
         self.has_row_import = False
         self.imports_outside = False
 
@@ -577,8 +580,14 @@ class _FileScan:
                 # decorator alone says too little about what the agent runs on.
                 if kind == "call":
                     self.found.setdefault((row.framework, "builds"), line)
-            elif any(part in row.builders for part in full[taken:]):
-                self.found.setdefault((row.framework, "builds"), line)
+                    self.has_non_runner_build = True
+            else:
+                for part in full[taken:]:
+                    if part in row.builders:
+                        self.found.setdefault((row.framework, "builds"), line)
+                        if part not in _RUNNERS:
+                            self.has_non_runner_build = True
+                        break
             if (
                 row.result == "langchain"
                 and full[0] != "langchain_core"
@@ -703,13 +712,16 @@ def _is_side_part(part: str) -> bool:
     return part in _SIDE_FOLDERS or part.startswith(".")
 
 
-def _is_side_file(name: str) -> bool:
+def _is_test_file(name: str) -> bool:
     return (
         name == "conftest.py"
         or (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
-        or name.startswith(".")
     )
+
+
+def _is_side_file(name: str) -> bool:
+    return _is_test_file(name) or name.startswith(".")
 
 
 def _folder_bytes(top: str, below: str) -> int:
