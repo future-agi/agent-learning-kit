@@ -400,7 +400,7 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
         ),
         (
             "subordinate-id-ranges",
-            'python3 -c "from fi.alk.harness.world.handler_host import check_subordinate_ranges; check_subordinate_ranges()"',
+            'python -c "from fi.alk.harness.world.handler_host import check_subordinate_ranges; check_subordinate_ranges()"',
         ),
         (
             "root-locked-and-no-su-setuid",

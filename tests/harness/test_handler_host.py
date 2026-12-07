@@ -438,12 +438,12 @@ def test_check_subordinate_ranges_passes_and_fails(tmp_path):
         handler_host.check_subordinate_ranges(subuid, subgid)
 
 
-def _extract_python_c_probes(source: str) -> list[str]:
+def _extract_python_c_probes(source: str) -> list[tuple[str, str]]:
     import ast
     import shlex
 
     tree = ast.parse(source)
-    snippets: list[str] = []
+    snippets: list[tuple[str, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             text = node.value
@@ -461,8 +461,9 @@ def _extract_python_c_probes(source: str) -> list[str]:
         except ValueError:
             continue
         for idx, tok in enumerate(tokens[:-2]):
-            if tok.rsplit("/", 1)[-1] in {"python", "python3"} and tokens[idx + 1] == "-c":
-                snippets.append(tokens[idx + 2])
+            exe = tok.rsplit("/", 1)[-1]
+            if exe in {"python", "python3"} and tokens[idx + 1] == "-c":
+                snippets.append((exe, tokens[idx + 2]))
     return snippets
 
 
@@ -472,8 +473,10 @@ def test_e2b_template_python_probes_compile():
     source = (Path(__file__).parents[2] / "scripts" / "e2b-template.py").read_text(encoding="utf-8")
     probes = _extract_python_c_probes(source)
     assert len(probes) >= 6
-    for code in probes:
+    for exe, code in probes:
         compile(code, "<probe>", "exec")
+        if "fi.alk" in code:
+            assert exe == "python", f"probe importing fi.alk must use `python` (not {exe!r}): {code}"
 
 
 def test_handler_isolation_defaults_off(monkeypatch):
