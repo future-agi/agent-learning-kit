@@ -561,10 +561,51 @@ def test_one_world_error_keeps_other_reports(sealed_retail_single, tmp_path, mon
 
     out_dir = tmp_path / "out"
     code = gates.main(["--pinned", str(pinned), "--jobs", "1", "--out", str(out_dir), "--yes"])
-    assert code == 0
+    assert code == 3
     assert (out_dir / f"{ENV}.json").exists()
     summary = (out_dir / "summary.md").read_text(encoding="utf-8")
     assert "broken_world" in summary
+
+
+def test_sha_mismatch_alongside_passing_world_exits_3(sealed_retail_single, tmp_path, monkeypatch):
+    _copy_world(sealed_retail_single, tmp_path / "w")
+    archive = ready.pack(tmp_path / "w")
+    sha = hashlib.sha256(archive).hexdigest()
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.ready-environments.v1",
+                "download_url": "file://local/",
+                "environments": [
+                    {
+                        "name": ENV,
+                        "archive": ready.archive_name(ENV),
+                        "size": len(archive),
+                        "sha256": sha,
+                    },
+                    {
+                        "name": "bad_sha_world",
+                        "archive": ready.archive_name("bad_sha_world"),
+                        "size": len(archive),
+                        "sha256": "0" * 64,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gates, "_download_archive", lambda url: archive)
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    monkeypatch.setattr(gates.StageCustomer, "for_scenario", staticmethod(_customer_factory))
+    monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
+    monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
+
+    out_dir = tmp_path / "out"
+    code = gates.main(["--pinned", str(pinned), "--jobs", "1", "--out", str(out_dir), "--yes"])
+    assert code == 3
+    assert (out_dir / f"{ENV}.json").exists()
 
 
 def test_environment_arguments_trainer_unsolvable(sealed_retail_single, tmp_path):

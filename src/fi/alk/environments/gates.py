@@ -500,9 +500,15 @@ def main(argv: list[str] | None = None) -> int:
             unavailable_worlds.append(item)
         else:
             reports.append(item)
-            (args.out / f"{item.world}.json").write_text(
-                json.dumps(asdict(item), indent=2), encoding="utf-8"
-            )
+            target = args.out / f"{item.world}.json"
+            fd, tmp_name = tempfile.mkstemp(dir=args.out, prefix=f".{item.world}.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(asdict(item), indent=2))
+                Path(tmp_name).replace(target)
+            except BaseException:
+                Path(tmp_name).unlink(missing_ok=True)
+                raise
 
     if args.jobs > 1 and len(jobs) > 1:
         with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as pool:
@@ -515,7 +521,10 @@ def main(argv: list[str] | None = None) -> int:
                     _record((wname, str(exc)))
     else:
         for job in jobs:
-            _record(_run_world_job(job))
+            try:
+                _record(_run_world_job(job))
+            except Exception as exc:
+                _record((job[1], str(exc)))
 
     if not reports:
         summary = _format_summary(reports, unavailable_worlds, roster_used=args.roster is not None)
@@ -525,7 +534,11 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = _format_summary(reports, unavailable_worlds, roster_used=args.roster is not None)
     (args.out / "summary.md").write_text(summary, encoding="utf-8")
-    return 1 if any(r.fatal() for r in reports) else 0
+    if any(r.fatal() for r in reports):
+        return 1
+    if unavailable_worlds:
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
