@@ -30,7 +30,6 @@ This module does not tell those apart.
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import logging
 import os
@@ -50,11 +49,13 @@ from typing import Any
 from .egress_proxy import (
     _CLIENT_SECONDS,
     _PIECE,
+    LOOPBACK,
     EgressProxy,
     RefusedAddress,
     _max_clients,
     _tunnel_seconds,
     entry_admits,
+    is_forbidden_ip,
 )
 from .releases import SITE_KEY_HEADER, ReleaseError, validate_site_host
 from .world_door import ActionLog
@@ -118,7 +119,8 @@ def chromium_binary() -> str | None:
 
 
 def chromium_arguments(binary: str, *, profile: Path, proxy_url: str) -> list[str]:
-    """How the kit starts its browser: headless, on ``profile``, every request through ``proxy_url``."""
+    """How the kit starts its browser: headless, over private ``--remote-debugging-pipe``, on ``profile``,
+    every request through ``proxy_url``."""
     housekeeping = f"http://{HOUSEKEEPING_HOST}"
     return [
         binary,
@@ -128,8 +130,7 @@ def chromium_arguments(binary: str, *, profile: Path, proxy_url: str) -> list[st
         "--disable-gpu",
         "--disable-dev-shm-usage",
         f"--user-data-dir={profile}",
-        "--remote-debugging-address=127.0.0.1",
-        "--remote-debugging-port=0",
+        "--remote-debugging-pipe",
         f"--proxy-server={proxy_url}",
         # Chromium sends loopback around its proxy unless told otherwise.
         "--proxy-bypass-list=<-loopback>",
@@ -254,18 +255,16 @@ def _validate_routes(
 
 
 def _leads_back(address: str) -> bool:
-    found = ipaddress.ip_address(address.split("%", 1)[0])
-    # An IPv4 address written as IPv6 is read as the IPv4 one, whatever the Python release says of it.
-    mapped = getattr(found, "ipv4_mapped", None)
-    found = mapped if mapped is not None else found
-    return found.is_loopback or found.is_unspecified
+    """True for any loopback, private/RFC1918, CGNAT, link-local/IMDS, unspecified, or IPv4-mapped IPv6 address."""
+    return is_forbidden_ip(address, allow_loopback=False)
 
 
 class BrowserProxy(EgressProxy):
-    """The browser's own refusing proxy: the environment's sites, never loopback, and nothing else.
+    """The browser's own refusing proxy: the environment's sites, validated simulated routes and host overrides,
+    never arbitrary loopback or RFC1918/link-local/IMDS addresses, and nothing else.
 
     A refusal is logged as the agent's ``egress_blocked`` attempt, marked ``via: browser``, while a browser runs,
-    whether or not its client attached through the relay: with no client the browser asks only for the housekeeping
+    whether or not its client attached through the CDP proxy: with no client the browser asks only for the housekeeping
     name, which is never logged. Nothing is logged between a browser's stop and the next one's start, so what a
     stopping browser still asks for is never the next trial's. It is logged by host, whoever in the browser asked.
     Every request but the housekeeping one, let through or refused, says the browser was used.
@@ -279,17 +278,28 @@ class BrowserProxy(EgressProxy):
         log: ActionLog | None,
         *,
         routes: Mapping[str, tuple[int, str]] | None = None,
+        host_overrides: Mapping[str, str] | None = None,
+        read_only_writes: bool = False,
+        allow_local_world_ports: Iterable[int] | None = None,
         running: Callable[[], bool] = lambda: True,
         used: Callable[[], None] = lambda: None,
         connect: Callable[[str, int], socket.socket] | None = None,
         resolve: Callable[[str], list[str]] = _resolve,
     ) -> None:
         self._routes: dict[str, tuple[int, str]] = _validate_routes(routes)
+        self._local_world_ports: frozenset[int] = frozenset(
+            int(p) for p in (allow_local_world_ports or ()) if isinstance(p, int) and 1 <= p <= 65535
+        )
         self._running = running
         self._used = used
         self._connect = connect
-        self._resolve = resolve
-        super().__init__(sites, log)
+        super().__init__(
+            sites,
+            log,
+            host_overrides=host_overrides,
+            read_only_writes=read_only_writes,
+            resolve=resolve,
+        )
 
     def set_routes(self, routes: Mapping[str, tuple[int, str]] | None) -> None:
         """Atomically validate and replace simulated-site routes (e.g. after per-lease SITE_KEY rotation)."""
@@ -300,10 +310,13 @@ class BrowserProxy(EgressProxy):
 
     def allows(self, host: str) -> bool:
         # Read as the sandbox firewall reads each entry, never wider: a host this let through and the firewall
-        # dropped would be in no blocked list. Loopback is never a site; validated simulated sites route locally.
-        return self._route_for(host) is not None or any(
-            entry_admits(site, host) for site in self.allowed
-        )
+        # dropped would be in no blocked list. Loopback is admitted ONLY for explicit local-world HTTP ports
+        # (checked again in open()); validated simulated sites and host_overrides route locally.
+        if self._route_for(host) is not None or self.is_overridden(host):
+            return True
+        if self._local_world_ports and _normalize_host(host) in LOOPBACK:
+            return True
+        return any(entry_admits(site, host) for site in self.allowed)
 
     def allows_connect(self, host: str) -> bool:
         # Simulated sites are http-only in v1; refuse CONNECT tunnels so traffic never leaks to DNS or TLS.
@@ -333,6 +346,14 @@ class BrowserProxy(EgressProxy):
             ("127.0.0.1", route_port), timeout=_CONNECT_SECONDS
         )
 
+    def _open_override(self, host: str) -> socket.socket:
+        if not self._running():
+            raise RefusedAddress(f"{host} is unavailable while the browser is stopped")
+        if not _housekeeping(host):
+            self._used()
+        target_host, target_port = self.host_overrides[_normalize_host(host)]
+        return socket.create_connection((target_host, target_port), timeout=_CONNECT_SECONDS)
+
     def _open_non_routed(self, host: str, port: int) -> socket.socket:
         if self._running() and not _housekeeping(host):
             self._used()
@@ -342,9 +363,9 @@ class BrowserProxy(EgressProxy):
         if not addresses:
             raise OSError(f"{host} resolves to no address")
         if any(_leads_back(address) for address in addresses):
-            # A site's name that leads back to this machine would reach the world itself, whichever address is used.
+            # A site's name that resolves to loopback/RFC1918/link-local/IMDS must never be reached.
             raise RefusedAddress(
-                f"{host} resolves to a loopback address, outside the test world"
+                f"{host} resolves to a private, link-local, or loopback address, outside the test world"
             )
         # Each address in turn, as a direct connection would, all within one time limit.
         deadline = time.monotonic() + _CONNECT_SECONDS
@@ -365,6 +386,13 @@ class BrowserProxy(EgressProxy):
         route = self._route_for(host)
         if route is not None:
             return self._open_route(host, route)
+        if self.is_overridden(host):
+            return self._open_override(host)
+        if _normalize_host(host) in LOOPBACK:
+            if port in self._local_world_ports and self._running():
+                self._used()
+                return socket.create_connection((_normalize_host(host), port), timeout=_CONNECT_SECONDS)
+            raise RefusedAddress(f"{host}:{port} is a loopback address, outside the test world")
         return self._open_non_routed(host, port)
 
     def open_http(self, host: str, port: int) -> tuple[socket.socket, dict[str, str]]:
@@ -372,7 +400,7 @@ class BrowserProxy(EgressProxy):
         route = self._route_for(host)
         if route is not None:
             return self._open_route(host, route), {SITE_KEY_HEADER: route[1]}
-        return self._open_non_routed(host, port), {}
+        return self.open(host, port), {}
 
     def refuse(self, host: str, method: str) -> None:
         if _housekeeping(host) or not self._running():
@@ -556,9 +584,68 @@ def _pipe(client: socket.socket, upstream: socket.socket, idle: float) -> None:
             one.close()
 
 
+class _BrowserStateTracker:
+    """Tracks whether the currently running browser was attached to or asked for any site,
+    writing ``{"attached": N, "requested": bool}`` atomically to ``state_path`` for ``browser_notices``."""
+
+    def __init__(self, state_path: Path) -> None:
+        self.state_path = state_path
+        self._lock = threading.Lock()
+        self._running = False
+        self._attached = 0
+        self._requested = False
+        self._write()
+
+    def mark_started(self) -> None:
+        with self._lock:
+            self._running = True
+            self._attached = 0
+            self._requested = False
+            self._write()
+
+    def mark_stopped(self) -> None:
+        with self._lock:
+            self._running = False
+
+    def running(self) -> bool:
+        with self._lock:
+            return self._running
+
+    def attached(self) -> bool:
+        with self._lock:
+            return self._running and self._attached > 0
+
+    def on_attach(self) -> None:
+        with self._lock:
+            if not self._running:
+                return
+            self._attached += 1
+            self._write()
+
+    def used(self) -> None:
+        with self._lock:
+            if not self._running or self._requested:
+                return
+            self._requested = True
+            self._write()
+
+    def _write(self) -> None:
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_json(
+                self.state_path,
+                {"attached": self._attached, "requested": self._requested},
+            )
+        except OSError:
+            logger.warning(
+                "browser: its state could not be written to %s", self.state_path
+            )
+
+
 class KitBrowser:
-    """One world's browser, its proxy and its DevTools relay. ``start`` runs a new browser on an empty profile;
-    the relay's address stays the same."""
+    """One world's browser, its ``BrowserProxy`` and its authenticated ``CdpProxy`` over
+    ``--remote-debugging-pipe``. ``start`` runs a new browser on an empty profile; ``ALK_BROWSER_CDP_URL``
+    stays fixed for the world's life."""
 
     def __init__(
         self,
@@ -568,48 +655,93 @@ class KitBrowser:
         log: ActionLog | None,
         directory: Path,
         state_path: Path,
-        launch: Callable[[list[str], Path, dict[str, str], Path], Any],
-        stop: Callable[[Any], None],
+        launch: Callable[[list[str], Path, dict[str, str], Path], Any] | None = None,
+        stop: Callable[[Any], None] | None = None,
         routes: Mapping[str, tuple[int, str]] | None = None,
+        host_overrides: Mapping[str, str] | None = None,
+        read_only_writes: bool = False,
+        allow_local_world_ports: Iterable[int] | None = None,
+        width: int = 1280,
+        height: int = 800,
+        storage_state_path: str | None = None,
+        first_page: str | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
         prepare: Callable[[Path], None] = lambda path: None,
         connect: Callable[[str, int], socket.socket] | None = None,
         retain_log: Callable[[Path], None] | None = None,
     ) -> None:
+        from .browser_door import CdpProxy
+
         self.binary = binary
         self.directory = directory
-        self.relay = DevToolsRelay(state_path)
+        self._log = log
+        self._width = width
+        self._height = height
+        self._host_overrides = dict(host_overrides or {})
+        self._storage_state_path = storage_state_path
+        self._first_page = first_page
+        self._uid = uid
+        self._gid = gid
+        self._tracker = _BrowserStateTracker(state_path)
+        self.cdp_proxy = CdpProxy(
+            transport=None,
+            action_log=log,
+            on_attach=self._tracker.on_attach,
+            log_allowed_actions=False,
+        )
+        self.cdp_proxy.start()
         try:
             self.proxy = BrowserProxy(
                 sites,
                 log,
                 routes=routes,
-                running=self.relay.running,
-                used=self.relay.used,
+                host_overrides=self._host_overrides,
+                read_only_writes=read_only_writes,
+                allow_local_world_ports=allow_local_world_ports,
+                running=self._tracker.running,
+                used=self._tracker.used,
                 connect=connect,
             )
         except BaseException:
-            self.relay.close()
+            self.cdp_proxy.close()
             raise
         self._launch = launch
         self._stop = stop
         self._prepare = prepare
         self._retain_log = retain_log
         self._handle: Any = None
+        self._session: Any = None
         self._temporary: Path | None = None
 
+    @property
+    def browser_session(self) -> Any:
+        return self._session
+
+    @property
+    def cdp_url(self) -> str:
+        return self.cdp_proxy.authed_http_url
+
     def environment(self) -> dict[str, str]:
-        return {BROWSER_CDP_URL_ENV: self.relay.url}
+        env = {BROWSER_CDP_URL_ENV: self.cdp_proxy.authed_http_url}
+        if self._session is not None:
+            env["ALK_BROWSER_DOWNLOADS"] = str(self._session.downloads_dir)
+        if self._first_page:
+            env["BROWSER_FIRST_PAGE"] = self._first_page
+        return env
 
     def set_routes(self, routes: Mapping[str, tuple[int, str]] | None) -> None:
         """Update simulated-site routes on this browser's proxy (never exposing SITE_KEY in env)."""
         self.proxy.set_routes(routes)
 
     def metadata(self) -> dict[str, str]:
-        return {"state": "started", "state_path": str(self.relay.state_path)}
+        return {"state": "started", "state_path": str(self._tracker.state_path)}
 
     def start(self) -> None:
         """Stop any browser running now and start a new one that remembers nothing: a new, empty profile folder,
         whether or not the last one could be removed."""
+        from .browser_door import BrowserSession
+
         self.stop()
         if self.directory.exists():
             try:
@@ -627,23 +759,87 @@ class KitBrowser:
         self._temporary = _browser_temporary_folder()
         self._prepare(profile)
         self._prepare(self._temporary)
-        argv = chromium_arguments(
-            self.binary, profile=profile, proxy_url=self.proxy.url
+        log_path = self.directory / "browser.log"
+
+        if self._launch is not None:
+            # Dependency-injected test spy seam (no live Chromium process).
+            argv = chromium_arguments(
+                self.binary, profile=profile, proxy_url=self.proxy.url
+            )
+            self._handle = self._launch(
+                argv,
+                profile,
+                browser_environment(home=profile, temporary=self._temporary),
+                log_path,
+            )
+            running = getattr(self._handle, "is_running", None)
+            if callable(running) and not running():
+                code = _exit_code(self._handle)
+                self.stop()
+                self._retain_failure_log(log_path)
+                said = _log_tail(log_path)
+                what = "the browser exited before it opened its DevTools pipe" + (
+                    f" (exit code {code})" if code is not None else ""
+                )
+                raise RuntimeError(f"{what}: {said}" if said else what)
+            self._tracker.mark_started()
+            return
+
+        # Production & live Chromium path: private --remote-debugging-pipe + CdpProxy.
+        session = BrowserSession(
+            self.directory,
+            headless=True,
+            width=self._width,
+            height=self._height,
+            proxy_url=self.proxy.url,
+            host_overrides=self._host_overrides,
+            storage_state_path=self._storage_state_path,
+            action_log=self._log,
+            chromium_path=self.binary,
+            uid=self._uid,
+            gid=self._gid,
+            profile_dir=profile,
+            temp_dir=self._temporary,
+            log_path=log_path,
+            external_proxy=self.cdp_proxy,
+            start_timeout=_START_SECONDS,
         )
-        self._handle = self._launch(
-            argv,
-            profile,
-            browser_environment(home=profile, temporary=self._temporary),
-            self.directory / "browser.log",
-        )
-        self.relay.target(self._devtools_port(profile))
+        try:
+            session.start()
+        except BaseException as exc:
+            session.close()
+            self.stop()
+            self._retain_failure_log(log_path)
+            said = _log_tail(log_path)
+            if isinstance(exc, (RuntimeError, TimeoutError)):
+                raise RuntimeError(f"{exc}: {said}" if said else str(exc)) from exc
+            raise
+        self._session = session
+        self._tracker.mark_started()
+
+    def _retain_failure_log(self, log_path: Path) -> None:
+        if self._retain_log is not None:
+            try:
+                self._retain_log(log_path)
+            except Exception:  # noqa: BLE001
+                logger.warning("browser: its output could not be kept", exc_info=True)
+
+    def reset(self) -> None:
+        """Reset live browser surface and clear browser proxy logs between scenarios."""
+        if self._session is not None:
+            self._session.reset()
+        self.proxy.clear_requests_log()
 
     def stop(self) -> None:
         """Stop the browser. From here no refusal is the agent's until the next browser has started."""
-        self.relay.release()
+        self._tracker.mark_stopped()
+        self.cdp_proxy.release()
+        session, self._session = self._session, None
         handle, self._handle = self._handle, None
         try:
-            if handle is not None:
+            if session is not None:
+                session.close()
+            if handle is not None and self._stop is not None:
                 self._stop(handle)
         finally:
             temporary, self._temporary = self._temporary, None
@@ -663,41 +859,9 @@ class KitBrowser:
             self.stop()
         finally:
             try:
-                self.relay.close()
+                self.cdp_proxy.close()
             finally:
                 self.proxy.close()
-
-    def _devtools_port(self, profile: Path) -> int:
-        """The port Chromium chose, from the file it writes in its profile once its DevTools port is open. A browser
-        that exits first, or never opens it, is stopped; its output is kept and the end of it quoted."""
-        written = profile / "DevToolsActivePort"
-        deadline = time.monotonic() + _START_SECONDS
-        exited = False
-        while time.monotonic() < deadline:
-            first = _first_line(written)
-            if first.isdigit():
-                return int(first)
-            running = getattr(self._handle, "is_running", None)
-            if callable(running) and not running():
-                exited = True
-                break
-            time.sleep(_START_POLL_SECONDS)
-        code = _exit_code(self._handle)
-        self.stop()
-        log_path = self.directory / "browser.log"
-        if self._retain_log is not None:
-            try:
-                self._retain_log(log_path)
-            except Exception:  # noqa: BLE001 - the start failure is reported whatever becomes of its log
-                logger.warning("browser: its output could not be kept", exc_info=True)
-        said = _log_tail(log_path)
-        if exited:
-            what = "the browser exited before it opened its DevTools port" + (
-                f" (exit code {code})" if code is not None else ""
-            )
-        else:
-            what = f"the browser did not open its DevTools port within {_START_SECONDS:.0f} seconds"
-        raise RuntimeError(f"{what}: {said}" if said else what)
 
 
 def _exit_code(handle: Any) -> int | None:

@@ -95,6 +95,9 @@ from .world_roles import (
     store_role_name,
     world_role_name,
 )
+from .browser_door import BrowserSession
+from .browser_environment import SurfaceConfig
+from .desktop_door import DesktopSession
 from .egress_proxy import EgressProxy
 from .policy_relay import PolicyRelay
 from .world_door import (
@@ -112,6 +115,8 @@ from .browser_runtime import (
     contract_needs_browser,
     read_browser_allowed_sites,
     read_simulated_sites,
+    read_surface_config,
+    reset_world_surface,
     stop_browser,
     world_browser_environment,
 )
@@ -5530,14 +5535,16 @@ class SpawnContext:
     policy_relays: dict[int, PolicyRelay] = field(default_factory=dict, repr=False)
     # The sites the environment's browser may open (job.json `metadata.browser_allowed_sites` and/or
     # bundle `metadata.simulated_sites`); None when the environment has no browser. A browser is started
-    # only where the agent also needs one (`needs_browser`).
+    # only where the agent also needs one (`needs_browser`), unless local_world/desktop is configured.
     browser_allowed_sites: tuple[str, ...] | None = None
     # Validated `(host, capability)` simulated sites from bundle `metadata.simulated_sites`, routed through
     # the world's browser proxy with the per-lease `SITE_KEY`.
     simulated_sites: tuple[tuple[str, str], ...] = ()
+    surface_config: SurfaceConfig | None = None
     needs_browser: bool = False
-    # Each world's browser (`kit_browser.KitBrowser`), and how one is made: by world index and its action log.
+    # Single lifecycle owner for each world's browser (`kit_browser.KitBrowser`) and optional desktop (`DesktopSession`).
     browsers: dict[int, Any] = field(default_factory=dict, repr=False)
+    desktops: dict[int, Any] = field(default_factory=dict, repr=False)
     browser_factory: Callable[[int, Any], Any] | None = field(default=None, repr=False)
     runner: ProcessRunner = default_process_runner
     # Shared by `build_process_trees`' `build_commands` steps and `spawn_managed_process`'s
@@ -8519,9 +8526,14 @@ def _egress_environment(
     """The agent's proxy variables in a controlled run: this world's refusing proxy, started once per world and
     logging to the world's action log, with every host of the environment's own processes left off it and let through
     by it, for a client that ignores `NO_PROXY`."""
-    if context.egress_allowed_hosts is None:
+    cfg = getattr(context, "surface_config", None)
+    needs_surface_proxy = bool(cfg and (cfg.host_overrides or cfg.read_only_writes))
+    if context.egress_allowed_hosts is None and not needs_surface_proxy:
         return None
     hosts = {urlsplit(address).hostname or "" for address in configuration_addresses.values() if "://" in address}
+    allowed_base = context.egress_allowed_hosts if context.egress_allowed_hosts is not None else (
+        cfg.allowed_sites if cfg else ()
+    )
     proxy = context.egress_proxies.get(world_index)
     if proxy is None:
         database = next((one for one in endpoints.values() if one.protocol == "postgres"), None)
@@ -8531,9 +8543,11 @@ def _egress_environment(
                 "are refused but not recorded"
             )
         proxy = EgressProxy(
-            (*context.egress_allowed_hosts, *sorted(one for one in hosts if one)),
+            (*allowed_base, *sorted(one for one in hosts if one)),
             PostgresLog(database.address) if database is not None else None,
             _egress_tools_by_host(context.bundle_dir),
+            host_overrides=dict(cfg.host_overrides) if cfg else None,
+            read_only_writes=bool(cfg.read_only_writes) if cfg else False,
         )
         context.egress_proxies[world_index] = proxy
     return proxy.environment(sorted(hosts))
@@ -9376,6 +9390,9 @@ class ProcessRuntimeProvider:
             browser_sites = read_browser_allowed_sites(
                 work_directory, bundle_metadata=bundle.metadata
             )
+            surface_cfg = read_surface_config(
+                work_directory, bundle_metadata=bundle.metadata
+            )
             context = SpawnContext(
                 work_directory=work_directory,
                 port_plan=port_plan,
@@ -9393,9 +9410,14 @@ class ProcessRuntimeProvider:
                 ),
                 browser_allowed_sites=browser_sites,
                 simulated_sites=simulated_sites,
-                # Read only where the job or bundle has sites: a job with no browser never parses the contract for one.
+                surface_config=surface_cfg,
+                # Read only where the job or bundle has sites/surface: a job with no browser never parses the contract for one.
                 needs_browser=contract_needs_browser(bundle_dir)
-                if (browser_sites is not None or simulated_sites)
+                if (
+                    browser_sites is not None
+                    or simulated_sites
+                    or (surface_cfg is not None and surface_cfg.has_browser)
+                )
                 else False,
                 runner=self._runner,
                 sync_run=self._sync_run,
@@ -10452,6 +10474,18 @@ class ProcessRuntimeProvider:
         if runtime is not None:
             runtime.state = RuntimeState.STOPPED
         if self._context is not None:
+            proxy = self._context.egress_proxies.pop(world_index, None)
+            if proxy is not None:
+                try:
+                    proxy.close()
+                except Exception:  # noqa: BLE001
+                    logger.warning("teardown: egress proxy for world %s failed to close", world_index, exc_info=True)
+            relay = self._context.policy_relays.pop(world_index, None)
+            if relay is not None:
+                try:
+                    relay.close()
+                except Exception:  # noqa: BLE001
+                    logger.warning("teardown: policy relay for world %s failed to close", world_index, exc_info=True)
             # m4, p6-review-r1: the per-world scratch tree (`/work/worlds/w<N>/`) covers every
             # process under this world, managed and source alike — left behind otherwise, the
             # other space-leak half of the same finding.
@@ -10495,6 +10529,21 @@ class ProcessRuntimeProvider:
         _terminate_and_wait(handle.handle)
         return True
 
+    @property
+    def work_directory(self) -> Path:
+        return self._work_directory
+
+    def world_surface(self, world_index: int) -> tuple[BrowserSession | None, DesktopSession | None]:
+        """Single source of truth for this world slot's live BrowserSession / DesktopSession."""
+        if self._context is None:
+            return None, None
+        desktop = self._context.desktops.get(world_index)
+        raw_browser = self._context.browsers.get(world_index)
+        browser = getattr(raw_browser, "browser_session", raw_browser) if raw_browser is not None else None
+        if browser is None and desktop is not None:
+            browser = getattr(desktop, "browser", None)
+        return browser, desktop
+
     def _reset_sync(
         self, runtime: EnvironmentRuntime, keep_processes: bool = False
     ) -> None:
@@ -10512,6 +10561,9 @@ class ProcessRuntimeProvider:
         self._ensure_job_shared_handles_alive(
             current_world_index=world_index
         )  # N11/Q7.
+        # Reset live browser/desktop surface (fresh BrowserContext, cleared default-context
+        # storage/cookies, cleared downloads/workspace/action buffers) before respawning world.
+        reset_world_surface(self._context, world_index)
         try:
             handles, sentinel_ok = reset_world(
                 self._manifest,
@@ -10754,11 +10806,17 @@ class ProcessRuntimeProvider:
             self._context.local_auth_values.clear()
             self._context.local_auth_redactions.clear()
             self._context.site_keys.clear()
-            for proxy in self._context.egress_proxies.values():
-                proxy.close()
+            for proxy in list(self._context.egress_proxies.values()):
+                try:
+                    proxy.close()
+                except Exception:  # noqa: BLE001 - teardown reaches the end whatever one proxy does
+                    logger.warning("teardown: egress proxy failed to close; continuing", exc_info=True)
             self._context.egress_proxies.clear()
-            for relay in self._context.policy_relays.values():
-                relay.close()
+            for relay in list(self._context.policy_relays.values()):
+                try:
+                    relay.close()
+                except Exception:  # noqa: BLE001
+                    logger.warning("teardown: policy relay failed to close; continuing", exc_info=True)
             self._context.policy_relays.clear()
         for runtime in self._runtimes.values():
             runtime._local_auth_values.clear()

@@ -54,15 +54,15 @@ from fi.alk.harness.sources import GitHubSource, RepoSource
 from fi.alk.harness.tools import CONTRACT_SERVER, contract_tools
 from fi.alk.harness.understand import load, open_stage
 
-# A kind that is still refused. A browser reading is kept, and runs in an environment.
-_REFUSED = "computer_use"
+# A kind that is still refused. Browser and computer_use readings are kept and run in environments.
+_REFUSED = "crawler"
 _FOUND_MESSAGE = (
-    "This agent's main job is operating a computer through its screen (found: playwright). "
-    "Computer-use and crawler agents are not supported yet."
+    "This agent's main job is crawling sites by rule (found: playwright). "
+    "Crawler agents are not supported yet."
 )
 _READ_MESSAGE = (
-    "This agent's main job was read as operating a computer through its screen. Computer-use "
-    "and crawler agents are not supported yet."
+    "This agent's main job was read as crawling sites by rule. "
+    "Crawler agents are not supported yet."
 )
 _FINISHED = ".futureagi-build-finished.json"
 _STOP = "Don't submit again or do more work; tell the person."
@@ -1889,9 +1889,9 @@ def test_an_oversized_python_file_is_left_out(tmp_path):
         ("browser", [], False, "second_look"),
         ("browser", [], True, "keep"),
         ("computer_use", ["playwright"], False, "second_look"),
-        ("computer_use", ["playwright"], True, "refuse"),
+        ("computer_use", ["playwright"], True, "keep"),
         ("computer_use", [], False, "second_look"),
-        ("computer_use", [], True, "refuse"),
+        ("computer_use", [], True, "keep"),
         ("crawler", ["scrapy"], False, "second_look"),
         ("crawler", ["scrapy"], True, "refuse"),
         ("crawler", [], True, "refuse"),
@@ -1920,17 +1920,17 @@ def test_decide_rows(claimed, found, looked_again, expected):
         ("COMPUTER_USE", "computer_use"),
         (" Crawler ", "crawler"),
         (["chat", "crawler"], "crawler"),
-        # A mixed answer: the refused kind wins.
+        # A mixed answer: the refused kind wins, then computer_use (superset of browser).
         (["browser", "computer_use"], "computer_use"),
         (["crawler", "browser"], "crawler"),
-        (["browser", "cua", "crawler"], "computer_use"),
+        (["browser", "cua", "crawler"], "crawler"),
     ],
 )
 def test_decide_normalises_every_form_of_each_kind(claimed, kind):
     assert reading_kind(modality_text(claimed)) == kind
     assert decide(claimed, ["playwright"], looked_again=False) == "second_look"
     assert decide(claimed, [], looked_again=False) == "second_look"
-    expected = "keep" if kind == "browser" else "refuse"
+    expected = "keep" if kind in ("browser", "computer_use") else "refuse"
     assert decide(claimed, ["playwright"], looked_again=True) == expected
 
 
@@ -2819,16 +2819,10 @@ def test_writer_failure_leaves_the_handler(tmp_path, browser_repo, monkeypatch):
 @pytest.mark.parametrize(
     "files, kind, tools",
     [
-        ({"agent.py": "import pyautogui\n"}, "computer_use", ["pyautogui"]),
-        (
-            {"agent.py": 'TOOLS = [{"computer_use": {"environment": "browser"}}]\n'},
-            "computer_use",
-            ["computer-use tool"],
-        ),
         ({"spider.py": "import scrapy\n"}, "crawler", ["scrapy"]),
         ({"crawl.py": "from crawl4ai import AsyncWebCrawler\n"}, "crawler", ["crawl4ai"]),
     ],
-    ids=["pyautogui", "computer-use-tool", "scrapy", "crawl4ai"],
+    ids=["scrapy", "crawl4ai"],
 )
 def test_a_refused_kind_over_its_own_code_is_refused_naming_both(tmp_path, files, kind, tools):
     output = tmp_path / "out"

@@ -46,9 +46,10 @@ from .observations import HttpObservation
 # How a person reaches an agent. This decides how it is later run — voice goes out as a live
 # call, everything else runs locally — so it is defined once and referenced, never retyped.
 MODALITIES = ("voice", "chat", "browser")
-# What an agent needs from the environment it runs in, beside how it is reached. One word today: a
-# browser agent is reached by chat and needs a browser. A list, so a later need adds a word.
-ENVIRONMENT_NEEDS = ("browser",)
+# What an agent needs from the environment it runs in, beside how it is reached:
+# a browser agent needs a browser, and a computer-use agent needs a full Linux desktop (which
+# also provides a browser). Both are reached as chat agents.
+ENVIRONMENT_NEEDS = ("browser", "desktop")
 
 
 class HowItRuns(NamedTuple):
@@ -2220,6 +2221,9 @@ def validate_contract(contract: AgentContract) -> list[str]:
     if "browser" in contract.environment_needs and contract.modality != "chat":
         # A browser agent is reached as a chat agent is.
         problems.append(f"environment_needs:browser-needs-chat:{contract.modality}")
+    if "desktop" in contract.environment_needs and contract.modality != "chat":
+        # A computer-use (desktop) agent is reached as a chat agent is.
+        problems.append(f"environment_needs:desktop-needs-chat:{contract.modality}")
     for dependency in contract.dependencies:
         if dependency.reached.dsn_env in {"LIVEKIT_URL", "LIVEKIT_INFERENCE_URL"}:
             problems.append(

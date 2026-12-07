@@ -133,6 +133,8 @@ def document_for(scenario: Scenario) -> dict:
         body.pop("worker_budget_seconds", None)
     if not body.get("restored_from"):
         body.pop("restored_from", None)
+    if body.get("surface_task") is None:
+        body.pop("surface_task", None)
     return body
 
 
