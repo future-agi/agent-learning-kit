@@ -2278,8 +2278,11 @@ def assess_configuration(
     supplied_by_process = supplied_by_process or {}
     unknown = set(runtime.required_environment) - set(supplied_by_process)
     if unknown:
+        valid = ", ".join(sorted(supplied_by_process)) or "none"
         raise ValueError(
-            "runtime_required_environment_scope_unknown: " + ", ".join(sorted(unknown))
+            "runtime_required_environment_scope_unknown: "
+            + ", ".join(sorted(unknown))
+            + f" (keys must be valid process names [{valid}] mapping to lists of env var names, e.g. {{'agent': ['OPENAI_API_KEY']}})"
         )
     obligations = [
         EnvironmentObligation(
