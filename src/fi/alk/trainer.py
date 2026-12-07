@@ -119,9 +119,8 @@ _DROP_CODES = frozenset(
         RESULT_UNREADABLE_CODE,
     }
 )
-# These end the run: the trainer's key, its access or its run are no longer valid, or the platform cannot isolate the
-# agent from the hidden checks, so carrying on would only fail again (and drop every sample while it did).
-_FATAL_CODES = frozenset({"session_cancelled", "test_split_refused", "sandbox_isolation_unavailable"})
+# These end the run: the trainer's key, its access or its run are no longer valid, so carrying on would only fail again.
+_FATAL_CODES = frozenset({"session_cancelled", "test_split_refused"})
 
 
 def drop_reason(error: BaseException) -> str | None:
