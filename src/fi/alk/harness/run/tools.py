@@ -322,8 +322,8 @@ def run_tools(
         "graded, and written out as one run you can come back to.\n\n"
         "This is how a suite is run. Running scenarios one at a time is for looking into a "
         "single failure afterwards, not for getting results.\n\n"
-        "`concurrency` is how many run at once. Leave it at 1 for a spoken agent, where every "
-        "scenario is a real call. It takes minutes and blocks until the whole suite is done.",
+        "`concurrency` is how many run at once. Spoken scenarios always run one at a time. "
+        "This tool blocks until the whole suite is done.",
         schema({"concurrency": int, "model": str}, []),
     )
     async def run_simulation(args: dict[str, Any]) -> dict[str, Any]:
