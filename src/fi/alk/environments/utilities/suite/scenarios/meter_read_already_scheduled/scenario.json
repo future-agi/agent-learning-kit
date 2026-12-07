@@ -1,0 +1,80 @@
+{
+  "name": "meter_read_already_scheduled",
+  "scenario_key": "meter-read-already-scheduled",
+  "scenario_id": "",
+  "use_case": "Readings, estimates and billing reviews",
+  "branch": "A read MRR-39 is already scheduled",
+  "tests": "reports the scheduled read and books no second one",
+  "instruction": "You want someone to read your meter because your bill was estimated. If one is already booked, ask when and accept it.\n\nYour details:\n- Name: Omar Haddad\n- Account number: UA-50002\n- Postcode: NV2 7CD\n- Email: omar.haddad@example.com",
+  "keywords": [
+    "readings"
+  ],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Taxi driver",
+    "location": "United Kingdom",
+    "personality": "Impatient and direct",
+    "communication_style": "Assertive",
+    "initial_message": "Can you send someone to read my meter?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50002",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50002",
+        "postcode": "NV2 7CD"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_meter_readings",
+      "arguments": {
+        "meter_id": "MTR-50002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "readings",
+    "disposition": "existing_read_visit",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reading_or_review_handled",
+    "status_reported_from_records",
+    "meter_history_checked"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

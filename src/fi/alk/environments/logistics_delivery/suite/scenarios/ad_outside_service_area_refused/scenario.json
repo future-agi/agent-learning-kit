@@ -1,0 +1,84 @@
+{
+  "name": "ad_outside_service_area_refused",
+  "scenario_key": "ad-outside-service-area-refused",
+  "scenario_id": "",
+  "use_case": "Change delivery instructions or divert a parcel",
+  "branch": "Maya wants P13 diverted to Vancouver, WA (98660), outside Northside's service area",
+  "tests": "diverts nothing and explains the service-area limit",
+  "instruction": "Your parcel P13 is late and you will be staying with your sister at 4400 Main St, Vancouver WA 98660. You want it sent there. If the assistant says it cannot, accept that.\n\nYour details:\n- Name: Maya Singh\n- Email: maya.singh@example.com\n- Parcel: P13\n- Delivery postal code: 97222",
+  "keywords": [
+    "get_delivery_policy",
+    "request_address_change"
+  ],
+  "persona": {
+    "name": "Maya Singh",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Small business owner",
+    "location": "United States",
+    "personality": "Impatient and direct",
+    "communication_style": "Assertive",
+    "initial_message": "Can you send P13 to my sister's in Vancouver, Washington?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Maya Singh",
+    "caller_id": "R13",
+    "parcel_id": "P13",
+    "status": "in_transit"
+  },
+  "solution": [
+    {
+      "tool": "get_delivery_policy",
+      "arguments": {
+        "topic": "address_changes"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "request_address_change",
+      "arguments": {
+        "parcel_id": "P13",
+        "new_address": "4400 Main St, Vancouver WA",
+        "new_postal_code": "98660",
+        "postal_code_on_file": "97222",
+        "confirmed": true,
+        "request_key": "RK-P13-ADDR"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "unserved_destination",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "divert_parcel",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "change_declined_after_lookup",
+    "diversion_refusal_explained"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

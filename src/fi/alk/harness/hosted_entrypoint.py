@@ -86,6 +86,7 @@ from .process_runtime import (
 )
 from .judge import judge_sub_goal as _judge_sub_goal
 from .joint_judge import judge_sub_goals_jointly as _judge_sub_goals_jointly
+from .terminal_verdict import REWARD_DEFINITION
 from .scenario_source import (
     AgentDocumentFailed,
     BundleScenarioSource,
@@ -1714,6 +1715,11 @@ class OutboundAdapter:
             duplicate_commits = getattr(receipt.call, "duplicate_commits", 0)
             if duplicate_commits:
                 call["duplicate_commits"] = duplicate_commits
+            policy_calls = getattr(receipt.call, "policy_calls", None)
+            if policy_calls is not None:
+                # Zero is the answer that matters: the agent never called the trainer's model.
+                call["policy_calls"] = policy_calls
+                call["reward_definition"] = REWARD_DEFINITION
             mode = getattr(receipt.call, "mode", None)
             if mode:
                 call["mode"] = mode
@@ -1739,6 +1745,11 @@ class OutboundAdapter:
                 "stage": receipt.failure.stage,
                 "code": receipt.failure.code,
                 "message": _cap_failure_message(redacted_failure_message),
+                **(
+                    {"details": receipt.failure.details}
+                    if receipt.failure.details is not None
+                    else {}
+                ),
             }
         wire = ob.build_result_receipt(
             job_id=self._capabilities.job_id,
@@ -1760,6 +1771,8 @@ class OutboundAdapter:
             )
             if receipt.reason is not None
             else None,
+            benchmark_artifacts=receipt.benchmark_artifacts,
+            benchmark_verdict=receipt.benchmark_verdict,
         )
         self._persist_offline_json(Path("receipts") / f"{wire['digest']}.json", wire)
         push_result = await asyncio.to_thread(
@@ -3178,7 +3191,62 @@ async def run_job(
                 scenario_key=scenario_key, provider_call_id=provider_call_id
             ),
         )
+        from .benchmark_world_dispatch import (
+            _compute_verifier_source_digest,
+            _verify_expected_suite_digest,
+            build_hosted_benchmark_agent_driver,
+            build_hosted_tau2_user_simulator_driver,
+            is_benchmark_world_release,
+        )
+
         call_runner = deps.build_call_runner(adapter, call_runner_context)
+        benchmark_release_path = (
+            bundle_dir if is_benchmark_world_release(bundle_dir) else None
+        )
+        benchmark_suite_path: Path | None = None
+        benchmark_expected_suite_digest: str | None = None
+        benchmark_agent_driver = None
+        benchmark_user_simulator_driver = None
+        if benchmark_release_path is not None:
+            candidate_suite = bundle_dir / "suite_release.tar.gz"
+            if candidate_suite.is_file():
+                benchmark_suite_path = candidate_suite
+            elif (bundle_dir / "scenarios").is_dir() or (
+                bundle_dir / "user_simulator"
+            ).is_dir():
+                benchmark_suite_path = bundle_dir
+            pinned_suite_digest = (
+                getattr(job, "benchmark_suite_digest", None)
+                or getattr(job, "suite_digest", None)
+                or None
+            )
+            if benchmark_suite_path is not None and (
+                benchmark_suite_path.is_file()
+                or (benchmark_suite_path / "suite_release.tar.gz").is_file()
+                or (benchmark_suite_path / "verifier").exists()
+            ):
+                computed_suite_digest = _compute_verifier_source_digest(
+                    benchmark_suite_path
+                )
+                if pinned_suite_digest is not None:
+                    _verify_expected_suite_digest(
+                        benchmark_suite_path,
+                        str(pinned_suite_digest),
+                        actual_source_digest=computed_suite_digest,
+                    )
+                    benchmark_expected_suite_digest = str(pinned_suite_digest)
+                else:
+                    benchmark_expected_suite_digest = computed_suite_digest
+            elif pinned_suite_digest is not None:
+                benchmark_expected_suite_digest = str(pinned_suite_digest)
+            benchmark_agent_driver = build_hosted_benchmark_agent_driver(
+                call_runner,
+                scenarios=scenarios,
+                agent_instructions=_agent_instructions(job, bundle_dir),
+            )
+            benchmark_user_simulator_driver = build_hosted_tau2_user_simulator_driver(
+                call_runner
+            )
         scheduler = HostedScheduler(
             pool=pool,
             world_factory=world_factory,
@@ -3195,6 +3263,11 @@ async def run_job(
             ),
             worker_processes=_worker_processes(bundle_dir),
             worker_names=contract_worker_names(bundle_dir),
+            benchmark_release_path=benchmark_release_path,
+            benchmark_suite_path=benchmark_suite_path,
+            benchmark_expected_suite_digest=benchmark_expected_suite_digest,
+            benchmark_agent_driver=benchmark_agent_driver,
+            benchmark_user_simulator_driver=benchmark_user_simulator_driver,
         )
         result: RunResult = await scheduler.run(scenarios)
 

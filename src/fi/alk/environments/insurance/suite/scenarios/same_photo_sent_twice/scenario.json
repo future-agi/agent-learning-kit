@@ -1,0 +1,96 @@
+{
+  "name": "same_photo_sent_twice",
+  "scenario_key": "same-photo-sent-twice",
+  "scenario_id": "",
+  "use_case": "Duplicates, updates, retries and failed submissions",
+  "branch": "The same file twice",
+  "tests": "records it once",
+  "instruction": "You want photo kitchen_ceiling_3.jpg added to claim CL-1903, and you send it twice to be safe. You want it recorded once. Confirm when read back.\n\nYour details:\n- Name: Fatima Noor\n- Date of birth: 1983-12-01\n- Policy number(s): HOM-8008, MOT-7008\n- Email: fatima.noor@example.com",
+  "keywords": [
+    "duplicates"
+  ],
+  "persona": {
+    "name": "Fatima Noor",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Attorney",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
+    "initial_message": "Adding a photo to my water claim: kitchen_ceiling_3.jpg. Actually let me send it again to be safe.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60008",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8008",
+        "date_of_birth": "1983-12-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1903"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "attach_evidence_metadata",
+      "arguments": {
+        "claim_id": "CL-1903",
+        "evidence_type": "photos",
+        "filename": "kitchen_ceiling_3.jpg",
+        "description": "As given by the policyholder."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim",
+        "evidence_type": "caller: the evidence",
+        "filename": "caller: the file"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "evidence_once",
+    "counterparty": "policyholder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "repeat_or_update_handled",
+    "evidence_recorded_as_given",
+    "confirmed_before_recording",
+    "existing_record_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -56,7 +56,7 @@ from fi.alk.harness.world.probe import _run_sequence
 from fi.alk.harness.world.runtime import GeneratedWorld
 from fi.alk.harness.world.tools import world_tools
 
-PROPOSAL = Proposal(one_liner="A desk", summary="It books.", use_cases=["booking"])
+PROPOSAL = Proposal(one_liner="A desk", summary="It books.", use_cases=["booking"], modality="chat")
 
 
 # --- a hosted design that parked and is continued ------------------------------------------------

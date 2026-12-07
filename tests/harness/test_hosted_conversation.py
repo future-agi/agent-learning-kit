@@ -357,6 +357,8 @@ def test_hosted_design_approval_emits_the_saved_structured_proposal(tmp_path):
         use_cases=["Refund"],
         tools=["Look up an order"],
         rules=["Require approval"],
+        modality="voice",
+        modality_reason="you wrote 'callers'",
     )
     save_design(tmp_path, design.model_copy(update={"pending_proposal": proposal}))
     policy_path = tmp_path / "policy.yaml"
@@ -378,6 +380,8 @@ def test_hosted_design_approval_emits_the_saved_structured_proposal(tmp_path):
         event for event in client.events if event["kind"] == "question_requested"
     )
     assert event["payload"]["design_proposal"] == proposal.model_dump()
+    assert event["payload"]["design_proposal"]["modality"] == "voice"
+    assert event["payload"]["design_proposal"]["modality_reason"] == "you wrote 'callers'"
 
 
 @pytest.mark.parametrize("status", [400, 409, None])
@@ -1301,6 +1305,30 @@ def test_a_file_that_shrinks_while_the_workspace_is_packed_does_not_fail_the_pac
         assert archive.extractfile("contract.json").read() == b"{}"
 
 
+def test_a_checkpoint_keeps_the_agents_own_package_named_like_a_scratch_folder(tmp_path):
+    """The workspace's own scratch folders stay out of a checkpoint, but an agent's source package that happens to share
+    a name (OpenHands' `agent_server/telemetry`) is sealed with the rest of its source: without it the agent cannot
+    import in any lane or run."""
+    import io
+    import tarfile
+
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+
+    package = tmp_path / "environment-bundle" / "generated" / "source" / "agent" / "server" / "telemetry"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("SINK = 1\n")
+    (package / "__pycache__").mkdir()
+    (package / "__pycache__" / "x.pyc").write_bytes(b"\0")
+    for scratch in ("telemetry", "outbound-spool"):
+        (tmp_path / scratch).mkdir()
+        (tmp_path / scratch / "events.jsonl").write_text("{}\n")
+
+    with tarfile.open(fileobj=io.BytesIO(_workspace_archive(tmp_path)), mode="r:gz") as archive:
+        names = set(archive.getnames())
+    assert "environment-bundle/generated/source/agent/server/telemetry/__init__.py" in names
+    assert not any(name.startswith(("telemetry", "outbound-spool")) or "__pycache__" in name for name in names)
+
+
 def test_lost_ack_replays_identical_event_before_the_next_emit(monkeypatch):
     from fi.alk.harness.hosted_conversation import ConversationTransportError
 
@@ -1325,3 +1353,50 @@ def test_lost_ack_replays_identical_event_before_the_next_emit(monkeypatch):
     assert sent[0] == sent[1]
     assert [event["sequence"] for event in sent] == [1, 1, 2]
     assert client.command_watermark == 3
+
+
+def test_tool_event_preview_escapes_binary_without_changing_the_tool_result():
+    from fi.alk.harness.hosted_conversation import _canonical_digest
+
+    class Transport:
+        def request(self, _method, _url, *, headers, json_body=None, timeout):
+            self.body = json_body
+            return type(
+                "Response",
+                (),
+                {
+                    "status_code": 200,
+                    "body": {"acked_through_sequence": 1},
+                },
+            )()
+
+    payload = {"output": ["before\x00after", {"text": "bad\ud800", "count": 2}]}
+    transport = Transport()
+    client = ConversationClient(_capabilities(), transport=transport)
+    asyncio.run(client.emit("tool_completed", payload=payload))
+    event = transport.body["events"][0]
+    assert event["payload"] == {
+        "output": ["before\\u0000after", {"text": "bad\\ud800", "count": 2}],
+    }
+    assert payload["output"][0] == "before\x00after"
+    assert event["digest"] == _canonical_digest(
+        {k: v for k, v in event.items() if k != "digest"}
+    )
+
+
+def test_adaptation_recovery_uses_question_transport_without_approval(tmp_path):
+    policy_path = tmp_path / 'policy.yaml'
+    policy_path.write_text('schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    reception:\n      enabled: true\n  lifecycle:\n    request_user_input: true\n    interrupt_response: true\n')
+    client = QuestionClient('Try repairing this mapping', 'typed')
+    runtime = HostedChatRuntime(
+        client=client, policy=load_chat_policy(policy_path), workspace=tmp_path,
+        source=tmp_path, job={'metadata': {'agent_name': 'demo'}, 'scenario_count': 1},
+    )
+    data = {'kind': 'adaptation_recovery', 'failed': [{'scenario_key': 'lock-only', 'reason': 'combined tool requires a dispute'}]}
+    def no_approval():
+        raise AssertionError('An unproved binding has no approval data.')
+    runtime.workbench = SimpleNamespace(recovery=data, approval_data=no_approval)
+    answer = asyncio.run(runtime._approve('The adaptation needs your input.', ['Try repairing this mapping', 'Cancel adaptation']))
+    assert answer == 'Try repairing this mapping'
+    assert client.events[0]['payload']['data'] == data
+    assert not client.events[0]['payload']['prompt'].startswith('Use this binding')

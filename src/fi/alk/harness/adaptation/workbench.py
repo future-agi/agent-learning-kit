@@ -21,6 +21,7 @@ from ..bindings import UnsupportedToolBinding, agent_call_problems
 from ..catalogue import load_catalogue
 from ..folder import read_folder
 from ..releases import (
+    SITE_MANIFEST,
     BindingMode,
     ReleaseError,
     ScenarioOrigin,
@@ -217,17 +218,23 @@ class Workbench:
         self.finished_marker = finished_marker
         self.output.mkdir(parents=True, exist_ok=True)
         self._load_releases()
+        self.is_site_release = (self.target_root / SITE_MANIFEST).is_file()
         write_json(self.output / PROFILE, profile.document())
-        self.mode = select_mode(profile, self.environment_tools)
+        self.mode = select_mode(
+            profile, self.environment_tools, site_release=self.is_site_release
+        )
         # The pairing the person reviewed, when the platform sent one: every binding submitted
         # is held to it in code (`submit_binding`), whoever wrote it.
         self.pairing: dict[str, str | None] | None = None
         if pairing is not None:
             self.freeze_pairing(pairing)
             # A canonical binding serves every environment tool, so one the person left unpaired
-            # is served only by a routed binding, which holds to the pairing.
-            if self.mode is BindingMode.CANONICAL and any(
-                name != paired for name, paired in pairing.items()
+            # is served only by a routed binding, which holds to the pairing — except a zero-tool
+            # browser agent on a simulated site, which acts through the site's pages instead.
+            if (
+                self.mode is BindingMode.CANONICAL
+                and not (self.is_site_release and not profile.admitted)
+                and any(name != paired for name, paired in pairing.items())
             ):
                 self.mode = BindingMode.TOOL_ROUTED
         self.binding: Any = None
@@ -236,6 +243,8 @@ class Workbench:
         self.verdicts: dict[str, Any] = {}
         self.conflicts: list[dict[str, str]] | None = None
         self.declined = ""
+        self.failed_proofs = 0
+        self.recovery: dict[str, Any] | None = None
         self.done = False
         self._suite: tuple[Path, Any, bool] | None = None
         self.alignment: dict[str, Any] = {
@@ -262,18 +271,20 @@ class Workbench:
                     for one in profile.admitted
                 ]
                 # The agent calls the environment's tools by name, so a scenario whose solution
-                # needs a tool it lacks (an attached MCP server's, say) cannot be passed.
-                for entry in self.base_suite.scenarios:
-                    scenario = read_folder(self.suite_root, Path(entry.path).name)
-                    if missing := sorted(
-                        {step.tool for step in scenario.solution} - admitted
-                    ):
-                        self.alignment["unscorable"].append(
-                            {
-                                "scenario_key": entry.key,
-                                "reason": f"the agent has no {', '.join(missing)}",
-                            }
-                        )
+                # needs a tool it lacks (an attached MCP server's, say) cannot be passed — except
+                # a zero-tool browser agent on a simulated site, which drives the site's pages.
+                if not (self.is_site_release and not admitted):
+                    for entry in self.base_suite.scenarios:
+                        scenario = read_folder(self.suite_root, Path(entry.path).name)
+                        if missing := sorted(
+                            {step.tool for step in scenario.solution} - admitted
+                        ):
+                            self.alignment["unscorable"].append(
+                                {
+                                    "scenario_key": entry.key,
+                                    "reason": f"the agent has no {', '.join(missing)}",
+                                }
+                            )
             else:
                 self.alignment["unscorable"] = [
                     {
@@ -488,6 +499,11 @@ class Workbench:
         }
 
     def submit_binding(self, body: Mapping[str, Any]) -> tuple[bool, str]:
+        if self.recovery is not None:
+            return (
+                False,
+                "Waiting for the person. Call request_adaptation_help; do not revise the binding yet.",
+            )
         if self.mode is not BindingMode.TOOL_ROUTED:
             return False, f"mode is {self.mode.value}: there is no binding to write"
         try:
@@ -596,6 +612,8 @@ class Workbench:
         return True, "\n".join(lines)
 
     def run_proof(self) -> tuple[bool, str]:
+        if self.recovery is not None:
+            return False, self.recovery_question()
         if self.mode is not BindingMode.TOOL_ROUTED:
             return False, f"mode is {self.mode.value}: there is no binding to prove"
         if self.draft is None:
@@ -610,17 +628,131 @@ class Workbench:
                 postgres_dsn=self.postgres_dsn,
             )
         except ReleaseError as exc:
+            self.proof = None
+            self.failed_proofs += 1
+            if self.failed_proofs >= 2:
+                self.pause_for_help(f"Proof could not finish: {exc.code}: {exc.detail}")
+            self._save_state()
             return False, f"{exc.code}: {exc.detail}"
         self.proof = proof.model_dump(mode="json")
         self.verdicts = binding_verdicts(proof)
+        passed = self._proved(suite.digest)
+        failed = [
+            {"scenario_key": key, "reason": verdict.reason}
+            for key, verdict in sorted(self.verdicts.items())
+            if verdict.status == "failed"
+        ]
+        proved = sum(v.status == "proved" for v in self.verdicts.values())
+        unscorable = sum(v.status == "unscorable" for v in self.verdicts.values())
+        self.failed_proofs = 0 if passed else self.failed_proofs + 1
+        if not passed and self.failed_proofs >= 2:
+            self.pause_for_help(
+                "The mapping still cannot be proved after a repair attempt."
+            )
         self._save_state()
         lines = [
-            f"{key}: {verdict.status}"
-            + (f": {verdict.reason}" if verdict.reason else "")
-            for key, verdict in sorted(self.verdicts.items())
+            ("Proved." if passed else "Not proved.")
+            + f" {proved} proved, {len(failed)} failed, {unscorable} unscorable.",
+            *[f"{one['scenario_key']}: failed: {one['reason']}" for one in failed],
         ]
-        passed = self._proved(suite.digest)
-        return passed, ("Proved. " if passed else "Not proved. ") + "\n".join(lines)
+        if not passed and not failed:
+            lines.append("At least one scenario must be proved.")
+        if unscorable:
+            lines.append(
+                "Unscorable cases require tools outside this binding; they are not proof failures."
+            )
+        if self.recovery is not None:
+            lines.append(
+                "Paused for the person: call request_adaptation_help. Do not keep submitting or proving."
+            )
+        elif not passed:
+            lines.append(
+                "Repair the failures once, or call request_adaptation_help if the reviewed pairing cannot satisfy them."
+            )
+        return passed, "\n".join(lines)
+
+    def pause_for_help(self, reason: str) -> None:
+        if self.recovery is None:
+            self.recovery = {
+                "kind": "adaptation_recovery",
+                "reason": reason,
+                "proof_checked": self.proof is not None,
+                "failed": [
+                    {"scenario_key": key, "reason": verdict.reason}
+                    for key, verdict in sorted(self.verdicts.items())
+                    if verdict.status == "failed"
+                ],
+                "proved": sum(v.status == "proved" for v in self.verdicts.values()),
+                "unscorable": sum(
+                    v.status == "unscorable" for v in self.verdicts.values()
+                ),
+            }
+            self._save_state()
+
+    def recovery_question(self) -> str:
+        recovery = self.recovery or {}
+        lines = ["The adaptation needs your input.", recovery.get("reason", "")]
+        lines += [
+            f"• {one['scenario_key']}: {one['reason']}"
+            for one in recovery.get("failed", [])[:8]
+        ]
+        if recovery.get("proof_checked") is False:
+            lines.append("This binding has no completed proof yet.")
+        else:
+            lines.append(
+                f"{recovery.get('proved', 0)} proved; {len(recovery.get('failed', []))} failed; "
+                f"{recovery.get('unscorable', 0)} outside this agent's tool scope."
+            )
+        lines.append(
+            "You can allow another repair attempt with the current pairing, or change the mapping or agent "
+            "in a new adaptation. A revised mapping needs fresh proof. Failed cases cannot be silently excluded."
+        )
+        return "\n".join(lines)
+
+    async def resolve_blocker(self, approve: Approve) -> tuple[bool, str]:
+        if self.done:
+            return False, "The adaptation has already ended."
+        if self.recovery is None:
+            return False, "No recovery decision is pending."
+        answer = str(
+            await approve(
+                self.recovery_question(),
+                [
+                    "Try repairing this mapping",
+                    "Change mapping or agent",
+                    "Cancel adaptation",
+                ],
+            )
+        ).strip()
+        if answer == "Try repairing this mapping":
+            self.recovery = None
+            self.failed_proofs = 0
+            self._save_state()
+            return (
+                False,
+                "The person authorized another repair attempt. Keep the reviewed pairing and run fresh proof before approval.",
+            )
+        if answer == "Change mapping or agent":
+            self.fail(
+                "adaptation_revision_requested",
+                "The person chose to revise the mapping or agent. Start a new adaptation from this ready environment; the new pairing must be reviewed and proved.",
+            )
+            return (
+                False,
+                "Stopped at the person's request. Use Change mapping or agent on the review page to start again. No environment was created.",
+            )
+        if answer == "Cancel adaptation":
+            self.declined = answer
+            self._save_state()
+            self.fail(
+                "adaptation_declined",
+                "The person cancelled the adaptation after reviewing the proof blocker.",
+            )
+            return False, "The adaptation was cancelled. No environment was created."
+        return (
+            False,
+            "Still paused. Choose a recovery option; a typed answer does not change the reviewed pairing or approve a failed proof.",
+        )
 
     def _proved(self, suite_digest: str) -> bool:
         if self.proof is None or self.binding is None:
@@ -667,6 +799,8 @@ class Workbench:
 
     def unfinished(self) -> list[str]:
         missing: list[str] = []
+        if self.recovery is not None:
+            missing.append("waiting for the person to resolve the adaptation blocker")
         if self.mode is BindingMode.TOOL_ROUTED:
             if self.draft is None:
                 missing.append("no binding has been submitted")
@@ -776,6 +910,8 @@ class Workbench:
         return mapped, unsupported, candidates, unscorable
 
     async def finish(self, approve: Approve) -> tuple[bool, str]:
+        if self.recovery is not None:
+            return await self.resolve_blocker(approve)
         missing = self.unfinished()
         if missing:
             return False, "Not finished:\n- " + "\n- ".join(missing)
@@ -861,6 +997,8 @@ class Workbench:
         state["proof"] = self.proof
         state["conflicts"] = self.conflicts
         state["declined"] = self.declined
+        state["failed_proofs"] = self.failed_proofs
+        state["recovery"] = self.recovery
         write_json(self.output / STATE, state)
 
     def _read_state(self) -> dict[str, Any]:
@@ -888,6 +1026,9 @@ class Workbench:
         if isinstance(state.get("conflicts"), list):
             self.conflicts = state["conflicts"]
         self.declined = str(state.get("declined") or "")
+        self.failed_proofs = int(state.get("failed_proofs") or 0)
+        self.recovery = state.get("recovery")
+        self._save_state()
 
     def fingerprint(self) -> str:
         """Changes whenever the work moves: what the builder's idle check compares."""
@@ -963,8 +1104,27 @@ def binding_server(workbench: Workbench, approve: Approve) -> Any:
         try:
             passed, said = await asyncio.to_thread(workbench.run_proof)
         except AdaptationFailure as exc:
-            return _say(f"{exc.code}: {exc.message}", error=True)
+            passed, said = False, f"{exc.code}: {exc.message}"
+            workbench.pause_for_help(said)
+        if workbench.recovery is not None:
+            _finished, decision = await workbench.resolve_blocker(approve)
+            said += "\n" + decision
         return _say(said, error=not passed)
+
+    @tool(
+        "request_adaptation_help",
+        "Pause and ask the person when the reviewed pairing or agent behavior cannot satisfy a scenario. "
+        "Explain the blocker; never change the pairing or drop a failed case yourself.",
+        schema({"reason": str}, ["reason"]),
+    )
+    async def request_adaptation_help(args: dict[str, Any]) -> dict[str, Any]:
+        if workbench.done:
+            return _say("The adaptation has already ended.")
+        workbench.pause_for_help(
+            str(args.get("reason") or "The mapping needs review.").strip()
+        )
+        _finished, said = await workbench.resolve_blocker(approve)
+        return _say(said)
 
     @tool(
         "report_conflicts",
@@ -1006,9 +1166,12 @@ def binding_server(workbench: Workbench, approve: Approve) -> Any:
     async def stop_adaptation(args: dict[str, Any]) -> dict[str, Any]:
         if workbench.done:
             return _say("The adaptation is already finished.")
-        reason = str(args.get("reason") or "").strip() or "stopped"
-        await asyncio.to_thread(workbench.fail, workbench.stop_code(), reason)
-        return _say("Stopped: the adaptation failed with that reason.")
+        reason = (
+            str(args.get("reason") or "").strip() or "The binding cannot be proved."
+        )
+        workbench.pause_for_help(reason)
+        _finished, said = await workbench.resolve_blocker(approve)
+        return _say(said)
 
     return tool_server(
         name="adaptation",
@@ -1017,6 +1180,7 @@ def binding_server(workbench: Workbench, approve: Approve) -> Any:
             world_rows,
             submit_binding,
             run_proof,
+            request_adaptation_help,
             report_conflicts,
             finish_adaptation,
             stop_adaptation,
