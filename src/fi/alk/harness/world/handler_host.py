@@ -85,14 +85,53 @@ def isolation_mode() -> str | None:
 
 
 def parse_subordinate_ranges(text: str) -> dict[str, list[range]]:
-    """Parse `/etc/subuid` or `/etc/subgid` lines into `{owner: [range(...), ...]}`."""
+    """Parse `/etc/subuid` or `/etc/subgid` lines into `{owner: [range(...), ...]}`.
+
+    Rejects numeric-UID owners and overlapping ranges across different users.
+    """
     parsed: dict[str, list[range]] = {}
-    for line in text.splitlines():
-        owner, _, rest = line.strip().partition(":")
+    seen_ranges: list[tuple[str, range]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        owner, _, rest = line.partition(":")
         start, _, count = rest.partition(":")
-        if owner and start.isdigit() and count.isdigit() and int(count) > 0:
-            parsed.setdefault(owner, []).append(range(int(start), int(start) + int(count)))
+        if not owner:
+            continue
+        if owner.isdigit():
+            raise HandlerHostError(f"numeric owner {owner!r} is not allowed in subordinate ranges")
+        if not (start.isdigit() and count.isdigit() and int(count) > 0):
+            continue
+        new_range = range(int(start), int(start) + int(count))
+        for prev_owner, prev_range in seen_ranges:
+            if prev_owner != owner and prev_range.start < new_range.stop and new_range.start < prev_range.stop:
+                raise HandlerHostError(
+                    f"overlapping subordinate range between {prev_owner!r} ({prev_range}) and {owner!r} ({new_range})"
+                )
+        seen_ranges.append((owner, new_range))
+        parsed.setdefault(owner, []).append(new_range)
     return parsed
+
+
+def check_subordinate_ranges(
+    subuid_path: Path = _SUBUID,
+    subgid_path: Path = _SUBGID,
+) -> None:
+    """Verify the hosted image's subordinate uid/gid allocation matches expectations."""
+    for path in (subuid_path, subgid_path):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise HandlerHostError(f"could not read {path}: {exc}") from exc
+        ranges = parse_subordinate_ranges(text)
+        if ranges.get("svc-control") != [range(165536, 165536 + 65536)]:
+            raise HandlerHostError(f"{path}: unexpected svc-control range {ranges.get('svc-control')!r}")
+        if ranges.get("svc-tools") != [range(655360, 655361)]:
+            raise HandlerHostError(f"{path}: unexpected svc-tools range {ranges.get('svc-tools')!r}")
+        for user in ("svc-agent", "svc-data", "svc-door", "svc-browser"):
+            if user in ranges:
+                raise HandlerHostError(f"{path}: unexpected subordinate range for {user!r}: {ranges[user]!r}")
 
 
 def _subordinate_id(ranges: Path) -> int:
@@ -105,14 +144,14 @@ def _subordinate_id(ranges: Path) -> int:
     except KeyError:
         pass
     try:
-        text = ranges.read_text(encoding="utf-8")
+        lines = ranges.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         raise HandlerHostError(f"could not read {ranges}: {exc}") from exc
-    parsed = parse_subordinate_ranges(text)
-    for line in text.splitlines():
-        owner, _, _ = line.strip().partition(":")
-        if owner in owners and parsed.get(owner):
-            return parsed[owner][0].start
+    for line in lines:
+        owner, _, rest = line.strip().partition(":")
+        start, _, count = rest.partition(":")
+        if owner in owners and start.isdigit() and count.isdigit() and int(count) > 0:
+            return int(start)
     raise HandlerHostError(
         f"user {uid} has no range in {ranges}, so it cannot isolate handlers"
     )

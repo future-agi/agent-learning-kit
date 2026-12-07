@@ -1112,6 +1112,82 @@ def test_exemption_without_verdict_exits_2(tmp_path, monkeypatch):
     assert _run_main_with_report(tmp_path, monkeypatch, (), exemptions_path=bad_exemptions) == 2
 
 
+@pytest.mark.parametrize(
+    "bad_verdict",
+    ["unknown_verdict", "hackable", "ok", "vacuous_untouched", "vacuous_nop", "reference_fails"],
+)
+def test_exemption_invalid_or_fatal_verdict_exits_2(tmp_path, monkeypatch, bad_verdict):
+    bad_exemptions = tmp_path / "bad_exemptions_verdict.json"
+    bad_exemptions.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.gate-exemptions.v1",
+                "worlds": {ENV: {BASE_TASK: {"verdict": bad_verdict, "reason": "Explicit reason"}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _run_main_with_report(tmp_path, monkeypatch, (), exemptions_path=bad_exemptions) == 2
+
+
+def test_exemption_unknown_task_id_exits_2(sealed_retail_single, tmp_path, monkeypatch):
+    _copy_world(sealed_retail_single, tmp_path / "w")
+    archive = ready.pack(tmp_path / "w")
+    sha = hashlib.sha256(archive).hexdigest()
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.ready-environments.v1",
+                "download_url": "file://local/",
+                "environments": [{"name": ENV, "archive": ready.archive_name(ENV), "size": len(archive), "sha256": sha}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_exemptions = tmp_path / "unknown_task_exemptions.json"
+    bad_exemptions.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.gate-exemptions.v1",
+                "worlds": {
+                    ENV: {
+                        "nonexistent-task-id": {
+                            "verdict": "not_settleable",
+                            "reason": "Explicit reason",
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gates, "_download_archive", lambda url: archive)
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    monkeypatch.setattr(gates.StageCustomer, "for_scenario", staticmethod(_customer_factory))
+    monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
+    monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
+
+    code = gates.main(
+        [
+            "--pinned",
+            str(pinned),
+            "--exemptions",
+            str(bad_exemptions),
+            "--jobs",
+            "1",
+            "--runs",
+            "1",
+            "--out",
+            str(tmp_path / "out"),
+            "--yes",
+        ]
+    )
+    assert code == 2
+
+
 def test_unavailable_recovers_on_retry_exits_0(sealed_retail_single, tmp_path, monkeypatch):
     from fi.alk.harness.bundle_releases import BundleReleases
 

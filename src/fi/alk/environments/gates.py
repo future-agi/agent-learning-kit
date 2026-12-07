@@ -49,10 +49,15 @@ DEFAULT_EXEMPTIONS = Path(__file__).with_name("gate_exemptions.json")
 EXEMPTABLE_VERDICTS = frozenset(
     {"not_settleable", "no_reference", "trainer_unsolvable", "flaky", "check_broken"}
 )
+VALID_EXEMPTION_VERDICTS = EXEMPTABLE_VERDICTS | frozenset({"unavailable"})
 
 
 class GateInputError(ValueError):
     """Raised when gate inputs or published artefact checks fail (exit 2)."""
+
+
+class GateExemptionError(GateInputError):
+    """Raised when an exemption entry is invalid or references an unknown task (exit 2)."""
 
 
 def load_exemptions(path: Path) -> dict[str, dict[str, dict[str, str]]]:
@@ -85,8 +90,12 @@ def load_exemptions(path: Path) -> dict[str, dict[str, dict[str, str]]]:
                 )
             verdict = str(entry.get("verdict") or "").strip()
             if not verdict:
-                raise GateInputError(
+                raise GateExemptionError(
                     f"exemption for {world_name!r}/{task_name!r} must include a non-empty 'verdict'"
+                )
+            if verdict not in VALID_EXEMPTION_VERDICTS:
+                raise GateExemptionError(
+                    f"exemption for {world_name!r}/{task_name!r} has invalid verdict {verdict!r}"
                 )
             world_map[str(task_name)] = {"reason": reason, "verdict": verdict}
         out[str(world_name)] = world_map
@@ -494,6 +503,12 @@ def gate_world(
     )
 
     loaded = releases._releases[world]
+    if exemptions:
+        unknown_tasks = sorted(set(exemptions) - set(loaded.scenarios))
+        if unknown_tasks:
+            raise GateExemptionError(
+                f"exemptions reference unknown tasks in {world!r}: {', '.join(unknown_tasks)}"
+            )
     catalogue = loaded.catalogue
     tasks_out: list[TaskGate] = []
     kinds: dict[str, dict[str, int]] = {}
@@ -577,7 +592,7 @@ def gate_world(
 
 def _run_world_job(
     args: tuple[Path, str, Path, int, dict[str, str] | None, Mapping[str, Mapping[str, str]] | None],
-) -> GateReport | tuple[str, str]:
+) -> GateReport | tuple[str, str] | tuple[str, str, str]:
     pinned, world, scratch, runs, roster, world_exemptions = args
     try:
         env_root, suite_root, sha = load_published(pinned, world, scratch)
@@ -590,6 +605,8 @@ def _run_world_job(
             archive_sha256=sha,
             exemptions=world_exemptions,
         )
+    except GateExemptionError as exc:
+        return "exemption_error", world, str(exc)
     except GateInputError as exc:
         return world, f"integrity mismatch: {exc}"
     except Exception as exc:
@@ -712,10 +729,13 @@ def main(argv: list[str] | None = None) -> int:
 
     reports: list[GateReport] = []
     unavailable_worlds: list[tuple[str, str]] = []
+    exemption_errors: list[str] = []
 
-    def _record(item: GateReport | tuple[str, str]) -> None:
-        if isinstance(item, tuple):
-            unavailable_worlds.append(item)
+    def _record(item: GateReport | tuple[str, str] | tuple[str, str, str]) -> None:
+        if isinstance(item, tuple) and len(item) == 3 and item[0] == "exemption_error":
+            exemption_errors.append(item[2])
+        elif isinstance(item, tuple):
+            unavailable_worlds.append((item[0], item[1]))
         else:
             reports.append(item)
             target = args.out / f"{item.world}.json"
@@ -743,6 +763,11 @@ def main(argv: list[str] | None = None) -> int:
                 _record(_run_world_job(job))
             except Exception as exc:
                 _record((job[1], str(exc)))
+
+    if exemption_errors:
+        for err in exemption_errors:
+            print(err, file=sys.stderr)
+        return 2
 
     if not reports:
         summary = _format_summary(reports, unavailable_worlds, roster_used=args.roster is not None)

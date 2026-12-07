@@ -372,9 +372,7 @@ def test_namespace_command_sets_no_new_privs_inside_unshare(monkeypatch, tmp_pat
     assert cmd[idx : idx + 2] == ["setpriv", "--no-new-privs"]
 
 
-def test_parse_subordinate_ranges_and_template_probe(monkeypatch, tmp_path):
-    from pathlib import Path
-
+def test_parse_subordinate_ranges_and_lookup(monkeypatch, tmp_path):
     sample = (
         "ubuntu:100000:65536\n"
         "svc-control:165536:65536\n"
@@ -410,8 +408,72 @@ def test_parse_subordinate_ranges_and_template_probe(monkeypatch, tmp_path):
     with pytest.raises(HandlerHostError, match="no range"):
         handler_host._subordinate_id(subuid)
 
-    template = (Path(__file__).parents[2] / "scripts" / "e2b-template.py").read_text()
-    assert "subordinate-id-ranges" in template
+
+def test_parse_subordinate_ranges_rejects_numeric_uid_and_overlaps():
+    with pytest.raises(HandlerHostError, match="numeric owner"):
+        handler_host.parse_subordinate_ranges("2002:655360:1\n")
+
+    with pytest.raises(HandlerHostError, match="overlapping subordinate range"):
+        handler_host.parse_subordinate_ranges(
+            "ubuntu:100000:65536\nsvc-control:100000:65536\n"
+        )
+
+
+def test_check_subordinate_ranges_passes_and_fails(tmp_path):
+    subuid = tmp_path / "subuid"
+    subgid = tmp_path / "subgid"
+    valid = "ubuntu:100000:65536\nsvc-control:165536:65536\nsvc-tools:655360:1\n"
+    subuid.write_text(valid, encoding="utf-8")
+    subgid.write_text(valid, encoding="utf-8")
+    handler_host.check_subordinate_ranges(subuid, subgid)
+
+    # Fails if svc-agent has a subordinate range.
+    subuid.write_text(valid + "svc-agent:231072:65536\n", encoding="utf-8")
+    with pytest.raises(HandlerHostError, match="svc-agent"):
+        handler_host.check_subordinate_ranges(subuid, subgid)
+
+    # Fails if svc-tools has the wrong range.
+    subuid.write_text("ubuntu:100000:65536\nsvc-control:165536:65536\nsvc-tools:296608:65536\n", encoding="utf-8")
+    with pytest.raises(HandlerHostError, match="svc-tools"):
+        handler_host.check_subordinate_ranges(subuid, subgid)
+
+
+def _extract_python_c_probes(source: str) -> list[str]:
+    import ast
+    import shlex
+
+    tree = ast.parse(source)
+    snippets: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value
+        elif isinstance(node, ast.JoinedStr):
+            text = "".join(
+                part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "x"
+                for part in node.values
+            )
+        else:
+            continue
+        if " -c " not in text:
+            continue
+        try:
+            tokens = shlex.split(text)
+        except ValueError:
+            continue
+        for idx, tok in enumerate(tokens[:-2]):
+            if tok.rsplit("/", 1)[-1] in {"python", "python3"} and tokens[idx + 1] == "-c":
+                snippets.append(tokens[idx + 2])
+    return snippets
+
+
+def test_e2b_template_python_probes_compile():
+    from pathlib import Path
+
+    source = (Path(__file__).parents[2] / "scripts" / "e2b-template.py").read_text(encoding="utf-8")
+    probes = _extract_python_c_probes(source)
+    assert len(probes) >= 6
+    for code in probes:
+        compile(code, "<probe>", "exec")
 
 
 def test_handler_isolation_defaults_off(monkeypatch):

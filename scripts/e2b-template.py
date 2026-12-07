@@ -400,15 +400,7 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
         ),
         (
             "subordinate-id-ranges",
-            (
-                "python -c 'from pathlib import Path; "
-                "from fi.alk.harness.world.handler_host import parse_subordinate_ranges; "
-                "for p in (\"/etc/subuid\", \"/etc/subgid\"): "
-                "r = parse_subordinate_ranges(Path(p).read_text()); "
-                "assert r.get(\"svc-control\") == [range(165536, 165536 + 65536)], (p, r); "
-                "assert r.get(\"svc-tools\") == [range(655360, 655361)], (p, r); "
-                "assert not any(u in r for u in (\"svc-agent\", \"svc-data\", \"svc-door\", \"svc-browser\")), (p, r)'"
-            ),
+            'python3 -c "from fi.alk.harness.world.handler_host import check_subordinate_ranges; check_subordinate_ranges()"',
         ),
         (
             "root-locked-and-no-su-setuid",
