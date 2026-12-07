@@ -31,8 +31,8 @@ const DEADLINE_MS = 600_000;
 const batchInputs = { query: ['q1', 'q2'], response: ['r1', 'r2'] };
 const singleInputs = { query: 'q', response: 'r' };
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const timedOut = (id: string) =>
-    `EVALUATION_INCOMPLETE: timed out after 600 seconds; fetch eval_id ${id} later with Evaluator.getExecution()`;
+const timedOut = (id: string, seconds = 600) =>
+    `EVALUATION_INCOMPLETE: timed out after ${seconds} seconds; fetch eval_id ${id} later with Evaluator.getExecution()`;
 
 type Reply = { status: number; data: any } | Error;
 
@@ -80,6 +80,14 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         });
     };
     const posts = () => mockRequest.mock.calls.filter(call => call[0].method === HttpMethod.POST);
+    // Point the spied transport and the fake clock at this client.
+    const useEvaluator = (client: Evaluator) => {
+        evaluator = client;
+        mockRequest = (evaluator as any).request;
+        mockRequest.mockReset();
+        (evaluator as any)._pollNow = () => now;
+        (evaluator as any)._pollSleep = async (ms: number) => { sleeps.push(ms); now += ms; };
+    };
 
     beforeEach(() => {
         __clearRegistryCache();
@@ -87,14 +95,10 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
             { name: 'factual_accuracy', config: { required_keys: ['query', 'response'] } },
             { name: 'agent_fixture', eval_type: 'agent', config: { required_keys: ['query', 'response'] } },
         ] } });
-        evaluator = new Evaluator({ fiApiKey: 'fixture', fiSecretKey: 'fixture' });
-        mockRequest = (evaluator as any).request;
-        mockRequest.mockReset();
         now = 0;
         sleeps = [];
         getCalls = [];
-        (evaluator as any)._pollNow = () => now;
-        (evaluator as any)._pollSleep = async (ms: number) => { sleeps.push(ms); now += ms; };
+        useEvaluator(new Evaluator({ fiApiKey: 'fixture', fiSecretKey: 'fixture' }));
     });
 
     it('submits a batch once as async and returns polled rows in input order', async () => {
@@ -197,6 +201,52 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(polled.eval_results[0]).toMatchObject({ eval_id: 'id-a', output: 0.8, reason: 'EVALUATION_COMPLETED', failure: false, runtime: 1.5 });
     });
 
+    // A polled record goes through the same parser as a blocking response, so
+    // missing fields get the same defaults and array metadata maps the same way.
+    // The non-number runtime and non-string model check they pass through uncoerced.
+    const sparseRecord = (withId: boolean) => ({
+        ...(withId ? { eval_id: 'id-a' } : {}), input_data: {}, runtime: '1.5', model: { id: 'turing_flash' },
+        value: 0.4, error_localizer_enabled: false, metadata: ['legacy-array-metadata'],
+    });
+    const pollThenBlock = async (record: Record<string, any>) => {
+        route(ack(['id-a']), { 'id-a': [pending, { status: 200, data: { status: true, result: { eval_status: 'completed', result: record } } }] });
+        const polled = await evaluator.evaluate('factual_accuracy', singleInputs);
+        expect(posts()).toHaveLength(1);
+        expect(getCalls.map(call => call.id)).toEqual(['id-a', 'id-a']);
+
+        mockRequest.mockReset();
+        mockRequest.mockImplementation(async (config: any, handler?: any) => {
+            if (config.method !== HttpMethod.POST) throw new Error('unexpected GET');
+            return ResponseHandler.parse({ status: 200, data: { status: true, result: [{ evaluations: [record] }] } } as any, handler);
+        });
+        const blocking = await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
+        return { polled, blocking };
+    };
+
+    it('maps a polled record missing reason, output_type and name exactly as the blocking parser does', async () => {
+        const { polled, blocking } = await pollThenBlock(sparseRecord(true));
+
+        // Same keys (undefined ones included) and same values as the blocking result.
+        expect(polled).toStrictEqual(blocking);
+        // Parsed values are null-prototype snapshots, so spell them out with toEqual.
+        expect(polled.eval_results[0]).toEqual({
+            name: '', output: 0.4, reason: 'EVALUATION_COMPLETED', runtime: '1.5', output_type: undefined, eval_id: 'id-a',
+            model: { id: 'turing_flash' }, error_localizer_enabled: false, error_localizer: null, data: undefined, failure: false,
+            metadata: { usage: {}, cost: {}, explanation: {} }, metrics: undefined,
+        });
+        expect(polled).toMatchObject({ status: 'completed', reasonCode: 'EVALUATION_COMPLETED', warnings: [] });
+    });
+
+    it('fills a missing eval_id from the polled id and otherwise matches the blocking row exactly', async () => {
+        const { polled, blocking } = await pollThenBlock(sparseRecord(false));
+
+        expect(blocking.eval_results[0]?.eval_id).toBeUndefined();
+        expect(polled.eval_results[0]?.eval_id).toBe('id-a');
+        expect(polled).toStrictEqual({ ...blocking, eval_results: [{ ...blocking.eval_results[0], eval_id: 'id-a' }] });
+        expect(polled.eval_results[0]?.name).toBe('');
+        expect(polled.eval_results[0]?.metadata).toEqual({ usage: {}, cost: {}, explanation: {} });
+    });
+
     it('sends a single row with isAsync=false as one blocking request and never polls', async () => {
         mockRequest.mockImplementation(async (config: any, handler?: any) => {
             if (config.method !== HttpMethod.POST) throw new Error('unexpected GET');
@@ -238,17 +288,54 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(result.eval_results[0]?.reason).toContain('id-a');
     });
 
-    it('sends a fresh UUID Idempotency-Key on each POST and none on the GET polls', async () => {
+    it.each([
+        { label: 'per-call', client: undefined, call: 30, used: 30 },
+        { label: 'client', client: 45, call: undefined, used: 45 },
+        { label: 'per-call over client', client: 45, call: 30, used: 30 },
+    ])('times out at the $label pollTimeout and states those seconds in the reason', async ({ client, call, used }) => {
+        if (client !== undefined) useEvaluator(new Evaluator({ fiApiKey: 'fixture', fiSecretKey: 'fixture', pollTimeout: client }));
+        route(ack(['id-a']), { 'id-a': [pending] });
+
+        const result = await evaluator.evaluate('factual_accuracy', singleInputs, call === undefined ? {} : { pollTimeout: call });
+
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0][0].json).not.toHaveProperty('poll_timeout');
+        expect(posts()[0][0].json).not.toHaveProperty('pollTimeout');
+        expect(getCalls.length).toBeGreaterThan(0);
+        expect(getCalls.every(c => c.id === 'id-a' && c.at < used * 1000)).toBe(true);
+        expect(sleeps.reduce((sum, ms) => sum + ms, 0)).toBe(used * 1000);
+        expect(result.status).toBe('incomplete');
+        expect(result.eval_results).toEqual([
+            { name: 'factual_accuracy', output: null, failure: true, reason: timedOut('id-a', used), runtime: 0, eval_id: 'id-a' },
+        ]);
+        expect(result.eval_results[0]?.reason).toContain(`timed out after ${used} seconds`);
+        expect(result.eval_results[0]?.reason).toContain('eval_id id-a');
+        expect(result.eval_results[0]?.reason).toContain('Evaluator.getExecution()');
+    });
+
+    it.each([0, -1, -0.5, NaN, Infinity, -Infinity, '30', null, true])('rejects pollTimeout %p on the client and per call', async value => {
+        expect(() => new Evaluator({ fiApiKey: 'fixture', fiSecretKey: 'fixture', pollTimeout: value as any }))
+            .toThrow('EVALUATION_CONFIG_INVALID');
+        await expect(evaluator.evaluate('factual_accuracy', singleInputs, { pollTimeout: value as any }))
+            .rejects.toThrow('EVALUATION_CONFIG_INVALID');
+        await expect(evaluator.evaluate('factual_accuracy', singleInputs, { pollTimeout: value as any, isAsync: false }))
+            .rejects.toThrow('EVALUATION_CONFIG_INVALID');
+        expect(mockRequest).not.toHaveBeenCalled();
+    });
+
+    it('sends a fresh UUID Idempotency-Key on each POST, whatever isAsync is, and none on the GET polls', async () => {
         route(ack(['id-a']), { 'id-a': [pending, completed('id-a', 0.5)] });
 
         await evaluator.evaluate('factual_accuracy', singleInputs);
         await evaluator.evaluate('factual_accuracy', singleInputs);
         await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
+        await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: true });
 
+        expect(posts().map(call => call[0].json.is_async)).toEqual([true, true, false, true]);
         const keys = posts().map(call => call[0].headers?.['Idempotency-Key']);
-        expect(keys).toHaveLength(3);
+        expect(keys).toHaveLength(4);
         for (const key of keys) expect(key).toMatch(UUID_V4);
-        expect(new Set(keys).size).toBe(3);
+        expect(new Set(keys).size).toBe(4);
         const gets = mockRequest.mock.calls.filter(call => call[0].method === HttpMethod.GET);
         expect(gets.length).toBeGreaterThanOrEqual(3);
         for (const get of gets) expect(get[0]).not.toHaveProperty('headers');
@@ -289,9 +376,9 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(mockRequest).toHaveBeenCalledTimes(1);
         expect(mockRequest.mock.calls[0][0].json.is_async).toBe(isAsync);
         expect(typeof mockRequest.mock.calls[0][1]).toBe('function');
-        // Explicit true keeps its request exactly as before; explicit false carries a key.
-        if (isAsync) expect(mockRequest.mock.calls[0][0]).not.toHaveProperty('headers');
-        else expect(mockRequest.mock.calls[0][0].headers).toEqual({ 'Idempotency-Key': expect.stringMatching(UUID_V4) });
+        // Both explicit values carry a key on their single POST.
+        expect(mockRequest.mock.calls[0][0].headers).toEqual({ 'Idempotency-Key': expect.stringMatching(UUID_V4) });
+        expect(mockRequest.mock.calls[0][0].retry_attempts).toBeUndefined();
         expect(sleeps).toEqual([]);
     });
 

@@ -134,8 +134,9 @@ interface EvalResult {
    * `'EVALUATION_INCOMPLETE'` marks a row still pending, from parsing a
    * response with `EvalResponseHandler` directly. When an omitted-`isAsync`
    * row is not finished by the poll deadline, `evaluate()` gives it a reason
-   * that starts with `'EVALUATION_INCOMPLETE: timed out after 600 seconds'`
-   * and names its `eval_id` (also kept in the `eval_id` field). Local
+   * that starts with `'EVALUATION_INCOMPLETE: timed out after <N> seconds'`,
+   * where `<N>` is the `pollTimeout` used (default 600), and names its
+   * `eval_id` (also kept in the `eval_id` field). Local
    * evaluator results carry the local metric's own reason string.
    */
   reason?: string;
@@ -323,6 +324,13 @@ interface EvaluatorConfig {
   maxQueue?: number;
   /** Maximum concurrent workers for parallel execution (default: 8) */
   maxWorkers?: number;
+  /**
+   * Overall poll deadline in seconds for `evaluate()` calls with `isAsync`
+   * omitted (default: 600). Must be a finite number greater than 0, otherwise
+   * the constructor throws `EVALUATION_CONFIG_INVALID`. A per-call
+   * `EvaluateOptions.pollTimeout` overrides it.
+   */
+  pollTimeout?: number;
   /** Langfuse secret key for observability integration */
   langfuseSecretKey?: string;
   /** Langfuse public key for observability integration */
@@ -360,23 +368,33 @@ interface EvaluateOptions {
    *
    * When omitted (the default): every call, a single row or a batch, is
    * submitted once with `is_async: true` and an `Idempotency-Key` header.
-   * Each returned row is polled (2 s backoff growing to 10 s, one 600 s deadline
-   * for the whole call). `evaluate()` resolves to the same `BatchRunResult`
-   * shape a blocking request gives, rows in input order. A row still running
+   * Each returned row is polled (2 s backoff growing to 10 s, one deadline of
+   * `pollTimeout` seconds, default 600, for the whole call). `evaluate()`
+   * resolves to the same `BatchRunResult` shape a blocking request gives,
+   * rows in input order, each record mapped exactly as the blocking parser
+   * maps it (the polled id fills a missing `eval_id`). A row still running
    * at the deadline comes back failed with no output, its `eval_id`, and a
-   * `reason` saying it timed out after 600 seconds and naming the `eval_id`,
-   * so it can be fetched later with `Evaluator.getExecution(id)`; the batch
-   * `status` is then `'incomplete'`. The submission is never re-sent.
+   * `reason` saying it timed out after that many seconds and naming the
+   * `eval_id`, so it can be fetched later with `Evaluator.getExecution(id)`;
+   * the batch `status` is then `'incomplete'`. The submission is never re-sent.
    *
    * `false`: one blocking request, as before, with an `Idempotency-Key` header.
    *
-   * `true`: one request, unchanged. Explicit `true` does not poll or return a
-   * handle: a pending row comes back with reason
+   * `true`: one request, as before, with an `Idempotency-Key` header. Every
+   * `evaluate()` POST carries a fresh key; GET polls carry none. Explicit
+   * `true` does not poll or return a handle: a pending row comes back with reason
    * `'EVALUATION_RESULT_INVALID'` and no `eval_id`, and the batch status is
    * `'incomplete'`. To receive a pollable handle, use `Evaluator.submit()`
    * instead, then call `Execution.wait()`.
    */
   isAsync?: boolean;
+  /**
+   * Overall poll deadline in seconds for this call when `isAsync` is omitted;
+   * overrides `EvaluatorConfig.pollTimeout` (default 600). Must be a finite
+   * number greater than 0, otherwise `evaluate()` rejects with
+   * `EVALUATION_CONFIG_INVALID`. Not used when `isAsync` is set.
+   */
+  pollTimeout?: number;
   /** Enable error localization to identify specific failure points */
   errorLocalizer?: boolean;
   /** Eval-specific configuration, e.g. { k: 3 } for retrieval metrics (recall_at_k, precision_at_k, ndcg_at_k) */

@@ -480,6 +480,8 @@ class EvalDelegateScanner(BaseScanner):
                     eval_templates=[eval_name],
                     inputs=cloud_input,
                     timeout=self.timeout,
+                    # Blocking: a guardrail must answer within self.timeout, not a 600 s poll.
+                    is_async=False,
                 )
                 if result.eval_results:
                     # A refused row decides even if the server put other rows first.

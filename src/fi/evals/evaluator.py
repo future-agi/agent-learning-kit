@@ -1,6 +1,7 @@
 import inspect
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -14,12 +15,17 @@ from fi.api.types import HttpMethod, RequestConfig
 from fi.evals.execution import Execution, _normalize_status, _STATUS_MAP
 from fi.evals.templates import EvalTemplate
 from fi.evals.types import BatchRunResult, EvalResult, _exception_failure
-from fi.utils.errors import EvaluationBatchDenied, EvaluationRefused, InvalidAuthError
+from fi.utils.errors import (
+    EvaluationBatchDenied,
+    EvaluationRefused,
+    InvalidAuthError,
+    InvalidValueType,
+)
 from fi.utils.routes import Routes
 
 # When is_async is omitted, every evaluation (a single row or a batch) is sent
 # once with is_async=True and each row is polled: backoff from 2 s up to 10 s,
-# with one deadline for the whole call.
+# with one deadline for the whole call (the default; see poll_timeout).
 _ASYNC_POLL_DEADLINE = 600.0
 _ASYNC_POLL_FIRST_DELAY = 2.0
 _ASYNC_POLL_MAX_DELAY = 10.0
@@ -53,6 +59,27 @@ def _batch_size(inputs: Any) -> int:
         if isinstance(first, list):
             return len(first)
     return 1
+
+
+def _valid_poll_timeout(value: Any) -> float:
+    """A poll deadline in seconds: a finite number greater than 0."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise InvalidValueType(
+            value_name="poll_timeout",
+            value=value,
+            correct_type="a finite number of seconds greater than 0",
+        )
+    return float(value)
+
+
+def _format_seconds(seconds: float) -> str:
+    """Seconds as written by the caller: 600.0 as "600", 2.5 as "2.5"."""
+    return str(int(seconds)) if float(seconds).is_integer() else str(seconds)
 
 
 def _as_runtime(value: Any) -> int:
@@ -230,6 +257,7 @@ class Evaluator(APIKeyAuth):
         fi_api_key: Optional[str] = None,
         fi_secret_key: Optional[str] = None,
         fi_base_url: Optional[str] = None,
+        poll_timeout: float = _ASYNC_POLL_DEADLINE,
         **kwargs,
     ) -> None:
         """
@@ -239,6 +267,12 @@ class Evaluator(APIKeyAuth):
             fi_api_key: API key
             fi_secret_key: Secret key
             fi_base_url: Base URL
+            poll_timeout: Deadline in seconds (default 600) for polling the
+                rows of an :py:meth:`evaluate` call made with ``is_async``
+                unset; one deadline covers every row of the call. Must be a
+                finite number greater than 0, otherwise ``InvalidValueType``
+                is raised. A call can override it with its own
+                ``poll_timeout``.
 
         Keyword Args:
             timeout: Optional timeout value in seconds (default: 200)
@@ -248,6 +282,7 @@ class Evaluator(APIKeyAuth):
             langfuse_public_key: Optional Langfuse public key
             langfuse_host: Optional Langfuse host
         """
+        self._poll_timeout = _valid_poll_timeout(poll_timeout)
         super().__init__(fi_api_key, fi_secret_key, fi_base_url, **kwargs)
         self._max_workers = kwargs.get("max_workers", 8)  # Default to 8 if not provided
         
@@ -281,6 +316,7 @@ class Evaluator(APIKeyAuth):
         is_async: Optional[bool] = None,
         error_localizer: Optional[bool] = False,
         eval_config: Optional[Dict[str, Any]] = None,
+        poll_timeout: Optional[float] = None,
         **kwargs,
     ) -> BatchRunResult:
         """
@@ -297,24 +333,41 @@ class Evaluator(APIKeyAuth):
                 single row or a batch (rows counted as the backend does: the
                 length of the first input value when it is a list), is sent
                 once as an async evaluation and every row is polled until it
-                finishes, for at most 600 s in total. The result has the same
-                shape as a blocking evaluation. ``True`` returns only the
-                acknowledgement (each row's ``eval_id``, no output); fetch the
-                result later with :py:meth:`get_eval_result` or
-                :py:meth:`get_execution`. ``False`` blocks on one request.
-                The evaluation POST of an unset or ``False`` call carries an
-                ``Idempotency-Key`` header, a new UUID4 for each call.
+                finishes, for at most ``poll_timeout`` seconds in total. A
+                completed row is mapped exactly as a blocking evaluation maps
+                it, with the same defaults for missing fields, except that a
+                missing ``eval_id`` is filled with the polled id. ``True``
+                returns only the acknowledgement (each row's ``eval_id``, no
+                output); fetch the result later with
+                :py:meth:`get_eval_result` or :py:meth:`get_execution`.
+                ``False`` blocks on one request. Every evaluation POST
+                (unset, ``True`` or ``False``) carries an ``Idempotency-Key``
+                header, a new UUID4 for each call; the polls carry none.
+            poll_timeout: Deadline in seconds for polling the rows when
+                ``is_async`` is unset. ``None`` (the default) uses the
+                client's ``poll_timeout`` (600 unless set on the
+                :py:class:`Evaluator`). Must be a finite number greater than
+                0, otherwise ``InvalidValueType`` is raised before anything
+                is sent.
         Returns:
             BatchRunResult containing evaluation results, one per row in input
             order. A polled row that has not finished by the deadline has
             ``output=None``, its ``eval_id`` and a reason saying it timed out
-            after the deadline and naming that id; a row whose status cannot
-            be read also names its id. Neither is sent again.
+            after the deadline in seconds actually used, naming that id and
+            how to fetch it later with :py:meth:`get_eval_result`; a row whose
+            status cannot be read also names its id. Neither is sent again.
 
         Raises:
+            InvalidValueType: If ``poll_timeout`` is not a finite number
+                greater than 0
             ValidationError: If the inputs do not match the evaluation templates
             Exception: If the API request fails
         """
+        deadline_seconds = (
+            self._poll_timeout
+            if poll_timeout is None
+            else _valid_poll_timeout(poll_timeout)
+        )
         if platform:
             if isinstance(eval_templates, str) and isinstance(inputs, dict) and custom_eval_name:
                 return self._configure_evaluations(
@@ -413,11 +466,9 @@ class Evaluator(APIKeyAuth):
         row_count = _batch_size(inputs)
         poll_rows = is_async is None
         send_async = bool(is_async) or poll_rows
-        # One key per evaluate() call, on the evaluation POST only (never on
-        # the polls). A connect retry of that POST reuses it.
-        post_headers = (
-            {"Idempotency-Key": str(uuid.uuid4())} if not is_async else None
-        )
+        # One key per evaluate() call, whatever is_async is, on the evaluation
+        # POST only (never on the polls). A connect retry of that POST reuses it.
+        post_headers = {"Idempotency-Key": str(uuid.uuid4())}
 
         final_api_payload = {
             "eval_name": eval_name,
@@ -536,7 +587,8 @@ class Evaluator(APIKeyAuth):
             # The POST is never sent again; only each row's status is read.
             all_results.extend(
                 self._poll_async_rows(
-                    accepted, eval_name, timeout or self._default_timeout
+                    accepted, eval_name, timeout or self._default_timeout,
+                    deadline_seconds,
                 )
             )
 
@@ -563,16 +615,18 @@ class Evaluator(APIKeyAuth):
         accepted: List[Optional[EvalResult]],
         eval_name: str,
         request_timeout: float,
+        poll_timeout: float = _ASYNC_POLL_DEADLINE,
     ) -> List[EvalResult]:
         """Poll every accepted row until it finishes or the call's deadline passes.
 
+        ``poll_timeout`` is the deadline in seconds for all rows together.
         Returns one result per accepted row, in the same order. Never raises
         and never sends the evaluation again: a row still running at the
         deadline comes back with ``output=None``, its ``eval_id`` and a reason
-        saying it timed out after the deadline and naming that id, so the
-        caller can fetch it later.
+        saying it timed out after ``poll_timeout`` seconds and naming that id,
+        so the caller can fetch it later.
         """
-        deadline = self._clock() + _ASYNC_POLL_DEADLINE
+        deadline = self._clock() + poll_timeout
         results: List[Optional[EvalResult]] = [None] * len(accepted)
         names: Dict[int, str] = {}
         pending: Dict[int, str] = {}
@@ -611,7 +665,7 @@ class Evaluator(APIKeyAuth):
                     results[index] = row
                     del pending[index]
 
-        waited = int(_ASYNC_POLL_DEADLINE)
+        waited = _format_seconds(poll_timeout)
         for index, eval_id in pending.items():
             logging.getLogger(__name__).warning(
                 f"Evaluation {eval_id} timed out after {waited} seconds and "
@@ -687,17 +741,16 @@ class Evaluator(APIKeyAuth):
 
         try:
             if status == "completed":
-                return status, EvalResult(
-                    name=_optional_str(record.get("name")) or name,
-                    output=record.get("output", record.get("value")),
-                    reason=_optional_str(record.get("reason")),
-                    runtime=_as_runtime(record.get("runtime")),
-                    output_type=_optional_str(record.get("output_type")),
-                    eval_id=str(record.get("eval_id") or eval_id),
-                    model=_optional_str(record.get("model")),
-                    error_localizer_enabled=record.get("error_localizer_enabled"),
-                    error_localizer=record.get("error_localizer"),
-                )
+                # The blocking parser maps the record, so a polled row has the
+                # same fields and defaults ("" for a missing name, reason or
+                # output_type; runtime and model as received), except that a
+                # missing eval_id is filled with the polled id.
+                row, = EvalResponseHandler.convert_to_batch_results(
+                    {"result": [{"evaluations": [record]}]}
+                ).eval_results
+                if not row.eval_id:
+                    row = row.model_copy(update={"eval_id": eval_id})
+                return status, row
             # Failed: the same shape as a refused or failed synchronous row.
             # A denial gets the status the backend would have answered a
             # blocking request with: 429 for a rate limit, 402 for a usage limit.

@@ -37,7 +37,7 @@ from fi.api.types import HttpMethod, RequestConfig
 from fi.evals.core.engines import _extract_result
 from fi.evals.evaluator import EvalResponseHandler, Evaluator
 from fi.evals.types import BatchRunResult, EvalResult
-from fi.utils.errors import DatasetNotFoundError, EvaluationBatchDenied
+from fi.utils.errors import DatasetNotFoundError, EvaluationBatchDenied, InvalidValueType
 
 EVAL_NAME = "synthetic_eval"
 EVAL_ROUTE = "/sdk/api/v1/new-eval/"
@@ -448,14 +448,54 @@ def test_rows_unfinished_at_the_deadline_name_their_eval_id_and_are_not_resent(m
     assert unfinished.poll_failure == "unfinished"
 
 
-def test_no_get_starts_with_less_than_two_seconds_left(monkeypatch):
-    monkeypatch.setattr("fi.evals.evaluator._ASYNC_POLL_DEADLINE", 3.5)
+def test_no_get_starts_with_less_than_two_seconds_left():
     with _FakeBackend([_accepted("row-0", "row-1")]) as backend:
-        result = _evaluate(backend, ["a", "b"])
+        result = _evaluate(backend, ["a", "b"], poll_timeout=3.5)
 
     assert not backend.gets  # the initial sleep left only 1.5 s for both phases
     assert [row.eval_id for row in result.eval_results] == ["row-0", "row-1"]
     assert all(row.output is None and "did not finish" in row.reason for row in result.eval_results)
+    assert all("timed out after 3.5 seconds" in row.reason for row in result.eval_results)
+
+
+@pytest.mark.parametrize("client, per_call", [(30, None), (600, 30), (5, 30)],
+                         ids=["client", "per-call", "per-call-over-client"])
+def test_custom_poll_timeout_times_out_at_that_deadline_and_names_it(client, per_call):
+    clock = _FakeClock()
+    with _FakeBackend([_accepted("row-0")], {"row-0": [_running()]}) as backend:
+        evaluator = Evaluator(
+            fi_api_key=API_KEY, fi_secret_key="synthetic-secret-key",
+            fi_base_url=backend.url, timeout=10, poll_timeout=client,
+        )
+        evaluator._clock = clock.monotonic
+        evaluator._sleep = clock.sleep
+        options = {} if per_call is None else {"poll_timeout": per_call}
+        result = _evaluate(backend, ["a"], evaluator=evaluator, **options)
+
+    # Polled for 30 s, not 600 (or 5): the last sleep is cut to the 6 s left.
+    assert [post["is_async"] for post in backend.posts] == [True]
+    assert clock.sleeps == [2.0, 4.0, 8.0, 10.0, 6.0] and clock.now == 30
+    assert backend.gets == ["row-0"] * 4
+    row, = result.eval_results
+    assert row.output is None and row.eval_id == "row-0" and row.poll_failure == "unfinished"
+    assert "Evaluation row-0 timed out after 30 seconds" in row.reason
+    assert "get_eval_result('row-0')" in row.reason
+    assert "600" not in row.reason
+
+
+@pytest.mark.parametrize("value", [0, -1, 0.0, float("nan"), float("inf"), "30", True, None])
+def test_invalid_poll_timeout_is_rejected(value):
+    with _FakeBackend([_accepted("row-0")], {"row-0": [_row("row-0", "completed", "Passed")]}) as backend:
+        with pytest.raises(InvalidValueType, match="poll_timeout"):
+            Evaluator(
+                fi_api_key=API_KEY, fi_secret_key="synthetic-secret-key",
+                fi_base_url=backend.url, poll_timeout=value,
+            )
+        if value is not None:  # None per call means "use the client's"
+            with pytest.raises(InvalidValueType, match="poll_timeout"):
+                _evaluate(backend, ["a"], poll_timeout=value)
+
+    assert backend.posts == [] and backend.gets == []  # nothing is sent
 
 
 @pytest.mark.parametrize(
@@ -630,6 +670,39 @@ def test_single_row_polled_by_default_has_the_blocking_result_shape():
     assert polled.eval_results[0].poll_failure is blocking.eval_results[0].poll_failure is None
 
 
+@pytest.mark.parametrize("with_eval_id", [True, False], ids=["eval-id", "no-eval-id"])
+def test_polled_row_maps_a_sparse_record_like_the_blocking_parser(with_eval_id):
+    # No name, reason or output_type; runtime as a numeric string; no model.
+    record = {
+        "input_data": {"text": "x"},
+        "runtime": "7",
+        "value": "Passed",
+        "error_localizer_enabled": False,
+    }
+    if with_eval_id:
+        record["eval_id"] = "row-0"
+    with _FakeBackend([(200, {"status": True, "result": [{"evaluations": [record]}]})]) as backend:
+        blocking, = _evaluate(backend, ["a"], is_async=False).eval_results
+
+    polled_reply = (200, {"status": True, "result": {"eval_status": "COMPLETED", "result": record}})
+    polls = {"row-0": [(200, {"status": True, "result": {
+        "eval_status": "PROCESSING", "result": "Evaluation is being processed."}}), polled_reply]}
+    with _FakeBackend([_accepted("row-0")], polls) as backend:
+        polled, = _evaluate(backend, ["a"]).eval_results
+    assert backend.gets == ["row-0", "row-0"]
+
+    assert (blocking.name, blocking.reason, blocking.output_type, blocking.model) == ("", "", "", None)
+    assert blocking.runtime == 7 and blocking.output == "Passed"
+    assert polled.poll_failure is blocking.poll_failure is None
+    # The caller needs the id, so the polled one fills a missing eval_id.
+    assert blocking.eval_id == ("row-0" if with_eval_id else "")
+    assert polled.eval_id == "row-0"
+    polled_row = polled.model_dump(exclude={"eval_id"})
+    blocking_row = blocking.model_dump(exclude={"eval_id"})
+    assert polled_row == blocking_row
+    assert {k: type(v) for k, v in polled_row.items()} == {k: type(v) for k, v in blocking_row.items()}
+
+
 def test_single_row_with_explicit_is_async_false_is_one_blocking_request():
     clock = _FakeClock()
     with _FakeBackend([_ran(1)]) as backend:
@@ -672,7 +745,7 @@ def test_empty_batch_with_is_async_omitted_is_sent_once_as_async(ids):
 
 
 def test_idempotency_key_is_a_new_uuid_per_call_on_the_post_only():
-    replies = [_accepted("row-0"), _accepted("row-1"), _ran(1), _accepted("row-2")]
+    replies = [_accepted("row-0"), _accepted("row-1"), _ran(1), _accepted("row-2"), _accepted("row-3")]
     polls = {
         "row-0": [_running(), _row("row-0", "completed", "Passed")],
         "row-1": [_row("row-1", "completed", "Passed")],
@@ -683,12 +756,14 @@ def test_idempotency_key_is_a_new_uuid_per_call_on_the_post_only():
         _evaluate(backend, ["a"], evaluator=evaluator)
         _evaluate(backend, ["a"], evaluator=evaluator, is_async=False)
         _evaluate(backend, ["a"], evaluator=evaluator, is_async=True)
+        _evaluate(backend, ["a"], evaluator=evaluator, is_async=True)
 
-    assert [post["is_async"] for post in backend.posts] == [True, True, False, True]
-    keys = backend.post_keys[:3]
+    assert [post["is_async"] for post in backend.posts] == [True, True, False, True, True]
+    keys = backend.post_keys
+    assert len(keys) == 5
+    # Every evaluation POST carries a key, an explicit is_async=True one included.
     assert all(k is not None and str(uuid.UUID(k)) == k and uuid.UUID(k).version == 4 for k in keys)
-    assert len(set(keys)) == 3  # never reused across calls
-    assert backend.post_keys[3] is None  # an explicit is_async=True submit is unchanged
+    assert len(set(keys)) == 5  # never reused across calls
     assert backend.gets == ["row-0", "row-0", "row-1"]
     assert backend.get_keys == [None, None, None]
 
