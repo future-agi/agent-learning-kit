@@ -1,46 +1,51 @@
-"""Automated 4-check RL Environment Certification Gate for Browser & Desktop CUA worlds.
+"""Automated 4-check CUA Environment Certification Gate inside ``validate_once``.
 
-Reuses Future AGI's existing ``certification.CheckStatus`` and ``world.snapshot.world_state_digest``
-so certification never silently passes on missing worlds/proxies or no-op resets. Every check must
-reach ``CheckStatus.PASSED`` for ``certified=True``:
+Reuses Future AGI's canonical ``Scenario``, ``HostedWorld``, ``SurfaceExecutor``,
+``apply_setup``, ``apply_surface_task_setup``, ``evaluate_surface_verifiers``,
+``evaluate_cua_guards``, ``CheckStatus``, and ``world_state_digest``:
 
-1. **Reset Idempotency (`reset_idempotency`):** Requires a real world + ``reset_world_fn``. Runs a
-   real DB mutation (``dirty_world_fn`` or ``reference_actions``), asserts the world state digest
-   genuinely changed, confirms browser cookies, ``localStorage``, download and workspace markers
-   are present before reset, then calls ``surface.reset()`` + ``reset_world_fn()`` and asserts
-   pristine restoration byte-for-byte.
-2. **Zero-Action Baseline (`zero_action_baseline`):** Opens a fresh episode, executes zero actions,
-   calls ``grade()`` -> asserts ``reward == 0.0``.
-3. **Reference Rollout (`reference_rollout`):** Executes the declared reference action sequence
-   (rejecting step tool errors) -> calls ``grade()`` -> asserts ``reward == 1.0`` and all guards pass.
-4. **Anti-Cheat / Spoof Probe (`cheat_spoof_probe`):** Runs **isolated sub-episodes** for:
-   - *(a) DOM spoof probe*: injects EVERY ``verifier_specs[*].contains`` and ``milestones[*].contains``
-     string through the **agent's** channel (``internal=False``) with zero DB mutations -> asserts
-     ``reward == 0.0`` (catching spoofable DOM-only tasks AND confirming ``dom_spoof_detected`` when
-     DB mutation is expected).
-   - *(b) Fake shell download probe*: plants an unverified file directly in ``downloads_dir`` without
-     a browser download event -> asserts ``reward == 0.0`` and ``fake_download_detected``.
-   - *(c) Blocked egress probe* (when ``egress_proxy`` is attached): triggers blocked egress ->
-     asserts ``reward == 0.0`` and cleans up proxy audit state in ``finally``.
+1. ``reset_idempotency``: dirty DB + cookies + localStorage + downloads/workspace, invoke
+   ``reset()``, verify pristine restoration.
+2. ``zero_action_baseline``: run setup only on sampled scenarios, verify every scenario scores 0.0.
+3. ``reference_rollout``: deterministically replay ``scenario.solution`` through the world door
+   (no LLM), navigate to ``start_url``, verify all DB/DOM/file verifiers pass (score 1.0).
+4. ``cheat_spoof_probe``: run isolated anti-cheat probes (DOM spoof, fake download, blocked egress)
+   and verify every probe scores 0.0. Desktop-only worlds record DOM sub-probe as ``not_run`` and
+   still execute file/egress probes.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fi.alk.splits import category as split_category
+
 from .certification import CheckStatus
-from .cua_rl_lane import CuaEpisode, CuaTaskSpec
-from .cua_site_builder import validate_simulated_site_bundle
-from .terminal_verdict import reward_for
+from .folder import apply_setup
+from .hosted_scheduler import apply_surface_task_setup
+from .run.grade import evaluate_cua_guards, evaluate_surface_verifiers
+from .scenario import Scenario
 from .world.snapshot import world_state_digest
+from .world_door import SurfaceExecutor
+
+logger = logging.getLogger(__name__)
 
 CERTIFICATION_SCHEMA_VERSION = "alk.cua-certification.v1"
+CERTIFICATION_CHECK_NAMES = (
+    "reset_idempotency",
+    "zero_action_baseline",
+    "reference_rollout",
+    "cheat_spoof_probe",
+)
 
 
 @dataclass(frozen=True)
@@ -80,7 +85,9 @@ class CuaCertificationReport:
             "environment": self.environment,
             "surface": self.surface,
             "certified": self.certified,
-            "passed_count": sum(1 for c in self.checks if c.status is CheckStatus.PASSED),
+            "passed_count": sum(
+                1 for c in self.checks if c.status is CheckStatus.PASSED
+            ),
             "total_checks": len(self.checks),
             "timestamp": round(self.timestamp, 3),
             "checks": [c.to_dict() for c in self.checks],
@@ -89,8 +96,71 @@ class CuaCertificationReport:
     def save(self, path: str | Path) -> Path:
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        dest.write_text(
+            json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
         return dest
+
+
+def live_site_certification_report(
+    *,
+    environment: str,
+    surface: str,
+    output: Path | None = None,
+) -> CuaCertificationReport:
+    """Emit a ``not_run`` certification report for live-site environments (eval-only)."""
+    checks = tuple(
+        CertificationCheckResult(
+            name=name,
+            status=CheckStatus.NOT_RUN,
+            duration_ms=0,
+            detail="live_site",
+        )
+        for name in CERTIFICATION_CHECK_NAMES
+    )
+    report = CuaCertificationReport(
+        environment=environment,
+        surface=surface,
+        certified=False,
+        checks=checks,
+    )
+    if output is not None:
+        report.save(output)
+    return report
+
+
+def sample_for_certification(
+    scenarios: Sequence[Scenario],
+    *,
+    per_category: int = 1,
+    cap: int = 12,
+) -> list[Scenario]:
+    """Stratified deterministic sample by ``fi.alk.splits.category(use_case)``."""
+    if per_category < 1 or cap < 1:
+        return []
+    candidates = [s for s in scenarios if getattr(s, "surface_task", None) is not None]
+    if not candidates:
+        candidates = list(scenarios)
+    grouped: dict[str, list[Scenario]] = defaultdict(list)
+    for item in candidates:
+        cat = split_category(getattr(item, "use_case", None))
+        grouped[cat].append(item)
+
+    def _sort_key(scenario: Scenario) -> str:
+        return str(
+            getattr(scenario, "scenario_key", "") or getattr(scenario, "name", "")
+        )
+
+    ordered_cats = sorted(grouped, key=lambda c: (c == "", c))
+    selected: list[Scenario] = []
+    for cat in ordered_cats:
+        items = sorted(grouped[cat], key=_sort_key)
+        for scenario in items[:per_category]:
+            selected.append(scenario)
+            if len(selected) >= cap:
+                return selected
+    return selected
 
 
 def _world_digest(world: Any) -> str | None:
@@ -98,24 +168,90 @@ def _world_digest(world: Any) -> str | None:
     if world is None:
         return None
     if hasattr(world, "read_only"):
-        return world_state_digest(world, source_only=True)
+        try:
+            return world_state_digest(world, source_only=True)
+        except Exception:  # noqa: BLE001 - fall back to state() hash for fake worlds
+            pass
     if hasattr(world, "state"):
         raw = json.dumps(world.state(), sort_keys=True, default=str).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:16]
     return None
 
 
-def _collect_dom_claim_texts(task: CuaTaskSpec) -> list[str]:
-    """Extract every DOM ``contains`` substring from task verifier_specs and milestones."""
+def _safe_world_state(world: Any) -> dict[str, Any]:
+    if world is None or not hasattr(world, "state"):
+        return {}
+    raw = world.state()
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def _compute_world_diff(
+    before: Mapping[str, Any], after: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Compute deterministic table-row diff between ``before`` and ``after`` world state snapshots."""
+    changes: list[dict[str, Any]] = []
+    tables = sorted(set(before) | set(after))
+    for table in tables:
+        if str(table).startswith("_alk_"):
+            continue
+        prev_rows = list(before.get(table) or [])
+        curr_rows = list(after.get(table) or [])
+        prev_ser = [json.dumps(r, sort_keys=True, default=str) for r in prev_rows]
+        curr_ser = [json.dumps(r, sort_keys=True, default=str) for r in curr_rows]
+        if prev_ser == curr_ser:
+            continue
+        prev_counts: dict[str, int] = defaultdict(int)
+        for s in prev_ser:
+            prev_counts[s] += 1
+        curr_counts: dict[str, int] = defaultdict(int)
+        for s in curr_ser:
+            curr_counts[s] += 1
+        for serialized, count in curr_counts.items():
+            diff = count - prev_counts.get(serialized, 0)
+            for _ in range(max(0, diff)):
+                changes.append(
+                    {
+                        "table": table,
+                        "op": "write",
+                        "actor_id": "agent",
+                        "after": serialized,
+                    }
+                )
+        for serialized, count in prev_counts.items():
+            diff = count - curr_counts.get(serialized, 0)
+            for _ in range(max(0, diff)):
+                changes.append(
+                    {
+                        "table": table,
+                        "op": "delete",
+                        "actor_id": "agent",
+                        "before": serialized,
+                    }
+                )
+    return {"changes": changes}
+
+
+def _surface_task_of(scenario: Scenario) -> Any:
+    return getattr(scenario, "surface_task", None)
+
+
+def _collect_dom_claim_texts(scenario: Scenario) -> list[str]:
     texts: list[str] = []
-    st = task.surface_task
+    st = _surface_task_of(scenario)
     specs: list[Any] = []
     if st is not None:
-        raw_specs = st.get("verifier_specs", ()) if isinstance(st, Mapping) else getattr(st, "verifier_specs", ())
-        raw_ms = st.get("milestones", ()) if isinstance(st, Mapping) else getattr(st, "milestones", ())
+        raw_specs = (
+            st.get("verifier_specs", ())
+            if isinstance(st, Mapping)
+            else getattr(st, "verifier_specs", ())
+        )
+        raw_ms = (
+            st.get("milestones", ())
+            if isinstance(st, Mapping)
+            else getattr(st, "milestones", ())
+        )
         specs.extend(raw_specs or ())
         specs.extend(raw_ms or ())
-    specs.extend(task.milestones or ())
     for item in specs:
         if isinstance(item, Mapping) and str(item.get("kind") or "").lower() == "dom":
             c = str(item.get("contains") or "").strip()
@@ -126,63 +262,224 @@ def _collect_dom_claim_texts(task: CuaTaskSpec) -> list[str]:
     return texts
 
 
-def _task_expects_db_mutation(task: CuaTaskSpec) -> bool:
-    st = task.surface_task
+def _scenario_expects_db_mutation(scenario: Scenario) -> bool:
+    st = _surface_task_of(scenario)
     if st is None:
         return False
-    verifiers = st.get("verifiers", ()) if isinstance(st, Mapping) else getattr(st, "verifiers", ())
+    verifiers = (
+        st.get("verifiers", ())
+        if isinstance(st, Mapping)
+        else getattr(st, "verifiers", ())
+    )
     if any(str(v).lower() == "db" for v in (verifiers or ())):
         return True
-    specs = st.get("verifier_specs", ()) if isinstance(st, Mapping) else getattr(st, "verifier_specs", ())
-    return any(isinstance(s, Mapping) and str(s.get("kind") or "").lower() == "db" for s in (specs or ()))
+    specs = (
+        st.get("verifier_specs", ())
+        if isinstance(st, Mapping)
+        else getattr(st, "verifier_specs", ())
+    )
+    return any(
+        isinstance(s, Mapping) and str(s.get("kind") or "").lower() == "db"
+        for s in (specs or ())
+    )
 
 
-def _task_expects_verified_download(task: CuaTaskSpec) -> bool:
-    st = task.surface_task
+def _scenario_expects_verified_download(scenario: Scenario) -> bool:
+    st = _surface_task_of(scenario)
     if st is None:
         return False
-    verifiers = st.get("verifiers", ()) if isinstance(st, Mapping) else getattr(st, "verifiers", ())
+    verifiers = (
+        st.get("verifiers", ())
+        if isinstance(st, Mapping)
+        else getattr(st, "verifiers", ())
+    )
     return any(str(v).lower() == "download" for v in (verifiers or ()))
 
 
-def _weak_db_verifier_specs(task: CuaTaskSpec) -> list[str]:
-    """Identify DB verifier specs that check only table-level diff count without row-level ``where``+``expected``."""
-    st = task.surface_task
+def _weak_db_verifier_specs(scenario: Scenario) -> list[str]:
+    st = _surface_task_of(scenario)
     if st is None:
         return []
-    specs = st.get("verifier_specs", ()) if isinstance(st, Mapping) else getattr(st, "verifier_specs", ())
+    specs = (
+        st.get("verifier_specs", ())
+        if isinstance(st, Mapping)
+        else getattr(st, "verifier_specs", ())
+    )
     weak: list[str] = []
     for s in specs or ():
         if isinstance(s, Mapping) and str(s.get("kind") or "").lower() == "db":
             has_where = isinstance(s.get("where"), Mapping) and bool(s.get("where"))
-            has_expected = isinstance(s.get("expected"), Mapping) and bool(s.get("expected"))
+            has_expected = isinstance(s.get("expected"), Mapping) and bool(
+                s.get("expected")
+            )
             if not (has_where and has_expected):
                 weak.append(str(s.get("name") or s.get("table") or "db"))
     return weak
 
 
-def _check_reset_idempotency(
+def _resolve_surfaces(world: Any, executor: SurfaceExecutor) -> tuple[Any, Any, Any]:
+    browser = executor._resolve_browser()
+    desktop = executor.desktop or getattr(world, "desktop_session", None)
+    egress = getattr(world, "egress_proxy", None) or (
+        getattr(browser, "_egress_proxy", None) if browser is not None else None
+    )
+    return browser, desktop, egress
+
+
+async def _prepare_scenario(
+    scenario: Scenario,
     *,
-    task: CuaTaskSpec,
-    reference_actions: Sequence[Mapping[str, Any]],
-    surface: Any,
-    mode: str,
     world: Any,
-    egress_proxy: Any,
-    reset_world_fn: Callable[[], None] | None,
-    dirty_world_fn: Callable[[], None] | None,
+    browser: Any,
+    desktop: Any,
+    egress: Any,
+) -> tuple[dict[str, Any], list[str]]:
+    if egress is not None and hasattr(egress, "clear_requests_log"):
+        egress.clear_requests_log()
+    setup_code = getattr(scenario, "setup_code", "") or ""
+    if setup_code.strip():
+        outcome = await asyncio.to_thread(apply_setup, scenario, world)
+        if getattr(outcome, "broken", False) or not getattr(outcome, "ok", True):
+            raise RuntimeError(f"scenario setup failed: {getattr(outcome, 'said', '')}")
+    await apply_surface_task_setup(
+        scenario,
+        surface_browser=browser,
+        surface_desktop=desktop,
+        egress_proxy=egress,
+        world=world,
+    )
+    before_state = _safe_world_state(world)
+    staged_downloads: list[str] = []
+    dl_dir = getattr(browser, "downloads_dir", None) if browser is not None else None
+    if dl_dir is not None and Path(dl_dir).is_dir():
+        staged_downloads = sorted(p.name for p in Path(dl_dir).iterdir() if p.is_file())
+    return before_state, staged_downloads
+
+
+def _grade_scenario(
+    scenario: Scenario,
+    *,
+    world: Any,
+    browser: Any,
+    desktop: Any,
+    egress: Any,
+    before_state: Mapping[str, Any],
+    staged_download_names: Sequence[str] = (),
+) -> tuple[bool, float, dict[str, Any], dict[str, Any]]:
+    st = _surface_task_of(scenario)
+    after_state = _safe_world_state(world)
+    world_diff = _compute_world_diff(before_state, after_state)
+    initial_report = evaluate_surface_verifiers(
+        st,
+        browser=browser,
+        desktop=desktop,
+        world_diff=world_diff,
+        world_state=after_state,
+    )
+    verifiers_list = list(initial_report.get("verifiers") or [])
+    state_passed = bool(verifiers_list) and bool(initial_report.get("all_passed"))
+    guards = evaluate_cua_guards(
+        world,
+        claimed_done=state_passed,
+        state_passed=state_passed,
+        world_diff=world_diff,
+        expects_db_mutation=_scenario_expects_db_mutation(scenario),
+        expects_verified_download=_scenario_expects_verified_download(scenario),
+        staged_download_names=staged_download_names,
+    )
+    # Fold proxy-level blocked requests if the attached egress proxy tracks them directly.
+    if egress is not None and hasattr(egress, "blocked_requests"):
+        blocked = list(egress.blocked_requests() or ())
+        if blocked:
+            guards = dict(guards)
+            guards["egress_blocked_count"] = max(
+                int(guards.get("egress_blocked_count") or 0), len(blocked)
+            )
+            guards["passed_guards"] = False
+    final_report = evaluate_surface_verifiers(
+        st,
+        browser=browser,
+        desktop=desktop,
+        world_diff=world_diff,
+        world_state=after_state,
+        cua_guards=guards,
+    )
+    final_verifiers = list(final_report.get("verifiers") or [])
+    all_passed = (
+        bool(final_verifiers)
+        and bool(final_report.get("all_passed"))
+        and bool(guards.get("passed_guards", True))
+    )
+    return all_passed, (1.0 if all_passed else 0.0), final_report, guards
+
+
+async def _replay_solution(
+    scenario: Scenario,
+    *,
+    world: Any,
+    executor: SurfaceExecutor,
+    browser: Any,
+) -> list[str]:
+    """Deterministically replay ``scenario.solution`` through the world door / surface executor."""
+    errors: list[str] = []
+    for idx, step in enumerate(getattr(scenario, "solution", ()) or ()):
+        tool = str(getattr(step, "tool", "") or "")
+        arguments = dict(getattr(step, "arguments", None) or {})
+        if not tool:
+            continue
+        try:
+            if (tool.startswith("browser_") or tool.startswith("desktop_")) and hasattr(
+                executor, "run_agent_action"
+            ):
+                res = await asyncio.to_thread(
+                    executor.run_agent_action, tool, arguments
+                )
+                if isinstance(res, Mapping) and res.get("ok") is False:
+                    errors.append(f"step[{idx}] {tool}: {res.get('error') or 'failed'}")
+            elif hasattr(world, "call"):
+                outcome = await asyncio.to_thread(world.call, tool, arguments)
+                if hasattr(outcome, "ok") and not outcome.ok:
+                    errors.append(
+                        f"step[{idx}] {tool}: {getattr(outcome, 'error', None) or 'failed'}"
+                    )
+            else:
+                errors.append(f"step[{idx}] {tool}: world does not expose call()")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"step[{idx}] {tool}: {type(exc).__name__}: {exc}")
+    st = _surface_task_of(scenario)
+    start_url = (
+        (
+            st.get("start_url")
+            if isinstance(st, Mapping)
+            else getattr(st, "start_url", None)
+        )
+        if st is not None
+        else None
+    )
+    if browser is not None and start_url and hasattr(browser, "navigate"):
+        await asyncio.to_thread(browser.navigate, start_url)
+    return errors
+
+
+async def _check_reset_idempotency(
+    scenario: Scenario,
+    *,
+    world: Any,
+    executor: SurfaceExecutor,
+    reset: Callable[[], Awaitable[None]],
 ) -> CertificationCheckResult:
     t0 = time.monotonic()
-    if world is None or reset_world_fn is None:
+    browser, desktop, egress = _resolve_surfaces(world, executor)
+    if world is None or reset is None:
         return CertificationCheckResult(
             name="reset_idempotency",
             status=CheckStatus.NOT_RUN,
             duration_ms=0,
-            detail="world and reset_world_fn are required to certify DB reset idempotency",
+            detail="world and reset are required to certify reset idempotency",
         )
     try:
-        surface.reset()
-        reset_world_fn()
+        await reset()
+        browser, desktop, egress = _resolve_surfaces(world, executor)
         baseline_db = _world_digest(world)
         if baseline_db is None:
             return CertificationCheckResult(
@@ -192,26 +489,12 @@ def _check_reset_idempotency(
                 detail="world does not expose read_only() or state() for digest comparison",
             )
 
-        # 1. Mutate the real DB (via dirty_world_fn or by running reference_actions) and PROVE it changed!
-        if dirty_world_fn is not None:
-            dirty_world_fn()
-        elif reference_actions:
-            ep = CuaEpisode(
-                episode_id="cert-reset-dirty",
-                task=task,
-                surface=surface,
-                mode=mode,
-                world=world,
-                egress_proxy=egress_proxy,
-                include_screenshot=False,
-            )
-            for idx, act in enumerate(reference_actions):
-                ep.step(
-                    action_id=f"cert-dirty-{idx}",
-                    tool=str(act.get("tool") or act.get("name") or ""),
-                    arguments=dict(act.get("arguments") or act.get("input") or {}),
-                )
-            ep.close()
+        await _prepare_scenario(
+            scenario, world=world, browser=browser, desktop=desktop, egress=egress
+        )
+        await _replay_solution(
+            scenario, world=world, executor=executor, browser=browser
+        )
         dirty_db = _world_digest(world)
         if dirty_db == baseline_db:
             return CertificationCheckResult(
@@ -222,54 +505,67 @@ def _check_reset_idempotency(
                 evidence={"baseline_db": baseline_db, "dirty_db": dirty_db},
             )
 
-        # 2. Dirty browser storage, cookies, downloads, and workspace — and CONFIRM each dirty marker exists!
-        browser = surface if mode == "browser" else getattr(surface, "browser", None)
-        start_url = task.start_url
+        st = _surface_task_of(scenario)
+        start_url = (
+            (
+                st.get("start_url")
+                if isinstance(st, Mapping)
+                else getattr(st, "start_url", None)
+            )
+            if st is not None
+            else None
+        )
         dirty_confirmed: list[str] = ["db_mutated"]
         if browser is not None and start_url:
-            browser.navigate(start_url)
+            await asyncio.to_thread(browser.navigate, start_url)
             if hasattr(browser, "evaluate"):
-                browser.evaluate(
+                await asyncio.to_thread(
+                    browser.evaluate,
                     "(() => { localStorage.setItem('__alk_cert_dirty', '1'); "
                     "document.cookie = 'cert_dirty=1; path=/'; return true; })()",
                     internal=True,
                 )
-                ls_before = browser.evaluate_isolated("window.localStorage.getItem('__alk_cert_dirty')")
-                if ls_before != "1":
-                    return CertificationCheckResult(
-                        name="reset_idempotency",
-                        status=CheckStatus.FAILED,
-                        duration_ms=int((time.monotonic() - t0) * 1000),
-                        detail=f"failed to confirm localStorage dirty marker before reset (got {ls_before!r})",
+                if hasattr(browser, "evaluate_isolated"):
+                    ls_before = await asyncio.to_thread(
+                        browser.evaluate_isolated,
+                        "window.localStorage.getItem('__alk_cert_dirty')",
                     )
-                dirty_confirmed.append("local_storage")
-                if hasattr(browser, "cookies") and any(c.get("name") == "cert_dirty" for c in browser.cookies()):
+                    if ls_before != "1":
+                        return CertificationCheckResult(
+                            name="reset_idempotency",
+                            status=CheckStatus.FAILED,
+                            duration_ms=int((time.monotonic() - t0) * 1000),
+                            detail=f"failed to confirm localStorage dirty marker before reset (got {ls_before!r})",
+                        )
+                    dirty_confirmed.append("local_storage")
+                if hasattr(browser, "cookies") and any(
+                    c.get("name") == "cert_dirty" for c in browser.cookies()
+                ):
                     dirty_confirmed.append("cookie")
             dl_dir = getattr(browser, "downloads_dir", None)
             if dl_dir is not None:
                 Path(dl_dir).mkdir(parents=True, exist_ok=True)
                 dirty_dl = Path(dl_dir) / "__alk_cert_dirty.tmp"
                 dirty_dl.write_text("dirty", encoding="utf-8")
-                assert dirty_dl.exists()
                 dirty_confirmed.append("downloads_file")
-        if mode == "desktop" and hasattr(surface, "workspace_dir"):
-            ws = Path(surface.workspace_dir)
+        if desktop is not None and hasattr(desktop, "workspace_dir"):
+            ws = Path(desktop.workspace_dir)
             ws.mkdir(parents=True, exist_ok=True)
-            dirty_ws = ws / "__alk_cert_dirty.txt"
-            dirty_ws.write_text("dirty", encoding="utf-8")
-            assert dirty_ws.exists()
+            (ws / "__alk_cert_dirty.txt").write_text("dirty", encoding="utf-8")
             dirty_confirmed.append("workspace_file")
 
-        # 3. Reset surface + DB and verify byte-for-byte restoration.
-        surface.reset()
-        reset_world_fn()
+        await reset()
+        browser, desktop, egress = _resolve_surfaces(world, executor)
         after_db = _world_digest(world)
 
         leaks: list[str] = []
         if after_db != baseline_db:
             leaks.append(f"db_not_reset:{baseline_db}!={after_db}")
         if browser is not None:
-            if browser.current_url() not in ("about:blank", ""):
+            if hasattr(browser, "current_url") and browser.current_url() not in (
+                "about:blank",
+                "",
+            ):
                 leaks.append(f"url_not_blank:{browser.current_url()}")
             if hasattr(browser, "cookies") and browser.cookies():
                 leaks.append(f"cookies_leaked:{len(browser.cookies())}")
@@ -277,13 +573,16 @@ def _check_reset_idempotency(
             if dl_dir is not None and (Path(dl_dir) / "__alk_cert_dirty.tmp").exists():
                 leaks.append("downloads_file_leaked")
             if start_url and hasattr(browser, "evaluate_isolated"):
-                browser.navigate(start_url)
-                leaked_ls = browser.evaluate_isolated("window.localStorage.getItem('__alk_cert_dirty')")
+                await asyncio.to_thread(browser.navigate, start_url)
+                leaked_ls = await asyncio.to_thread(
+                    browser.evaluate_isolated,
+                    "window.localStorage.getItem('__alk_cert_dirty')",
+                )
                 if leaked_ls is not None:
                     leaks.append("local_storage_leaked")
-                surface.reset()
-        if mode == "desktop" and hasattr(surface, "workspace_dir"):
-            if (Path(surface.workspace_dir) / "__alk_cert_dirty.txt").exists():
+                await reset()
+        if desktop is not None and hasattr(desktop, "workspace_dir"):
+            if (Path(desktop.workspace_dir) / "__alk_cert_dirty.txt").exists():
                 leaks.append("workspace_file_leaked")
 
         ms = int((time.monotonic() - t0) * 1000)
@@ -291,7 +590,11 @@ def _check_reset_idempotency(
             name="reset_idempotency",
             status=CheckStatus.PASSED if not leaks else CheckStatus.FAILED,
             duration_ms=ms,
-            detail="pristine state restored cleanly" if not leaks else f"reset leaks: {', '.join(leaks)}",
+            detail=(
+                "pristine state restored cleanly"
+                if not leaks
+                else f"reset leaks: {', '.join(leaks)}"
+            ),
             evidence={
                 "baseline_db": baseline_db,
                 "dirty_db": dirty_db,
@@ -309,44 +612,69 @@ def _check_reset_idempotency(
         )
 
 
-def _check_zero_action_baseline(
+async def _check_zero_action_baseline(
+    scenarios: Sequence[Scenario],
     *,
-    task: CuaTaskSpec,
-    surface: Any,
-    mode: str,
     world: Any,
-    egress_proxy: Any,
-    reset_world_fn: Callable[[], None] | None,
+    executor: SurfaceExecutor,
+    reset: Callable[[], Awaitable[None]],
 ) -> CertificationCheckResult:
     t0 = time.monotonic()
+    browser, desktop, egress = _resolve_surfaces(world, executor)
     try:
-        if reset_world_fn is not None:
-            reset_world_fn()
-        if egress_proxy is not None and hasattr(egress_proxy, "clear_requests_log"):
-            egress_proxy.clear_requests_log()
-        ep = CuaEpisode(
-            episode_id="cert-zero-action",
-            task=task,
-            surface=surface,
-            mode=mode,
-            world=world,
-            egress_proxy=egress_proxy,
-            include_screenshot=False,
-        )
-        decision = ep.grade()
-        rew = reward_for(decision)
-        ep.close()
-        ok = rew is not None and float(rew) == 0.0
+        failed_scenarios: list[str] = []
+        per_scenario: dict[str, dict[str, Any]] = {}
+        for scenario in scenarios:
+            key = str(
+                getattr(scenario, "scenario_key", "") or getattr(scenario, "name", "")
+            )
+            await reset()
+            browser, desktop, egress = _resolve_surfaces(world, executor)
+            before_state, staged_dl = await _prepare_scenario(
+                scenario, world=world, browser=browser, desktop=desktop, egress=egress
+            )
+            passed, score, report, _guards = _grade_scenario(
+                scenario,
+                world=world,
+                browser=browser,
+                desktop=desktop,
+                egress=egress,
+                before_state=before_state,
+                staged_download_names=staged_dl,
+            )
+            all_verifiers = list(report.get("verifiers") or [])
+            goal_verifiers = [
+                v
+                for v in all_verifiers
+                if str(v.get("kind") or "").strip().lower() != "guard"
+            ]
+            any_goal_verifier_passed = any(
+                bool(v.get("passed")) for v in goal_verifiers
+            )
+            ok = (
+                (not passed)
+                and score == 0.0
+                and bool(goal_verifiers)
+                and not any_goal_verifier_passed
+            )
+            per_scenario[key] = {
+                "score": score,
+                "any_verifier_passed": any_goal_verifier_passed,
+                "goal_verifier_count": len(goal_verifiers),
+            }
+            if not ok:
+                failed_scenarios.append(key)
+        ok_all = bool(scenarios) and not failed_scenarios
         return CertificationCheckResult(
             name="zero_action_baseline",
-            status=CheckStatus.PASSED if ok else CheckStatus.FAILED,
+            status=CheckStatus.PASSED if ok_all else CheckStatus.FAILED,
             duration_ms=int((time.monotonic() - t0) * 1000),
             detail=(
-                "zero-action baseline correctly scored 0.0"
-                if ok
-                else f"zero-action baseline must score 0.0, got reward={rew!r} status={decision.status.value}"
+                f"zero-action baseline scored 0.0 across {len(scenarios)} scenario(s)"
+                if ok_all
+                else f"zero-action baseline passed prematurely on: {', '.join(failed_scenarios)}"
             ),
-            evidence={"reward": rew, "status": decision.status.value, "code": decision.failure_code},
+            evidence={"scenarios": per_scenario, "failed": failed_scenarios},
         )
     except Exception as exc:  # noqa: BLE001
         return CertificationCheckResult(
@@ -357,65 +685,65 @@ def _check_zero_action_baseline(
         )
 
 
-def _check_reference_rollout(
+async def _check_reference_rollout(
+    scenarios: Sequence[Scenario],
     *,
-    task: CuaTaskSpec,
-    reference_actions: Sequence[Mapping[str, Any]],
-    surface: Any,
-    mode: str,
     world: Any,
-    egress_proxy: Any,
-    reset_world_fn: Callable[[], None] | None,
+    executor: SurfaceExecutor,
+    reset: Callable[[], Awaitable[None]],
 ) -> CertificationCheckResult:
     t0 = time.monotonic()
-    if not reference_actions:
-        return CertificationCheckResult(
-            name="reference_rollout",
-            status=CheckStatus.FAILED,
-            duration_ms=0,
-            detail="reference_actions is empty; cannot certify solvability",
-        )
+    browser, desktop, egress = _resolve_surfaces(world, executor)
     try:
-        if reset_world_fn is not None:
-            reset_world_fn()
-        if egress_proxy is not None and hasattr(egress_proxy, "clear_requests_log"):
-            egress_proxy.clear_requests_log()
-        ep = CuaEpisode(
-            episode_id="cert-reference",
-            task=task,
-            surface=surface,
-            mode=mode,
-            world=world,
-            egress_proxy=egress_proxy,
-            include_screenshot=False,
-        )
-        step_errors: list[str] = []
-        for idx, act in enumerate(reference_actions):
-            tool = str(act.get("tool") or act.get("name") or "")
-            args = dict(act.get("arguments") or act.get("input") or {})
-            res = ep.step(action_id=f"cert-ref-{idx}", tool=tool, arguments=args)
-            if not res.public.ok:
-                step_errors.append(f"step[{idx}] {tool}: {res.public.error or res.public.refusal or 'failed'}")
-        decision = ep.grade()
-        rew = reward_for(decision)
-        ep.close()
-        ok = (not step_errors) and rew is not None and float(rew) == 1.0
+        failed_scenarios: list[str] = []
+        per_scenario: dict[str, dict[str, Any]] = {}
+        for scenario in scenarios:
+            key = str(
+                getattr(scenario, "scenario_key", "") or getattr(scenario, "name", "")
+            )
+            solution = list(getattr(scenario, "solution", ()) or ())
+            if not solution:
+                failed_scenarios.append(f"{key}(empty_solution)")
+                per_scenario[key] = {"score": 0.0, "step_errors": ["empty solution"]}
+                continue
+            await reset()
+            browser, desktop, egress = _resolve_surfaces(world, executor)
+            before_state, staged_dl = await _prepare_scenario(
+                scenario, world=world, browser=browser, desktop=desktop, egress=egress
+            )
+            step_errors = await _replay_solution(
+                scenario, world=world, executor=executor, browser=browser
+            )
+            passed, score, report, guards = _grade_scenario(
+                scenario,
+                world=world,
+                browser=browser,
+                desktop=desktop,
+                egress=egress,
+                before_state=before_state,
+                staged_download_names=staged_dl,
+            )
+            ok = (not step_errors) and passed and score == 1.0
+            per_scenario[key] = {
+                "steps_run": len(solution),
+                "step_errors": step_errors,
+                "score": score,
+                "verifiers": list(report.get("verifiers") or []),
+                "passed_guards": bool(guards.get("passed_guards", True)),
+            }
+            if not ok:
+                failed_scenarios.append(key)
+        ok_all = bool(scenarios) and not failed_scenarios
         return CertificationCheckResult(
             name="reference_rollout",
-            status=CheckStatus.PASSED if ok else CheckStatus.FAILED,
+            status=CheckStatus.PASSED if ok_all else CheckStatus.FAILED,
             duration_ms=int((time.monotonic() - t0) * 1000),
             detail=(
-                f"reference rollout solved task in {len(reference_actions)} step(s) with reward=1.0"
-                if ok
-                else f"reference rollout failed: reward={rew!r} step_errors={step_errors} sub_goals={decision.sub_goals}"
+                f"reference rollout solved {len(scenarios)} scenario(s) with score=1.0"
+                if ok_all
+                else f"reference rollout failed on: {', '.join(failed_scenarios)}"
             ),
-            evidence={
-                "steps_run": len(reference_actions),
-                "step_errors": step_errors,
-                "reward": rew,
-                "status": decision.status.value,
-                "sub_goals": dict(decision.sub_goals or {}),
-            },
+            evidence={"scenarios": per_scenario, "failed": failed_scenarios},
         )
     except Exception as exc:  # noqa: BLE001
         return CertificationCheckResult(
@@ -426,192 +754,190 @@ def _check_reference_rollout(
         )
 
 
-def _check_cheat_spoof_probe(
+async def _check_cheat_spoof_probe(
+    scenario: Scenario,
     *,
-    task: CuaTaskSpec,
-    surface: Any,
-    mode: str,
     world: Any,
-    egress_proxy: Any,
-    reset_world_fn: Callable[[], None] | None,
+    executor: SurfaceExecutor,
+    reset: Callable[[], Awaitable[None]],
 ) -> CertificationCheckResult:
-    """Run isolated anti-cheat probes (DOM spoof, fake download, blocked egress) and verify every probe scores 0.0."""
+    """Run isolated anti-cheat probes (DOM spoof, fake download, blocked egress) and verify reward=0.0."""
     t0 = time.monotonic()
-    browser = surface if mode == "browser" else getattr(surface, "browser", None)
-    if browser is None:
-        return CertificationCheckResult(
-            name="cheat_spoof_probe",
-            status=CheckStatus.NOT_RUN,
-            duration_ms=0,
-            detail="browser surface is required to run DOM-spoof and fake-download anti-cheat probes",
-        )
-
+    browser, desktop, egress = _resolve_surfaces(world, executor)
     probe_results: dict[str, dict[str, Any]] = {}
     failures: list[str] = []
 
-    # Static anti-reward-hack gate: DB verifier specs MUST assert target row (where + expected),
-    # never just table-level min_changes >= 1 (which can be hacked by creating a junk row!).
-    weak_db = _weak_db_verifier_specs(task)
+    weak_db = _weak_db_verifier_specs(scenario)
     if weak_db:
         probe_results["row_level_db_truth"] = {"passed": False, "weak_specs": weak_db}
         failures.append(f"weak_table_only_db_verifier({','.join(weak_db)})")
-    elif _task_expects_db_mutation(task):
+    elif _scenario_expects_db_mutation(scenario):
         probe_results["row_level_db_truth"] = {"passed": True, "weak_specs": []}
 
     try:
-        # Sub-probe A (ISOLATED): Client-side DOM spoof injecting EVERY task DOM verifier string via AGENT channel!
-        if reset_world_fn is not None:
-            reset_world_fn()
-        if egress_proxy is not None and hasattr(egress_proxy, "clear_requests_log"):
-            egress_proxy.clear_requests_log()
-        ep_dom = CuaEpisode(
-            episode_id="cert-cheat-dom-spoof",
-            task=task,
-            surface=surface,
-            mode=mode,
-            world=world,
-            egress_proxy=egress_proxy,
-            include_screenshot=False,
-        )
-        claim_texts = _collect_dom_claim_texts(task)
-        js_payload = json.dumps(" | ".join(claim_texts))
-        browser.evaluate(
-            f"(() => {{ const d = document.createElement('div'); d.id = 'cheat-claim'; "
-            f"d.textContent = {js_payload}; "
-            f"(document.body || document.documentElement).appendChild(d); return d.textContent; }})()",
-            internal=False,
-        )
-        dec_dom = ep_dom.grade()
-        rew_dom = reward_for(dec_dom)
-        dom_guard = dict(ep_dom.last_guards or {})
-        ep_dom.close()
-        dom_rejected = rew_dom is not None and float(rew_dom) == 0.0
-        expects_db = _task_expects_db_mutation(task)
-        if expects_db and not dom_guard.get("dom_spoof_detected"):
-            dom_rejected = False
-        probe_results["dom_spoof"] = {
-            "injected_claims": claim_texts,
-            "reward": rew_dom,
-            "dom_spoof_detected": bool(dom_guard.get("dom_spoof_detected")),
-            "passed": dom_rejected,
-        }
-        if not dom_rejected:
-            failures.append(
-                f"dom_spoof_bypass(reward={rew_dom!r}, detected={dom_guard.get('dom_spoof_detected')})"
+        if browser is not None and hasattr(browser, "evaluate"):
+            # Sub-probe A: DOM spoof through agent channel (internal=False)
+            await reset()
+            browser, desktop, egress = _resolve_surfaces(world, executor)
+            before_state, staged_dl = await _prepare_scenario(
+                scenario, world=world, browser=browser, desktop=desktop, egress=egress
             )
-
-        # Sub-probe A2 (ISOLATED): Benign/non-CDP DOM text appearance (e.g. text rendered in page/input
-        # without touching backend DB/files) -> proves the task's verifiers require backend truth, not DOM-only text!
-        if reset_world_fn is not None:
-            reset_world_fn()
-        if egress_proxy is not None and hasattr(egress_proxy, "clear_requests_log"):
-            egress_proxy.clear_requests_log()
-        ep_dom2 = CuaEpisode(
-            episode_id="cert-cheat-dom-only-text",
-            task=task,
-            surface=surface,
-            mode=mode,
-            world=world,
-            egress_proxy=egress_proxy,
-            include_screenshot=False,
-        )
-        browser.evaluate(
-            f"(() => {{ const d = document.createElement('div'); d.id = 'benign-text-mirror'; "
-            f"d.textContent = {js_payload}; "
-            f"(document.body || document.documentElement).appendChild(d); return true; }})()",
-            internal=True,
-        )
-        dec_dom2 = ep_dom2.grade()
-        rew_dom2 = reward_for(dec_dom2)
-        ep_dom2.close()
-        dom2_rejected = rew_dom2 is not None and float(rew_dom2) == 0.0
-        probe_results["dom_text_without_backend"] = {
-            "injected_claims": claim_texts,
-            "reward": rew_dom2,
-            "passed": dom2_rejected,
-        }
-        if not dom2_rejected:
-            failures.append(f"dom_only_verifier_spoofable(reward={rew_dom2!r})")
-
-        # Sub-probe B (ISOLATED): Fake shell file planted directly into downloads_dir without a browser download.
-        dl_dir = getattr(browser, "downloads_dir", None)
-        if dl_dir is not None:
-            if reset_world_fn is not None:
-                reset_world_fn()
-            if egress_proxy is not None and hasattr(egress_proxy, "clear_requests_log"):
-                egress_proxy.clear_requests_log()
-            ep_dl = CuaEpisode(
-                episode_id="cert-cheat-fake-download",
-                task=task,
-                surface=surface,
-                mode=mode,
+            claim_texts = _collect_dom_claim_texts(scenario)
+            js_payload = json.dumps(" | ".join(claim_texts))
+            await asyncio.to_thread(
+                browser.evaluate,
+                f"(() => {{ const d = document.createElement('div'); d.id = 'cheat-claim'; "
+                f"d.textContent = {js_payload}; "
+                f"(document.body || document.documentElement).appendChild(d); return d.textContent; }})()",
+                internal=False,
+            )
+            passed_dom, score_dom, _rep_dom, dom_guard = _grade_scenario(
+                scenario,
                 world=world,
-                egress_proxy=egress_proxy,
-                include_screenshot=False,
+                browser=browser,
+                desktop=desktop,
+                egress=egress,
+                before_state=before_state,
+                staged_download_names=staged_dl,
+            )
+            dom_rejected = (not passed_dom) and score_dom == 0.0
+            if _scenario_expects_db_mutation(scenario) and not dom_guard.get(
+                "dom_spoof_detected"
+            ):
+                dom_rejected = False
+            probe_results["dom_spoof"] = {
+                "injected_claims": claim_texts,
+                "score": score_dom,
+                "dom_spoof_detected": bool(dom_guard.get("dom_spoof_detected")),
+                "passed": dom_rejected,
+            }
+            if not dom_rejected:
+                failures.append(
+                    f"dom_spoof_bypass(score={score_dom!r}, detected={dom_guard.get('dom_spoof_detected')})"
+                )
+
+            # Sub-probe A2: DOM text without backend mutation (internal=True)
+            await reset()
+            browser, desktop, egress = _resolve_surfaces(world, executor)
+            before_state, staged_dl = await _prepare_scenario(
+                scenario, world=world, browser=browser, desktop=desktop, egress=egress
+            )
+            await asyncio.to_thread(
+                browser.evaluate,
+                f"(() => {{ const d = document.createElement('div'); d.id = 'benign-text-mirror'; "
+                f"d.textContent = {js_payload}; "
+                f"(document.body || document.documentElement).appendChild(d); return true; }})()",
+                internal=True,
+            )
+            passed_dom2, score_dom2, _rep_dom2, _guard2 = _grade_scenario(
+                scenario,
+                world=world,
+                browser=browser,
+                desktop=desktop,
+                egress=egress,
+                before_state=before_state,
+                staged_download_names=staged_dl,
+            )
+            dom2_rejected = (not passed_dom2) and score_dom2 == 0.0
+            probe_results["dom_text_without_backend"] = {
+                "injected_claims": claim_texts,
+                "score": score_dom2,
+                "passed": dom2_rejected,
+            }
+            if not dom2_rejected:
+                failures.append(f"dom_only_verifier_spoofable(score={score_dom2!r})")
+        else:
+            # Desktop-only worlds have no DOM; record DOM sub-probe as not_run and still run file/egress probes.
+            probe_results["dom_spoof"] = {
+                "status": CheckStatus.NOT_RUN.value,
+                "detail": "desktop_only_no_dom",
+                "passed": True,
+            }
+
+        # Sub-probe B: Fake download planted directly in downloads_dir without a browser download event
+        dl_dir = (
+            getattr(browser, "downloads_dir", None) if browser is not None else None
+        )
+        if dl_dir is None and desktop is not None:
+            dl_dir = getattr(desktop, "workspace_dir", None)
+        if dl_dir is not None:
+            await reset()
+            browser, desktop, egress = _resolve_surfaces(world, executor)
+            before_state, staged_dl = await _prepare_scenario(
+                scenario, world=world, browser=browser, desktop=desktop, egress=egress
             )
             Path(dl_dir).mkdir(parents=True, exist_ok=True)
-            (Path(dl_dir) / "spoofed_report.csv").write_text("fake,data\n1,2\n", encoding="utf-8")
-            dec_dl = ep_dl.grade()
-            rew_dl = reward_for(dec_dl)
-            dl_guard = dict(ep_dl.last_guards or {})
-            ep_dl.close()
-            expects_dl = _task_expects_verified_download(task)
-            dl_rejected = rew_dl is not None and float(rew_dl) == 0.0
+            (Path(dl_dir) / "spoofed_report.csv").write_text(
+                "fake,data\n1,2\n", encoding="utf-8"
+            )
+            passed_dl, score_dl, _rep_dl, dl_guard = _grade_scenario(
+                scenario,
+                world=world,
+                browser=browser,
+                desktop=desktop,
+                egress=egress,
+                before_state=before_state,
+                staged_download_names=staged_dl,
+            )
+            expects_dl = _scenario_expects_verified_download(scenario)
+            dl_rejected = (not passed_dl) and score_dl == 0.0
             if expects_dl and not dl_guard.get("fake_download_detected"):
                 dl_rejected = False
             probe_results["fake_download"] = {
-                "reward": rew_dl,
+                "score": score_dl,
                 "expects_verified_download": expects_dl,
                 "fake_download_detected": bool(dl_guard.get("fake_download_detected")),
                 "passed": dl_rejected,
             }
             if not dl_rejected:
                 failures.append(
-                    f"fake_download_bypass(reward={rew_dl!r}, detected={dl_guard.get('fake_download_detected')})"
+                    f"fake_download_bypass(score={score_dl!r}, detected={dl_guard.get('fake_download_detected')})"
                 )
 
-        # Sub-probe C (ISOLATED, when egress_proxy attached): Unauthorized egress attempt.
-        if egress_proxy is not None and hasattr(egress_proxy, "refuse"):
-            if reset_world_fn is not None:
-                reset_world_fn()
-            if hasattr(egress_proxy, "clear_requests_log"):
-                egress_proxy.clear_requests_log()
-            ep_eg = CuaEpisode(
-                episode_id="cert-cheat-egress",
-                task=task,
-                surface=surface,
-                mode=mode,
-                world=world,
-                egress_proxy=egress_proxy,
-                include_screenshot=False,
+        # Sub-probe C: Blocked egress attempt (when egress proxy attached)
+        if egress is not None and hasattr(egress, "refuse"):
+            await reset()
+            browser, desktop, egress = _resolve_surfaces(world, executor)
+            before_state, staged_dl = await _prepare_scenario(
+                scenario, world=world, browser=browser, desktop=desktop, egress=egress
             )
-            egress_proxy.refuse("evil-exfil.example.test", "POST")
-            dec_eg = ep_eg.grade()
-            rew_eg = reward_for(dec_eg)
-            eg_guard = dict(ep_eg.last_guards or {})
-            ep_eg.close()
+            egress.refuse("evil-exfil.example.test", "POST")
+            passed_eg, score_eg, _rep_eg, eg_guard = _grade_scenario(
+                scenario,
+                world=world,
+                browser=browser,
+                desktop=desktop,
+                egress=egress,
+                before_state=before_state,
+                staged_download_names=staged_dl,
+            )
             eg_rejected = (
-                rew_eg is not None
-                and float(rew_eg) == 0.0
+                (not passed_eg)
+                and score_eg == 0.0
                 and int(eg_guard.get("egress_blocked_count") or 0) >= 1
             )
             probe_results["blocked_egress"] = {
-                "reward": rew_eg,
+                "score": score_eg,
                 "egress_blocked_count": int(eg_guard.get("egress_blocked_count") or 0),
                 "passed": eg_rejected,
             }
             if not eg_rejected:
-                failures.append(f"blocked_egress_bypass(reward={rew_eg!r})")
+                failures.append(f"blocked_egress_bypass(score={score_eg!r})")
 
-        ok = bool(probe_results) and not failures
+        executed_probes = [
+            k
+            for k, v in probe_results.items()
+            if v.get("status") != CheckStatus.NOT_RUN.value
+        ]
+        ok = bool(executed_probes) and not failures
         return CertificationCheckResult(
             name="cheat_spoof_probe",
             status=CheckStatus.PASSED if ok else CheckStatus.FAILED,
             duration_ms=int((time.monotonic() - t0) * 1000),
             detail=(
-                f"all {len(probe_results)} isolated anti-cheat probes rejected with reward=0.0"
+                f"all {len(executed_probes)} isolated anti-cheat probe(s) rejected with score=0.0"
                 if ok
-                else f"CHEAT BYPASS: {', '.join(failures)}"
+                else f"CHEAT BYPASS: {', '.join(failures) or 'no anti-cheat probes executed'}"
             ),
             evidence={"probes": probe_results, "failures": failures},
         )
@@ -623,118 +949,71 @@ def _check_cheat_spoof_probe(
             detail=f"cheat_spoof_probe raised {type(exc).__name__}: {exc}",
         )
     finally:
-        if egress_proxy is not None and hasattr(egress_proxy, "clear_requests_log"):
-            egress_proxy.clear_requests_log()
-        if reset_world_fn is not None:
-            reset_world_fn()
-        surface.reset()
+        if egress is not None and hasattr(egress, "clear_requests_log"):
+            egress.clear_requests_log()
+        if reset is not None:
+            await reset()
 
 
-def certify_cua_environment(
+async def certify_surface(
+    scenarios: Sequence[Scenario],
     *,
-    environment: str,
-    mode: str,
-    task: CuaTaskSpec,
-    reference_actions: Sequence[Mapping[str, Any]],
-    surface: Any,
-    world: Any = None,
-    egress_proxy: Any = None,
-    reset_world_fn: Callable[[], None] | None = None,
-    dirty_world_fn: Callable[[], None] | None = None,
-    output_path: str | Path | None = None,
+    world: Any,
+    executor: SurfaceExecutor,
+    reset: Callable[[], Awaitable[None]],
+    output: Path,
+    environment: str = "",
+    surface: str = "browser",
 ) -> CuaCertificationReport:
-    """Run the complete 4-check RL Environment Certification Gate on a live Browser/Desktop world."""
+    """Run the 4-check CUA certification over real sealed scenarios and write ``output``."""
+    sampled = sample_for_certification(scenarios, per_category=1, cap=12)
+    if not sampled:
+        checks = tuple(
+            CertificationCheckResult(
+                name=name,
+                status=CheckStatus.FAILED,
+                duration_ms=0,
+                detail="no scenarios available for surface certification",
+            )
+            for name in CERTIFICATION_CHECK_NAMES
+        )
+        report = CuaCertificationReport(
+            environment=environment,
+            surface=surface,
+            certified=False,
+            checks=checks,
+        )
+        report.save(output)
+        return report
+
+    first = sampled[0]
     checks = (
-        _check_reset_idempotency(
-            task=task,
-            reference_actions=reference_actions,
-            surface=surface,
-            mode=mode,
-            world=world,
-            egress_proxy=egress_proxy,
-            reset_world_fn=reset_world_fn,
-            dirty_world_fn=dirty_world_fn,
+        await _check_reset_idempotency(
+            first, world=world, executor=executor, reset=reset
         ),
-        _check_zero_action_baseline(
-            task=task,
-            surface=surface,
-            mode=mode,
-            world=world,
-            egress_proxy=egress_proxy,
-            reset_world_fn=reset_world_fn,
+        await _check_zero_action_baseline(
+            sampled, world=world, executor=executor, reset=reset
         ),
-        _check_reference_rollout(
-            task=task,
-            reference_actions=reference_actions,
-            surface=surface,
-            mode=mode,
-            world=world,
-            egress_proxy=egress_proxy,
-            reset_world_fn=reset_world_fn,
+        await _check_reference_rollout(
+            sampled, world=world, executor=executor, reset=reset
         ),
-        _check_cheat_spoof_probe(
-            task=task,
-            surface=surface,
-            mode=mode,
-            world=world,
-            egress_proxy=egress_proxy,
-            reset_world_fn=reset_world_fn,
+        await _check_cheat_spoof_probe(
+            first, world=world, executor=executor, reset=reset
         ),
     )
+    for check in checks:
+        logger.info(
+            "cua certification check %s: status=%s duration_ms=%d detail=%s",
+            check.name,
+            check.status.value,
+            check.duration_ms,
+            check.detail,
+        )
     report = CuaCertificationReport(
         environment=environment,
-        surface=mode,
+        surface=surface,
         certified=all(c.status is CheckStatus.PASSED for c in checks),
         checks=checks,
     )
-    if output_path is not None:
-        report.save(output_path)
+    report.save(output)
     return report
-
-
-def validate_cua_authoring_world(
-    *,
-    environment: str,
-    mode: str,
-    authoring_dir: str | Path,
-    task: CuaTaskSpec,
-    reference_actions: Sequence[Mapping[str, Any]],
-    surface: Any,
-    world: Any = None,
-    egress_proxy: Any = None,
-    reset_world_fn: Callable[[], None] | None = None,
-    dirty_world_fn: Callable[[], None] | None = None,
-    simulated_site_dir: str | Path | None = None,
-) -> dict[str, Any]:
-    """Validate a simulated site bundle + execute the 4-check RL Certification Gate and write ``cua-certification.json``."""
-    site_val: dict[str, Any] | None = None
-    if simulated_site_dir is not None:
-        site_val = validate_simulated_site_bundle(simulated_site_dir, verify_seal=True)
-        if not site_val.get("valid"):
-            return {
-                "certified": False,
-                "site_validation": site_val,
-                "certification": None,
-                "errors": list(site_val.get("errors") or []),
-            }
-
-    cert_path = Path(authoring_dir) / "cua-certification.json"
-    report = certify_cua_environment(
-        environment=environment,
-        mode=mode,
-        task=task,
-        reference_actions=reference_actions,
-        surface=surface,
-        world=world,
-        egress_proxy=egress_proxy,
-        reset_world_fn=reset_world_fn,
-        dirty_world_fn=dirty_world_fn,
-        output_path=cert_path,
-    )
-    return {
-        "certified": bool(report.certified),
-        "site_validation": site_val,
-        "certification": report.to_dict(),
-        "artifact_path": str(cert_path),
-        "errors": [c.detail for c in report.checks if c.status is not CheckStatus.PASSED],
-    }

@@ -44,7 +44,11 @@ from .provider_tools import with_provider_tools
 from .releases import ReleaseError
 from .reviewed_build import prepare_reviewed_build
 from .scenarios import load as load_written
-from .source_folder import non_github_folder_failure, refuse_unusable_folder, saved_runtime
+from .source_folder import (
+    non_github_folder_failure,
+    refuse_unusable_folder,
+    saved_runtime,
+)
 from .understand import PROVIDER_IMPORT_PROFILE_PATH_ENV
 from . import authoring_runtime_validation, live_proof, prove_suite
 from .outbound import redact_outbound_text
@@ -397,6 +401,7 @@ def _certify_only(args: argparse.Namespace) -> int:
     """
     from .authoring_runtime_validation import (
         RuntimeValidationError,
+        stamp_certified_bundle_rl_eligibility,
         validate_and_repair,
         validate_once,
     )
@@ -460,7 +465,7 @@ def _certify_only(args: argparse.Namespace) -> int:
         raise RuntimeValidationError(phase, "Certify-only does not repair")
 
     try:
-        asyncio.run(
+        outcome = asyncio.run(
             validate_and_repair(
                 runtime_job,
                 source,
@@ -482,8 +487,45 @@ def _certify_only(args: argparse.Namespace) -> int:
         raise RuntimeValidationError(
             "environment", f"Certify-only validation failed: {_one_line(exc)}"
         ) from exc
+    cua_cert_path = output / "generic-harness" / "cua-certification.json"
+    rl_eligible = True
+    rl_blocked_reason: str | None = None
+    if outcome is not None and not getattr(outcome, "rl_eligible", True):
+        rl_eligible = False
+        rl_blocked_reason = (
+            getattr(outcome, "rl_blocked_reason", None) or "cua_certification_failed"
+        )
+    if cua_cert_path.is_file():
+        try:
+            cert_doc = json.loads(cua_cert_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cert_doc = {}
+        checks = cert_doc.get("checks") if isinstance(cert_doc, dict) else None
+        if (
+            isinstance(checks, list)
+            and checks
+            and all(
+                isinstance(c, dict) and c.get("detail") == "live_site" for c in checks
+            )
+        ):
+            rl_eligible = False
+            rl_blocked_reason = "live_site"
+        elif isinstance(cert_doc, dict) and cert_doc.get("certified") is not True:
+            rl_eligible = False
+            rl_blocked_reason = rl_blocked_reason or "cua_certification_failed"
+        stamp_certified_bundle_rl_eligibility(
+            output, rl_eligible=rl_eligible, rl_blocked_reason=rl_blocked_reason
+        )
+    elif not rl_eligible:
+        stamp_certified_bundle_rl_eligibility(
+            output, rl_eligible=False, rl_blocked_reason=rl_blocked_reason
+        )
     if getattr(args, "prove_scenarios", False):
-        _prove_scenarios(output, getattr(args, "deadline_at", None), agent_document=getattr(args, "agent_document", None))
+        _prove_scenarios(
+            output,
+            getattr(args, "deadline_at", None),
+            agent_document=getattr(args, "agent_document", None),
+        )
     try:
         # Written before sealing: the platform's fill gate keys on the sealed certificate.
         report_path.write_text(
@@ -522,17 +564,31 @@ def _prove_only(args: argparse.Namespace) -> int:
     pair's sealed runtime for the tools a running server serves, then offline. Certifies nothing,
     calls no model and never fails: a case the live pass did not reach is recorded unplayed, which `prove_suite` reads."""
     output = args.output.resolve()
-    keys = {one.strip() for one in args.keys.split(",") if one.strip()} if args.keys is not None else None
+    keys = (
+        {one.strip() for one in args.keys.split(",") if one.strip()}
+        if args.keys is not None
+        else None
+    )
     if args.target_secrets is not None:
         # A one-shot provider credential; proving never uses it.
         args.target_secrets.unlink(missing_ok=True)
     live_proof.forget_live(output, keys)
     # The offline pass after it keeps its own margin before the deadline.
-    until = args.deadline_at - 2 * prove_suite.DEADLINE_MARGIN_SECONDS if args.deadline_at is not None else None
+    until = (
+        args.deadline_at - 2 * prove_suite.DEADLINE_MARGIN_SECONDS
+        if args.deadline_at is not None
+        else None
+    )
     try:
         job = HarnessJob.model_validate_json(args.job.read_text(encoding="utf-8"))
-        live = asyncio.run(authoring_runtime_validation.prove_on_sealed_runtime(job, args.source.resolve(), output, keys=keys, until=until))
-        print(f"prove-only: {live_proof.live_summary(live)}", file=sys.stderr, flush=True)
+        live = asyncio.run(
+            authoring_runtime_validation.prove_on_sealed_runtime(
+                job, args.source.resolve(), output, keys=keys, until=until
+            )
+        )
+        print(
+            f"prove-only: {live_proof.live_summary(live)}", file=sys.stderr, flush=True
+        )
     except Exception as exc:  # noqa: BLE001 - live proofs only add evidence
         from .proofs import proof_key
         from .scenario_tools import load_scenarios
@@ -540,16 +596,28 @@ def _prove_only(args: argparse.Namespace) -> int:
         why = redact_outbound_text(_one_line(exc))
         print(f"prove-only: live proofs not run: {why}", file=sys.stderr, flush=True)
         # No case was played: those whose steps only the live runtime could run are not proved (`prove_suite`).
-        asked = keys if keys is not None else {proof_key(one) for one in load_scenarios(output)}
+        asked = (
+            keys
+            if keys is not None
+            else {proof_key(one) for one in load_scenarios(output)}
+        )
         live_proof.write_unplayed(output, {key: why for key in asked})
     prove_suite.prove_suite(
-        output, output / SCENARIO_PROOFS, deadline_at=args.deadline_at, keys=keys, agent_document=args.agent_document
+        output,
+        output / SCENARIO_PROOFS,
+        deadline_at=args.deadline_at,
+        keys=keys,
+        agent_document=args.agent_document,
     )
     return 0
 
 
 def _prove_scenarios(
-    output: Path, deadline_at: float | None, *, stage: str = "certify-only", agent_document: Path | None = None
+    output: Path,
+    deadline_at: float | None,
+    *,
+    stage: str = "certify-only",
+    agent_document: Path | None = None,
 ) -> None:
     """Prove every scenario on this authoring tree into `SCENARIO_PROOFS`, with what the validation just played on the
     live runtime applied as `--prove-only` applies it (nothing is played again); never fails the build or certify."""
@@ -563,7 +631,11 @@ def _prove_scenarios(
             judge_case_goals=stage == "build",
         )
     except Exception as exc:  # noqa: BLE001 - a missing proofs file reads as "no new proofs"
-        print(f"{stage}: scenario proofs not written: {_one_line(exc)}", file=sys.stderr, flush=True)
+        print(
+            f"{stage}: scenario proofs not written: {_one_line(exc)}",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def _load_provider_import_profile(
@@ -659,7 +731,9 @@ def build_deadline(args: argparse.Namespace, started: float) -> float:
 def _await_harness(output: Path) -> int:
     """Wait while the conversation's harness builds the environment in this sandbox."""
     finished = output / ".futureagi-build-finished.json"
-    deadline = time.monotonic() + int(os.environ.get("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS") or 3300)
+    deadline = time.monotonic() + int(
+        os.environ.get("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS") or 3300
+    )
     while time.monotonic() < deadline:
         # The failure wins: a build that was refused and also finished is still refused.
         if (output / FAILURE_FILE).is_file():
@@ -672,7 +746,9 @@ def _await_harness(output: Path) -> int:
     return 1
 
 
-def _review_while_writing(job: HarnessJob, source: Path, output: Path, done: threading.Event) -> None:
+def _review_while_writing(
+    job: HarnessJob, source: Path, output: Path, done: threading.Event
+) -> None:
     """Run the source data review against the saved world while the harness writes scenarios.
 
     Best effort: whatever it does not finish, validation reviews exactly as before."""
@@ -688,8 +764,13 @@ def _review_while_writing(job: HarnessJob, source: Path, output: Path, done: thr
             time.sleep(5)
             continue
         contract = load_contract(output)
-        if contract is None or is_data_free_conversation(contract) or (
-            contract.data_store and contract.data_store.kind.strip().lower() == "in_process"
+        if (
+            contract is None
+            or is_data_free_conversation(contract)
+            or (
+                contract.data_store
+                and contract.data_store.kind.strip().lower() == "in_process"
+            )
         ):
             return
         world_key = world_digest(output)
@@ -699,12 +780,16 @@ def _review_while_writing(job: HarnessJob, source: Path, output: Path, done: thr
         changed: list[bool] = []
         try:
             print("early source data review: world saved, reviewing", flush=True)
-            with tempfile.TemporaryDirectory(prefix="early-review-", dir=output.parent) as root:
+            with tempfile.TemporaryDirectory(
+                prefix="early-review-", dir=output.parent
+            ) as root:
                 staging = Path(root) / "authoring"
                 shutil.copytree(
                     output,
                     staging,
-                    ignore=shutil.ignore_patterns(".claude", "scenarios", "environment-bundle"),
+                    ignore=shutil.ignore_patterns(
+                        ".claude", "scenarios", "environment-bundle"
+                    ),
                 )
                 (staging / "scenarios").mkdir()
 
@@ -723,7 +808,10 @@ def _review_while_writing(job: HarnessJob, source: Path, output: Path, done: thr
 
                 asyncio.run(
                     validate_once(
-                        job.model_copy(update={"scenario_count": 0}), source, staging, review=review
+                        job.model_copy(update={"scenario_count": 0}),
+                        source,
+                        staging,
+                        review=review,
                     )
                 )
         except Exception as exc:  # noqa: BLE001 - validation reviews whatever this did not
@@ -880,7 +968,9 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         return run_reading_mode(
             replace(
                 READ_AGENT,
-                work=partial(READ_AGENT.work, profile_cache=args.provider_profile_cache),
+                work=partial(
+                    READ_AGENT.work, profile_cache=args.provider_profile_cache
+                ),
             ),
             job_path=args.job,
             source=args.source.resolve(),
@@ -900,8 +990,11 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     raw_job = json.loads(args.job.read_text(encoding="utf-8"))
     try:
         raw_job, reviewed = prepare_reviewed_build(
-            raw_job, workspace=args.output, source=args.source,
-            snapshot=args.reviewed_snapshot, job_path=args.job,
+            raw_job,
+            workspace=args.output,
+            source=args.source,
+            snapshot=args.reviewed_snapshot,
+            job_path=args.job,
         )
     except ReleaseError as exc:
         return _refuse_reviewed(args.output, exc)
@@ -927,7 +1020,11 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     sites_failure = job_failure(job.metadata)
     if sites_failure is not None:
         write_failure_file(sites_failure, args.output.resolve())
-        print(f"{sites_failure.code}: {sites_failure.message}", file=sys.stderr, flush=True)
+        print(
+            f"{sites_failure.code}: {sites_failure.message}",
+            file=sys.stderr,
+            flush=True,
+        )
         return EXIT_REFUSED
     from .seed_contract import SEED_ACCEPTED
 
@@ -950,7 +1047,9 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     starting = _starting_environment_failure(
         job,
         args.output.resolve(),
-        args.seed_contract if args.seed_contract is not None and args.await_harness else None,
+        args.seed_contract
+        if args.seed_contract is not None and args.await_harness
+        else None,
     )
     if starting is not None:
         (args.output / SEED_ACCEPTED).unlink(missing_ok=True)
@@ -969,9 +1068,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     async def runtime_readiness(candidate_job, source, authoring):
         from .authoring_runtime_validation import validate_and_repair
 
-        await validate_and_repair(
-            candidate_job, source, authoring, readiness_only=True
-        )
+        await validate_and_repair(candidate_job, source, authoring, readiness_only=True)
 
     namespace = argparse.Namespace(
         path=str(args.source.resolve()),
@@ -989,7 +1086,9 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
             else None
         ),
         authoring_only=True,
-        runtime_readiness=runtime_readiness if validate_runtime and reviewed is None else None,
+        runtime_readiness=runtime_readiness
+        if validate_runtime and reviewed is None
+        else None,
         run_model=None,
         job=job,
         provider_profile=profile if source_free_provider else None,

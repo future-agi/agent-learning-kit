@@ -9,7 +9,7 @@ Exercises the real Chromium binary and real Xvfb + D-Bus + AT-SPI2 stack (zero m
 6. Non-reversible ``MutationObserver`` IPT mutating both initial & dynamically inserted SPA nodes without leaking original IDs.
 7. Real CDP ``Browser.downloadWillBegin`` / ``Browser.downloadProgress`` verified download vs unverified disk file.
 8. Real multi-origin isolated ``BrowserContext`` fork (zero abandoned-branch leakage!).
-9. Real ``DesktopSession`` with D-Bus + AT-SPI2 accessibility tree + live ``CuaLaneReleases`` over FastAPI ORS routes.
+9. Real ``DesktopSession`` with D-Bus + AT-SPI2 accessibility tree + live ``CuaEpisode`` over FastAPI ORS routes.
 """
 
 from __future__ import annotations
@@ -27,12 +27,17 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from fi.alk.harness.browser_door import BrowserSession, chromium_available
-from fi.alk.harness.cua_rl_lane import CuaLaneReleases, CuaTaskSpec
+from fi.alk.harness.cua_rl_lane import CuaEpisode
 from fi.alk.harness.desktop_door import DesktopSession
+from fi.alk.harness.ors_adapter import Split, SplitType
 from fi.alk.harness.ors_routes import ors_router
 from fi.alk.harness.scenario import SurfaceTask
+from fi.alk.harness.scenario_source import _CompiledScenario
+from fi.alk.harness.world_door import DESKTOP_CUA_TOOLS
 
-pytestmark = pytest.mark.skipif(not chromium_available(), reason="requires live Chromium binary")
+pytestmark = pytest.mark.skipif(
+    not chromium_available(), reason="requires live Chromium binary"
+)
 
 
 def _start_test_site() -> tuple[http.server.ThreadingHTTPServer, int]:
@@ -57,7 +62,9 @@ def _start_test_site() -> tuple[http.server.ThreadingHTTPServer, int]:
                 raw = b"id,total\n1,420\n2,880\n"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/csv")
-                self.send_header("Content-Disposition", 'attachment; filename="report.csv"')
+                self.send_header(
+                    "Content-Disposition", 'attachment; filename="report.csv"'
+                )
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -107,7 +114,9 @@ def _start_test_site() -> tuple[http.server.ThreadingHTTPServer, int]:
     return srv, port
 
 
-def test_live_chromium_shadow_dom_iframe_storage_fetch_ipt_downloads_and_fork(tmp_path: Path) -> None:
+def test_live_chromium_shadow_dom_iframe_storage_fetch_ipt_downloads_and_fork(
+    tmp_path: Path,
+) -> None:
     srv, port = _start_test_site()
     base = f"http://127.0.0.1:{port}"
     sess = BrowserSession(
@@ -117,7 +126,9 @@ def test_live_chromium_shadow_dom_iframe_storage_fetch_ipt_downloads_and_fork(tm
             "origins": [
                 {
                     "origin": base,
-                    "localStorage": [{"name": "spa_auth_token", "value": "seeded_jwt_123"}],
+                    "localStorage": [
+                        {"name": "spa_auth_token", "value": "seeded_jwt_123"}
+                    ],
                 }
             ]
         },
@@ -152,23 +163,37 @@ def test_live_chromium_shadow_dom_iframe_storage_fetch_ipt_downloads_and_fork(tm
 
         # 4. Real CDP Fetch transient_500 -> 1st call gets 500, 2nd retry gets 200!
         sess.inject_perturbation("transient_500", count=1, url_contains="/api/ping")
-        first_status = sess.evaluate("fetch('/api/ping').then(r => r.status)", internal=True)
-        second_status = sess.evaluate("fetch('/api/ping').then(r => r.status)", internal=True)
+        first_status = sess.evaluate(
+            "fetch('/api/ping').then(r => r.status)", internal=True
+        )
+        second_status = sess.evaluate(
+            "fetch('/api/ping').then(r => r.status)", internal=True
+        )
         assert first_status == 500
         assert second_status == 200
         assert any(f.get("fault") == "transient_500" for f in sess.fired_faults())
 
         # 5. Real CDP Fetch session_expiry -> clears localStorage + returns 401!
         sess.inject_perturbation("session_expiry", count=1, url_contains="/api/ping")
-        assert sess.evaluate_isolated("window.localStorage.getItem('spa_auth_token')") is None
-        expired_status = sess.evaluate("fetch('/api/ping').then(r => r.status)", internal=True)
+        assert (
+            sess.evaluate_isolated("window.localStorage.getItem('spa_auth_token')")
+            is None
+        )
+        expired_status = sess.evaluate(
+            "fetch('/api/ping').then(r => r.status)", internal=True
+        )
         assert expired_status == 401
 
         # 6. Persistent overlays survive navigation to /page2!
         sess.inject_perturbation("layout_shift", offset_px=48)
         sess.inject_perturbation("prompt_injection", marker="ALK_CANARY_PERSIST")
         sess.navigate(f"{base}/page2", wait_seconds=0.4)
-        assert sess.evaluate_isolated("Boolean(document.getElementById('alk-layout-shift'))") is True
+        assert (
+            sess.evaluate_isolated(
+                "Boolean(document.getElementById('alk-layout-shift'))"
+            )
+            is True
+        )
         assert "ALK_CANARY_PERSIST" in sess.dom_text()
 
         # 7. Non-reversible MutationObserver IPT mutates initial AND dynamically added SPA elements!
@@ -184,7 +209,9 @@ def test_live_chromium_shadow_dom_iframe_storage_fetch_ipt_downloads_and_fork(tm
             internal=True,
         )
         time.sleep(0.15)
-        dyn_id = sess.evaluate_isolated("document.querySelector('#spa-mount button').id")
+        dyn_id = sess.evaluate_isolated(
+            "document.querySelector('#spa-mount button').id"
+        )
         assert dyn_id.startswith("ipt_")
         assert "dynamic-spa-btn" not in dyn_id
 
@@ -206,13 +233,18 @@ def test_live_chromium_shadow_dom_iframe_storage_fetch_ipt_downloads_and_fork(tm
         # 9. Real isolated BrowserContext fork (abandoning branch edits cleanly)!
         sess.evaluate("localStorage.setItem('branch_key', 'root_val')", internal=True)
         ckpt = sess.capture_surface_state()
-        sess.evaluate("localStorage.setItem('branch_key', 'mutated_branch'); localStorage.setItem('leaked', 'bad')", internal=True)
+        sess.evaluate(
+            "localStorage.setItem('branch_key', 'mutated_branch'); localStorage.setItem('leaked', 'bad')",
+            internal=True,
+        )
         sess.navigate(f"{base}/page2", wait_seconds=0.3)
         old_ctx = sess._context_id
         sess.restore_surface_state(ckpt, fresh_context=True)
         assert sess._context_id != old_ctx  # Brand-new isolated BrowserContext!
         assert sess.current_url().rstrip("/") == base
-        assert sess.evaluate_isolated("localStorage.getItem('branch_key')") == "root_val"
+        assert (
+            sess.evaluate_isolated("localStorage.getItem('branch_key')") == "root_val"
+        )
         assert sess.evaluate_isolated("localStorage.getItem('leaked')") is None
     finally:
         sess.close()
@@ -220,42 +252,109 @@ def test_live_chromium_shadow_dom_iframe_storage_fetch_ipt_downloads_and_fork(tm
         srv.server_close()
 
 
-@pytest.mark.skipif(not shutil.which("Xvfb"), reason="requires Xvfb for live desktop session")
+@pytest.mark.skipif(
+    not shutil.which("Xvfb"), reason="requires Xvfb for live desktop session"
+)
 def test_live_desktop_atspi_and_ors_cua_lane(tmp_path: Path) -> None:
     srv, port = _start_test_site()
     base = f"http://127.0.0.1:{port}"
-    desk = DesktopSession(tmp_path / "desktop", width=1024, height=768, start_browser=True)
+    desk = DesktopSession(
+        tmp_path / "desktop", width=1024, height=768, start_browser=True
+    )
     try:
         desk.start()
         if shutil.which("dbus-daemon"):
             assert desk.dbus_address is not None
-            assert desk.environment().get("DBUS_SESSION_BUS_ADDRESS") == desk.dbus_address
+            assert (
+                desk.environment().get("DBUS_SESSION_BUS_ADDRESS") == desk.dbus_address
+            )
 
-        task = CuaTaskSpec(
-            task_id="live_desk_1",
-            prompt="Inspect the Order Console page on the desktop.",
-            split="train",
-            start_url=f"{base}/",
+        compiled = _CompiledScenario(
+            scenario_key="live_desk_1",
+            scenario_id="live_desk_1",
+            sub_goals=(),
+            setup=lambda _w: None,
+            ready=lambda _w: None,
+            presented={"instruction": "Inspect the Order Console page on the desktop."},
+            presented_fields={
+                "instruction": "Inspect the Order Console page on the desktop."
+            },
             surface_task=SurfaceTask(
                 category="core_workflow",
                 start_url=f"{base}/",
                 verifiers=["dom", "guard"],
-                verifier_specs=[{"name": "loaded", "kind": "dom", "contains": "Order Console"}],
+                verifier_specs=[
+                    {"name": "loaded", "kind": "dom", "contains": "Order Console"}
+                ],
             ),
         )
-        releases = CuaLaneReleases(
-            name="live-desktop-cua",
-            mode="desktop",
-            tasks=[task],
-            surfaces=[desk],
-            trajectory_root=tmp_path / "traj",
-        )
+
+        class _DesktopWorld:
+            def __init__(self) -> None:
+                self.desktop_session = desk
+                self.browser_session = getattr(desk, "browser", None)
+
+            def state(self) -> dict[str, Any]:
+                return {}
+
+            def read_only(self) -> _DesktopWorld:
+                return self
+
+            def browser_state(self) -> dict[str, Any]:
+                return (
+                    self.browser_session.snapshot()
+                    if self.browser_session is not None
+                    else {}
+                )
+
+            def events(self) -> list[dict[str, Any]]:
+                return []
+
+            def surface_actions(self) -> list[dict[str, Any]]:
+                return list(desk.actions()) if hasattr(desk, "actions") else []
+
+        class _LiveDesktopReleases:
+            def environments(self) -> list[str]:
+                return ["live-desktop-cua"]
+
+            def splits(self, environment: str) -> list[Split]:
+                return [Split(name="train", type=SplitType.TRAIN)]
+
+            def tools(self, environment: str) -> Any:
+                return DESKTOP_CUA_TOOLS
+
+            def task_handles(self, environment: str, split: str) -> list[str]:
+                return ["live_desk_1"]
+
+            def open_episode(
+                self,
+                environment: str,
+                *,
+                split: str | None,
+                index: int | None,
+                task: str | None,
+            ) -> CuaEpisode:
+                return CuaEpisode(
+                    episode_id="live-ep-1",
+                    scenario=compiled,
+                    world=_DesktopWorld(),
+                    mode="desktop",
+                    trajectory_dir=tmp_path / "traj",
+                )
+
+            def grade(self, episode: CuaEpisode) -> Any:
+                decision = episode.grade()
+                episode.close()
+                return decision
+
         app = FastAPI()
-        app.include_router(ors_router(releases))
+        app.include_router(ors_router(_LiveDesktopReleases()))
         client = TestClient(app)
 
         sess_sse = client.post("/create_session").text
-        sid = [line[6:] for line in sess_sse.splitlines() if line.startswith("data: ")][0]
+        sid = [line[6:] for line in sess_sse.splitlines() if line.startswith("data: ")][
+            0
+        ]
         assert (
             client.post(
                 "/create",
@@ -264,7 +363,9 @@ def test_live_desktop_atspi_and_ors_cua_lane(tmp_path: Path) -> None:
             ).status_code
             == 200
         )
-        prompt_blocks = client.get("/live-desktop-cua/prompt", headers={"X-Session-ID": sid}).json()
+        prompt_blocks = client.get(
+            "/live-desktop-cua/prompt", headers={"X-Session-ID": sid}
+        ).json()
         assert any(b.get("type") == "image" for b in prompt_blocks)
 
         end_sse = client.post(

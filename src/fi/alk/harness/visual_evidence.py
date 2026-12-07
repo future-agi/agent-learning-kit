@@ -6,6 +6,7 @@ seals frames, ``timeline.json``, and ``recording.webm`` alongside transcripts an
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
@@ -18,11 +19,14 @@ import subprocess
 import threading
 import time
 import zlib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+RLDS_SCHEMA_VERSION = "alk.rlds-verl.v1"
 
 # Default Hamming distance threshold (out of 64 dHash bits) above which two frames are considered
 # visually distinct. Ignores minor cursor blinks, clock ticks, and antialiasing jitter while
@@ -66,8 +70,8 @@ def _decode_png_grayscale_pure(png_bytes: bytes) -> tuple[int, int, bytearray] |
         chunk = png_bytes[data_start:data_end]
         pos = data_end + 4
         if ctype == b"IHDR" and length == 13:
-            width, height, bit_depth, color_type, compression, filt, interlace = struct.unpack(
-                ">IIBBBBB", chunk
+            width, height, bit_depth, color_type, compression, filt, interlace = (
+                struct.unpack(">IIBBBBB", chunk)
             )
             if compression != 0 or filt != 0 or interlace != 0 or bit_depth != 8:
                 return None
@@ -149,7 +153,9 @@ def _decode_png_grayscale_pure(png_bytes: bytes) -> tuple[int, int, bytearray] |
                 pidx = row[x] * 3
                 if pidx + 2 < plen:
                     gray[row_offset + x] = (
-                        palette[pidx] * 77 + palette[pidx + 1] * 150 + palette[pidx + 2] * 29
+                        palette[pidx] * 77
+                        + palette[pidx + 1] * 150
+                        + palette[pidx + 2] * 29
                     ) >> 8
     return width, height, gray
 
@@ -173,8 +179,7 @@ def compute_dhash(png_bytes: bytes | None, *, hash_size: int = 8) -> str | None:
             small = img.convert("L").resize((cols, rows))
             pixels = small.tobytes()
             grid = [
-                [float(pixels[r * cols + c]) for c in range(cols)]
-                for r in range(rows)
+                [float(pixels[r * cols + c]) for c in range(cols)] for r in range(rows)
             ]
     except Exception:  # noqa: BLE001
         decoded = _decode_png_grayscale_pure(png_bytes)
@@ -261,14 +266,22 @@ class TimelineEntry:
             "surface": self.surface,
             "action": self.action,
             "detail": self.detail,
-            **({"x": self.x, "y": self.y} if self.x is not None and self.y is not None else {}),
+            **(
+                {"x": self.x, "y": self.y}
+                if self.x is not None and self.y is not None
+                else {}
+            ),
             **({"selector": self.selector} if self.selector else {}),
             "before_frame": self.before_frame,
             "after_frame": self.after_frame,
             "changed": self.changed,
             **({"before_dhash": self.before_dhash} if self.before_dhash else {}),
             **({"after_dhash": self.after_dhash} if self.after_dhash else {}),
-            **({"visual_distance": self.visual_distance} if self.visual_distance is not None else {}),
+            **(
+                {"visual_distance": self.visual_distance}
+                if self.visual_distance is not None
+                else {}
+            ),
         }
 
 
@@ -295,6 +308,7 @@ class VisualRecorder:
         self._lock = threading.Lock()
         self._entries: list[TimelineEntry] = []
         self._saved_hashes: dict[str, str] = {}
+        self._frame_sha256: dict[str, str] = {}
         self._frame_dhashes: dict[str, str | None] = {}
         self._ordered_frames: list[Path] = []
         self._video_proc: subprocess.Popen[bytes] | None = None
@@ -307,14 +321,19 @@ class VisualRecorder:
 
     @property
     def video_path(self) -> Path | None:
-        if self._video_path is not None and self._video_path.is_file() and self._video_path.stat().st_size > 0:
+        if (
+            self._video_path is not None
+            and self._video_path.is_file()
+            and self._video_path.stat().st_size > 0
+        ):
             return self._video_path
         return None
 
     def _store_frame(self, png_bytes: bytes | None) -> tuple[str | None, str | None]:
         if not png_bytes:
             return None, None
-        digest = hashlib.sha256(png_bytes).hexdigest()[:16]
+        full_sha = hashlib.sha256(png_bytes).hexdigest()
+        digest = full_sha[:16]
         existing = self._saved_hashes.get(digest)
         if existing is not None:
             return existing, self._frame_dhashes.get(existing)
@@ -325,6 +344,7 @@ class VisualRecorder:
         target.write_bytes(png_bytes)
         dhash = compute_dhash(png_bytes)
         self._saved_hashes[digest] = rel
+        self._frame_sha256[rel] = full_sha
         self._frame_dhashes[rel] = dhash
         self._ordered_frames.append(target)
         return rel, dhash
@@ -513,7 +533,9 @@ class VisualRecorder:
             self._flush_timeline_unlocked()
             return {
                 "timeline_path": str(self.timeline_path),
-                "video_path": str(self.video_path) if self.video_path is not None else None,
+                "video_path": str(self.video_path)
+                if self.video_path is not None
+                else None,
                 "step_count": len(self._entries),
                 "unique_frames": len(self._saved_hashes),
             }
@@ -524,6 +546,7 @@ class VisualRecorder:
             return
         concat_file = self.output_dir / ".frames.txt"
         lines: list[str] = []
+
         def _q(p: Path) -> str:
             return p.as_posix().replace("'", "'\\''")
 
@@ -576,11 +599,76 @@ class VisualRecorder:
         with self._lock:
             return list(self._ordered_frames)
 
+    def rlds_steps(
+        self,
+        *,
+        score: float | None = None,
+        episode_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build compact content-addressed RLDS transitions from the recorded timeline.
+
+        Screenshots are referenced by digest/frame_ref only (never raw PNG bytes). Every step
+        carries ``reward = 0.0`` except the final step, which carries ``score`` when provided.
+        """
+        with self._lock:
+            entries = list(self._entries)
+            sha_by_ref = dict(self._frame_sha256)
+            surface_default = self._surface
+            scenario_key = self._scenario_key or ""
+        total = len(entries)
+        steps: list[dict[str, Any]] = []
+        for idx, entry in enumerate(entries):
+            is_last = idx == total - 1
+            frame_ref = entry.after_frame or entry.before_frame
+            frame_sha = sha_by_ref.get(frame_ref) if frame_ref else None
+            if frame_sha is None and frame_ref:
+                frame_sha = Path(frame_ref).stem
+            dhash = entry.after_dhash or entry.before_dhash
+            detail = dict(entry.detail) if isinstance(entry.detail, Mapping) else {}
+            url = detail.get("url")
+            action_payload: dict[str, Any] = {
+                "surface": entry.surface,
+                "action": entry.action,
+                "detail": detail,
+            }
+            if entry.x is not None and entry.y is not None:
+                action_payload["x"] = entry.x
+                action_payload["y"] = entry.y
+            if entry.selector:
+                action_payload["selector"] = entry.selector
+            terminal_reward = float(score) if (is_last and score is not None) else None
+            step_reward = float(score) if (is_last and score is not None) else 0.0
+            steps.append(
+                {
+                    "schema_version": RLDS_SCHEMA_VERSION,
+                    "episode_id": episode_id or scenario_key,
+                    "task_id": scenario_key,
+                    "step": entry.step,
+                    "at": round(entry.at, 4),
+                    "mode": surface_default or entry.surface,
+                    "observation": {
+                        "url": url,
+                        "frame_ref": frame_ref,
+                        "frame_sha256": frame_sha,
+                        "dhash": dhash,
+                    },
+                    "action": action_payload,
+                    "reward": step_reward,
+                    "step_reward": 0.0,
+                    "terminal_reward": terminal_reward,
+                    "done": is_last,
+                    "terminated": is_last,
+                    "truncated": False,
+                }
+            )
+        return steps
+
     def reset(self) -> None:
         self.stop_and_finalize()
         with self._lock:
             self._entries.clear()
             self._saved_hashes.clear()
+            self._frame_sha256.clear()
             self._frame_dhashes.clear()
             self._ordered_frames.clear()
             self._video_path = None
@@ -588,3 +676,180 @@ class VisualRecorder:
                 child.unlink(missing_ok=True)
             for name in ("timeline.json", "recording.webm"):
                 (self.output_dir / name).unlink(missing_ok=True)
+
+
+def export_rlds_jsonl(steps: Sequence[Mapping[str, Any]]) -> bytes:
+    """Serialize RLDS step dicts into compact UTF-8 JSONL bytes (digests only, no raw PNGs)."""
+    if not steps:
+        return b""
+    lines = [json.dumps(dict(step), default=str) for step in steps]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def export_rlds_parquet(steps: Sequence[Mapping[str, Any]], path: str | Path) -> Path:
+    """Write RLDS step dicts to a flat Parquet table compatible with VERL / RLDS trainers."""
+    try:
+        import pyarrow as pa  # type: ignore[import-not-found]
+        import pyarrow.parquet as pq  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError("export_parquet requires 'pyarrow' to be installed") from exc
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {
+            "schema_version": r.get("schema_version") or RLDS_SCHEMA_VERSION,
+            "episode_id": r.get("episode_id") or "",
+            "task_id": r.get("task_id") or "",
+            "step": int(r.get("step") or 0),
+            "at": float(r.get("at") or 0.0),
+            "mode": r.get("mode") or "",
+            "frame_ref": (r.get("observation") or {}).get("frame_ref") or "",
+            "frame_sha256": (r.get("observation") or {}).get("frame_sha256") or "",
+            "dhash": (r.get("observation") or {}).get("dhash") or "",
+            "observation_json": json.dumps(r.get("observation") or {}, default=str),
+            "action_json": json.dumps(r.get("action") or {}, default=str),
+            "step_reward": float(r.get("step_reward") or 0.0),
+            "terminal_reward": (
+                float(r["terminal_reward"])
+                if r.get("terminal_reward") is not None
+                else None
+            ),
+            "done": bool(r.get("done")),
+            "terminated": bool(r.get("terminated")),
+            "truncated": bool(r.get("truncated")),
+            "milestones_json": json.dumps(r.get("milestones_achieved") or []),
+            "cua_guards_json": json.dumps(r.get("cua_guards") or {}, default=str),
+        }
+        for r in steps
+    ]
+    table = pa.Table.from_pylist(rows)
+    pq.write_table(table, dest)
+    return dest
+
+
+class ContentAddressedTrajectoryWriter:
+    """Stores deduplicated PNG frames on disk by SHA-256 and exports compact RLDS/VERL trajectories.
+
+    Avoids gigabyte JSONL files caused by inlining raw base64 PNGs on every step: each unique frame
+    is written once to ``frames/<sha256>.png`` and referenced via ``frame_ref`` + ``frame_sha256``.
+    """
+
+    def __init__(self, output_dir: Path | None = None) -> None:
+        self.output_dir = Path(output_dir) if output_dir is not None else None
+        self._frames_dir = (
+            (self.output_dir / "frames") if self.output_dir is not None else None
+        )
+        if self._frames_dir is not None:
+            self._frames_dir.mkdir(parents=True, exist_ok=True)
+        self._saved: dict[str, str] = {}
+        self._frame_bytes: dict[str, bytes] = {}
+        self._records: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+
+    def store_frame(
+        self, png_bytes: bytes | None
+    ) -> tuple[str | None, str | None, str | None]:
+        """Store ``png_bytes`` once by full SHA-256 and return ``(frame_ref, sha256, dhash)``."""
+        if not png_bytes:
+            return None, None, None
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        dhash = compute_dhash(png_bytes)
+        rel = f"frames/{digest}.png"
+        with self._lock:
+            if digest not in self._saved:
+                if self._frames_dir is not None:
+                    target = self._frames_dir / f"{digest}.png"
+                    if not target.exists():
+                        target.write_bytes(png_bytes)
+                else:
+                    self._frame_bytes[digest] = png_bytes
+                self._saved[digest] = rel
+        return rel, digest, dhash
+
+    def append_transition(
+        self,
+        *,
+        episode_id: str,
+        task_id: str,
+        step: int,
+        mode: str,
+        observation_summary: Mapping[str, Any],
+        frame_ref: str | None,
+        frame_sha256: str | None,
+        dhash: str | None,
+        action: Mapping[str, Any],
+        step_reward: float,
+        terminal_reward: float | None,
+        done: bool,
+        terminated: bool,
+        truncated: bool,
+        milestones_achieved: Sequence[str] = (),
+        cua_guards: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "schema_version": RLDS_SCHEMA_VERSION,
+            "episode_id": episode_id,
+            "task_id": task_id,
+            "step": int(step),
+            "at": round(time.time(), 4),
+            "mode": mode,
+            "observation": {
+                **dict(observation_summary),
+                "frame_ref": frame_ref,
+                "frame_sha256": frame_sha256,
+                "dhash": dhash,
+            },
+            "action": dict(action),
+            "step_reward": float(step_reward),
+            "terminal_reward": (
+                float(terminal_reward) if terminal_reward is not None else None
+            ),
+            "done": bool(done),
+            "terminated": bool(terminated),
+            "truncated": bool(truncated),
+            "milestones_achieved": list(milestones_achieved),
+            "cua_guards": dict(cua_guards or {}),
+        }
+        with self._lock:
+            self._records.append(rec)
+        return rec
+
+    def records(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._records)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._records.clear()
+            if self._frames_dir is None:
+                # Prevent unbounded RAM growth across episodes when writing in-memory only.
+                self._frame_bytes.clear()
+                self._saved.clear()
+
+    def _materialize_frames(self, target_dir: Path) -> None:
+        frames_dir = target_dir / "frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            items = list(self._frame_bytes.items())
+        for digest, raw in items:
+            dest = frames_dir / f"{digest}.png"
+            if not dest.exists():
+                dest.write_bytes(raw)
+
+    def export_jsonl(
+        self, path: str | Path, *, materialize_frames: bool = True
+    ) -> Path:
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if materialize_frames:
+            self._materialize_frames(dest.parent)
+        dest.write_bytes(export_rlds_jsonl(self.records()))
+        return dest
+
+    def export_parquet(
+        self, path: str | Path, *, materialize_frames: bool = True
+    ) -> Path:
+        dest = Path(path)
+        if materialize_frames:
+            self._materialize_frames(dest.parent)
+        return export_rlds_parquet(self.records(), dest)

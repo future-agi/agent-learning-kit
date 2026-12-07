@@ -41,7 +41,14 @@ from fastapi import (
 )
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    model_validator,
+)
 
 from fi.simulate.runtime.spec import SecretRef
 
@@ -150,7 +157,9 @@ class LocalSandboxRequest(BaseModel):
             raise ValueError("provider_only_requires_connect_only_provider")
         if self.github_subfolder:
             if not self.github_repository:
-                raise ValueError("A subfolder needs a GitHub repository to read it from.")
+                raise ValueError(
+                    "A subfolder needs a GitHub repository to read it from."
+                )
             # The older authoring path would ignore the folder without saying so.
             if self.metadata.get("generic_harness_v1") is not True:
                 raise ValueError(
@@ -216,9 +225,9 @@ class SandboxRerunRequest(BaseModel):
     deliberately supplied again (or resolved from fresh references); they are never recovered
     from the completed job's persisted payload.
     """
+
     # A 422 must not echo a submitted value (a secret) back.
     model_config = ConfigDict(hide_input_in_errors=True)
-
 
     secret_refs: dict[str, SecretRef] = Field(default_factory=dict)
     environment_values: dict[str, SecretStr] = Field(default_factory=dict)
@@ -418,10 +427,7 @@ class LocalSandbox:
         name = str(environment_name).strip()
         if not _ENVIRONMENT_NAME.fullmatch(name):
             raise HTTPException(status_code=400, detail="environment_name is invalid")
-        if (
-            _runner_owned(name)
-            or client_name_reserved(name)
-        ):
+        if _runner_owned(name) or client_name_reserved(name):
             raise HTTPException(status_code=400, detail="environment_name is reserved")
         self._purge_stale_secret_files()
         identifier = str(uuid.uuid4())
@@ -1045,7 +1051,9 @@ class LocalSandbox:
                 )
                 _write_json(state_path, state)
             except Exception:
-                logger.exception("sandbox job %s: state not written on cancel", job.job_id)
+                logger.exception(
+                    "sandbox job %s: state not written on cancel", job.job_id
+                )
         except Exception:
             logger.exception("sandbox job %s: environment not stopped", job.job_id)
 
@@ -1107,7 +1115,9 @@ class LocalSandbox:
 
                 async def run_stage(command: list[str]) -> int:
                     nonlocal process
-                    process = _start_worker(command, log_handle=log_handle, env=child_environment)
+                    process = _start_worker(
+                        command, log_handle=log_handle, env=child_environment
+                    )
                     return await _worker_exit(process)
 
                 environment_up = [
@@ -1486,8 +1496,7 @@ class LocalSandbox:
                         },
                     }
                     file_names = {
-                        str(name)
-                        for name in job.metadata.get("secret_file_names", [])
+                        str(name) for name in job.metadata.get("secret_file_names", [])
                     }
                     controller_configuration = {
                         **config_controller,
@@ -1800,7 +1809,9 @@ class LocalSandbox:
                 return answer.model_copy(
                     update={
                         "status": answer.status.model_copy(
-                            update={"detail": "canceled; environment cleanup still running"}
+                            update={
+                                "detail": "canceled; environment cleanup still running"
+                            }
                         )
                     }
                 )
@@ -1947,7 +1958,10 @@ def _validate_controller_names(
             continue
         # A job-set base URL in the controller would steer the simulator's OpenAI client. Refused
         # here, for controller aliases only: controller_name_reserved also guards key reads.
-        if controller_name_reserved(alias) or str(alias).strip().upper() == "OPENAI_BASE_URL":
+        if (
+            controller_name_reserved(alias)
+            or str(alias).strip().upper() == "OPENAI_BASE_URL"
+        ):
             raise ValueError(f"secret_alias_reserved: {alias}")
 
 
@@ -2365,7 +2379,11 @@ def _stage_outputs(run_root: Path) -> list[dict[str, Any]]:
                 "kind": "environment",
                 "title": "Execution environment",
                 "summary": f"{len(services)} services ready"
-                + (f"; settings not passed to the agent: {', '.join(skipped)}" if skipped else ""),
+                + (
+                    f"; settings not passed to the agent: {', '.join(skipped)}"
+                    if skipped
+                    else ""
+                ),
                 "data": {
                     "services": services,
                     "project": str(environment.get("project") or ""),
@@ -2511,7 +2529,9 @@ def _resolve_local_references(
             or reference.key.upper().startswith("GITHUB_INSTALLATION_")
         ):
             raise SecretResolutionError(f"secret_reference_reserved: {alias}")
-        resolved.update(resolve_worker_secrets({alias: reference}, environment=os.environ))
+        resolved.update(
+            resolve_worker_secrets({alias: reference}, environment=os.environ)
+        )
     resolved.update(resolve_worker_secrets(own, environment=own_values))
     return resolved
 
@@ -2593,7 +2613,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         sessions = getattr(_app.state, "rl_sessions", None)
-        sweeper = asyncio.create_task(_sweep_idle_sessions(sessions)) if sessions is not None else None
+        sweeper = (
+            asyncio.create_task(_sweep_idle_sessions(sessions))
+            if sessions is not None
+            else None
+        )
         yield
         if sweeper is not None:
             sweeper.cancel()
@@ -2778,7 +2802,11 @@ def create_app(
 
         # Held here so the sweep (`lifespan`) can reach what trainers' sessions hold.
         app.state.rl_sessions = SessionStore()
-        app.include_router(ors_router(releases, store=app.state.rl_sessions, authorize=Depends(_authorize)))
+        app.include_router(
+            ors_router(
+                releases, store=app.state.rl_sessions, authorize=Depends(_authorize)
+            )
+        )
 
     return app
 
@@ -2824,7 +2852,9 @@ class ServeRequest(BaseModel):
     # Built environments only, and optional: what the agent's processes need to start (a model gateway's key and URL),
     # alias -> {"purpose": "target_provider", "value": "..."}. An alias is the process's environment variable name, and
     # a process gets the aliases whose purpose it claims; as in a hosted run, `target_provider` is the one an agent claims.
-    secrets: dict[Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")], ServeSecret] = Field(default_factory=dict)
+    secrets: dict[
+        Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")], ServeSecret
+    ] = Field(default_factory=dict)
     # Optional Browser/Desktop CUA surface config for serving CUA RL lanes on /rl/serve.
     surface: Literal["chat", "browser", "desktop"] | None = None
     browser_sites: list[str] | None = None
@@ -2851,29 +2881,49 @@ class _ServedReleases:
         bundle = Path(request.bundle_root).resolve()
         # Platform names a path inside this sandbox; nothing outside the sandbox root is loadable.
         if not bundle.is_relative_to(Path(root).resolve()):
-            raise HTTPException(status_code=400, detail="bundle_root is outside the sandbox root")
+            raise HTTPException(
+                status_code=400, detail="bundle_root is outside the sandbox root"
+            )
         try:
             customer_timeout()  # a malformed limit fails here, not as a 400 on a trainer's first create
         except ValueError as exc:
-            raise HTTPException(status_code=500, detail=f"sandbox misconfigured: {exc}") from exc
+            raise HTTPException(
+                status_code=500, detail=f"sandbox misconfigured: {exc}"
+            ) from exc
         built = (bundle / BUNDLE).is_dir()
-        if not built and not ((bundle / "environment").is_dir() and (bundle / "suite").is_dir()):
-            raise HTTPException(status_code=400, detail=f"bundle_root needs environment/ and suite/, or {BUNDLE}/")
+        if not built and not (
+            (bundle / "environment").is_dir() and (bundle / "suite").is_dir()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"bundle_root needs environment/ and suite/, or {BUNDLE}/",
+            )
+        if ineligible_reason := self._rl_ineligible_reason(bundle):
+            raise HTTPException(
+                status_code=409,
+                detail=f"environment_rl_ineligible: {ineligible_reason}",
+            )
         with self._lock:
             # One locked environment per sandbox, fixed once served, so a session cannot be
             # repointed at another release halfway through.
             if self._loaded is not None:
                 if request == self._request:
-                    return self._summary(request.environment)  # a retry after a lost response
-                raise HTTPException(status_code=409, detail="this sandbox is already serving")
+                    return self._summary(
+                        request.environment
+                    )  # a retry after a lost response
+                raise HTTPException(
+                    status_code=409, detail="this sandbox is already serving"
+                )
             try:
-                cua_mode = self._detect_cua_mode(bundle, request)
-                if cua_mode is not None:
-                    loaded = self._cua_lane_releases(bundle, request, cua_mode)
-                else:
-                    loaded = self._lane_releases(bundle, request) if built else self._bundle_releases(bundle, request)
+                loaded = (
+                    self._lane_releases(bundle, request)
+                    if built
+                    else self._bundle_releases(bundle, request)
+                )
             except ReleaseError as exc:
-                raise HTTPException(status_code=400, detail=f"{exc.code}: {exc.detail}") from exc
+                raise HTTPException(
+                    status_code=400, detail=f"{exc.code}: {exc.detail}"
+                ) from exc
             if loaded.environments() != [request.environment]:
                 raise HTTPException(
                     status_code=400,
@@ -2883,41 +2933,54 @@ class _ServedReleases:
         return self._summary(request.environment)
 
     def _summary(self, environment: str) -> dict[str, Any]:
-        tasks = sum(len(self._loaded.task_handles(environment, split.name)) for split in self._loaded.splits(environment))
+        tasks = sum(
+            len(self._loaded.task_handles(environment, split.name))
+            for split in self._loaded.splits(environment)
+        )
         served = {"environment": environment, "tasks": tasks}
-        if hasattr(self._loaded, "lane_count"):  # a built environment: its lanes and what they cannot serve
-            served |= {"lanes": self._loaded.lane_count, "unserved": self._loaded.unserved(environment)}
+        if hasattr(
+            self._loaded, "lane_count"
+        ):  # a built environment: its lanes and what they cannot serve
+            served |= {
+                "lanes": self._loaded.lane_count,
+                "unserved": self._loaded.unserved(environment),
+            }
         return served
 
     @staticmethod
-    def _detect_cua_mode(bundle: Path, request: ServeRequest) -> str | None:
-        """Route to ``CuaLaneReleases`` only when explicitly requested on ``ServeRequest`` (never hijacks existing chat/tool bundles)."""
-        del bundle
-        if request.surface in ("browser", "desktop"):
-            return request.surface
-        if request.desktop_environment:
-            return "desktop"
-        if request.browser_sites:
-            return "browser"
-        return None
+    def _rl_ineligible_reason(bundle: Path) -> str | None:
+        """Return a block reason if bundle/certified-bundle metadata marks the environment RL-ineligible."""
+        from .bundle_v2 import BUNDLE_V2_MANIFEST
+        from .lane_releases import BUNDLE
 
-    @staticmethod
-    def _cua_lane_releases(bundle: Path, request: ServeRequest, mode: str) -> Any:
-        import tempfile
-
-        from .cua_rl_lane import load_cua_lane_releases
-
-        work = Path(tempfile.mkdtemp(prefix=f"rl-cua-{mode}-", dir=bundle.parent))
-        return load_cua_lane_releases(
-            bundle,
-            environment=request.environment,
-            mode=mode,
-            roster=request.roster,
-            lanes=request.lanes,
-            browser_sites=request.browser_sites,
-            desktop_environment=request.desktop_environment,
-            work_root=work,
+        candidates = (
+            bundle / BUNDLE / BUNDLE_V2_MANIFEST,
+            bundle / "generic-harness" / "certified-bundle" / BUNDLE_V2_MANIFEST,
+            bundle / "certified-bundle" / BUNDLE_V2_MANIFEST,
+            bundle / "environment" / BUNDLE_V2_MANIFEST,
+            bundle / BUNDLE_V2_MANIFEST,
         )
+        for manifest_path in candidates:
+            if not manifest_path.is_file():
+                continue
+            try:
+                doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            meta = doc.get("metadata")
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("rl_eligible") is False:
+                reason = str(
+                    meta.get("rl_blocked_reason") or "cua_certification_failed"
+                ).strip()
+                return reason or "cua_certification_failed"
+            raw_reason = meta.get("rl_blocked_reason")
+            if isinstance(raw_reason, str) and raw_reason.strip():
+                return raw_reason.strip()
+        return None
 
     @staticmethod
     def _bundle_releases(bundle: Path, request: ServeRequest) -> Any:
@@ -2946,13 +3009,25 @@ class _ServedReleases:
 
         source = bundle / "source"
         if not source.is_dir():
-            raise ReleaseError("source_missing", "a built environment needs the agent's source in source/")
+            raise ReleaseError(
+                "source_missing",
+                "a built environment needs the agent's source in source/",
+            )
         work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=bundle.parent))
         # Passed only when given, so a request without secrets starts lanes exactly as before.
-        secrets = {alias: (one.purpose.value, one.value.get_secret_value()) for alias, one in request.secrets.items()}
+        secrets = {
+            alias: (one.purpose.value, one.value.get_secret_value())
+            for alias, one in request.secrets.items()
+        }
         try:
             lanes = asyncio.run(
-                provision_lanes(bundle, source, work, instances=request.lanes, **({"secrets": secrets} if secrets else {}))
+                provision_lanes(
+                    bundle,
+                    source,
+                    work,
+                    instances=request.lanes,
+                    **({"secrets": secrets} if secrets else {}),
+                )
             )
         except ProcessRuntimeError as exc:
             # A process that failed to start may have printed what it was handed: its output is in the message.
@@ -2991,7 +3066,9 @@ class _ServedReleases:
         return self._served().task_handles(environment, split)
 
     def open_episode(self, environment, *, split, index, task):
-        return self._served().open_episode(environment, split=split, index=index, task=task)
+        return self._served().open_episode(
+            environment, split=split, index=index, task=task
+        )
 
     def grade(self, episode):
         return self._served().grade(episode)

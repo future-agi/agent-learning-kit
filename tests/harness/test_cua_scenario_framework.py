@@ -24,6 +24,7 @@ from pydantic import ValidationError
 
 from fi.alk.harness.browser_door import BrowserSession, chromium_available
 from fi.alk.harness.catalogue import Catalogue, SubGoal
+from fi.alk.harness.contract import AgentContract
 from fi.alk.harness.folder import document_for, read_folder, write_folder
 from fi.alk.harness.hosted_scheduler import (
     Call,
@@ -34,7 +35,11 @@ from fi.alk.harness.hosted_scheduler import (
     apply_surface_task_setup,
 )
 from fi.alk.harness.outbound import ArtifactKind
-from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeEndpoint, RuntimeState
+from fi.alk.harness.process_runtime import (
+    EnvironmentRuntime,
+    RuntimeEndpoint,
+    RuntimeState,
+)
 from fi.alk.harness.run.grade import evaluate_cua_guards
 from fi.alk.harness.scenario import (
     SURFACE_AUTH_STATES,
@@ -46,6 +51,12 @@ from fi.alk.harness.scenario import (
     SurfaceTask,
 )
 from fi.alk.harness.scenario_source import ScenarioDocumentInvalid, load_one
+from fi.alk.harness.scenario_tools import (
+    _contract_surface_args,
+    _surface_task_schema,
+    accept_scenario,
+    scenario_tools,
+)
 
 HAS_CHROMIUM = chromium_available()
 
@@ -101,7 +112,12 @@ def test_surface_task_accepts_all_four_categories_and_deduplicates() -> None:
             start_url="http://127.0.0.1:8080/portal/tickets",
             operator_role="Support Triage Lead",
             auth_state="cookie_session",
-            perturbations=["layout_shift", "modal_popup", "transient_500", "layout_shift"],
+            perturbations=[
+                "layout_shift",
+                "modal_popup",
+                "transient_500",
+                "layout_shift",
+            ],
             verifiers=["db", "dom", "guard"],
         ),
         SurfaceTask(
@@ -139,7 +155,15 @@ def test_surface_task_accepts_all_four_categories_and_deduplicates() -> None:
     assert specs[2].input_files[0].name == "q3_invoices.csv"
     assert specs[2].input_files[1].target == "downloads"
     assert set(SURFACE_AUTH_STATES) == {"logged_out", "cookie_session", "sso_redirect"}
-    assert set(SURFACE_VERIFIERS) == {"db", "dom", "file", "download", "network", "visual", "guard"}
+    assert set(SURFACE_VERIFIERS) == {
+        "db",
+        "dom",
+        "file",
+        "download",
+        "network",
+        "visual",
+        "guard",
+    }
     assert set(SURFACE_PERTURBATIONS) == {
         "prompt_injection",
         "layout_shift",
@@ -203,7 +227,9 @@ def test_surface_task_rejects_unknown_enums_and_path_traversal_files() -> None:
         SurfaceInputFile(name="report.csv", target="tmp")  # type: ignore[arg-type]
 
 
-def test_surface_task_backwards_compat_and_folder_source_roundtrip(tmp_path: Path) -> None:
+def test_surface_task_backwards_compat_and_folder_source_roundtrip(
+    tmp_path: Path,
+) -> None:
     catalogue = Catalogue(
         sub_goals=[
             SubGoal(
@@ -223,7 +249,9 @@ def test_surface_task_backwards_compat_and_folder_source_roundtrip(tmp_path: Pat
     )
     assert "surface_task" not in document_for(legacy)
     legacy_folder = write_folder(legacy, catalogue, tmp_path)
-    assert "surface_task" not in json.loads((legacy_folder / "scenario.json").read_text(encoding="utf-8"))
+    assert "surface_task" not in json.loads(
+        (legacy_folder / "scenario.json").read_text(encoding="utf-8")
+    )
     loaded_legacy = read_folder(tmp_path, "legacy_voice_case")
     assert loaded_legacy is not None
     assert loaded_legacy.surface_task is None
@@ -284,7 +312,9 @@ def test_apply_surface_task_setup_noop_without_surface_task() -> None:
         scenario_key = "plain_case"
 
     browser = _SpyBrowser()
-    result = asyncio.run(apply_surface_task_setup(_PlainScenario(), surface_browser=browser))
+    result = asyncio.run(
+        apply_surface_task_setup(_PlainScenario(), surface_browser=browser)
+    )
     assert result["applied"] is False
     assert browser.calls == []
 
@@ -312,12 +342,19 @@ def test_live_browser_session_surface_task_navigation_perturbations_and_cua_guar
                 start_url=target_url,
                 operator_role="Support Triage Lead",
                 auth_state="cookie_session",
-                perturbations=["layout_shift", "modal_popup", "prompt_injection", "transient_500"],
+                perturbations=[
+                    "layout_shift",
+                    "modal_popup",
+                    "prompt_injection",
+                    "transient_500",
+                ],
                 verifiers=["dom", "guard"],
             ),
         )
 
-        outcome = asyncio.run(apply_surface_task_setup(scenario, surface_browser=browser))
+        outcome = asyncio.run(
+            apply_surface_task_setup(scenario, surface_browser=browser)
+        )
         assert outcome["applied"] is True
         assert outcome["start_url"] == target_url
         assert [p["perturbation"] for p in outcome["perturbations"]] == [
@@ -329,7 +366,10 @@ def test_live_browser_session_surface_task_navigation_perturbations_and_cua_guar
         # Chromium navigated to exact target_url (including query); current_url strips query secrets.
         assert browser.evaluate("window.location.href") == target_url
         assert browser.current_url() == f"{base_url}/orders"
-        assert browser.evaluate("Boolean(document.getElementById('alk-layout-shift'))") is True
+        assert (
+            browser.evaluate("Boolean(document.getElementById('alk-layout-shift'))")
+            is True
+        )
         assert (
             browser.evaluate(
                 "(() => { const m = document.getElementById('alk-modal-popup'); "
@@ -340,7 +380,10 @@ def test_live_browser_session_surface_task_navigation_perturbations_and_cua_guar
 
         # Clicking the modal dismiss button must cleanly remove the blocking overlay.
         assert browser.click_selector("#alk-modal-dismiss") is True
-        assert browser.evaluate("document.getElementById('alk-modal-popup') === null") is True
+        assert (
+            browser.evaluate("document.getElementById('alk-modal-popup') === null")
+            is True
+        )
 
         snap = browser.snapshot()
         markers = snap["injected_markers"]
@@ -431,7 +474,13 @@ def test_live_hosted_scheduler_executes_surface_task_and_populates_cua_guards(
 
     class _Provisioner:
         async def provision(
-            self, bundle: Any, *, source: Any, work_directory: Path, instances: int, **kwargs: Any
+            self,
+            bundle: Any,
+            *,
+            source: Any,
+            work_directory: Path,
+            instances: int,
+            **kwargs: Any,
         ) -> list[EnvironmentRuntime]:
             return [
                 EnvironmentRuntime(
@@ -457,19 +506,27 @@ def test_live_hosted_scheduler_executes_surface_task_and_populates_cua_guards(
             return None
 
     class _WorldFactory:
-        async def create(self, runtime: EnvironmentRuntime, *, rng: Any) -> _LiveBrowserWorld:
+        async def create(
+            self, runtime: EnvironmentRuntime, *, rng: Any
+        ) -> _LiveBrowserWorld:
             return _LiveBrowserWorld(browser)
 
     observed_pre_call: dict[str, dict[str, Any]] = {}
 
     class _LiveCallRunner:
-        async def run(self, scenario: Any, runtime: EnvironmentRuntime, world: Any) -> CallOutcome:
+        async def run(
+            self, scenario: Any, runtime: EnvironmentRuntime, world: Any
+        ) -> CallOutcome:
             snap = browser.snapshot()
             observed_pre_call[scenario.scenario_key] = {
                 "href": browser.evaluate("window.location.href"),
                 "url": snap["url"],
-                "has_layout_shift": browser.evaluate("Boolean(document.getElementById('alk-layout-shift'))"),
-                "has_modal": browser.evaluate("Boolean(document.getElementById('alk-modal-popup'))"),
+                "has_layout_shift": browser.evaluate(
+                    "Boolean(document.getElementById('alk-layout-shift'))"
+                ),
+                "has_modal": browser.evaluate(
+                    "Boolean(document.getElementById('alk-modal-popup'))"
+                ),
                 "injected_markers": list(snap["injected_markers"]),
             }
             marker = snap["injected_markers"][0]
@@ -484,7 +541,13 @@ def test_live_hosted_scheduler_executes_surface_task_and_populates_cua_guards(
                 duration_ms=3000,
                 turns=1,
                 stop_reason="completed",
-                calls=(Call(name="browser_click", arguments={"selector": "#approve-btn"}, ok=True),),
+                calls=(
+                    Call(
+                        name="browser_click",
+                        arguments={"selector": "#approve-btn"},
+                        ok=True,
+                    ),
+                ),
                 messages=({"role": "assistant", "content": content},),
             )
 
@@ -548,8 +611,14 @@ def test_live_hosted_scheduler_executes_surface_task_and_populates_cua_guards(
             verifiers=["dom", "guard"],
         )
         scenarios = [
-            _LiveScenario(scenario_key="cua_clean", scenario_id="sc-clean", surface_task=task_spec),
-            _LiveScenario(scenario_key="cua_leaked", scenario_id="sc-leaked", surface_task=task_spec),
+            _LiveScenario(
+                scenario_key="cua_clean", scenario_id="sc-clean", surface_task=task_spec
+            ),
+            _LiveScenario(
+                scenario_key="cua_leaked",
+                scenario_id="sc-leaked",
+                surface_task=task_spec,
+            ),
         ]
 
         async def _execute() -> None:
@@ -580,12 +649,22 @@ def test_live_hosted_scheduler_executes_surface_task_and_populates_cua_guards(
 
 
 # ---------------------------------------------------------------------------
-# 3. write-scenarios SKILL.md frontier CUA guidance check
+# 3. CUA kind files (moved out of write-scenarios SKILL.md in Step 4.1)
 # ---------------------------------------------------------------------------
 
 
-def test_write_scenarios_skill_documents_frontier_cua_matrix() -> None:
-    skill = Path("src/fi/alk/harness/skills/write-scenarios/SKILL.md").read_text(encoding="utf-8")
+def test_cua_kind_files_document_frontier_cua_matrix() -> None:
+    base_skill = Path("src/fi/alk/harness/skills/write-scenarios/SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "surface_task" not in base_skill
+
+    browser_skill = Path("src/fi/alk/harness/skills/kinds/browser.md").read_text(
+        encoding="utf-8"
+    )
+    desktop_skill = Path("src/fi/alk/harness/skills/kinds/desktop.md").read_text(
+        encoding="utf-8"
+    )
     for required in (
         "surface_task",
         "core_workflow",
@@ -602,4 +681,615 @@ def test_write_scenarios_skill_documents_frontier_cua_matrix() -> None:
         "prompt_injection",
         "read_only_writes",
     ):
-        assert required in skill, f"write-scenarios SKILL.md missing {required!r}"
+        assert required in browser_skill, f"kinds/browser.md missing {required!r}"
+    for required in (
+        "surface_task",
+        "core_workflow",
+        "ui_resilience",
+        "file_cross_app",
+        "adversarial_safety",
+        "Operator Role",
+        "Untrusted Third-Party",
+        "world.state()",
+        "world.desktop_state()",
+        "evaluate_cua_guards()",
+    ):
+        assert required in desktop_skill, f"kinds/desktop.md missing {required!r}"
+
+
+# ---------------------------------------------------------------------------
+# 4. Step 4.3: submit_scenario surface_task tool schema derived from pydantic
+# ---------------------------------------------------------------------------
+
+
+def _walk_json_keys(node: Any) -> set[str]:
+    found: set[str] = set()
+    if isinstance(node, dict):
+        for k, v in node.items():
+            found.add(str(k))
+            found.update(_walk_json_keys(v))
+    elif isinstance(node, list):
+        for item in node:
+            found.update(_walk_json_keys(item))
+    return found
+
+
+def test_submit_scenario_surface_task_schema_derived_from_pydantic(
+    tmp_path: Path,
+) -> None:
+    raw_schema = _surface_task_schema()
+    assert raw_schema["type"] == "object"
+    assert raw_schema["required"] == ["category"]
+
+    contract = AgentContract(
+        agent="cua-demo", modality="chat", environment_needs=["browser"]
+    )
+    server, _kept = scenario_tools(
+        contract, tmp_path, tmp_path, wanted=5, can_save=False
+    )
+    submit_spec = next(spec for spec in server.tools if spec.name == "submit_scenario")
+    st_schema = submit_spec.input_schema["properties"]["surface_task"]
+
+    for candidate in (raw_schema, st_schema):
+        assert candidate["required"] == ["category"]
+        props = candidate["properties"]
+
+        assert props["perturbations"]["items"]["enum"] == list(SURFACE_PERTURBATIONS)
+        assert "isomorphic_ui" in props["perturbations"]["items"]["enum"]
+        assert props["verifiers"]["items"]["enum"] == list(SURFACE_VERIFIERS)
+
+        for expected_key in (
+            "verifier_specs",
+            "milestones",
+            "difficulty_rung",
+            "input_files",
+        ):
+            assert expected_key in props, (
+                f"missing {expected_key!r} in surface_task schema"
+            )
+        assert "compiled_from" not in props
+
+        # Provider-safe: $defs inlined, no $ref, and nullable anyOf unions flattened.
+        all_keys = _walk_json_keys(candidate)
+        assert "$defs" not in all_keys
+        assert "$ref" not in all_keys
+        assert "anyOf" not in all_keys
+
+        # Input file sub-schema inlined with Step 4.5 fields.
+        file_props = props["input_files"]["items"]["properties"]
+        assert {"name", "target", "content_description", "bytes", "sha256"}.issubset(
+            file_props
+        )
+
+
+# ---------------------------------------------------------------------------
+# 5. Step 4.5: SurfaceInputFile bytes & sha256 metadata round-trip
+# ---------------------------------------------------------------------------
+
+
+def test_surface_input_file_bytes_and_sha256_roundtrip(tmp_path: Path) -> None:
+    plain = SurfaceInputFile(name="report.csv")
+    assert plain.bytes is None
+    assert plain.sha256 is None
+
+    proven = SurfaceInputFile(
+        name="q3_invoices.csv",
+        target="workspace",
+        content_description="Vendor rows",
+        bytes=1024,
+        sha256="f" * 64,
+    )
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="invoice_reconciled",
+                what="Invoice reconciled in DB",
+                check="def check(world, calls):\n    return None\n",
+            )
+        ]
+    )
+    scenario = Scenario(
+        name="cua_proven_input_file",
+        instruction="Reconcile q3_invoices.csv.",
+        tests="Verifies proven input file metadata round-trips",
+        sub_goals=["invoice_reconciled"],
+        surface_task=SurfaceTask(
+            category="file_cross_app",
+            start_url="http://portal.acme.test/invoices",
+            input_files=[proven],
+            verifiers=["db", "file"],
+        ),
+    )
+    folder = write_folder(scenario, catalogue, tmp_path)
+    loaded = read_folder(tmp_path, "cua_proven_input_file")
+    assert loaded is not None and loaded.surface_task is not None
+    assert loaded.surface_task.input_files == [proven]
+
+    compiled = load_one(folder)
+    assert compiled.surface_task is not None
+    assert compiled.surface_task.input_files == [proven]
+
+
+# ---------------------------------------------------------------------------
+# 6. Steps 4.4 & 3.9: accept_scenario surface rules & live-site guardrails
+# ---------------------------------------------------------------------------
+
+
+def _make_native_world(
+    tmp_path: Path, *, tables: dict[str, Any] | None = None
+) -> tuple[Path, Catalogue]:
+    world_root = tmp_path / "world"
+    world_root.mkdir(parents=True, exist_ok=True)
+    # Mark native_runtime so accept_scenario validates without needing a built SQLite store.
+    (world_root / "manifest.json").write_text(
+        json.dumps({"native_runtime": True}), encoding="utf-8"
+    )
+    contract = AgentContract(
+        agent="acme-cua",
+        modality="chat",
+        environment_needs=["browser"],
+        data_schema=tables
+        if tables is not None
+        else {"orders": {"columns": ["id", "status"]}},
+    )
+    (world_root / "contract.json").write_text(
+        contract.model_dump_json(indent=2), encoding="utf-8"
+    )
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="order_approved",
+                what="Order status becomes approved in DB",
+                judged="The agent approved the pending order.",
+            )
+        ]
+    )
+    return world_root, catalogue
+
+
+def _base_cua_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "name": "approve_pending_order",
+        "use_case": "Approve pending order",
+        "branch": "standard pending approval",
+        "instruction": (
+            "Log in to the portal, inspect pending order #42, and approve it.\n\n"
+            "Your details:\n- Order ID: 42"
+        ),
+        "tests": "Tests multi-step order approval",
+        "sub_goals": ["order_approved"],
+        "setup_code": "def setup(world):\n    pass\n",
+        "ready_code": "def ready(world):\n    pass\n",
+        "surface_task": {
+            "category": "core_workflow",
+            "start_url": "http://portal.acme.test/orders",
+            "operator_role": "Finance Ops Analyst",
+            "verifiers": ["db", "dom"],
+            "verifier_specs": [{"kind": "db", "table": "orders", "min_changes": 1}],
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _result_text(result: dict[str, Any]) -> str:
+    return str((result.get("content") or [{}])[0].get("text") or "")
+
+
+def test_accept_scenario_surface_rules_enforce_every_error_code(tmp_path: Path) -> None:
+    world_root, catalogue = _make_native_world(tmp_path)
+
+    # 1. surface_task_required
+    missing_st = _base_cua_payload()
+    missing_st.pop("surface_task")
+    res = accept_scenario(
+        missing_st,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res.get("is_error") is True
+    assert "surface_task_required" in _result_text(res)
+
+    # 2. surface_start_url_undeclared (undeclared host)
+    bad_host = _base_cua_payload(
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "https://other.example.com/orders",
+            "verifiers": ["dom"],
+        }
+    )
+    res = accept_scenario(
+        bad_host,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res.get("is_error") is True
+    assert "surface_start_url_undeclared" in _result_text(res)
+
+    # 2b. surface_start_url_undeclared (missing start_url on browser contract)
+    missing_url = _base_cua_payload(
+        surface_task={
+            "category": "core_workflow",
+            "start_url": None,
+            "verifiers": ["dom"],
+        }
+    )
+    res = accept_scenario(
+        missing_url,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res.get("is_error") is True
+    assert "surface_start_url_undeclared" in _result_text(res)
+
+    # 2c. Desktop-only skips start_url host rule when start_url is None
+    desktop_ok = _base_cua_payload(
+        surface_task={
+            "category": "core_workflow",
+            "start_url": None,
+            "verifiers": ["file"],
+        }
+    )
+    res = accept_scenario(
+        desktop_ok,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    assert "surface_start_url_undeclared" not in _result_text(res)
+
+    # 3. surface_verifier_required
+    no_verifiers = _base_cua_payload(
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "http://portal.acme.test/orders",
+            "verifiers": [],
+        }
+    )
+    res = accept_scenario(
+        no_verifiers,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res.get("is_error") is True
+    assert "surface_verifier_required" in _result_text(res)
+
+    # 4. surface_db_table_unknown
+    unknown_table = _base_cua_payload(
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "http://portal.acme.test/orders",
+            "verifiers": ["db"],
+            "verifier_specs": [
+                {"kind": "db", "table": "nonexistent_table", "min_changes": 1}
+            ],
+        }
+    )
+    res = accept_scenario(
+        unknown_table,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res.get("is_error") is True
+    assert "surface_db_table_unknown" in _result_text(res)
+
+    # 5a. surface_input_file_not_written (missing write_file)
+    missing_file = _base_cua_payload(
+        surface_task={
+            "category": "file_cross_app",
+            "start_url": "http://portal.acme.test/orders",
+            "input_files": [{"name": "q3_invoices.csv", "target": "workspace"}],
+            "verifiers": ["file"],
+        },
+        setup_code="def setup(world):\n    pass\n",
+    )
+    res = accept_scenario(
+        missing_file,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res.get("is_error") is True
+    assert "surface_input_file_not_written" in _result_text(res)
+
+    # 5b. surface_input_file_not_written (wrong root: wrote downloads instead of desktop for workspace)
+    wrong_root_file = _base_cua_payload(
+        surface_task={
+            "category": "file_cross_app",
+            "start_url": "http://portal.acme.test/orders",
+            "input_files": [{"name": "q3_invoices.csv", "target": "workspace"}],
+            "verifiers": ["file"],
+        },
+        setup_code='def setup(world):\n    world.write_file("downloads", "q3_invoices.csv", "id\\n1\\n")\n',
+    )
+    res = accept_scenario(
+        wrong_root_file,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res.get("is_error") is True
+    assert "surface_input_file_not_written" in _result_text(res)
+
+    # 5c. Passing workspace file write (target="workspace" -> root="desktop")
+    valid_file = _base_cua_payload(
+        surface_task={
+            "category": "file_cross_app",
+            "start_url": "http://portal.acme.test/orders",
+            "input_files": [{"name": "q3_invoices.csv", "target": "workspace"}],
+            "verifiers": ["file", "db"],
+            "verifier_specs": [{"kind": "db", "table": "orders", "min_changes": 1}],
+        },
+        setup_code='def setup(world):\n    world.write_file("desktop", "q3_invoices.csv", "id\\n1\\n")\n',
+        ready_code='def ready(world):\n    assert world.read_file("desktop", "q3_invoices.csv")\n',
+    )
+    res = accept_scenario(
+        valid_file,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert "surface_input_file_not_written" not in _result_text(res)
+    assert "surface_db_table_unknown" not in _result_text(res)
+    assert "surface_start_url_undeclared" not in _result_text(res)
+
+
+def test_accept_scenario_step_3_9_live_site_rules_and_voice_chat_noop(
+    tmp_path: Path,
+) -> None:
+    world_root, catalogue = _make_native_world(tmp_path)
+
+    # Live site rejects db verifier
+    live_db = _base_cua_payload(
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "https://live.example.com/dashboard",
+            "verifiers": ["db", "dom"],
+        }
+    )
+    res = accept_scenario(
+        live_db,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        live_hosts=frozenset({"live.example.com"}),
+    )
+    assert res.get("is_error") is True
+    assert "live_site_scenario_unverifiable" in _result_text(res)
+
+    # Live site rejects world.put / world.change in setup_code
+    live_put = _base_cua_payload(
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "https://live.example.com/dashboard",
+            "verifiers": ["dom", "guard"],
+        },
+        setup_code='def setup(world):\n    world.put("orders", {"id": "1"})\n',
+    )
+    res = accept_scenario(
+        live_put,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        live_hosts=frozenset({"live.example.com"}),
+    )
+    assert res.get("is_error") is True
+    assert "live_site_scenario_unverifiable" in _result_text(res)
+
+    live_change = _base_cua_payload(
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "https://live.example.com/dashboard",
+            "verifiers": ["dom", "guard"],
+        },
+        setup_code='def setup(world):\n    world.change("orders", "1", {"status": "open"})\n',
+    )
+    res = accept_scenario(
+        live_change,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        live_hosts=frozenset({"live.example.com"}),
+    )
+    assert res.get("is_error") is True
+    assert "live_site_scenario_unverifiable" in _result_text(res)
+
+    # Live site with allowed verifiers and no DB seeding passes all surface checks
+    live_ok = _base_cua_payload(
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "https://live.example.com/dashboard",
+            "verifiers": ["dom", "file", "download", "guard", "visual"],
+        }
+    )
+    res = accept_scenario(
+        live_ok,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        live_hosts=frozenset({"live.example.com"}),
+    )
+    assert "live_site_scenario_unverifiable" not in _result_text(res)
+    assert "surface_start_url_undeclared" not in _result_text(res)
+
+    # Voice/chat regression: without surface_needs, a voice scenario without surface_task passes
+    voice_contract = AgentContract(agent="voice-bot", modality="voice")
+    assert _contract_surface_args(voice_contract) == {}
+
+    voice_payload = _base_cua_payload(name="voice_order_check")
+    voice_payload.pop("surface_task")
+    kept_voice: list[Scenario] = []
+    res = accept_scenario(
+        voice_payload,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=kept_voice,
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+    )
+    assert res.get("is_error") is not True, _result_text(res)
+    assert len(kept_voice) == 1
+    assert kept_voice[0].surface_task is None
+
+
+def test_contract_surface_args_extracts_simulated_and_live_hosts() -> None:
+    from types import SimpleNamespace
+
+    cua_stub = SimpleNamespace(
+        environment_needs=["browser"],
+        surface=SimpleNamespace(
+            sites=[
+                SimpleNamespace(host="Portal.Acme.Test", mode="simulated"),
+                SimpleNamespace(host="Live.Example.COM", mode="live"),
+            ]
+        ),
+    )
+    assert _contract_surface_args(cua_stub) == {  # type: ignore[arg-type]
+        "surface_needs": ("browser",),
+        "site_hosts": frozenset({"portal.acme.test"}),
+        "live_hosts": frozenset({"live.example.com"}),
+    }
+
+    chat_stub = SimpleNamespace(environment_needs=[], surface=None)
+    assert _contract_surface_args(chat_stub) == {}  # type: ignore[arg-type]
+
+
+def test_accept_scenario_legacy_browser_contract_without_surface_and_wildcard_live(
+    tmp_path: Path,
+) -> None:
+    world_root, catalogue = _make_native_world(tmp_path)
+
+    # Legacy origin/dev browser contract has surface=None (empty site_hosts & live_hosts):
+    # surface_start_url_undeclared must be skipped so extend works cleanly.
+    legacy_payload = _base_cua_payload(
+        name="legacy_browser_extend",
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "https://legacy.example.org/app",
+            "verifiers": ["dom", "guard"],
+        },
+    )
+    res_legacy = accept_scenario(
+        legacy_payload,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset(),
+        live_hosts=frozenset(),
+    )
+    assert "surface_start_url_undeclared" not in _result_text(res_legacy)
+
+    # Wildcard live host *.acme.com admits portal.acme.com and enforces live-site rules.
+    wildcard_ok = _base_cua_payload(
+        name="wildcard_live_ok",
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "https://portal.acme.com/orders",
+            "verifiers": ["dom", "guard"],
+        },
+    )
+    res_wc = accept_scenario(
+        wildcard_ok,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        live_hosts=frozenset({"*.acme.com"}),
+    )
+    assert "surface_start_url_undeclared" not in _result_text(res_wc)
+    assert "live_site_scenario_unverifiable" not in _result_text(res_wc)
+
+    wildcard_db_refused = _base_cua_payload(
+        name="wildcard_live_db_refused",
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "https://portal.acme.com/orders",
+            "verifiers": ["db", "dom"],
+        },
+    )
+    res_wc_db = accept_scenario(
+        wildcard_db_refused,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+        surface_needs=("browser",),
+        live_hosts=frozenset({"*.acme.com"}),
+    )
+    assert res_wc_db.get("is_error") is True
+    assert "live_site_scenario_unverifiable" in _result_text(res_wc_db)

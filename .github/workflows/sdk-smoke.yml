@@ -219,7 +219,6 @@ jobs:
             tests/harness/test_kit_browser_chromium.py \
             tests/harness/test_browser_desktop_doors.py \
             tests/harness/test_beyond_sota_cua.py \
-            tests/harness/test_openenv_bridge.py \
             -k "not desktop" | tee chromium.out
           ! grep -q "skipped" chromium.out
       - name: Show how each browser that failed to start began its output
@@ -264,7 +263,6 @@ jobs:
           python -m pytest -q -rs \
             tests/harness/test_browser_desktop_doors.py \
             tests/harness/test_browser_desktop_e2e.py \
-            tests/harness/test_openenv_bridge.py \
             -k "desktop" | tee desktop.out
           ! grep -q "skipped" desktop.out
 

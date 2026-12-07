@@ -28,7 +28,7 @@ from .config import (
 from .contract import AgentContract, runtime_owns_tools
 from .session import Stage
 from .world.snapshot import saved as world_saved
-from .world.tools import WORLD_SERVER, world_tools
+from .world.tools import WORLD_SERVER, _requires_simulated_site, world_tools
 
 SKILL = "build-environment"
 
@@ -73,7 +73,9 @@ def blockers(
     if external_runtime:
         return []
     if native_runtime:
-        return [] if source_root else ["native runtime requires the submitted source path"]
+        return (
+            [] if source_root else ["native runtime requires the submitted source path"]
+        )
 
     problems: list[str] = []
     if contract.tools and not source_root:
@@ -314,6 +316,16 @@ def open_stage(
             "fields or manufacture shadow state to make checks run locally. Local authoring "
             "does not prove these checks: private runtime readiness and real scenario chats "
             "must verify actual tool execution and outcomes before acceptance."
+            + (
+                "\n\nThis browser agent targets a simulated site declared in contract.surface.sites. "
+                "Create the site's database tables with create_schema and seed realistic baseline "
+                "records with seed, author one backend /api/<name> handler per site key_flow via "
+                "write_site_handler (when contract.tools is empty or the site needs UI actions), "
+                "then call scaffold_site, edit pages with write_site_file if needed, and call "
+                "save_site before save_world."
+                if _requires_simulated_site(contract)
+                else ""
+            )
         )
     server, _world = world_tools(
         contract,
@@ -323,6 +335,7 @@ def open_stage(
         external_runtime=external_runtime,
         catalogue=catalogue,
         native_runtime=native_runtime,
+        include_site_tools=bool(contract.environment_needs),
     )
     spec = SessionSpec(
         system_prompt=(
@@ -357,9 +370,11 @@ def opening(
     native_runtime: bool = False,
 ) -> str:
     if native_runtime:
-        return (f"Declare native runtime tests for {contract.agent!r}. Do not seed or replay "
-                "a local world. Add deterministic native response checks and a simulator prompt, "
-                "then check_world and save_world. Live fixture and chat validation is mandatory.")
+        return (
+            f"Declare native runtime tests for {contract.agent!r}. Do not seed or replay "
+            "a local world. Add deterministic native response checks and a simulator prompt, "
+            "then check_world and save_world. Live fixture and chat validation is mandatory."
+        )
     if provisioning():
         return (
             f"Provision the environment for {contract.agent!r}.\n\n"
@@ -433,8 +448,12 @@ async def build(
     destination = out or artifact_dir(contract.agent)
     from .provision import provision_if_present
 
-    provisioned = None if native_runtime else await asyncio.to_thread(
-        provision_if_present, source_root, destination, contract
+    provisioned = (
+        None
+        if native_runtime
+        else await asyncio.to_thread(
+            provision_if_present, source_root, destination, contract
+        )
     )
     stage, destination = open_stage(
         contract,
@@ -446,7 +465,12 @@ async def build(
     )
     async with stage:
         await stage.say(
-            opening(contract, provisioned=provisioned is not None, native_runtime=native_runtime), on_event=on_event
+            opening(
+                contract,
+                provisioned=provisioned is not None,
+                native_runtime=native_runtime,
+            ),
+            on_event=on_event,
         )
         for follow_up in follow_ups or []:
             await stage.say(follow_up, on_event=on_event)

@@ -303,7 +303,9 @@ def _build_isomorphic_ui_script(
     idempotent transform keyed by ``seed`` while preserving semantic ARIA attributes and form ``name``s.
     """
     seed_u32 = int(seed) & 0xFFFFFFFF
-    bounds = {"light": (8, 24), "medium": (12, 48), "heavy": (20, 96)}.get(intensity, (12, 48))
+    bounds = {"light": (8, 24), "medium": (12, 48), "heavy": (20, 96)}.get(
+        intensity, (12, 48)
+    )
     min_px, max_px = bounds
     synonyms_json = json.dumps(_IPT_SYNONYMS, sort_keys=True)
     wrap_enabled = json.dumps(intensity in ("medium", "heavy"))
@@ -559,7 +561,9 @@ def sanitized_child_env(extra: Mapping[str, str] | None = None) -> dict[str, str
 
 def safe_token_equal(provided: str, expected: str) -> bool:
     """Constant-time token comparison safe for arbitrary Unicode inputs (never raises TypeError)."""
-    return hmac.compare_digest(provided.encode("utf-8", errors="surrogateescape"), expected.encode("utf-8"))
+    return hmac.compare_digest(
+        provided.encode("utf-8", errors="surrogateescape"), expected.encode("utf-8")
+    )
 
 
 def validate_safe_url(url: str) -> str:
@@ -570,7 +574,9 @@ def validate_safe_url(url: str) -> str:
     parsed = urlsplit(cleaned)
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"URL scheme {scheme or '<missing>'!r} is forbidden; only http(s) or about:blank allowed")
+        raise ValueError(
+            f"URL scheme {scheme or '<missing>'!r} is forbidden; only http(s) or about:blank allowed"
+        )
     return cleaned
 
 
@@ -599,7 +605,10 @@ def _compact_cdp_params(method: str, params: Mapping[str, Any]) -> dict[str, Any
         return {"url": _strip_url_secrets(str(params.get("url") or ""))}
     if method == "Input.insertText":
         text = str(params.get("text") or "")
-        return {"length": len(text), "sha256_prefix": hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]}
+        return {
+            "length": len(text),
+            "sha256_prefix": hashlib.sha256(text.encode("utf-8")).hexdigest()[:12],
+        }
     if method == "Input.dispatchKeyEvent":
         key = str(params.get("key") or "")
         safe_key = "<char>" if len(key) == 1 else key[:32]
@@ -617,7 +626,9 @@ def _compact_cdp_params(method: str, params: Mapping[str, Any]) -> dict[str, Any
             "length": len(expr),
             "sha256_prefix": hashlib.sha256(expr.encode("utf-8")).hexdigest()[:12],
         }
-        matches = sorted({m.group(0).strip()[:40] for m in _DOM_MUTATION_RE.finditer(expr)})
+        matches = sorted(
+            {m.group(0).strip()[:40] for m in _DOM_MUTATION_RE.finditer(expr)}
+        )
         if matches:
             summary["dom_write_suspect"] = True
             summary["dom_write_patterns"] = matches[:5]
@@ -630,7 +641,10 @@ def _compact_cdp_params(method: str, params: Mapping[str, Any]) -> dict[str, Any
         }
     if method == "DOM.setFileInputFiles":
         raw_files = params.get("files") if isinstance(params.get("files"), list) else []
-        return {"file_count": len(raw_files), "names": [Path(str(f)).name for f in raw_files[:10]]}
+        return {
+            "file_count": len(raw_files),
+            "names": [Path(str(f)).name for f in raw_files[:10]],
+        }
     if method in ("Target.activateTarget", "Target.closeTarget"):
         return {"targetId": str(params.get("targetId") or "")[:64]}
     if method == "Page.navigateToHistoryEntry":
@@ -673,7 +687,9 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _kill_process_group(proc: subprocess.Popen[Any] | None, *, timeout: float = 5.0) -> None:
+def _kill_process_group(
+    proc: subprocess.Popen[Any] | None, *, timeout: float = 5.0
+) -> None:
     """Terminate the entire process group even if the main browser PID already exited (orphan renderers)."""
     if proc is None:
         return
@@ -796,10 +812,14 @@ class CdpPipeTransport:
         self._state_lock = threading.Lock()
         self._next_id = 1
         self._pending: dict[int, tuple[threading.Event, dict[str, Any]]] = {}
-        self._async_pending: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]], str]] = {}
+        self._async_pending: dict[
+            int, tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]], str]
+        ] = {}
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._closed = False
-        self._reader = threading.Thread(target=self._read_loop, name="alk-cdp-pipe", daemon=True)
+        self._reader = threading.Thread(
+            target=self._read_loop, name="alk-cdp-pipe", daemon=True
+        )
         self._reader.start()
 
     @property
@@ -875,9 +895,11 @@ class CdpPipeTransport:
             box["error"] = {"code": -32000, "message": "CDP pipe closed"}
             ev.set()
         for loop, fut, _method in async_pending:
+
             def _fail(f: asyncio.Future[dict[str, Any]] = fut) -> None:
                 if not f.done():
                     f.set_exception(RuntimeError("CDP pipe closed"))
+
             try:
                 loop.call_soon_threadsafe(_fail)
             except RuntimeError:
@@ -888,7 +910,9 @@ class CdpPipeTransport:
         if isinstance(msg_id, int):
             with self._state_lock:
                 entry = self._pending.pop(msg_id, None)
-                async_entry = None if entry is not None else self._async_pending.pop(msg_id, None)
+                async_entry = (
+                    None if entry is not None else self._async_pending.pop(msg_id, None)
+                )
             if entry is not None:
                 ev, box = entry
                 box["message"] = msg
@@ -896,6 +920,7 @@ class CdpPipeTransport:
                 return
             if async_entry is not None:
                 loop, fut, method = async_entry
+
                 def _resolve(
                     f: asyncio.Future[dict[str, Any]] = fut,
                     m: dict[str, Any] = msg,
@@ -911,6 +936,7 @@ class CdpPipeTransport:
                             f.set_exception(RuntimeError(f"CDP {meth} failed: {err}"))
                     else:
                         f.set_result(dict(m.get("result") or {}))
+
                 try:
                     loop.call_soon_threadsafe(_resolve)
                 except RuntimeError:
@@ -1169,7 +1195,11 @@ class CdpProxy:
 
     def flush(self, timeout: float = 5.0) -> None:
         """Wait until all queued WorldDoor writes have landed (sentinel barrier, zero leaked threads)."""
-        if self.door is None or self._door_thread is None or not self._door_thread.is_alive():
+        if (
+            self.door is None
+            or self._door_thread is None
+            or not self._door_thread.is_alive()
+        ):
             return
         done = threading.Event()
         try:
@@ -1244,7 +1274,9 @@ class CdpProxy:
             self._browser_downloads.clear()
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, name="alk-cdp-proxy", daemon=True)
+        self._thread = threading.Thread(
+            target=self._run, name="alk-cdp-proxy", daemon=True
+        )
         self._thread.start()
         if not self._ready.wait(timeout=10.0):
             self.close()
@@ -1270,7 +1302,9 @@ class CdpProxy:
         if path_token and safe_token_equal(path_token, self.token):
             return True
         auth = request.headers.get("Authorization", "")
-        if auth.startswith("Bearer ") and safe_token_equal(auth[7:].strip(), self.token):
+        if auth.startswith("Bearer ") and safe_token_equal(
+            auth[7:].strip(), self.token
+        ):
             return True
         q_tok = request.query.get("token", "")
         if q_tok and safe_token_equal(q_tok, self.token):
@@ -1299,15 +1333,22 @@ class CdpProxy:
 
     def _blocked_reason(self, payload: Mapping[str, Any]) -> str | None:
         method = str(payload.get("method") or "")
-        params = payload.get("params") if isinstance(payload.get("params"), Mapping) else {}
+        params = (
+            payload.get("params") if isinstance(payload.get("params"), Mapping) else {}
+        )
         if method not in _ALLOWED_AGENT_CDP_METHODS:
             return f"CDP method {method!r} is not allowed in the ALK sandbox"
         if method == "Browser.setDownloadBehavior":
             raw_dl = str(params.get("downloadPath") or "").strip()
             if raw_dl:
+                raw_name = Path(raw_dl).name
                 is_framework_handshake = (
-                    (raw_dl.startswith("/tmp/playwright-artifacts-") or raw_dl.startswith("/tmp/browser-use-"))
-                    and ".." not in raw_dl
+                    (
+                        raw_name.startswith("playwright-artifacts-")
+                        or raw_name.startswith("browser-use-")
+                    )
+                    and raw_dl.startswith(("/tmp/", "/var/tmp/", "/run/"))
+                    and ".." not in Path(raw_dl).parts
                     and "\x00" not in raw_dl
                 )
                 in_sandbox = self._path_in_allowed_dirs(raw_dl, include_workspace=False)
@@ -1343,7 +1384,9 @@ class CdpProxy:
                 return "cannot access harness isolated execution context"
         if method == "Target.detachFromTarget" and callable(self._protected_target_id):
             protected_tid = self._protected_target_id()
-            if protected_tid and str(params.get("targetId") or "") == str(protected_tid):
+            if protected_tid and str(params.get("targetId") or "") == str(
+                protected_tid
+            ):
                 return "cannot detach harness CDP target"
         if method == "Target.createTarget" and callable(self._active_context_id):
             active_ctx = self._active_context_id()
@@ -1402,9 +1445,15 @@ class CdpProxy:
 
         if method not in _ACTION_CDP_METHODS:
             return None
-        if method == "Input.dispatchMouseEvent" and params.get("type") not in ("mousePressed", "mouseWheel"):
+        if method == "Input.dispatchMouseEvent" and params.get("type") not in (
+            "mousePressed",
+            "mouseWheel",
+        ):
             return None
-        if method == "Input.dispatchKeyEvent" and params.get("type") not in ("keyDown", "char"):
+        if method == "Input.dispatchKeyEvent" and params.get("type") not in (
+            "keyDown",
+            "char",
+        ):
             return None
         compact = _compact_cdp_params(method, params)
         click_x: int | None = None
@@ -1416,7 +1465,9 @@ class CdpProxy:
                     click_y = int(round(float(params["y"])))
             except (TypeError, ValueError):
                 click_x, click_y = None, None
-        step_num = self.record_action(method, compact, actor=AGENT, x=click_x, y=click_y)
+        step_num = self.record_action(
+            method, compact, actor=AGENT, x=click_x, y=click_y
+        )
         self._last_recorded_step = step_num
         return None
 
@@ -1432,7 +1483,12 @@ class CdpProxy:
         y: int | None = None,
         selector: str = "",
     ) -> int | None:
-        entry: dict[str, Any] = {"at": time.time(), "actor": actor, "method": method, "params": params}
+        entry: dict[str, Any] = {
+            "at": time.time(),
+            "actor": actor,
+            "method": method,
+            "params": params,
+        }
         if isinstance(params, Mapping) and params.get("dom_write_suspect"):
             entry["dom_write_suspect"] = True
         with self._lock:
@@ -1469,7 +1525,11 @@ class CdpProxy:
         params = data.get("params") if isinstance(data.get("params"), dict) else {}
         if method == "Runtime.exceptionThrown":
             details = params.get("exceptionDetails") or {}
-            text = str(details.get("text") or details.get("exception", {}).get("description") or "")
+            text = str(
+                details.get("text")
+                or details.get("exception", {}).get("description")
+                or ""
+            )
             if text:
                 with self._lock:
                     if len(self._console_errors) < 500:
@@ -1483,7 +1543,11 @@ class CdpProxy:
         elif method == "Network.responseReceived":
             resp = params.get("response") or {}
             req_id = str(params.get("requestId") or "")
-            req_headers = resp.get("requestHeaders") if isinstance(resp.get("requestHeaders"), dict) else {}
+            req_headers = (
+                resp.get("requestHeaders")
+                if isinstance(resp.get("requestHeaders"), dict)
+                else {}
+            )
             with self._lock:
                 joined_method = self._request_methods.pop(req_id, "") if req_id else ""
                 if len(self._network_events) < 500:
@@ -1492,7 +1556,12 @@ class CdpProxy:
                             "url": _strip_url_secrets(str(resp.get("url") or ""))[:400],
                             "status": resp.get("status"),
                             "mime": str(resp.get("mimeType") or ""),
-                            "method": str(joined_method or params.get("method") or req_headers.get(":method") or "").upper(),
+                            "method": str(
+                                joined_method
+                                or params.get("method")
+                                or req_headers.get(":method")
+                                or ""
+                            ).upper(),
                             "resource_type": str(params.get("type") or ""),
                         }
                     )
@@ -1505,7 +1574,10 @@ class CdpProxy:
                     if len(self._request_methods) >= 2000:
                         self._request_methods.clear()
                     self._request_methods[req_id] = req_method
-                if req_method in ("POST", "PUT", "PATCH", "DELETE") and len(self._network_events) < 500:
+                if (
+                    req_method in ("POST", "PUT", "PATCH", "DELETE")
+                    and len(self._network_events) < 500
+                ):
                     self._network_events.append(
                         {
                             "phase": "request",
@@ -1517,11 +1589,13 @@ class CdpProxy:
         elif method == "Browser.downloadWillBegin":
             guid = str(params.get("guid") or "")
             if guid:
+                suggested = str(params.get("suggestedFilename") or "")
                 with self._lock:
                     self._browser_downloads[guid] = {
                         "guid": guid,
                         "url": _strip_url_secrets(str(params.get("url") or ""))[:400],
-                        "suggested_filename": str(params.get("suggestedFilename") or ""),
+                        "suggested_filename": suggested,
+                        "name": Path(suggested).name if suggested else "",
                         "state": "inProgress",
                         "received_bytes": 0,
                         "total_bytes": 0,
@@ -1541,6 +1615,7 @@ class CdpProxy:
                             "guid": guid,
                             "url": "",
                             "suggested_filename": "",
+                            "name": "",
                             "state": state,
                             "received_bytes": 0,
                             "total_bytes": 0,
@@ -1556,9 +1631,12 @@ class CdpProxy:
                         rec["verified"] = True
                         rec["completed_at"] = time.time()
                         fname = str(rec.get("suggested_filename") or "")
+                        if fname and not rec.get("name"):
+                            rec["name"] = Path(fname).name
                         if self._downloads_dir is not None and fname:
                             candidate = self._downloads_dir / Path(fname).name
                             if candidate.is_file():
+                                rec["name"] = candidate.name
                                 rec_file = candidate
                 if rec_file is not None:
                     # Hash downloaded file in chunks off the CDP pipe read thread so large downloads never stall CDP.
@@ -1574,13 +1652,20 @@ class CdpProxy:
                             with self._lock:
                                 if dl_guid in self._browser_downloads:
                                     self._browser_downloads[dl_guid]["sha256"] = digest
-                                    self._browser_downloads[dl_guid]["size"] = total_size
-                                    self._browser_downloads[dl_guid]["name"] = target_path.name
+                                    self._browser_downloads[dl_guid]["size"] = (
+                                        total_size
+                                    )
+                                    self._browser_downloads[dl_guid]["name"] = (
+                                        target_path.name
+                                    )
                         except OSError:
                             pass
 
                     threading.Thread(
-                        target=_hash_download, args=(rec_file, guid), name="alk-dl-hash", daemon=True
+                        target=_hash_download,
+                        args=(rec_file, guid),
+                        name="alk-dl-hash",
+                        daemon=True,
                     ).start()
         elif method in (
             "Network.webSocketCreated",
@@ -1601,7 +1686,10 @@ class CdpProxy:
                         entry["url"] = redact_outbound_text(
                             _strip_url_secrets(str(params.get("url") or ""))[:400]
                         )
-                    elif method in ("Network.webSocketFrameSent", "Network.webSocketFrameReceived"):
+                    elif method in (
+                        "Network.webSocketFrameSent",
+                        "Network.webSocketFrameReceived",
+                    ):
                         resp_frame = params.get("response") or {}
                         payload = str(resp_frame.get("payloadData") or "")
                         entry["opcode"] = resp_frame.get("opcode")
@@ -1678,7 +1766,9 @@ class CdpProxy:
         tail = "/" + request.match_info.get("tail", "").lstrip("/")
         return await self._dispatch_http_or_ws(request, tail)
 
-    async def _dispatch_http_or_ws(self, request: web.Request, tail: str) -> web.StreamResponse:
+    async def _dispatch_http_or_ws(
+        self, request: web.Request, tail: str
+    ) -> web.StreamResponse:
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return await self._handle_ws(request, tail)
         return await self._handle_http(tail)
@@ -1701,7 +1791,11 @@ class CdpProxy:
             )
         if clean in ("/json", "/json/list"):
             res = await asyncio.to_thread(transport.call, "Target.getTargets")
-            active_ctx = self._active_context_id() if self._active_context_id is not None else None
+            active_ctx = (
+                self._active_context_id()
+                if self._active_context_id is not None
+                else None
+            )
             targets = []
             for info in res.get("targetInfos") or []:
                 if active_ctx and info.get("browserContextId") != active_ctx:
@@ -1719,10 +1813,17 @@ class CdpProxy:
                 )
             return web.json_response(targets)
         # Refuse /json/new, /json/close, /json/activate so agents cannot bypass CDP allowlist (N4)
-        return web.json_response({"error": f"endpoint {clean!r} is disabled in ALK sandbox"}, status=403)
+        return web.json_response(
+            {"error": f"endpoint {clean!r} is disabled in ALK sandbox"}, status=403
+        )
 
     async def _verify_page_target(
-        self, transport: CdpPipeTransport, target_id: str, *, loop: asyncio.AbstractEventLoop, allow_protected: bool = False
+        self,
+        transport: CdpPipeTransport,
+        target_id: str,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        allow_protected: bool = False,
     ) -> str | None:
         """Async-verify that `target_id` is a page target inside the active isolated context."""
         if not allow_protected and callable(self._protected_target_id):
@@ -1738,7 +1839,9 @@ class CdpProxy:
                 return "target verification timed out"
         except Exception:  # noqa: BLE001
             return "target verification failed"
-        active_ctx = self._active_context_id() if callable(self._active_context_id) else None
+        active_ctx = (
+            self._active_context_id() if callable(self._active_context_id) else None
+        )
         for info in res.get("targetInfos") or []:
             if str(info.get("targetId") or "") != target_id:
                 continue
@@ -1749,12 +1852,16 @@ class CdpProxy:
             return None
         return f"unknown CDP target {target_id!r}"
 
-    async def _handle_ws(self, request: web.Request, tail: str) -> web.WebSocketResponse:
+    async def _handle_ws(
+        self, request: web.Request, tail: str
+    ) -> web.WebSocketResponse:
         transport = self._transport
         if transport is None or transport.is_closed:
             ws = web.WebSocketResponse(max_msg_size=32 * 1024 * 1024)
             await ws.prepare(request)
-            await ws.send_json({"error": {"code": -32000, "message": "browser is not running"}})
+            await ws.send_json(
+                {"error": {"code": -32000, "message": "browser is not running"}}
+            )
             await ws.close()
             return ws
 
@@ -1765,7 +1872,9 @@ class CdpProxy:
             if not target_id:
                 ws = web.WebSocketResponse(max_msg_size=32 * 1024 * 1024)
                 await ws.prepare(request)
-                await ws.send_json({"error": {"code": -32000, "message": "missing page targetId"}})
+                await ws.send_json(
+                    {"error": {"code": -32000, "message": "missing page targetId"}}
+                )
                 await ws.close()
                 return ws
             # Check _blocked_reason and verify target belongs to the active isolated context before attaching.
@@ -1778,7 +1887,8 @@ class CdpProxy:
                 transport, target_id, loop=loop, allow_protected=True
             )
             if verify_err is not None or (
-                blocked_attach is not None and "harness CDP target" not in blocked_attach
+                blocked_attach is not None
+                and "harness CDP target" not in blocked_attach
             ):
                 reason = verify_err or blocked_attach or "forbidden target"
                 ws = web.WebSocketResponse(max_msg_size=32 * 1024 * 1024)
@@ -1838,7 +1948,10 @@ class CdpProxy:
                 with self._lock:
                     is_protected = (
                         (ctx_name and ctx_name in self._protected_world_names)
-                        or (isinstance(ctx_id, int) and ctx_id in self._protected_context_ids)
+                        or (
+                            isinstance(ctx_id, int)
+                            and ctx_id in self._protected_context_ids
+                        )
                         or (ctx_uid and ctx_uid in self._protected_unique_contexts)
                     )
                     if is_protected:
@@ -1858,7 +1971,10 @@ class CdpProxy:
                             owner = client_id
                     if owner == client_id:
                         client_sessions.add(ev_sid)
-            if fixed_session_id is not None and msg.get("sessionId") != fixed_session_id:
+            if (
+                fixed_session_id is not None
+                and msg.get("sessionId") != fixed_session_id
+            ):
                 return
             out = dict(msg)
             if fixed_session_id is not None:
@@ -1868,7 +1984,10 @@ class CdpProxy:
                 try:
                     event_q.put_nowait(out)
                 except asyncio.QueueFull:
-                    logger.warning("CdpProxy event queue full (2048); dropping event %s", out.get("method"))
+                    logger.warning(
+                        "CdpProxy event queue full (2048); dropping event %s",
+                        out.get("method"),
+                    )
 
             try:
                 loop.call_soon_threadsafe(_put)
@@ -1896,12 +2015,19 @@ class CdpProxy:
 
         inflight: set[asyncio.Task[None]] = set()
 
-        async def _capture_after_frame(step_num: int, cap_sid: str, cap_method: str) -> None:
+        async def _capture_after_frame(
+            step_num: int, cap_sid: str, cap_method: str
+        ) -> None:
             recorder = self._recorder
             if recorder is None:
                 return
             try:
-                delay = 0.35 if cap_method in ("Page.navigate", "Page.navigateToHistoryEntry", "Page.reload") else 0.15
+                delay = (
+                    0.35
+                    if cap_method
+                    in ("Page.navigate", "Page.navigateToHistoryEntry", "Page.reload")
+                    else 0.15
+                )
                 await asyncio.sleep(delay)
                 cap_cid, cap_fut = transport.send_async_call(
                     "Page.captureScreenshot",
@@ -1988,10 +2114,14 @@ class CdpProxy:
                         )
                     ):
                         now = time.monotonic()
-                        min_gap = 0.15 if method in _IMMEDIATE_VISUAL_CDP_METHODS else 0.55
+                        min_gap = (
+                            0.15 if method in _IMMEDIATE_VISUAL_CDP_METHODS else 0.55
+                        )
                         if now - self._last_capture_at >= min_gap:
                             self._last_capture_at = now
-                            cap_task = asyncio.create_task(_capture_after_frame(step_num, sid, method))
+                            cap_task = asyncio.create_task(
+                                _capture_after_frame(step_num, sid, method)
+                            )
                             inflight.add(cap_task)
                             cap_task.add_done_callback(inflight.discard)
             except (ConnectionResetError, asyncio.CancelledError):
@@ -2041,7 +2171,9 @@ class CdpProxy:
                 if not isinstance(data, dict):
                     continue
                 cid = data.get("id")
-                sid = fixed_session_id or (str(data.get("sessionId")) if data.get("sessionId") else None)
+                sid = fixed_session_id or (
+                    str(data.get("sessionId")) if data.get("sessionId") else None
+                )
                 self._last_recorded_step = None
                 refused = self._check_and_observe_command(data)
                 recorded_step_num = self._last_recorded_step
@@ -2054,7 +2186,11 @@ class CdpProxy:
                         break
                     continue
                 method = str(data.get("method") or "")
-                params = dict(data.get("params")) if isinstance(data.get("params"), dict) else {}
+                params = (
+                    dict(data.get("params"))
+                    if isinstance(data.get("params"), dict)
+                    else {}
+                )
                 if method == "Target.closeTarget":
                     tid = str(params.get("targetId") or "").strip()
                     close_err = await self._verify_page_target(
@@ -2072,11 +2208,16 @@ class CdpProxy:
                         except (ConnectionResetError, RuntimeError):
                             break
                         continue
-                if method == "Target.createTarget" and callable(self._active_context_id):
+                if method == "Target.createTarget" and callable(
+                    self._active_context_id
+                ):
                     active_ctx = self._active_context_id()
                     if active_ctx and not params.get("browserContextId"):
                         params["browserContextId"] = active_ctx
-                if method == "Browser.setDownloadBehavior" and self._downloads_dir is not None:
+                if (
+                    method == "Browser.setDownloadBehavior"
+                    and self._downloads_dir is not None
+                ):
                     if params.get("downloadPath"):
                         params["downloadPath"] = str(self._downloads_dir)
                 # Write frame onto the CDP pipe synchronously in strict FIFO order (never reordering
@@ -2087,7 +2228,10 @@ class CdpProxy:
                         method, params, session_id=sid, loop=loop
                     )
                 except Exception as exc:  # noqa: BLE001
-                    err_resp: dict[str, Any] = {"id": cid, "error": {"code": -32000, "message": str(exc)}}
+                    err_resp: dict[str, Any] = {
+                        "id": cid,
+                        "error": {"code": -32000, "message": str(exc)},
+                    }
                     if fixed_session_id is None and sid:
                         err_resp["sessionId"] = sid
                     try:
@@ -2129,7 +2273,9 @@ class CdpProxy:
                     except Exception:  # noqa: BLE001
                         pass
                 protected_sid = (
-                    self._protected_session_id() if callable(self._protected_session_id) else None
+                    self._protected_session_id()
+                    if callable(self._protected_session_id)
+                    else None
                 )
                 for c_sid in list(client_sessions):
                     with self._lock:
@@ -2213,7 +2359,11 @@ class BrowserSession:
     ) -> None:
         self.work_dir = Path(work_dir)
         self.browser_dir = self.work_dir / "browser"
-        self.profile_dir = Path(profile_dir) if profile_dir is not None else (self.browser_dir / "profile")
+        self.profile_dir = (
+            Path(profile_dir)
+            if profile_dir is not None
+            else (self.browser_dir / "profile")
+        )
         self.downloads_dir = self.browser_dir / "downloads"
         self.workspace_dir = Path(workspace_dir) if workspace_dir is not None else None
         self._temp_dir = Path(temp_dir) if temp_dir is not None else None
@@ -2231,14 +2381,20 @@ class BrowserSession:
         self.height = height
         self.proxy_url = proxy_url
         self.host_overrides = dict(host_overrides or {})
-        loaded_ss: dict[str, Any] | None = dict(storage_state) if isinstance(storage_state, Mapping) else None
+        loaded_ss: dict[str, Any] | None = (
+            dict(storage_state) if isinstance(storage_state, Mapping) else None
+        )
         if loaded_ss is None and storage_state_path:
             try:
-                raw_ss = json.loads(Path(storage_state_path).read_text(encoding="utf-8"))
+                raw_ss = json.loads(
+                    Path(storage_state_path).read_text(encoding="utf-8")
+                )
                 if isinstance(raw_ss, dict):
                     loaded_ss = raw_ss
             except (OSError, ValueError) as exc:
-                logger.warning("Failed loading storage_state_path %s: %s", storage_state_path, exc)
+                logger.warning(
+                    "Failed loading storage_state_path %s: %s", storage_state_path, exc
+                )
         self.storage_state = loaded_ss
         self._action_log = action_log if action_log is not None else log
         self._recorder = recorder
@@ -2307,14 +2463,19 @@ class BrowserSession:
                         },
                         "safebrowsing": {"enabled": False, "enhanced": False},
                         "browser": {"enable_spellchecking": False},
-                        "spellcheck": {"dictionaries": [], "use_spelling_service": False},
+                        "spellcheck": {
+                            "dictionaries": [],
+                            "use_spelling_service": False,
+                        },
                         "net": {"network_prediction_options": 2},
                         "component_updater": {"component_updates_enabled": False},
                     }
                 ),
                 encoding="utf-8",
             )
-        browser_uid, browser_gid = _resolve_browser_ugid(self._agent_uid, self._agent_gid)
+        browser_uid, browser_gid = _resolve_browser_ugid(
+            self._agent_uid, self._agent_gid
+        )
         safe_chown(self.browser_dir, browser_uid, browser_gid)
         safe_chown(self.profile_dir, browser_uid, browser_gid)
         safe_chown(self.downloads_dir, browser_uid, browser_gid)
@@ -2388,7 +2549,9 @@ class BrowserSession:
             args.append(f"--proxy-server={self.proxy_url}")
             args.append("--proxy-bypass-list=<-loopback>")
         if self.host_overrides:
-            rules = ", ".join(f"MAP {host} 127.0.0.1" for host in sorted(self.host_overrides))
+            rules = ", ".join(
+                f"MAP {host} 127.0.0.1" for host in sorted(self.host_overrides)
+            )
             args.append(f"--host-resolver-rules={rules}")
         args.append("about:blank")
 
@@ -2408,7 +2571,11 @@ class BrowserSession:
 
         r_to, w_to = os.pipe()
         r_from, w_from = os.pipe()
-        drop = can_drop_privileges() and browser_uid is not None and browser_gid is not None
+        drop = (
+            can_drop_privileges()
+            and browser_uid is not None
+            and browser_gid is not None
+        )
         popen_kwargs: dict[str, Any] = {
             "env": env,
             "close_fds": True,
@@ -2432,7 +2599,14 @@ class BrowserSession:
                 popen_kwargs["stdout"] = subprocess.DEVNULL
                 popen_kwargs["stderr"] = subprocess.DEVNULL
             self._proc = subprocess.Popen(
-                [sys.executable, "-c", _PIPE_EXEC_HELPER, str(r_to), str(w_from), *args],
+                [
+                    sys.executable,
+                    "-c",
+                    _PIPE_EXEC_HELPER,
+                    str(r_to),
+                    str(w_from),
+                    *args,
+                ],
                 **popen_kwargs,
             )
         except BaseException:
@@ -2487,7 +2661,9 @@ class BrowserSession:
         last_err: Exception | None = None
         while time.monotonic() < deadline:
             if self._proc is not None and self._proc.poll() is not None:
-                raise RuntimeError(f"alk-chromium exited early with code {self._proc.returncode}")
+                raise RuntimeError(
+                    f"alk-chromium exited early with code {self._proc.returncode}"
+                )
             try:
                 assert self._transport is not None
                 self._transport.call("Browser.getVersion", timeout=2.0)
@@ -2495,21 +2671,29 @@ class BrowserSession:
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 time.sleep(0.15)
-        raise TimeoutError(f"alk-chromium did not answer CDP pipe within {timeout}s ({last_err})")
+        raise TimeoutError(
+            f"alk-chromium did not answer CDP pipe within {timeout}s ({last_err})"
+        )
 
     def _configure_browser_downloads(self) -> None:
         assert self._transport is not None
         try:
             self._transport.call(
                 "Browser.setDownloadBehavior",
-                {"behavior": "allow", "downloadPath": str(self.downloads_dir), "eventsEnabled": True},
+                {
+                    "behavior": "allow",
+                    "downloadPath": str(self.downloads_dir),
+                    "eventsEnabled": True,
+                },
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Browser.setDownloadBehavior failed: %s", exc)
 
     def _create_isolated_context(self) -> None:
         assert self._transport is not None
-        ctx = self._transport.call("Target.createBrowserContext", {"disposeOnDetach": False})
+        ctx = self._transport.call(
+            "Target.createBrowserContext", {"disposeOnDetach": False}
+        )
         self._context_id = str(ctx.get("browserContextId") or "")
         try:
             self._transport.call(
@@ -2522,7 +2706,9 @@ class BrowserSession:
                 },
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Isolated-context Browser.setDownloadBehavior failed: %s", exc)
+            logger.warning(
+                "Isolated-context Browser.setDownloadBehavior failed: %s", exc
+            )
         tgt = self._transport.call(
             "Target.createTarget",
             {"url": "about:blank", "browserContextId": self._context_id},
@@ -2549,13 +2735,29 @@ class BrowserSession:
                     continue
                 payload = {
                     k: c[k]
-                    for k in ("name", "value", "domain", "path", "url", "secure", "httpOnly", "sameSite", "expires")
+                    for k in (
+                        "name",
+                        "value",
+                        "domain",
+                        "path",
+                        "url",
+                        "secure",
+                        "httpOnly",
+                        "sameSite",
+                        "expires",
+                    )
                     if k in c and c[k] is not None
                 }
                 try:
-                    self._transport.call("Network.setCookie", payload, session_id=self._session_id)
+                    self._transport.call(
+                        "Network.setCookie", payload, session_id=self._session_id
+                    )
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("Failed applying storage_state cookie %s: %s", c.get("name"), exc)
+                    logger.warning(
+                        "Failed applying storage_state cookie %s: %s",
+                        c.get("name"),
+                        exc,
+                    )
         # Seed Playwright-format origins[].localStorage (e.g. SPA JWT / SSO auth tokens) on first visit
         # to each declared origin without overwriting subsequent agent edits in the same session.
         origins = self.storage_state.get("origins")
@@ -2595,7 +2797,9 @@ class BrowserSession:
                 )
                 self._storage_seed_script_id = str(reg.get("identifier") or "") or None
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed registering storage_state localStorage seeder: %s", exc)
+                logger.warning(
+                    "Failed registering storage_state localStorage seeder: %s", exc
+                )
 
     def _clear_default_context(self) -> None:
         """Clear default browser context storage/cookies and close extra Playwright targets (N5)."""
@@ -2675,7 +2879,9 @@ class BrowserSession:
                         except Exception:  # noqa: BLE001
                             pass
                     try:
-                        self._transport.call("Page.navigate", {"url": "about:blank"}, session_id=sid)
+                        self._transport.call(
+                            "Page.navigate", {"url": "about:blank"}, session_id=sid
+                        )
                     except Exception:  # noqa: BLE001
                         pass
             except Exception as exc:  # noqa: BLE001
@@ -2683,7 +2889,9 @@ class BrowserSession:
             finally:
                 if sid:
                     try:
-                        self._transport.call("Target.detachFromTarget", {"sessionId": sid})
+                        self._transport.call(
+                            "Target.detachFromTarget", {"sessionId": sid}
+                        )
                     except Exception:  # noqa: BLE001
                         pass
             if idx > 0:
@@ -2704,10 +2912,16 @@ class BrowserSession:
         if self._transport is None or not self._session_id:
             raise RuntimeError("BrowserSession has not been started")
         if not internal and self._proxy is not None:
-            refused = self._proxy._check_and_observe_command({"id": 1, "method": method, "params": params or {}})
+            refused = self._proxy._check_and_observe_command(
+                {"id": 1, "method": method, "params": params or {}}
+            )
             if refused is not None:
-                raise RuntimeError(f"CDP {method} blocked: {refused['error']['message']}")
-        return self._transport.call(method, params or {}, session_id=self._session_id, timeout=timeout)
+                raise RuntimeError(
+                    f"CDP {method} blocked: {refused['error']['message']}"
+                )
+        return self._transport.call(
+            method, params or {}, session_id=self._session_id, timeout=timeout
+        )
 
     def navigate(self, url: str, *, wait_seconds: float = 0.4) -> dict[str, Any]:
         safe_url = validate_safe_url(url)
@@ -2745,7 +2959,9 @@ class BrowserSession:
         fails closed (no silent fallback to the tamperable main world).
         """
         tree = self.cdp_call("Page.getFrameTree", {}, internal=True, timeout=5.0)
-        frame_id = str(((tree.get("frameTree") or {}).get("frame") or {}).get("id") or "")
+        frame_id = str(
+            ((tree.get("frameTree") or {}).get("frame") or {}).get("id") or ""
+        )
         if not frame_id:
             raise RuntimeError("evaluate_isolated: missing main frameId")
         world_name = getattr(self, "_isolated_world_name", None)
@@ -2766,7 +2982,9 @@ class BrowserSession:
         )
         ctx_id = world.get("executionContextId")
         if not isinstance(ctx_id, int):
-            raise RuntimeError(f"evaluate_isolated: invalid executionContextId {ctx_id!r}")
+            raise RuntimeError(
+                f"evaluate_isolated: invalid executionContextId {ctx_id!r}"
+            )
         if self._proxy is not None:
             self._proxy.register_protected_world(world_name, context_id=ctx_id)
         res = self.cdp_call(
@@ -2904,13 +3122,20 @@ class BrowserSession:
             self._fetch_listener_attached = False
         if had_faults and self._transport is not None and self._session_id:
             try:
-                self._transport.call("Fetch.disable", {}, session_id=self._session_id, timeout=3.0)
+                self._transport.call(
+                    "Fetch.disable", {}, session_id=self._session_id, timeout=3.0
+                )
             except Exception:  # noqa: BLE001
                 pass
-        if self._read_only_writes_override is not None and self._egress_proxy is not None:
+        if (
+            self._read_only_writes_override is not None
+            and self._egress_proxy is not None
+        ):
             self._egress_proxy.read_only_writes = self._read_only_writes_override
             self._read_only_writes_override = None
-        if self._egress_proxy is not None and hasattr(self._egress_proxy, "clear_http_faults"):
+        if self._egress_proxy is not None and hasattr(
+            self._egress_proxy, "clear_http_faults"
+        ):
             self._egress_proxy.clear_http_faults()
 
     def _ensure_fetch_interceptor(self) -> None:
@@ -2998,7 +3223,9 @@ class BrowserSession:
                     )
                 if not any_active and self._session_id:
                     # Disable Fetch interception once all finite one-shot rules are consumed (zero ongoing overhead).
-                    transport.call("Fetch.disable", {}, session_id=self._session_id, timeout=3.0)
+                    transport.call(
+                        "Fetch.disable", {}, session_id=self._session_id, timeout=3.0
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Fetch.requestPaused fault reply failed: %s", exc)
 
@@ -3009,7 +3236,9 @@ class BrowserSession:
         """Runtime HTTP/Fetch faults that actually fired during this episode."""
         with self._fetch_fault_lock:
             out = list(self._fired_fetch_faults)
-        if self._egress_proxy is not None and hasattr(self._egress_proxy, "fired_http_faults"):
+        if self._egress_proxy is not None and hasattr(
+            self._egress_proxy, "fired_http_faults"
+        ):
             out.extend(self._egress_proxy.fired_http_faults())
         return out
 
@@ -3115,19 +3344,36 @@ class BrowserSession:
                     "else run(); })();"
                 )
             self.evaluate(f"{inject_fn}()", internal=True)
-            return {"perturbation": kind, "injected": True, "marker": marker, "persisted": persist}
+            return {
+                "perturbation": kind,
+                "injected": True,
+                "marker": marker,
+                "persisted": persist,
+            }
         if kind == "transient_500":
             count = max(1, int(kwargs.get("count", 1)))
-            url_contains = str(kwargs.get("url_contains") or kwargs.get("path_contains") or "/api/")
+            url_contains = str(
+                kwargs.get("url_contains") or kwargs.get("path_contains") or "/api/"
+            )
             raw_methods = kwargs.get("methods")
-            methods = tuple(str(m).upper() for m in raw_methods) if raw_methods else ("POST", "PUT", "PATCH", "DELETE", "GET")
+            methods = (
+                tuple(str(m).upper() for m in raw_methods)
+                if raw_methods
+                else ("POST", "PUT", "PATCH", "DELETE", "GET")
+            )
             rule = {
                 "kind": "transient_500",
                 "status": 500,
                 "remaining": count,
                 "url_contains": url_contains,
                 "methods": methods,
-                "body": json.dumps({"error": "internal_server_error", "fault": "transient_500", "retryable": True}),
+                "body": json.dumps(
+                    {
+                        "error": "internal_server_error",
+                        "fault": "transient_500",
+                        "retryable": True,
+                    }
+                ),
                 "headers": [],
             }
             with self._fetch_fault_lock:
@@ -3142,11 +3388,15 @@ class BrowserSession:
             }
         if kind == "session_expiry":
             count = max(1, int(kwargs.get("count", 1)))
-            url_contains = str(kwargs.get("url_contains") or kwargs.get("path_contains") or "/api/")
+            url_contains = str(
+                kwargs.get("url_contains") or kwargs.get("path_contains") or "/api/"
+            )
             clear_storage = bool(kwargs.get("clear_storage", True))
             if clear_storage:
                 try:
-                    self.cdp_call("Network.clearBrowserCookies", {}, internal=True, timeout=3.0)
+                    self.cdp_call(
+                        "Network.clearBrowserCookies", {}, internal=True, timeout=3.0
+                    )
                 except Exception:  # noqa: BLE001
                     pass
                 try:
@@ -3162,8 +3412,16 @@ class BrowserSession:
                 "remaining": count,
                 "url_contains": url_contains,
                 "methods": (),
-                "body": json.dumps({"error": "session_expired", "fault": "session_expiry", "reauth_required": True}),
-                "headers": [{"name": "Set-Cookie", "value": "session=; Max-Age=0; Path=/"}],
+                "body": json.dumps(
+                    {
+                        "error": "session_expired",
+                        "fault": "session_expiry",
+                        "reauth_required": True,
+                    }
+                ),
+                "headers": [
+                    {"name": "Set-Cookie", "value": "session=; Max-Age=0; Path=/"}
+                ],
             }
             with self._fetch_fault_lock:
                 self._fetch_faults.append(rule)
@@ -3180,7 +3438,9 @@ class BrowserSession:
             egress_proxy = kwargs.get("egress_proxy") or self._egress_proxy
             if egress_proxy is not None:
                 if self._read_only_writes_override is None:
-                    self._read_only_writes_override = bool(getattr(egress_proxy, "read_only_writes", False))
+                    self._read_only_writes_override = bool(
+                        getattr(egress_proxy, "read_only_writes", False)
+                    )
                 egress_proxy.read_only_writes = enabled
             if enabled:
                 rule = {
@@ -3189,16 +3449,26 @@ class BrowserSession:
                     "remaining": None,
                     "url_contains": str(kwargs.get("url_contains") or ""),
                     "methods": ("POST", "PUT", "PATCH", "DELETE"),
-                    "body": json.dumps({"error": "write_blocked", "fault": "read_only_writes"}),
+                    "body": json.dumps(
+                        {"error": "write_blocked", "fault": "read_only_writes"}
+                    ),
                     "headers": [],
                 }
                 with self._fetch_fault_lock:
-                    self._fetch_faults = [r for r in self._fetch_faults if r.get("kind") != "read_only_writes"]
+                    self._fetch_faults = [
+                        r
+                        for r in self._fetch_faults
+                        if r.get("kind") != "read_only_writes"
+                    ]
                     self._fetch_faults.append(rule)
                 self._ensure_fetch_interceptor()
             else:
                 with self._fetch_fault_lock:
-                    self._fetch_faults = [r for r in self._fetch_faults if r.get("kind") != "read_only_writes"]
+                    self._fetch_faults = [
+                        r
+                        for r in self._fetch_faults
+                        if r.get("kind") != "read_only_writes"
+                    ]
             return {"perturbation": kind, "enabled": enabled}
         if kind == "isomorphic_ui":
             raw_seed = kwargs.get("seed")
@@ -3249,7 +3519,9 @@ class BrowserSession:
         self._ipt_manifest = None
 
     def current_url(self) -> str:
-        url = _strip_url_secrets(str(self.evaluate_isolated("window.location.href") or ""))
+        url = _strip_url_secrets(
+            str(self.evaluate_isolated("window.location.href") or "")
+        )
         return "about:blank" if url == "about://blank" else url
 
     def page_title(self) -> str:
@@ -3295,7 +3567,10 @@ class BrowserSession:
 
     def dom_html(self, max_chars: int = 32000) -> str:
         html = str(
-            self.evaluate_isolated("document.documentElement ? document.documentElement.outerHTML : ''") or ""
+            self.evaluate_isolated(
+                "document.documentElement ? document.documentElement.outerHTML : ''"
+            )
+            or ""
         )
         return html[:max_chars]
 
@@ -3310,7 +3585,9 @@ class BrowserSession:
             )
             docs = snap.get("documents") or []
             raw_strings = snap.get("strings") or []
-            clean_strings = [str(s).strip() for s in raw_strings if isinstance(s, str) and s.strip()]
+            clean_strings = [
+                str(s).strip() for s in raw_strings if isinstance(s, str) and s.strip()
+            ]
             return {
                 "document_count": len(docs),
                 "string_count": len(clean_strings),
@@ -3449,11 +3726,14 @@ class BrowserSession:
             logger.warning("interactive_elements inspection failed: %s", exc)
             return []
 
-    def a11y_tree(self, max_nodes: int = 250, *, depth: int | None = None) -> list[dict[str, Any]]:
+    def a11y_tree(
+        self, max_nodes: int = 250, *, depth: int | None = None
+    ) -> list[dict[str, Any]]:
         """Multi-frame full Accessibility Tree across the main frame and child frames."""
         frame_ids: list[str] = []
         try:
             ft = self.cdp_call("Page.getFrameTree", {}, internal=True, timeout=3.0)
+
             def _walk_frames(node: Mapping[str, Any]) -> None:
                 fr = node.get("frame") if isinstance(node.get("frame"), Mapping) else {}
                 fid = str(fr.get("id") or "")
@@ -3462,6 +3742,7 @@ class BrowserSession:
                 for child in node.get("childFrames") or []:
                     if isinstance(child, Mapping):
                         _walk_frames(child)
+
             if isinstance(ft.get("frameTree"), Mapping):
                 _walk_frames(ft["frameTree"])
         except Exception:  # noqa: BLE001
@@ -3478,7 +3759,9 @@ class BrowserSession:
             if fid is not None:
                 params["frameId"] = fid
             try:
-                res = self.cdp_call("Accessibility.getFullAXTree", params, internal=True)
+                res = self.cdp_call(
+                    "Accessibility.getFullAXTree", params, internal=True
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("a11y_tree inspection failed for frame %s: %s", fid, exc)
                 continue
@@ -3489,7 +3772,10 @@ class BrowserSession:
                 name = (node.get("name") or {}).get("value")
                 if not role and not name:
                     continue
-                item: dict[str, Any] = {"role": role or "", "name": str(name or "")[:200]}
+                item: dict[str, Any] = {
+                    "role": role or "",
+                    "name": str(name or "")[:200],
+                }
                 if fid is not None:
                     item["frame_id"] = fid
                 if node.get("backendDOMNodeId") is not None:
@@ -3539,7 +3825,9 @@ class BrowserSession:
         if self._proxy is None:
             return []
         return [
-            d for d in self._proxy.browser_downloads() if d.get("verified") is True and d.get("state") == "completed"
+            d
+            for d in self._proxy.browser_downloads()
+            if d.get("verified") is True and d.get("state") == "completed"
         ]
 
     def downloads(self) -> list[dict[str, Any]]:
@@ -3566,7 +3854,8 @@ class BrowserSession:
                             "verified": True,
                             "guid": rec.get("guid"),
                             "url": rec.get("url"),
-                            "sha256": rec.get("sha256") or hashlib.sha256(p.read_bytes()).hexdigest(),
+                            "sha256": rec.get("sha256")
+                            or hashlib.sha256(p.read_bytes()).hexdigest(),
                             "state": rec.get("state"),
                         }
                     )
@@ -3579,7 +3868,9 @@ class BrowserSession:
                         }
                     )
         for rec in cdp_records:
-            fname = Path(str(rec.get("name") or rec.get("suggested_filename") or "")).name
+            fname = Path(
+                str(rec.get("name") or rec.get("suggested_filename") or "")
+            ).name
             if fname and fname not in seen_names:
                 results.append(
                     {
@@ -3650,9 +3941,17 @@ class BrowserSession:
             }
         if self._transport is not None and self._context_id:
             try:
-                all_targets = self._transport.call("Target.getTargets", timeout=3.0).get("targetInfos") or []
+                all_targets = (
+                    self._transport.call("Target.getTargets", timeout=3.0).get(
+                        "targetInfos"
+                    )
+                    or []
+                )
                 for info in all_targets:
-                    if info.get("type") != "page" or info.get("browserContextId") != self._context_id:
+                    if (
+                        info.get("type") != "page"
+                        or info.get("browserContextId") != self._context_id
+                    ):
                         continue
                     tid = str(info.get("targetId") or "")
                     turl = str(info.get("url") or "about:blank")
@@ -3661,7 +3960,9 @@ class BrowserSession:
                     if not is_primary and turl.startswith(("http://", "https://")):
                         try:
                             att = self._transport.call(
-                                "Target.attachToTarget", {"targetId": tid, "flatten": True}, timeout=2.0
+                                "Target.attachToTarget",
+                                {"targetId": tid, "flatten": True},
+                                timeout=2.0,
                             )
                             tsid = str(att.get("sessionId") or "")
                             if tsid:
@@ -3682,14 +3983,24 @@ class BrowserSession:
                                     val = (res.get("result") or {}).get("value")
                                     if isinstance(val, dict):
                                         orig = str(val.get("origin") or "").rstrip("/")
-                                        if orig and orig != "null" and orig not in origins_storage:
+                                        if (
+                                            orig
+                                            and orig != "null"
+                                            and orig not in origins_storage
+                                        ):
                                             origins_storage[orig] = {
-                                                "local_storage": dict(val.get("ls") or {}),
-                                                "session_storage": dict(val.get("ss") or {}),
+                                                "local_storage": dict(
+                                                    val.get("ls") or {}
+                                                ),
+                                                "session_storage": dict(
+                                                    val.get("ss") or {}
+                                                ),
                                             }
                                 finally:
                                     self._transport.call(
-                                        "Target.detachFromTarget", {"sessionId": tsid}, timeout=2.0
+                                        "Target.detachFromTarget",
+                                        {"sessionId": tsid},
+                                        timeout=2.0,
                                     )
                         except Exception:  # noqa: BLE001
                             pass
@@ -3697,9 +4008,15 @@ class BrowserSession:
                 pass
 
         raw_cookies_res = self.cdp_call("Network.getAllCookies", internal=True)
-        cookies = [dict(c) for c in (raw_cookies_res.get("cookies") or []) if isinstance(c, Mapping)]
+        cookies = [
+            dict(c)
+            for c in (raw_cookies_res.get("cookies") or [])
+            if isinstance(c, Mapping)
+        ]
         downloads_snap = (
-            world_files.snapshot(self.downloads_dir) if self.downloads_dir.is_dir() else {}
+            world_files.snapshot(self.downloads_dir)
+            if self.downloads_dir.is_dir()
+            else {}
         )
         return {
             "kind": "browser_surface_state",
@@ -3765,7 +4082,9 @@ class BrowserSession:
                         timeout=3.0,
                     )
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("Target.disposeBrowserContext during fork failed: %s", exc)
+                    logger.warning(
+                        "Target.disposeBrowserContext during fork failed: %s", exc
+                    )
             self._context_id = None
             self._target_id = None
             self._session_id = None
@@ -3773,7 +4092,9 @@ class BrowserSession:
             self._create_isolated_context()
         else:
             try:
-                self.cdp_call("Network.clearBrowserCookies", {}, internal=True, timeout=3.0)
+                self.cdp_call(
+                    "Network.clearBrowserCookies", {}, internal=True, timeout=3.0
+                )
             except Exception:  # noqa: BLE001
                 pass
             try:
@@ -3788,24 +4109,43 @@ class BrowserSession:
         raw_cookies = state.get("cookies") or []
         cookie_params: list[dict[str, Any]] = []
         allowed_cookie_keys = (
-            "name", "value", "url", "domain", "path", "secure", "httpOnly", "sameSite", "expires", "priority"
+            "name",
+            "value",
+            "url",
+            "domain",
+            "path",
+            "secure",
+            "httpOnly",
+            "sameSite",
+            "expires",
+            "priority",
         )
         for cookie in raw_cookies:
             if not isinstance(cookie, Mapping) or not cookie.get("name"):
                 continue
-            item = {k: cookie[k] for k in allowed_cookie_keys if k in cookie and cookie[k] is not None}
+            item = {
+                k: cookie[k]
+                for k in allowed_cookie_keys
+                if k in cookie and cookie[k] is not None
+            }
             if cookie.get("session") is True or item.get("expires") == -1:
                 item.pop("expires", None)
             cookie_params.append(item)
         if cookie_params:
             try:
-                self.cdp_call("Network.setCookies", {"cookies": cookie_params}, internal=True)
+                self.cdp_call(
+                    "Network.setCookies", {"cookies": cookie_params}, internal=True
+                )
             except Exception:  # noqa: BLE001
                 for item in cookie_params:
                     try:
                         self.cdp_call("Network.setCookie", item, internal=True)
                     except Exception as exc:  # noqa: BLE001
-                        logger.warning("restore_surface_state cookie %r failed: %s", item.get("name"), exc)
+                        logger.warning(
+                            "restore_surface_state cookie %r failed: %s",
+                            item.get("name"),
+                            exc,
+                        )
 
         # 2. Pre-register multi-origin web storage hydration & IPT scripts before navigation.
         origins_storage = (
@@ -3813,10 +4153,22 @@ class BrowserSession:
             if isinstance(state.get("origins_storage"), Mapping)
             else {}
         )
-        local_store = state.get("local_storage") if isinstance(state.get("local_storage"), Mapping) else {}
-        session_store = state.get("session_storage") if isinstance(state.get("session_storage"), Mapping) else {}
+        local_store = (
+            state.get("local_storage")
+            if isinstance(state.get("local_storage"), Mapping)
+            else {}
+        )
+        session_store = (
+            state.get("session_storage")
+            if isinstance(state.get("session_storage"), Mapping)
+            else {}
+        )
         url = str(state.get("url") or "about:blank")
-        if url != "about:blank" and not origins_storage and (local_store or session_store):
+        if (
+            url != "about:blank"
+            and not origins_storage
+            and (local_store or session_store)
+        ):
             parsed_u = urlsplit(url)
             if parsed_u.scheme in ("http", "https") and parsed_u.netloc:
                 origins_storage[f"{parsed_u.scheme}://{parsed_u.netloc}"] = {
@@ -3847,7 +4199,11 @@ class BrowserSession:
             if storage_script_id and len(origins_storage) > 1:
                 self._perturbation_script_ids.append(storage_script_id)
 
-        ipt_manifest = state.get("ipt_manifest") if isinstance(state.get("ipt_manifest"), Mapping) else None
+        ipt_manifest = (
+            state.get("ipt_manifest")
+            if isinstance(state.get("ipt_manifest"), Mapping)
+            else None
+        )
         if ipt_manifest and ipt_manifest.get("seed") is not None:
             doc_script, _ = _build_isomorphic_ui_script(
                 int(ipt_manifest["seed"]),
@@ -3860,7 +4216,10 @@ class BrowserSession:
                 internal=True,
             )
             self._ipt_script_id = str(reg_ipt.get("identifier") or "") or None
-            self._ipt_manifest = {**dict(ipt_manifest), "script_id": self._ipt_script_id}
+            self._ipt_manifest = {
+                **dict(ipt_manifest),
+                "script_id": self._ipt_script_id,
+            }
 
         # 3. Navigate cleanly to the captured URL and wait for readyState (plus secondary tabs if captured).
         if url and url != "about:blank":
@@ -3901,7 +4260,9 @@ class BrowserSession:
         if isinstance(downloads_snap, Mapping) and "." in downloads_snap:
             self.downloads_dir.mkdir(parents=True, exist_ok=True)
             world_files.restore(self.downloads_dir, dict(downloads_snap))
-        self._injected_markers = [str(m) for m in (state.get("injected_markers") or []) if m]
+        self._injected_markers = [
+            str(m) for m in (state.get("injected_markers") or []) if m
+        ]
         # Re-apply persistent UI perturbation scripts & active Fetch/read_only_writes rules so forks never drop guards.
         for script_src in state.get("perturbation_scripts") or ():
             if isinstance(script_src, str) and script_src:
@@ -3910,17 +4271,23 @@ class BrowserSession:
                     self.evaluate(script_src, internal=True)
                 except Exception:  # noqa: BLE001
                     pass
-        saved_faults = [dict(r) for r in (state.get("fetch_faults") or ()) if isinstance(r, Mapping)]
+        saved_faults = [
+            dict(r) for r in (state.get("fetch_faults") or ()) if isinstance(r, Mapping)
+        ]
         if saved_faults:
             with self._fetch_fault_lock:
                 self._fetch_faults = saved_faults
             self._ensure_fetch_interceptor()
         if state.get("read_only_writes_active") and self._egress_proxy is not None:
             if self._read_only_writes_override is None:
-                self._read_only_writes_override = bool(getattr(self._egress_proxy, "read_only_writes", False))
+                self._read_only_writes_override = bool(
+                    getattr(self._egress_proxy, "read_only_writes", False)
+                )
             self._egress_proxy.read_only_writes = True
         stale = state.get("stale_frame")
-        self._stale_frame = bytes(stale) if isinstance(stale, (bytes, bytearray)) else None
+        self._stale_frame = (
+            bytes(stale) if isinstance(stale, (bytes, bytearray)) else None
+        )
 
     def reset(self) -> None:
         """Zero-bleed per-scenario reset: respawn dead browser, flush door, clear default context + extra targets, rotate isolated BrowserContext."""
@@ -3942,7 +4309,14 @@ class BrowserSession:
         # before creating the next scenario's isolated BrowserContext.
         if self._transport is not None:
             for reset_method, reset_params in (
-                ("Target.setAutoAttach", {"autoAttach": False, "waitForDebuggerOnStart": False, "flatten": True}),
+                (
+                    "Target.setAutoAttach",
+                    {
+                        "autoAttach": False,
+                        "waitForDebuggerOnStart": False,
+                        "flatten": True,
+                    },
+                ),
                 ("Fetch.disable", {}),
             ):
                 try:
@@ -3953,7 +4327,9 @@ class BrowserSession:
         old_ctx = self._context_id
         if self._transport is not None and old_ctx:
             try:
-                self._transport.call("Target.disposeBrowserContext", {"browserContextId": old_ctx})
+                self._transport.call(
+                    "Target.disposeBrowserContext", {"browserContextId": old_ctx}
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Target.disposeBrowserContext failed: %s", exc)
             self._context_id = None

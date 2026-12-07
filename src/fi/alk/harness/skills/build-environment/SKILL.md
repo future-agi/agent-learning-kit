@@ -825,45 +825,4 @@ had to decide.
 
 ## Browser and Desktop (Computer-Use) Worlds
 
-When the contract carries `environment_needs: ["browser"]` or `["desktop"]`, the harness runs a
-managed Chromium instance (`ALK_CHROMIUM`) over a private `--remote-debugging-pipe` behind an
-authenticated CDP proxy (`ALK_BROWSER_CDP_URL`) and, for desktop agents, a per-world lean Xvfb +
-Openbox + D-Bus/AT-SPI2 screen (`DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `ALK_DESKTOP_URL`,
-`ALK_DESKTOP_WORKSPACE`) with a headed Chromium inside it.
-
-### 1. Canonical Simulated Websites (`simulated_sites` + `site_server.py`)
-
-For browser agents whose target web app is simulated inside the world (the default for reproducible
-RL & simulation worlds — never hardcode toy static HTML stubs):
-
-- Synthesize a real, multi-page stateful web application and any needed scenario collaterals using
-  `fi.alk.harness.cua_site_builder.synthesize_simulated_site` (100% conformant with `taskly_site`,
-  `designed.build_environment`, `releases.seal_environment_release`, and `site_server.py`):
-  - `site.json` declaring a single reserved-TLD host (`.test`, `.example`, or `.invalid`), pages, and seed label.
-  - `site/index.html`, `site/app.js`, `site/styles.css` — **strict CSP `default-src 'self'`** (ZERO inline `<script>`, `<style>`, `style=`, or `on*=` attributes; external `app.js` calling `POST /api/<tool>` and checking `data.ok === true`).
-  - Optional scenario collaterals as needed by the domain: static downloads under `site/downloads/`, document upload widget + `site_uploads` table (`enable_uploads=True`), Shadow DOM panel (`enable_shadow_widget=True`), same-origin `site/embed.html` iframe (`enable_embedded_iframe=True`), browser `/login` flow (`auth_users`), and Desktop/OS workspace files (`workspace_files` materialized into `ALK_DESKTOP_WORKSPACE`).
-  - `world.sql` containing ONLY domain business tables with strictly allowlisted SQL types & realistic seeded rows (ZERO `_alk_*` internal harness tables).
-  - `handlers/<tool>.py` (`def handle(args, db):` using `db.query`/`db.one`/`db.execute` and `raise ToolError(...)` on every refusal), `tools.json`, `policy.json`, and `environment.json`.
-  - Every HTTP request to `site_server.py` (except `/healthz`) requires `X-ALK-Site-Key` injected exclusively by `BrowserProxy`; direct bypass returns 403 and logs `site_direct_access`.
-- Validate and seal-test the synthesized site with `validate_simulated_site_bundle(..., verify_seal=True)` before saving.
-
-### 2. Lean Desktop Environments (No Pre-Installed App Bloat)
-
-- The base desktop image (`Dockerfile.hosted.desktop`) stays intentionally lean (`Xvfb`, `Openbox`,
-  `xdotool`, `scrot`, `wmctrl`, `xclip`, `dbus-x11`, `at-spi2-core`, `python3-gi`, `alk-chromium`).
-- Install ONLY the specific desktop packages or workspace files the user's agent actually needs
-  during that environment's build; seed initial files in `ALK_DESKTOP_WORKSPACE` and ensure GTK/Qt
-  widgets carry accessible labels so AT-SPI2 (`DesktopSession.accessibility_tree()`) sees them.
-
-### 3. Staging / External Allowlist & RL Certification Gate
-
-- For allowlisted staging/external sites, declare exact hosts in `metadata.browser_allowed_sites`
-  (covered by `egress_allowed_hosts`) and enable `metadata.browser_read_only_writes` if writes must
-  be blocked.
-- Every built Browser or Desktop RL environment MUST pass the automated **4-check RL Certification
-  Gate** (`fi.alk.harness.cua_certification.certify_cua_environment`):
-  1. `reset_idempotency` (dirty DB + cookies + localStorage + workspace/downloads -> `reset()` restores pristine state),
-  2. `zero_action_baseline` (zero actions -> reward == `0.0`),
-  3. `reference_rollout` (reference actions -> reward == `1.0`),
-  4. `cheat_spoof_probe` (DOM spoof / fake disk download / blocked egress -> reward == `0.0`).
-- All browser/desktop actions and blocked egress calls are logged through `WorldDoor`.
+For a browser agent with a simulated site: create the site's schema (`create_schema`) and seed its baseline data (`seed`). For pure-browser agents where `tools` is empty (or whenever the simulated site needs backend UI endpoints beyond adopted agent tools), author one backend `/api/<name>` handler per `key_flows` entry using `write_site_handler` before calling `scaffold_site` — each handler defines `def handle(args, db):` backed by the world database, returns a dict, and raises `ToolError` on invalid input or missing records. Verify each handler with `run_tool`, then call `scaffold_site` (which discovers every registered handler and generates CSP-safe forms wired to `/api/<name>`), optionally edit pages with `write_site_file`, and call `save_site` before calling `save_world`. Live-only browser contracts need no site. Desktop: nothing extra. Collaterals are per-scenario: scenario writers create them with `world.write_file` in `setup_code`.

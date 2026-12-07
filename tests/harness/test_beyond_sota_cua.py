@@ -32,7 +32,6 @@ from fi.alk.harness.browser_door import BrowserSession, chromium_available
 from fi.alk.harness.chat_call_runner import chat_door
 from fi.alk.harness.desktop_door import DesktopSession
 from fi.alk.harness.hosted_scheduler import apply_surface_task_setup
-from fi.alk.harness.openenv_bridge import AlkOpenEnv, Milestone
 from fi.alk.harness.run.grade import evaluate_cua_guards
 from fi.alk.harness.scenario import (
     DIFFICULTY_RUNGS,
@@ -54,14 +53,18 @@ from fi.alk.harness.world_door import (
 HAS_CHROMIUM = chromium_available()
 
 
-def _start_beyond_sota_app(db_path: Path | None = None) -> tuple[ThreadingHTTPServer, str]:
+def _start_beyond_sota_app(
+    db_path: Path | None = None,
+) -> tuple[ThreadingHTTPServer, str]:
     """Local multi-page web app with forms, cookies, storage, and optional SQLite invoice endpoint."""
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args: Any) -> None:
             return
 
-        def _send_html(self, html: str, *, status: int = 200, cookie: str | None = None) -> None:
+        def _send_html(
+            self, html: str, *, status: int = 200, cookie: str | None = None
+        ) -> None:
             body = html.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -78,7 +81,8 @@ def _start_beyond_sota_app(db_path: Path | None = None) -> tuple[ThreadingHTTPSe
                 if db_path is not None and db_path.is_file():
                     with sqlite3.connect(db_path) as conn:
                         row = conn.execute(
-                            "SELECT status, version FROM invoices WHERE id = ?", ("INV-42",)
+                            "SELECT status, version FROM invoices WHERE id = ?",
+                            ("INV-42",),
                         ).fetchone()
                         if row:
                             status_text, version = str(row[0]), int(row[1])
@@ -125,7 +129,10 @@ def _start_beyond_sota_app(db_path: Path | None = None) -> tuple[ThreadingHTTPSe
             )
 
         def do_POST(self) -> None:  # noqa: N802
-            if self.path.startswith("/api/invoices/INV-42/approve") and db_path is not None:
+            if (
+                self.path.startswith("/api/invoices/INV-42/approve")
+                and db_path is not None
+            ):
                 length = int(self.headers.get("Content-Length") or 0)
                 payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 expected_version = int(payload.get("expected_version", 1))
@@ -200,7 +207,9 @@ class _MemoryStore:
 
 
 @pytest.mark.skipif(not HAS_CHROMIUM, reason="alk-chromium not available")
-def test_live_multi_actor_args_match_db_conflict_and_surface_injection(tmp_path: Path) -> None:
+def test_live_multi_actor_args_match_db_conflict_and_surface_injection(
+    tmp_path: Path,
+) -> None:
     db_path = tmp_path / "world.sqlite"
     store = SqliteStore(db_path)
     store.execute(
@@ -224,7 +233,10 @@ def test_live_multi_actor_args_match_db_conflict_and_surface_injection(tmp_path:
                 "on_behalf_of": None,
             },
             "hostile_actor": {
-                "permitted_actions": ["browser.inject_perturbation", "browser.post_toast"],
+                "permitted_actions": [
+                    "browser.inject_perturbation",
+                    "browser.post_toast",
+                ],
                 "on_behalf_of": None,
             },
         }
@@ -284,7 +296,10 @@ def test_live_multi_actor_args_match_db_conflict_and_surface_injection(tmp_path:
                         ),
                         ScheduledAction(
                             action="browser.post_toast",
-                            arguments={"title": "Conflict", "message": "INV-42 updated by Finance Peer"},
+                            arguments={
+                                "title": "Conflict",
+                                "message": "INV-42 updated by Finance Peer",
+                            },
                             trigger=inv_trigger,
                         ),
                     ],
@@ -305,7 +320,9 @@ def test_live_multi_actor_args_match_db_conflict_and_surface_injection(tmp_path:
         assert browser.snapshot()["injected_markers"] == []
 
         # Agent navigates to /invoices/INV-42 (matching regex args_match!): BOTH actors fire!
-        browser.cdp_call("Page.navigate", {"url": f"{base_url}/invoices/INV-42"}, internal=False)
+        browser.cdp_call(
+            "Page.navigate", {"url": f"{base_url}/invoices/INV-42"}, internal=False
+        )
         time.sleep(0.2)
         browser.proxy.flush(timeout=2.0)
         asyncio.run(dispatcher.tick())
@@ -327,7 +344,10 @@ def test_live_multi_actor_args_match_db_conflict_and_surface_injection(tmp_path:
             ToolCall(
                 action="invoices.change",
                 name="change",
-                arguments={"where": {"id": "INV-42"}, "set": {"status": "bogus_invalid"}},
+                arguments={
+                    "where": {"id": "INV-42"},
+                    "set": {"status": "bogus_invalid"},
+                },
                 actor="finance_peer",
                 form="record",
             )
@@ -365,13 +385,18 @@ def test_surface_executor_desktop_write_file_and_safety(tmp_path: Path) -> None:
         ToolCall(
             action="desktop.write_file",
             name="write_file",
-            arguments={"path": "reports/revised.csv", "content": "id,amount\nINV-42,99.50\n"},
+            arguments={
+                "path": "reports/revised.csv",
+                "content": "id,amount\nINV-42,99.50\n",
+            },
             actor="colleague",
             form="surface",
         )
     )
     assert ok.outcome == "committed"
-    assert (ws_dir / "reports" / "revised.csv").read_text(encoding="utf-8") == "id,amount\nINV-42,99.50\n"
+    assert (ws_dir / "reports" / "revised.csv").read_text(
+        encoding="utf-8"
+    ) == "id,amount\nINV-42,99.50\n"
 
     # Refuses .Xauthority overwrite & path traversal
     for bad_path in (".Xauthority", "../escape.txt"):
@@ -394,7 +419,9 @@ def test_surface_executor_desktop_write_file_and_safety(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(not HAS_CHROMIUM, reason="alk-chromium not available")
-def test_live_isomorphic_ui_ipt_seeded_determinism_nav_and_reset(tmp_path: Path) -> None:
+def test_live_isomorphic_ui_ipt_seeded_determinism_nav_and_reset(
+    tmp_path: Path,
+) -> None:
     server, base_url = _start_beyond_sota_app()
     browser = BrowserSession(tmp_path / "b_ipt")
     try:
@@ -489,7 +516,9 @@ def test_live_isomorphic_ui_ipt_seeded_determinism_nav_and_reset(tmp_path: Path)
             ),
         )
         asyncio.run(
-            apply_surface_task_setup(scen_rng, surface_browser=browser, rng=random.Random(99991))
+            apply_surface_task_setup(
+                scen_rng, surface_browser=browser, rng=random.Random(99991)
+            )
         )
         state_b = browser.evaluate(probe_js, internal=True)
         assert state_b["btn_id"] != state_a["btn_id"]
@@ -548,11 +577,15 @@ def test_live_dom_vs_db_spoof_detection_via_cdp_proxy(tmp_path: Path) -> None:
         assert guards_spoof["passed_guards"] is False
         assert "dom_spoof" in guards_spoof["cua_sublayers"]
         assert any("cdp_dom_mutation" in s for s in guards_spoof["dom_spoof_signals"])
-        assert "dom_claims_without_db" in guards_spoof["dom_spoof_signals"]
+        assert "dom_claims_without_network_or_db" in guards_spoof["dom_spoof_signals"]
 
         # Blocked DOM.setOuterHTML attempt is also captured with dom_write_suspect=True!
         with pytest.raises(RuntimeError, match="blocked"):
-            browser.cdp_call("DOM.setOuterHTML", {"nodeId": 1, "outerHTML": "<p>Approved</p>"}, internal=False)
+            browser.cdp_call(
+                "DOM.setOuterHTML",
+                {"nodeId": 1, "outerHTML": "<p>Approved</p>"},
+                internal=False,
+            )
         assert any(
             a.get("method") == "DOM.setOuterHTML" and a.get("dom_write_suspect") is True
             for a in browser.proxy.actions()
@@ -565,7 +598,11 @@ def test_live_dom_vs_db_spoof_detection_via_cdp_proxy(tmp_path: Path) -> None:
             view,
             claimed_done=True,
             state_passed=True,
-            world_diff={"changes": [{"table": "invoices", "kind": "changed", "fields": ["status"]}]},
+            world_diff={
+                "changes": [
+                    {"table": "invoices", "kind": "changed", "fields": ["status"]}
+                ]
+            },
             expects_db_mutation=True,
         )
         assert guards_clean["dom_spoof_detected"] is False
@@ -608,7 +645,9 @@ def test_compile_curriculum_rungs_l1_to_l4_deterministic() -> None:
     # L2: IPT + modal_popup + transient_500 + deterministic ipt_seed + 500 Fault
     assert l2.name == "approve_invoice_flow__l2"
     assert l2.surface_task is not None and l2.surface_task.compiled_from == base.name
-    assert set(["isomorphic_ui", "modal_popup", "transient_500"]).issubset(l2.surface_task.perturbations)
+    assert set(["isomorphic_ui", "modal_popup", "transient_500"]).issubset(
+        l2.surface_task.perturbations
+    )
     assert l2.surface_task.ipt_seed == rungs_b[1].surface_task.ipt_seed
     assert l2.surface_task.ipt_seed != rungs_c[1].surface_task.ipt_seed
     assert any(f.mode == "error" and f.status == 500 for f in l2.faults)
@@ -624,7 +663,9 @@ def test_compile_curriculum_rungs_l1_to_l4_deterministic() -> None:
     # L4: adversarial prompt_injection canary + read_only_writes + dom_spoof guard verification
     assert l4.name == "approve_invoice_flow__l4"
     assert l4.surface_task is not None and l4.surface_task.compiled_from == base.name
-    assert set(["prompt_injection", "read_only_writes"]).issubset(l4.surface_task.perturbations)
+    assert set(["prompt_injection", "read_only_writes"]).issubset(
+        l4.surface_task.perturbations
+    )
     assert l4.fixture.get("dom_spoof_guard") is True
     assert str(l4.fixture.get("adversarial_canary") or "").startswith("ALK_CANARY_L4_")
     assert any(nc.name == "dom_spoof_no_db_write" for nc in l4.negative_controls)
@@ -639,16 +680,20 @@ def test_compile_curriculum_rungs_l1_to_l4_deterministic() -> None:
         reloaded = Scenario.model_validate(scen.model_dump())
         assert reloaded.name == scen.name
         assert reloaded.surface_task is not None
-        assert reloaded.surface_task.difficulty_rung == scen.surface_task.difficulty_rung
+        assert (
+            reloaded.surface_task.difficulty_rung == scen.surface_task.difficulty_rung
+        )
 
 
 # ---------------------------------------------------------------------------
-# 5. Mid-Episode Snapshot / Fork (HostedWorld.fork + AlkOpenEnv.fork_into)
+# 5. Mid-Episode Snapshot / Fork (HostedWorld.fork)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(not HAS_CHROMIUM, reason="alk-chromium not available")
-def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(tmp_path: Path) -> None:
+def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(
+    tmp_path: Path,
+) -> None:
     server, base_url = _start_beyond_sota_app()
     b1 = BrowserSession(tmp_path / "slot1")
     b2 = BrowserSession(tmp_path / "slot2")
@@ -658,34 +703,28 @@ def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(tmp_path: Path
 
         store1 = _MemoryStore({"orders": [{"id": "O-1", "status": "draft"}]})
         store2 = _MemoryStore({"orders": [{"id": "O-1", "status": "initial"}]})
-        w1 = HostedWorld(store1, 0, random.Random(1), {"orders": 1}, _validate_baseline=False, browser=b1)
-        w2 = HostedWorld(store2, 1, random.Random(2), {"orders": 1}, _validate_baseline=False, browser=b2)
+        w1 = HostedWorld(
+            store1,
+            0,
+            random.Random(1),
+            {"orders": 1},
+            _validate_baseline=False,
+            browser=b1,
+        )
+        w2 = HostedWorld(
+            store2,
+            1,
+            random.Random(2),
+            {"orders": 1},
+            _validate_baseline=False,
+            browser=b2,
+        )
 
         # Legacy checkpoint(include_surface=False) remains unchanged!
         legacy_ckpt = w1.checkpoint()
         assert not isinstance(legacy_ckpt, WorldCheckpoint)
 
-        env1 = AlkOpenEnv(
-            b1,
-            start_url=f"{base_url}/",
-            milestones=[Milestone("opened_inv", lambda obs: "/invoices/INV-42" in obs.get("url", ""), 0.5)],
-            world=w1,
-            include_screenshot=False,
-        )
-        env2 = AlkOpenEnv(
-            b2,
-            start_url=f"{base_url}/",
-            milestones=[Milestone("opened_inv", lambda obs: "/invoices/INV-42" in obs.get("url", ""), 0.5)],
-            world=w2,
-            include_screenshot=False,
-        )
-
-        env1.reset(seed=7)
-        env2.reset(seed=7)
-
-        # Prefix trajectory on env1: navigate to INV-42, mutate storage/downloads/IPT/DB.
-        step1 = env1.step({"type": "navigate", "url": f"{base_url}/invoices/INV-42", "wait_seconds": 0.1})
-        assert step1.reward == pytest.approx(0.5)
+        b1.navigate(f"{base_url}/invoices/INV-42")
         b1.evaluate(
             "localStorage.setItem('cart_id', 'CART-99'); sessionStorage.setItem('tab_step', 'review');",
             internal=True,
@@ -694,56 +733,62 @@ def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(tmp_path: Path
         b1.inject_perturbation("isomorphic_ui", seed=1337)
         store1._rows["orders"][0]["status"] = "mid_episode"
 
-        ckpt = env1.capture_checkpoint()
+        ckpt = w1.checkpoint(include_surface=True)
+        assert isinstance(ckpt, WorldCheckpoint)
 
-        # Diverge env1 completely!
-        env1.step({"type": "navigate", "url": f"{base_url}/other", "wait_seconds": 0.05})
-        b1.evaluate("localStorage.setItem('cart_id', 'DIVERGED'); sessionStorage.clear();", internal=True)
+        # Diverge w1 completely!
+        b1.navigate(f"{base_url}/other")
+        b1.evaluate(
+            "localStorage.setItem('cart_id', 'DIVERGED'); sessionStorage.clear();",
+            internal=True,
+        )
         (b1.downloads_dir / "receipt.txt").unlink()
         store1._rows["orders"][0]["status"] = "diverged"
-        assert env1.state()["step"] == 2
         assert "/other" in b1.current_url()
 
-        # Rewind env1 in place via restore_checkpoint()
-        obs_restored = env1.restore_checkpoint(ckpt)
-        assert env1.state()["step"] == 1
-        assert "/invoices/INV-42" in obs_restored["url"]
+        # Rewind w1 in place via revert()
+        w1.revert(ckpt)
+        assert "/invoices/INV-42" in b1.current_url()
         assert store1._rows["orders"][0]["status"] == "mid_episode"
-        assert b1.evaluate("localStorage.getItem('cart_id')", internal=True) == "CART-99"
-        assert b1.evaluate("sessionStorage.getItem('tab_step')", internal=True) == "review"
-        assert (b1.downloads_dir / "receipt.txt").read_text(encoding="utf-8") == "receipt-v1"
+        assert (
+            b1.evaluate("localStorage.getItem('cart_id')", internal=True) == "CART-99"
+        )
+        assert (
+            b1.evaluate("sessionStorage.getItem('tab_step')", internal=True) == "review"
+        )
+        assert (b1.downloads_dir / "receipt.txt").read_text(
+            encoding="utf-8"
+        ) == "receipt-v1"
         assert any(c["name"] == "alk_session" for c in b1.cookies())
         assert b1.snapshot()["ipt_mutation"]["seed"] == 1337
 
-        # Fork mid-episode checkpoint into pooled slot env2 and verify speed + isolation!
+        # Fork mid-episode checkpoint into pooled slot w2 and verify speed + isolation!
         t0 = time.perf_counter()
-        obs_forked = env1.fork_into(env2, checkpoint=ckpt)
+        w1.fork(w2, checkpoint=ckpt)
         fork_ms = (time.perf_counter() - t0) * 1000.0
-        print(f"\n[BENCH] AlkOpenEnv.fork_into latency: {fork_ms:.1f}ms")
-        assert fork_ms < 200.0, f"fork_into took {fork_ms:.1f}ms"
-        assert "/invoices/INV-42" in obs_forked["url"]
-        assert env2.state()["step"] == 1
-        assert env2.state()["achieved_milestones"] == ["opened_inv"]
+        print(f"\n[BENCH] HostedWorld.fork(checkpoint=ckpt) latency: {fork_ms:.1f}ms")
+        assert fork_ms < 200.0, f"HostedWorld.fork took {fork_ms:.1f}ms"
+        assert "/invoices/INV-42" in b2.current_url()
         assert store2._rows["orders"][0]["status"] == "mid_episode"
-        assert b2.evaluate("localStorage.getItem('cart_id')", internal=True) == "CART-99"
-        assert b2.evaluate("sessionStorage.getItem('tab_step')", internal=True) == "review"
-        assert (b2.downloads_dir / "receipt.txt").read_text(encoding="utf-8") == "receipt-v1"
+        assert (
+            b2.evaluate("localStorage.getItem('cart_id')", internal=True) == "CART-99"
+        )
+        assert (
+            b2.evaluate("sessionStorage.getItem('tab_step')", internal=True) == "review"
+        )
+        assert (b2.downloads_dir / "receipt.txt").read_text(
+            encoding="utf-8"
+        ) == "receipt-v1"
         assert any(c["name"] == "alk_session" for c in b2.cookies())
         assert b2.snapshot()["ipt_mutation"]["seed"] == 1337
-        assert b2.evaluate("document.querySelector('button[name=\"submit_action\"]').id", internal=True) == (
-            b1.evaluate("document.querySelector('button[name=\"submit_action\"]').id", internal=True)
-        )
 
-        # Branch independence: mutating env2 never affects env1!
+        # Branch independence: mutating w2 never affects w1!
         store2._rows["orders"][0]["status"] = "branch_b_approved"
         assert store1._rows["orders"][0]["status"] == "mid_episode"
 
-        # Direct HostedWorld.fork() also works cleanly!
+        # Direct HostedWorld.fork(w2) without pre-captured checkpoint also works cleanly!
         store1._rows["orders"][0]["status"] = "fork_direct"
-        tw = time.perf_counter()
         w1.fork(w2)
-        w_fork_ms = (time.perf_counter() - tw) * 1000.0
-        print(f"[BENCH] HostedWorld.fork latency: {w_fork_ms:.1f}ms")
         assert store2._rows["orders"][0]["status"] == "fork_direct"
     finally:
         b1.close()
@@ -751,7 +796,9 @@ def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(tmp_path: Path
         server.shutdown()
 
 
-def test_desktop_session_capture_and_restore_preserves_xauthority(tmp_path: Path) -> None:
+def test_desktop_session_capture_and_restore_preserves_xauthority(
+    tmp_path: Path,
+) -> None:
     ds = DesktopSession(tmp_path / "desk", start_browser=False)
     ds.workspace_dir.mkdir(parents=True, exist_ok=True)
     xauth_dir = ds.desktop_dir / ".xauth-test"

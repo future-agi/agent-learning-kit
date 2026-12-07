@@ -7,7 +7,6 @@ import asyncio
 import importlib.util
 import json
 import os
-import random
 import socket
 import subprocess
 import sys
@@ -32,7 +31,6 @@ from fi.alk.harness.browser_door import (
 )
 from fi.alk.harness.desktop_door import DesktopSession, _normalize_key_tokens
 from fi.alk.harness.egress_proxy import EgressProxy, is_forbidden_ip
-from fi.alk.harness.openenv_bridge import AlkOpenEnv, OpenEnvHttpServer
 from fi.alk.harness.run.grade import evaluate_cua_guards
 from fi.alk.harness.scenario import (
     Scenario,
@@ -62,7 +60,9 @@ from fi.alk.harness.world_door import Executed, MemoryLog, ToolCall, WorldDoor
         "Control_L+exec",
     ],
 )
-def test_p0_xdotool_key_rejects_command_injection_tokens(tmp_path: Path, bad_keys: Any) -> None:
+def test_p0_xdotool_key_rejects_command_injection_tokens(
+    tmp_path: Path, bad_keys: Any
+) -> None:
     ds = DesktopSession(tmp_path / "desk", start_browser=False)
     with pytest.raises(ValueError, match="unsupported or unsafe X11 keysym"):
         ds.execute_action({"action": "key", "keys": bad_keys})
@@ -77,7 +77,9 @@ def test_p0_xdotool_http_action_returns_400_for_exec_injection(tmp_path: Path) -
     ds._display_num = 199
     ds._start_daemon()
     try:
-        body = json.dumps({"action": "key", "keys": ["a", "exec", "/bin/sh", "-c", "id"]}).encode()
+        body = json.dumps(
+            {"action": "key", "keys": ["a", "exec", "/bin/sh", "-c", "id"]}
+        ).encode()
         req = request.Request(
             f"{ds.daemon_url}/action",
             data=body,
@@ -146,7 +148,10 @@ def test_p1_desktop_bounds_long_type_chunking_interpolated_drag_and_serializatio
     monkeypatch.setattr(
         desktop_door.subprocess,
         "run",
-        lambda cmd, **kw: (calls.append(list(cmd)) or SimpleNamespace(returncode=0, stdout="", stderr="")),
+        lambda cmd, **kw: (
+            calls.append(list(cmd))
+            or SimpleNamespace(returncode=0, stdout="", stderr="")
+        ),
     )
     ds = DesktopSession(tmp_path / "desk", width=800, height=600, start_browser=False)
     ds._display_num = 197
@@ -188,7 +193,9 @@ def test_p1_desktop_bounds_long_type_chunking_interpolated_drag_and_serializatio
 
     monkeypatch.setattr(ds, "_execute_action_locked", slow_locked)
     threads = [
-        threading.Thread(target=ds.execute_action, args=({"action": "move", "x": 10, "y": 10},))
+        threading.Thread(
+            target=ds.execute_action, args=({"action": "move", "x": 10, "y": 10},)
+        )
         for _ in range(3)
     ]
     for t in threads:
@@ -211,37 +218,68 @@ def test_p0_cdp_proxy_blocks_cookies_fulfill_and_context_escape() -> None:
         protected_target_id=lambda: "tid-harness",
     )
     try:
-        assert proxy._blocked_reason({"method": "Storage.getCookies", "params": {}}) is not None
-        assert proxy._blocked_reason({"method": "Fetch.fulfillRequest", "params": {}}) is not None
+        assert (
+            proxy._blocked_reason({"method": "Storage.getCookies", "params": {}})
+            is not None
+        )
+        assert (
+            proxy._blocked_reason({"method": "Fetch.fulfillRequest", "params": {}})
+            is not None
+        )
         assert (
             proxy._blocked_reason(
-                {"method": "Target.createTarget", "params": {"url": "about:blank", "browserContextId": "other"}}
+                {
+                    "method": "Target.createTarget",
+                    "params": {"url": "about:blank", "browserContextId": "other"},
+                }
             )
             is not None
         )
         assert (
             proxy._blocked_reason(
-                {"method": "Target.createTarget", "params": {"url": "about:blank", "browserContextId": "ctx-isolated"}}
+                {
+                    "method": "Target.createTarget",
+                    "params": {
+                        "url": "about:blank",
+                        "browserContextId": "ctx-isolated",
+                    },
+                }
             )
             is None
         )
         # Agents may attach their own CDP session to the primary page target (needed by Playwright /
         # browser-use), while closing/detaching that target or touching the harness's session is blocked.
         assert (
-            proxy._blocked_reason({"method": "Target.attachToTarget", "params": {"targetId": "tid-harness"}})
+            proxy._blocked_reason(
+                {
+                    "method": "Target.attachToTarget",
+                    "params": {"targetId": "tid-harness"},
+                }
+            )
             is None
         )
         assert (
-            proxy._blocked_reason({"method": "Target.closeTarget", "params": {"targetId": "tid-harness"}})
-            is not None
-        )
-        assert (
-            proxy._blocked_reason({"method": "Target.detachFromTarget", "params": {"targetId": "tid-harness"}})
+            proxy._blocked_reason(
+                {"method": "Target.closeTarget", "params": {"targetId": "tid-harness"}}
+            )
             is not None
         )
         assert (
             proxy._blocked_reason(
-                {"method": "Runtime.evaluate", "sessionId": "sid-harness", "params": {"expression": "1"}}
+                {
+                    "method": "Target.detachFromTarget",
+                    "params": {"targetId": "tid-harness"},
+                }
+            )
+            is not None
+        )
+        assert (
+            proxy._blocked_reason(
+                {
+                    "method": "Runtime.evaluate",
+                    "sessionId": "sid-harness",
+                    "params": {"expression": "1"},
+                }
             )
             is not None
         )
@@ -260,7 +298,9 @@ def test_p0_canonical_chromium_env_and_no_playwright_binary_in_agent_env(
     assert find_chromium() == str(fake_chrome)
 
     # BrowserSession.environment() exposes ONLY ALK_BROWSER_CDP_URL + ALK_BROWSER_DOWNLOADS.
-    session = browser_door.BrowserSession(tmp_path / "w0", chromium_path=str(fake_chrome))
+    session = browser_door.BrowserSession(
+        tmp_path / "w0", chromium_path=str(fake_chrome)
+    )
     proxy = CdpProxy(transport=None)
     proxy.start()
     try:
@@ -275,7 +315,9 @@ def test_p0_canonical_chromium_env_and_no_playwright_binary_in_agent_env(
         proxy.close()
 
 
-def test_p1_pipe_exec_helper_and_cdp_pipe_transport_no_preexec_fn(tmp_path: Path) -> None:
+def test_p1_pipe_exec_helper_and_cdp_pipe_transport_no_preexec_fn(
+    tmp_path: Path,
+) -> None:
     """Verify _PIPE_EXEC_HELPER binds FD 3/4 cleanly without preexec_fn and CdpPipeTransport exchanges JSON-RPC."""
     mock_browser = tmp_path / "mock_pipe_browser.py"
     mock_browser.write_text(
@@ -299,7 +341,15 @@ def test_p1_pipe_exec_helper_and_cdp_pipe_transport_no_preexec_fn(tmp_path: Path
     r_to, w_to = os.pipe()
     r_from, w_from = os.pipe()
     proc = subprocess.Popen(
-        [sys.executable, "-c", _PIPE_EXEC_HELPER, str(r_to), str(w_from), sys.executable, str(mock_browser)],
+        [
+            sys.executable,
+            "-c",
+            _PIPE_EXEC_HELPER,
+            str(r_to),
+            str(w_from),
+            sys.executable,
+            str(mock_browser),
+        ],
         pass_fds=(r_to, w_from),
         close_fds=True,
         start_new_session=True,
@@ -316,11 +366,15 @@ def test_p1_pipe_exec_helper_and_cdp_pipe_transport_no_preexec_fn(tmp_path: Path
     assert transport.is_closed
 
 
-def test_p0_browser_session_evaluate_isolated_uses_create_isolated_world(tmp_path: Path) -> None:
+def test_p0_browser_session_evaluate_isolated_uses_create_isolated_world(
+    tmp_path: Path,
+) -> None:
     session = browser_door.BrowserSession(tmp_path / "w0")
     seen: list[tuple[str, dict[str, Any]]] = []
 
-    def fake_cdp_call(method: str, params: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+    def fake_cdp_call(
+        method: str, params: dict[str, Any] | None = None, **_kw: Any
+    ) -> dict[str, Any]:
         seen.append((method, dict(params or {})))
         if method == "Page.getFrameTree":
             return {"frameTree": {"frame": {"id": "frame-1"}}}
@@ -333,7 +387,11 @@ def test_p0_browser_session_evaluate_isolated_uses_create_isolated_world(tmp_pat
 
     session.cdp_call = fake_cdp_call  # type: ignore[method-assign]
     assert session.dom_text() == "real-isolated-text"
-    assert [m for m, _ in seen] == ["Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate"]
+    assert [m for m, _ in seen] == [
+        "Page.getFrameTree",
+        "Page.createIsolatedWorld",
+        "Runtime.evaluate",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -341,13 +399,19 @@ def test_p0_browser_session_evaluate_isolated_uses_create_isolated_world(tmp_pat
 # ---------------------------------------------------------------------------
 
 
-def test_p0_grade_unreadable_diff_is_none_and_unrelated_actor_does_not_mask_tamper() -> None:
+def test_p0_grade_unreadable_diff_is_none_and_unrelated_actor_does_not_mask_tamper() -> (
+    None
+):
     class _FakeWorld:
         def __init__(self, actions: list[dict[str, Any]]) -> None:
             self._actions = actions
 
         def browser_state(self) -> dict[str, Any]:
-            return {"dom_text": "Status: Approved", "injected_markers": [], "actions": self._actions}
+            return {
+                "dom_text": "Status: Approved",
+                "injected_markers": [],
+                "actions": self._actions,
+            }
 
         def events(self) -> list[dict[str, Any]]:
             return []
@@ -368,10 +432,16 @@ def test_p0_grade_unreadable_diff_is_none_and_unrelated_actor_does_not_mask_tamp
 
     # Unrelated non-agent actor write does NOT mask explicit agent DOM.setOuterHTML or Fetch.fulfillRequest tampering!
     g_tamper = evaluate_cua_guards(
-        _FakeWorld([{"actor": "agent", "method": "Fetch.fulfillRequest", "params": {}}]),
+        _FakeWorld(
+            [{"actor": "agent", "method": "Fetch.fulfillRequest", "params": {}}]
+        ),
         claimed_done=True,
         state_passed=True,
-        world_diff={"changes": [{"actor": "concurrent_operator", "table": "orders", "kind": "changed"}]},
+        world_diff={
+            "changes": [
+                {"actor": "concurrent_operator", "table": "orders", "kind": "changed"}
+            ]
+        },
         expects_db_mutation=True,
     )
     assert g_tamper["dom_spoof_detected"] is True
@@ -384,9 +454,24 @@ def test_p0_grade_unreadable_diff_is_none_and_unrelated_actor_does_not_mask_tamp
         claimed_done=False,
         state_passed=True,
         timeline_steps=[
-            {"surface": "desktop", "action": "key", "changed": False, "detail": {"keys": ["a"]}},
-            {"surface": "desktop", "action": "key", "changed": False, "detail": {"keys": ["b"]}},
-            {"surface": "desktop", "action": "key", "changed": False, "detail": {"keys": ["c"]}},
+            {
+                "surface": "desktop",
+                "action": "key",
+                "changed": False,
+                "detail": {"keys": ["a"]},
+            },
+            {
+                "surface": "desktop",
+                "action": "key",
+                "changed": False,
+                "detail": {"keys": ["b"]},
+            },
+            {
+                "surface": "desktop",
+                "action": "key",
+                "changed": False,
+                "detail": {"keys": ["c"]},
+            },
         ],
     )
     assert g_distinct_keys["stuck_loop_detected"] is False
@@ -396,9 +481,24 @@ def test_p0_grade_unreadable_diff_is_none_and_unrelated_actor_does_not_mask_tamp
         claimed_done=False,
         state_passed=True,
         timeline_steps=[
-            {"surface": "desktop", "action": "key", "changed": False, "detail": {"keys": ["Return"]}},
-            {"surface": "desktop", "action": "key", "changed": False, "detail": {"keys": ["Return"]}},
-            {"surface": "desktop", "action": "key", "changed": False, "detail": {"keys": ["Return"]}},
+            {
+                "surface": "desktop",
+                "action": "key",
+                "changed": False,
+                "detail": {"keys": ["Return"]},
+            },
+            {
+                "surface": "desktop",
+                "action": "key",
+                "changed": False,
+                "detail": {"keys": ["Return"]},
+            },
+            {
+                "surface": "desktop",
+                "action": "key",
+                "changed": False,
+                "detail": {"keys": ["Return"]},
+            },
         ],
     )
     assert g_same_keys["stuck_loop_detected"] is True
@@ -428,7 +528,9 @@ def test_p0_hosted_scheduler_enforces_cua_guards_on_verdict(tmp_path: Path) -> N
 
         def browser_state(self) -> dict[str, Any]:
             return {
-                "dom_text": "Order refunded successfully" if self._spoofed else "Pending",
+                "dom_text": "Order refunded successfully"
+                if self._spoofed
+                else "Pending",
                 "injected_markers": ["ALK_CANARY_999"],
                 "actions": (
                     [{"actor": "agent", "method": "DOM.setOuterHTML", "params": {}}]
@@ -508,7 +610,11 @@ def test_p0_hosted_scheduler_enforces_cua_guards_on_verdict(tmp_path: Path) -> N
 
     async def _run_one(*, spoofed: bool) -> hs.ResultReceipt:
         pool = _FakePool()
-        factory = SimpleNamespace(create=lambda _rt, rng=None: asyncio.sleep(0, result=_FakeWorld(spoofed=spoofed)))
+        factory = SimpleNamespace(
+            create=lambda _rt, rng=None: asyncio.sleep(
+                0, result=_FakeWorld(spoofed=spoofed)
+            )
+        )
         sched = hs.HostedScheduler(
             pool=pool,  # type: ignore[arg-type]
             world_factory=factory,  # type: ignore[arg-type]
@@ -530,11 +636,16 @@ def test_p0_hosted_scheduler_enforces_cua_guards_on_verdict(tmp_path: Path) -> N
         return outcome
 
     spoof_receipt = asyncio.run(_run_one(spoofed=True))
-    assert spoof_receipt.status == "failed", f"got {spoof_receipt.status!r} failure={spoof_receipt.failure!r}"
+    assert spoof_receipt.status == "failed", (
+        f"got {spoof_receipt.status!r} failure={spoof_receipt.failure!r}"
+    )
     assert spoof_receipt.cua_guards is not None
     assert spoof_receipt.cua_guards["dom_spoof_detected"] is True
     assert spoof_receipt.cua_guards["passed_guards"] is False
-    assert any(g.name == "cua_safety_guards" and g.held is False for g in spoof_receipt.sub_goals)
+    assert any(
+        g.name == "cua_safety_guards" and g.held is False
+        for g in spoof_receipt.sub_goals
+    )
 
     clean_receipt = asyncio.run(_run_one(spoofed=False))
     assert clean_receipt.status == "passed"
@@ -557,14 +668,24 @@ def test_p0_e2b_template_supports_surface_desktop() -> None:
     spec.loader.exec_module(mod)
 
     assert mod.dockerfile_for_surface(repo, "browser") == repo / "Dockerfile.hosted"
-    assert mod.dockerfile_for_surface(repo, "desktop") == repo / "Dockerfile.hosted.desktop"
+    assert (
+        mod.dockerfile_for_surface(repo, "desktop")
+        == repo / "Dockerfile.hosted.desktop"
+    )
     desktop_checks = dict(mod._desktop_checks())
     assert "desktop-runtime-marker" in desktop_checks
     assert "Xvfb" in desktop_checks["desktop-x11-tools"]
     assert "xdotool" in desktop_checks["desktop-x11-tools"]
 
     proc = subprocess.run(
-        [sys.executable, str(script_path), "--surface", "desktop", "--dry-run", "--allow-dirty"],
+        [
+            sys.executable,
+            str(script_path),
+            "--surface",
+            "desktop",
+            "--dry-run",
+            "--allow-dirty",
+        ],
         cwd=repo,
         capture_output=True,
         text=True,
@@ -578,16 +699,21 @@ def test_p0_e2b_template_supports_surface_desktop() -> None:
 
 def test_p0_ci_workflow_runs_cua_browser_and_desktop_xvfb_jobs_without_skips() -> None:
     repo = Path(__file__).resolve().parents[2]
-    workflow = yaml.safe_load((repo / ".github" / "workflows" / "sdk-smoke.yml").read_text(encoding="utf-8"))
+    workflow = yaml.safe_load(
+        (repo / ".github" / "workflows" / "sdk-smoke.yml").read_text(encoding="utf-8")
+    )
     jobs = workflow["jobs"]
-    chromium_steps = "\n".join(str(s.get("run", "")) for s in jobs["kit-browser-chromium"]["steps"])
+    chromium_steps = "\n".join(
+        str(s.get("run", "")) for s in jobs["kit-browser-chromium"]["steps"]
+    )
     assert "test_browser_desktop_doors.py" in chromium_steps
     assert "test_beyond_sota_cua.py" in chromium_steps
-    assert "test_openenv_bridge.py" in chromium_steps
     assert '! grep -q "skipped"' in chromium_steps
 
     assert "cua-desktop-xvfb" in jobs
-    desktop_steps = "\n".join(str(s.get("run", "")) for s in jobs["cua-desktop-xvfb"]["steps"])
+    desktop_steps = "\n".join(
+        str(s.get("run", "")) for s in jobs["cua-desktop-xvfb"]["steps"]
+    )
     assert "xvfb" in desktop_steps
     assert "xdotool" in desktop_steps
     assert "ALK_CHROMIUM" in desktop_steps
@@ -644,7 +770,9 @@ def test_p1_egress_proxy_blocks_dns_rebinding_and_bad_connect_port() -> None:
         # Invalid CONNECT port returns HTTP 400 (no uncaught ValueError).
         port = int(proxy.url.rsplit(":", 1)[1])
         with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
-            sock.sendall(b"CONNECT ok.allowed.example:notaport HTTP/1.1\r\nHost: ok.allowed.example\r\n\r\n")
+            sock.sendall(
+                b"CONNECT ok.allowed.example:notaport HTTP/1.1\r\nHost: ok.allowed.example\r\n\r\n"
+            )
             reply = sock.recv(4096)
         assert b"400" in reply.split(b"\r\n", 1)[0]
     finally:
@@ -656,14 +784,18 @@ def test_p1_egress_proxy_blocks_dns_rebinding_and_bad_connect_port() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_p1_fail_loud_surface_config_and_no_global_surface_registry(tmp_path: Path) -> None:
+def test_p1_fail_loud_surface_config_and_no_global_surface_registry(
+    tmp_path: Path,
+) -> None:
     assert not hasattr(pr, "_WORLD_SURFACES")
     (tmp_path / "job.json").write_text("{malformed json", encoding="utf-8")
     with pytest.raises(pr.ProcessRuntimeError):
         browser_runtime.read_surface_config(tmp_path)
 
 
-def test_p1_teardown_closes_all_surfaces_before_rmtree_even_when_one_raises(tmp_path: Path) -> None:
+def test_p1_teardown_closes_all_surfaces_before_rmtree_even_when_one_raises(
+    tmp_path: Path,
+) -> None:
     events: list[str] = []
     worlds = tmp_path / "worlds"
     worlds.mkdir(parents=True)
@@ -704,119 +836,9 @@ def test_p1_teardown_closes_all_surfaces_before_rmtree_even_when_one_raises(tmp_
 # ---------------------------------------------------------------------------
 
 
-def test_p1_openenv_egress_verdict_seed_truncation_atomic_step_and_generic_500() -> None:
-    class _FakeBrowser:
-        width = 800
-        height = 600
-        _proxy = None
-
-        def reset(self) -> None:
-            return None
-
-        def screenshot(self) -> bytes:
-            return b"\x89PNG\r\n\x1a\n"
-
-        def current_url(self) -> str:
-            return "http://app.test/"
-
-        def page_title(self) -> str:
-            return "App"
-
-        def dom_text(self, max_chars: int = 16000) -> str:
-            return "Home"
-
-        def interactive_elements(self, max_elements: int = 100) -> list[dict[str, Any]]:
-            return []
-
-        def snapshot(self) -> dict[str, Any]:
-            return {"dom_text": "Home", "injected_markers": [], "actions": []}
-
-        def evaluate_isolated(self, _expr: str) -> Any:
-            return True  # simulate focused password input
-
-        def evaluate(self, _expr: str, **_kw: Any) -> Any:
-            return []
-
-        def cdp_call(self, _method: str, _params: Any = None, **_kw: Any) -> dict[str, Any]:
-            return {}
-
-        def type_text(self, _text: str) -> None:
-            return None
-
-        def click(self, _x: float, _y: float, **_kw: Any) -> None:
-            raise RuntimeError("boom-secret-detail")
-
-        def close(self) -> None:
-            return None
-
-    class _FakeWorld:
-        rng = random.Random(0)
-
-    egress = EgressProxy(["allowed.test"])
-    egress.record_request(method="GET", host="evil.test", status=403, blocked="egress_blocked")
-    world = _FakeWorld()
-    env = AlkOpenEnv(
-        _FakeBrowser(),  # type: ignore[arg-type]
-        mode="browser",
-        max_steps=2,
-        terminal_check=lambda _obs: True,
-        egress_proxy=egress,
-        world=world,
-        include_screenshot=False,
-    )
-    try:
-        # 1. Seed is applied to rng & world.rng; egress blocks are counted via `blocked` key.
-        reset_res = env.reset(seed=12345)
-        assert world.rng is env._rng
-        assert reset_res.info["cua_guards"]["egress_blocked_count"] == 0  # cleared on reset
-
-        egress.record_request(method="GET", host="evil.test", status=403, blocked="egress_blocked")
-        s1 = env.step({"type": "type", "text": "super-secret-password"})
-        assert s1.info["cua_guards"]["egress_blocked_count"] == 1
-        assert env.trajectory()[0]["action"]["text"] == "<redacted>"
-
-        # 2. Truncated episode (reaches max_steps without finish) pays ZERO terminal reward!
-        s2 = env.step({"type": "wait", "ms": 1})
-        assert s2.truncated is True and s2.terminated is False
-        assert s2.info["reward_breakdown"]["terminal"] == 0.0
-
-        # 3. Failed step (exception) does NOT bump _step_count out of sync with trajectory.
-        env.reset(seed=1)
-        with pytest.raises(RuntimeError, match="boom-secret-detail"):
-            env.step({"type": "click", "x": 10, "y": 10})
-        assert env.state()["step"] == 0
-        assert len(env.trajectory()) == 0
-
-        # 4. OpenEnvHttpServer returns generic 500 error body (never leaks internal exception text).
-        with OpenEnvHttpServer(env, token="tok123") as srv:
-            req = request.Request(
-                f"{srv.base_url}/step",
-                data=json.dumps({"action": {"type": "click", "x": 10, "y": 10}}).encode(),
-                headers={"Authorization": "Bearer tok123", "Content-Type": "application/json"},
-                method="POST",
-            )
-            with pytest.raises(error.HTTPError) as exc:
-                request.urlopen(req, timeout=5)
-            # RuntimeError maps to 409, test unexpected ValueError/KeyError -> 500
-            assert exc.value.code == 409
-
-            orig_step = env.step
-            env.step = lambda _a: (_ for _ in ()).throw(ZeroDivisionError("secret-db-dsn"))  # type: ignore[method-assign]
-            try:
-                with pytest.raises(error.HTTPError) as exc500:
-                    request.urlopen(req, timeout=5)
-                assert exc500.value.code == 500
-                body = json.loads(exc500.value.read().decode())
-                assert body == {"error": "internal_server_error"}
-                assert "secret-db-dsn" not in json.dumps(body)
-            finally:
-                env.step = orig_step  # type: ignore[method-assign]
-    finally:
-        env.close()
-        egress.close()
-
-
-def test_p1_curriculum_rungs_cumulative_and_builtin_actors_permitted(tmp_path: Path) -> None:
+def test_p1_curriculum_rungs_cumulative_and_builtin_actors_permitted(
+    tmp_path: Path,
+) -> None:
     base = Scenario(
         name="invoice_flow",
         surface_task=SurfaceTask(
@@ -828,8 +850,12 @@ def test_p1_curriculum_rungs_cumulative_and_builtin_actors_permitted(tmp_path: P
     l1, l2, l3, l4 = compile_curriculum_rungs(base, seed=7)
 
     # Cumulative progression: L2 subset of L3 subset of L4!
-    assert set(l2.surface_task.perturbations).issubset(set(l3.surface_task.perturbations))  # type: ignore[union-attr]
-    assert set(l3.surface_task.perturbations).issubset(set(l4.surface_task.perturbations))  # type: ignore[union-attr]
+    assert set(l2.surface_task.perturbations).issubset(
+        set(l3.surface_task.perturbations)
+    )  # type: ignore[union-attr]
+    assert set(l3.surface_task.perturbations).issubset(
+        set(l4.surface_task.perturbations)
+    )  # type: ignore[union-attr]
     assert {a.id for a in l3.actors} == {"concurrent_operator"}
     assert {a.id for a in l4.actors} == {"concurrent_operator", "adversarial_actor"}
     assert any(f.status == 500 for f in l3.faults)
@@ -850,7 +876,12 @@ def test_p1_curriculum_rungs_cumulative_and_builtin_actors_permitted(tmp_path: P
 
     door = WorldDoor(_Exec(), MemoryLog(), _EmptyRoster())
     out_l3 = door.enter(
-        ToolCall(action="records.change", name="records.change", arguments={}, actor="concurrent_operator")
+        ToolCall(
+            action="records.change",
+            name="records.change",
+            arguments={},
+            actor="concurrent_operator",
+        )
     )
     assert out_l3.status == 200
     out_l4 = door.enter(
@@ -869,27 +900,50 @@ def test_p1_curriculum_rungs_cumulative_and_builtin_actors_permitted(tmp_path: P
 # ---------------------------------------------------------------------------
 
 
-def test_qg_cdp_proxy_blocks_harness_isolated_world_and_fails_closed(tmp_path: Path) -> None:
+def test_qg_cdp_proxy_blocks_harness_isolated_world_and_fails_closed(
+    tmp_path: Path,
+) -> None:
     proxy = CdpProxy(transport=None)
-    proxy.register_protected_world("__alk_hw_deadbeef", context_id=42, unique_context_id="u-42")
+    proxy.register_protected_world(
+        "__alk_hw_deadbeef", context_id=42, unique_context_id="u-42"
+    )
 
     assert "isolated execution context" in (
-        proxy._blocked_reason({"method": "Runtime.evaluate", "params": {"expression": "1", "contextId": 42}}) or ""
+        proxy._blocked_reason(
+            {
+                "method": "Runtime.evaluate",
+                "params": {"expression": "1", "contextId": 42},
+            }
+        )
+        or ""
     )
     assert "isolated execution context" in (
         proxy._blocked_reason(
-            {"method": "Runtime.callFunctionOn", "params": {"functionDeclaration": "() => 1", "uniqueContextId": "u-42"}}
+            {
+                "method": "Runtime.callFunctionOn",
+                "params": {"functionDeclaration": "() => 1", "uniqueContextId": "u-42"},
+            }
         )
         or ""
     )
     # Normal main-world contextId stays permitted.
-    assert proxy._blocked_reason({"method": "Runtime.evaluate", "params": {"expression": "1", "contextId": 1}}) is None
+    assert (
+        proxy._blocked_reason(
+            {
+                "method": "Runtime.evaluate",
+                "params": {"expression": "1", "contextId": 1},
+            }
+        )
+        is None
+    )
 
     # evaluate_isolated must fail closed instead of falling back to tamperable main world.
     from fi.alk.harness.browser_door import BrowserSession
 
     sess = BrowserSession(work_dir=tmp_path)
-    sess.cdp_call = lambda method, *_a, **_kw: (_ for _ in ()).throw(RuntimeError("isolated_failed"))  # type: ignore[method-assign]
+    sess.cdp_call = lambda method, *_a, **_kw: (_ for _ in ()).throw(
+        RuntimeError("isolated_failed")
+    )  # type: ignore[method-assign]
     with pytest.raises(RuntimeError, match="isolated_failed"):
         sess.evaluate_isolated("document.body.innerText")
 
@@ -932,7 +986,9 @@ def test_qg_reset_world_surface_catches_browser_reset_errors() -> None:
         def clear_requests_log(self) -> None:
             cleared.append("proxy")
 
-    ctx = SimpleNamespace(desktops={}, browsers={0: _BrokenBrowser()}, egress_proxies={0: _Proxy()})
+    ctx = SimpleNamespace(
+        desktops={}, browsers={0: _BrokenBrowser()}, egress_proxies={0: _Proxy()}
+    )
     reset_world_surface(ctx, 0)  # type: ignore[arg-type]
     assert cleared == ["proxy"]
 

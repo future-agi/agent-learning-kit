@@ -171,6 +171,19 @@ Find, in roughly this order:
      Gemini computer use, pyautogui, e2b-desktop, xdotool). It runs in a Linux desktop environment
      (screen, mouse/keyboard, local files, and headed browser) and takes its task in words, so
      record how it is reached (its endpoint, its runtime) exactly as for chat.
+
+   **When the agent uses a browser or desktop, fill `surface`.** List every site the agent operates
+   on (simulated by default under `.test`, or `mode: "live"` only for an explicit public allowlisted
+   host), any desktop apps it uses, and any `collateral_kinds` (download, upload, workspace_file,
+   auth). Leave `surface` out for voice and chat agents. Example:
+   ```json
+   "surface": {
+     "sites": [{"name": "portal", "purpose": "Order admin portal", "host": "portal.acme.test",
+                "mode": "simulated", "key_flows": ["approve_order", "refund_order"]}],
+     "desktop_apps": [],
+     "collateral_kinds": ["upload", "download"]
+   }
+   ```
    - **crawler** if it fetches pages by rule with no model choosing each step (Scrapy, Crawlee,
      Firecrawl and the like). This stops the build as not supported.
 

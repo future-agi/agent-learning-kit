@@ -90,6 +90,7 @@ def _render(event: Event) -> None:
     else:
         print(f"\n{line}", flush=True)
 
+
 _AUTO_EVENT_SINK: Any = None
 
 
@@ -97,6 +98,8 @@ def _render_observable(event: Event) -> None:
     _render(event)
     if _AUTO_EVENT_SINK is not None:
         _AUTO_EVENT_SINK(event)
+
+
 _AUTHORING_CLIENT: Any = None
 
 
@@ -146,7 +149,10 @@ async def _drain_authoring_commands(stage) -> None:
             await client.emit(
                 "turn_completed",
                 invocation_id=message_id,
-                payload={"command_message_id": command["message_id"], "outcome": "success"},
+                payload={
+                    "command_message_id": command["message_id"],
+                    "outcome": "success",
+                },
                 acknowledge_through=sequence,
             )
         except Exception as exc:  # noqa: BLE001 - report the active-stage failure to the UI.
@@ -163,9 +169,13 @@ async def _drain_authoring_commands(stage) -> None:
             await client.emit(
                 "turn_completed",
                 invocation_id=message_id,
-                payload={"command_message_id": command["message_id"], "outcome": "failed"},
+                payload={
+                    "command_message_id": command["message_id"],
+                    "outcome": "failed",
+                },
                 acknowledge_through=sequence,
             )
+
 
 async def _prompt(question: str) -> str:
     return (await asyncio.to_thread(input, question)).strip()
@@ -292,7 +302,9 @@ def after_world(source_root: Any, destination: Path, contract: Any) -> Any:
     this same internal bundle; the source repository is never a special runtime path after it."""
     from .bundle import export_session_bundle
 
-    return export_session_bundle(source_root, destination, name=f"{contract.agent}-environment")
+    return export_session_bundle(
+        source_root, destination, name=f"{contract.agent}-environment"
+    )
 
 
 def _report_failure_file(output: Path) -> None:
@@ -336,8 +348,9 @@ async def _understand(args: argparse.Namespace) -> int:
         stage,
         opening(source) + _guidance(args),
         interactive=args.interactive,
-        until=lambda: load(destination) is not None
-        or (destination / FAILURE_FILE).is_file(),
+        until=lambda: (
+            load(destination) is not None or (destination / FAILURE_FILE).is_file()
+        ),
         nudge=SUBMIT_REMINDER,
     )
 
@@ -410,6 +423,7 @@ async def _build(args: argparse.Namespace) -> int:
     source_root = _source_root(destination, args.path or "")
     external_runtime = bool(getattr(args, "external_runtime", False))
     from .build import uses_native_runtime
+
     native_runtime = uses_native_runtime(contract, source_root)
     try:
         require_buildable(
@@ -501,7 +515,9 @@ async def _build(args: argparse.Namespace) -> int:
     from .bundle import BundleError
 
     try:
-        bundle_path, bundle = await asyncio.to_thread(after_world, source_root, destination, contract)
+        bundle_path, bundle = await asyncio.to_thread(
+            after_world, source_root, destination, contract
+        )
     except BundleError as failed:
         print(f"Cannot seal the environment bundle: {failed}", file=sys.stderr)
         return 1
@@ -1008,7 +1024,9 @@ async def _auto(args: argparse.Namespace) -> int:
         else artifact_dir(new_id(name))
     )
     # A chat started beside this run may already have put its hidden state here.
-    if destination.is_dir() and any(not item.name.startswith(".") for item in destination.iterdir()):
+    if destination.is_dir() and any(
+        not item.name.startswith(".") for item in destination.iterdir()
+    ):
         raise FileExistsError(f"authoring destination is not empty: {destination}")
     destination.mkdir(parents=True, exist_ok=True)
     reviewed = getattr(args, "reviewed", None)
@@ -1080,7 +1098,15 @@ async def _auto(args: argparse.Namespace) -> int:
         detail = event.detail or {}
         safe_detail = {
             key: detail[key]
-            for key in ("target", "label", "call_id", "is_error", "path", "outcome", "cost_usd")
+            for key in (
+                "target",
+                "label",
+                "call_id",
+                "is_error",
+                "path",
+                "outcome",
+                "cost_usd",
+            )
             if key in detail
         }
         # The job response carries these, so a URL's password or query is dropped first, in
@@ -1132,7 +1158,9 @@ async def _auto(args: argparse.Namespace) -> int:
             ]
         )
     )
-    authoring_only = reviewed is not None or bool(getattr(args, "authoring_only", False))
+    authoring_only = reviewed is not None or bool(
+        getattr(args, "authoring_only", False)
+    )
     readiness = getattr(args, "runtime_readiness", None)
 
     async def check_runtime_readiness(stage_args):
@@ -1370,9 +1398,13 @@ async def _auto(args: argparse.Namespace) -> int:
                 # The kind is known only now; refused before anything is installed for it.
                 from .browser_environment import refuse_saved_contract
 
-                refusal = refuse_saved_contract(destination, getattr(job, "metadata", None))
+                refusal = refuse_saved_contract(
+                    destination, getattr(job, "metadata", None)
+                )
                 if refusal is not None:
-                    emit("harness.stage.failed", label, status=EXIT_REFUSED, code=refusal)
+                    emit(
+                        "harness.stage.failed", label, status=EXIT_REFUSED, code=refusal
+                    )
                     _report_failure_file(destination)
                     return EXIT_REFUSED
             if label == "scenarios" and not status and job.require_tool_workflow:
@@ -1695,6 +1727,22 @@ async def _inspect_image(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _solvability(args: argparse.Namespace) -> int:
+    from .solvability import run_solvability
+
+    report = await run_solvability(
+        authoring=Path(args.authoring),
+        source=Path(args.source),
+        k=args.k,
+        per_category=args.per_category,
+        model=args.model,
+        budget_seconds=args.budget_seconds,
+        job_path=args.job,
+    )
+    print(json.dumps(report, indent=2, sort_keys=True), flush=True)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-harness", description=__doc__)
     # Talking to it is the way in, so that is what happens when you just start it.
@@ -1779,6 +1827,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     scenarios.add_argument("--job", type=Path, default=None, help=argparse.SUPPRESS)
     scenarios.set_defaults(run=_scenarios, interactive=True)
+
+    solvability = sub.add_parser(
+        "solvability",
+        help="run post-seal pass@k reference-solver trials on sampled CUA scenarios",
+    )
+    solvability.add_argument(
+        "--authoring",
+        required=True,
+        help="authoring directory containing generic-harness/certified-bundle",
+    )
+    solvability.add_argument(
+        "--source", required=True, help="source repository directory"
+    )
+    solvability.add_argument(
+        "--k",
+        type=int,
+        default=4,
+        help="reference-solver attempts per sampled scenario",
+    )
+    solvability.add_argument(
+        "--per-category",
+        type=int,
+        default=2,
+        help="scenarios sampled per use-case category",
+    )
+    solvability.add_argument(
+        "--model",
+        default="vertex_ai/gemini-3.7-flash",
+        help="vision model for the reference solver",
+    )
+    solvability.add_argument(
+        "--budget-seconds",
+        type=float,
+        default=1800.0,
+        help="wall-clock budget in seconds before stopping and marking unfinished scenarios ungraded",
+    )
+    solvability.add_argument("--job", type=Path, default=None, help=argparse.SUPPRESS)
+    solvability.set_defaults(run=_solvability)
 
     live = sub.add_parser(
         "live", help="run the scenarios against the real agent, as a conversation"
