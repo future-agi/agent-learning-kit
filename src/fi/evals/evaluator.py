@@ -94,6 +94,33 @@ def _optional_str(value: Any) -> Optional[str]:
     return None if value is None else str(value)
 
 
+# The message of the backend's JSON error (HTTP 400) for an unknown eval_id.
+# The error envelope carries no code specific to this case, so the message is matched.
+_EVALUATION_NOT_FOUND = "Evaluation not found."
+
+
+def _is_missing_evaluation(response: Any) -> bool:
+    """True only when the body is the backend's JSON error for an unknown eval_id."""
+    try:
+        body = response.json()
+    except Exception:
+        return False
+    if not isinstance(body, dict) or body.get("status") is not False:
+        return False
+    return any(
+        isinstance(body.get(key), str) and body[key].strip() == _EVALUATION_NOT_FOUND
+        for key in ("result", "message", "detail", "error")
+    )
+
+
+def _http_failure(response: Any, code: Any) -> str:
+    """An HTTP failure as shown in a row's reason, e.g. "HTTP 400 (content-type text/html)"."""
+    content_type = str((getattr(response, "headers", None) or {}).get("Content-Type") or "").strip()
+    if not content_type:
+        return f"HTTP {code} (no content-type)"
+    return f"HTTP {code} (content-type {content_type})"
+
+
 class _InvalidEvalResponse(ValueError):
     """A successful HTTP response could not be parsed as evaluation results."""
 
@@ -624,13 +651,17 @@ class Evaluator(APIKeyAuth):
         and never sends the evaluation again: a row still running at the
         deadline comes back with ``output=None``, its ``eval_id`` and a reason
         saying it timed out after ``poll_timeout`` seconds and naming that id,
-        so the caller can fetch it later.
+        so the caller can fetch it later. A row whose last read was an HTTP
+        error comes back as a ``request_error`` naming that status and the
+        response's content type.
         """
         deadline = self._clock() + poll_timeout
         results: List[Optional[EvalResult]] = [None] * len(accepted)
         names: Dict[int, str] = {}
         pending: Dict[int, str] = {}
         last_status: Dict[int, str] = {}
+        # The HTTP error of a row's last read, while it is one.
+        unread: Dict[int, str] = {}
         for index, row in enumerate(accepted):
             names[index] = getattr(row, "name", None) or eval_name
             eval_id = getattr(row, "eval_id", None)
@@ -659,14 +690,35 @@ class Evaluator(APIKeyAuth):
                     break
                 # requests applies connect and read timeouts separately.
                 phase = max(1.0, min(request_timeout, remaining) / 2)
-                status, row = self._fetch_async_row(eval_id, names[index], (phase, phase))
+                status, row, failure = self._fetch_async_row(eval_id, names[index], (phase, phase))
                 last_status[index] = status
+                if failure is not None:
+                    unread[index] = failure
+                elif status != "status unavailable":
+                    # A dropped connection does not clear an earlier HTTP error.
+                    unread.pop(index, None)
                 if row is not None:
                     results[index] = row
                     del pending[index]
 
         waited = _format_seconds(poll_timeout)
         for index, eval_id in pending.items():
+            if index in unread:
+                reason = (
+                    f"Could not read the result of evaluation {eval_id}: {unread[index]} "
+                    "until the deadline. It was not sent again; fetch it later with "
+                    f"get_eval_result('{eval_id}')."
+                )
+                logging.getLogger(__name__).warning(reason)
+                results[index] = EvalResult(
+                    name=names[index],
+                    output=None,
+                    poll_failure="request_error",
+                    reason=reason,
+                    runtime=0,
+                    eval_id=eval_id,
+                )
+                continue
             logging.getLogger(__name__).warning(
                 f"Evaluation {eval_id} timed out after {waited} seconds and "
                 f"did not finish (last status: {last_status[index]})"
@@ -687,11 +739,13 @@ class Evaluator(APIKeyAuth):
 
     def _fetch_async_row(
         self, eval_id: str, name: str, timeout: tuple[float, float]
-    ) -> tuple[str, Optional[EvalResult]]:
-        """Read once. Only unknown-id (400) and auth (401/403) GET errors are final.
+    ) -> tuple[str, Optional[EvalResult], Optional[str]]:
+        """Read once: (status, final row or None, HTTP error of this read or None).
 
-        Retry other HTTP and transport failures under the batch deadline,
-        including 404 while a newly submitted id becomes visible.
+        Only auth errors (401/403) and the backend's JSON error for an unknown
+        eval_id (400) are final. Retry other HTTP and transport failures under
+        the batch deadline, including 404 while a newly submitted id becomes
+        visible and any error whose body is not that JSON error.
         """
         try:
             response = self.request(
@@ -705,11 +759,11 @@ class Evaluator(APIKeyAuth):
                 ),
             )
         except Exception:
-            return "status unavailable", None
+            return "status unavailable", None, None
 
         code = getattr(response, "status_code", None)
         if code != 200:
-            if code in (400, 401, 403):
+            if code in (401, 403) or (code == 400 and _is_missing_evaluation(response)):
                 return f"HTTP {code}", EvalResult(
                     name=name,
                     output=None,
@@ -717,13 +771,13 @@ class Evaluator(APIKeyAuth):
                     poll_failure="request_error",
                     runtime=0,
                     eval_id=eval_id,
-                )
-            return f"HTTP {code}", None
+                ), None
+            return f"HTTP {code}", None, _http_failure(response, code)
 
         try:
             body = response.json()
         except (ValueError, OSError):
-            return "unreadable status", None
+            return "unreadable status", None, None
         payload = body.get("result") if isinstance(body, dict) else None
         raw_status = payload.get("eval_status") if isinstance(payload, dict) else None
         status = _STATUS_MAP.get(raw_status) if isinstance(raw_status, str) else None
@@ -734,9 +788,9 @@ class Evaluator(APIKeyAuth):
                 name=name, output=None, runtime=0, eval_id=eval_id,
                 reason=f"EVALUATION_RESULT_INVALID: invalid result for evaluation {eval_id}.",
                 poll_failure="invalid",
-            )
+            ), None
         if status in ("pending", "processing"):
-            return status, None
+            return status, None, None
         record = inner if isinstance(inner, dict) else payload
 
         try:
@@ -750,7 +804,7 @@ class Evaluator(APIKeyAuth):
                 ).eval_results
                 if not row.eval_id:
                     row = row.model_copy(update={"eval_id": eval_id})
-                return status, row
+                return status, row, None
             # Failed: the same shape as a refused or failed synchronous row.
             # A denial gets the status the backend would have answered a
             # blocking request with: 429 for a rate limit, 402 for a usage limit.
@@ -772,7 +826,7 @@ class Evaluator(APIKeyAuth):
                 eval_id=str(record.get("eval_id") or eval_id),
                 model=_optional_str(record.get("model")),
                 status_code=status_code,
-            )
+            ), None
         except Exception as exc:
             return status, EvalResult(
                 name=name,
@@ -781,7 +835,7 @@ class Evaluator(APIKeyAuth):
                 poll_failure="invalid",
                 runtime=0,
                 eval_id=eval_id,
-            )
+            ), None
 
 
     def get_eval_result(self, eval_id: str):

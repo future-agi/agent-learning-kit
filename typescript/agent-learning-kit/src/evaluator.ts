@@ -25,6 +25,8 @@ import { randomUUID } from 'node:crypto';
 const DEFAULT_POLL_TIMEOUT_SECONDS = 600;
 const ASYNC_POLL_INITIAL_DELAY_MS = 2_000;
 const ASYNC_POLL_MAX_DELAY_MS = 10_000;
+// A poll (sleep or GET) starts only while at least this much of the deadline remains.
+const ASYNC_POLL_MIN_WINDOW_MS = 2_000;
 const ASYNC_POLL_STATUSES = ['pending', 'PENDING', 'processing', 'PROCESSING', 'running', 'completed', 'COMPLETED', 'failed', 'FAILED'];
 
 // The backend counts rows from the first input after mapping and coercion.
@@ -592,17 +594,20 @@ export class Evaluator extends APIKeyAuth {
         }
 
         // One monotonic deadline for the whole call; every sleep and every
-        // GET is bounded by the time left.
+        // GET is bounded by the time left, and none starts once less than
+        // the minimum poll window remains.
         const deadline = this._pollNow() + pollTimeout * 1000;
         const timeLeft = () => deadline - this._pollNow();
         let delay = ASYNC_POLL_INITIAL_DELAY_MS;
-        while (states.includes('pending') && timeLeft() > 0) {
-            await this._pollSleep(Math.min(delay, timeLeft()));
+        while (states.includes('pending')) {
+            const remaining = timeLeft();
+            if (remaining < ASYNC_POLL_MIN_WINDOW_MS) break;
+            await this._pollSleep(Math.min(delay, remaining));
             delay = Math.min(delay * 2, ASYNC_POLL_MAX_DELAY_MS);
             for (let i = 0; i < ids.length; i++) {
                 if (states[i] !== 'pending') continue;
                 const left = timeLeft();
-                if (left <= 0) break;
+                if (left < ASYNC_POLL_MIN_WINDOW_MS) break;
                 const bound = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(left, timeoutMs) : left;
                 const outcome = await this._pollAsyncRow(ids[i]!, names[i], Math.max(1, Math.floor(bound)));
                 if (outcome) {

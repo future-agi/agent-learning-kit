@@ -91,6 +91,10 @@ class _FakeBackend:
         # The Idempotency-Key header of each eval POST and each GET (None when absent).
         self.post_keys: list[str | None] = []
         self.get_keys: list[str | None] = []
+        # The Content-Type of each eval POST.
+        self.post_types: list[str | None] = []
+        # (Content-Type, Content-Length, body) as each GET arrived.
+        self.get_sent: list[tuple[str | None, str | None, bytes]] = []
         backend = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -102,12 +106,15 @@ class _FakeBackend:
                     return
                 backend.posts.append(body)
                 backend.post_keys.append(self.headers.get("Idempotency-Key"))
+                backend.post_types.append(self.headers.get("Content-Type"))
                 index =min(len(backend.posts), len(backend.replies)) - 1
                 self._send(*backend.replies[index])
 
             def do_GET(self):
-                # The client may send a body even on a GET; read it all.
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                # Read and record any body, so a GET that carries one is seen.
+                length = self.headers.get("Content-Length")
+                body = self.rfile.read(int(length or 0))
+                backend.get_sent.append((self.headers.get("Content-Type"), length, body))
                 backend.get_keys.append(self.headers.get("Idempotency-Key"))
                 url = urlsplit(self.path)
                 if url.path != EVAL_ROUTE:
@@ -130,7 +137,8 @@ class _FakeBackend:
             def _send(self, status: int, payload: dict | bytes, headers: dict | None = None) -> None:
                 data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                if "Content-Type" not in (headers or {}):
+                    self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 for name, value in (headers or {}).items():
                     self.send_header(name, value)
@@ -378,6 +386,25 @@ def _row(eval_id: str, status: str, value, **extra) -> tuple[int, dict]:
     return 200, {"status": True, "result": {"eval_status": status, "result": record}}
 
 
+def _not_found() -> tuple[int, dict]:
+    """The backend's JSON error for a poll of an unknown eval_id."""
+    message = "Evaluation not found."
+    return 400, {
+        "status": False,
+        "type": "validation_error",
+        "code": "invalid",
+        "detail": message,
+        "message": message,
+        "error": message,
+        "result": message,
+    }
+
+
+# HTTP errors whose body is not the backend's JSON error for an unknown eval_id.
+_HTML_400 = (400, b"\n<html><body>Bad Request</body></html>", {"Content-Type": "text/html"})
+_OTHER_JSON_400 = (400, {"status": False, "message": "Bad request."})
+
+
 def test_batch_with_is_async_omitted_is_sent_once_as_async_and_polled_in_input_order():
     # row-1 finishes first and row-2 last: results still follow the input order.
     polls = {
@@ -569,8 +596,9 @@ def test_invalid_poll_result_is_final(reply):
 
 
 @pytest.mark.parametrize(
-    "first", [(404, {}), (408, {}), (429, {}), (503, {}), None, (200, b"{")],
-    ids=["lag", "timeout", "throttled", "unavailable", "dropped", "unreadable"],
+    "first",
+    [(404, {}), (408, {}), (429, {}), (503, {}), None, (200, b"{"), _HTML_400, _OTHER_JSON_400],
+    ids=["lag", "timeout", "throttled", "unavailable", "dropped", "unreadable", "html-400", "other-400"],
 )
 def test_transient_get_failure_then_completion(first):
     polls = {
@@ -583,11 +611,80 @@ def test_transient_get_failure_then_completion(first):
     assert len(backend.posts) == 1
     assert backend.gets == ["row-0", "row-1", "row-0"]
     assert [(row.eval_id, row.output) for row in result.eval_results] == [("row-0", "Passed"), ("row-1", "Passed")]
+    assert all(row.poll_failure is None for row in result.eval_results)
+    # Every poll is a GET without a body or a Content-Type.
+    assert backend.get_sent == [(None, None, b"")] * 3
 
 
-@pytest.mark.parametrize("code", [400, 401, 403])
-def test_a_row_whose_result_cannot_be_read_names_its_eval_id(code):
-    polls = {"row-0": [_row("row-0", "completed", "Passed")], "row-1": [(code, {})]}
+@pytest.mark.parametrize("reply, content_type", [
+    (_HTML_400, "text/html"),
+    (_OTHER_JSON_400, "application/json"),
+], ids=["html-400", "other-400"])
+def test_http_error_until_the_deadline_is_a_request_error_naming_status_and_content_type(
+    reply, content_type
+):
+    polls = {"row-0": [reply], "row-1": [_row("row-1", "completed", "Passed")]}
+    clock = _FakeClock()
+    with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
+        result = _evaluate(backend, ["a", "b"], clock, poll_timeout=30)
+
+    # Not final: polled again under the same backoff until the deadline.
+    assert len(backend.posts) == 1
+    assert clock.sleeps == [2.0, 4.0, 8.0, 10.0, 6.0]
+    assert backend.gets.count("row-0") == 4 and backend.gets.count("row-1") == 1
+    unread, completed = result.eval_results
+    assert unread.output is None and unread.eval_id == "row-0"
+    assert unread.poll_failure == "request_error"
+    assert unread.reason == (
+        f"Could not read the result of evaluation row-0: HTTP 400 (content-type {content_type}) "
+        "until the deadline. It was not sent again; fetch it later with get_eval_result('row-0')."
+    )
+    engine = _extract_result(EVAL_NAME, BatchRunResult(eval_results=[unread]), 1.0)
+    assert engine.status == "failed" and engine.score is None
+    assert engine.error == engine.reason == unread.reason
+    assert (completed.eval_id, completed.output) == ("row-1", "Passed")
+
+
+def test_a_dropped_connection_does_not_clear_an_earlier_http_error():
+    # An HTTP error, then dropped connections until the deadline.
+    polls = {"row-0": [_HTML_400, None], "row-1": [_row("row-1", "completed", "Passed")]}
+    clock = _FakeClock()
+    with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
+        result = _evaluate(backend, ["a", "b"], clock, poll_timeout=30)
+
+    assert len(backend.posts) == 1
+    assert backend.gets.count("row-0") == 4
+    unread = result.eval_results[0]
+    assert unread.output is None and unread.eval_id == "row-0"
+    assert unread.poll_failure == "request_error"
+    assert "HTTP 400 (content-type text/html) until the deadline" in unread.reason
+
+
+def test_a_processing_answer_after_an_http_error_ends_unfinished():
+    # An HTTP error, then the backend answers that the row is still processing.
+    polls = {"row-0": [(503, {}), _running()], "row-1": [_row("row-1", "completed", "Passed")]}
+    clock = _FakeClock()
+    with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
+        result = _evaluate(backend, ["a", "b"], clock, poll_timeout=30)
+
+    assert len(backend.posts) == 1
+    assert backend.gets.count("row-0") == 4
+    unread = result.eval_results[0]
+    assert unread.output is None and unread.eval_id == "row-0"
+    assert unread.poll_failure == "unfinished"
+    assert "processing" in unread.reason
+    assert "HTTP 503" not in unread.reason
+
+
+@pytest.mark.parametrize("reply", [
+    _not_found(),
+    (400, {"status": False, "result": "Evaluation not found."}),
+    (401, {}),
+    (403, {}),
+], ids=["not-found", "not-found-result-only", "401", "403"])
+def test_a_row_whose_result_cannot_be_read_names_its_eval_id(reply):
+    code = reply[0]
+    polls = {"row-0": [_row("row-0", "completed", "Passed")], "row-1": [reply]}
     with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
         result = _evaluate(backend, ["a", "b"])
 
@@ -887,6 +984,42 @@ def test_poll_failure_does_not_change_public_row_shape_or_equality():
     assert "poll_failure" not in repr(failed) and repr(failed) == repr(row)
     assert failed == row and row == failed
     assert failed != EvalResult(name=EVAL_NAME, eval_id="row-1", reason=row.reason)
+
+
+# HttpClient.request against the fake server: what a GET and a POST carry.
+
+
+def test_get_sends_no_body_and_post_still_sends_its_json():
+    polls = {"row-0": [_row("row-0", "completed", "Passed")]}
+    with _FakeBackend([_ran(1)], polls) as backend:
+        client = HttpClient(base_url=backend.url)
+        url = f"{backend.url}{EVAL_ROUTE}"
+        try:
+            got = client.request(
+                RequestConfig(method=HttpMethod.GET, url=url, params={"eval_id": "row-0"})
+            )
+            explicit = client.request(
+                RequestConfig(
+                    method=HttpMethod.GET, url=url, params={"eval_id": "row-0"}, json={"q": "1"}
+                )
+            )
+            posted = client.request(
+                RequestConfig(method=HttpMethod.POST, url=url, json={"eval_name": EVAL_NAME})
+            )
+        finally:
+            client.close()
+
+    assert got.status_code == explicit.status_code == posted.status_code == 200
+    # A GET with nothing to send has no body, no Content-Length and no Content-Type.
+    assert backend.get_sent[0] == (None, None, b"")
+    # A body the caller passes is still sent.
+    content_type, length, body = backend.get_sent[1]
+    assert content_type == "application/json" and json.loads(body) == {"q": "1"}
+    assert length == str(len(body))
+    assert backend.gets == ["row-0", "row-0"]
+    # A POST still sends its JSON body.
+    assert backend.posts == [{"eval_name": EVAL_NAME}]
+    assert backend.post_types == ["application/json"]
 
 
 # HttpClient.request directly, through a scripted session: no server, no network.

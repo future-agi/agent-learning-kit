@@ -302,8 +302,11 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(posts()[0][0].json).not.toHaveProperty('poll_timeout');
         expect(posts()[0][0].json).not.toHaveProperty('pollTimeout');
         expect(getCalls.length).toBeGreaterThan(0);
-        expect(getCalls.every(c => c.id === 'id-a' && c.at < used * 1000)).toBe(true);
-        expect(sleeps.reduce((sum, ms) => sum + ms, 0)).toBe(used * 1000);
+        expect(getCalls.every(c => c.id === 'id-a' && c.at <= used * 1000 - 2000)).toBe(true);
+        // Polling stops once less than the 2 s minimum poll window remains.
+        const slept = sleeps.reduce((sum, ms) => sum + ms, 0);
+        expect(slept).toBeLessThanOrEqual(used * 1000);
+        expect(slept).toBeGreaterThan(used * 1000 - 2000);
         expect(result.status).toBe('incomplete');
         expect(result.eval_results).toEqual([
             { name: 'factual_accuracy', output: null, failure: true, reason: timedOut('id-a', used), runtime: 0, eval_id: 'id-a' },
@@ -447,6 +450,64 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         }
         expect(result.status).toBe('incomplete');
         expect(result.eval_results.map(row => row?.eval_id)).toEqual(['id-a', 'id-b']);
+    });
+
+    it('sends no GET and does not sleep when pollTimeout is below the 2 s minimum poll window', async () => {
+        route(ack(['id-a']), { 'id-a': [completed('id-a', 0.5)] });
+
+        const result = await evaluator.evaluate('factual_accuracy', singleInputs, { pollTimeout: 1 });
+
+        expect(posts()).toHaveLength(1);
+        expect(getCalls).toEqual([]);
+        expect(sleeps).toEqual([]);
+        expect(result.status).toBe('incomplete');
+        expect(result.reasonCode).toBe('EVALUATION_INCOMPLETE');
+        expect(result.eval_results).toEqual([
+            { name: 'factual_accuracy', output: null, failure: true, reason: timedOut('id-a', 1), runtime: 0, eval_id: 'id-a' },
+        ]);
+    });
+
+    it('still fetches when exactly 2 s remain after the first sleep', async () => {
+        route(ack(['id-a']), { 'id-a': [completed('id-a', 0.5)] });
+
+        const result = await evaluator.evaluate('factual_accuracy', singleInputs, { pollTimeout: 4 });
+
+        expect(sleeps).toEqual([2000]);
+        expect(getCalls).toEqual([{ id: 'id-a', timeout: 2000, at: 2000 }]);
+        expect(result.status).toBe('completed');
+        expect(result.eval_results[0]).toMatchObject({ eval_id: 'id-a', output: 0.5, reason: 'EVALUATION_COMPLETED', failure: false });
+    });
+
+    it.each([
+        { pollTimeout: 3, expectedSleeps: [2000], expectedGets: [] },
+        { pollTimeout: 7, expectedSleeps: [2000, 4000], expectedGets: [{ id: 'id-a', timeout: 5000, at: 2000 }] },
+    ])('sends no further GET once a sleep leaves less than 2 s (pollTimeout $pollTimeout)', async ({ pollTimeout, expectedSleeps, expectedGets }) => {
+        route(ack(['id-a']), { 'id-a': [pending] });
+
+        const result = await evaluator.evaluate('factual_accuracy', singleInputs, { pollTimeout });
+
+        expect(posts()).toHaveLength(1);
+        expect(sleeps).toEqual(expectedSleeps);
+        expect(getCalls).toEqual(expectedGets);
+        expect(result.status).toBe('incomplete');
+        expect(result.eval_results).toEqual([
+            { name: 'factual_accuracy', output: null, failure: true, reason: timedOut('id-a', pollTimeout), runtime: 0, eval_id: 'id-a' },
+        ]);
+    });
+
+    it('skips the remaining rows of a round once less than 2 s is left', async () => {
+        // Row 0's GET takes 1.5 s, leaving 1.5 s for row 1.
+        route(ack(['id-a', 'id-b']), { 'id-a': [pending], 'id-b': [pending] }, 1_500);
+
+        const result = await evaluator.evaluate('factual_accuracy', batchInputs, { pollTimeout: 5 });
+
+        expect(sleeps).toEqual([2000]);
+        expect(getCalls).toEqual([{ id: 'id-a', timeout: 3000, at: 2000 }]);
+        expect(result.status).toBe('incomplete');
+        expect(result.eval_results).toEqual([
+            { name: 'factual_accuracy', output: null, failure: true, reason: timedOut('id-a', 5), runtime: 0, eval_id: 'id-a' },
+            { name: 'factual_accuracy', output: null, failure: true, reason: timedOut('id-b', 5), runtime: 0, eval_id: 'id-b' },
+        ]);
     });
 
     it('keeps inner failure details without putting backend text into diagnostics', async () => {
