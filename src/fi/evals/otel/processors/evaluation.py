@@ -5,19 +5,19 @@ Enriches LLM spans with evaluation scores by running
 configured metrics against the prompt/completion pairs.
 """
 
-from typing import Any, Dict, List, Optional, Callable
-from concurrent.futures import ThreadPoolExecutor, Future
-import logging
-import time
-import random
 import hashlib
+import logging
+import math
+import random
+import time
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError, wait
+from contextvars import copy_context
+from threading import Lock
+from typing import Any, Callable, Dict, List, Optional
 
-from .base import BaseSpanProcessor, OTEL_AVAILABLE
-from ..conventions import (
-    GenAIAttributes,
-    create_evaluation_attributes,
-)
+from ..conventions import GenAIAttributes, create_evaluation_attributes
 from ..types import EvaluationResult
+from .base import OTEL_AVAILABLE, BaseSpanProcessor
 
 if OTEL_AVAILABLE:
     from opentelemetry.sdk.trace import ReadableSpan
@@ -84,7 +84,7 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
             evaluator: Custom evaluator function, or None to use default
             sample_rate: Fraction of spans to evaluate (0.0 to 1.0)
             async_evaluation: Whether to evaluate asynchronously
-            timeout_ms: Timeout for evaluation in milliseconds
+            timeout_ms: Maximum wait for synchronous evaluation in milliseconds
             cache_enabled: Whether to cache evaluation results
             cache_ttl_seconds: Cache TTL in seconds
             max_workers: Max threads for async evaluation
@@ -100,14 +100,14 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
         self._timeout_ms = timeout_ms
         self._cache_enabled = cache_enabled
         self._cache_ttl_seconds = cache_ttl_seconds
-        self._max_workers = max_workers
         self._evaluator_model = evaluator_model
         self._on_evaluation_complete = on_evaluation_complete
 
-        # Internal state
-        self._executor: Optional[ThreadPoolExecutor] = None
+        # Threads start on the first cache miss.
+        self._executor = ThreadPoolExecutor(max_workers=max_workers)
         self._cache: Dict[str, tuple[float, List[EvaluationResult]]] = {}
-        self._pending_evaluations: Dict[str, Future] = {}
+        self._pending_evaluations: set[Future] = set()
+        self._pending_lock = Lock()
 
     def should_process(self, span: ReadableSpan) -> bool:
         """Determine if span should be evaluated."""
@@ -188,13 +188,10 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
                 self._handle_results(span_id, cached_results)
                 return
 
-            # Run evaluation
-            if self._async_evaluation:
-                self._evaluate_async(span_id, prompt, completion, model, cache_key)
-            else:
-                results = self._evaluate_sync(prompt, completion, model)
-                self._cache_results(cache_key, results)
-                self._handle_results(span_id, results)
+            deadline = None
+            if not self._async_evaluation:
+                deadline = time.monotonic() + self._timeout_ms / 1000
+            self._evaluate_span(span_id, prompt, completion, model, cache_key, deadline=deadline)
 
         except Exception as e:
             logger.warning(f"Evaluation processing error: {e}")
@@ -228,10 +225,13 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
         self,
         prompt: str,
         completion: str,
-        model: Optional[str] = None,
+        model: Optional[str],
+        deadline: Optional[float],
     ) -> List[EvaluationResult]:
-        """Run evaluation synchronously."""
-        start_time = time.time()
+        """Run the evaluator on a worker while its span still needs a result."""
+        start_time = time.monotonic()
+        if deadline is not None and start_time >= deadline:
+            return []
         results: List[EvaluationResult] = []
 
         try:
@@ -240,25 +240,17 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
                 results = self._evaluator(prompt, completion, model)
             else:
                 # Use default evaluator (fi.evals)
-                results = self._run_default_evaluator(prompt, completion, model)
+                results = self._run_default_evaluator(prompt, completion, model, deadline)
 
             # Add latency to results
-            latency_ms = (time.time() - start_time) * 1000
+            latency_ms = (time.monotonic() - start_time) * 1000
             for result in results:
                 if result.latency_ms is None:
                     result.latency_ms = latency_ms / len(results)
 
         except Exception as e:
-            logger.warning(f"Evaluation failed: {e}")
-            # Return error result
-            results = [
-                EvaluationResult(
-                    metric="error",
-                    score=0.0,
-                    reason=str(e),
-                    latency_ms=(time.time() - start_time) * 1000,
-                )
-            ]
+            logger.warning("Skipping span evaluation (%s)", type(e).__name__)
+            return []
 
         return results
 
@@ -266,7 +258,8 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
         self,
         prompt: str,
         completion: str,
-        model: Optional[str] = None,
+        model: Optional[str],
+        deadline: Optional[float],
     ) -> List[EvaluationResult]:
         """Run the default fi.evals evaluator."""
         results: List[EvaluationResult] = []
@@ -275,10 +268,15 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
             # Import here to avoid circular deps
             from fi.evals import Evaluator
 
-            evaluator = Evaluator()
+            if deadline is None:
+                evaluator = Evaluator()
+            else:
+                evaluator = Evaluator(timeout=max(1, math.ceil(deadline - time.monotonic())))
 
             for metric in self._metrics:
-                start = time.time()
+                start = time.monotonic()
+                if deadline is not None and start >= deadline:
+                    break
                 try:
                     # Try to evaluate with the metric
                     eval_result = evaluator.evaluate(
@@ -292,43 +290,58 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
                         metric=metric,
                         score=float(eval_result.get("score", 0.0)),
                         reason=eval_result.get("reason"),
-                        latency_ms=(time.time() - start) * 1000,
+                        latency_ms=(time.monotonic() - start) * 1000,
                     ))
 
                 except Exception as e:
-                    logger.warning(f"Metric '{metric}' evaluation failed: {e}")
-                    results.append(EvaluationResult(
-                        metric=metric,
-                        score=0.0,
-                        reason=f"Evaluation error: {e}",
-                        latency_ms=(time.time() - start) * 1000,
-                    ))
+                    logger.warning("Skipping span metric %s (%s)", metric, type(e).__name__)
 
         except ImportError:
             logger.warning("fi.evals not available, skipping default evaluation")
 
         return results
 
-    def _evaluate_async(
+    def _evaluate_span(
         self,
         span_id: str,
         prompt: str,
         completion: str,
         model: Optional[str],
         cache_key: str,
+        *,
+        deadline: Optional[float],
     ) -> None:
-        """Run evaluation asynchronously."""
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(max_workers=self._max_workers)
+        """With no waiting caller, publish from the worker without a deadline."""
+
+        def publish(results: List[EvaluationResult]) -> None:
+            if deadline is not None and time.monotonic() >= deadline:
+                logger.warning("Span evaluation timed out after %s ms", self._timeout_ms)
+            elif results:
+                self._cache_results(cache_key, results)
+                self._handle_results(span_id, results)
 
         def evaluate_task():
-            results = self._evaluate_sync(prompt, completion, model)
-            self._cache_results(cache_key, results)
-            self._handle_results(span_id, results)
+            results = self._evaluate_sync(prompt, completion, model, deadline)
+            if deadline is None:
+                publish(results)
             return results
 
-        future = self._executor.submit(evaluate_task)
-        self._pending_evaluations[span_id] = future
+        future = self._executor.submit(copy_context().run, evaluate_task)
+        with self._pending_lock:
+            self._pending_evaluations.add(future)
+        future.add_done_callback(self._forget_evaluation)
+        if deadline is not None:
+            try:
+                results = future.result(timeout=max(0, deadline - time.monotonic()))
+            except TimeoutError:
+                future.cancel()
+                logger.warning("Span evaluation timed out after %s ms", self._timeout_ms)
+            else:
+                publish(results)
+
+    def _forget_evaluation(self, future: Future) -> None:
+        with self._pending_lock:
+            self._pending_evaluations.discard(future)
 
     def _handle_results(
         self,
@@ -350,9 +363,6 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
                 self._on_evaluation_complete(span_id, results)
             except Exception as e:
                 logger.warning(f"Evaluation callback error: {e}")
-
-        # Clean up pending
-        self._pending_evaluations.pop(span_id, None)
 
     def _compute_cache_key(
         self,
@@ -434,35 +444,16 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
         """Shutdown the processor."""
         super().shutdown()
 
-        # Wait for pending evaluations
-        for span_id, future in list(self._pending_evaluations.items()):
-            try:
-                future.result(timeout=self._timeout_ms / 1000)
-            except Exception as e:
-                logger.warning(f"Pending evaluation {span_id} failed: {e}")
-
-        self._pending_evaluations.clear()
-
-        # Shutdown executor
-        if self._executor:
-            self._executor.shutdown(wait=True)
-            self._executor = None
-
-        # Clear cache
+        self.force_flush(self._timeout_ms)
+        self._executor.shutdown(wait=False, cancel_futures=True)
         self._cache.clear()
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
-        """Wait for pending evaluations."""
-        success = True
-        per_eval_timeout = timeout_millis / 1000 / max(len(self._pending_evaluations), 1)
-
-        for span_id, future in list(self._pending_evaluations.items()):
-            try:
-                future.result(timeout=per_eval_timeout)
-            except Exception:
-                success = False
-
-        return success
+        """Wait for pending evaluations up to one shared flush deadline."""
+        with self._pending_lock:
+            pending = self._pending_evaluations.copy()
+        completed, unfinished = wait(pending, timeout=max(0, timeout_millis / 1000))
+        return not unfinished and all(not f.cancelled() and f.exception() is None for f in completed)
 
 
 class BatchEvaluationProcessor(EvaluationSpanProcessor):
@@ -535,17 +526,19 @@ class BatchEvaluationProcessor(EvaluationSpanProcessor):
         self._batch = []
         self._last_batch_time = time.time()
 
-        # Evaluate each item in the batch
+        # Flushing a batch on span end gets one evaluation budget.
+        deadline = time.monotonic() + self._timeout_ms / 1000
         for span_id, prompt, completion, model in batch:
             cache_key = self._compute_cache_key(prompt, completion, self._metrics)
             cached = self._get_cached_results(cache_key)
 
             if cached is not None:
                 self._handle_results(span_id, cached)
-            else:
-                results = self._evaluate_sync(prompt, completion, model)
-                self._cache_results(cache_key, results)
-                self._handle_results(span_id, results)
+            elif time.monotonic() < deadline:
+                self._evaluate_span(
+                    span_id, prompt, completion, model, cache_key,
+                    deadline=deadline,
+                )
 
     def shutdown(self) -> None:
         """Process remaining batch and shutdown."""

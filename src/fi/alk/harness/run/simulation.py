@@ -214,6 +214,12 @@ async def simulate(
             concurrency,
         )
         concurrency = 1
+    elif spoken_to(contract) and concurrency != 1:
+        logger.warning(
+            "voice scenarios share caller settings and tool routing; forcing concurrency from %s to 1",
+            concurrency,
+        )
+        concurrency = 1
     run_id = run_id or new_run_id()
     root = run_root(destination, run_id)
     root.mkdir(parents=True, exist_ok=True)
@@ -751,6 +757,7 @@ async def _spoken_to(
     # caller hydration uses record=False, and every remaining call arrived through this call's
     # private webhook. Do not erase that evidence merely because the optional trace is absent.
     if semantic:
+        _carry_refusal_codes(semantic, world.calls)
         world.calls = semantic
     spoken = str(case.get("transcript") or "")
     # Every track that exists, copied in beside the result so a run is self-contained and the
@@ -954,6 +961,18 @@ def _voice_attempt_should_retry(
         and str(failure.get("code") or "") == "conversation_silence_timeout"
         and len(lines) < 6
     )
+
+
+def _carry_refusal_codes(semantic: list[Call], recorded: list[Call]) -> None:
+    """Pair repeated invocations in order, using only this attempt's world evidence."""
+    remaining = list(recorded)
+    for call in semantic:
+        for index, entry in enumerate(remaining):
+            if entry.name == call.name and entry.arguments == call.arguments:
+                remaining.pop(index)
+                if call.refused and entry.refused:
+                    call.refusal_code = entry.refusal_code
+                break
 
 
 def _semantic_calls(path: Path, *, contract: AgentContract | None = None) -> list[Call]:
