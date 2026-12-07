@@ -83,6 +83,7 @@ class FutureAgiEnvironment:
         self._ended = False
         self.dropped: Dropped | None = None
         self.result: sdk.EpisodeResult | None = None
+        self._fatal_error: BaseException | None = None
 
     def _close(self) -> None:
         stack, self._stack, self._episode = self._stack, None, None
@@ -91,7 +92,12 @@ class FutureAgiEnvironment:
 
     def _lost(self, error: BaseException) -> None:
         try:
-            self.dropped = classify(error)  # re-raises what must stop the run
+            self.dropped = classify(
+                error, gate=self.gate
+            )  # re-raises what must stop the run
+        except BaseException as fatal:
+            self._fatal_error = fatal
+            raise
         finally:
             self._close()
 
@@ -99,7 +105,12 @@ class FutureAgiEnvironment:
         self, task_index: int | None = None, task: str | None = None, **_: Any
     ) -> str | None:
         self._close()
-        self._ended, self.dropped, self.result = False, None, None
+        self._ended, self.dropped, self.result, self._fatal_error = (
+            False,
+            None,
+            None,
+            None,
+        )
         stack = ExitStack()
         # Never wait here: TRL resets the whole batch on one thread before any get_reward frees a slot.
         stack.enter_context(self.gate.claim(_too_many(self.gate.limit)))
@@ -129,13 +140,21 @@ class FutureAgiEnvironment:
         try:
             result = self._episode._call(tool, arguments)
         except Exception as error:
-            self._lost(error)
+            try:
+                self._lost(error)
+            except BaseException:
+                # TRL catches tool exceptions and feeds str(e) back to the model; hold the fatal error
+                # and re-raise it from get_reward() so auth/cancellation errors stop the run without leaking.
+                return "error: the episode ended"
             return "error: the episode was lost"
         self._ended = result.finished
         return observation(result)
 
     def get_reward(self) -> float | None:
         """The rollout's label, or ``None`` when it has none. Releases the episode either way."""
+        if self._fatal_error is not None:
+            self._close()
+            raise self._fatal_error
         try:
             if self._episode is not None and self.dropped is None:
                 self.result = self._episode.finish()
@@ -143,7 +162,12 @@ class FutureAgiEnvironment:
             self._lost(error)
         finally:
             self._close()
-        return None if self.dropped is not None else label(self.result, self.reward_fn)
+        if self.dropped is not None:
+            return None
+        scored = label(self.result, self.reward_fn)
+        if scored is not None:
+            self.gate.record_success()
+        return scored
 
 
 def _tool_method(spec: Mapping[str, Any]) -> Any:
@@ -204,7 +228,11 @@ def environment_factory(
     tools: list[Mapping[str, Any]] | None = None,
     **sdk_options: Any,
 ) -> type[FutureAgiEnvironment]:
-    """A class for ``environment_factory``. Reads the tools from one short episode unless ``tools`` is given."""
+    """A class for ``environment_factory``. Reads the tools from one short episode unless ``tools`` is given.
+
+    When ``tools`` is omitted, the probe episode opens and closes before ``SessionGate`` is created, so it runs
+    outside the gate. Pass ``tools=`` (for example from a prior listing) to avoid opening that probe episode.
+    """
     if tools is None:
         with sdk.episode(
             environment,

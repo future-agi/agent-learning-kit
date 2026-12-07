@@ -28,14 +28,12 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Mapping, Protocol
 
 import httpx
-import requests
 
 from .trainer import (
     _DEFAULT_CREATE_TIMEOUT,
     _DEFAULT_TIMEOUT,
     _STARTING_PATIENCE,
     _STREAM_READ_TIMEOUT,
-    _TRANSIENT_HTTP_STATUSES,
     DEFAULT_KEEPALIVE_SECONDS,
     ActionAmbiguous,
     BackendStarting,
@@ -45,6 +43,8 @@ from .trainer import (
     ToolResult,
     TrainerError,
     _headers,
+    _is_transient_transport,
+    _is_uncoded_transient_http,
     _refuse_stream,
     _root,
     _starting,
@@ -265,18 +265,18 @@ class AsyncEpisode:
         return self._terminal_tool
 
     async def _get_once(self, url: str) -> Any:
-        """Idempotent GET with one retry on a transient transport or 502/503/504 error."""
+        """Idempotent GET with one retry on a transient transport or uncoded 502/503/504 error."""
         for attempt in range(2):
             try:
                 response = await self._transport.request(
                     "GET", url, headers=self._headers
                 )
-            except (httpx.TransportError, requests.RequestException):
-                if attempt == 0:
+            except Exception as exc:
+                if attempt == 0 and _is_transient_transport(exc):
                     continue
                 raise
             status, body = response
-            if status in _TRANSIENT_HTTP_STATUSES and attempt == 0:
+            if attempt == 0 and _is_uncoded_transient_http(status, body):
                 continue
             Episode._raise_for(status, body)
             return body
@@ -509,6 +509,8 @@ async def async_episode(
     """
     if (index is None) == (task is None):
         raise TrainerError("give exactly one of index= or task=")
+    if keepalive_seconds is not None and keepalive_seconds <= 0:
+        raise ValueError("keepalive_seconds must be positive or None")
     base = _root(base_url)
     headers = {**_headers(api_key, secret_key), "X-Deployment": environment}
     # A transport made here is closed here, after the release; one passed in belongs to the caller.

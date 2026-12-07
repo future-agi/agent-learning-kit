@@ -11,9 +11,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Sequence
 
-# The key the loss mask is returned under, pinned so trainers can rely on it.
-MASK_KEY = "env_mask"
-
 
 @dataclass
 class TokenTrace:
@@ -61,11 +58,3 @@ class TokenTrace:
     def drop(self) -> None:
         """Keep the tokens but train on none of them: a sample whose label is missing."""
         self.mask = [0] * len(self.mask)
-
-    def as_dict(self) -> dict[str, list]:
-        return {
-            "prompt_ids": list(self.prompt_ids),
-            "completion_ids": list(self.completion_ids),
-            "logprobs": list(self.logprobs),
-            MASK_KEY: list(self.mask),
-        }

@@ -7,7 +7,7 @@ veRL 0.9 runs multi-turn rollouts as agent loops (``verl.experimental.agent_loop
   ``AGENT_LOOP_CONFIG_PATH`` (bundled ``agent_loop_config.yaml``), ``default_agent_loop=futureagi``, and give each
   dataset row ``extra_info: {"fi_environment": ..., "fi_task": ...}``;
 * the advantage estimator ``fi_grpo``: set ``algorithm.adv_estimator=fi_grpo`` and
-  ``ray_kwargs.ray_init.runtime_env.worker_process_setup_hook=fi.alk.trainer_adapters.verl.register_verl`` so
+  ``+ray_kwargs.ray_init.runtime_env.worker_process_setup_hook=fi.alk.trainer_adapters.verl.register_verl`` so
   ``TaskRunnerV1`` and agent-loop Ray workers register ``fi_grpo`` and ``futureagi`` on startup. veRL's own GRPO puts
   every sample in its group's mean and std, so an ungraded sample (a 0.0 with a fully masked response) would still
   shift the others. ``fi_grpo`` leaves it out and gives it 0.
@@ -49,6 +49,7 @@ from ._core import (
     SessionGate,
     act,
     classify,
+    clean_speech_text,
     group_advantages,
     label,
 )
@@ -112,7 +113,7 @@ class FutureAgiAgentLoop(AgentLoopBase):
             raise ValueError(
                 f"FutureAgiAgentLoop requires algorithm.adv_estimator='fi_grpo', got {adv!r}; "
                 "stock GRPO would train ungraded episodes as 0.0. Set algorithm.adv_estimator=fi_grpo "
-                "and ray_kwargs.ray_init.runtime_env.worker_process_setup_hook="
+                "and +ray_kwargs.ray_init.runtime_env.worker_process_setup_hook="
                 "fi.alk.trainer_adapters.verl.register_verl."
             )
         self.reward_fn = reward_fn if reward_fn is not None else type(self).reward_fn
@@ -179,17 +180,22 @@ class FutureAgiAgentLoop(AgentLoopBase):
                     )
                     trace.add_model(out.token_ids, out.log_probs)
                     turns += 1
-                    _, calls = await self.tool_parser.extract_tool_calls(
+                    content, calls = await self.tool_parser.extract_tool_calls(
                         out.token_ids, tools
                     )
                     if not calls:
-                        decoded = (
-                            self.tokenizer.decode(
-                                out.token_ids, skip_special_tokens=True
-                            ).strip()
-                            if speech_tool and hasattr(self.tokenizer, "decode")
-                            else ""
+                        raw_text = (
+                            content
+                            if isinstance(content, str) and content.strip()
+                            else (
+                                self.tokenizer.decode(
+                                    out.token_ids, skip_special_tokens=True
+                                )
+                                if speech_tool and hasattr(self.tokenizer, "decode")
+                                else ""
+                            )
                         )
+                        decoded = clean_speech_text(raw_text) if speech_tool else ""
                         if not decoded:
                             break
                         text, ended = await act(
@@ -210,9 +216,11 @@ class FutureAgiAgentLoop(AgentLoopBase):
                         )
                     )
                 reward = label(await episode.finish(), self.reward_fn)
+                if reward is not None:
+                    self.gate.record_success()
         except Exception as error:
             classify(
-                error
+                error, gate=self.gate
             )  # a lost episode is a dropped sample; anything else is re-raised here
         if reward is None:
             # Lost before any tokens: keep one masked token each side so the batch still pads.

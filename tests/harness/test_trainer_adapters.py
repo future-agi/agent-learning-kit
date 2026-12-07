@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 from trainer_fakes import KEYS, TERMINAL, AsyncService, Service
 
-from fi.alk.trainer import EpisodeResult
+from fi.alk.trainer import EpisodeResult, TrainerError
 from fi.alk.trainer_adapters import (
     SessionGate,
     TokenTrace,
@@ -28,12 +28,14 @@ from fi.alk.trainer_adapters import (
     subgoal_mean,
 )
 from fi.alk.trainer_adapters._core import (
+    CONSECUTIVE_DROPS_CODE,
+    Dropped,
     RunStopped,
+    classify,
     group_advantages,
     label,
     neutral_rewards,
 )
-from fi.alk.trainer_adapters.tito import MASK_KEY
 
 ENV = "retail@retail_base"
 
@@ -136,13 +138,12 @@ def test_token_trace_masks_by_who_produced_each_token() -> None:
     trace.add_model([10, 11], [-0.1, -0.2])
     trace.add_environment([20, 21, 22])
     trace.add_model([12], [-0.3])
-    out = trace.as_dict()
-    assert out["prompt_ids"] == [1, 2, 3]
-    assert out["completion_ids"] == [10, 11, 20, 21, 22, 12]
-    assert out[MASK_KEY] == [1, 1, 0, 0, 0, 1]
-    assert out["logprobs"] == [-0.1, -0.2, 0.0, 0.0, 0.0, -0.3]
+    assert trace.prompt_ids == [1, 2, 3]
+    assert trace.completion_ids == [10, 11, 20, 21, 22, 12]
+    assert trace.mask == [1, 1, 0, 0, 0, 1]
+    assert trace.logprobs == [-0.1, -0.2, 0.0, 0.0, 0.0, -0.3]
     trace.drop()
-    assert trace.as_dict()[MASK_KEY] == [0] * 6
+    assert trace.mask == [0] * 6
     with pytest.raises(ValueError):
         trace.add_prompt([4])
     with pytest.raises(ValueError):
@@ -287,8 +288,9 @@ def test_trl_refused_key_and_cancelled_run_reach_the_trainer() -> None:
     service.refuse.clear()
     env.reset(task="h1")
     service.refuse_call = (410, {"error": "session_cancelled"})
+    assert env.refund(order_id="ORD-1") == "error: the episode ended"
     with pytest.raises(RunStopped):
-        env.refund(order_id="ORD-1")
+        env.get_reward()
 
 
 def test_trl_an_isolation_outage_stops_the_run_instead_of_dropping_every_sample() -> None:
@@ -523,7 +525,8 @@ def test_verl_loop_trains_only_on_sampled_tokens_and_registers(verl) -> None:
     assert out.prompt_ids == [1, 2, 3]
     assert out.response_ids == [11, 12, 7, 7, 13]
     assert out.response_mask == [1, 1, 0, 0, 1]
-    assert out.reward_score == 1.0 and out.extra_fields == {"fi_graded": True}
+    assert out.reward_score == 1.0
+    assert out.extra_fields == {"fi_graded": True}
 
 
 def test_verl_ungraded_and_lost_samples_are_fully_masked(verl) -> None:
@@ -1022,3 +1025,157 @@ def test_verl_conversational_speech_tool_prompt_and_reward_fn(verl) -> None:
         for url, body in svc.calls
     )
     assert out.reward_score == 1.0
+
+
+def test_consecutive_drop_breaker_trips_and_resets_on_success() -> None:
+    """R5-B1: consecutive drops trip SessionGate's breaker; a graded episode resets the streak."""
+    gate = SessionGate(4, max_consecutive_drops=3)
+    err = TrainerError("bad gateway", status=502)
+    assert classify(err, gate=gate) == Dropped("transport_error")
+    assert classify(err, gate=gate) == Dropped("transport_error")
+    gate.record_success()
+    assert classify(err, gate=gate) == Dropped("transport_error")
+    assert classify(err, gate=gate) == Dropped("transport_error")
+    with pytest.raises(TrainerError) as caught:
+        classify(err, gate=gate)
+    assert caught.value.code == CONSECUTIVE_DROPS_CODE
+
+
+def test_trl_fatal_error_inside_tool_call_re_raises_from_get_reward() -> None:
+    """R5-S2: a fatal error inside a TRL tool call does not leak to the model and raises in get_reward()."""
+    from fi.alk.trainer_adapters import trl
+
+    svc = Service(reward=1.0)
+    svc.refuse_call = (401, {"error": "unauthorized", "message": "secret key bad"})
+    Env = trl.environment_factory(
+        ENV,
+        tools=[
+            {
+                "name": "refund",
+                "description": "refund",
+                "input_schema": {"type": "object", "properties": {}},
+            }
+        ],
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    env = Env()
+    assert env.reset(task="h1") is not None
+    obs = env._call("refund", {})
+    assert obs == "error: the episode ended"
+    assert "secret key bad" not in obs
+    with pytest.raises(TrainerError) as caught:
+        env.get_reward()
+    assert caught.value.status == 401
+
+
+def test_tinker_passes_system_prompt_uses_user_role_and_strips_think(tinker) -> None:
+    """R5-S1, R5-S3, R5-N3: Tinker passes system_prompt=, strips <think>/<tool_call>, and appends user role."""
+    svc = Service(reward=1.0)
+    orig_req = svc.request
+
+    def with_speech(method, url, **kwargs):
+        status, body = orig_req(method, url, **kwargs)
+        if "/task_tools" in url and isinstance(body, dict):
+            body["speech_tool"] = {"name": "say"}
+        return status, body
+
+    svc.request = with_speech  # type: ignore[method-assign]
+    captured_prompts: list[str] = []
+
+    class CapturingRenderer(_Renderer):
+        def create_conversation_prefix_with_tools(self, tools, system_prompt=""):
+            captured_prompts.append(system_prompt)
+            return [{"role": "system", "content": system_prompt}]
+
+    builder = tinker.FutureAgiEnvGroupBuilder(
+        ENV,
+        CapturingRenderer(),
+        {"task": "h1"},
+        group_size=1,
+        sdk_options={"transport": AsyncService(svc), "keepalive_seconds": None, **KEYS},
+    )
+
+    async def run_one():
+        wrapped = (await builder.make_envs())[0]
+        try:
+            history = await wrapped.message_env.initial_observation()
+            step = await wrapped.message_env.step(
+                {
+                    "role": "assistant",
+                    "content": "<think>internal thought</think>Hello customer!<tool_call>bad</tool_call>",
+                    "tool_calls": [],
+                }
+            )
+            return history, step.next_messages
+        finally:
+            await builder.cleanup()
+
+    history, next_messages = asyncio.run(run_one())
+    assert len(captured_prompts) == 1 and "say" in captured_prompts[0]
+    assert history[0]["role"] == "system" and "say" in history[0]["content"]
+    assert len([m for m in history if m["role"] == "system"]) == 1
+    assert any(
+        url.endswith("/call")
+        and body.get("name") == "say"
+        and body.get("input") == {"message": "Hello customer!"}
+        for url, body in svc.calls
+    )
+    assert next_messages[-1]["role"] == "user"
+
+
+def test_verl_strips_think_and_unparsed_tool_call_before_speaking(verl) -> None:
+    """R5-S3: veRL strips <think> and unparsed <tool_call> blocks before forwarding to speech_tool."""
+    svc = Service(reward=1.0)
+    orig_req = svc.request
+
+    def with_speech(method, url, **kwargs):
+        status, body = orig_req(method, url, **kwargs)
+        if "/task_tools" in url and isinstance(body, dict):
+            body["speech_tool"] = {"name": "say"}
+        return status, body
+
+    svc.request = with_speech  # type: ignore[method-assign]
+    turns = iter(
+        [
+            SimpleNamespace(token_ids=[99], log_probs=[-0.1]),
+            SimpleNamespace(token_ids=[13], log_probs=[-0.2]),
+        ]
+    )
+
+    async def generate(**_):
+        return next(turns)
+
+    async def apply_chat_template(messages, tools=None, remove_system_prompt=False):
+        return [7, 7] if remove_system_prompt else [1, 2, 3]
+
+    verl.FutureAgiAgentLoop.sdk_options = {
+        "transport": AsyncService(svc),
+        "keepalive_seconds": None,
+        **KEYS,
+    }
+    loop = verl.FutureAgiAgentLoop(
+        config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator="fi_grpo")),
+        rollout_config=SimpleNamespace(
+            response_length=64, multi_turn=SimpleNamespace(format="hermes")
+        ),
+        tokenizer=SimpleNamespace(
+            eos_token_id=0,
+            decode=lambda ids, **kw: (
+                '<think>secret plan</think>Hi there!<tool_call>{"bad": 1}</tool_call>'
+                if 99 in ids
+                else ""
+            ),
+        ),
+        server_manager=SimpleNamespace(generate=generate),
+        turn_separator=[],
+        apply_chat_template=apply_chat_template,
+    )
+    asyncio.run(loop.run({}, extra_info={"fi_environment": ENV, "fi_task": "h1"}))
+    assert any(
+        url.endswith("/call")
+        and body.get("name") == "say"
+        and body.get("input") == {"message": "Hi there!"}
+        for url, body in svc.calls
+    )
