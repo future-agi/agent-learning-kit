@@ -1505,10 +1505,13 @@ def _unique_worker_names(workers: Sequence[Any]) -> dict[str, str]:
     }
 
 
-def contract_worker_names(bundle_dir: Any) -> dict[str, str]:
-    """Each contract worker's id and the name its framework gives it, from the sealed contract, where the name is the
-    worker's alone (`_unique_worker_names`)."""
-    return _unique_worker_names(_contract_workers(bundle_dir))
+def contract_worker_names(bundle_dir: Any, *, include_unlabelled: bool = False) -> dict[str, str]:
+    """Map worker ids to unique display names. Pairing can also use ids that have no unique name."""
+    workers = _contract_workers(bundle_dir)
+    names = _unique_worker_names(workers)
+    if include_unlabelled:
+        return {str(one["id"]): names.get(str(one["id"]), "") for one in workers}
+    return names
 
 
 def _shared_names(names: Iterable[str]) -> set[str]:
@@ -1561,7 +1564,7 @@ def collect_seam_calls(
         # span and the door row of one call are read as one worker's call, not two calls.
         if call.worker_id and not call.worker_label and (worker_names or {}).get(call.worker_id):
             call.worker_label = (worker_names or {})[call.worker_id]
-    merged = _join_spans(calls, from_spans, runtime)
+    merged = _join_spans(calls, from_spans, runtime, worker_names)
     if unread is not None and not graded_calls(merged):
         raise ToolCaptureFailed(str(unread), calls=merged) from None
     return merged
@@ -3202,16 +3205,20 @@ def _with_span_calls(
     return _merge_span_calls(evidence.tagged(observed, evidence.WORLD) or written, from_spans)
 
 
-def _join_spans(calls: list[Call], from_spans: list[Call], runtime: EnvironmentRuntime) -> tuple[Call, ...]:
+def _join_spans(
+    calls: list[Call], from_spans: list[Call], runtime: EnvironmentRuntime, worker_names: Mapping[str, str] | None
+) -> tuple[Call, ...]:
     """The one place span lines join the calls, for every runner (`collect_seam_calls`). Where the build switched
     spans on with ``SPANS_INTO_AN_EMPTY_LIST``, a span is a call only when no other source recorded a graded call."""
     join = (getattr(runtime, "metadata", None) or {}).get("tool_spans_join")
     if join == SPANS_INTO_AN_EMPTY_LIST and from_spans and graded_calls(calls):
-        return _lend_only(calls, from_spans)
-    return _merge_span_calls(calls, from_spans)
+        return _lend_only(calls, from_spans, worker_names)
+    return _merge_span_calls(calls, from_spans, worker_names)
 
 
-def _lend_only(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
+def _lend_only(
+    calls: list[Call], from_spans: list[Call], worker_names: Mapping[str, str] | None = None
+) -> tuple[Call, ...]:
     """The calls with what their spans lend, and no call that only a span saw. A lend never takes a call out of the
     graded list."""
     graded = {id(call) for call in graded_calls(calls)}
@@ -3219,7 +3226,7 @@ def _lend_only(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
         id(call): (call.delegated_to, call.runtime_ids.get("parent_event_id"), call.parent_span_id, call.relationship)
         for call in calls
     }
-    merged = _merge_span_calls(calls, from_spans)
+    merged = _merge_span_calls(calls, from_spans, worker_names)
     kept = [call for call in merged if id(call) in before]
     left_out = {call.runtime_ids.get("event_id") for call in merged if id(call) not in before} - {None}
     for call in kept:
@@ -3611,7 +3618,9 @@ def _keep_recorded_parents(from_spans: list[Call]) -> None:
             span.parent_span_id, span.relationship = "", ""
 
 
-def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
+def _merge_span_calls(
+    calls: list[Call], from_spans: list[Call], worker_names: Mapping[str, str] | None = None
+) -> tuple[Call, ...]:
     """Count a call a framework span and another tracer both report once, with the span's agent, hand-off and times."""
     # A background job is written when it starts and again when it ends; the later line carries its return.
     ended = {
@@ -3651,9 +3660,16 @@ def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, 
     for call in calls:
         if _tool_key(call.name) in tools:
             tools[_tool_key(call.name)][1].append(call)
+    # Door channels are contract ids; compare them only to spans that resolve to a contract id.
+    channels = {call.channel: call.worker_label for call in calls if call.channel}
+    span_channels: dict[int, str] = {}
+    if channels:
+        channels.update(worker_names or {})
+        workers = [{"id": channel, "name": name} for channel, name in channels.items()]
+        span_channels = {id(span): call_worker(span, workers) for span in waiting}
     unknown: set[str | None] = set()
     for spans, natives in tools.values():
-        groups, apart, can_be = _pair_tool(spans, natives, span_ids)
+        groups, apart, can_be = _pair_tool(spans, natives, span_ids, span_channels)
         # A span no call left could be is a call only the spans saw.
         merged.extend(apart)
         for spans_left, calls_left in groups:
@@ -3675,7 +3691,7 @@ def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, 
 
 
 def _pair_tool(
-    spans: list[Call], natives: list[Call], span_ids: set[str]
+    spans: list[Call], natives: list[Call], span_ids: set[str], span_channels: Mapping[int, str]
 ) -> tuple[list[tuple[list[Call], list[Call]]], list[Call], Callable[[Call, Call], bool]]:
     """Pair one tool's spans with the calls another tracer saw of it, on evidence that holds across the two tracers'
     clocks: an event id, then arguments and outcome between competing calls, then order when the spans did not
@@ -3702,7 +3718,7 @@ def _pair_tool(
     def fit(span: Call, call: Call) -> tuple[bool, bool] | None:
         """How strongly a span claims a call: matching arguments, then outcome; None when anything both recorded
         differs."""
-        if _recorded_differently(span, call):
+        if _recorded_differently(span, call, span_channels.get(id(span), "")):
             return None
         mine, theirs = values[id(span)], values[id(call)]
         if mine is None and theirs and span.delegated_to and _loose(span.delegated_to) in theirs.values():
@@ -3826,7 +3842,7 @@ def _same_result(span: Call, call: Call) -> bool:
     return _loose(span.result) == _loose(call.result)
 
 
-def _recorded_differently(span: Call, call: Call) -> bool:
+def _recorded_differently(span: Call, call: Call, span_channel: str) -> bool:
     """Whether a span and a call each recorded something about the call that the other contradicts: its result (not for
     a door row), the worker that made it, the worker it handed work to, or whether it was a worker's run. Event ids are
     not compared here: each tracer may number events in its own way, and a shared id is matched before any of this."""
@@ -3834,7 +3850,7 @@ def _recorded_differently(span: Call, call: Call) -> bool:
         # A door row keeps the world's answer, the span the tool's own output: a tool may reshape what the world said,
         # so a door row is never told apart from its span by the answer alone.
         (_kept_result(span) and _kept_result(call) and call.channel is None and not _same_result(span, call))
-        or _other_worker(span, call)
+        or _other_worker(span, call, span_channel)
         or bool(
             span.delegated_to
             and call.delegated_to
@@ -3973,10 +3989,10 @@ def _worker_names(call: Call) -> set[str]:
     return {_tool_key(name) for name in (call.worker_id, call.worker_label) if name}
 
 
-def _other_worker(span: Call, call: Call) -> bool:
-    """Whether two records name different workers. Tracers spell a worker in different id spaces (a framework's
-    hashed key, its role name), so they are the same worker when any name either recorded matches, and different only
-    when both named a worker and no name matches."""
+def _other_worker(span: Call, call: Call, span_channel: str) -> bool:
+    """Compare contract ids for a worker's door row and framework names for other records."""
+    if call.channel and call.channel == call.worker_id:
+        return bool(span_channel and span_channel != call.channel)
     mine, theirs = _worker_names(span), _worker_names(call)
     return bool(mine and theirs and not (mine & theirs))
 
@@ -5511,7 +5527,7 @@ class CallRunnerImpl:
         return collect_seam_calls(
             runtime,
             self._context.evidence_seam,
-            worker_names=contract_worker_names(self._context.bundle_dir),
+            worker_names=contract_worker_names(self._context.bundle_dir, include_unlabelled=True),
             strict=True,
             routes=tool_routes(_bundle_contract(self._context.bundle_dir)),
         )

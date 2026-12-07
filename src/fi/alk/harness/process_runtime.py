@@ -38,6 +38,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -1527,6 +1528,59 @@ def _link_shared_build_outputs(build_dir: Path, runtime_dir: Path) -> None:
                 dirnames.remove(name)
 
 
+def _validate_build_workspace(build_dir: Path, relative: str, name: str, process: str) -> None:
+    """Check the entries the runtime copy will expose, without opening workspace files."""
+    from .world import files
+    from .world.errors import WorldUsageError
+
+    def invalid(path: Path, reason: str) -> ProcessRuntimeError:
+        return ProcessRuntimeError(
+            "build", "build_failed", f"workspace {name!r}: {path}: {reason}",
+            process=process, domain=FailureDomain.AGENT,
+        )
+
+    root = Path(relative)
+    if any(part in _IGNORED_GENERATED_SOURCE_DIRECTORIES for part in root.parts):
+        raise invalid(root, "workspace root must be a private runtime directory")
+    count = 1  # The snapshot includes the root.
+    size = 0
+
+    def visit(folder: Path) -> None:
+        nonlocal count, size
+        path = folder
+        try:
+            with files.directory(build_dir / folder) as fd, os.scandir(fd) as entries:
+                for entry in entries:
+                    path = folder / entry.name
+                    if entry.name in _SHARED_BUILD_OUTPUTS and (
+                        entry.is_symlink() or entry.is_dir(follow_symlinks=False)
+                    ):
+                        raise invalid(path, "shared build directories are linked in the runtime")
+                    if entry.name in _IGNORED_GENERATED_SOURCE_DIRECTORIES:
+                        continue
+                    files.relative_parts(path.relative_to(root).as_posix())
+                    count += 1
+                    if count > files.SNAPSHOT_ENTRIES:
+                        raise invalid(path, "workspace snapshot exceeds its entry limit")
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        visit(path)
+                    elif stat.S_ISLNK(info.st_mode):
+                        raise invalid(path, "workspace entries must not be symlinks")
+                    elif not stat.S_ISREG(info.st_mode):
+                        raise invalid(path, "workspace entries must be regular files or directories")
+                    elif info.st_size > files.FILE_BYTES:
+                        raise invalid(path, "workspace file exceeds 1 MiB")
+                    else:
+                        size += info.st_size
+                        if size > files.SNAPSHOT_BYTES:
+                            raise invalid(path, "workspace snapshot exceeds 16 MiB")
+        except (OSError, WorldUsageError) as exc:
+            raise invalid(path, str(exc)) from exc
+
+    visit(root)
+
+
 def _reject_escaping_symlinks(
     tree_root: Path, allowed_root: Path, *, process_name: str
 ) -> None:
@@ -1765,10 +1819,17 @@ def build_process_tree(
         stage="build",
         domain=FailureDomain.AGENT,
     )
+    from .world.errors import WorldUsageError
     from .world.files import prepare_root
 
-    for relative in process.workspaces.values():
-        prepare_root(build_dir / relative)
+    for name, relative in process.workspaces.items():
+        try:
+            prepare_root(build_dir / relative)
+        except WorldUsageError as exc:
+            raise ProcessRuntimeError(
+                "build", "build_failed", f"workspace {name!r}: {relative}: {exc}",
+                process=process.name, domain=FailureDomain.AGENT,
+            ) from exc
 
     from .runtime_files import prepare_runtime_environment
 
@@ -1895,6 +1956,8 @@ def build_process_tree(
                 process=process.name,
                 domain=FailureDomain.AGENT,
             )
+    for name, relative in process.workspaces.items():
+        _validate_build_workspace(build_dir, relative, name, process.name)
     return build_dir
 
 

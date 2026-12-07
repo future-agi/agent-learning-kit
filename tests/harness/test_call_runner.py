@@ -4500,6 +4500,36 @@ def test_a_worker_s_door_row_and_its_span_are_one_call(monkeypatch) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("declared", "framework"),
+    [
+        ([{"id": "r1", "name": "Researcher"}, {"id": "r2", "name": "Researcher"}], "Researcher"),
+        ([{"id": "billing"}], "BillingAgent"),
+        ([{"id": "billing", "name": "Accounts"}], "BillingAgent"),
+    ],
+)
+def test_worker_channel_pairs_with_an_unresolved_framework_name(tmp_path, monkeypatch, declared, framework):
+    workers = [{**worker, "binding": "separate"} for worker in declared]
+    (tmp_path / "contract.json").write_text(json.dumps({"workers": workers}))
+    channel = workers[0]["id"]
+    door = _door_call("lookup", channel, 10.0, order=5)
+    span = _span_call("lookup", framework, 9.9, order=5)
+    monkeypatch.setattr(cr, "_read_file_tool_calls", lambda *args, **kwargs: ([], [span]))
+    calls = cr.collect_seam_calls(
+        _runtime(), cr.EvidenceSeam.TOOL_TRACE, [door],
+        worker_names=cr.contract_worker_names(tmp_path),
+    )
+    (graded,) = cr.graded_calls(calls)
+    assert (graded.worker_id, graded.channel, graded.seen_by) == (channel, channel, ["span"])
+
+
+def test_worker_channel_does_not_pair_with_another_declared_worker():
+    door = _door_call("lookup", "r1", 10.0, order=5)
+    span = _span_call("lookup", "r2", 9.9, order=5)
+    calls = cr._merge_span_calls([door], [span], {"r1": "", "r2": ""})
+    assert len(cr.graded_calls(calls)) == 2
+
+
 def test_a_stopped_voice_call_is_marked_sealed_before_it_delivers_what_it_kept(tmp_path: Path) -> None:
     """The engine hung up on the stop with its report: the scheduler is told the call is sealed before the uploads, so
     a platform slower than the seal bound never loses it."""
