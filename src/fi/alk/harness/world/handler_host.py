@@ -84,6 +84,17 @@ def isolation_mode() -> str | None:
     return mode
 
 
+def parse_subordinate_ranges(text: str) -> dict[str, list[range]]:
+    """Parse `/etc/subuid` or `/etc/subgid` lines into `{owner: [range(...), ...]}`."""
+    parsed: dict[str, list[range]] = {}
+    for line in text.splitlines():
+        owner, _, rest = line.strip().partition(":")
+        start, _, count = rest.partition(":")
+        if owner and start.isdigit() and count.isdigit() and int(count) > 0:
+            parsed.setdefault(owner, []).append(range(int(start), int(start) + int(count)))
+    return parsed
+
+
 def _subordinate_id(ranges: Path) -> int:
     """The first id the current user may map: `newuidmap` refuses one from another user's range,
     and the sandbox user and a world's tool server are different users."""
@@ -94,14 +105,14 @@ def _subordinate_id(ranges: Path) -> int:
     except KeyError:
         pass
     try:
-        lines = ranges.read_text(encoding="utf-8").splitlines()
+        text = ranges.read_text(encoding="utf-8")
     except OSError as exc:
         raise HandlerHostError(f"could not read {ranges}: {exc}") from exc
-    for line in lines:
-        owner, _, rest = line.strip().partition(":")
-        start, _, count = rest.partition(":")
-        if owner in owners and start.isdigit() and count.isdigit() and int(count) > 0:
-            return int(start)
+    parsed = parse_subordinate_ranges(text)
+    for line in text.splitlines():
+        owner, _, _ = line.strip().partition(":")
+        if owner in owners and parsed.get(owner):
+            return parsed[owner][0].start
     raise HandlerHostError(
         f"user {uid} has no range in {ranges}, so it cannot isolate handlers"
     )

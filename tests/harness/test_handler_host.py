@@ -372,27 +372,46 @@ def test_namespace_command_sets_no_new_privs_inside_unshare(monkeypatch, tmp_pat
     assert cmd[idx : idx + 2] == ["setpriv", "--no-new-privs"]
 
 
-def test_the_hosted_image_gives_every_user_that_runs_handlers_a_range_of_its_own():
+def test_parse_subordinate_ranges_and_template_probe(monkeypatch, tmp_path):
     from pathlib import Path
 
-    from fi.alk.harness.bundle_v2 import ProcessUser
+    sample = (
+        "ubuntu:100000:65536\n"
+        "svc-control:165536:65536\n"
+        "svc-tools:655360:1\n"
+        "# comment\n"
+        "badline\n"
+        "zero:900000:0\n"
+    )
+    parsed = handler_host.parse_subordinate_ranges(sample)
+    assert parsed == {
+        "ubuntu": [range(100000, 165536)],
+        "svc-control": [range(165536, 231072)],
+        "svc-tools": [range(655360, 655361)],
+    }
+    assert "svc-agent" not in parsed
 
-    image = (Path(__file__).parents[2] / "Dockerfile.hosted").read_text()
-    for name in ("subuid", "subgid"):
-        assert f"grep -v '^svc-' /etc/{name}" in image
-        (line,) = [one for one in image.splitlines() if f">> /etc/{name}" in one]
-        entries = line.split("printf '")[1].split("'")[0].split("\\n")
-        ranges = {
-            owner: range(int(start), int(start) + int(count))
-            for owner, start, count in (one.split(":") for one in entries if one)
-        }
-        # The builder and prover, and the user `compose_bundle` runs a release's tool server as.
-        assert set(ranges) == {"svc-control", ProcessUser.SVC_TOOLS.value}
-        assert not set(ranges["svc-control"]) & set(ranges[ProcessUser.SVC_TOOLS.value])
-        # Base image allocates 100000:65536 to ubuntu; explicit ranges stay clear of it.
-        base_range = range(100000, 100000 + 65536)
-        assert not set(ranges["svc-control"]) & set(base_range)
-        assert not set(ranges[ProcessUser.SVC_TOOLS.value]) & set(base_range)
+    subuid = tmp_path / "subuid"
+    subuid.write_text(sample, encoding="utf-8")
+    monkeypatch.setattr(handler_host.os, "getuid", lambda: 2002)
+    monkeypatch.setattr(
+        handler_host.pwd,
+        "getpwuid",
+        lambda uid: types.SimpleNamespace(pw_name="svc-tools"),
+    )
+    assert handler_host._subordinate_id(subuid) == 655360
+
+    monkeypatch.setattr(handler_host.os, "getuid", lambda: 2001)
+    monkeypatch.setattr(
+        handler_host.pwd,
+        "getpwuid",
+        lambda uid: types.SimpleNamespace(pw_name="svc-agent"),
+    )
+    with pytest.raises(HandlerHostError, match="no range"):
+        handler_host._subordinate_id(subuid)
+
+    template = (Path(__file__).parents[2] / "scripts" / "e2b-template.py").read_text()
+    assert "subordinate-id-ranges" in template
 
 
 def test_handler_isolation_defaults_off(monkeypatch):

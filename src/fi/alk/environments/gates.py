@@ -2,17 +2,19 @@
 
 Gate rule (fail-closed):
 - Every task must reach ``ok``, or be listed in the per-world exemption file
-  (``gate_exemptions.json`` by default, or ``--exemptions``) with a non-empty ``reason``.
+  (``gate_exemptions.json`` by default, or ``--exemptions``) with non-empty ``reason``
+  and ``verdict`` fields, AND at least one task in the world must be ``ok``.
 - ``unavailable`` tasks are retried twice with exponential backoff before recording the
   final task verdict.
 - Exit codes:
-  - ``0``: every task is ``ok`` or explicitly exempted.
+  - ``0``: at least one task is ``ok`` and every task is ``ok`` or explicitly exempted.
   - ``1``: hackable / fatal verdict found (``vacuous_untouched``, ``vacuous_nop``,
     ``reference_fails``, or ``flaky`` / ``check_broken`` on ``test`` when a roster is used).
   - ``2``: CLI, input, manifest, or exemption-file error, or no world loaded.
-  - ``3``: unverified (any unexempted ``not_settleable``, ``no_reference``,
-    ``trainer_unsolvable``, or non-fatal ``flaky`` / ``check_broken``, any ``unavailable``
-    task remaining after retries, or any unavailable world — re-run or exempt).
+  - ``3``: unverified (zero ``ok`` tasks even if all are exempted, any unexempted
+    ``not_settleable`` / ``no_reference`` / ``trainer_unsolvable`` / non-fatal ``flaky`` /
+    ``check_broken``, any ``unavailable`` task remaining after retries, or any unavailable
+    world — re-run or exempt).
 """
 
 from __future__ import annotations
@@ -54,7 +56,7 @@ class GateInputError(ValueError):
 
 
 def load_exemptions(path: Path) -> dict[str, dict[str, dict[str, str]]]:
-    """Load per-world gate exemptions; every entry must carry a non-empty `reason`."""
+    """Load per-world gate exemptions; every entry must carry non-empty `verdict` and `reason`."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -82,6 +84,10 @@ def load_exemptions(path: Path) -> dict[str, dict[str, dict[str, str]]]:
                     f"exemption for {world_name!r}/{task_name!r} must include a non-empty 'reason'"
                 )
             verdict = str(entry.get("verdict") or "").strip()
+            if not verdict:
+                raise GateInputError(
+                    f"exemption for {world_name!r}/{task_name!r} must include a non-empty 'verdict'"
+                )
             world_map[str(task_name)] = {"reason": reason, "verdict": verdict}
         out[str(world_name)] = world_map
     return out
@@ -117,8 +123,10 @@ class GateReport:
         return not self.tasks or all(task.verdict == "unavailable" for task in self.tasks)
 
     def unverified(self) -> bool:
-        """True when any task is `unavailable` or unexempted non-`ok` (or no tasks ran)."""
+        """True when zero tasks are `ok`, any task is `unavailable`, or any non-`ok` task is unexempted."""
         if not self.tasks:
+            return True
+        if not any(task.verdict == "ok" for task in self.tasks):
             return True
         return any(
             task.verdict == "unavailable" or (task.verdict != "ok" and not task.exempted)
@@ -419,11 +427,9 @@ def _evaluate_task(
     )
     exempted = False
     exemption_reason = ""
-    if exemption and verdict in EXEMPTABLE_VERDICTS:
-        expected_verdict = exemption.get("verdict") or ""
-        if not expected_verdict or expected_verdict == verdict:
-            exempted = True
-            exemption_reason = exemption["reason"]
+    if exemption and verdict in EXEMPTABLE_VERDICTS and exemption["verdict"] == verdict:
+        exempted = True
+        exemption_reason = exemption["reason"]
     return (
         TaskGate(
             task=task,
@@ -618,9 +624,10 @@ def _format_summary(reports: list[GateReport], unavailable_worlds: list[tuple[st
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for release gates.
 
-    Every task must be ``ok`` or explicitly exempted with a ``reason`` in ``--exemptions``
-    (default: ``gate_exemptions.json``). ``unavailable`` tasks are retried twice with backoff.
-    Exit codes: 0 = every task ``ok`` or exempted, 1 = hackable/fatal verdict,
+    At least one task must be ``ok``, and every task must be ``ok`` or explicitly exempted with
+    non-empty ``verdict`` and ``reason`` in ``--exemptions`` (default: ``gate_exemptions.json``).
+    ``unavailable`` tasks are retried twice with backoff.
+    Exit codes: 0 = >=1 ``ok`` and every task ``ok`` or exempted, 1 = hackable/fatal verdict,
     2 = CLI/input/exemption error or no world loaded, 3 = unverified (re-run or exempt).
     """
     parser = argparse.ArgumentParser(

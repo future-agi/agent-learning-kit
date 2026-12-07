@@ -143,6 +143,7 @@ def _set_scenario_goals(suite: Path, goals: list[str]) -> None:
 
 def test_sha_mismatch_refused(sealed_retail_single, tmp_path, monkeypatch):
     archive = ready.pack(sealed_retail_single)
+    tmp_path.mkdir(parents=True, exist_ok=True)
     pinned = tmp_path / "pinned.json"
     pinned.write_text(
         json.dumps(
@@ -424,6 +425,7 @@ def test_flaky_without_roster_not_fatal(sealed_retail_single, tmp_path, monkeypa
     )
     archive = ready.pack(tmp_path / "w")
     sha = hashlib.sha256(archive).hexdigest()
+    tmp_path.mkdir(parents=True, exist_ok=True)
     pinned = tmp_path / "pinned.json"
     pinned.write_text(
         json.dumps(
@@ -522,6 +524,7 @@ def test_one_world_error_keeps_other_reports(sealed_retail_single, tmp_path, mon
     env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
     archive = ready.pack(tmp_path / "w")
     sha = hashlib.sha256(archive).hexdigest()
+    tmp_path.mkdir(parents=True, exist_ok=True)
     pinned = tmp_path / "pinned.json"
     pinned.write_text(
         json.dumps(
@@ -571,6 +574,7 @@ def test_sha_mismatch_alongside_passing_world_exits_3(sealed_retail_single, tmp_
     _copy_world(sealed_retail_single, tmp_path / "w")
     archive = ready.pack(tmp_path / "w")
     sha = hashlib.sha256(archive).hexdigest()
+    tmp_path.mkdir(parents=True, exist_ok=True)
     pinned = tmp_path / "pinned.json"
     pinned.write_text(
         json.dumps(
@@ -764,6 +768,7 @@ def test_customer_timeout_marks_run_unavailable_not_world_abort(sealed_retail_si
 def test_runs_less_than_one_exits_2(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
     monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    tmp_path.mkdir(parents=True, exist_ok=True)
     pinned = tmp_path / "pinned.json"
     pinned.write_text(json.dumps({"environments": [{"name": ENV}]}), encoding="utf-8")
     code = gates.main(
@@ -775,6 +780,7 @@ def test_runs_less_than_one_exits_2(tmp_path, monkeypatch):
 def test_malformed_roster_exits_2(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
     monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    tmp_path.mkdir(parents=True, exist_ok=True)
     pinned = tmp_path / "pinned.json"
     pinned.write_text(json.dumps({"environments": [{"name": ENV}]}), encoding="utf-8")
     roster_dir = tmp_path / "rosters"
@@ -800,6 +806,7 @@ def test_all_unavailable_world_exits_nonzero(sealed_retail_single, tmp_path, mon
     _copy_world(sealed_retail_single, tmp_path / "w")
     archive = ready.pack(tmp_path / "w")
     sha = hashlib.sha256(archive).hexdigest()
+    tmp_path.mkdir(parents=True, exist_ok=True)
     pinned = tmp_path / "pinned.json"
     pinned.write_text(
         json.dumps(
@@ -876,6 +883,7 @@ def test_sha_mismatch_summary_distinguishes_integrity_error(sealed_retail_single
     _copy_world(sealed_retail_single, tmp_path / "w")
     archive = ready.pack(tmp_path / "w")
     sha = hashlib.sha256(archive).hexdigest()
+    tmp_path.mkdir(parents=True, exist_ok=True)
     pinned = tmp_path / "pinned.json"
     pinned.write_text(
         json.dumps(
@@ -922,6 +930,7 @@ def _run_main_with_report(
     *,
     exemptions_path: Path | None = None,
 ) -> int:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     pinned = tmp_path / "pinned.json"
     pinned.write_text(
         json.dumps(
@@ -1005,19 +1014,6 @@ def test_main_exits_1_when_hackable_found(tmp_path, monkeypatch):
 def test_not_settleable_exempted_with_reason_exits_0(sealed_retail_single, tmp_path, monkeypatch):
     env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
     _set_goal(suite_root, "order_cancelled_as_requested", check="")
-    archive = ready.pack(tmp_path / "w")
-    sha = hashlib.sha256(archive).hexdigest()
-    pinned = tmp_path / "pinned.json"
-    pinned.write_text(
-        json.dumps(
-            {
-                "schema_version": "futureagi.ready-environments.v1",
-                "download_url": "file://local/",
-                "environments": [{"name": ENV, "archive": ready.archive_name(ENV), "size": len(archive), "sha256": sha}],
-            }
-        ),
-        encoding="utf-8",
-    )
     exemptions_path = tmp_path / "exemptions.json"
     exemptions_path.write_text(
         json.dumps(
@@ -1035,23 +1031,82 @@ def test_not_settleable_exempted_with_reason_exits_0(sealed_retail_single, tmp_p
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(gates, "_download_archive", lambda url: archive)
-    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
-    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
-    monkeypatch.setattr(gates.StageCustomer, "for_scenario", staticmethod(_customer_factory))
-    monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
-    monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
+    loaded_exemptions = gates.load_exemptions(exemptions_path)
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=1,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+        exemptions=loaded_exemptions[ENV],
+    )
+    assert report.tasks[0].verdict == "not_settleable"
+    assert report.tasks[0].exempted is True
+    assert report.tasks[0].exemption_reason == "Conversation-only goal has no deterministic check."
 
-    # Reverse check: without exemptions, not_settleable exits 3.
-    assert gates.main(["--pinned", str(pinned), "--jobs", "1", "--runs", "1", "--out", str(tmp_path / "out-unexempt"), "--yes"]) == 3
-    # With explicit reason exemption, exits 0.
-    assert gates.main(["--pinned", str(pinned), "--exemptions", str(exemptions_path), "--jobs", "1", "--runs", "1", "--out", str(tmp_path / "out-exempt"), "--yes"]) == 0
+    ok_task = gates.TaskGate(task="ok-task", split="train", untouched=0.0, nop=0.0, reference=(True,), judged_on_reference=(0, 0), verdict="ok")
+    unexempt_ns = gates.TaskGate(task=BASE_TASK, split="train", untouched=0.0, nop=0.0, reference=(), judged_on_reference=(0, 0), verdict="not_settleable")
+    exempt_ns = gates.TaskGate(
+        task=BASE_TASK,
+        split="train",
+        untouched=0.0,
+        nop=0.0,
+        reference=(),
+        judged_on_reference=(0, 0),
+        verdict="not_settleable",
+        exempted=True,
+        exemption_reason="Conversation-only goal has no deterministic check.",
+    )
+    # Reverse check: without exemption, 1 ok + 1 not_settleable exits 3.
+    assert _run_main_with_report(tmp_path / "unexempt", monkeypatch, (ok_task, unexempt_ns)) == 3
+    # With >= 1 ok task and explicit reason+verdict exemption, exits 0.
+    assert _run_main_with_report(tmp_path / "exempt", monkeypatch, (ok_task, exempt_ns), exemptions_path=exemptions_path) == 0
+
+
+def test_all_exempted_exits_3(tmp_path, monkeypatch):
+    tasks = (
+        gates.TaskGate(
+            task="t1",
+            split="train",
+            untouched=0.0,
+            nop=0.0,
+            reference=(),
+            judged_on_reference=(0, 0),
+            verdict="not_settleable",
+            exempted=True,
+            exemption_reason="Conversation-only.",
+        ),
+        gates.TaskGate(
+            task="t2",
+            split="train",
+            untouched=0.0,
+            nop=0.0,
+            reference=(),
+            judged_on_reference=(0, 0),
+            verdict="no_reference",
+            exempted=True,
+            exemption_reason="No reference solution.",
+        ),
+    )
+    assert _run_main_with_report(tmp_path, monkeypatch, tasks) == 3
 
 
 def test_exemption_without_reason_exits_2(tmp_path, monkeypatch):
     bad_exemptions = tmp_path / "bad_exemptions.json"
     bad_exemptions.write_text(
-        json.dumps({"schema_version": "futureagi.gate-exemptions.v1", "worlds": {ENV: {BASE_TASK: {"reason": ""}}}}),
+        json.dumps({"schema_version": "futureagi.gate-exemptions.v1", "worlds": {ENV: {BASE_TASK: {"verdict": "not_settleable", "reason": ""}}}}),
+        encoding="utf-8",
+    )
+    assert _run_main_with_report(tmp_path, monkeypatch, (), exemptions_path=bad_exemptions) == 2
+
+
+def test_exemption_without_verdict_exits_2(tmp_path, monkeypatch):
+    bad_exemptions = tmp_path / "bad_exemptions_verdict.json"
+    bad_exemptions.write_text(
+        json.dumps({"schema_version": "futureagi.gate-exemptions.v1", "worlds": {ENV: {BASE_TASK: {"reason": "Explicit reason"}}}}),
         encoding="utf-8",
     )
     assert _run_main_with_report(tmp_path, monkeypatch, (), exemptions_path=bad_exemptions) == 2
@@ -1063,6 +1118,7 @@ def test_unavailable_recovers_on_retry_exits_0(sealed_retail_single, tmp_path, m
     env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
     archive = ready.pack(tmp_path / "w")
     sha = hashlib.sha256(archive).hexdigest()
+    tmp_path.mkdir(parents=True, exist_ok=True)
     pinned = tmp_path / "pinned.json"
     pinned.write_text(
         json.dumps(
@@ -1106,6 +1162,7 @@ def test_unavailable_exhausts_retries_exits_3(sealed_retail_single, tmp_path, mo
     _copy_world(sealed_retail_single, tmp_path / "w")
     archive = ready.pack(tmp_path / "w")
     sha = hashlib.sha256(archive).hexdigest()
+    tmp_path.mkdir(parents=True, exist_ok=True)
     pinned = tmp_path / "pinned.json"
     pinned.write_text(
         json.dumps(
