@@ -333,8 +333,27 @@ async def _drain_async_gen(gen: Any) -> Any:
     return last
 
 
-def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
+async def _invoke_in_loop(payload: dict[str, Any]) -> Any:
     result = _call_with_introspection(CALLBACK, payload)
+    if inspect.isasyncgen(result):
+        return await _drain_async_gen(result)
+    if inspect.isawaitable(result):
+        return await result
+    if inspect.isgenerator(result):
+        last: Any = None
+        for item in result:
+            last = item
+        return last
+    return result
+
+
+def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        result = _call_with_introspection(CALLBACK, payload)
+    except RuntimeError as exc:
+        if "no running event loop" in str(exc).lower():
+            return _json_body(asyncio.run(_invoke_in_loop(payload)))
+        raise
     if inspect.isasyncgen(result):
         result = asyncio.run(_drain_async_gen(result))
     elif inspect.isawaitable(result):
