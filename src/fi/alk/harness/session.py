@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
@@ -240,6 +241,8 @@ class Stage:
         self._backend = backend
         # None follows the process-wide setting, read when each message is sent.
         self._idle_retries = idle_retries
+        # Local validation can advance without a provider message. Monotonic, actual work only.
+        self.tool_progress_at: Callable[[], float] | None = None
         # Whether this stage's turns are echoed to the run's conversation channel.
         self._overheard = overheard
         self._session: HarnessSession | None = None
@@ -347,11 +350,21 @@ class Stage:
             # each wait: a generator may be stepped by another task than the one that began it.
             task = asyncio.current_task()
             expired = False
+            waiting_since = time.monotonic()
 
-            def expire(task: asyncio.Task[Any] | None = task) -> None:
+            def expire(
+                task: asyncio.Task[Any] | None = task, waiting_since: float = waiting_since
+            ) -> None:
                 nonlocal watcher, expired
                 if _ASKING:
                     watcher = loop.call_later(idle_bound, expire)
+                    return
+                progress = (
+                    self.tool_progress_at() if getattr(self, "tool_progress_at", None) else 0.0
+                )
+                remaining = idle_bound - (time.monotonic() - max(waiting_since, progress))
+                if remaining > 0:
+                    watcher = loop.call_later(remaining, expire)
                     return
                 expired = True
                 if task is not None:

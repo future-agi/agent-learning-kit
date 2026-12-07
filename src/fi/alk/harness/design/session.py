@@ -105,7 +105,7 @@ def open_for_designing(
         )
         if evidence:
             stage.configure(replace(stage.spec, builtins=(ASK_TOOL,), workers={}))
-        return stage, tools
+        return _validation_stage(stage, tools), tools
     world_server, world = world_tools(
         contract, workspace, implementation=WORLD_IMPLEMENTATION
     )
@@ -135,7 +135,14 @@ def open_for_designing(
         model=chosen_model(),
         ask=ask,
     )
-    return Stage(spec, name=BUILDER), tools
+    return _validation_stage(Stage(spec, name=BUILDER), tools), tools
+
+
+def _validation_stage(stage: Stage, tools: DesignTools) -> Stage:
+    stage.tool_progress_at = lambda: tools.last_seal_progress
+    # A timed-out seal may still be unwinding its current scenario. Do not replay the turn.
+    stage._idle_retries = 0
+    return stage
 
 
 def unfinished(stage: str) -> str:

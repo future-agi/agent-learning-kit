@@ -63,6 +63,7 @@ from .session import (
     TOOL,
     Event,
     Stage,
+    StageIdleTimeout,
     asking_a_person,
 )
 from .tools import schema
@@ -850,6 +851,9 @@ class BuilderConversation:
                 self.on_health("\n".join(health))
         try:
             said = await stage.say(message, on_event=on_event)
+        except StageIdleTimeout:
+            # A running turn timing out is not a missing stored provider session.
+            raise
         except Exception:
             if self._said:
                 raise
