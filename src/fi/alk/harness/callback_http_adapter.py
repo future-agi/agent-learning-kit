@@ -308,11 +308,16 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
         if p.kind
         in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
-    if not positional and has_var_kw:
+    required_positional = [
+        p for p in positional if p.default is inspect.Parameter.empty
+    ]
+    if not required_positional and has_var_kw:
         return callback(
             prompt=utterance,
             message=utterance,
+            query=utterance,
             task=utterance,
+            input=utterance,
             messages=messages,
             thread_id=thread_id,
         )

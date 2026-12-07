@@ -100,7 +100,7 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
     timeout = _subprocess_timeout_seconds()
     completed = subprocess.run(  # noqa: S603 - argv is sealed in the bundle manifest
         COMMAND,
-        input=encoded,
+        input=encoded + "\n",
         text=True,
         capture_output=True,
         env=environment,
