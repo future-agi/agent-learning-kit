@@ -125,10 +125,10 @@ def _evaluate_rung(
     success_state = goal.success_state
     failure_states = set(goal.failure_states or [])
     passed_names = {r["name"] for r in check_records if r["passed"]}
-    if success_state and success_state in passed_names:
-        stop = "goal_success"
-    elif failure_states & passed_names:
+    if failure_states & passed_names:
         stop = "goal_failure"
+    elif success_state and success_state in passed_names:
+        stop = "goal_success"
     return {"states_reached": states_reached, "stop": stop, "checks": check_records}
 
 

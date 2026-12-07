@@ -427,6 +427,11 @@ async def validate_native(
     if not readiness_only and (not scenarios or len(scenarios) != job.scenario_count):
         raise RuntimeValidationError("environment", "native scenario count mismatch")
     owner = provider(values, authoring / "generic-harness" / "compose-logs")
+
+    async def require_healthy(runtime):
+        if not await owner.healthy(runtime, work_directory=work):
+            raise RuntimeValidationError("environment", "Compose world failed its health check")
+
     try:
         runtimes = await owner.provision(
             manifest,
@@ -435,6 +440,8 @@ async def validate_native(
             work_directory=work,
             instances=job.runtime.parallelism,
         )
+        for runtime in runtimes:
+            await require_healthy(runtime)
         factory = ObservationWorldFactory(bundle)
         if readiness_only:
             from .authoring_runtime_validation import _probe_runtime_readiness
@@ -455,6 +462,7 @@ async def validate_native(
         for scenario in scenarios:
             runtime = runtimes[0]
             await owner.reset(runtime, work_directory=work)
+            await require_healthy(runtime)
             world = await factory.create(runtime, rng=random.Random(job.seed or 0))
             for name, fn in (("setup", scenario.setup), ("ready", scenario.ready)):
                 result = await _run_phase(

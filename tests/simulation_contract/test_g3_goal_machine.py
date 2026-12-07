@@ -139,6 +139,17 @@ def test_g3_predicate_ops(op, value, state, expected):
     assert passed is expected
 
 
+def test_g3_failure_takes_precedence_on_the_same_turn():
+    goal = ScenarioGoal(states=["ok", "bad"], success_state="ok", failure_states=["bad"])
+    verification = VerificationSpec(checks=[
+        {"name": "ok", "path": "x", "op": "eq", "value": 1},
+        {"name": "bad", "path": "y", "op": "gte", "value": 500},
+    ])
+    verdict = goal_machine.evaluate_turn(goal, verification, environment_state={"x": 1, "y": 600})
+    assert set(verdict["states_reached"]) == {"ok", "bad"}
+    assert verdict["stop"] == "goal_failure"
+
+
 def test_g3_world_check_binding():
     """A world_invariant check binds by name against the world-contract status."""
     goal = ScenarioGoal(states=["inv_ok"], success_state="inv_ok")
