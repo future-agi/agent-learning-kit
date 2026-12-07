@@ -2884,11 +2884,49 @@ def _surface_scenario_problems(
 
     st = scenario.surface_task
     problems: list[str] = []
+    def _bare_host(raw: str) -> str:
+        text = raw.strip().lower()
+        if not text:
+            return ""
+        if "://" in text:
+            text = urlparse(text).hostname or ""
+        else:
+            text = text.split("/", 1)[0]
+            if ":" in text and not text.startswith("["):
+                text = text.rsplit(":", 1)[0]
+        return text.strip(".")
+
+    extra_site_hosts: set[str] = set()
+    site_manifest_path = world_root / "site.json"
+    if site_manifest_path.is_file():
+        try:
+            site_doc = json.loads(site_manifest_path.read_text(encoding="utf-8"))
+            if isinstance(site_doc, dict) and isinstance(site_doc.get("host"), str):
+                extra_site_hosts.add(_bare_host(site_doc["host"]))
+        except (OSError, ValueError):
+            pass
+    job_manifest_path = world_root / "job.json"
+    if job_manifest_path.is_file():
+        try:
+            job_doc = json.loads(job_manifest_path.read_text(encoding="utf-8"))
+            meta = job_doc.get("metadata") if isinstance(job_doc, dict) else None
+            aliases = meta.get("site_host_aliases") if isinstance(meta, dict) else None
+            if isinstance(aliases, dict):
+                for src_h, dst_h in aliases.items():
+                    if isinstance(src_h, str):
+                        extra_site_hosts.add(_bare_host(src_h))
+                    if isinstance(dst_h, str):
+                        extra_site_hosts.add(_bare_host(dst_h))
+        except (OSError, ValueError):
+            pass
+
     declared_site_hosts = frozenset(
-        h.strip().lower() for h in site_hosts if h and h.strip()
+        h
+        for h in (*(_bare_host(x) for x in site_hosts if x), *extra_site_hosts)
+        if h
     )
     declared_live_hosts = frozenset(
-        h.strip().lower() for h in live_hosts if h and h.strip()
+        h for h in (_bare_host(x) for x in live_hosts if x) if h
     )
     start_host = (urlparse(st.start_url).hostname or "").lower() if st.start_url else ""
 
