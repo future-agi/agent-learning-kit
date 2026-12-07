@@ -61,10 +61,40 @@ def _load_callback() -> Any:
         if params and params[0].name == "self":
             instance = parent()
             obj = getattr(instance, parts[-1])
-    elif inspect.isclass(obj) and any(
-        "__call__" in cls.__dict__ for cls in obj.__mro__ if cls not in (type, object)
-    ):
-        obj = obj()
+    elif inspect.isclass(obj):
+        if any(
+            "__call__" in cls.__dict__ for cls in obj.__mro__ if cls not in (type, object)
+        ):
+            obj = obj()
+        else:
+            instance = obj()
+            bound = None
+            for method_name in (
+                "run",
+                "arun",
+                "ainvoke",
+                "invoke",
+                "chat",
+                "respond",
+                "execute",
+                "process",
+                "handle",
+            ):
+                candidate = getattr(instance, method_name, None)
+                if callable(candidate):
+                    bound = candidate
+                    break
+            if bound is None:
+                methods = sorted(
+                    m
+                    for m in dir(instance)
+                    if not m.startswith("_") and callable(getattr(instance, m, None))
+                )[:12]
+                raise RuntimeError(
+                    f"callback entrypoint {target!r} is a class with no runnable method; "
+                    f"specify module:Class.method (public methods: {', '.join(methods) or 'none'})"
+                )
+            obj = bound
     if not callable(obj):
         raise RuntimeError(f"callback entrypoint is not callable: {target!r}")
     return obj
@@ -145,7 +175,13 @@ def _json_body(value: Any) -> dict[str, Any]:
                 body = {"content": _extract_content_blocks(candidate)}
                 break
         else:
-            body = {"content": str(value)}
+            rendered = str(value)
+            if rendered.startswith("<") and " object at 0x" in rendered and rendered.endswith(">"):
+                raise RuntimeError(
+                    f"callback returned an unexecuted Python object instance ({rendered}); "
+                    "specify a runnable function or module:Class.method entrypoint"
+                )
+            body = {"content": rendered}
     if not isinstance(body, dict):
         raise TypeError("callback response must serialize to a JSON object")
     body.setdefault("content", "")
