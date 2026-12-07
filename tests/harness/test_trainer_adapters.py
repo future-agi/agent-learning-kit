@@ -620,6 +620,7 @@ def test_trl_reset_order_past_the_cap_refuses_instead_of_hanging() -> None:
     assert "per_device_train_batch_size x steps_per_generation" in str(
         error
     ) and "max_concurrent_sessions=2" in str(error)
+    assert "use up to 8 by default, so keep training at most 12" in str(error)
     assert service.paths().count("create_session") - probed == 2, (
         "the refused rollout opened no session"
     )
@@ -682,7 +683,14 @@ def test_tinker_and_verl_drop_a_refused_terminal_tool(tinker, verl) -> None:
 
 @pytest.mark.parametrize(
     ("num_workers", "override", "expected"),
-    [(8, None, 2), (1, None, 20), (40, None, 1), (None, None, 16), (8, 3, 3)],
+    [
+        (8, None, 1),
+        (4, None, 3),
+        (1, None, 12),
+        (40, None, 1),
+        (None, None, 12),
+        (8, 3, 3),
+    ],
 )
 def test_verl_splits_the_org_cap_across_agent_loop_workers(
     verl, num_workers, override, expected

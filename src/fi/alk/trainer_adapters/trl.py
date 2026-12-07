@@ -16,8 +16,9 @@ as no other reward function scores that row. Do not add a reward function that r
 
 TRL opens every rollout of a generation batch before it scores any, so each one holds a live session at once. Keep the
 generation batch per process (``per_device_train_batch_size x steps_per_generation``) at most
-``max_concurrent_sessions``, and the total across all processes below 20: the organisation's 20 live sessions are
-shared with any running test evaluations (which take up to 8 by default), so leave room for them. Past the cap,
+``max_concurrent_sessions``, and the total across all processes at most 12: the organisation's 20 live sessions are
+shared with test evaluations, which use up to 8 by default, so training gets 12 while evaluations use their default 8.
+Past the cap,
 ``reset`` raises a ``TrainerError`` saying so rather than waiting for a slot that only this same thread could free.
 """
 
@@ -33,7 +34,9 @@ from typing import Any, Mapping
 from .. import trainer as sdk
 from ._core import (
     DEFAULT_MAX_CONCURRENT_SESSIONS,
+    EVALUATION_SESSION_DEFAULT,
     ORG_SESSION_LIMIT,
+    TRAINING_SESSION_SHARE,
     Dropped,
     RewardFn,
     SessionGate,
@@ -59,8 +62,9 @@ def _too_many(limit: int) -> str:
         f"this batch opens more episodes in one process than max_concurrent_sessions={limit}; TRL opens every "
         "rollout of a generation batch before it scores any, so lower per_device_train_batch_size x "
         "steps_per_generation (the generation batch per process) to at most the cap. The organisation's "
-        f"{ORG_SESSION_LIMIT} live sessions are counted across all processes and shared with any running test "
-        "evaluations, so keep the total below that and leave room for them"
+        f"{ORG_SESSION_LIMIT} live sessions are counted across all processes and shared with test evaluations, which "
+        f"use up to {EVALUATION_SESSION_DEFAULT} by default, so keep training at most {TRAINING_SESSION_SHARE} across "
+        "all processes"
     )
 
 

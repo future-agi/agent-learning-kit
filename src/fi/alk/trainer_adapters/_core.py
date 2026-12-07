@@ -22,6 +22,9 @@ from ..trainer import (
 DEFAULT_MAX_CONCURRENT_SESSIONS = 16
 # Live sessions an organisation holds across all its processes (HTTP 429 rl_session_limit past it).
 ORG_SESSION_LIMIT = 20
+# Test evaluations share those 20 and use up to 8 of them by default, so training plans for the other 12.
+EVALUATION_SESSION_DEFAULT = 8
+TRAINING_SESSION_SHARE = ORG_SESSION_LIMIT - EVALUATION_SESSION_DEFAULT
 # The code a cancelled session answers with: the run was stopped on our side, so carrying on is pointless.
 CANCELLED_CODE = "session_cancelled"
 # A process asked for more sessions at once than its cap, from a caller that cannot wait (see ``SessionGate.claim``).
@@ -119,8 +122,9 @@ def group_advantages(
 class SessionGate:
     """Caps the sessions one process holds. One gate per process, shared by every adapter instance in it.
 
-    The organisation's cap is per organisation, not per process: with N processes use ``20 // N``. Those 20 are also
-    shared with any running test evaluations (up to 8 by default), so leave room for them.
+    The organisation's 20 live sessions are counted across all its processes and shared with test evaluations, which
+    use up to 8 by default. That leaves 12 for training while evaluations use their default 8: with N training
+    processes use ``12 // N``.
     """
 
     _shared: "SessionGate | None" = None
@@ -253,8 +257,10 @@ __all__ = [
     "CANCELLED_CODE",
     "DEFAULT_MAX_CONCURRENT_SESSIONS",
     "Dropped",
+    "EVALUATION_SESSION_DEFAULT",
     "ORG_SESSION_LIMIT",
     "RunStopped",
+    "TRAINING_SESSION_SHARE",
     "SessionGate",
     "act",
     "classify",

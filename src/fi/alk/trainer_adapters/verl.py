@@ -12,10 +12,10 @@ veRL 0.9 runs multi-turn rollouts as agent loops (``verl.experimental.agent_loop
 The loop trains on the exact tokens sampled: tool and simulated-person turns are masked out (``TokenTrace``).
 
 Sessions: veRL runs ``actor_rollout_ref.rollout.agent.num_workers`` agent-loop workers (8 by default), each its own
-process. Each worker holds at most ``20 // num_workers`` live sessions by default (2 with 8 workers), so together they
-stay within the organisation's 20. Those 20 are shared with any running test evaluations (which take up to 8 by
-default), so while evaluations run, set a lower cap to leave room for them: give ``max_concurrent_sessions`` in the
-loop's entry in the agent loop config file (``agent_loop_config_path``), or set it on a subclass.
+process. The organisation's 20 live sessions are shared with test evaluations, which use up to 8 by default, so
+training gets 12 while evaluations use their default 8. Each worker holds at most ``12 // num_workers`` live sessions
+by default, at least 1 (1 with 8 workers). To change it, give ``max_concurrent_sessions`` in the loop's entry in the
+agent loop config file (``agent_loop_config_path``), or set it on a subclass.
 """
 
 from __future__ import annotations
@@ -40,8 +40,7 @@ except ImportError as exc:  # pragma: no cover - exercised only without the extr
 
 from .. import trainer_async as sdk
 from ._core import (
-    DEFAULT_MAX_CONCURRENT_SESSIONS,
-    ORG_SESSION_LIMIT,
+    TRAINING_SESSION_SHARE,
     SessionGate,
     act,
     classify,
@@ -54,13 +53,11 @@ AGENT_NAME = "futureagi"
 
 
 def sessions_per_worker(num_workers: int | None) -> int:
-    """Each agent-loop worker is its own process with its own gate, so the organisation's cap is split between them.
-
-    The organisation's 20 are also shared with any running test evaluations; lower the cap to leave room for them.
-    """
+    """Each agent-loop worker is its own process with its own gate, so training's share of the organisation's cap is
+    split between them: 12 (the 20 less the 8 test evaluations use by default), at least 1 per worker."""
     if not num_workers:
-        return DEFAULT_MAX_CONCURRENT_SESSIONS
-    return max(1, ORG_SESSION_LIMIT // int(num_workers))
+        return TRAINING_SESSION_SHARE
+    return max(1, TRAINING_SESSION_SHARE // int(num_workers))
 
 
 @register(AGENT_NAME)

@@ -9,8 +9,8 @@ which leaves every other advantage unchanged, and its tokens are masked (``PARSE
 trains on nothing.
 
 ``max_concurrent_sessions`` (default 16) caps the live sessions this process holds. The organisation's 20 live sessions
-are counted across all processes and shared with any running test evaluations (up to 8 by default), so leave room for
-them. The builder's ``cleanup`` closes every episode of the group, including one the cookbook ended itself.
+are counted across all processes and shared with test evaluations, which use up to 8 by default, so training gets 12
+while evaluations use their default 8. The builder's ``cleanup`` closes every episode of the group, including one the cookbook ended itself.
 """
 
 from __future__ import annotations
