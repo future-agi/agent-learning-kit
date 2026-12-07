@@ -2590,8 +2590,9 @@ def accept_scenario(
         )
     if proof is not None and proof.conflicts:
         unproved += f"\nPOSSIBLE RULE CONFLICT: {proof.why()}"
-    if proof is not None and proof.advisories:
-        unproved += f"\nPOSSIBLE RULE CONFLICT: {proof.advice()}"
+    if proof is not None and (advice := proof.advice()):
+        label = "POSSIBLE RULE CONFLICT" if proof.advisories else "NOTE"
+        unproved += f"\n{label}: {advice}"
     if proof is not None and proof.outcome == "no_change" and proof.proved:
         unproved += "\nA refusal case: nothing should change, and each negative control's forbidden change fails its checks."
     if proof is None:

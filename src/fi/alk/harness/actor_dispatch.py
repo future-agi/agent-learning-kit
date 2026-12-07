@@ -170,6 +170,7 @@ class ActorDispatcher:
         from fi.simulate.simulation.call_actors import LIMIT_DEFAULTS
 
         given = limits or {}
+        self.limits = given
         # Live turns this trial may take, per actor and in all; a scenario's or the environment's limits set them. An
         # explicit null is no limit; a value never set is the default.
         self.turns_per_actor: int | None = (
@@ -731,7 +732,7 @@ class ActorDispatcher:
             if session.per_trial and self.write_session is not None:
                 # A fresh conversation for this trial, written by its actors now; the record keeps it.
                 session = await generate(
-                    session, self.actors, self.session_briefs, self.write_session
+                    session, self.actors, self.session_briefs, self.write_session, self.limits
                 )
             answered: dict[int, Any] = {}
             for position, message in enumerate(session.thread, start=1):
@@ -1007,7 +1008,7 @@ def build_dispatcher(
     world_actions = action_descriptions(contract)
     names_actor = actions_naming_actor(contract)
     # One resolution of the environment's and the scenario's limits, its model for every decider.
-    limits = _live_limits(listing.limits, doc.get("limits"))
+    limits = listing.limits.for_scenario(doc.get("limits"))
     model = limits.get("model")
     return ActorDispatcher(
         listed,
@@ -1031,16 +1032,6 @@ def build_dispatcher(
         action_fields=action_fields(contract),
         columns=columns,
     )
-
-
-def _live_limits(environment: Any, scenario: Any) -> dict[str, Any]:
-    """The environment's actor limits with the scenario's own on top; unset values take the defaults in the dispatcher,
-    and an explicit null is no limit."""
-    from .actors import Limits
-
-    own = Limits.model_validate(scenario) if isinstance(scenario, dict) else None
-    # As set, explicit nulls (no limit) kept: a value left out takes the default in the dispatcher.
-    return environment.merged(own).model_dump(exclude_unset=True)
 
 
 def described_with_units(tool: dict[str, Any]) -> str:

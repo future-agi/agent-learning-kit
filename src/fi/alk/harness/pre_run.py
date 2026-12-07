@@ -9,9 +9,7 @@ import json
 from collections.abc import Callable
 from typing import Any
 
-from fi.simulate.simulation.call_actors import LIMIT_DEFAULTS
-
-from .actors import Actor, Limits, PreRunSession, Reference, ThreadMessage, session_fingerprint
+from .actors import Actor, PreRunSession, Reference, ThreadMessage, session_fingerprint
 
 # What an actor is asked each turn of a pre-run session.
 SESSION_ASK = (
@@ -154,11 +152,12 @@ async def generate(
     listed: dict[str, Actor],
     briefs: dict[str, str],
     write: Write,
+    limits: dict[str, Any] | None = None,
 ) -> PreRunSession:
     """The session with its thread written by its actors, and the fingerprint it was written from. A mocked actor
     writes nothing of its own: only the messages the writer gave it stay. Never raises: an actor whose turn fails
     passes."""
-    cap = session.max_messages or LIMIT_DEFAULTS["max_messages"]
+    cap = session.message_cap(limits)
     where = session.where or {}
     action = str(where.get("action") or "")
     place = dict(where.get("arguments") or {})
@@ -173,10 +172,10 @@ async def generate(
         for one in session.actors
         if one in listed and listed[one].play in ("live", "both")
     ]
-    while writers and len(thread) < cap:
+    while writers and (cap is None or len(thread) < cap):
         wrote = False
         for actor in writers:
-            if len(thread) >= cap:
+            if cap is not None and len(thread) >= cap:
                 break
             try:
                 raw = write(
@@ -219,17 +218,15 @@ async def generate(
         if not wrote:
             break
     return session.model_copy(
-        update={"thread": thread, "fingerprint": session_fingerprint(session, listed)}
+        update={"thread": thread, "fingerprint": session_fingerprint(session, listed, limits)}
     )
 
 
-def stale(session: PreRunSession, listed: dict[str, Actor]) -> bool:
+def stale(session: PreRunSession, listed: dict[str, Actor], limits: dict[str, Any] | None = None) -> bool:
     """Whether a session must be written again before sealing: never written, or written from something else."""
     if session.per_trial:
         return False
-    return not session.thread or session.fingerprint != session_fingerprint(
-        session, listed
-    )
+    return not session.thread or session.fingerprint != session_fingerprint(session, listed, limits)
 
 
 async def written(
@@ -250,7 +247,8 @@ async def written(
         return document
     listing = load_actors(Path(root))
     listed = listing.by_id()
-    if not any(stale(one, listed) for one in sessions):
+    limits = listing.limits.for_scenario(document.get("limits"))
+    if not any(stale(one, listed, limits) for one in sessions):
         return document
     briefs = {
         actor_id: brief_text(
@@ -262,16 +260,12 @@ async def written(
         for actor_id in session.actors
         if actor_id in listed
     }
-    # The scenario's own model over the environment's, as the trial's actors are played on.
-    own = document.get("limits")
-    write = write or _model_writer(
-        listing.limits.merged(Limits.model_validate(own) if isinstance(own, dict) else None).model
-    )
+    write = write or _model_writer(limits.get("model"))
     out = []
     for session in sessions:
         out.append(
-            await generate(session, listed, briefs, write)
-            if stale(session, listed)
+            await generate(session, listed, briefs, write, limits)
+            if stale(session, listed, limits)
             else session
         )
     return {**document, "pre_run": [one.model_dump(mode="json") for one in out]}
@@ -294,7 +288,8 @@ async def refresh_stale(authoring: Any, write: Write | None = None) -> list[str]
     from .actors import load_actors
 
     root = Path(authoring)
-    listed = load_actors(root).by_id()
+    listing = load_actors(root)
+    listed = listing.by_id()
     rewritten = []
     for path in sorted(root.glob("scenarios/*/scenario.json")):
         try:
@@ -309,7 +304,8 @@ async def refresh_stale(authoring: Any, write: Write | None = None) -> list[str]
             ]
         except Exception:  # noqa: BLE001 - an unreadable session is the seal's to refuse
             continue
-        if not any(stale(one, listed) for one in sessions):
+        limits = listing.limits.for_scenario(document.get("limits"))
+        if not any(stale(one, listed, limits) for one in sessions):
             continue
         updated = await written(document, root, write)
         path.write_text(

@@ -1062,7 +1062,7 @@ def test_a_per_trial_session_is_written_inside_each_trial_and_each_trial_keeps_i
     threads = []
     for trial, said in (("t1", "Twenty?"), ("t2", "Too much.")):
         sent: list = []
-        turns = iter([json.dumps({"text": said}), json.dumps({"text": None})])
+        turns = iter(json.dumps({"text": text}) for text in (said, "One more question.", None))
 
         async def write(brief, actor, turns=turns):
             return next(turns)
@@ -1077,6 +1077,7 @@ def test_a_per_trial_session_is_written_inside_each_trial_and_each_trial_keeps_i
             pre_run=[session],
             write_session=write,
             session_briefs={"priya": "You are Priya."},
+            limits={"max_messages": 1},
         )
         asyncio.run(dispatcher.replay())
         threads.append(
@@ -1505,6 +1506,65 @@ def test_a_conversation_actors_write_among_themselves_stops_at_twenty_messages_b
 
     written = asyncio.run(generate(session, actors, {}, write))
     assert len(written.thread) == 20
+
+
+@pytest.mark.parametrize(
+    "environment, override, session_cap, expected",
+    [
+        (2, {}, None, 2),
+        (2, {"max_messages": 4}, None, 4),
+        (2, {"max_messages": None}, None, 24),
+        (None, {}, None, 24),
+        (2, {"max_messages": 4}, 1, 1),
+    ],
+)
+def test_pre_run_uses_the_effective_message_cap(tmp_path, environment, override, session_cap, expected):
+    from fi.alk.harness.actors import save_actors
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.pre_run import stale, written
+    from fi.alk.harness.scenario import Scenario
+
+    actor = Actor(id="clerk", name="Clerk", play="live", permitted_actions=["chat.post"])
+    save_actors(tmp_path, ActorList(actors=[actor], limits=Limits(max_messages=environment)))
+    session = PreRunSession(actors=[actor.id], where={"action": "chat.post"}, max_messages=session_cap)
+    case = Scenario(name="conversation", pre_run=[session], limits=Limits(**override))
+    lines = iter(f"Message {n}" for n in range(24))
+    doc = asyncio.run(written(document_for(case), tmp_path, lambda *_: next(lines, "")))
+
+    saved = PreRunSession.model_validate(doc["pre_run"][0])
+    assert len(saved.thread) == expected
+    listed = {actor.id: actor}
+    assert not stale(saved, listed, {"max_messages": environment, **override})
+    assert stale(saved, listed, {"max_messages": 3}) == (session_cap is None)
+
+
+@pytest.mark.parametrize("environment, expected", [({"max_messages": 2}, 2), ({}, 20)])
+def test_legacy_scenario_limits_inherit_the_pre_run_message_cap(tmp_path, environment, expected):
+    from fi.alk.harness.actors import save_actors
+    from fi.alk.harness.pre_run import refresh_stale
+
+    actor = Actor(id="clerk", name="Clerk", play="live", permitted_actions=["chat.post"])
+    save_actors(tmp_path, ActorList(actors=[actor], limits=Limits(**environment)))
+    document = {
+        "limits": {
+            "max_active": None,
+            "caller_takes_back_after_turns": None,
+            "actor_seconds_per_call": None,
+            "max_messages": None,
+            "live_turns_per_actor": None,
+            "live_turns_per_trial": None,
+            "model": None,
+        },
+        "pre_run": [{"actors": [actor.id], "where": {"action": "chat.post"}}],
+    }
+    path = tmp_path / "scenarios" / "conversation" / "scenario.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    lines = iter(f"Message {n}" for n in range(24))
+
+    assert asyncio.run(refresh_stale(tmp_path, lambda *_: next(lines, ""))) == ["conversation"]
+    [session] = json.loads(path.read_text(encoding="utf-8"))["pre_run"]
+    assert len(session["thread"]) == expected
 
 
 def test_an_actor_repeating_its_own_line_is_a_loop_and_ends_the_conversation():

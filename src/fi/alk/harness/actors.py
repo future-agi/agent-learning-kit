@@ -91,6 +91,18 @@ def actor_models(config: dict[str, Any] | None = None) -> tuple[str, ...]:
     return simulator_llm_models(config=config)
 
 
+# The complete limits object written by the original scenario document format.
+_LEGACY_SCENARIO_LIMIT_FIELDS = {
+    "max_active",
+    "caller_takes_back_after_turns",
+    "actor_seconds_per_call",
+    "max_messages",
+    "live_turns_per_actor",
+    "live_turns_per_trial",
+    "model",
+}
+
+
 class Limits(BaseModel):
     """Every limit on actors, as a setting: on the environment's list, overridable per scenario. `None` is no limit.
     A value left unset takes the default for the channel the run uses (a phone line carries at most two voices)."""
@@ -112,6 +124,14 @@ class Limits(BaseModel):
         if override is None:
             return self
         return self.model_copy(update=override.model_dump(exclude_unset=True))
+
+    def for_scenario(self, override: Any) -> dict[str, Any]:
+        """The settings in force before channel defaults, keeping explicit nulls in sparse documents."""
+        if isinstance(override, dict) and override.keys() == _LEGACY_SCENARIO_LIMIT_FIELDS:
+            # A null message cap in the full legacy form inherits the environment's cap.
+            override = {key: value for key, value in override.items() if key != "max_messages" or value is not None}
+        own = Limits.model_validate(override) if isinstance(override, dict) else None
+        return self.merged(own).model_dump(exclude_unset=True)
 
     def resolved(self, modality: str) -> dict[str, Any]:
         """The limits in force for one run: what is set, else the channel's default."""
@@ -359,10 +379,19 @@ class PreRunSession(BaseModel):
     # What the thread was generated from; a different fingerprint means it is stale and is written again.
     fingerprint: str = ""
 
+    def message_cap(self, limits: dict[str, Any] | None) -> int | None:
+        """The session's own cap, otherwise the setting for this scenario or its default."""
+        from fi.simulate.simulation.call_actors import LIMIT_DEFAULTS
 
-def session_fingerprint(session: PreRunSession, actors: dict[str, "Actor"]) -> str:
-    """What a session's thread depends on: its situation, its place and the records of the actors in it."""
+        if self.max_messages is not None:
+            return self.max_messages
+        return (limits or {}).get("max_messages", LIMIT_DEFAULTS["max_messages"])
+
+
+def session_fingerprint(session: PreRunSession, actors: dict[str, "Actor"], limits: dict[str, Any] | None = None) -> str:
+    """What a session's thread depends on: its situation, place, effective cap and participants."""
     material = {
+        "max_messages": session.message_cap(limits),
         "about": session.about,
         "where": session.where,
         "actors": [
@@ -508,6 +537,7 @@ def save_actors(root: Path, listing: ActorList) -> None:
     if named:
         raise ValueError("an actor never sees what only the evaluator reads: " + ", ".join(named))
     body = {"schema": ACTORS_SCHEMA, **listing.model_dump(exclude_none=True)}
+    body["limits"] = listing.limits.model_dump(exclude_unset=True)
     (Path(root) / ACTORS_FILE).write_text(
         json.dumps(body, indent=2) + "\n", encoding="utf-8"
     )
@@ -915,15 +945,15 @@ def brief_text(items: list[dict[str, Any]]) -> str:
         "scenario.knowledge": "What you know here",
         "caller.situation": "What is going on (the other person's situation, not yours)",
     }
-    lines = []
-    for item in items:
-        value = item["value"]
-        if item["input"] in ("actor.knowledge", "scenario.knowledge"):
-            value = "\n".join(_knowledge_line(one) for one in value)
-        elif not isinstance(value, str):
-            value = json.dumps(value, ensure_ascii=False, sort_keys=True)
-        lines.append(f"{labels.get(item['input'], item['input'])}: {value}")
-    return "\n".join(lines)
+    return "\n".join(f"{labels.get(item['input'], item['input'])}: {brief_value(item)}" for item in items)
+
+
+def brief_value(item: dict[str, Any]) -> str:
+    """The visible content of one brief input, without its label."""
+    value = item["value"]
+    if item["input"] in ("actor.knowledge", "scenario.knowledge"):
+        return "\n".join(_knowledge_line(one) for one in value)
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
 def _knowledge_line(one: Any) -> str:
