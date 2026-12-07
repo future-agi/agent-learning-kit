@@ -2101,6 +2101,12 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
             if path.is_symlink() or not path.resolve().is_relative_to(source):
                 raise BundleAuthorError("runtime_node_manifest_unsafe")
         relative_component = root.relative_to(install_root).as_posix()
+        ws_env = dict(kwargs.get("environment") or {})
+        if install_cmd == _PNPM_INSTALL:
+            ws_env.setdefault("npm_config_manage_package_manager_versions", "false")
+            ws_env.setdefault("pnpm_config_manage_package_manager_versions", "false")
+            ws_env.setdefault("COREPACK_ENABLE_STRICT", "0")
+            ws_env.setdefault("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
         process = _python_process(
             name=kwargs["name"],
             working_directory=install_root.relative_to(source).as_posix(),
@@ -2108,7 +2114,7 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
             control=kwargs["control"],
             needs_secrets=kwargs["needs_secrets"],
             port=kwargs.get("port"),
-            environment=kwargs.get("environment"),
+            environment=ws_env,
             depends_on=kwargs.get("depends_on"),
         )
         return process.model_copy(
@@ -2181,6 +2187,12 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     for path in (manifest_path, lock_file):
         if path.is_symlink() or not path.resolve().is_relative_to(source):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
+    node_env = dict(kwargs.get("environment") or {})
+    if is_pnpm:
+        node_env.setdefault("npm_config_manage_package_manager_versions", "false")
+        node_env.setdefault("pnpm_config_manage_package_manager_versions", "false")
+        node_env.setdefault("COREPACK_ENABLE_STRICT", "0")
+        node_env.setdefault("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
     process = _python_process(
         name=kwargs["name"],
         working_directory=root.relative_to(source).as_posix(),
@@ -2188,7 +2200,7 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         control=kwargs["control"],
         needs_secrets=kwargs["needs_secrets"],
         port=kwargs.get("port"),
-        environment=kwargs.get("environment"),
+        environment=node_env,
         depends_on=kwargs.get("depends_on"),
     )
     return process.model_copy(
