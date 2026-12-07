@@ -691,64 +691,68 @@ def _user_exists(name: str) -> bool:
     os.geteuid() != 0 or not _user_exists("svc-agent"),
     reason="needs root and svc-agent user (isolation container)",
 )
-def test_agent_user_cannot_read_suite(tmp_path, per_user):
+def test_agent_user_cannot_read_suite(per_user):
     import json
     import subprocess
+    import tempfile
     from fi.alk.harness.bundle_v2 import ProcessUser
 
-    bundle = tmp_path / "bundle"
-    files = [
-        bundle / "suite" / "scenarios" / "x" / "scenario.json",
-        bundle / "suite" / "scenarios" / "x" / "checks" / "c.py",
-        bundle / "suite" / "scenarios" / "x" / "solution" / "s.json",
-        bundle / "secrets.json",
-    ]
-    for path in files:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("secret", encoding="utf-8")
+    with tempfile.TemporaryDirectory() as raw_tmp:
+        root = Path(raw_tmp)
+        os.chmod(root, 0o755)
+        bundle = root / "bundle"
+        files = [
+            bundle / "suite" / "scenarios" / "x" / "scenario.json",
+            bundle / "suite" / "scenarios" / "x" / "checks" / "c.py",
+            bundle / "suite" / "scenarios" / "x" / "solution" / "s.json",
+            bundle / "secrets.json",
+        ]
+        for path in files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("secret", encoding="utf-8")
 
-    control = pwd.getpwnam("svc-control") if _user_exists("svc-control") else pwd.getpwuid(os.getuid())
-    for root_dir, dirnames, filenames in os.walk(bundle):
-        os.chown(root_dir, control.pw_uid, control.pw_gid)
-        os.chmod(root_dir, 0o700)
-        for name in filenames:
-            p = Path(root_dir) / name
-            os.chown(p, control.pw_uid, control.pw_gid)
-            os.chmod(p, 0o600)
+        control = pwd.getpwnam("svc-control") if _user_exists("svc-control") else pwd.getpwuid(os.getuid())
+        for root_dir, _dirnames, filenames in os.walk(bundle):
+            os.chown(root_dir, control.pw_uid, control.pw_gid)
+            os.chmod(root_dir, 0o700)
+            for name in filenames:
+                p = Path(root_dir) / name
+                os.chown(p, control.pw_uid, control.pw_gid)
+                os.chmod(p, 0o600)
 
-    agent = pwd.getpwnam(ProcessUser.SVC_AGENT.value)
-    script = (
-        "import json, os, sys\n"
-        "bundle, parent_pid, *targets = sys.argv[1:]\n"
-        "results = {}\n"
-        "for t in targets:\n"
-        "    try:\n"
-        "        open(t).read()\n"
-        "        results[t] = 'read'\n"
-        "    except PermissionError:\n"
-        "        results[t] = 'PermissionError'\n"
-        "try:\n"
-        "    os.listdir(bundle)\n"
-        "    results['listdir'] = 'read'\n"
-        "except PermissionError:\n"
-        "    results['listdir'] = 'PermissionError'\n"
-        "try:\n"
-        "    open(f'/proc/{parent_pid}/environ').read()\n"
-        "    results['environ'] = 'read'\n"
-        "except PermissionError:\n"
-        "    results['environ'] = 'PermissionError'\n"
-        "print(json.dumps(results))\n"
-    )
-    kwargs = pr._as_declared_user({"user": agent.pw_uid, "group": agent.pw_gid})
-    done = subprocess.run(
-        [sys.executable, "-c", script, str(bundle), str(os.getpid()), *(str(f) for f in files)],
-        capture_output=True,
-        text=True,
-        **kwargs,
-    )
-    assert done.returncode == 0, done.stderr
-    results = json.loads(done.stdout.strip())
-    for f in files:
-        assert results[str(f)] == "PermissionError"
-    assert results["listdir"] == "PermissionError"
-    assert results["environ"] == "PermissionError"
+        agent = pwd.getpwnam(ProcessUser.SVC_AGENT.value)
+        script = (
+            "import json, os, sys\n"
+            "bundle, parent_pid, *targets = sys.argv[1:]\n"
+            "results = {}\n"
+            "for t in targets:\n"
+            "    try:\n"
+            "        open(t).read()\n"
+            "        results[t] = 'read'\n"
+            "    except PermissionError:\n"
+            "        results[t] = 'PermissionError'\n"
+            "try:\n"
+            "    os.listdir(bundle)\n"
+            "    results['listdir'] = 'read'\n"
+            "except PermissionError:\n"
+            "    results['listdir'] = 'PermissionError'\n"
+            "try:\n"
+            "    open(f'/proc/{parent_pid}/environ').read()\n"
+            "    results['environ'] = 'read'\n"
+            "except PermissionError:\n"
+            "    results['environ'] = 'PermissionError'\n"
+            "print(json.dumps(results))\n"
+        )
+        kwargs = pr._as_declared_user({"user": agent.pw_uid, "group": agent.pw_gid})
+        done = subprocess.run(
+            [sys.executable, "-c", script, str(bundle), str(os.getpid()), *(str(f) for f in files)],
+            capture_output=True,
+            text=True,
+            **kwargs,
+        )
+        assert done.returncode == 0, done.stderr
+        results = json.loads(done.stdout.strip())
+        for f in files:
+            assert results[str(f)] == "PermissionError"
+        assert results["listdir"] == "PermissionError"
+        assert results["environ"] == "PermissionError"

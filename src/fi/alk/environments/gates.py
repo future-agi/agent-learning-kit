@@ -406,18 +406,16 @@ def _run_world_job(args: tuple[Path, str, Path, int, dict[str, str] | None]) -> 
     pinned, world, scratch, runs, roster = args
     try:
         env_root, suite_root, sha = load_published(pinned, world, scratch)
-    except GateInputError:
-        raise
+        return gate_world(
+            env_root,
+            suite_root,
+            world,
+            runs=runs,
+            roster=roster,
+            archive_sha256=sha,
+        )
     except Exception as exc:
         return world, str(exc)
-    return gate_world(
-        env_root,
-        suite_root,
-        world,
-        runs=runs,
-        roster=roster,
-        archive_sha256=sha,
-    )
 
 
 def _format_summary(reports: list[GateReport], unavailable_worlds: list[tuple[str, str]], *, roster_used: bool) -> str:
@@ -496,17 +494,8 @@ def main(argv: list[str] | None = None) -> int:
 
     reports: list[GateReport] = []
     unavailable_worlds: list[tuple[str, str]] = []
-    try:
-        if args.jobs > 1 and len(jobs) > 1:
-            with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as pool:
-                results = list(pool.map(_run_world_job, jobs))
-        else:
-            results = [_run_world_job(job) for job in jobs]
-    except GateInputError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
 
-    for item in results:
+    def _record(item: GateReport | tuple[str, str]) -> None:
         if isinstance(item, tuple):
             unavailable_worlds.append(item)
         else:
@@ -515,7 +504,22 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(asdict(item), indent=2), encoding="utf-8"
             )
 
+    if args.jobs > 1 and len(jobs) > 1:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as pool:
+            future_to_world = {pool.submit(_run_world_job, job): job[1] for job in jobs}
+            for fut in concurrent.futures.as_completed(future_to_world):
+                wname = future_to_world[fut]
+                try:
+                    _record(fut.result())
+                except Exception as exc:
+                    _record((wname, str(exc)))
+    else:
+        for job in jobs:
+            _record(_run_world_job(job))
+
     if not reports:
+        summary = _format_summary(reports, unavailable_worlds, roster_used=args.roster is not None)
+        (args.out / "summary.md").write_text(summary, encoding="utf-8")
         print("No world loaded.", file=sys.stderr)
         return 2
 
