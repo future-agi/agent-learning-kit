@@ -167,11 +167,11 @@ def _digit_splits(value: str) -> set[int]:
     return splits
 
 
-# A number as text: an optional sign, a currency (a symbol, a code or a word, before or after), thousands commas, a
-# fraction. A leading zero (`007`) is an identifier's, never a number's.
+# A leading zero (`007`) is an identifier's, never a bare number's.
 _NUMBER_TEXT = re.compile(
-    r"^(?P<sign>[-+]?)(?P<before>US\$|[$€£₹]|[A-Za-z]{3}(?=\s?\d))?\s?"
-    r"(?P<digits>(?:0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:\.\d+)?)\s?(?P<after>[A-Za-z]+\.?)?$"
+    r"(?P<sign>[-+]?)(?:(?P<before>US\$|[$€£₹]|[A-Za-z]{3})(?P<currency_sign>[-+]?))?\s*"
+    r"(?P<digits>(?:0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:\.\d+)?|\.\d+)"
+    r"\s*(?P<after>%|[A-Za-z]+\.?)?"
 )
 # A currency symbol and the ISO 4217 code it stands for; any other currency is written as its code.
 _CURRENCIES = {"$": "USD", "us$": "USD", "€": "EUR", "£": "GBP", "₹": "INR"}
@@ -186,27 +186,31 @@ _CURRENCY_CODES = frozenset(
 )
 
 
-def _number(value: Any) -> tuple[str, decimal.Decimal] | None:
-    """A number and the currency it is written in ("" for none), by symbol or ISO code: `$89` and `89 USD` are one
-    currency. A word after the number (`89 dollars`, `89 items`) makes it something other than an amount."""
+@dataclass(frozen=True)
+class _Amount:
+    value: decimal.Decimal
+    currency: str = ""
+    unit: str = ""
+
+
+def _number(value: Any) -> _Amount | None:
+    """Read a quantity with a normalized unit and an ISO currency code."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float, decimal.Decimal)):
-        return "", decimal.Decimal(str(value))
-    found = _NUMBER_TEXT.match(value.strip()) if isinstance(value, str) else None
-    if not found or (found["before"] and found["after"]):
+        return _Amount(decimal.Decimal(str(value)))
+    found = _NUMBER_TEXT.fullmatch(value.strip()) if isinstance(value, str) else None
+    if not found or (found["sign"] and found["currency_sign"]):
         return None
-    marker = found["before"] or found["after"] or ""
+    sign = found["sign"] or found["currency_sign"] or ""
+    marker, unit = found["before"] or "", found["after"] or ""
+    if not marker and unit.upper() in _CURRENCY_CODES:
+        marker, unit = unit, ""
+    unit = unit.rstrip(".").casefold()
     currency = _CURRENCIES.get(marker.casefold(), marker.upper())
     if currency and currency not in _CURRENCY_CODES:
         return None
-    return currency, decimal.Decimal(found["sign"] + found["digits"].replace(",", ""))
-
-
-def _same_amount(mine: tuple[str, decimal.Decimal], theirs: tuple[str, decimal.Decimal]) -> bool:
-    """One amount: the same number, and never two different currencies. A bare number matches an amount in one
-    currency, since the world often holds the number and the person says the currency."""
-    return mine[1] == theirs[1] and (not mine[0] or not theirs[0] or mine[0] == theirs[0])
+    return _Amount(decimal.Decimal(sign + found["digits"].replace(",", "")), currency, unit)
 
 
 def _iso(value: Any) -> datetime.date | datetime.time | datetime.datetime | None:
@@ -223,10 +227,10 @@ def _iso(value: Any) -> datetime.date | datetime.time | datetime.datetime | None
 
 def same_value(first: Any, second: Any) -> bool:
     """Whether two values are the same value however they were written: a number by its value (`89`, `89.0`,
-    `"$89.00"`, `"89 USD"`; two different currencies never match), an ISO 8601 date or time by its value
-    (`14:00` and `14:00:00`), and any other text as `same_id` reads it (case and separators ignored). A date said in
-    words is compared as text: write the reference in the form the world holds. Lists and objects compare item by
-    item.
+    `"$89.00"`, `"89 USD"`; two different currencies never match), a quantity by its number and unit (`2.50%` and
+    `2.5%`), an ISO 8601 date or time by its value (`14:00` and `14:00:00`), and any other text as `same_id`
+    reads it (case and separators ignored). A date said in words is compared as text: write the reference in the
+    form the world holds. Lists and objects compare item by item.
 
     It never makes two different values the same: another number, moment or id is still different."""
     if first is None or second is None:
@@ -247,12 +251,17 @@ def same_value(first: Any, second: Any) -> bool:
             and len(first) == len(second)
             and all(same_value(one, two) for one, two in zip(first, second))
         )
-    amounts = _number(first), _number(second)
-    if amounts[0] is not None and amounts[1] is not None:
-        return _same_amount(*amounts)
+    mine, theirs = _number(first), _number(second)
+    if mine is not None and theirs is not None and not (mine.unit or theirs.unit):
+        # A bare number may match a currency amount.
+        return mine.value == theirs.value and (
+            not mine.currency or not theirs.currency or mine.currency == theirs.currency
+        )
     moments = _iso(first), _iso(second)
     if moments[0] is not None and moments[1] is not None:
         return moments[0] == moments[1]
+    if mine is not None and theirs is not None:
+        return mine == theirs
     return same_id(first, second)
 
 

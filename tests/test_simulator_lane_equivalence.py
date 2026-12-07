@@ -15,8 +15,8 @@ from unittest import mock
 import pytest
 
 from fi.alk.harness.call_runner import _build_spec
-from fi.alk.harness.simulator_voice import caller_scenario, fixture_caller_phone
 from fi.alk.harness.run.sdk_voice import build_spec as local_build_spec
+from fi.alk.harness.simulator_voice import caller_scenario, fixture_caller_phone
 from fi.simulate.simulation.voice_prompt import build_voice_simulator_prompt
 
 PERSONA = {
@@ -156,29 +156,31 @@ def test_a_nested_fixture_phone_reaches_the_persona_metadata():
         fixture={"origin": "seed", "rider": {"caller_ani": "+14155550109"}},
         tts_provider="cartesia",
     )
-    assert scenario.dataset[0].persona["metadata"]["caller_phone"] == "+14155550109"
-
-
-def test_fixture_fact_reaches_the_final_voice_prompt_without_entering_situation():
-    scenario = caller_scenario(
-        name="guest-pin",
-        persona={"name": "Noor"},
-        situation="Book a ride after identity verification.",
-        fixture={
-            "origin": "generated",
-            "guest_pin_case": "valid",
-            "guest_pin": "7682",
-        },
-        tts_provider="cartesia",
-    )
     caller = scenario.dataset[0]
+    assert caller.persona["metadata"]["caller_phone"] == "+14155550109"
+    assert "+14155550109" not in build_voice_simulator_prompt(caller, call_type="inbound")
 
-    assert "7682" not in caller.situation
-    prompt = build_voice_simulator_prompt(caller, call_type="inbound")
-    assert "Internal field: `guest_pin`" in prompt
-    assert "Exact value: \"7682\"" in prompt
-    assert "Do not volunteer it" in prompt
-    assert "guest_pin_case" not in prompt
+
+def test_shipped_fixtures_add_no_facts_to_the_voice_prompt():
+    environments = Path(__file__).resolve().parents[1] / "src/fi/alk/environments"
+    scenarios = sorted(environments.glob("*/suite/scenarios/*/scenario.json"))
+    assert {"ambiguous_name", "ownership_verification_wrong_postal_retry"} <= {
+        path.parent.name for path in scenarios
+    }
+    for path in scenarios:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        caller_inputs = {
+            "name": doc["name"],
+            "persona": doc.get("persona"),
+            "situation": doc["instruction"],
+            "tts_provider": "",
+        }
+        caller = caller_scenario(**caller_inputs, fixture=doc.get("fixture")).dataset[0]
+        without_fixture = caller_scenario(**caller_inputs, fixture=None).dataset[0]
+        assert not caller.knowledge, path
+        assert build_voice_simulator_prompt(caller, call_type="inbound") == (
+            build_voice_simulator_prompt(without_fixture, call_type="inbound")
+        ), path
 
 
 def test_both_lanes_vary_the_caller_by_run(both_specs, monkeypatch):

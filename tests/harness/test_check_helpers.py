@@ -199,6 +199,12 @@ def test_a_value_is_the_same_however_it_was_written() -> None:
         ("EUR 40", "€40"),
         ("GBP 12", "£12"),
         ("1,250.50", 1250.5),
+        ("2.5%", "2.50%"),
+        ("89 dollars", "89.00 dollars"),
+        ("5 kg.", "5 kg"),
+        ("12A", "12a"),
+        ("2pm", "2 PM"),
+        ("$2.5M", "$2.50M"),
         (1043, "1043"),
         # ISO 8601 dates and times, read by the standard library.
         ("14:00", "14:00:00"),
@@ -225,6 +231,14 @@ def test_a_different_value_is_never_the_same() -> None:
     for one, two in [
         (89, 90),
         ("$89.00", "$89.01"),
+        ("2.5%", "25%"),
+        ("-10%", "10%"),
+        ("-5 kg", "5 kg"),
+        ("12.50 dollars", "1250 dollars"),
+        ("$2.5M", "$25M"),
+        ("$-2.5M", "$2.5M"),
+        ("2.5 kg", "2.5 g"),
+        ("2.5%", 2.5),
         # Two different currencies are never the same amount, however each is written.
         ("$89", "€89"),
         ("89 USD", "£89.00"),

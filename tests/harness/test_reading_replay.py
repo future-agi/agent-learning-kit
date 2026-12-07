@@ -326,6 +326,12 @@ def _golden() -> dict:
     return json.loads(GOLDEN.read_text())
 
 
+def _with_current_callback_adapter(before: dict) -> dict:
+    """Callback bundles embed the shipped bridge; the interpreter and its flags stay as recorded."""
+    bridge = HERE.parents[1] / "src/fi/alk/harness/callback_http_adapter.py"
+    return {**before, "run_command": [*before["run_command"][:-1], bridge.read_text(encoding="utf-8")]}
+
+
 def _callback_cases() -> list[str]:
     """The cases served by the callback adapter. None declares a runtime command, so the build now switches their
     framework spans on."""
@@ -389,16 +395,16 @@ def test_the_callback_cases_are_the_ones_the_span_switch_reaches():
 
 
 @pytest.mark.parametrize("name", sorted(set(_callback_cases()) - set(CHANGED) - set(TRACED)))
-def test_a_callback_bundle_differs_only_by_the_span_switch(tmp_path, name):
-    """Its environment is the one it had plus the switch, with the same tracer bindings; nothing else moves but the
-    trace version, which a bundle whose spans are on carries."""
+def test_a_callback_bundle_embeds_the_bridge_and_keeps_the_span_switch(tmp_path, name):
+    """The callback uses the shipped bridge with its recorded launcher, bindings and span settings."""
     before, after = _golden()[name], run_case(cases()[name], tmp_path)
     assert {k: after["control_environment"][k] for k in _CALLBACK_SPAN_ENVIRONMENT} == _CALLBACK_SPAN_ENVIRONMENT
     assert after["control_environment"].get("ALK_TOOL_TRACE_BINDINGS") == before["control_environment"].get(
         "ALK_TOOL_TRACE_BINDINGS"
     )
     assert after["trace_version"] == 1
-    assert {**_without_the_span_switch(after), "trace_version": before["trace_version"]} == before
+    normalized = {**_without_the_span_switch(after), "trace_version": before["trace_version"]}
+    assert normalized == _with_current_callback_adapter(before)
 
 
 def test_the_agents_sdk_reading_changes_as_designed(tmp_path):
@@ -412,7 +418,7 @@ def test_the_agents_sdk_reading_changes_as_designed(tmp_path):
     assert after["trace_version"] == 1 and before["trace_version"] is None
     assert {k: after["control_environment"][k] for k in _CALLBACK_SPAN_ENVIRONMENT} == _CALLBACK_SPAN_ENVIRONMENT
     assert after["handlers"] == before["handlers"] == []
-    assert after["run_command"] == before["run_command"]
+    assert after["run_command"] == _with_current_callback_adapter(before)["run_command"]
 
 
 def test_the_deep_agents_reading_changes_as_designed(tmp_path):
@@ -445,4 +451,5 @@ def test_an_unreachable_entry_that_names_its_module_saves_as_it_did_and_is_now_t
     keep = {"ALK_TOOL_TRACE_BINDINGS", *_CALLBACK_SPAN_ENVIRONMENT}
     strip = {k: v for k, v in after["control_environment"].items() if k not in keep}
     assert strip == before["control_environment"]
-    assert after["run_command"] == before["run_command"] and after["handlers"] == before["handlers"]
+    assert after["run_command"] == _with_current_callback_adapter(before)["run_command"]
+    assert after["handlers"] == before["handlers"]
