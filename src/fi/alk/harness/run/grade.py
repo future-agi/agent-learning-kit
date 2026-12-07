@@ -256,7 +256,7 @@ def _on_platform(
     rules = _redact(list(contract.hard_constraints))
     verdicts: list[Judgement] = []
     for claim, name in claims:
-        eval_name = platform_evals.eval_name(contract.agent, name)
+        eval_name = platform_evals.eval_name(contract.agent, name, claim, rules)
         try:
             platform_evals.ensure(eval_name, claim, contract.agent, rules)
             answered = platform_evals.judge(eval_name, record)

@@ -16,6 +16,7 @@ to send a question a database can answer to a language model.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -44,14 +45,12 @@ def configured() -> bool:
     return all(os.environ.get(name) for name in KEYS)
 
 
-def eval_name(agent: str, sub_goal: str) -> str:
-    """A stable name for one agent's sub-goal.
-
-    Includes the agent, because two agents can reasonably have a sub-goal called the same thing
-    and mean different questions by it. Uniqueness on the platform is per organisation, so a
-    bare `refused_clearly` would collide across every agent anybody tests.
-    """
-    return _ALLOWED.sub("-", f"{agent}-{sub_goal}".lower()).strip("-")[:64]
+def eval_name(agent: str, sub_goal: str, claim: str, rules: list[str] | None = None) -> str:
+    """Name one version of a sub-goal, within the platform's 64-character limit."""
+    identity = json.dumps([sub_goal, instructions_for(claim, agent, rules)])
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    prefix = _ALLOWED.sub("-", f"{agent}-{sub_goal}".lower()).strip("-")[:47]
+    return f"{prefix}-{digest}" if prefix else digest
 
 
 def suite_eval_name(agent: str, eval_name: str) -> str:
@@ -134,10 +133,7 @@ def ensure(name: str, claim: str, agent: str, rules: list[str] | None = None) ->
         (one for one in getattr(found, "items", []) or [] if one.name == name), None
     )
     if existing is not None:
-        # Same eval, kept at the same name and id, rather than a second one beside it. Its
-        # instructions are the harness's, so when those change the eval on the platform is
-        # behind: an old one silently judging new runs is the failure mode worth avoiding, and
-        # a new name every time would litter the account with near-duplicates.
+        # Restore the instructions identified by this name if the platform copy was edited.
         if (getattr(existing, "instructions", "") or "") != wanted:
             manager.update_template(existing.id, instructions=wanted, model=MODEL)
         return True

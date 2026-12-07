@@ -376,11 +376,11 @@ def run_worker_once(
         row.update(passed=True, score=1.0, failure_layer=None, detail="")
         return row
     row.update(
-        passed=None if attribution.layer == "lane_infra" else False,
-        score=None if attribution.layer == "lane_infra" else 0.0,
+        passed=False if attribution.scored else None,
+        score=0.0 if attribution.scored else None,
         failure_layer=attribution.layer,
         detail=attribution.detail,
     )
-    if attribution.layer == "lane_infra":
+    if not attribution.scored:
         row["void_reason"] = attribution.detail
     return row
