@@ -31,7 +31,13 @@ def _ok(output: Any = None, **fields: Any) -> dict[str, Any]:
     blocks = [] if output is None else [{"type": "text", "text": json.dumps(output)}]
     return {
         "ok": True,
-        "output": {"blocks": blocks, "metadata": None, "reward": None, "finished": False, **fields},
+        "output": {
+            "blocks": blocks,
+            "metadata": None,
+            "reward": None,
+            "finished": False,
+            **fields,
+        },
     }
 
 
@@ -42,7 +48,9 @@ def _end(payload: dict[str, Any]) -> tuple[str, str]:
 class _Transport:
     """A scripted service. Records what was sent so the client's behaviour can be asserted."""
 
-    def __init__(self, *, reward: Any = 1.0, graded: bool = True, grading: dict | None = None) -> None:
+    def __init__(
+        self, *, reward: Any = 1.0, graded: bool = True, grading: dict | None = None
+    ) -> None:
         self.requests: list[tuple[str, str, Any]] = []
         self.streams: list[dict[str, Any]] = []
         self.reward = reward
@@ -59,7 +67,12 @@ class _Transport:
         self.call_attempts: list[str] = []
 
     def request(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> tuple[int, Any]:
         self.requests.append((method, url, json_body))
         self.urls.append(url)
@@ -74,11 +87,19 @@ class _Transport:
         if url.endswith("/delete_session"):
             return 200, {"sid": "sid-1"}
         if url.endswith("/prompt"):
-            return 200, [{"type": "text", "text": "Refund if policy allows."},
-                         {"type": "text", "text": "Hello?"}]
+            return 200, [
+                {"type": "text", "text": "Refund if policy allows."},
+                {"type": "text", "text": "Hello?"},
+            ]
         if url.endswith("/task_tools"):
             return 200, {
-                "tools": [{"name": "refund", "description": "", "input_schema": {"properties": {"order_id": {}}}}],
+                "tools": [
+                    {
+                        "name": "refund",
+                        "description": "",
+                        "input_schema": {"properties": {"order_id": {}}},
+                    }
+                ],
                 "terminal_tool": {"name": TERMINAL, "arg": None, "description": ""},
             }
         if url.endswith("/tasks"):
@@ -97,7 +118,12 @@ class _Transport:
         )
 
     def stream(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> Iterator[tuple[str, str]]:
         self.urls.append(url)
         self.headers.append(headers)
@@ -117,7 +143,9 @@ class _Transport:
         stored = self.results.get(action_id)
         if stored is None:
             stored = self.results[action_id] = (
-                self._terminal() if json_body["name"] == TERMINAL else _ok({"refunded": True})
+                self._terminal()
+                if json_body["name"] == TERMINAL
+                else _ok({"refunded": True})
             )
         yield "task_id", action_id
         yield _end(stored)
@@ -129,7 +157,8 @@ def _open(transport: _Transport) -> Any:
         split="train",
         index=0,
         base_url="https://example.invalid",
-        api_key="k", secret_key="s",
+        api_key="k",
+        secret_key="s",
         transport=transport,
     )
 
@@ -149,7 +178,9 @@ def test_an_ungraded_trial_gives_no_reward_not_a_zero() -> None:
 
 
 def test_a_graded_failure_is_a_real_zero() -> None:
-    transport = _Transport(reward=0.0, graded=True, grading={"graded": True, "status": "failed"})
+    transport = _Transport(
+        reward=0.0, graded=True, grading={"graded": True, "status": "failed"}
+    )
     with _open(transport) as open_episode:
         result = open_episode.finish()
     assert result.reward == 0.0
@@ -159,7 +190,9 @@ def test_a_graded_failure_is_a_real_zero() -> None:
 
 def test_a_null_reward_claiming_to_be_graded_is_still_not_usable() -> None:
     """Defend against the service contradicting itself rather than trusting it."""
-    transport = _Transport(reward=None, graded=True, grading={"graded": True, "status": "passed"})
+    transport = _Transport(
+        reward=None, graded=True, grading={"graded": True, "status": "passed"}
+    )
     with _open(transport) as open_episode:
         result = open_episode.finish()
     assert result.reward is None
@@ -179,7 +212,9 @@ def test_a_dropped_stream_reconnects_on_the_same_id_rather_than_acting_again() -
     with _open(transport) as open_episode:
         result = open_episode.call("refund", order_id="ORD-1041")
     assert result.ok is True
-    assert len(transport.streams) == 2 and transport.streams[0] == transport.streams[1], (
+    assert (
+        len(transport.streams) == 2 and transport.streams[0] == transport.streams[1]
+    ), (
         "the reconnect must re-send the same call under the same id: a service that never saw "
         "the first request runs it now, once, and one that did replays it"
     )
@@ -237,7 +272,10 @@ def test_finish_calls_the_terminal_tool_from_the_listing_then_deletes() -> None:
     with _open(transport) as open_episode:
         open_episode.finish()
     sent = [(m, url.rsplit("/", 1)[-1]) for m, url, _ in transport.requests]
-    assert transport.streams[-1]["name"] == TERMINAL and transport.streams[-1]["input"] == {}
+    assert (
+        transport.streams[-1]["name"] == TERMINAL
+        and transport.streams[-1]["input"] == {}
+    )
     assert sent.index(("GET", "task_tools")) < sent.index(("POST", "delete"))
     # The episode's world goes first, then the session and its sandbox.
     assert sent[-2:] == [("POST", "delete"), ("POST", "delete_session")]
@@ -257,12 +295,24 @@ def test_the_world_is_released_even_when_the_terminal_call_fails() -> None:
     with pytest.raises(ActionAmbiguous):
         with _open(transport) as open_episode:
             open_episode.finish()
-    assert [url.rsplit("/", 1)[-1] for _, url, _ in transport.requests].count("delete") == 1
+    assert [url.rsplit("/", 1)[-1] for _, url, _ in transport.requests].count(
+        "delete"
+    ) == 1
 
 
 def test_a_refused_terminal_call_is_an_error_not_a_label() -> None:
     transport = _Transport()
-    transport.scripted = [[_end({"ok": False, "error": "the episode is finished", "reason": "episode_finished"})]]
+    transport.scripted = [
+        [
+            _end(
+                {
+                    "ok": False,
+                    "error": "the episode is finished",
+                    "reason": "episode_finished",
+                }
+            )
+        ]
+    ]
     with pytest.raises(TrainerError, match="terminal tool was refused"):
         with _open(transport) as open_episode:
             open_episode.finish()
@@ -300,15 +350,23 @@ def test_opening_needs_exactly_one_of_index_or_task() -> None:
     transport = _Transport()
     for kwargs in [{}, {"index": 0, "task": "h1"}]:
         with pytest.raises(TrainerError, match="exactly one"):
-            with episode("e", base_url="https://x.invalid", api_key="k", secret_key="s",
-                         transport=transport, **kwargs):
+            with episode(
+                "e",
+                base_url="https://x.invalid",
+                api_key="k",
+                secret_key="s",
+                transport=transport,
+                **kwargs,
+            ):
                 pass
 
 
 def test_a_refusal_is_a_result_not_an_exception() -> None:
     """A model should be able to see a refusal and respond to it, as a person would."""
     transport = _Transport()
-    transport.scripted = [[_end({"ok": False, "error": "not_permitted", "reason": None})]]
+    transport.scripted = [
+        [_end({"ok": False, "error": "not_permitted", "reason": None})]
+    ]
     with _open(transport) as open_episode:
         result = open_episode.call("refund", order_id="ORD-2298")
     assert result.ok is False
@@ -360,7 +418,11 @@ def test_opening_a_session_names_the_environment_it_will_play() -> None:
     transport = _Transport()
     with _open(transport) as open_episode:
         open_episode.prompt()
-    opening = [h for url, h in zip(transport.urls, transport.headers) if url.endswith("/create_session")]
+    opening = [
+        h
+        for url, h in zip(transport.urls, transport.headers)
+        if url.endswith("/create_session")
+    ]
     assert opening and opening[0].get("X-Deployment") == "retail-returns"
     assert all(h.get("X-Deployment") == "retail-returns" for h in transport.headers)
 
@@ -412,8 +474,12 @@ def test_a_refused_episode_still_closes_its_session() -> None:
 def test_tasks_returns_opaque_handles() -> None:
     transport = _Transport()
     handles = tasks(
-        "retail-returns", split="train", base_url="https://x.invalid",
-        api_key="k", secret_key="s", transport=transport,
+        "retail-returns",
+        split="train",
+        base_url="https://x.invalid",
+        api_key="k",
+        secret_key="s",
+        transport=transport,
     )
     assert handles == ["h1", "h2"]
 
@@ -441,7 +507,11 @@ def test_a_dropped_stream_is_ambiguous_not_a_crash(monkeypatch) -> None:
 
     monkeypatch.setattr(transport._session, "request", dropped)
     with pytest.raises(ActionAmbiguous, match="dropped"):
-        list(transport.stream("POST", "https://x.invalid/e/call", headers={}, json_body={}))
+        list(
+            transport.stream(
+                "POST", "https://x.invalid/e/call", headers={}, json_body={}
+            )
+        )
 
 
 def test_a_gone_session_says_it_was_already_closed() -> None:
@@ -460,13 +530,19 @@ def test_platforms_error_code_reaches_the_trainer() -> None:
     class _Lost(_Transport):
         def request(self, method, url, *, headers, json_body=None):
             if url.endswith("/prompt"):
-                return 410, {"error": "sandbox_lost", "message": "open a new session", "retryable": False}
+                return 410, {
+                    "error": "sandbox_lost",
+                    "message": "open a new session",
+                    "retryable": False,
+                }
             return super().request(method, url, headers=headers, json_body=json_body)
 
     with _open(_Lost()) as open_episode:
         with pytest.raises(TrainerError) as raised:
             open_episode.prompt()
-    assert raised.value.code == "sandbox_lost" and "open a new session" in str(raised.value)
+    assert raised.value.code == "sandbox_lost" and "open a new session" in str(
+        raised.value
+    )
 
 
 def test_result_usable_is_the_field_to_branch_on() -> None:
@@ -506,12 +582,16 @@ def test_the_default_address_is_the_front_door() -> None:
     handles = tasks("retail-returns", api_key="k", secret_key="s", transport=transport)
     assert handles == ["h1", "h2"]
     assert transport.urls == [f"{RL_ROOT}/retail-returns/tasks"]
-    with episode("retail-returns", index=0, api_key="k", secret_key="s", transport=transport):
+    with episode(
+        "retail-returns", index=0, api_key="k", secret_key="s", transport=transport
+    ):
         pass
     assert all(url.startswith(RL_ROOT + "/") for url in transport.urls)
 
 
-def test_the_configured_api_url_gets_the_prefix_too(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_configured_api_url_gets_the_prefix_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     class _Config:
         api_url = "https://platform.example/"
 
@@ -524,8 +604,14 @@ def test_the_configured_api_url_gets_the_prefix_too(monkeypatch: pytest.MonkeyPa
 def test_an_explicit_base_url_is_used_as_given() -> None:
     """A local sandbox serves its routes at its own root, so nothing is added."""
     transport = _Transport()
-    with episode("e", index=0, base_url="http://localhost:9000/", api_key="k",
-                 secret_key="s", transport=transport) as open_episode:
+    with episode(
+        "e",
+        index=0,
+        base_url="http://localhost:9000/",
+        api_key="k",
+        secret_key="s",
+        transport=transport,
+    ) as open_episode:
         open_episode.prompt()
     assert all(url.startswith("http://localhost:9000/") for url in transport.urls)
     assert "/simulate/api/rl" not in "".join(transport.urls)
@@ -538,10 +624,14 @@ def test_both_halves_of_the_key_are_sent_and_never_in_a_url() -> None:
     assert transport.headers and all(
         h["X-Api-Key"] == "k" and h["X-Secret-Key"] == "s" for h in transport.headers
     )
-    assert not any("secret" in url or url.endswith("/s") or "=s" in url for url in transport.urls)
+    assert not any(
+        "secret" in url or url.endswith("/s") or "=s" in url for url in transport.urls
+    )
 
 
-def test_a_missing_secret_fails_before_any_request(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_missing_secret_fails_before_any_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(trainer_module, "get_secret_key", lambda required=False: None)
     transport = _Transport()
     with pytest.raises(TrainerError, match="FI_SECRET_KEY"):
@@ -552,7 +642,9 @@ def test_a_missing_secret_fails_before_any_request(monkeypatch: pytest.MonkeyPat
     assert transport.urls == []
 
 
-def test_a_secret_that_is_only_the_api_key_counts_as_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_secret_that_is_only_the_api_key_counts_as_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The config fills an unset secret with the API key; the front door would 401 on it."""
     monkeypatch.setattr(trainer_module, "get_secret_key", lambda required=False: "k")
     with pytest.raises(TrainerError, match="FI_SECRET_KEY"):
@@ -593,14 +685,18 @@ def test_an_ordinary_503_is_not_retried(clock: _Clock) -> None:
     assert clock.slept == []
 
 
-def test_a_retried_call_carries_its_own_id_and_reaches_the_world_once(clock: _Clock) -> None:
+def test_a_retried_call_carries_its_own_id_and_reaches_the_world_once(
+    clock: _Clock,
+) -> None:
     transport = _Transport()
     with _open(transport) as open_episode:
         transport.starting_call = 2
         result = open_episode.call("refund", order_id="ORD-1041")
     assert result.ok is True
     assert len(transport.call_attempts) == 3 and len(set(transport.call_attempts)) == 1
-    assert len(transport.results) == 1, "the action ran once, whatever it took to get through"
+    assert len(transport.results) == 1, (
+        "the action ran once, whatever it took to get through"
+    )
     assert clock.slept == [3, 3]
 
 
@@ -634,8 +730,11 @@ def test_only_a_503_marked_starting_is_a_wait() -> None:
 
     plain = _Response(503, {})
     assert _requests_transport(plain).request("GET", "u", headers={})[0] == 503
-    with pytest.raises(ActionAmbiguous):
+    with pytest.raises(TrainerError) as plain_err:
         list(_requests_transport(plain).stream("POST", "u", headers={}))
+    assert not isinstance(plain_err.value, BackendStarting)
+    assert plain_err.value.status == 503
+    assert trainer_module.drop_reason(plain_err.value) == "transport_error"
 
 
 # --- the grade rides on whichever call ended the episode ---------------------------------
@@ -646,39 +745,95 @@ def _ended_by_a_say(transport: _Transport, reward: float = 1.0) -> None:
     refused."""
     grading = {"graded": True, "status": "passed", "code": None, "detail": None}
     transport.scripted = [
-        [_end(_ok({"said": "bye"}, metadata={"futureagi_grading": grading}, reward=reward, finished=True))],
-        [_end({"ok": False, "error": "the episode is finished", "reason": "episode_finished"})],
+        [
+            _end(
+                _ok(
+                    {"said": "bye"},
+                    metadata={"futureagi_grading": grading},
+                    reward=reward,
+                    finished=True,
+                )
+            )
+        ],
+        [
+            _end(
+                {
+                    "ok": False,
+                    "error": "the episode is finished",
+                    "reason": "episode_finished",
+                }
+            )
+        ],
     ]
 
 
-def test_a_grade_that_rode_on_the_say_that_ended_the_conversation_is_what_finish_returns() -> None:
+def test_a_grade_that_rode_on_the_say_that_ended_the_conversation_is_what_finish_returns() -> (
+    None
+):
     transport = _Transport()
     _ended_by_a_say(transport)
     with _open(transport) as open_episode:
         said = open_episode.say("Cancelled. Anything else?")
         result = open_episode.finish()
     assert said.ok and said.output == {"said": "bye"}
-    assert (result.reward, result.graded, result.status, result.usable) == (1.0, True, "passed", True)
-    assert [one["name"] for one in transport.streams] == ["say"], "the episode was graded already: no terminal call"
-    assert [url.rsplit("/", 1)[-1] for _, url, _ in transport.requests][-2:] == ["delete", "delete_session"]
+    assert (result.reward, result.graded, result.status, result.usable) == (
+        1.0,
+        True,
+        "passed",
+        True,
+    )
+    assert [one["name"] for one in transport.streams] == ["say"], (
+        "the episode was graded already: no terminal call"
+    )
+    assert [url.rsplit("/", 1)[-1] for _, url, _ in transport.requests][-2:] == [
+        "delete",
+        "delete_session",
+    ]
 
 
-def test_a_graded_zero_on_the_say_is_still_a_zero_and_an_ungraded_say_is_no_grade() -> None:
+def test_a_graded_zero_on_the_say_is_still_a_zero_and_an_ungraded_say_is_no_grade() -> (
+    None
+):
     transport = _Transport()
-    ungraded = {"graded": False, "status": "errored", "code": "judge_undecided", "detail": "no verdict"}
-    transport.scripted = [[_end(_ok({"said": "bye"}, metadata={"futureagi_grading": ungraded}, reward=None, finished=True))]]
+    ungraded = {
+        "graded": False,
+        "status": "errored",
+        "code": "judge_undecided",
+        "detail": "no verdict",
+    }
+    transport.scripted = [
+        [
+            _end(
+                _ok(
+                    {"said": "bye"},
+                    metadata={"futureagi_grading": ungraded},
+                    reward=None,
+                    finished=True,
+                )
+            )
+        ]
+    ]
     with _open(transport) as open_episode:
         open_episode.say("Done.")
         result = open_episode.finish()
-    assert (result.reward, result.graded, result.grading_code) == (None, False, "judge_undecided")
+    assert (result.reward, result.graded, result.grading_code) == (
+        None,
+        False,
+        "judge_undecided",
+    )
 
 
-def test_a_say_that_did_not_end_the_conversation_leaves_finish_to_the_terminal_tool() -> None:
+def test_a_say_that_did_not_end_the_conversation_leaves_finish_to_the_terminal_tool() -> (
+    None
+):
     transport = _Transport()
     with _open(transport) as open_episode:
         open_episode.say("Hello?")
         result = open_episode.finish()
-    assert result.reward == 1.0 and [one["name"] for one in transport.streams] == ["say", TERMINAL]
+    assert result.reward == 1.0 and [one["name"] for one in transport.streams] == [
+        "say",
+        TERMINAL,
+    ]
 
 
 # --- why a refusal says what it says -------------------------------------------------------
@@ -687,12 +842,20 @@ def test_a_say_that_did_not_end_the_conversation_leaves_finish_to_the_terminal_t
 @pytest.mark.parametrize(
     ("body", "text"),
     [
-        ({"error": "forbidden", "message": "this key cannot open that environment"}, "forbidden: this key cannot open that environment"),
+        (
+            {"error": "forbidden", "message": "this key cannot open that environment"},
+            "forbidden: this key cannot open that environment",
+        ),
         ({"message": "no such session"}, "no such session"),
-        ({"detail": "lanes_busy: every runtime lane is busy"}, "lanes_busy: every runtime lane is busy"),
+        (
+            {"detail": "lanes_busy: every runtime lane is busy"},
+            "lanes_busy: every runtime lane is busy",
+        ),
     ],
 )
-def test_a_refusal_is_read_in_the_sandbox_shape_and_in_the_platform_shape(body, text) -> None:
+def test_a_refusal_is_read_in_the_sandbox_shape_and_in_the_platform_shape(
+    body, text
+) -> None:
     class _Refuses(_Transport):
         def request(self, method, url, *, headers, json_body=None):
             if url.endswith("/create"):
@@ -724,7 +887,9 @@ def test_the_session_is_closed_when_the_block_ends_however_it_ends() -> None:
     assert _sent(transport)[-2:] == ["delete", "delete_session"]
 
 
-def test_a_create_that_times_out_on_the_client_closes_its_session_so_the_lane_is_freed() -> None:
+def test_a_create_that_times_out_on_the_client_closes_its_session_so_the_lane_is_freed() -> (
+    None
+):
     class _Slow(_Transport):
         def request(self, method, url, *, headers, json_body=None):
             if url.endswith("/create"):
@@ -745,7 +910,9 @@ def test_a_refused_create_closes_its_session_too() -> None:
         def request(self, method, url, *, headers, json_body=None):
             if url.endswith("/create"):
                 self.requests.append((method, url, json_body))
-                return 503, {"detail": "lanes_busy: every runtime lane is busy; try again"}
+                return 503, {
+                    "detail": "lanes_busy: every runtime lane is busy; try again"
+                }
             return super().request(method, url, headers=headers, json_body=json_body)
 
     transport = _Refused()
@@ -770,24 +937,35 @@ def test_a_delete_that_raises_still_closes_the_session() -> None:
     assert _sent(transport) == ["create", "task_tools", "delete", "delete_session"]
 
 
-def test_the_wire_waits_for_a_create_through_two_lane_timeouts_and_for_other_calls_less() -> None:
+def test_the_wire_waits_for_a_create_through_two_lane_timeouts_and_for_other_calls_less() -> (
+    None
+):
     """A create can wait for the lane job ahead of it (or the one lane its mend repairs) and then its own, each up to the
     lane timeout."""
-    from fi.alk.harness.lane_releases import LANE_TIMEOUT_MARGIN_SECONDS, LANE_TIMEOUT_SECONDS
+    from fi.alk.harness.lane_releases import (
+        LANE_TIMEOUT_MARGIN_SECONDS,
+        LANE_TIMEOUT_SECONDS,
+    )
 
     seen: list[tuple[str, float]] = []
 
     class _Session:
         def request(self, method, url, *, timeout, **_):
             seen.append((url.rsplit("/", 1)[-1], timeout))
-            return type("R", (), {"status_code": 200, "headers": {}, "json": lambda self: {}})()
+            return type(
+                "R", (), {"status_code": 200, "headers": {}, "json": lambda self: {}}
+            )()
 
     wire = RequestsTransport()
     wire._session = _Session()
     for path in ("create", "create_session", "delete", "retail/call"):
         wire.request("POST", f"https://x.invalid/{path}", headers={})
     timeouts = dict(seen)
-    assert timeouts["create"] == timeouts["create_session"] >= 2 * LANE_TIMEOUT_SECONDS + LANE_TIMEOUT_MARGIN_SECONDS
+    assert (
+        timeouts["create"]
+        == timeouts["create_session"]
+        >= 2 * LANE_TIMEOUT_SECONDS + LANE_TIMEOUT_MARGIN_SECONDS
+    )
     assert timeouts["delete"] == timeouts["call"] == 60.0
     configured = RequestsTransport(create_timeout=900)
     assert configured._timeout_for("https://x.invalid/create") == 900
@@ -827,7 +1005,9 @@ def test_a_refusal_carries_its_reason_so_the_model_can_fix_the_call() -> None:
 # --- the simulated person ending the conversation ----------------------------------------
 
 
-def _customer_leaves(reward: float | None = 1.0, graded: bool = True) -> list[tuple[str, str]]:
+def _customer_leaves(
+    reward: float | None = 1.0, graded: bool = True
+) -> list[tuple[str, str]]:
     """The `say` that makes the simulated person leave: the server grades it on the spot."""
     grading = {
         "graded": graded,
@@ -839,12 +1019,20 @@ def _customer_leaves(reward: float | None = 1.0, graded: bool = True) -> list[tu
     }
     return [
         ("task_id", "ignored"),
-        _end(_ok({"customer": "Thanks, that's all.", "conversation_ended": True},
-                 metadata={"futureagi_grading": grading}, reward=reward, finished=True)),
+        _end(
+            _ok(
+                {"customer": "Thanks, that's all.", "conversation_ended": True},
+                metadata={"futureagi_grading": grading},
+                reward=reward,
+                finished=True,
+            )
+        ),
     ]
 
 
-def test_when_the_customer_leaves_finish_returns_that_reward_without_asking_again() -> None:
+def test_when_the_customer_leaves_finish_returns_that_reward_without_asking_again() -> (
+    None
+):
     """Found by the first real run: the reward arrived on the last `say` and was thrown away,
     then `finish()` called the terminal tool, which the finished episode refused."""
     transport = _Transport()
@@ -858,7 +1046,9 @@ def test_when_the_customer_leaves_finish_returns_that_reward_without_asking_agai
     assert result.reward_definition == "futureagi.reward.v1"
     assert result.provenance == {"task": "h1", "split": "train"}
     assert TERMINAL not in [stream["name"] for stream in transport.streams]
-    assert any(url.endswith("/delete") for url in transport.urls), "the world is still released"
+    assert any(url.endswith("/delete") for url in transport.urls), (
+        "the world is still released"
+    )
 
 
 def test_an_ungraded_ending_from_the_customer_is_still_no_label() -> None:
@@ -881,11 +1071,17 @@ def test_acting_after_the_customer_left_is_refused_with_how_to_continue() -> Non
         open_episode.finish()
 
 
-def test_the_terminal_tool_result_carries_the_reward_definition_and_provenance() -> None:
-    transport = _Transport(grading={
-        "graded": True, "status": "passed", "reward_definition": "futureagi.reward.v1",
-        "provenance": {"task": "h1", "split": "train"},
-    })
+def test_the_terminal_tool_result_carries_the_reward_definition_and_provenance() -> (
+    None
+):
+    transport = _Transport(
+        grading={
+            "graded": True,
+            "status": "passed",
+            "reward_definition": "futureagi.reward.v1",
+            "provenance": {"task": "h1", "split": "train"},
+        }
+    )
     with _open(transport) as open_episode:
         result = open_episode.finish()
     assert result.reward_definition == "futureagi.reward.v1"
