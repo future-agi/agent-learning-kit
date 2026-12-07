@@ -46,7 +46,8 @@ U = TypeVar("U")
 # Methods that may be sent again after any failure. Any other method (POST,
 # PATCH, ...) may start work on the server that is finished, and billed, even
 # when the client never sees the answer, so it is sent again only when the
-# failure proves the request never left the client.
+# failure proves the request never left the client, or when the server answers
+# with a 500 that reports nothing ran (see _declares_no_progress).
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 
 # urllib3 reasons raised before a single byte of the request is written: the
@@ -65,6 +66,36 @@ _RAISE_AT_ONCE = (
     EvaluationBadRequestError,
     InvalidAuthError,
 )
+
+
+def _declares_no_progress(response: Any) -> bool:
+    """True only for a 500 whose JSON body says that no item of the request ran.
+
+    The body must be a JSON object holding both ``completed_results``, an empty
+    list, and ``failed_index``, the integer 0 (a boolean does not count). Such
+    an answer ran (and charged) nothing, so the request may be sent again.
+    Current servers report a request in which nothing ran with a 400, which is
+    never sent again; this covers a 500 that says the same.
+    """
+    if getattr(response, "status_code", None) != 500:
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    if "completed_results" not in body or "failed_index" not in body:
+        return False
+    completed_results = body["completed_results"]
+    failed_index = body["failed_index"]
+    return (
+        isinstance(completed_results, list)
+        and len(completed_results) == 0
+        and isinstance(failed_index, int)
+        and not isinstance(failed_index, bool)
+        and failed_index == 0
+    )
 
 
 def _record_responses(seen: List[Any]):
@@ -221,6 +252,11 @@ class HttpClient:
                 time.sleep(config.retry_delay)
                 continue
 
+            if not idempotent and not last_attempt and _declares_no_progress(response):
+                # The server says nothing ran, so nothing was charged: send it again.
+                time.sleep(config.retry_delay)
+                continue
+
             if not idempotent or not response_handler:
                 break
 
@@ -241,9 +277,10 @@ class HttpClient:
             # No attempt was made (retry_attempts < 1).
             return None
 
-        # A non-idempotent request the server answered is parsed once and never
-        # sent again: whatever the handler raises (an error status, a refused
-        # or partly-run batch, a body it cannot read) goes to the caller.
+        # A non-idempotent request the server answered is parsed once and not
+        # sent again (apart from a 500 that reports nothing ran, handled in the
+        # loop): whatever the handler raises (an error status, a refused or
+        # partly-run batch, a body it cannot read) goes to the caller.
         if response_handler:
             return response_handler.parse(response=response)
         return response

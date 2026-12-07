@@ -4,7 +4,9 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
-- Evaluation calls (`Evaluator.evaluate`) now read a stopped batch directly from `completed_results` and `failed_index` in the response body regardless of HTTP status, keeping finished items without resending the batch and always returning one result per input item; HTTP 400 responses are no longer retried, while 500 responses without completed results are still retried. `BatchRunResult` now exposes an optional `stopped_status_code: Optional[int] = None` field holding the HTTP status of a response that stopped a batch partway, and `EvalResult` now exposes optional `skipped_step` and `refusal_code` fields reported by the API. For `EvalDelegateScanner`, a 500 response carrying a graded row now decides by that row's verdict where `fail_open` decided before: a `"Failed"` row now blocks even with `fail_open=True`, and a `"Passed"` row now passes even with `fail_open=False`.
+- `Evaluator.evaluate` sends a batch asynchronously by default and polls each row for its result. A row whose result cannot be read by the deadline names its `eval_id` and the last HTTP status and content type, and is never sent again; only a 401, 403 or a JSON "Evaluation not found." answer ends a poll early.
+- Python GET requests no longer send an empty JSON body. Some HTTP front ends reject a GET that carries a body, which made every result read (`get_eval_result` and the polls above) fail with HTTP 400.
+- Evaluation calls (`Evaluator.evaluate`) now read a stopped batch directly from `completed_results` and `failed_index` in the response body regardless of HTTP status, keeping finished items without resending the batch and always returning one result per input item; HTTP 400 responses are not sent again. An evaluation request the server answered is sent once, since the server may have run and billed it; the one exception is a 500 whose body reports an empty `completed_results` and a `failed_index` of 0, which ran nothing and is sent again under the usual retry limit. Other 5xx answers, 502 and 503 included, are no longer sent again. `BatchRunResult` now exposes an optional `stopped_status_code: Optional[int] = None` field holding the HTTP status of a response that stopped a batch partway, and `EvalResult` now exposes optional `skipped_step` and `refusal_code` fields reported by the API. For `EvalDelegateScanner`, a 500 response carrying a graded row now decides by that row's verdict where `fail_open` decided before: a `"Failed"` row now blocks even with `fail_open=True`, and a `"Passed"` row now passes even with `fail_open=False`.
 - `Protect.protect` reports a check that did not run as `"failed"` with a `refusals` entry instead of `"passed"`:
   a rule check that times out, runs out of the time budget (`timeout=0` included), raises, or gets no readable
   verdict. New refusal codes: `timeout`, `budget_exhausted`, `no_verdict`, `check_error`, `transport` and
@@ -12,8 +14,8 @@ All notable release changes for Agent Learning Kit are tracked here.
   list is checked, a flash request error or rejected input returns a `"failed"` result instead of raising, a
   missing or unrecognised verdict is `"failed"` instead of `"error"`, `timeout=0` returns `budget_exhausted`
   without a request, and a server refusal keeps the server's code (for example a 402 or 429 limit) instead of
-  `transport`, as without flash. A 408 response is `transport`. A server refusal is not retried (a failed request or
-  5xx still is), and without flash Protect returns on it without waiting for rules still running, so it is reported
+  `transport`, as without flash. A 408 response is `transport`. A server refusal is not retried, nor is another answered
+  error except a 500 that reports nothing ran (a request that failed before reaching the server still is), and without flash Protect returns on it without waiting for rules still running, so it is reported
   as a refusal within the default `GuardrailsConfig` timeout. A rule, and a flash check, reads every evaluation
   entry: any `"Failed"` (or flash `0.0`) fails it, any other entry that is not `"Passed"` (or flash `1.0`),
   including one that is not an object or an `evaluations` value that is empty or null, is `no_verdict`.

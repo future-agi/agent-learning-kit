@@ -33,7 +33,7 @@ import requests
 from requests import Response
 from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnectionError
 
-from fi.api.auth import HttpClient, ResponseHandler
+from fi.api.auth import HttpClient, ResponseHandler, _declares_no_progress
 from fi.api.types import HttpMethod, RequestConfig
 from fi.evals.core.engines import _extract_result
 from fi.evals.evaluator import EvalResponseHandler, Evaluator
@@ -1449,9 +1449,7 @@ def test_a_500_with_completed_results_keeps_them_and_is_sent_once():
     assert "Failed to run standalone eval" in refused.reason
 
 
-def test_a_500_with_an_empty_list_is_sent_once():
-    # Not a stopped batch, so one generic failure row; an answered POST is
-    # never sent again (the server may have run, and billed, it).
+def test_a_500_with_an_empty_list_is_still_retried():
     reply = (
         500,
         {
@@ -1465,10 +1463,71 @@ def test_a_500_with_an_empty_list_is_sent_once():
     with _FakeBackend([reply]) as backend:
         result = _evaluate(backend, ["a", "b"])
 
-    assert len(backend.posts) == 1
+    assert len(backend.posts) == 3
     assert len(result.eval_results) == 1
-    assert result.stopped_status_code is None
     assert result.eval_results[0].output is None
+
+
+_NO_PROGRESS = {"completed_results": [], "failed_index": 0}
+
+
+@pytest.mark.parametrize("reply", [
+    (500, {"completed_results": [_completed(0)], "failed_index": 1}),
+    (500, {"completed_results": [], "failed_index": 1}),
+    (500, {"completed_results": [], "failed_index": False}),
+    (500, {"completed_results": [], "failed_index": "0"}),
+    (500, {"completed_results": [], "failed_index": 0.0}),
+    (500, {"completed_results": {}, "failed_index": 0}),
+    (500, {"completed_results": "", "failed_index": 0}),
+    (500, {"completed_results": []}),
+    (500, {"failed_index": 0}),
+    (500, b"\n<html><body>Internal Server Error</body></html>\n"),
+    (500, [_NO_PROGRESS]),
+    (502, dict(_NO_PROGRESS)),
+    (503, dict(_NO_PROGRESS)),
+], ids=[
+    "some-completed", "failed-index-1", "failed-index-false", "failed-index-str",
+    "failed-index-float", "completed-a-dict", "completed-a-string", "no-failed-index",
+    "no-completed-results", "not-json", "list-body", "502-no-progress", "503-no-progress",
+])
+def test_only_a_500_declaring_no_progress_is_sent_again(reply):
+    # Any other answered POST may have run, and been charged, so it is sent once.
+    with _FakeBackend([reply]) as backend:
+        _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 1
+
+
+def _answer(status: int, body) -> Response:
+    response = Response()
+    response.status_code = status
+    response._content = body if isinstance(body, bytes) else json.dumps(body).encode()
+    response.headers["Content-Type"] = "application/json"
+    return response
+
+
+@pytest.mark.parametrize("status, body, expected", [
+    (500, {"completed_results": [], "failed_index": 0}, True),
+    (500, {"status": False, "message": "x", "completed_results": [], "failed_index": 0}, True),
+    (500, {"completed_results": [_completed(0)], "failed_index": 0}, False),
+    (500, {"completed_results": [], "failed_index": 1}, False),
+    (500, {"completed_results": [], "failed_index": False}, False),
+    (500, {"completed_results": [], "failed_index": "0"}, False),
+    (500, {"completed_results": [], "failed_index": 0.0}, False),
+    (500, {"completed_results": [], "failed_index": None}, False),
+    (500, {"completed_results": {}, "failed_index": 0}, False),
+    (500, {"completed_results": "", "failed_index": 0}, False),
+    (500, {"completed_results": []}, False),
+    (500, {"failed_index": 0}, False),
+    (500, b"\n<html><body>Internal Server Error</body></html>\n", False),
+    (500, [{"completed_results": [], "failed_index": 0}], False),
+    (502, {"completed_results": [], "failed_index": 0}, False),
+    (503, {"completed_results": [], "failed_index": 0}, False),
+    (400, {"completed_results": [], "failed_index": 0}, False),
+    (200, {"completed_results": [], "failed_index": 0}, False),
+])
+def test_declares_no_progress_only_for_a_500_that_ran_nothing(status, body, expected):
+    assert _declares_no_progress(_answer(status, body)) is expected
 
 
 def test_an_entry_marked_not_stored_shows_its_marker():
