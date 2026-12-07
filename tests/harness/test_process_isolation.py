@@ -700,6 +700,9 @@ def test_agent_user_cannot_read_suite(per_user):
     with tempfile.TemporaryDirectory() as raw_tmp:
         root = Path(raw_tmp)
         os.chmod(root, 0o755)
+        control_file = root / "readable.txt"
+        control_file.write_text("ok", encoding="utf-8")
+        os.chmod(control_file, 0o644)
         bundle = root / "bundle"
         files = [
             bundle / "suite" / "scenarios" / "x" / "scenario.json",
@@ -723,8 +726,8 @@ def test_agent_user_cannot_read_suite(per_user):
         agent = pwd.getpwnam(ProcessUser.SVC_AGENT.value)
         script = (
             "import json, os, sys\n"
-            "bundle, parent_pid, *targets = sys.argv[1:]\n"
-            "results = {}\n"
+            "control_file, bundle, parent_pid, *targets = sys.argv[1:]\n"
+            "results = {'control': open(control_file).read()}\n"
             "for t in targets:\n"
             "    try:\n"
             "        open(t).read()\n"
@@ -745,13 +748,22 @@ def test_agent_user_cannot_read_suite(per_user):
         )
         kwargs = pr._as_declared_user({"user": agent.pw_uid, "group": agent.pw_gid})
         done = subprocess.run(
-            [sys.executable, "-c", script, str(bundle), str(os.getpid()), *(str(f) for f in files)],
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(control_file),
+                str(bundle),
+                str(os.getpid()),
+                *(str(f) for f in files),
+            ],
             capture_output=True,
             text=True,
             **kwargs,
         )
         assert done.returncode == 0, done.stderr
         results = json.loads(done.stdout.strip())
+        assert results["control"] == "ok"
         for f in files:
             assert results[str(f)] == "PermissionError"
         assert results["listdir"] == "PermissionError"

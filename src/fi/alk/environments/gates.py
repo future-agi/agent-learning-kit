@@ -439,7 +439,13 @@ def _format_summary(reports: list[GateReport], unavailable_worlds: list[tuple[st
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run release gates over pinned published worlds.")
+    parser = argparse.ArgumentParser(
+        description="Run release gates over pinned published worlds.",
+        epilog=(
+            "Exit codes: 0 = clean, 1 = fatal verdict, "
+            "2 = bad input or no world loaded, 3 = one or more worlds unavailable."
+        ),
+    )
     parser.add_argument(
         "--pinned",
         type=Path,
