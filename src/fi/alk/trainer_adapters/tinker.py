@@ -173,8 +173,13 @@ class FutureAgiMessageEnv(MessageEnv):
         if self._episode is None:
             return await self._end()
         if not calls:
-            content = clean_speech_text(str(message.get("content") or ""))
+            raw_content = str(message.get("content") or "")
+            content = clean_speech_text(raw_content)
             if not self._speech_tool or not content:
+                if self._speech_tool and raw_content.strip() and not content:
+                    logger.info(
+                        "ending episode: plain-text turn contained only reasoning/tool markup"
+                    )
                 return await self._end()
             try:
                 text, ended = await act(

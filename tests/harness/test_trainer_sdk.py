@@ -1182,3 +1182,137 @@ def test_out_of_credits_stops_at_once_and_says_so() -> None:
             pass
     assert refused.value.code == "out_of_credits"
     assert sum(1 for _, url, _ in transport.requests if url.endswith("/create")) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "retryable", "expected_drop"),
+    [
+        (502, "sandbox_unavailable", True, "sandbox_unavailable"),
+        (503, "sandbox_not_ready", False, "sandbox_not_ready"),
+        (503, "sandbox_start_unavailable", True, "sandbox_start_unavailable"),
+        (502, "response_too_large", False, "response_too_large"),
+        (503, "environment_unavailable", True, "environment_unavailable"),
+        (503, "scheduler_unavailable", False, "scheduler_unavailable"),
+        (503, "other_transient_503", True, "other_transient_503"),
+        (502, None, False, "transport_error"),
+        (503, None, False, "transport_error"),
+        (504, None, False, "transport_error"),
+        (410, "session_expired", False, "session_expired"),
+        (410, "sandbox_lost", False, "sandbox_lost"),
+    ],
+)
+def test_error_table_droppable_statuses_and_codes(
+    status: int, code: str | None, retryable: bool, expected_drop: str
+) -> None:
+    """R6-B1: coded transient 5xx, uncoded 502/503/504, and 410 are dropped cleanly on plain, stream, and GET paths."""
+    import json as _json
+    from fi.alk.trainer import Episode, _refuse_stream, drop_reason
+
+    payload: dict[str, Any] = {"message": "transient"}
+    if code is not None:
+        payload["error"] = code
+    if retryable:
+        payload["retryable"] = True
+
+    with pytest.raises(TrainerError) as plain_exc:
+        Episode._raise_for(status, payload)
+    assert drop_reason(plain_exc.value) == expected_drop
+
+    with pytest.raises(TrainerError) as stream_exc:
+        _refuse_stream(status, _json.dumps(payload))
+    assert drop_reason(stream_exc.value) == expected_drop
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "retryable"),
+    [
+        (503, "rl_admissions_closed", True),
+        (503, "rl_admissions_closed", False),
+        (400, "bad_request", False),
+        (401, "unauthorized", False),
+        (403, "forbidden", False),
+        (404, "environment_not_found", False),
+        (409, "session_cancelled", False),
+        (403, "test_split_refused", False),
+    ],
+)
+def test_error_table_fatal_statuses_and_codes_never_drop(
+    status: int, code: str, retryable: bool
+) -> None:
+    """R6-B1: fatal codes (including rl_admissions_closed even with retryable=True) and 400/401/403/404 never drop."""
+    import json as _json
+    from fi.alk.trainer import Episode, _refuse_stream, drop_reason
+
+    payload = {"error": code, "message": "fatal", "retryable": retryable}
+    with pytest.raises(TrainerError) as plain_exc:
+        Episode._raise_for(status, payload)
+    assert drop_reason(plain_exc.value) is None
+
+    with pytest.raises(TrainerError) as stream_exc:
+        _refuse_stream(status, _json.dumps(payload))
+    assert drop_reason(stream_exc.value) is None
+
+
+@pytest.mark.parametrize(
+    ("code", "should_retry"),
+    [
+        ("sandbox_unavailable", True),
+        ("sandbox_not_ready", True),
+        ("sandbox_start_unavailable", True),
+        ("response_too_large", True),
+        ("rl_admissions_closed", False),
+    ],
+)
+def test_get_once_retries_coded_transient_5xx_but_not_admissions_closed(
+    code: str, should_retry: bool
+) -> None:
+    """R6-B1: idempotent GET retries coded transient 5xx once, never rl_admissions_closed."""
+
+    class _FlakyGetTransport(_Transport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.prompt_calls = 0
+
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            json_body: Any = None,
+        ) -> tuple[int, Any]:
+            if url.endswith("/prompt"):
+                self.prompt_calls += 1
+                if self.prompt_calls == 1:
+                    return 503, {"error": code, "message": code, "retryable": True}
+            return super().request(method, url, headers=headers, json_body=json_body)
+
+    transport = _FlakyGetTransport()
+    with _open(transport) as ep:
+        if should_retry:
+            assert ep.prompt() == "Refund if policy allows.\nHello?"
+            assert transport.prompt_calls == 2
+        else:
+            with pytest.raises(TrainerError) as exc:
+                ep.prompt()
+            assert exc.value.code == code
+            assert transport.prompt_calls == 1
+
+
+def test_httpx_tls_error_is_fatal_like_requests_ssl_error() -> None:
+    """R6-S1: httpx.ConnectError caused by ssl.SSLError is not classified as a transient transport drop."""
+    import ssl
+    import httpx
+    import requests
+    from fi.alk.trainer import _classify_stream_error, drop_reason
+
+    tls_err = httpx.ConnectError("TLS verify failed")
+    tls_err.__cause__ = ssl.SSLCertVerificationError("certificate verify failed")
+
+    assert drop_reason(tls_err) is None
+    assert (
+        drop_reason(requests.exceptions.SSLError("certificate verify failed")) is None
+    )
+    classified = _classify_stream_error(tls_err, "https://example.invalid/create")
+    assert isinstance(classified, TrainerError)
+    assert drop_reason(classified) is None

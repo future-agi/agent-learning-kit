@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import json
 import logging
+import ssl
 import threading
 import time
 import uuid
@@ -98,30 +99,56 @@ class TrainerError(RuntimeError):
     """
 
     def __init__(
-        self, message: str, *, code: str | None = None, status: int | None = None
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        status: int | None = None,
+        retryable: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
         # The HTTP status the service answered with, when there was one.
         self.status = status
+        self.retryable = retryable
 
 
 # The terminal tool was refused (for one, the finishing call already landed but its reply was lost), or an action's
 # result could not be parsed. One episode's grade is lost; the run is fine.
 TERMINAL_REFUSED_CODE = "terminal_refused"
 RESULT_UNREADABLE_CODE = "result_unreadable"
-# A sample that hit one of these lost its episode, not its label: a trainer drops it and carries on.
-_DROP_CODES = frozenset(
+# Coded transient 5xx responses from Platform's RL front door and built-env bridge: one episode or attempt
+# failed transiently, not the training run.
+_TRANSIENT_5XX_CODES = frozenset(
     {
-        "session_expired",
-        "sandbox_lost",
-        SESSION_LIMIT_CODE,
-        TERMINAL_REFUSED_CODE,
-        RESULT_UNREADABLE_CODE,
+        "sandbox_unavailable",
+        "sandbox_not_ready",
+        "sandbox_start_unavailable",
+        "response_too_large",
+        "environment_unavailable",
+        "scheduler_unavailable",
+        "session_starting",
     }
 )
-# These end the run: the trainer's key, its access or its run are no longer valid, so carrying on would only fail again.
-_FATAL_CODES = frozenset({"session_cancelled", "test_split_refused"})
+# A sample that hit one of these lost its episode, not its label: a trainer drops it and carries on.
+_DROP_CODES = (
+    frozenset(
+        {
+            "session_expired",
+            "sandbox_lost",
+            SESSION_LIMIT_CODE,
+            TERMINAL_REFUSED_CODE,
+            RESULT_UNREADABLE_CODE,
+        }
+    )
+    | _TRANSIENT_5XX_CODES
+)
+# These end the run: the trainer's key, its access, its admissions or its run are no longer valid, so carrying on
+# would only fail again.
+_FATAL_CODES = frozenset(
+    {"session_cancelled", "test_split_refused", "rl_admissions_closed"}
+)
+_FATAL_HTTP_STATUSES = frozenset({400, 401, 403, 404})
 
 
 # Transient gateway/proxy errors on plain requests are dropped just like mid-stream transport drops.
@@ -129,8 +156,35 @@ _TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
 _UNCODED_SERVER_CODES = frozenset({None, "", "server_error"})
 
 
+def _has_ssl_cause(error: BaseException) -> bool:
+    """True when an exception or its cause chain is a TLS/SSL failure."""
+    seen: set[int] = set()
+    cur: BaseException | None = error
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (ssl.SSLError, requests.exceptions.SSLError)):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def is_connect_error(error: BaseException) -> bool:
+    """True for connect-phase failures (DNS, refused, TLS, connect timeout) before a request is served."""
+    return isinstance(
+        error,
+        (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.ConnectTimeout,
+        ),
+    )
+
+
 def _is_transient_transport(error: BaseException) -> bool:
     """True only for mid-flight network/timeout/protocol drops, never config or TLS errors."""
+    if _has_ssl_cause(error):
+        return False
     if isinstance(
         error,
         (
@@ -148,19 +202,32 @@ def _is_transient_transport(error: BaseException) -> bool:
     )
 
 
-def _extract_error_code(body: Any) -> str | None:
+def _error_fields(body: Any) -> Mapping[str, Any]:
     fields = body if isinstance(body, Mapping) else {}
     if isinstance(fields.get("detail"), Mapping):
         fields = fields["detail"]
-    code = fields.get("error")
+    return fields
+
+
+def _extract_error_code(body: Any) -> str | None:
+    code = _error_fields(body).get("error")
     return str(code) if code is not None else None
 
 
-def _is_uncoded_transient_http(status: int, body: Any) -> bool:
-    """True when status is 502/503/504 without a specific platform error code."""
+def _is_transient_http(status: int, body: Any) -> bool:
+    """True when status is 502/503/504 and the error is uncoded or a retryable transient platform error."""
     if status not in _TRANSIENT_HTTP_STATUSES:
         return False
-    return _extract_error_code(body) in _UNCODED_SERVER_CODES
+    code = _extract_error_code(body)
+    if code in _FATAL_CODES:
+        return False
+    if code in _UNCODED_SERVER_CODES or code in _TRANSIENT_5XX_CODES:
+        return True
+    return _error_fields(body).get("retryable") is True
+
+
+# Backwards-compatible alias for internal callers/tests.
+_is_uncoded_transient_http = _is_transient_http
 
 
 def _is_connect_before_send(exc: BaseException) -> bool:
@@ -188,10 +255,11 @@ def drop_reason(error: BaseException) -> str | None:
     """Why a failed episode should be dropped as a sample, or ``None`` when the error must reach the trainer.
 
     Dropped: a session that expired or was closed (410), a lost sandbox, the org's session cap outlasting the wait, a
-    refused terminal tool, a result that could not be read, an action whose outcome is unknown, and transient transport
-    or uncoded gateway errors (502/503/504). Raised: a refused key or route (401, 403), coded platform 503s (such as
-    ``rl_admissions_closed``), config/TLS/proxy errors, the test split, a cancelled session, and anything this client
-    does not recognise.
+    refused terminal tool, a result that could not be read, an action whose outcome is unknown, transient transport
+    errors, and transient gateway or coded platform 502/503/504 errors (such as ``sandbox_unavailable``,
+    ``sandbox_not_ready``, ``sandbox_start_unavailable``, ``response_too_large``). Raised: a refused request or key
+    (400, 401, 403, 404), fatal coded 503s (such as ``rl_admissions_closed``), config/TLS/proxy errors, the test
+    split, a cancelled session, and anything this client does not recognise.
     """
     if isinstance(error, ActionAmbiguous):
         return "action_ambiguous"
@@ -199,14 +267,17 @@ def drop_reason(error: BaseException) -> str | None:
         return "transport_error"
     if not isinstance(error, TrainerError):
         return None
-    if error.code in _FATAL_CODES or error.status in (401, 403):
+    if error.code in _FATAL_CODES or error.status in _FATAL_HTTP_STATUSES:
         return None
     if error.code in _DROP_CODES:
         return error.code
     if error.status == 410:
         return error.code or "session_closed"
-    if error.status in _TRANSIENT_HTTP_STATUSES and error.code in _UNCODED_SERVER_CODES:
-        return "transport_error"
+    if error.status in _TRANSIENT_HTTP_STATUSES:
+        if error.code in _UNCODED_SERVER_CODES:
+            return "transport_error"
+        if error.retryable:
+            return error.code or "transport_error"
     return None
 
 
@@ -761,7 +832,7 @@ class Episode:
                 if attempt == 0 and _is_transient_transport(exc):
                     continue
                 raise
-            if attempt == 0 and _is_uncoded_transient_http(status, body):
+            if attempt == 0 and _is_transient_http(status, body):
                 continue
             self._raise_for(status, body)
             return body
@@ -981,12 +1052,19 @@ class Episode:
             or (body if not fields else None)
         )
         named = f"{code}: {said}" if code else said
+        retryable = bool(fields.get("retryable", False))
         if status == 410:
             raise TrainerError(
-                f"this episode was already closed ({named})", code=code, status=status
+                f"this episode was already closed ({named})",
+                code=code,
+                status=status,
+                retryable=retryable,
             )
         raise TrainerError(
-            f"the service refused with {status}: {named}", code=code, status=status
+            f"the service refused with {status}: {named}",
+            code=code,
+            status=status,
+            retryable=retryable,
         )
 
 
