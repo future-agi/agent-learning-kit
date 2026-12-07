@@ -15,7 +15,14 @@ import logging
 import os
 import re
 import tokenize
-import tomllib
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # Python 3.10 fallback
+    try:
+        import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from functools import lru_cache
@@ -547,6 +554,8 @@ def _python_manifest_packages(path: Path) -> set[str] | None:
         return None
     found: set[str] = set()
     if path.name.lower() == "pyproject.toml":
+        if tomllib is None:
+            return set()
         try:
             doc = tomllib.loads(text)
         except (ValueError, tomllib.TOMLDecodeError):
