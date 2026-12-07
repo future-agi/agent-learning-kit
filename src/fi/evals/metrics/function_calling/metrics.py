@@ -350,9 +350,11 @@ class FunctionCallAccuracy(BaseMetric[FunctionCallInput]):
 
     Evaluates:
     - Function name match (weighted 40%)
-    - Parameter presence (weighted 30%)
+    - Parameter presence (weighted 30%; extra params count against it
+      unless ignore_extra_params is True)
     - Parameter value accuracy (weighted 30%)
 
+    For unordered multiple calls, extra actual calls lower the score.
     Returns overall score from 0.0 to 1.0.
     """
 
@@ -410,10 +412,16 @@ class FunctionCallAccuracy(BaseMetric[FunctionCallInput]):
         expected_params = set(expected.arguments.keys())
         actual_params = set(actual.arguments.keys())
 
-        if expected_params:
-            presence_score = len(expected_params & actual_params) / len(expected_params)
+        # Extra actual params count against presence unless ignore_extra_params.
+        scored_params = (
+            expected_params
+            if inputs.ignore_extra_params
+            else expected_params | actual_params
+        )
+        if scored_params:
+            presence_score = len(expected_params & actual_params) / len(scored_params)
         else:
-            presence_score = 1.0 if not actual_params or inputs.ignore_extra_params else 0.0
+            presence_score = 1.0
 
         details.append(f"params: {presence_score:.0%}")
 
@@ -492,11 +500,16 @@ class FunctionCallAccuracy(BaseMetric[FunctionCallInput]):
         # Penalize for missing calls
         coverage = len(matched_scores) / len(expected_calls)
         avg_match_score = sum(matched_scores) / len(matched_scores)
-        final_score = coverage * avg_match_score
+        # Penalize for extra calls beyond the matched expected ones
+        precision = min(1.0, len(matched_scores) / len(actual_calls))
+        final_score = coverage * avg_match_score * precision
 
         reason = f"Matched {len(matched_scores)}/{len(expected_calls)} calls, avg accuracy {avg_match_score:.1%}"
         if unmatched_expected:
             reason += f". Missing: {unmatched_expected}"
+        extra_calls = len(actual_calls) - len(matched_scores)
+        if extra_calls > 0:
+            reason += f". Extra calls: {extra_calls} of {len(actual_calls)}"
 
         return {
             "output": round(final_score, 4),
