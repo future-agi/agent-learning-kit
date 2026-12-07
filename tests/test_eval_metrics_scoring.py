@@ -8,10 +8,13 @@ that expects 0.0 also checks the reason, so an input that fails validation
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from fi.evals.metrics.agents import ToolSelectionAccuracy, TrajectoryScore
 from fi.evals.metrics.function_calling import FunctionCallAccuracy
+from fi.evals.metrics.structured import SchemaCompliance, StructuredInput
 
 
 def _score(metric, **inputs) -> float:
@@ -177,3 +180,90 @@ def test_trajectory_score_no_calls_loses_tool_component_when_tools_required():
     )
     # only the tool-selection component (weight 0.3) changes: 1.0 -> 0.0
     assert without_required - with_required == pytest.approx(0.3, abs=1e-3)
+
+
+# --- schema_compliance ------------------------------------------------------
+
+
+def _schema_result(response, schema, config=None):
+    """Return compute_one's dict (with schema_valid); evaluate must agree."""
+    metric = SchemaCompliance(config)
+    result = metric.compute_one(
+        StructuredInput(response=json.dumps(response), format="json", schema=schema)
+    )
+    assert _score(
+        metric, response=json.dumps(response), format="json", schema=schema
+    ) == pytest.approx(result["output"])
+    return result
+
+
+_ENUM_SCHEMA = {
+    "type": "object",
+    "required": ["status"],
+    "properties": {"status": {"type": "string", "enum": ["approved", "rejected"]}},
+}
+
+
+def test_schema_compliance_enum_violation_scores_below_full():
+    result = _schema_result({"status": "maybe"}, _ENUM_SCHEMA)
+    assert result["schema_valid"] is False
+    # 2 counted fields, 1 constraint error: 0.2 + 0.3 + 0.3 + 0.2 * 0.5
+    assert result["output"] == pytest.approx(0.9)
+
+
+def test_schema_compliance_additional_property_scores_below_full():
+    schema = {
+        "type": "object",
+        "properties": {"status": {"type": "string"}},
+        "additionalProperties": False,
+    }
+    result = _schema_result({"status": "ok", "note": "x"}, schema)
+    assert result["schema_valid"] is False
+    assert result["output"] == pytest.approx(0.9)
+
+
+def test_schema_compliance_pattern_violation_scores_below_full():
+    schema = {
+        "type": "object",
+        "properties": {"code": {"type": "string", "pattern": "^[A-Z]{3}$"}},
+    }
+    result = _schema_result({"code": "abc"}, schema)
+    assert result["schema_valid"] is False
+    assert result["output"] == pytest.approx(0.9)
+
+
+def test_schema_compliance_invalid_never_full_with_zero_constraint_weight():
+    config = {
+        "syntax_weight": 0.3,
+        "type_weight": 0.35,
+        "completeness_weight": 0.35,
+        "constraint_weight": 0.0,
+    }
+    result = _schema_result({"status": "maybe"}, _ENUM_SCHEMA, config)
+    assert result["schema_valid"] is False
+    # 0.3 + 0.35 + 0.35 rounds to 1.0, so the non-compliant cap applies
+    assert result["output"] == pytest.approx(0.9999)
+
+
+def test_schema_compliance_cap_does_not_clip_high_partial_scores():
+    schema = {
+        "type": "object",
+        "properties": {f"p{i}": {"type": "string"} for i in range(25)},
+    }
+    result = _schema_result({"p0": 1}, schema)
+    assert result["schema_valid"] is False
+    # 50 counted fields, 1 type error: 0.2 + 0.3 * 0.98 + 0.3 + 0.2
+    assert result["output"] == pytest.approx(0.994)
+
+
+def test_schema_compliance_compliant_and_missing_field_scores_unchanged():
+    assert _schema_result({"status": "approved"}, _ENUM_SCHEMA)["output"] == 1.0
+    schema = {
+        "type": "object",
+        "required": ["a", "b"],
+        "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+    }
+    result = _schema_result({"a": "x"}, schema)
+    assert result["schema_valid"] is False
+    # 4 counted fields, 1 missing: 0.2 + 0.3 + 0.3 * 0.75 + 0.2
+    assert result["output"] == pytest.approx(0.925)
