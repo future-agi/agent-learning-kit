@@ -1245,6 +1245,14 @@ class _GeneratedWorldActionAdapter:
         self.world.revert(self.baseline)
 
 
+def _baseline_world_digest(world) -> str:
+    """Fingerprint business-world state while ignoring harness-owned ``_alk_*`` tables."""
+    try:
+        return world_state_digest(world, source_only=True)
+    except TypeError:
+        return world_state_digest(world)
+
+
 async def _probe_runtime_readiness(
     *,
     job,
@@ -1279,7 +1287,7 @@ async def _probe_runtime_readiness(
             "runtime", "generated_runtime_plan_invalid: unsupported chat ingress"
         )
     baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
-    baseline_digest = world_state_digest(baseline) if compare_baseline else None
+    baseline_digest = _baseline_world_digest(baseline) if compare_baseline else None
     receipt = {
         "status": "failed",
         "candidate_hash": _generic_candidate_hash(source, authoring),
@@ -1311,10 +1319,12 @@ async def _probe_runtime_readiness(
                     restored = await factory.create(
                         runtime, rng=random.Random(job.seed or 0)
                     )
-                    if world_state_digest(restored) != baseline_digest:
+                    restored_digest = _baseline_world_digest(restored)
+                    if restored_digest != baseline_digest:
                         raise RuntimeValidationError(
                             "environment",
-                            "Readiness reset did not restore the baseline",
+                            f"Readiness reset did not restore the baseline "
+                            f"(baseline={baseline_digest}, restored={restored_digest})",
                         )
             except RuntimeValidationError:
                 raise
@@ -2078,7 +2088,7 @@ async def validate_once(
             if generic:
                 # A scenario that already passed against this exact baseline, bundle and
                 # invariants passes again, so a repair re-checks only what failed or changed.
-                baseline_state_digest = world_state_digest(baseline)
+                baseline_state_digest = _baseline_world_digest(baseline)
                 passed_path = authoring / "generic-harness" / "setup-checks-passed.json"
                 passed = (
                     set(json.loads(passed_path.read_text(encoding="utf-8")))
@@ -2142,7 +2152,7 @@ async def validate_once(
                 )
                 if (
                     baseline_state_digest is None
-                    or world_state_digest(reset_world) != baseline_state_digest
+                    or _baseline_world_digest(reset_world) != baseline_state_digest
                 ):
                     raise RuntimeValidationError(
                         "environment",
