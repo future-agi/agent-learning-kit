@@ -1908,6 +1908,33 @@ _RIDES = (
 )
 
 
+def test_dump_rewrites_skip_copy_rows_and_resume_after_the_terminator(tmp_path: Path):
+    file = tmp_path / "seed.sql"
+    disable = "ALTER TABLE public.riders DISABLE TRIGGER ALL;"
+    enable = "ALTER TABLE public.riders ENABLE TRIGGER ALL;"
+    next_disable = "ALTER TABLE public.trips DISABLE TRIGGER ALL;"
+    owner = "ALTER TABLE public.riders OWNER TO postgres;"
+    copy = f"COPY public.riders (name) FROM stdin;\n{enable}\n{owner}\nO'Brien\n\\.\n"
+    file.write_text(f"{disable}\n{copy}{enable}\n{next_disable}\n{owner}\n", encoding="utf-8")
+
+    migration, skipped = pr._without_ownership(file)
+    assert skipped == 1
+    try:
+        seed, toggles = pr._without_trigger_toggles(migration)
+        assert toggles == 3
+        try:
+            assert seed.read_text(encoding="utf-8") == (
+                f"SET session_replication_role = replica;  -- was: {disable}\n"
+                f"{copy}SET session_replication_role = DEFAULT;  -- was: {enable}\n"
+                f"SET session_replication_role = replica;  -- was: {next_disable}\n"
+                f"-- left out by the harness (ownership): {owner}\n"
+            )
+        finally:
+            seed.unlink()
+    finally:
+        migration.unlink()
+
+
 @real_postgres
 def test_a_pg_dump_data_only_disable_triggers_seed_builds_as_the_restricted_login(tmp_path: Path):
     """A seed written by `pg_dump --data-only --disable-triggers` (trips before riders, triggers suspended) builds as
@@ -1920,7 +1947,7 @@ def test_a_pg_dump_data_only_disable_triggers_seed_builds_as_the_restricted_logi
     run("postgres", f'CREATE DATABASE "{source}"')
     try:
         run(source, _RIDES + "INSERT INTO public.riders VALUES (1, 'ada'); INSERT INTO public.trips VALUES (7, 1);")
-        run(source, "UPDATE public.riders SET name = 'ada'")
+        run(source, "UPDATE public.riders SET name = 'O''Brien'")
         dumped = subprocess.run(
             ["pg_dump", "--data-only", "--disable-triggers", "--table=public.riders", "--table=public.trips",
              f"--host={parts.hostname}", f"--port={parts.port}", f"--username={parts.username}", source],
@@ -1933,7 +1960,7 @@ def test_a_pg_dump_data_only_disable_triggers_seed_builds_as_the_restricted_logi
         )
         (tmp_path / "seed.sql").write_text(dumped, encoding="utf-8")
         build()
-        assert run(baseline, "SELECT id, name FROM public.riders") == [(1, "ada")]
+        assert run(baseline, "SELECT id, name FROM public.riders") == [(1, "O'Brien")]
         assert run(baseline, "SELECT id, rider FROM public.trips") == [(7, 1)]
     finally:
         run("postgres", f'DROP DATABASE IF EXISTS "{source}" WITH (FORCE)')

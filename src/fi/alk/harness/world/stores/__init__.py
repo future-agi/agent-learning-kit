@@ -65,6 +65,8 @@ class Snapshot:
     # What the engine's own definitions were (a digest per kind), where it reports them: a reset that leaves them
     # other than this did not put the world back.
     catalog: dict[str, str] = field(default_factory=dict)
+    # Disk rows have JSON values rather than the driver's native types.
+    from_disk: bool = field(default=False, compare=False, repr=False)
 
     def counts(self) -> dict[str, int]:
         return {name: len(rows) for name, rows in self.rows.items()}
@@ -186,6 +188,10 @@ class Held:
         """Empty it, by restoring a snapshot that holds nothing."""
         self.restore(Snapshot())  # type: ignore[attr-defined]
 
+    @staticmethod
+    def _snapshot_text(value: Any) -> str:
+        return str(value)
+
     def save_to(self, path: str | Path) -> None:
         import json
 
@@ -202,7 +208,7 @@ class Held:
                     "counters": frozen.counters,
                 },
                 indent=2,
-                default=str,
+                default=self._snapshot_text,
             ),
             encoding="utf-8",
         )
@@ -217,7 +223,7 @@ class Held:
         for script in kept.get("schema") or []:
             self.apply(script)  # type: ignore[attr-defined]
         self.restore(
-            Snapshot(rows=kept.get("rows") or {}, counters=kept.get("counters") or {})
+            Snapshot(rows=kept.get("rows") or {}, counters=kept.get("counters") or {}, from_disk=True)
         )  # type: ignore[attr-defined]
 
     def close(self) -> None:

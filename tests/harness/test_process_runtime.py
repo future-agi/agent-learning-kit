@@ -330,17 +330,8 @@ def test_a_datadir_copy_managed_engine_is_per_world_not_job_shared() -> None:
     assert plan.port_for("postgres", 1) == 15100
 
 
-def test_a_managed_engine_with_no_seed_entry_at_all_defaults_to_per_world() -> None:
-    """§2b: "per-world is the only safe default" when a managed engine has no `seed.stores`
-    entry — a shared engine one world reset could otherwise corrupt for the others.
-
-    T4, p5-round1-review: a REDIS capability with no store entry (§2c: implicitly `empty`, safe
-    with no `seed` block at all) rather than the old postgres one — a postgres capability with no
-    store entry is preflight-*invalid* (`seed_missing`), so the old fixture proved this branch on
-    a manifest that could never reach the provisioner for real. `postgres`'s own `seed.stores`
-    entry (`template_database`) is left in place, unrelated to the branch under test.
-    """
-    manifest = _manifest(
+def _manifest_with_storeless_redis() -> EnvironmentBundleV2:
+    return _manifest(
         lambda body: {
             **body,
             "processes": [
@@ -364,7 +355,10 @@ def test_a_managed_engine_with_no_seed_entry_at_all_defaults_to_per_world() -> N
             },
         }
     )
-    plan = pr.plan_ports(manifest, instances=2)
+
+
+def test_a_managed_engine_with_no_seed_entry_at_all_defaults_to_per_world() -> None:
+    plan = pr.plan_ports(_manifest_with_storeless_redis(), instances=2)
     assert not plan.is_job_shared("cache")
     assert plan.port_for("cache", 0) != plan.port_for("cache", 1)
 
@@ -5440,6 +5434,33 @@ def test_reset_world_terminates_only_per_world_handles(tmp_path: Path) -> None:
     assert (
         healthy is True
     )  # SqlSpy answers `SELECT 1` -> 1 by default (no `answers` override).
+
+
+def test_reset_stops_storeless_redis_before_replacing_it(tmp_path: Path) -> None:
+    manifest = _manifest_with_storeless_redis()
+    redis_handles: list[FakeHandle] = []
+
+    def runner(argv, **kwargs):
+        handle = FakeHandle()
+        if argv[0] == "redis-server":
+            assert not any(previous.is_running() for previous in redis_handles)
+            redis_handles.append(handle)
+        return handle
+
+    ctx = _spawn_context(manifest, bundle_dir=tmp_path, work_directory=tmp_path, runner=runner)
+    frozen = pr.freeze_baseline(manifest, bundle_digest=manifest.digest, context=ctx)
+    world = pr._clone_or_reset_world(
+        manifest, 0, context=ctx, baseline=frozen.build_output,
+        job_shared_handles=frozen.job_shared_handles, existing_handles={},
+    )
+    handles, healthy = pr.reset_world(
+        manifest, 0, context=ctx, baseline=frozen.build_output,
+        job_shared_handles=frozen.job_shared_handles, existing_handles=world.handles,
+        keep_processes=True,
+    )
+    assert healthy
+    assert redis_handles == [world.handles["cache"].handle, handles["cache"].handle]
+    assert handles["postgres"] is world.handles["postgres"]
 
 
 def test_reset_world_sentinel_failure_reports_unhealthy_without_raising(

@@ -100,7 +100,7 @@ from .world_door import (
     SEED_SENTINEL_QUERY,
     PostgresLog,
 )
-from .bundle_sql import BundleSqlRefused, run_bundle_sql
+from .bundle_sql import BundleSqlRefused, bundle_statements, run_bundle_sql
 from .job import FailureCause, FailureDomain
 from .job import HarnessJobMetadata
 from .job import HarnessStage
@@ -4473,75 +4473,46 @@ _OWNERSHIP_ONLY = re.compile(
     rf"|COMMENT ON EXTENSION {_IDENT} IS '(?:[^']|'')*';"
     r")\s*$"
 )
-_TOKEN = re.compile(r"--|/\*|\*/|'|\"|\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$")
 
 
-def _sql_state_after(line: str, state: str | None) -> str | None:
-    """Where a line leaves the SQL lexer: None between statements' text, or inside a "'" string, a '"' name, a
-    block comment ("/*" with its depth) or a dollar-quoted body (its tag). Dollar tags count only outside comments,
-    strings and names, and a "--" comment ends with its line."""
-    position = 0
-    while True:
-        if state is not None and state.startswith("$"):
-            closing = line.find(state, position)
-            if closing < 0:
-                return state
-            position, state = closing + len(state), None
-            continue
-        match = _TOKEN.search(line, position)
-        if match is None:
-            return state
-        token, position = match.group(), match.end()
-        if state is None:
-            if token == "--":
-                return None
-            if token == "/*":
-                state = "/*1"
-            elif token in ("'", '"'):
-                state = token
-            elif token.startswith("$"):
-                before = line[match.start() - 1] if match.start() else " "
-                if not (before.isalnum() or before in "_$"):
-                    state = token
-        elif state in ("'", '"'):
-            if token == state:
-                if line.startswith(state, position):
-                    position += 1
-                else:
-                    state = None
-        elif state.startswith("/*"):
-            depth = int(state[2:]) + (1 if token == "/*" else -1 if token == "*/" else 0)
-            state = f"/*{depth}" if depth else None
-
-
-def _without_ownership(file: Path) -> tuple[Path, int]:
-    """A migration file without the dump's ownership and extension-comment statements, and how many it left out; the
-    file itself when it has none. Only a line that starts outside any string, comment or dollar-quoted body is
-    considered."""
+def _rewrite_dump_statements(
+    file: Path, pattern: re.Pattern[str], replacement: Callable[[re.Match[str]], str], prefix: str
+) -> tuple[Path, int]:
+    """Rewrite only whole, single-line SQL statements. COPY rows and function bodies stay verbatim."""
     if file.suffix.lower() != ".sql":
         return file, 0
     try:
-        lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
+        with file.open(encoding="utf-8-sig") as source:
+            lines = source.readlines()
     except (OSError, UnicodeDecodeError):
         return file, 0
-    kept: list[str] = []
-    state: str | None = None
-    skipped = 0
-    for line in lines:
-        if state is None and _OWNERSHIP_ONLY.match(line):
-            skipped += 1
-            kept.append("-- left out by the harness (ownership): " + line.strip() + "\n")
-            continue
-        kept.append(line)
-        state = _sql_state_after(line, state)
-    if not skipped:
+    if not any(pattern.match(line) for line in lines):
         return file, 0
-    descriptor, name = tempfile.mkstemp(prefix="migration-", suffix=".sql")
+    changed = 0
+    try:
+        for kind, statement, _, number in bundle_statements("".join(lines)):
+            if kind != "sql" or statement != lines[number - 1].rstrip():
+                continue
+            if match := pattern.fullmatch(statement):
+                lines[number - 1] = replacement(match) + "\n"
+                changed += 1
+    except ValueError:
+        # The executor reports an unterminated COPY at its original line.
+        pass
+    if not changed:
+        return file, 0
+    descriptor, name = tempfile.mkstemp(prefix=prefix, suffix=".sql")
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.writelines(kept)
-    # The store's own user runs psql on it.
+        handle.writelines(lines)
     os.chmod(name, 0o644)
-    return Path(name), skipped
+    return Path(name), changed
+
+
+def _without_ownership(file: Path) -> tuple[Path, int]:
+    """A migration file without the dump's ownership and extension-comment statements."""
+    return _rewrite_dump_statements(
+        file, _OWNERSHIP_ONLY, lambda match: "-- left out by the harness (ownership): " + match[0], "migration-"
+    )
 
 
 # A data dump's `--disable-triggers` lines, as pg_dump writes them: only a superuser may suspend the system's own
@@ -4553,31 +4524,11 @@ _TRIGGER_TOGGLE = re.compile(rf"^ALTER TABLE (?:ONLY )?{_QUALIFIED} (DISABLE|ENA
 def _without_trigger_toggles(file: Path) -> tuple[Path, int]:
     """A file whose dump DISABLE / ENABLE TRIGGER ALL lines each become a replica-mode switch in place (replica mode
     suspends the same triggers and foreign-key checks), and how many it changed. The file itself when it has none."""
-    if file.suffix.lower() != ".sql":
-        return file, 0
-    try:
-        lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
-    except (OSError, UnicodeDecodeError):
-        return file, 0
-    kept: list[str] = []
-    state: str | None = None
-    changed = 0
-    for line in lines:
-        toggle = _TRIGGER_TOGGLE.match(line) if state is None else None
-        if toggle:
-            changed += 1
-            mode = "replica" if toggle.group(1) == "DISABLE" else "DEFAULT"
-            kept.append(f"SET session_replication_role = {mode};  -- was: {line.strip()}\n")
-            continue
-        kept.append(line)
-        state = _sql_state_after(line, state)
-    if not changed:
-        return file, 0
-    descriptor, name = tempfile.mkstemp(prefix="seed-", suffix=".sql")
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.writelines(kept)
-    os.chmod(name, 0o644)
-    return Path(name), changed
+    def switch(toggle: re.Match[str]) -> str:
+        mode = "replica" if toggle[1] == "DISABLE" else "DEFAULT"
+        return f"SET session_replication_role = {mode};  -- was: {toggle[0]}"
+
+    return _rewrite_dump_statements(file, _TRIGGER_TOGGLE, switch, "seed-")
 
 
 def _run_sql_as_login(
@@ -7215,6 +7166,11 @@ def _clone_or_reset_world(
             if name not in job_shared_handles
         )
         and _stores_reset_in_place(manifest)
+        and all(
+            process.name in job_shared_handles
+            for process in manifest.processes
+            if isinstance(process, ManagedProcess)
+        )
         and not any(
             isinstance(p, SourceProcess) and p.workspaces for p in manifest.processes
         )
