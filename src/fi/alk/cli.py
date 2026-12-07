@@ -4788,6 +4788,7 @@ _CONTRACT_FINDING_TOKENS = (
     "simulation_contract_invalid", "cast_role_unknown", "counterpart_misclassified",
     "objective_guards_missing", "world_kind_unsupported", "tool_mock_level_undeclared",
     "tool_mock_replay_missing", "tool_mock_live_unkeyed", "world_kind_refusal",
+    "no_evaluator_wired",
 )
 
 
@@ -4803,7 +4804,11 @@ def _contract_finding_from_error(message: str) -> dict:
         "type": token,
         "level": "error",
         "reason": message.splitlines()[0] if message else token,
-        "remediation": "see the simulation contract docs (agent-learn simulation validate)",
+        "remediation": (
+            "pass a cell_scorer to fi.alk.practice.run_practice_loop"
+            if token == "no_evaluator_wired"
+            else "see the simulation contract docs (agent-learn simulation validate)"
+        ),
     }
 
 

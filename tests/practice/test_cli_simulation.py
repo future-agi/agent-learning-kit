@@ -106,12 +106,14 @@ def _practice_manifest(tmp_path):
     return _write(tmp_path, "pl.json", m)
 
 
-def test_practice_run(tmp_path, capsys):
+def test_practice_run_refuses_without_evaluator(tmp_path, capsys):
     path = _practice_manifest(tmp_path)
     rc = cli.main(["practice", "run", path])
     out = json.loads(capsys.readouterr().out)
-    assert rc == 0
-    assert out["status"] == "ran"
+    assert rc == out["exit_code"] == 1
+    assert out["status"] == "refused"
+    assert out["findings"][0]["type"] == "no_evaluator_wired"
+    assert "result" not in out
 
 
 def test_practice_ladder_missing_store_refuses(tmp_path, capsys):
