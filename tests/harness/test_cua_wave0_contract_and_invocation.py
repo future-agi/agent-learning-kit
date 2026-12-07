@@ -1098,3 +1098,22 @@ def test_local_host_runtime_limits_satisfies_cua_admission():
         environment_needs=("browser",),
     )
     assert admitted >= 1
+
+
+def test_python_repo_with_companion_package_json_not_refused_as_non_python(tmp_path):
+    """Python repos with companion package.json (e.g. Moodle-Agent using @playwright/mcp)
+    and main.py at root must not fail with runtime_language_unsupported."""
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "main.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"dependencies":{"@playwright/mcp":"1.0.0"}}\n', encoding="utf-8")
+    proc = _plan_source_process(
+        tmp_path,
+        language="python",
+        name="agent",
+        root=tmp_path,
+        entry="main.py",
+        control=True,
+        needs_secrets=False,
+    )
+    assert proc.name == "agent"

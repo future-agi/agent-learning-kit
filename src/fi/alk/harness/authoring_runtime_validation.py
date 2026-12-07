@@ -1300,7 +1300,9 @@ async def _probe_runtime_readiness(
                 local_auth_values=getattr(runtime, "_local_auth_values", None),
                 tools=_tools(contract) if interface.include_tools else (),
                 timeout=agent_chat_timeout_seconds(job)
-                or _chat_target_timeout_seconds(),
+                or _chat_target_timeout_seconds(
+                    has_surface=bool(contract.environment_needs)
+                ),
             )
         finally:
             try:
@@ -1965,7 +1967,9 @@ async def validate_once(
                             tools=_tools(contract) if interface.include_tools else (),
                             scenario_id=representative.scenario_id,
                             timeout=agent_chat_timeout_seconds(job)
-                            or _chat_target_timeout_seconds(),
+                            or _chat_target_timeout_seconds(
+                                has_surface=bool(contract.environment_needs)
+                            ),
                         )
                         # A test message can call tools too; then ask for the rest.
                         try:

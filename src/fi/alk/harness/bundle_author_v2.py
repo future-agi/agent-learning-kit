@@ -1481,14 +1481,17 @@ def _plan_python(
     context_excludes: tuple[str, ...] = (),
     run_folder: Path | None = None,
 ) -> SourceProcess:
+    excluded_names = {Path(p).name for p in context_excludes}
     if (
         run_override
         and Path(run_override[0]).name in {"node", "npm", "pnpm", "yarn", "bun", "deno"}
     ) or (
         (root / "package.json").is_file()
+        and "package.json" not in excluded_names
         and not any(
             (root / name).is_file() for name in ("pyproject.toml", "requirements.txt")
         )
+        and not any(root.glob("*.py"))
     ):
         raise BundleAuthorError(
             f"runtime_language_unsupported: {name} requires a non-Python installer"
