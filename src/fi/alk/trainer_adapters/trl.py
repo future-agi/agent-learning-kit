@@ -1,0 +1,166 @@
+"""TRL: a Future AGI environment as a ``GRPOTrainer(environment_factory=...)`` class (TRL 1.19, extra ``trainer-trl``).
+
+    from trl import GRPOConfig, GRPOTrainer
+    from fi.alk.trainer_adapters.trl import environment_factory, train_dataset
+
+    Env = environment_factory("retail@retail_base", split="train")
+    trainer = GRPOTrainer(
+        model=..., args=GRPOConfig(...), train_dataset=train_dataset("retail@retail_base", split="train"),
+        environment_factory=Env,
+    )
+
+TRL creates one instance per rollout, calls ``reset(**row)`` to open the episode, gives the model the instance's public
+methods as tools, and reads ``get_reward()`` as a reward column. An ungraded or lost episode returns ``None``; TRL keeps
+such a row out of its group's mean and std and gives it no advantage (``grpo_trainer.py`` ``unscorable_mask``), as long
+as no other reward function scores that row. Do not add a reward function that returns a number for every row.
+"""
+
+from __future__ import annotations
+
+import inspect
+import re
+from contextlib import ExitStack
+from typing import Any, Mapping
+
+from .. import trainer as sdk
+from ._core import DEFAULT_MAX_CONCURRENT_SESSIONS, Dropped, RewardFn, SessionGate, classify, label, observation
+
+_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_JSON_TYPES: Mapping[str, type] = {"string": str, "integer": int, "number": float, "boolean": bool, "array": list,
+                                   "object": dict}
+_RESERVED = {"reset", "get_reward"}
+
+
+class FutureAgiEnvironment:
+    """One rollout's episode. Subclassed per environment by ``environment_factory``, which adds the tool methods."""
+
+    environment: str = ""
+    split: str = "train"
+    sdk_options: Mapping[str, Any] = {}
+    reward_fn: RewardFn | None = None
+    gate: SessionGate
+
+    def __init__(self) -> None:
+        self._stack: ExitStack | None = None
+        self._episode: sdk.Episode | None = None
+        self._ended = False
+        self.dropped: Dropped | None = None
+        self.result: sdk.EpisodeResult | None = None
+
+    def _close(self) -> None:
+        stack, self._stack, self._episode = self._stack, None, None
+        if stack is not None:
+            stack.close()
+
+    def _lost(self, error: BaseException) -> None:
+        self.dropped = classify(error)  # re-raises what must stop the run
+        self._close()
+
+    def reset(self, task_index: int | None = None, task: str | None = None, **_: Any) -> str | None:
+        self._close()
+        self._ended, self.dropped, self.result = False, None, None
+        stack = ExitStack()
+        try:
+            stack.enter_context(self.gate.sync_slot())
+            opening: dict[str, Any] = {"task": task} if task is not None else {"index": int(task_index or 0)}
+            self._episode = stack.enter_context(
+                sdk.episode(self.environment, split=self.split, **opening, **dict(self.sdk_options))
+            )
+            self._stack = stack
+            return self._episode.prompt()
+        except Exception as error:
+            stack.close()
+            self._stack = None
+            self._lost(error)
+            return None
+
+    def _call(self, tool: str, arguments: dict[str, Any]) -> str:
+        if self._episode is None or self._ended:
+            return "error: this episode is over; no more tool calls"
+        try:
+            result = self._episode.call(tool, **arguments)
+        except Exception as error:
+            self._lost(error)
+            return "error: the episode was lost"
+        self._ended = result.finished
+        return observation(result)
+
+    def get_reward(self) -> float | None:
+        """The rollout's label, or ``None`` when it has none. Releases the episode either way."""
+        try:
+            if self._episode is not None and self.dropped is None:
+                self.result = self._episode.finish()
+        except Exception as error:
+            self._lost(error)
+        finally:
+            self._close()
+        return None if self.dropped is not None else label(self.result, self.reward_fn)
+
+
+def _tool_method(spec: Mapping[str, Any]) -> Any:
+    """A typed method for one tool, with a Google-style docstring, so TRL can build the model's tool schema."""
+    name = str(spec["name"])
+    schema = spec.get("input_schema") or spec.get("parameters") or {}
+    properties: Mapping[str, Mapping[str, Any]] = schema.get("properties") or {}
+    required = set(schema.get("required") or [])
+    ordered = sorted(properties.items(), key=lambda item: item[0] not in required)
+    if not all(_IDENTIFIER.match(p) for p, _ in ordered):
+        return None
+    params = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    annotations: dict[str, Any] = {"return": str}
+    lines = []
+    for pname, pdef in ordered:
+        annotations[pname] = _JSON_TYPES.get(str(pdef.get("type")), str)
+        default = inspect.Parameter.empty if pname in required else pdef.get("default")
+        params.append(inspect.Parameter(pname, inspect.Parameter.KEYWORD_ONLY, default=default,
+                                        annotation=annotations[pname]))
+        lines.append(f"        {pname}: {str(pdef.get('description') or pname).splitlines()[0]}")
+
+    def method(self: FutureAgiEnvironment, **arguments: Any) -> str:
+        return self._call(name, {k: v for k, v in arguments.items() if v is not None})
+
+    method.__name__ = method.__qualname__ = name
+    method.__signature__ = inspect.Signature(params, return_annotation=str)  # type: ignore[attr-defined]
+    method.__annotations__ = annotations
+    method.__doc__ = str(spec.get("description") or f"Call {name}.") + (
+        "\n\n    Args:\n" + "\n".join(lines) if lines else "")
+    return method
+
+
+def environment_factory(
+    environment: str,
+    *,
+    split: str = "train",
+    max_concurrent_sessions: int = DEFAULT_MAX_CONCURRENT_SESSIONS,
+    reward_fn: RewardFn | None = None,
+    tools: list[Mapping[str, Any]] | None = None,
+    **sdk_options: Any,
+) -> type[FutureAgiEnvironment]:
+    """A class for ``environment_factory``. Reads the tools from one short episode unless ``tools`` is given."""
+    if tools is None:
+        with sdk.episode(environment, split=split, index=0, **{**sdk_options, "keepalive_seconds": None}) as probe:
+            tools = probe.tools()
+            terminal = probe.terminal_tool
+    else:
+        terminal = None
+    namespace: dict[str, Any] = {
+        "environment": environment, "split": split, "sdk_options": dict(sdk_options),
+        "reward_fn": staticmethod(reward_fn) if reward_fn else None,
+        "gate": SessionGate.for_process(max_concurrent_sessions),
+    }
+    for spec in tools:
+        name = str(spec.get("name") or "")
+        if name and name not in _RESERVED and name != terminal and _IDENTIFIER.match(name):
+            if (method := _tool_method(spec)) is not None:
+                namespace[name] = method
+    return type(f"FutureAgi_{re.sub(r'[^A-Za-z0-9]', '_', environment)}", (FutureAgiEnvironment,), namespace)
+
+
+def train_dataset(environment: str, *, split: str = "train", **sdk_options: Any) -> Any:
+    """One row per task in the split, as a ``datasets.Dataset``; ``reset`` opens the row's task."""
+    from datasets import Dataset  # lazy: an extra of ``trainer-trl``
+
+    handles = sdk.tasks(environment, split=split, **sdk_options)
+    return Dataset.from_list(
+        [{"prompt": [{"role": "user", "content": ""}], "task": handle} for handle in handles]
+    )

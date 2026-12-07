@@ -1,0 +1,214 @@
+"""What every adapter shares: the session gate, the error rules, and driving one episode from a model's tool calls."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import warnings
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Callable, Iterator, Mapping, Sequence
+
+from ..trainer import ActionAmbiguous, EpisodeResult, TrainerError, ToolResult, drop_reason
+
+# Sessions one process holds at once, unless the trainer says otherwise.
+DEFAULT_MAX_CONCURRENT_SESSIONS = 16
+# Live sessions an organisation holds across all its processes (HTTP 429 rl_session_limit past it).
+ORG_SESSION_LIMIT = 20
+# The code a cancelled session answers with: the run was stopped on our side, so carrying on is pointless.
+CANCELLED_CODE = "session_cancelled"
+
+RewardFn = Callable[[EpisodeResult], "float | None"]
+
+
+class RunStopped(TrainerError):
+    """The run was cancelled on the platform; the trainer should stop rather than open more sessions."""
+
+
+@dataclass(frozen=True)
+class Dropped:
+    """A sample that carries no label: ungraded, or its episode was lost. It must not move the update."""
+
+    reason: str
+
+
+def classify(error: BaseException) -> Dropped:
+    """Turn a failed episode into a dropped sample, or re-raise what must reach the trainer.
+
+    Cancellation is re-raised untouched. A cancelled session raises ``RunStopped``. A refused key or route, the test
+    split, and anything unrecognised are re-raised as they are.
+    """
+    if isinstance(error, TrainerError) and error.code == CANCELLED_CODE:
+        raise RunStopped(str(error), code=CANCELLED_CODE, status=error.status) from error
+    reason = drop_reason(error)
+    if reason is None:
+        raise error
+    return Dropped(reason)
+
+
+def label(result: EpisodeResult | None, reward_fn: RewardFn | None = None) -> float | None:
+    """The training label of a finished episode, or ``None`` when it has none. Never 0.0 for "no label"."""
+    if result is None or not result.usable:
+        return None
+    return reward_fn(result) if reward_fn is not None else result.reward
+
+
+def neutral_rewards(step_totals: Sequence[float], labels: Sequence[float | None]) -> list[float]:
+    """Final rewards for a group centred on its plain mean: an unlabelled sample is given the graded samples' mean
+    total, so it moves no one else's advantage (and its own advantage is 0)."""
+    graded = [s + lab for s, lab in zip(step_totals, labels) if lab is not None]
+    centre = sum(graded) / len(graded) if graded else 0.0
+    return [lab if lab is not None else centre - s for s, lab in zip(step_totals, labels)]
+
+
+def group_advantages(
+    scores: Sequence[float], live: Sequence[bool], groups: Sequence[Any], *, epsilon: float = 1e-6, scale: bool = True
+) -> list[float]:
+    """GRPO advantages with dead samples left out of their group's mean and std, and given 0.
+
+    ``live`` is False for a sample with no label (its tokens are all masked). A group with one live sample gets 0,
+    as GRPO gives a single-sample group.
+    """
+    by_group: dict[Any, list[float]] = {}
+    for score, alive, group in zip(scores, live, groups):
+        if alive:
+            by_group.setdefault(group, []).append(float(score))
+    stats: dict[Any, tuple[float, float]] = {}
+    for group, values in by_group.items():
+        if len(values) < 2:
+            stats[group] = (values[0], 1.0)
+            continue
+        mean = sum(values) / len(values)
+        std = (sum((v - mean) ** 2 for v in values) / (len(values) - 1)) ** 0.5  # unbiased, as torch.std
+        stats[group] = (mean, std)
+    out = []
+    for score, alive, group in zip(scores, live, groups):
+        if not alive:
+            out.append(0.0)
+            continue
+        mean, std = stats[group]
+        out.append((score - mean) / (std + epsilon) if scale else score - mean)
+    return out
+
+
+class SessionGate:
+    """Caps the sessions one process holds. One gate per process, shared by every adapter instance in it.
+
+    The organisation's cap is per organisation, not per process: with N processes use ``20 // N``.
+    """
+
+    _shared: "SessionGate | None" = None
+    _shared_lock = threading.Lock()
+
+    def __init__(self, limit: int = DEFAULT_MAX_CONCURRENT_SESSIONS) -> None:
+        if limit < 1:
+            raise ValueError("max_concurrent_sessions must be at least 1")
+        if limit > ORG_SESSION_LIMIT:
+            warnings.warn(
+                f"max_concurrent_sessions={limit} is above the organisation's {ORG_SESSION_LIMIT} live sessions; "
+                "the rest will wait for room",
+                stacklevel=3,
+            )
+        self.limit = limit
+        self._threads = threading.BoundedSemaphore(limit)
+        self._loops: dict[int, asyncio.Semaphore] = {}
+        self._lock = threading.Lock()
+        self.active = 0
+        self.peak = 0
+
+    @classmethod
+    def for_process(cls, limit: int = DEFAULT_MAX_CONCURRENT_SESSIONS) -> "SessionGate":
+        """The process's gate. A second adapter asking for a different limit gets the smaller of the two."""
+        with cls._shared_lock:
+            gate = cls._shared
+            if gate is None:
+                gate = cls._shared = SessionGate(limit)
+            elif limit < gate.limit:
+                warnings.warn(
+                    f"this process's sessions are already capped at {gate.limit}; lowering it to {limit}",
+                    stacklevel=2,
+                )
+                gate = cls._shared = SessionGate(limit)
+            return gate
+
+    @classmethod
+    def _reset_for_tests(cls) -> None:
+        cls._shared = None
+
+    def _enter(self) -> None:
+        with self._lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+
+    def _exit(self) -> None:
+        with self._lock:
+            self.active -= 1
+
+    @asynccontextmanager
+    async def slot(self) -> AsyncIterator[None]:
+        loop = id(asyncio.get_running_loop())
+        with self._lock:
+            sem = self._loops.setdefault(loop, asyncio.Semaphore(self.limit))
+        async with sem:
+            self._enter()
+            try:
+                yield
+            finally:
+                self._exit()
+
+    @contextmanager
+    def sync_slot(self) -> Iterator[None]:
+        with self._threads:
+            self._enter()
+            try:
+                yield
+            finally:
+                self._exit()
+
+
+def parse_arguments(arguments: Any) -> dict[str, Any] | str:
+    """A model's tool arguments as a dict, or the reason they could not be read (fed back to the model)."""
+    if isinstance(arguments, Mapping):
+        return dict(arguments)
+    if arguments in (None, ""):
+        return {}
+    try:
+        parsed = json.loads(arguments)
+    except (TypeError, ValueError) as exc:
+        return f"the arguments were not valid JSON: {exc}"
+    return parsed if isinstance(parsed, dict) else "the arguments must be a JSON object"
+
+
+def observation(result: ToolResult) -> str:
+    """What the model sees after a tool call. A refusal is an observation the model can learn from, not an error."""
+    if not result.ok:
+        return f"error: {result.error}" + (f" ({result.reason})" if result.reason else "")
+    if result.output is None:
+        return "(no output)"
+    return result.output if isinstance(result.output, str) else json.dumps(result.output)
+
+
+async def act(episode: Any, name: str, arguments: Any) -> tuple[str, bool]:
+    """Run one model tool call on an ``AsyncEpisode``: (observation, whether the episode ended)."""
+    parsed = parse_arguments(arguments)
+    if isinstance(parsed, str):
+        return f"error: {parsed}", False
+    result = await episode.call(name, **parsed)
+    return observation(result), result.finished
+
+
+__all__ = [
+    "ActionAmbiguous",
+    "CANCELLED_CODE",
+    "DEFAULT_MAX_CONCURRENT_SESSIONS",
+    "Dropped",
+    "ORG_SESSION_LIMIT",
+    "RunStopped",
+    "SessionGate",
+    "act",
+    "classify",
+    "label",
+    "observation",
+    "parse_arguments",
+]
