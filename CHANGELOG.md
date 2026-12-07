@@ -4,6 +4,7 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Evaluation calls (`Evaluator.evaluate`) now read a stopped batch directly from `completed_results` and `failed_index` in the response body regardless of HTTP status, keeping finished items without resending the batch and always returning one result per input item; HTTP 400 responses are no longer retried, while 500 responses without completed results are still retried. `BatchRunResult` now exposes an optional `stopped_status_code: Optional[int] = None` field holding the HTTP status of a response that stopped a batch partway, and `EvalResult` now exposes optional `skipped_step` and `refusal_code` fields reported by the API. For `EvalDelegateScanner`, a 500 response carrying a graded row now decides by that row's verdict where `fail_open` decided before: a `"Failed"` row now blocks even with `fail_open=True`, and a `"Passed"` row now passes even with `fail_open=False`.
 - `Protect.protect` reports a check that did not run as `"failed"` with a `refusals` entry instead of `"passed"`:
   a rule check that times out, runs out of the time budget (`timeout=0` included), raises, or gets no readable
   verdict. New refusal codes: `timeout`, `budget_exhausted`, `no_verdict`, `check_error`, `transport` and
@@ -131,6 +132,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   link keep running without re-adapting because the pre-run drift check also accepts fingerprints
   from the previous cleaning rule (rolling back to an older kit still refuses bindings newly adapted
   after this change).
+- A malformed address in text fetched from Vapi or Retell (such as `https://[bad`) no longer raises
+  `ValueError`: inspection replaces it with `[redacted]`, and the pre-run drift check compares it like
+  any other text.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`

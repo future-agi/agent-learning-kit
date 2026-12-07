@@ -27,6 +27,7 @@ from fi.utils.constants import (
 )
 from fi.utils.errors import (
     DatasetNotFoundError,
+    EvaluationBadRequestError,
     EvaluationBatchDenied,
     EvaluationRefused,
     InvalidAuthError,
@@ -55,11 +56,13 @@ _NEVER_CONNECTED = (NewConnectionError, NameResolutionError, ConnectTimeoutError
 
 # Errors raised at once and never sent again, whatever the method: a missing
 # dataset, a batch refused partway (the finished items would run, and be
-# charged, again), and a refusal, which is final.
+# charged, again), and a refusal (a 400 included: resending it repeats the
+# same failure), which is final.
 _RAISE_AT_ONCE = (
     DatasetNotFoundError,
     EvaluationBatchDenied,
     EvaluationRefused,
+    EvaluationBadRequestError,
     InvalidAuthError,
 )
 
@@ -202,7 +205,8 @@ class HttpClient:
 
             except Exception as exc:
                 # A partially-executed batch must not be resent: the finished
-                # items would run (and be charged) again. A refusal is final.
+                # items would run (and be charged) again. A refusal (a 400
+                # included) is final.
                 if isinstance(exc, _RAISE_AT_ONCE):
                     raise
                 if last_attempt:

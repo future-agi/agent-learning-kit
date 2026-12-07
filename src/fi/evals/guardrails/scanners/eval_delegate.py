@@ -409,13 +409,22 @@ class EvalDelegateScanner(BaseScanner):
         return None
 
     @staticmethod
-    def _is_refusal(eval_result: Any) -> bool:
+    def _is_refusal_status(status: Any) -> bool:
+        """True when an HTTP status represents a server refusal."""
+        # Any 4xx but a 408 timeout, as for Protect.
+        return (
+            isinstance(status, int)
+            and not isinstance(status, bool)
+            and 400 <= status < 500
+            and status != 408
+        )
+
+    @classmethod
+    def _is_refusal(cls, eval_result: Any) -> bool:
         """True when a cloud result with no output is a server refusal."""
         if getattr(eval_result, "output", None) is not None:
             return False
-        status = getattr(eval_result, "status_code", None)
-        # Any 4xx but a 408 timeout, as for Protect.
-        return isinstance(status, int) and 400 <= status < 500 and status != 408
+        return cls._is_refusal_status(getattr(eval_result, "status_code", None))
 
     def _evaluate_category(
         self,
@@ -484,24 +493,23 @@ class EvalDelegateScanner(BaseScanner):
                     # default async poll's poll_timeout (600 s unless configured).
                     is_async=False,
                 )
-                if result.eval_results:
-                    # A refused row decides even if the server put other rows first.
-                    eval_result = next(
-                        (r for r in result.eval_results if self._is_refusal(r)),
-                        result.eval_results[0],
-                    )
+                latency = (time.perf_counter() - start_time) * 1000
+                eval_results = result.eval_results or []
+                if self._is_refusal_status(
+                    getattr(result, "stopped_status_code", None)
+                ) or any(self._is_refusal(r) for r in eval_results):
+                    # The server refused or rejected the check: block
+                    # whatever fail_open says.
+                    return {
+                        "passed": False,
+                        "score": 0.0,
+                        "reason": f"{eval_name}: refused",
+                        "latency_ms": latency,
+                        "source": _REFUSED_SOURCE,
+                    }
+                if eval_results:
+                    eval_result = eval_results[0]
                     verdict = self._verdict(eval_result.output, threshold, invert)
-                    latency = (time.perf_counter() - start_time) * 1000
-                    if verdict is None and self._is_refusal(eval_result):
-                        # The server refused or rejected the check: block
-                        # whatever fail_open says.
-                        return {
-                            "passed": False,
-                            "score": 0.0,
-                            "reason": f"{eval_name}: refused",
-                            "latency_ms": latency,
-                            "source": _REFUSED_SOURCE,
-                        }
                     if verdict is None:
                         return {
                             "passed": self.fail_open,
@@ -524,7 +532,7 @@ class EvalDelegateScanner(BaseScanner):
                         "passed": self.fail_open,
                         "score": 0.0,
                         "reason": f"{eval_name}: no result",
-                        "latency_ms": (time.perf_counter() - start_time) * 1000,
+                        "latency_ms": latency,
                         "source": "error",
                     }
             except Exception as e:

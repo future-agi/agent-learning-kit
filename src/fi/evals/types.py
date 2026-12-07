@@ -122,6 +122,13 @@ def _exception_failure(exc: Exception) -> Literal["unfinished", "request_error"]
 class EvalResult(BaseModel):
     """
     Represents the LLM evaluation result.
+
+    Attributes:
+        skipped_step: Post-evaluation step that could not complete after grading
+            (for example ``not_stored``, ``error_localization_not_started``, or
+            ``not_attached_to_span``), when reported in the response.
+        refusal_code: Machine-readable code when an item was refused without
+            being graded (for example ``input_too_large_not_sent``).
     """
 
     name: str
@@ -133,6 +140,8 @@ class EvalResult(BaseModel):
     model: Optional[str] = None
     error_localizer_enabled: Optional[bool] = None
     error_localizer: Optional[Dict[str, Any]] = None
+    skipped_step: Optional[str] = None
+    refusal_code: Optional[str] = None
     status_code: Optional[int] = None  # HTTP status of a refused request
     # Internal: why this row has no verdict. A completed verdict can have output=None.
     poll_failure: Optional[Literal["unfinished", "failed", "invalid", "request_error"]] = Field(
@@ -150,9 +159,15 @@ class EvalResult(BaseModel):
 class BatchRunResult(BaseModel):
     """
     Represents the result of a batch run of LLM evaluation.
+
+    Attributes:
+        eval_results: Per-item evaluation results for the batch.
+        stopped_status_code: HTTP status code of the response that stopped the
+            batch partway, or ``None`` when the call was not stopped partway.
     """
 
     eval_results: List[Optional[EvalResult]]
+    stopped_status_code: Optional[int] = None
 
 
 class EvalTags(Enum):

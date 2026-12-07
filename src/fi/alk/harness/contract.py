@@ -105,8 +105,43 @@ def _runtime_template_names(value: Any) -> set[str]:
             else set()
         )
     if isinstance(value, str):
-        return set(re.findall(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}", value))
+        return set(re.findall(_RUNTIME_PLACEHOLDER, value))
     return set()
+
+
+# The renderer substitutes ``{{identifier}}`` only. Parsing keeps that rule, so a sealed contract
+# loads as it always did; authoring and save also refuse every other ``{{...}}`` (see
+# ``_unfillable_placeholders``).
+_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
+_RUNTIME_PLACEHOLDER = r"\{\{(" + _IDENTIFIER + r")\}\}"
+_ANY_PLACEHOLDER = r"\{\{([^{}]+)\}\}"
+
+
+def _unfillable_placeholders(interface: RuntimeInterface) -> set[str]:
+    """``{{...}}`` tokens the renderer can never fill, such as ``{{alk.user_message}}`` or
+    ``{{ thread_id }}``: parsing ignores them, so they would reach the agent literally."""
+    templates = [interface.path, interface.headers_template, interface.request_template]
+    for setup in interface.setup_requests:
+        templates += [setup.path, setup.headers_template, setup.body_template]
+    found = set(re.findall(_ANY_PLACEHOLDER, json.dumps(templates, default=str)))
+    return {token for token in found if not re.fullmatch(_IDENTIFIER, token)}
+
+
+def unfillable_placeholder_problem(runtime: Runtime | None) -> str | None:
+    """The problem to send back when a runtime's HTTP interface has a ``{{...}}`` the renderer
+    can never fill; authoring, save and repair refuse it."""
+    interface = runtime.interface if runtime else None
+    if interface is None or interface.kind != "http":
+        return None
+    unfillable = _unfillable_placeholders(interface)
+    if not unfillable:
+        return None
+    return (
+        "runtime_http_request_unknown_placeholders: "
+        + ", ".join(sorted(unfillable))
+        + ": the renderer fills only {{identifier}} inputs; use one it provides, such as "
+        "{{new_message_content}} or {{thread_id}}."
+    )
 
 
 # Voice only, and only two: either the agent placed the call or it answered one.
@@ -1026,7 +1061,14 @@ class Runtime(BaseModel):
     )
     service: str = ""
     additional_services: list[str] = Field(default_factory=list, max_length=32)
-    required_environment: dict[str, list[str]] = Field(default_factory=dict)
+    required_environment: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Required environment names keyed by process name, never by environment name: "
+            '{"agent": ["OPENAI_API_KEY", "LIVEKIT_URL"]}. The native control process is agent; '
+            "under Compose a process is its service name. No values."
+        ),
+    )
     secret_files: dict[str, list[RuntimeSecretFile]] = Field(default_factory=dict)
     config_files: dict[str, RuntimeConfigFile] = Field(default_factory=dict)
     directories: list[str] = Field(default_factory=list)
@@ -2300,6 +2342,8 @@ def validate_contract(contract: AgentContract) -> list[str]:
             f"duplicate-worker-address-env:{','.join(shared_address)}: two separate workers cannot read one address "
             "variable, or the world cannot tell them apart; record them as shared or give each its own variable."
         )
+    if placeholder_problem := unfillable_placeholder_problem(contract.runtime):
+        problems.append(placeholder_problem)
     worker_ids = [worker.id for worker in contract.workers if worker.id.strip()]
     repeated = sorted({one for one in worker_ids if worker_ids.count(one) > 1})
     if repeated:

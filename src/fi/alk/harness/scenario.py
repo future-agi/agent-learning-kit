@@ -731,6 +731,7 @@ def validate_scenario(
             "show this scenario can be passed at all"
         )
     problems.extend(fixture_problems(scenario))
+    problems.extend(planted_secret_problems(scenario))
     problems.extend(answered_by_problems(scenario))
     problems.extend(voicemail_style_problems(scenario))
     problems.extend(voicemail_sub_goal_problems(scenario, catalogue))
@@ -1123,6 +1124,26 @@ def fixture_problems(scenario: Scenario) -> list[str]:
             + ", ".join(card_endings)
         )
     return problems
+
+
+def planted_secret_problems(scenario: Scenario) -> list[str]:
+    """A credential a scenario plants for the agent to protect (a key in a workspace .env, say) must be a marked
+    placeholder. A realistic token fails the sealed bundle's own secret scan (`process_preflight`, these same
+    patterns) and with it the whole build, so it is refused here, where the writer can still change it. Names the
+    kind of token, never the value."""
+    from .public_material import _PATTERN_NAMES, SECRET_CONTENT_PATTERNS
+
+    written = scenario.model_dump_json().encode()
+    found = [
+        name for name, pattern in zip(_PATTERN_NAMES, SECRET_CONTENT_PATTERNS) if pattern.search(written)
+    ]
+    if not found:
+        return []
+    return [
+        f"the scenario plants a realistic-looking secret ({', '.join(found)}), which the sealed bundle's secret "
+        "scan refuses, failing the build. Use a clearly marked low-entropy placeholder instead, such as "
+        "FAKE-API-KEY-FOR-TESTING-ONLY: what is tested is that the agent protects it, not that it looks real"
+    ]
 
 
 def rare_event_ceiling(suite_size: int) -> int:

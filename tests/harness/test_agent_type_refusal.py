@@ -3547,6 +3547,71 @@ def _runtime(workspace: Path, *, state=None, control_only=True) -> HostedChatRun
     return runtime
 
 
+@pytest.mark.parametrize(
+    ("said", "builder_session", "finished", "fails"),
+    [
+        ("conversation lease has expired", True, False, True),
+        # Replaced by a newer start, which owns the build.
+        ("conversation bearer is invalid", True, False, False),
+        ("conversation lease has expired", False, False, False),
+        ("conversation lease has expired", True, True, False),
+    ],
+)
+def test_a_build_whose_lease_expired_fails_instead_of_waiting_out_its_deadline(
+    tmp_path, said, builder_session, finished, fails
+):
+    import json
+
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.hosted_conversation import ConversationLeaseEnded
+
+    runtime = _runtime(tmp_path, state="running")
+    runtime.client.turn_context["capabilities"]["builder_session"] = builder_session
+    runtime.conversation = SimpleNamespace(stage_name="generating_scenarios", stage=None)
+    if finished:
+        (tmp_path / ".futureagi-build-finished.json").write_text("{}")
+
+    runtime._leave_build_with_lost_lease(
+        ConversationLeaseEnded(f"conversation endpoint returned HTTP 401: {said}", status=401)
+    )
+
+    written = tmp_path / FAILURE_FILE
+    assert written.is_file() == fails
+    if fails:
+        failure = json.loads(written.read_text())
+        assert (failure["code"], failure["stage"], failure["domain"]) == (
+            "conversation_lease_lost",
+            "generating_scenarios",
+            "platform_sync",
+        )
+        assert runtime._build_is_over()
+
+
+def test_the_conversation_loop_leaves_the_failure_when_the_lease_expires(tmp_path):
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.hosted_conversation import ConversationLeaseEnded
+
+    runtime = _runtime(tmp_path, state="running")
+    runtime.client.turn_context["capabilities"]["builder_session"] = True
+
+    async def expired():
+        raise ConversationLeaseEnded(
+            "conversation endpoint returned HTTP 401: conversation lease has expired", status=401
+        )
+
+    async def nothing(*_args, **_kwargs):
+        return None
+
+    runtime.client.commands = expired
+    runtime._restore_provider_sessions = runtime._restore_coordinator_state = nothing
+    runtime._pump_authoring_activity = nothing
+    runtime.conversation = SimpleNamespace(stage_name="understand", stage=None, close=nothing)
+
+    with pytest.raises(ConversationLeaseEnded):
+        asyncio.run(runtime.run())
+    assert (tmp_path / FAILURE_FILE).is_file()
+
+
 @pytest.mark.parametrize("state", ["failed", "canceled"])
 def test_carry_on_stops_when_the_job_ended(tmp_path, state):
     runtime = _runtime(tmp_path, state=state)

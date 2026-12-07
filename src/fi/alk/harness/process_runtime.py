@@ -3360,7 +3360,9 @@ def spawn_source_process(
     # the ordinary secret precedence, then make only the capability variables actually declared
     # by this process authoritative again (the same invariant as the Compose provisioner).
     # A variable of another name set from such an address (``DATABASE_URL: {{WORLD_DATABASE_URL}}``)
-    # is the same wiring, so it keeps its rendered value.
+    # is the same wiring, so it keeps its rendered value. So is an allocated port or host
+    # (``PORT: {{PORT_agent}}``): a saved ``PORT=8080`` would bind the process away from the port
+    # its readiness probe dials, and the world would never become ready.
     authoritative_endpoints = {
         name: address
         for name, address in configuration_addresses.items()
@@ -3368,7 +3370,10 @@ def spawn_source_process(
     } | {
         name: rendered[name]
         for name, value in process.environment.items()
-        if not configuration_addresses.keys().isdisjoint(_PLACEHOLDER.findall(value))
+        if any(
+            token in configuration_addresses or _NAMED_PLACEHOLDER.match(token)
+            for token in _PLACEHOLDER.findall(value)
+        )
         or (
             process.user is ProcessUser.SVC_TOOLS
             and "SITE_KEY" in _PLACEHOLDER.findall(value)
