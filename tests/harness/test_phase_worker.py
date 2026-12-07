@@ -72,6 +72,17 @@ def test_world_error_family_keeps_misuse_classification(world, custom):
         asyncio.run(invoke(source, world))
 
 
+def test_worker_preserves_unavailable_evidence(world):
+    from fi.alk.harness.hosted_scheduler import _PhaseEvidenceUnavailable
+
+    source = (
+        "from fi.alk.harness.world_door import EvidenceUnavailable\n"
+        "def check(world):\n    raise EvidenceUnavailable('unreadable log')\n"
+    )
+    with pytest.raises(_PhaseEvidenceUnavailable):
+        asyncio.run(invoke(source, world.read_only(), entry="check"))
+
+
 def test_world_unavailable_subclass_keeps_world_gone_classification(world):
     source = (
         "from fi.alk.harness.world.errors import WorldUnavailable\n"

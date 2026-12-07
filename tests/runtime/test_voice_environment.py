@@ -364,6 +364,31 @@ def test_voice_goal_machine_attaches_with_declared_goal() -> None:
     assert "states_reached" in gm and "checks" in gm
 
 
+@pytest.mark.parametrize("state,passed", [(None, None), ({}, False), ({"saved": True}, True)])
+def test_voice_settle_distinguishes_unmeasured_from_failed(state, passed) -> None:
+    from fi.simulate.environments.voice import VoiceEnvironmentPlugin
+    from fi.simulate.simulation.models import Persona, Scenario, ScenarioGoal, VerificationSpec
+
+    scenario = Scenario(
+        name="voice-goal",
+        dataset=[Persona(persona={"name": "S"}, situation="s", outcome="o")],
+        goal=ScenarioGoal(states=["saved"], success_state="saved"),
+        verification=VerificationSpec(checks=[
+            {"name": "saved", "kind": "state_predicate", "rung": "settle", "path": "saved", "value": True},
+            {"name": "closed", "kind": "world_success_condition", "rung": "settle"},
+        ]),
+    )
+    case = _legacy(scenario.dataset[0]).results[0]
+    case.tool_calls.append({"name": "save", "result": {"saved": True}})
+    if state is not None:
+        case.metadata["environment_state"] = state
+    VoiceEnvironmentPlugin._attach_goal_to_case(scenario, case)
+    goal = case.metadata["goal_machine"]
+    assert {c["name"]: c["passed"] for c in goal["checks"]} == {"saved": passed, "closed": None}
+    assert goal["states_reached"] == (["saved"] if passed else [])
+    assert goal["stop_reason"] == ("goal_success" if passed else None)
+
+
 def test_voice_all_cases_failed_downgrades_to_failed(monkeypatch) -> None:
     spec = _build_voice_spec(_voice_job())
     persona = spec.scenario.dataset[0]

@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from fi.simulate.agent.mocks import ScriptedAgentWrapper
+from fi.simulate.agent.wrapper import AgentResponse
 from fi.simulate.cli import _run_local_text_manifest, load_manifest
 from fi.simulate.simulation import goal_machine
 from fi.simulate.simulation.models import ScenarioGoal, VerificationSpec
@@ -94,6 +96,32 @@ def test_g3_goal_success_via_world_condition():
     assert result["results"][0]["metadata"]["stop_reason"] == "goal_success"
 
 
+@pytest.mark.parametrize(
+    "kind,conditions,results,must,reported,expected_stop",
+    [
+        ("world_success_condition", "success_conditions", "success_results", "closed", True, None),
+        ("world_invariant", "invariants", "invariant_results", "open", False, "goal_failure"),
+    ],
+)
+def test_world_checks_use_adapter_state(monkeypatch, kind, conditions, results, must, reported, expected_stop):
+    name = "won" if kind == "world_success_condition" else "broken"
+    goal = {"states": ["won", "broken"], "success_state": "won", "failure_states": ["broken"]}
+    manifest = _goal_manifest(goal, {"checks": [{"name": name, "kind": kind}]})
+    manifest["simulation"]["environments"] = [{
+        "type": "world_contract", "name": "w", "initial_state": {"phase": "open"},
+        conditions: [{"name": name, "must": {"phase": must}}],
+    }]
+    state = {"world_contract": {results: [{"name": name, "pass": reported}]}, "note": "received"}
+    agent = ScriptedAgentWrapper([AgentResponse(content="done", state=state)])
+    monkeypatch.setattr("fi.simulate.cli._build_agent_callback", lambda *_: agent)
+
+    metadata = _run(manifest)["results"][0]["metadata"]
+    assert metadata["environment_state"]["note"] == "received"
+    assert metadata["environment_state"]["world_contract"][results][0]["pass"] is not reported
+    assert metadata["goal_machine"]["states_reached"] == ([name] if expected_stop else [])
+    assert metadata["goal_machine"]["stop_reason"] == expected_stop
+
+
 def test_g3_goal_failure_stop():
     """A world_invariant bound to a failure_state flips to goal_failure when the
     in-world invariant is violated at the initial state."""
@@ -112,6 +140,34 @@ def test_g3_goal_failure_stop():
     ]
     result = _run(manifest)
     assert result["results"][0]["metadata"]["goal_machine"]["stop_reason"] == "goal_failure"
+
+
+@pytest.mark.parametrize(
+    "success_rung,failure_rung,expected",
+    [
+        ("turn", "settle", "goal_failure"),
+        ("settle", "turn", "goal_failure"),
+        ("settle", "settle", "goal_failure"),
+        ("settle", None, "goal_success"),
+    ],
+)
+def test_settle_verdict_preserves_goal_failure(success_rung, failure_rung, expected):
+    checks = [{"name": "won", "kind": "world_success_condition", "rung": success_rung}]
+    if failure_rung:
+        checks.append({
+            "name": "dup", "kind": "state_predicate", "rung": failure_rung,
+            "path": "world_contract.state.dup", "op": "exists",
+        })
+    manifest = _goal_manifest(
+        goal={"states": ["won", "dup"], "success_state": "won", "failure_states": ["dup"]},
+        verification={"checks": checks},
+    )
+    manifest["simulation"]["environments"] = [{
+        "type": "world_contract", "initial_state": {"phase": "closed", "dup": True},
+        "success_conditions": [{"name": "won", "must": {"phase": "closed"}}],
+    }]
+    metadata = _run(manifest)["results"][0]["metadata"]
+    assert metadata["goal_machine"]["stop_reason"] == metadata["stop_reason"] == expected
 
 
 @pytest.mark.parametrize(

@@ -851,6 +851,8 @@ async def _invoke(
                     json.dumps(event, sort_keys=True),
                 )
             if "error" in result:
+                if result.get("world_error") == EvidenceUnavailable.__name__:
+                    raise EvidenceUnavailable("the world's action log could not be read")
                 error_types = {
                     error.__name__: error
                     for error in (
@@ -902,7 +904,9 @@ async def _invoke(
         # own accepted tradeoff; its world is discarded rather than reused (M13).
         raise _PhaseTimeout(phase) from exc
     except EvidenceUnavailable as exc:
-        raise _PhaseEvidenceUnavailable(phase, exc) from exc
+        if phase == "check":
+            raise _PhaseEvidenceUnavailable(phase, exc) from exc
+        raise _PhaseCrashed(phase, exc) from exc
     except WorldUnavailable as exc:
         raise _PhaseWorldGone(phase, exc) from exc
     except WorldStateTooLarge as exc:
@@ -2718,6 +2722,7 @@ class HostedScheduler:
         judged_pending: list[tuple[int, Any]] = []
         off_script = ""
         checked: dict[int, _Verdict] = {}
+        lacking_evidence: set[str] = set()
         check_handle = world.read_only()
         broken_failure: ReceiptFailure | None = None
         for goal in scenario.sub_goals:
@@ -2764,6 +2769,7 @@ class HostedScheduler:
                 continue
             missing = _missing_evidence(goal, call_outcome)
             if missing:
+                lacking_evidence.add(goal.name)
                 # What this sub-goal reads is missing or unreadable for this trial: no verdict on what is not there,
                 # and never one inferred from the transcript.
                 sub_goal_results.append(
@@ -2804,6 +2810,7 @@ class HostedScheduler:
                 )
                 continue
             if outcome.unmeasured is not None and (not goal.judged or getattr(goal, "both", False)):
+                lacking_evidence.add(goal.name)
                 # The check read the world's action log and the log could not be read: no verdict on missing evidence.
                 sub_goal_results.append(
                     SubGoalResult(
@@ -3002,9 +3009,8 @@ class HostedScheduler:
             status = "failed"
         elif any(result.held is None and result.subject == "task" for result in sub_goal_results):
             undecided = [result for result in sub_goal_results if result.held is None and result.subject == "task"]
-            lacking = {goal.name for goal in scenario.sub_goals if _missing_evidence(goal, call_outcome)}
             unmeasured = all(
-                (not result.judged or result.name in lacking) and (result.reason or "").startswith(UNMEASURED)
+                (not result.judged or result.name in lacking_evidence) and (result.reason or "").startswith(UNMEASURED)
                 for result in undecided
             )
             return self._fault(

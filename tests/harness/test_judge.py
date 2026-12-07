@@ -173,6 +173,23 @@ def test_a_long_cell_is_trimmed_rather_than_flooding_the_judge():
     assert "5000 chars" in str(trimmed)
 
 
+@pytest.mark.parametrize("count", [20, 25])
+def test_list_evidence_marks_only_omitted_rows(count):
+    from fi.alk.harness.world.runtime import Call
+
+    rows = [{"id": i + 1} for i in range(count)]
+    evidence = judge_module.CallEvidence(_World(rows), [], None, "call")
+    tools = {item.name: item for item in evidence.tools()}
+    table = asyncio.run(tools["inspect_world"].handler({"table": "tickets"}))
+    query = asyncio.run(tools["query_world"].handler({"sql": "select * from tickets"}))
+    calls = json.loads(judge_module._dump_calls([Call("list_tickets", {}, result=rows)]))
+
+    expected = rows[:20] + (["... [5 more rows]"] if count == 25 else [])
+    assert json.loads(table["content"][0]["text"])["tickets"] == expected
+    assert json.loads(query["content"][0]["text"]) == expected
+    assert calls[0]["result"] == expected
+
+
 def test_the_judge_is_given_what_was_said_not_only_what_was_done():
     """A claim about wording has to reach the transcript, or it can only ever be undecided."""
     said = [{"role": "user", "content": "one large fries"}] * 400
