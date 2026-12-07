@@ -685,8 +685,8 @@ def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(tmp_path: Path
         store1._rows["orders"][0]["status"] = "diverged"
         assert "/other" in b1.current_url()
 
-        # Rewind world 1 in place via restore()
-        w1.restore(ckpt)
+        # Rewind world 1 in place via revert()
+        w1.revert(ckpt)
         assert "/invoices/INV-42" in b1.current_url()
         assert store1._rows["orders"][0]["status"] == "mid_episode"
         assert b1.evaluate("localStorage.getItem('cart_id')", internal=True) == "CART-99"
@@ -697,7 +697,7 @@ def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(tmp_path: Path
 
         # Fork mid-episode state into pooled slot w2 and verify speed + isolation!
         t0 = time.perf_counter()
-        w1.fork(w2)
+        w1.fork(w2, checkpoint=ckpt)
         fork_ms = (time.perf_counter() - t0) * 1000.0
         print(f"\n[BENCH] HostedWorld.fork latency: {fork_ms:.1f}ms")
         assert fork_ms < 200.0, f"HostedWorld.fork took {fork_ms:.1f}ms"
