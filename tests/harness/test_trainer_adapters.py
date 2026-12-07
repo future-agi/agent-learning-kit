@@ -22,8 +22,18 @@ import torch
 from trainer_fakes import KEYS, TERMINAL, AsyncService, Service
 
 from fi.alk.trainer import EpisodeResult
-from fi.alk.trainer_adapters import SessionGate, TokenTrace, difficulty_report, subgoal_mean
-from fi.alk.trainer_adapters._core import RunStopped, group_advantages, label, neutral_rewards
+from fi.alk.trainer_adapters import (
+    SessionGate,
+    TokenTrace,
+    difficulty_report,
+    subgoal_mean,
+)
+from fi.alk.trainer_adapters._core import (
+    RunStopped,
+    group_advantages,
+    label,
+    neutral_rewards,
+)
 from fi.alk.trainer_adapters.tito import MASK_KEY
 
 ENV = "retail@retail_base"
@@ -36,8 +46,15 @@ def _fresh_gate():
     SessionGate._reset_for_tests()
 
 
-def _result(reward: float | None, graded: bool = True, sub_goals: dict | None = None) -> EpisodeResult:
-    return EpisodeResult(reward=reward, graded=graded, status="passed" if graded else "errored", sub_goals=sub_goals)
+def _result(
+    reward: float | None, graded: bool = True, sub_goals: dict | None = None
+) -> EpisodeResult:
+    return EpisodeResult(
+        reward=reward,
+        graded=graded,
+        status="passed" if graded else "errored",
+        sub_goals=sub_goals,
+    )
 
 
 # --- labels, shaping, difficulty --------------------------------------------------------------------------------
@@ -55,30 +72,47 @@ def test_label_is_none_for_ungraded_never_zero() -> None:
     [
         (_result(1.0, sub_goals={"a": True, "b": True}), 1.0),
         (_result(0.0, sub_goals={"a": True, "b": False, "c": False, "d": True}), 0.5),
-        (_result(0.0, sub_goals={"a": True, "b": None, "c": False}), 0.5),  # undecided left out
+        (
+            _result(0.0, sub_goals={"a": True, "b": None, "c": False}),
+            0.5,
+        ),  # undecided left out
         (_result(0.0, sub_goals={"a": None}), None),  # nothing decided
         (_result(1.0, sub_goals={}), None),
         (_result(1.0, sub_goals=None), None),
-        (_result(None, graded=False, sub_goals={"a": True}), None),  # no label: dropped, not shaped
+        (
+            _result(None, graded=False, sub_goals={"a": True}),
+            None,
+        ),  # no label: dropped, not shaped
     ],
 )
 def test_subgoal_mean(result, expected) -> None:
     assert subgoal_mean(result) == expected
 
 
-def test_difficulty_report_flags_tasks_outside_the_band_and_never_scores_ungraded_as_fails() -> None:
+def test_difficulty_report_flags_tasks_outside_the_band_and_never_scores_ungraded_as_fails() -> (
+    None
+):
     attempts = (
-        [("easy", _result(1.0))] * 9 + [("easy", _result(0.0))]
+        [("easy", _result(1.0))] * 9
+        + [("easy", _result(0.0))]
         + [("hard", _result(0.0))] * 40
-        + [("good", _result(1.0))] * 3 + [("good", _result(0.0))] * 7
+        + [("good", _result(1.0))] * 3
+        + [("good", _result(0.0))] * 7
         + [("judge_down", _result(None, graded=False))] * 5
         + [("good", _result(None, graded=False))] * 50
     )
     rows = {r.task: r for r in difficulty_report(attempts)}
     assert rows["easy"].flag == "too_easy" and rows["easy"].pass_rate == 0.9
     assert rows["hard"].flag == "too_hard" and rows["hard"].pass_rate == 0.0
-    assert rows["good"].flag is None and rows["good"].pass_rate == 0.3 and rows["good"].attempts == 60
-    assert rows["judge_down"].flag == "no_graded_attempts" and rows["judge_down"].pass_rate is None
+    assert (
+        rows["good"].flag is None
+        and rows["good"].pass_rate == 0.3
+        and rows["good"].attempts == 60
+    )
+    assert (
+        rows["judge_down"].flag == "no_graded_attempts"
+        and rows["judge_down"].pass_rate is None
+    )
 
 
 # --- tokens in, tokens out --------------------------------------------------------------------------------------
@@ -131,7 +165,9 @@ def test_verl_estimator_math_leaves_the_dead_sample_out_of_mean_and_std() -> Non
     assert [got[0], got[2], got[3]] == pytest.approx(expected_a)
     assert got[4] == pytest.approx(0.0), "a one-sample group gets 0, as GRPO gives it"
     ref = torch.tensor([1.0, 0.0, 1.0])
-    assert expected_a == pytest.approx(((ref - ref.mean()) / (ref.std() + 1e-6)).tolist())
+    assert expected_a == pytest.approx(
+        ((ref - ref.mean()) / (ref.std() + 1e-6)).tolist()
+    )
 
 
 def test_trl_none_reward_is_out_of_the_group_mean_and_std() -> None:
@@ -153,7 +189,9 @@ def test_trl_none_reward_is_out_of_the_group_mean_and_std() -> None:
     assert with_none[1] == 0.0
     assert [with_none[0], with_none[2], with_none[3]] == pytest.approx(without)
     as_zero = advantages([1.0, 0.0, 0.0, 1.0])
-    assert as_zero[0] != pytest.approx(without[0]), "a 0.0 in place of None would have moved the others"
+    assert as_zero[0] != pytest.approx(without[0]), (
+        "a 0.0 in place of None would have moved the others"
+    )
 
 
 # --- TRL ----------------------------------------------------------------------------------------------------------
@@ -162,7 +200,9 @@ def test_trl_none_reward_is_out_of_the_group_mean_and_std() -> None:
 def _trl_env(service: Service, **options: Any):
     from fi.alk.trainer_adapters.trl import environment_factory
 
-    cls = environment_factory(ENV, transport=service, keepalive_seconds=None, **KEYS, **options)
+    cls = environment_factory(
+        ENV, transport=service, keepalive_seconds=None, **KEYS, **options
+    )
     return cls()
 
 
@@ -171,7 +211,9 @@ def test_trl_environment_runs_an_episode_and_returns_its_reward() -> None:
     env = _trl_env(service)
     assert "Refund order" in env.reset(task="h1")
     assert json.loads(env.refund(order_id="ORD-1")) == {"refunded": True}
-    assert not hasattr(type(env), TERMINAL), "the terminal tool is called by get_reward, not by the model"
+    assert not hasattr(type(env), TERMINAL), (
+        "the terminal tool is called by get_reward, not by the model"
+    )
     assert env.get_reward() == 1.0
     assert service.paths()[-2:] == ["delete", "delete_session"]
 
@@ -183,7 +225,9 @@ def test_trl_tools_have_a_schema_transformers_can_read() -> None:
     schema = get_json_schema(type(env).refund)
     assert schema["function"]["name"] == "refund"
     assert schema["function"]["parameters"]["required"] == ["order_id"]
-    assert schema["function"]["parameters"]["properties"]["order_id"]["type"] == "string"
+    assert (
+        schema["function"]["parameters"]["properties"]["order_id"]["type"] == "string"
+    )
 
 
 def test_trl_ungraded_is_none() -> None:
@@ -241,10 +285,19 @@ def tinker(monkeypatch):
 
     for pkg in ("tinker_cookbook", "tinker_cookbook.rl"):
         _install(monkeypatch, pkg)
-    _install(monkeypatch, "tinker_cookbook.rl.message_env", MessageEnv=object, MessageStepResult=MessageStepResult,
-             EnvFromMessageEnv=EnvFromMessageEnv)
-    _install(monkeypatch, "tinker_cookbook.rl.types", PARSE_ERROR_MASKED_METRIC_KEY="parse_error_masked",
-             EnvGroupBuilder=object)
+    _install(
+        monkeypatch,
+        "tinker_cookbook.rl.message_env",
+        MessageEnv=object,
+        MessageStepResult=MessageStepResult,
+        EnvFromMessageEnv=EnvFromMessageEnv,
+    )
+    _install(
+        monkeypatch,
+        "tinker_cookbook.rl.types",
+        PARSE_ERROR_MASKED_METRIC_KEY="parse_error_masked",
+        EnvGroupBuilder=object,
+    )
     monkeypatch.delitem(sys.modules, "fi.alk.trainer_adapters.tinker", raising=False)
     return importlib.import_module("fi.alk.trainer_adapters.tinker")
 
@@ -255,14 +308,31 @@ class _Renderer:
 
 
 def _tool_call(name: str, arguments: dict) -> Any:
-    return SimpleNamespace(id="c1", function=SimpleNamespace(name=name, arguments=json.dumps(arguments)))
+    return SimpleNamespace(
+        id="c1", function=SimpleNamespace(name=name, arguments=json.dumps(arguments))
+    )
 
 
 async def _tinker_rollout(tinker, service: Service, *, end: bool = True):
-    env = tinker.FutureAgiMessageEnv(ENV, _Renderer(), {"task": "h1"}, gate=SessionGate.for_process(),
-                                     sdk_options={"transport": AsyncService(service), "keepalive_seconds": None, **KEYS})
+    env = tinker.FutureAgiMessageEnv(
+        ENV,
+        _Renderer(),
+        {"task": "h1"},
+        gate=SessionGate.for_process(),
+        sdk_options={
+            "transport": AsyncService(service),
+            "keepalive_seconds": None,
+            **KEYS,
+        },
+    )
     await env.initial_observation()
-    step = await env.step({"role": "assistant", "content": "", "tool_calls": [_tool_call("refund", {"order_id": "1"})]})
+    step = await env.step(
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [_tool_call("refund", {"order_id": "1"})],
+        }
+    )
     if not step.episode_done and end:
         step = await env.step({"role": "assistant", "content": "done"})
     return env, step
@@ -271,17 +341,34 @@ async def _tinker_rollout(tinker, service: Service, *, end: bool = True):
 def test_tinker_episode_ends_with_its_label(tinker) -> None:
     env, step = asyncio.run(_tinker_rollout(tinker, Service(reward=1.0)))
     assert step.episode_done and env.label == 1.0 and env.dropped is None
-    assert [m["role"] for m in env.history[:3]] == ["system", "user", "assistant"] and env.history[3] == {
-        "role": "tool", "content": json.dumps({"refunded": True}), "tool_call_id": "c1", "name": "refund"}
+    assert [m["role"] for m in env.history[:3]] == [
+        "system",
+        "user",
+        "assistant",
+    ] and env.history[3] == {
+        "role": "tool",
+        "content": json.dumps({"refunded": True}),
+        "tool_call_id": "c1",
+        "name": "refund",
+    }
 
 
 def test_tinker_group_masks_and_neutralises_an_ungraded_sample(tinker) -> None:
-    graded = [asyncio.run(_tinker_rollout(tinker, Service(reward=r)))[0] for r in (1.0, 0.0)]
-    ungraded, _ = asyncio.run(_tinker_rollout(tinker, Service(reward=None, graded=False)))
+    graded = [
+        asyncio.run(_tinker_rollout(tinker, Service(reward=r)))[0] for r in (1.0, 0.0)
+    ]
+    ungraded, _ = asyncio.run(
+        _tinker_rollout(tinker, Service(reward=None, graded=False))
+    )
     assert ungraded.label is None
     envs = [SimpleNamespace(message_env=e) for e in (*graded, ungraded)]
-    trajectories = [SimpleNamespace(transitions=[SimpleNamespace(reward=0.0, metrics={})]) for _ in envs]
-    builder = tinker.FutureAgiEnvGroupBuilder(ENV, _Renderer(), {"task": "h1"}, group_size=3)
+    trajectories = [
+        SimpleNamespace(transitions=[SimpleNamespace(reward=0.0, metrics={})])
+        for _ in envs
+    ]
+    builder = tinker.FutureAgiEnvGroupBuilder(
+        ENV, _Renderer(), {"task": "h1"}, group_size=3
+    )
     rewards = asyncio.run(builder.compute_group_rewards(trajectories, envs))
     assert [r for r, _ in rewards] == [1.0, 0.0, 0.5]
     assert trajectories[2].transitions[0].metrics == {"parse_error_masked": 1.0}
@@ -292,7 +379,9 @@ def test_tinker_lost_session_is_dropped_and_refused_key_raises(tinker) -> None:
     service = Service()
     service.refuse_call = (410, {"error": "sandbox_lost"})
     env, step = asyncio.run(_tinker_rollout(tinker, service))
-    assert step.episode_done and env.label is None and env.dropped.reason == "sandbox_lost"
+    assert (
+        step.episode_done and env.label is None and env.dropped.reason == "sandbox_lost"
+    )
     assert service.paths()[-1] == "delete_session"
     refused = Service()
     refused.refuse["/create"] = (403, {"error": "test_split_refused"})
@@ -312,18 +401,37 @@ def verl(monkeypatch):
     class Parser:
         async def extract_tool_calls(self, ids, tools=None):
             if 11 in ids:
-                return "", [SimpleNamespace(name="refund", arguments='{"order_id": "ORD-1"}')]
+                return "", [
+                    SimpleNamespace(name="refund", arguments='{"order_id": "ORD-1"}')
+                ]
             return "", []
 
-    for pkg in ("verl", "verl.experimental", "verl.experimental.agent_loop", "verl.trainer", "verl.trainer.ppo"):
+    for pkg in (
+        "verl",
+        "verl.experimental",
+        "verl.experimental.agent_loop",
+        "verl.trainer",
+        "verl.trainer.ppo",
+    ):
         _install(monkeypatch, pkg)
-    _install(monkeypatch, "verl.experimental.agent_loop.agent_loop", AgentLoopBase=AgentLoopBase,
-             AgentLoopMetrics=lambda: {}, AgentLoopOutput=lambda **kw: SimpleNamespace(**kw),
-             register=lambda name: (lambda cls: registered.setdefault(name, cls)))
-    _install(monkeypatch, "verl.experimental.agent_loop.tool_parser",
-             ToolParser=SimpleNamespace(get_tool_parser=lambda fmt, tok: Parser()))
-    _install(monkeypatch, "verl.trainer.ppo.core_algos",
-             register_adv_est=lambda name: (lambda fn: registered.setdefault(name, fn)))
+    _install(
+        monkeypatch,
+        "verl.experimental.agent_loop.agent_loop",
+        AgentLoopBase=AgentLoopBase,
+        AgentLoopMetrics=lambda: {},
+        AgentLoopOutput=lambda **kw: SimpleNamespace(**kw),
+        register=lambda name: lambda cls: registered.setdefault(name, cls),
+    )
+    _install(
+        monkeypatch,
+        "verl.experimental.agent_loop.tool_parser",
+        ToolParser=SimpleNamespace(get_tool_parser=lambda fmt, tok: Parser()),
+    )
+    _install(
+        monkeypatch,
+        "verl.trainer.ppo.core_algos",
+        register_adv_est=lambda name: lambda fn: registered.setdefault(name, fn),
+    )
     monkeypatch.delitem(sys.modules, "fi.alk.trainer_adapters.verl", raising=False)
     module = importlib.import_module("fi.alk.trainer_adapters.verl")
     module.registered = registered
@@ -331,8 +439,12 @@ def verl(monkeypatch):
 
 
 def _verl_loop(verl, service: Service):
-    turns = iter([SimpleNamespace(token_ids=[11, 12], log_probs=[-0.1, -0.2]),
-                  SimpleNamespace(token_ids=[13], log_probs=[-0.3])])
+    turns = iter(
+        [
+            SimpleNamespace(token_ids=[11, 12], log_probs=[-0.1, -0.2]),
+            SimpleNamespace(token_ids=[13], log_probs=[-0.3]),
+        ]
+    )
 
     async def generate(**_):
         return next(turns)
@@ -340,11 +452,20 @@ def _verl_loop(verl, service: Service):
     async def apply_chat_template(messages, tools=None, remove_system_prompt=False):
         return [7, 7] if remove_system_prompt else [1, 2, 3]
 
-    verl.FutureAgiAgentLoop.sdk_options = {"transport": AsyncService(service), "keepalive_seconds": None, **KEYS}
+    verl.FutureAgiAgentLoop.sdk_options = {
+        "transport": AsyncService(service),
+        "keepalive_seconds": None,
+        **KEYS,
+    }
     loop = verl.FutureAgiAgentLoop(
-        rollout_config=SimpleNamespace(response_length=64, multi_turn=SimpleNamespace(format="hermes")),
-        tokenizer=SimpleNamespace(eos_token_id=0), server_manager=SimpleNamespace(generate=generate),
-        turn_separator=[], apply_chat_template=apply_chat_template)
+        rollout_config=SimpleNamespace(
+            response_length=64, multi_turn=SimpleNamespace(format="hermes")
+        ),
+        tokenizer=SimpleNamespace(eos_token_id=0),
+        server_manager=SimpleNamespace(generate=generate),
+        turn_separator=[],
+        apply_chat_template=apply_chat_template,
+    )
     info = {"fi_environment": ENV, "fi_task": "h1"}
     return asyncio.run(loop.run({}, extra_info=info))
 
@@ -379,7 +500,9 @@ def test_verl_fi_grpo_estimator_on_tensors(verl) -> None:
     adv, _ = verl.compute_fi_grpo_advantage(rewards, mask, index=["a"] * 4)
     assert adv[1].tolist() == [0.0, 0.0]
     expected = group_advantages([1.0, 0.0, 1.0], [True] * 3, ["a"] * 3)
-    assert [adv[0, 0].item(), adv[2, 0].item(), adv[3, 0].item()] == pytest.approx(expected)
+    assert [adv[0, 0].item(), adv[2, 0].item(), adv[3, 0].item()] == pytest.approx(
+        expected
+    )
 
 
 # --- one session cap per process ---------------------------------------------------------------------------------
@@ -392,8 +515,12 @@ def test_two_adapter_instances_share_one_process_cap() -> None:
     second = environment_factory("other@base", tools=[], transport=Service(), **KEYS)
     assert first.gate is second.gate and first.gate.limit == 16
     with pytest.warns(UserWarning):
-        third = environment_factory(ENV, tools=[], max_concurrent_sessions=5, transport=Service(), **KEYS)
-    assert third.gate is first.gate and first.gate.limit == 5, "a lower cap must reach classes made before it"
+        third = environment_factory(
+            ENV, tools=[], max_concurrent_sessions=5, transport=Service(), **KEYS
+        )
+    assert third.gate is first.gate and first.gate.limit == 5, (
+        "a lower cap must reach classes made before it"
+    )
 
     gate_a, gate_b = SessionGate.for_process(5), SessionGate.for_process(5)
 
@@ -440,9 +567,14 @@ def test_threads_and_event_loops_share_one_count() -> None:
 def test_a_tool_whose_argument_is_a_python_keyword_is_skipped_with_a_warning() -> None:
     from fi.alk.trainer_adapters.trl import environment_factory
 
-    tools = [{"name": "book", "input_schema": {"properties": {"from": {"type": "string"}}}},
-             {"name": "class", "input_schema": {}},
-             {"name": "refund", "input_schema": {"properties": {"order_id": {"type": "string"}}}}]
+    tools = [
+        {"name": "book", "input_schema": {"properties": {"from": {"type": "string"}}}},
+        {"name": "class", "input_schema": {}},
+        {
+            "name": "refund",
+            "input_schema": {"properties": {"order_id": {"type": "string"}}},
+        },
+    ]
     with pytest.warns(UserWarning) as caught:
         cls = environment_factory(ENV, tools=tools, transport=Service(), **KEYS)
     assert hasattr(cls, "refund") and not hasattr(cls, "book")
@@ -465,7 +597,9 @@ def test_trl_reset_order_past_the_cap_refuses_instead_of_hanging() -> None:
 
     service = Service(reward=1.0)
     envs = [_trl_env(service, max_concurrent_sessions=2) for _ in range(3)]
-    probed = service.paths().count("create_session")  # environment_factory reads the tool list once per class
+    probed = service.paths().count(
+        "create_session"
+    )  # environment_factory reads the tool list once per class
     outcome: dict[str, Any] = {}
 
     def batch():
@@ -478,20 +612,36 @@ def test_trl_reset_order_past_the_cap_refuses_instead_of_hanging() -> None:
     worker = threading.Thread(target=batch, daemon=True)
     worker.start()
     worker.join(timeout=5.0)
-    assert not worker.is_alive(), "reset waited for a slot only this same thread could free"
+    assert not worker.is_alive(), (
+        "reset waited for a slot only this same thread could free"
+    )
     error = outcome["error"]
     assert error.code == "max_concurrent_sessions_exceeded"
-    assert "per_device_train_batch_size x steps_per_generation" in str(error) and "max_concurrent_sessions=2" in str(error)
-    assert service.paths().count("create_session") - probed == 2, "the refused rollout opened no session"
+    assert "per_device_train_batch_size x steps_per_generation" in str(
+        error
+    ) and "max_concurrent_sessions=2" in str(error)
+    assert service.paths().count("create_session") - probed == 2, (
+        "the refused rollout opened no session"
+    )
     assert envs[0].get_reward() == 1.0
-    assert "Refund order" in envs[2].reset(task="h1"), "a slot freed by get_reward is taken again"
+    assert "Refund order" in envs[2].reset(task="h1"), (
+        "a slot freed by get_reward is taken again"
+    )
 
 
 def test_tinker_cleanup_closes_an_episode_the_cookbook_ended_itself(tinker) -> None:
     service = Service()
     builder = tinker.FutureAgiEnvGroupBuilder(
-        ENV, _Renderer(), {"task": "h1"}, group_size=2,
-        sdk_options={"transport": AsyncService(service), "keepalive_seconds": None, **KEYS})
+        ENV,
+        _Renderer(),
+        {"task": "h1"},
+        group_size=2,
+        sdk_options={
+            "transport": AsyncService(service),
+            "keepalive_seconds": None,
+            **KEYS,
+        },
+    )
 
     async def go():
         envs = await builder.make_envs()
@@ -506,26 +656,43 @@ def test_tinker_cleanup_closes_an_episode_the_cookbook_ended_itself(tinker) -> N
 
     envs, held, after = asyncio.run(go())
     assert (held, after) == (2, 0)
-    assert service.paths().count("delete_session") == 2 and service.paths().count("delete") == 2
-    assert [(e.message_env.label, e.message_env.dropped.reason) for e in envs] == [(None, "ended_by_trainer")] * 2
+    assert (
+        service.paths().count("delete_session") == 2
+        and service.paths().count("delete") == 2
+    )
+    assert [(e.message_env.label, e.message_env.dropped.reason) for e in envs] == [
+        (None, "ended_by_trainer")
+    ] * 2
 
 
 def test_tinker_and_verl_drop_a_refused_terminal_tool(tinker, verl) -> None:
     refused = Service()
     refused.terminal = lambda: {"ok": False, "error": "episode_finished"}
     env, step = asyncio.run(_tinker_rollout(tinker, refused))
-    assert step.episode_done and env.label is None and env.dropped.reason == "terminal_refused"
+    assert (
+        step.episode_done
+        and env.label is None
+        and env.dropped.reason == "terminal_refused"
+    )
     again = Service()
     again.terminal = lambda: {"ok": False, "error": "episode_finished"}
     out = _verl_loop(verl, again)
     assert out.extra_fields == {"fi_graded": False} and set(out.response_mask) == {0}
 
 
-@pytest.mark.parametrize(("num_workers", "override", "expected"), [(8, None, 2), (1, None, 20), (40, None, 1),
-                                                                    (None, None, 16), (8, 3, 3)])
-def test_verl_splits_the_org_cap_across_agent_loop_workers(verl, num_workers, override, expected) -> None:
+@pytest.mark.parametrize(
+    ("num_workers", "override", "expected"),
+    [(8, None, 2), (1, None, 20), (40, None, 1), (None, None, 16), (8, 3, 3)],
+)
+def test_verl_splits_the_org_cap_across_agent_loop_workers(
+    verl, num_workers, override, expected
+) -> None:
     agent = SimpleNamespace(num_workers=num_workers)
     loop = verl.FutureAgiAgentLoop(
-        rollout_config=SimpleNamespace(response_length=64, multi_turn=SimpleNamespace(format="hermes"), agent=agent),
-        tokenizer=SimpleNamespace(eos_token_id=0), max_concurrent_sessions=override)
+        rollout_config=SimpleNamespace(
+            response_length=64, multi_turn=SimpleNamespace(format="hermes"), agent=agent
+        ),
+        tokenizer=SimpleNamespace(eos_token_id=0),
+        max_concurrent_sessions=override,
+    )
     assert loop.gate.limit == expected

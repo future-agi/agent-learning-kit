@@ -23,7 +23,9 @@ class TaskDifficulty:
     graded: int
     passed: int
     pass_rate: float | None
-    flag: str | None  # "too_hard", "too_easy", "no_graded_attempts" or None when in band
+    flag: (
+        str | None
+    )  # "too_hard", "too_easy", "no_graded_attempts" or None when in band
 
 
 def difficulty_report(
@@ -53,4 +55,11 @@ def difficulty_report(
         else:
             flag = None
         report.append(TaskDifficulty(task, n, graded, passed, rate, flag))
-    return sorted(report, key=lambda r: (r.pass_rate is None, r.pass_rate if r.pass_rate is not None else 0.0, r.task))
+    return sorted(
+        report,
+        key=lambda r: (
+            r.pass_rate is None,
+            r.pass_rate if r.pass_rate is not None else 0.0,
+            r.task,
+        ),
+    )

@@ -28,14 +28,16 @@ class TokenTrace:
             raise ValueError("the prompt comes before any completion token")
         self.prompt_ids.extend(int(i) for i in ids)
 
-    def add_model(self, ids: Sequence[int], logprobs: Sequence[float] | None = None) -> None:
+    def add_model(
+        self, ids: Sequence[int], logprobs: Sequence[float] | None = None
+    ) -> None:
         """Tokens the policy sampled, with their sampling log-probs. These are trained on."""
         if logprobs is not None and len(logprobs) != len(ids):
             raise ValueError(f"{len(ids)} tokens but {len(logprobs)} log-probs")
         self.completion_ids.extend(int(i) for i in ids)
-        self.logprobs.extend(float(x) for x in logprobs) if logprobs is not None else self.logprobs.extend(
-            0.0 for _ in ids
-        )
+        self.logprobs.extend(
+            float(x) for x in logprobs
+        ) if logprobs is not None else self.logprobs.extend(0.0 for _ in ids)
         self.mask.extend(1 for _ in ids)
 
     def add_environment(self, ids: Sequence[int]) -> None:

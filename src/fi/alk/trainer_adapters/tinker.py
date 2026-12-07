@@ -20,10 +20,16 @@ from contextlib import AsyncExitStack
 from typing import Any, Mapping, Sequence
 
 try:
-    from tinker_cookbook.rl.message_env import EnvFromMessageEnv, MessageEnv, MessageStepResult
+    from tinker_cookbook.rl.message_env import (
+        EnvFromMessageEnv,
+        MessageEnv,
+        MessageStepResult,
+    )
     from tinker_cookbook.rl.types import PARSE_ERROR_MASKED_METRIC_KEY, EnvGroupBuilder
 except ImportError as exc:  # pragma: no cover - exercised only without the extra
-    raise ImportError("the Tinker adapter needs tinker-cookbook==0.8.0: pip install 'agent-learning-kit[trainer-tinker]'") from exc
+    raise ImportError(
+        "the Tinker adapter needs tinker-cookbook==0.8.0: pip install 'agent-learning-kit[trainer-tinker]'"
+    ) from exc
 
 from .. import trainer_async as sdk
 from ._core import (
@@ -47,10 +53,28 @@ ENDED_BY_TRAINER = "ended_by_trainer"
 class FutureAgiMessageEnv(MessageEnv):
     """One episode. Every step's reward is 0.0; the episode's label is ``self.label``, set when it ends."""
 
-    def __init__(self, environment: str, renderer: Any, opening: Mapping[str, Any], *, gate: SessionGate,
-                 reward_fn: RewardFn | None = None, max_turns: int = 30, sdk_options: Mapping[str, Any] = {}) -> None:
-        self.environment, self.renderer, self.opening = environment, renderer, dict(opening)
-        self.gate, self.reward_fn, self.max_turns, self.sdk_options = gate, reward_fn, max_turns, dict(sdk_options)
+    def __init__(
+        self,
+        environment: str,
+        renderer: Any,
+        opening: Mapping[str, Any],
+        *,
+        gate: SessionGate,
+        reward_fn: RewardFn | None = None,
+        max_turns: int = 30,
+        sdk_options: Mapping[str, Any] = {},
+    ) -> None:
+        self.environment, self.renderer, self.opening = (
+            environment,
+            renderer,
+            dict(opening),
+        )
+        self.gate, self.reward_fn, self.max_turns, self.sdk_options = (
+            gate,
+            reward_fn,
+            max_turns,
+            dict(sdk_options),
+        )
         self.history: list[dict[str, Any]] = []
         self.dropped: Dropped | None = None
         self.label: float | None = None
@@ -83,13 +107,23 @@ class FutureAgiMessageEnv(MessageEnv):
         try:
             await stack.enter_async_context(self.gate.slot())
             self._episode = await stack.enter_async_context(
-                sdk.async_episode(self.environment, **self.opening, **self.sdk_options))
+                sdk.async_episode(self.environment, **self.opening, **self.sdk_options)
+            )
             self._stack = stack
             prompt = await self._episode.prompt()
-            specs = [{"name": t["name"], "description": t.get("description") or "",
-                      "parameters": t.get("input_schema") or {"type": "object", "properties": {}}}
-                     for t in await self._episode.tools()]
-            self.history = [*self.renderer.create_conversation_prefix_with_tools(specs), {"role": "user", "content": prompt}]
+            specs = [
+                {
+                    "name": t["name"],
+                    "description": t.get("description") or "",
+                    "parameters": t.get("input_schema")
+                    or {"type": "object", "properties": {}},
+                }
+                for t in await self._episode.tools()
+            ]
+            self.history = [
+                *self.renderer.create_conversation_prefix_with_tools(specs),
+                {"role": "user", "content": prompt},
+            ]
         except Exception as error:
             if self._stack is None:
                 await stack.aclose()
@@ -105,8 +139,14 @@ class FutureAgiMessageEnv(MessageEnv):
             await self._lost(error)
         finally:
             await self._close()
-        return MessageStepResult(reward=0.0, episode_done=True, next_messages=self.history,
-                                 metrics={"fi_dropped": float(self.dropped is not None or self.label is None)})
+        return MessageStepResult(
+            reward=0.0,
+            episode_done=True,
+            next_messages=self.history,
+            metrics={
+                "fi_dropped": float(self.dropped is not None or self.label is None)
+            },
+        )
 
     async def step(self, message: dict[str, Any]) -> MessageStepResult:
         self.history.append(message)
@@ -117,32 +157,66 @@ class FutureAgiMessageEnv(MessageEnv):
         ended = False
         for call in calls:
             try:
-                text, ended = await act(self._episode, call.function.name, call.function.arguments)
+                text, ended = await act(
+                    self._episode, call.function.name, call.function.arguments
+                )
             except Exception as error:
                 await self._lost(error)
                 return await self._end()
-            self.history.append({"role": "tool", "content": text, "tool_call_id": call.id or "",
-                                 "name": call.function.name})
+            self.history.append(
+                {
+                    "role": "tool",
+                    "content": text,
+                    "tool_call_id": call.id or "",
+                    "name": call.function.name,
+                }
+            )
             if ended:
                 break
         if ended or self._turns >= self.max_turns:
             return await self._end()
-        return MessageStepResult(reward=0.0, episode_done=False, next_messages=self.history)
+        return MessageStepResult(
+            reward=0.0, episode_done=False, next_messages=self.history
+        )
 
 
 class FutureAgiEnvGroupBuilder(EnvGroupBuilder):
     """``group_size`` episodes of one task, for GRPO-style centring."""
 
-    def __init__(self, environment: str, renderer: Any, opening: Mapping[str, Any], *, group_size: int,
-                 max_concurrent_sessions: int = DEFAULT_MAX_CONCURRENT_SESSIONS, **env_options: Any) -> None:
-        self.environment, self.renderer, self.opening = environment, renderer, dict(opening)
-        self.group_size, self.max_concurrent_sessions, self.env_options = group_size, max_concurrent_sessions, env_options
+    def __init__(
+        self,
+        environment: str,
+        renderer: Any,
+        opening: Mapping[str, Any],
+        *,
+        group_size: int,
+        max_concurrent_sessions: int = DEFAULT_MAX_CONCURRENT_SESSIONS,
+        **env_options: Any,
+    ) -> None:
+        self.environment, self.renderer, self.opening = (
+            environment,
+            renderer,
+            dict(opening),
+        )
+        self.group_size, self.max_concurrent_sessions, self.env_options = (
+            group_size,
+            max_concurrent_sessions,
+            env_options,
+        )
         self._message_envs: list[FutureAgiMessageEnv] = []
 
     async def make_envs(self) -> Sequence[Any]:
         gate = SessionGate.for_process(self.max_concurrent_sessions)
-        made = [FutureAgiMessageEnv(self.environment, self.renderer, self.opening, gate=gate, **self.env_options)
-                for _ in range(self.group_size)]
+        made = [
+            FutureAgiMessageEnv(
+                self.environment,
+                self.renderer,
+                self.opening,
+                gate=gate,
+                **self.env_options,
+            )
+            for _ in range(self.group_size)
+        ]
         self._message_envs.extend(made)
         return [EnvFromMessageEnv(self.renderer, env) for env in made]
 
@@ -155,23 +229,45 @@ class FutureAgiEnvGroupBuilder(EnvGroupBuilder):
             except Exception as error:  # noqa: BLE001 - one failed close must not leave the others open
                 logger.warning("a Future AGI episode could not be closed: %s", error)
 
-    async def compute_group_rewards(self, trajectory_group: list[Any], env_group: Sequence[Any]) -> list[tuple[float, dict]]:
+    async def compute_group_rewards(
+        self, trajectory_group: list[Any], env_group: Sequence[Any]
+    ) -> list[tuple[float, dict]]:
         labels = [env.message_env.label for env in env_group]
         steps = [sum(t.reward for t in traj.transitions) for traj in trajectory_group]
         for traj, lab in zip(trajectory_group, labels):
             if lab is None:
                 for transition in traj.transitions:
                     transition.metrics[PARSE_ERROR_MASKED_METRIC_KEY] = 1.0
-        return [(r, {"fi_graded": float(lab is not None)}) for r, lab in zip(neutral_rewards(steps, labels), labels)]
+        return [
+            (r, {"fi_graded": float(lab is not None)})
+            for r, lab in zip(neutral_rewards(steps, labels), labels)
+        ]
 
     def logging_tags(self) -> list[str]:
         return ["futureagi", self.environment]
 
 
-async def group_builders(environment: str, renderer: Any, *, split: str = "train", group_size: int = 8,
-                         **options: Any) -> list[FutureAgiEnvGroupBuilder]:
+async def group_builders(
+    environment: str,
+    renderer: Any,
+    *,
+    split: str = "train",
+    group_size: int = 8,
+    **options: Any,
+) -> list[FutureAgiEnvGroupBuilder]:
     """One group per task in the split."""
-    sdk_options = {k: options.pop(k) for k in ("base_url", "api_key", "secret_key") if k in options}
+    sdk_options = {
+        k: options.pop(k) for k in ("base_url", "api_key", "secret_key") if k in options
+    }
     handles = await sdk.async_tasks(environment, split=split, **sdk_options)
-    return [FutureAgiEnvGroupBuilder(environment, renderer, {"task": h}, group_size=group_size,
-                                     sdk_options=sdk_options, **options) for h in handles]
+    return [
+        FutureAgiEnvGroupBuilder(
+            environment,
+            renderer,
+            {"task": h},
+            group_size=group_size,
+            sdk_options=sdk_options,
+            **options,
+        )
+        for h in handles
+    ]

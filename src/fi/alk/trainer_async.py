@@ -63,11 +63,21 @@ class AsyncTransport(Protocol):
     """The HTTP calls the async client makes. Injectable so a trainer can be tested offline."""
 
     async def request(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> tuple[int, Any]: ...
 
     def stream(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> AsyncIterator[tuple[str, str]]:
         """Server-sent events as (event name, raw data). Data is text, not decoded JSON."""
         ...
@@ -87,16 +97,29 @@ class HttpxAsyncTransport:
         self._client = client or httpx.AsyncClient()
 
     def _timeout_for(self, url: str) -> float:
-        return self.create_timeout if url.rstrip("/").endswith(("/create", "/create_session")) else self.timeout
+        return (
+            self.create_timeout
+            if url.rstrip("/").endswith(("/create", "/create_session"))
+            else self.timeout
+        )
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
     async def request(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> tuple[int, Any]:
         response = await self._client.request(
-            method, url, headers=dict(headers), json=json_body, timeout=self._timeout_for(url)
+            method,
+            url,
+            headers=dict(headers),
+            json=json_body,
+            timeout=self._timeout_for(url),
         )
         if (starting := _starting(response.status_code, response.headers)) is not None:
             raise starting
@@ -106,7 +129,12 @@ class HttpxAsyncTransport:
             return response.status_code, {"detail": response.text}
 
     async def stream(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> AsyncIterator[tuple[str, str]]:
         read = max(self._timeout_for(url), _STREAM_READ_TIMEOUT)
         try:
@@ -117,10 +145,15 @@ class HttpxAsyncTransport:
                 json=json_body,
                 timeout=httpx.Timeout(read, connect=self.timeout),
             ) as response:
-                if (starting := _starting(response.status_code, response.headers)) is not None:
+                if (
+                    starting := _starting(response.status_code, response.headers)
+                ) is not None:
                     raise starting
                 if response.status_code >= 400:
-                    _refuse_stream(response.status_code, (await response.aread()).decode(errors="replace"))
+                    _refuse_stream(
+                        response.status_code,
+                        (await response.aread()).decode(errors="replace"),
+                    )
                 parser = SseParser()
                 async for line in response.aiter_lines():
                     if (event := parser.feed(line)) is not None:
@@ -128,7 +161,9 @@ class HttpxAsyncTransport:
                 if (event := parser.feed("")) is not None:
                     yield event
         except httpx.HTTPError as exc:
-            raise ActionAmbiguous(f"the connection dropped before the result arrived: {exc}") from exc
+            raise ActionAmbiguous(
+                f"the connection dropped before the result arrived: {exc}"
+            ) from exc
 
 
 class _AsyncPatient:
@@ -146,14 +181,21 @@ class _AsyncPatient:
         await _sleep(min(max(starting.retry_after, 1.0), remaining))
 
     async def request(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> tuple[int, Any]:
         deadline = _now() + _STARTING_PATIENCE
         self.in_flight += 1
         try:
             while True:
                 try:
-                    return await self._inner.request(method, url, headers=headers, json_body=json_body)
+                    return await self._inner.request(
+                        method, url, headers=headers, json_body=json_body
+                    )
                 except BackendStarting as starting:
                     await self._wait(starting, deadline)
         finally:
@@ -161,7 +203,12 @@ class _AsyncPatient:
             self.last = _now()
 
     async def stream(
-        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        json_body: Any = None,
     ) -> AsyncIterator[tuple[str, str]]:
         deadline = _now() + _STARTING_PATIENCE
         self.in_flight += 1
@@ -169,7 +216,9 @@ class _AsyncPatient:
             while True:
                 yielded = False
                 try:
-                    async for event in self._inner.stream(method, url, headers=headers, json_body=json_body):
+                    async for event in self._inner.stream(
+                        method, url, headers=headers, json_body=json_body
+                    ):
                         yielded = True
                         yield event
                     return
@@ -221,7 +270,11 @@ class AsyncEpisode:
         )
         Episode._raise_for(status, body)
         blocks = body if isinstance(body, list) else []
-        return "\n".join(str(block.get("text") or "") for block in blocks if block.get("type") == "text")
+        return "\n".join(
+            str(block.get("text") or "")
+            for block in blocks
+            if block.get("type") == "text"
+        )
 
     async def tools(self, format: str | None = None) -> list[dict[str, Any]]:  # noqa: A002
         """The tools this task permits; ``format`` as in ``Episode.tools``."""
@@ -231,19 +284,25 @@ class AsyncEpisode:
     async def _listing(self, format: str | None = None) -> Mapping[str, Any]:  # noqa: A002
         query = f"?format={format}" if format else ""
         status, body = await self._transport.request(
-            "GET", f"{self._base}/{self._environment}/task_tools{query}", headers=self._headers
+            "GET",
+            f"{self._base}/{self._environment}/task_tools{query}",
+            headers=self._headers,
         )
         Episode._raise_for(status, body)
         listing = body if isinstance(body, Mapping) else {}
         self._terminal_tool = (listing.get("terminal_tool") or {}).get("name")
         return listing
 
-    async def call(self, tool: str, *, _action_id: str | None = None, **arguments: Any) -> ToolResult:
+    async def call(
+        self, tool: str, *, _action_id: str | None = None, **arguments: Any
+    ) -> ToolResult:
         """Run one tool. A refusal is a ``ToolResult`` with ``ok=False``, as in the sync client."""
         if self._finished:
             raise TrainerError("this episode is finished; open a new one")
         if self._ended is not None:
-            raise TrainerError("the conversation has ended; call finish() to collect the reward")
+            raise TrainerError(
+                "the conversation has ended; call finish() to collect the reward"
+            )
         action_id = _action_id or uuid.uuid4().hex
         self._last_action = (action_id, tool, arguments)
         return self._settle(tool, await self._run(tool, arguments, action_id))
@@ -263,10 +322,17 @@ class AsyncEpisode:
         if self._last_action is None:
             return None
         action_id, tool, arguments = self._last_action
-        return self._settle(tool, await self._run(tool, arguments, action_id, reconnecting=True))
+        return self._settle(
+            tool, await self._run(tool, arguments, action_id, reconnecting=True)
+        )
 
     async def _run(
-        self, tool: str, arguments: Mapping[str, Any], action_id: str, *, reconnecting: bool = False
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        action_id: str,
+        *,
+        reconnecting: bool = False,
     ) -> dict[str, Any]:
         pieces: list[str] = []
         final: str | None = None
@@ -289,11 +355,15 @@ class AsyncEpisode:
                 raise ActionAmbiguous(raised)
             return await self._run(tool, arguments, action_id, reconnecting=True)
         if final is None:
-            raise ActionAmbiguous(f"the stream for action {action_id} ended without a result")
+            raise ActionAmbiguous(
+                f"the stream for action {action_id} ended without a result"
+            )
         try:
             return json.loads(final)
         except ValueError as exc:
-            raise TrainerError(f"the result could not be read: {exc}", code=RESULT_UNREADABLE_CODE) from exc
+            raise TrainerError(
+                f"the result could not be read: {exc}", code=RESULT_UNREADABLE_CODE
+            ) from exc
 
     async def finish(self) -> EpisodeResult:
         """Grade the episode and release it. Safe to call once."""
@@ -306,12 +376,16 @@ class AsyncEpisode:
             if self._ended is None:
                 terminal = await self.terminal_tool()
                 if terminal is None:
-                    raise TrainerError("this environment advertises no terminal tool to end an episode")
+                    raise TrainerError(
+                        "this environment advertises no terminal tool to end an episode"
+                    )
                 payload = await self._run(terminal, {}, uuid.uuid4().hex)
         finally:
             try:
                 status, body = await asyncio.shield(
-                    self._transport.request("POST", f"{self._base}/delete", headers=self._headers)
+                    self._transport.request(
+                        "POST", f"{self._base}/delete", headers=self._headers
+                    )
                 )
                 Episode._raise_for(status, body)
             except (TrainerError, httpx.HTTPError) as exc:
@@ -319,11 +393,16 @@ class AsyncEpisode:
         if payload is None:
             result = self._ended
         elif not payload.get("ok"):
-            raise TrainerError(f"the terminal tool was refused: {payload.get('error')}", code=TERMINAL_REFUSED_CODE)
+            raise TrainerError(
+                f"the terminal tool was refused: {payload.get('error')}",
+                code=TERMINAL_REFUSED_CODE,
+            )
         else:
             result = Episode._episode_result(payload)
         if unreleased is not None:
-            warnings.warn(f"the episode was graded but not released: {unreleased}", stacklevel=2)
+            warnings.warn(
+                f"the episode was graded but not released: {unreleased}", stacklevel=2
+            )
         return result  # type: ignore[return-value]
 
 
@@ -354,15 +433,23 @@ async def _release(
 
 
 async def _release_session(
-    client: _AsyncPatient, base: str, in_session: Mapping[str, str], *, episode_open: bool
+    client: _AsyncPatient,
+    base: str,
+    in_session: Mapping[str, str],
+    *,
+    episode_open: bool,
 ) -> None:
     if episode_open:
         try:
             await client.request("POST", f"{base}/delete", headers=in_session)
         except Exception as exc:  # noqa: BLE001 - the session must still be closed
-            logger.warning("the episode could not be released before closing its session: %s", exc)
+            logger.warning(
+                "the episode could not be released before closing its session: %s", exc
+            )
     try:
-        status, _ = await client.request("POST", f"{base}/delete_session", headers=in_session)
+        status, _ = await client.request(
+            "POST", f"{base}/delete_session", headers=in_session
+        )
     except Exception as exc:  # noqa: BLE001 - the episode's own outcome matters more
         warnings.warn(f"the session could not be closed: {exc}", stacklevel=2)
     else:
@@ -370,7 +457,9 @@ async def _release_session(
             warnings.warn(f"the session could not be closed: {status}", stacklevel=2)
 
 
-async def _keepalive(client: _AsyncPatient, url: str, headers: Mapping[str, str], every: float) -> None:
+async def _keepalive(
+    client: _AsyncPatient, url: str, headers: Mapping[str, str], every: float
+) -> None:
     """Ping after ``every`` seconds with no call; a call in flight already keeps both deadlines alive."""
     while True:
         quiet = None if client.in_flight else _now() - client.last
@@ -398,7 +487,10 @@ async def async_tasks(
     client = _AsyncPatient(transport or owned)  # type: ignore[arg-type]
     try:
         status, body = await client.request(
-            "POST", f"{base}/{environment}/tasks", headers=_headers(api_key, secret_key), json_body={"split": split}
+            "POST",
+            f"{base}/{environment}/tasks",
+            headers=_headers(api_key, secret_key),
+            json_body={"split": split},
         )
     finally:
         if owned is not None:
@@ -430,12 +522,18 @@ async def async_episode(
     base = _root(base_url)
     headers = {**_headers(api_key, secret_key), "X-Deployment": environment}
     # A transport made here is closed here, after the release; one passed in belongs to the caller.
-    owned = HttpxAsyncTransport(create_timeout=create_timeout) if transport is None else None
+    owned = (
+        HttpxAsyncTransport(create_timeout=create_timeout)
+        if transport is None
+        else None
+    )
     client = _AsyncPatient(transport or owned)  # type: ignore[arg-type]
 
     session_id = ""
     try:
-        async for name, data in client.stream("POST", f"{base}/create_session", headers=headers):
+        async for name, data in client.stream(
+            "POST", f"{base}/create_session", headers=headers
+        ):
             if name == "task_id" and not session_id:
                 session_id = data.strip()
         if not session_id:
@@ -445,7 +543,9 @@ async def async_episode(
             # The session exists even though the stream did not finish (a cancel, a dropped connection): close it,
             # or it holds a sandbox until it idles out.
             in_session = {**headers, "X-Session-ID": session_id}
-            await _shielded(_release(client, base, in_session, episode_open=False, owned=owned))
+            await _shielded(
+                _release(client, base, in_session, episode_open=False, owned=owned)
+            )
         elif owned is not None:
             await asyncio.shield(owned.aclose())
         raise
@@ -460,19 +560,36 @@ async def async_episode(
     open_episode: AsyncEpisode | None = None
     pinger: asyncio.Task[None] | None = None
     try:
-        status, body = await client.request("POST", f"{base}/create", headers=in_session, json_body=opening)
+        status, body = await client.request(
+            "POST", f"{base}/create", headers=in_session, json_body=opening
+        )
         Episode._raise_for(status, body)
         open_episode = AsyncEpisode(
-            base_url=base, environment=environment, session_id=session_id, headers=headers, transport=client
+            base_url=base,
+            environment=environment,
+            session_id=session_id,
+            headers=headers,
+            transport=client,
         )
         if keepalive_seconds:
-            pinger = asyncio.ensure_future(_keepalive(client, f"{base}/ping", in_session, keepalive_seconds))
+            pinger = asyncio.ensure_future(
+                _keepalive(client, f"{base}/ping", in_session, keepalive_seconds)
+            )
         yield open_episode
     finally:
         episode_open = open_episode is not None and not open_episode._finished
         if open_episode is not None:
             open_episode._finished = True
-        await _shielded(_release(client, base, in_session, episode_open=episode_open, owned=owned, pinger=pinger))
+        await _shielded(
+            _release(
+                client,
+                base,
+                in_session,
+                episode_open=episode_open,
+                owned=owned,
+                pinger=pinger,
+            )
+        )
 
 
 async def _shielded(release: Any) -> None:

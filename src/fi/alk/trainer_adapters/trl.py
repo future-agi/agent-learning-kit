@@ -43,8 +43,14 @@ from ._core import (
 )
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_JSON_TYPES: Mapping[str, type] = {"string": str, "integer": int, "number": float, "boolean": bool, "array": list,
-                                   "object": dict}
+_JSON_TYPES: Mapping[str, type] = {
+    "string": str,
+    "integer": int,
+    "number": float,
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+}
 _RESERVED = {"reset", "get_reward"}
 
 
@@ -83,16 +89,25 @@ class FutureAgiEnvironment:
         self.dropped = classify(error)  # re-raises what must stop the run
         self._close()
 
-    def reset(self, task_index: int | None = None, task: str | None = None, **_: Any) -> str | None:
+    def reset(
+        self, task_index: int | None = None, task: str | None = None, **_: Any
+    ) -> str | None:
         self._close()
         self._ended, self.dropped, self.result = False, None, None
         stack = ExitStack()
         # Never wait here: TRL resets the whole batch on one thread before any get_reward frees a slot.
         stack.enter_context(self.gate.claim(_too_many(self.gate.limit)))
         try:
-            opening: dict[str, Any] = {"task": task} if task is not None else {"index": int(task_index or 0)}
+            opening: dict[str, Any] = (
+                {"task": task} if task is not None else {"index": int(task_index or 0)}
+            )
             self._episode = stack.enter_context(
-                sdk.episode(self.environment, split=self.split, **opening, **dict(self.sdk_options))
+                sdk.episode(
+                    self.environment,
+                    split=self.split,
+                    **opening,
+                    **dict(self.sdk_options),
+                )
             )
             self._stack = stack
             return self._episode.prompt()
@@ -132,10 +147,17 @@ def _tool_method(spec: Mapping[str, Any]) -> Any:
     properties: Mapping[str, Mapping[str, Any]] = schema.get("properties") or {}
     required = set(schema.get("required") or [])
     ordered = sorted(properties.items(), key=lambda item: item[0] not in required)
-    unusable = [p for p, _ in ordered if not _IDENTIFIER.match(p) or keyword.iskeyword(p) or p == "self"]
+    unusable = [
+        p
+        for p, _ in ordered
+        if not _IDENTIFIER.match(p) or keyword.iskeyword(p) or p == "self"
+    ]
     if unusable:
-        warnings.warn(f"tool {name!r} is not offered to the model: argument names {unusable} cannot be Python "
-                      "parameters", stacklevel=3)
+        warnings.warn(
+            f"tool {name!r} is not offered to the model: argument names {unusable} cannot be Python "
+            "parameters",
+            stacklevel=3,
+        )
         return None
     params = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD)]
     annotations: dict[str, Any] = {"return": str}
@@ -143,9 +165,17 @@ def _tool_method(spec: Mapping[str, Any]) -> Any:
     for pname, pdef in ordered:
         annotations[pname] = _JSON_TYPES.get(str(pdef.get("type")), str)
         default = inspect.Parameter.empty if pname in required else pdef.get("default")
-        params.append(inspect.Parameter(pname, inspect.Parameter.KEYWORD_ONLY, default=default,
-                                        annotation=annotations[pname]))
-        lines.append(f"        {pname}: {str(pdef.get('description') or pname).splitlines()[0]}")
+        params.append(
+            inspect.Parameter(
+                pname,
+                inspect.Parameter.KEYWORD_ONLY,
+                default=default,
+                annotation=annotations[pname],
+            )
+        )
+        lines.append(
+            f"        {pname}: {str(pdef.get('description') or pname).splitlines()[0]}"
+        )
 
     def method(self: FutureAgiEnvironment, **arguments: Any) -> str:
         return self._call(name, {k: v for k, v in arguments.items() if v is not None})
@@ -154,7 +184,8 @@ def _tool_method(spec: Mapping[str, Any]) -> Any:
     method.__signature__ = inspect.Signature(params, return_annotation=str)  # type: ignore[attr-defined]
     method.__annotations__ = annotations
     method.__doc__ = str(spec.get("description") or f"Call {name}.") + (
-        "\n\n    Args:\n" + "\n".join(lines) if lines else "")
+        "\n\n    Args:\n" + "\n".join(lines) if lines else ""
+    )
     return method
 
 
@@ -169,13 +200,20 @@ def environment_factory(
 ) -> type[FutureAgiEnvironment]:
     """A class for ``environment_factory``. Reads the tools from one short episode unless ``tools`` is given."""
     if tools is None:
-        with sdk.episode(environment, split=split, index=0, **{**sdk_options, "keepalive_seconds": None}) as probe:
+        with sdk.episode(
+            environment,
+            split=split,
+            index=0,
+            **{**sdk_options, "keepalive_seconds": None},
+        ) as probe:
             tools = probe.tools()
             terminal = probe.terminal_tool
     else:
         terminal = None
     namespace: dict[str, Any] = {
-        "environment": environment, "split": split, "sdk_options": dict(sdk_options),
+        "environment": environment,
+        "split": split,
+        "sdk_options": dict(sdk_options),
         "reward_fn": staticmethod(reward_fn) if reward_fn else None,
         "gate": SessionGate.for_process(max_concurrent_sessions),
     }
@@ -184,10 +222,17 @@ def environment_factory(
         if not name or name == terminal:
             continue
         if name in _RESERVED or not _IDENTIFIER.match(name) or keyword.iskeyword(name):
-            warnings.warn(f"tool {name!r} is not offered to the model: its name cannot be a Python method", stacklevel=2)
+            warnings.warn(
+                f"tool {name!r} is not offered to the model: its name cannot be a Python method",
+                stacklevel=2,
+            )
         elif (method := _tool_method(spec)) is not None:
             namespace[name] = method
-    return type(f"FutureAgi_{re.sub(r'[^A-Za-z0-9]', '_', environment)}", (FutureAgiEnvironment,), namespace)
+    return type(
+        f"FutureAgi_{re.sub(r'[^A-Za-z0-9]', '_', environment)}",
+        (FutureAgiEnvironment,),
+        namespace,
+    )
 
 
 def train_dataset(environment: str, *, split: str = "train", **sdk_options: Any) -> Any:
@@ -196,5 +241,8 @@ def train_dataset(environment: str, *, split: str = "train", **sdk_options: Any)
 
     handles = sdk.tasks(environment, split=split, **sdk_options)
     return Dataset.from_list(
-        [{"prompt": [{"role": "user", "content": ""}], "task": handle} for handle in handles]
+        [
+            {"prompt": [{"role": "user", "content": ""}], "task": handle}
+            for handle in handles
+        ]
     )

@@ -10,7 +10,13 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Iterator, Mapping, Sequence
 
-from ..trainer import ActionAmbiguous, EpisodeResult, TrainerError, ToolResult, drop_reason
+from ..trainer import (
+    ActionAmbiguous,
+    EpisodeResult,
+    TrainerError,
+    ToolResult,
+    drop_reason,
+)
 
 # Sessions one process holds at once, unless the trainer says otherwise.
 DEFAULT_MAX_CONCURRENT_SESSIONS = 16
@@ -42,30 +48,43 @@ def classify(error: BaseException) -> Dropped:
     split, and anything unrecognised are re-raised as they are.
     """
     if isinstance(error, TrainerError) and error.code == CANCELLED_CODE:
-        raise RunStopped(str(error), code=CANCELLED_CODE, status=error.status) from error
+        raise RunStopped(
+            str(error), code=CANCELLED_CODE, status=error.status
+        ) from error
     reason = drop_reason(error)
     if reason is None:
         raise error
     return Dropped(reason)
 
 
-def label(result: EpisodeResult | None, reward_fn: RewardFn | None = None) -> float | None:
+def label(
+    result: EpisodeResult | None, reward_fn: RewardFn | None = None
+) -> float | None:
     """The training label of a finished episode, or ``None`` when it has none. Never 0.0 for "no label"."""
     if result is None or not result.usable:
         return None
     return reward_fn(result) if reward_fn is not None else result.reward
 
 
-def neutral_rewards(step_totals: Sequence[float], labels: Sequence[float | None]) -> list[float]:
+def neutral_rewards(
+    step_totals: Sequence[float], labels: Sequence[float | None]
+) -> list[float]:
     """Final rewards for a group centred on its plain mean: an unlabelled sample is given the graded samples' mean
     total, so it moves no one else's advantage (and its own advantage is 0)."""
     graded = [s + lab for s, lab in zip(step_totals, labels) if lab is not None]
     centre = sum(graded) / len(graded) if graded else 0.0
-    return [lab if lab is not None else centre - s for s, lab in zip(step_totals, labels)]
+    return [
+        lab if lab is not None else centre - s for s, lab in zip(step_totals, labels)
+    ]
 
 
 def group_advantages(
-    scores: Sequence[float], live: Sequence[bool], groups: Sequence[Any], *, epsilon: float = 1e-6, scale: bool = True
+    scores: Sequence[float],
+    live: Sequence[bool],
+    groups: Sequence[Any],
+    *,
+    epsilon: float = 1e-6,
+    scale: bool = True,
 ) -> list[float]:
     """GRPO advantages with dead samples left out of their group's mean and std, and given 0.
 
@@ -83,7 +102,9 @@ def group_advantages(
             stats[group] = (values[0], 1.0)
             continue
         mean = sum(values) / len(values)
-        std = (sum((v - mean) ** 2 for v in values) / (len(values) - 1)) ** 0.5  # unbiased, as torch.std
+        std = (
+            sum((v - mean) ** 2 for v in values) / (len(values) - 1)
+        ) ** 0.5  # unbiased, as torch.std
         stats[group] = (mean, std)
     out = []
     for score, alive, group in zip(scores, live, groups):
@@ -208,10 +229,14 @@ def parse_arguments(arguments: Any) -> dict[str, Any] | str:
 def observation(result: ToolResult) -> str:
     """What the model sees after a tool call. A refusal is an observation the model can learn from, not an error."""
     if not result.ok:
-        return f"error: {result.error}" + (f" ({result.reason})" if result.reason else "")
+        return f"error: {result.error}" + (
+            f" ({result.reason})" if result.reason else ""
+        )
     if result.output is None:
         return "(no output)"
-    return result.output if isinstance(result.output, str) else json.dumps(result.output)
+    return (
+        result.output if isinstance(result.output, str) else json.dumps(result.output)
+    )
 
 
 async def act(episode: Any, name: str, arguments: Any) -> tuple[str, bool]:
