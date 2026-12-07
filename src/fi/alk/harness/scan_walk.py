@@ -196,9 +196,11 @@ _CONFIG_ENDINGS = tuple(".config" + suffix for suffix in _SCRIPT_SUFFIXES)
 _CLIENTS: dict[tuple[str, ...], tuple[str, tuple[str, ...]]] = {
     ("OpenAI",): ("openai", ("OPENAI_API_KEY",)),
     ("AsyncOpenAI",): ("openai", ("OPENAI_API_KEY",)),
+    ("ChatOpenAI",): ("openai", ("OPENAI_API_KEY",)),
     ("AzureOpenAI",): ("openai", ()),
     ("Anthropic",): ("anthropic", ("ANTHROPIC_API_KEY",)),
     ("AsyncAnthropic",): ("anthropic", ("ANTHROPIC_API_KEY",)),
+    ("ChatAnthropic",): ("anthropic", ("ANTHROPIC_API_KEY",)),
     # Either name: the credential check offers the two as one choice.
     ("genai", "Client"): ("google_genai", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
     ("Mistral",): ("mistral", ("MISTRAL_API_KEY",)),
@@ -731,7 +733,21 @@ class _OwnReader:
             return self._setting(tokens, ("]",))
         elif following == "=" and parts in _KEY_ARGUMENTS:
             if self._calls and self._calls[-1][0] == self._depth:
-                self._keyed.add(self._depth)
+                value = next(tokens, None)
+                while value is not None and value.type == tokenize.NL:
+                    value = next(tokens, None)
+                if parts == ["api_key"]:
+                    if value is None or value.string not in ("None", '""', "''"):
+                        self._keyed.add(self._depth)
+                elif value is not None and value.string not in (
+                    "False",
+                    "None",
+                    "0",
+                    '""',
+                    "''",
+                ):
+                    self._keyed.add(self._depth)
+                return value
         elif (
             following == "="
             and parts in _TOOL_LISTS
@@ -974,6 +990,12 @@ def _template_names(data: bytes) -> set[str]:
             # read as a setting with no value.
             continue
         name = match.group(1)
+        if (
+            name in _VERTEX_FLAGS
+            and value.split(" #", 1)[0].strip().strip("'\"").lower()
+            in {"false", "0", "no", "off"}
+        ):
+            continue
         if _good_env_name(name) and not _looks_encoded(name) and len(names) < _NAMES_PER_FILE:
             names.add(name)
     return names
@@ -1467,17 +1489,17 @@ class _Walk:
                 stronger_any.add(project)
                 if not _is_side_path(path):
                     stronger_own.add(project)
-        # With any candidate outside side folders, a side file that only calls a model is a
-        # helper beside the agent, not one; with none, it may be all the repository has.
-        outside = any(not _is_side_path(path) for path in signs)
+        outside_projects = {
+            self._project_of(path) for path in signs if not _is_side_path(path)
+        }
         kept = []
         for entry in sorted(entries):
             self._in_time()
             side = _is_side_path(entry)
             if signs[entry] in _WEAKEST:
-                if side and outside:
-                    continue
                 project = self._project_of(entry)
+                if side and project in outside_projects:
+                    continue
                 if project in (stronger_any if side else stronger_own):
                     continue
             kept.append((entry, side))

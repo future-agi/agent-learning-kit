@@ -288,7 +288,6 @@ _HARNESS_PROVIDED = {
 _OS_ENVIRONMENT = frozenset(
     {
         "USER",
-        "USERNAME",
         "LOGNAME",
         "UID",
         "HOME",
@@ -300,13 +299,11 @@ _OS_ENVIRONMENT = frozenset(
         "TEMP",
         "TMP",
         "LANG",
-        "LANGUAGE",
         "LC_ALL",
         "LC_CTYPE",
         "LC_MESSAGES",
         "TERM",
         "COLORTERM",
-        "HOSTNAME",
         "TZ",
         "EDITOR",
         "VISUAL",
