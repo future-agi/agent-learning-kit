@@ -2142,6 +2142,27 @@ def test_certify_only_rejects_a_violated_invariant_with_a_typed_diagnostic(
     )
 
 
+@pytest.mark.parametrize("preserve_authored", [False, True])
+def test_reviewed_validation_does_not_rewrite_pre_run_sessions(tmp_path, monkeypatch, preserve_authored):
+    from fi.alk.harness import pre_run
+
+    async def check_invariants(*args, **kwargs):
+        return None
+
+    job, authoring, secrets = _stub_local_validation(tmp_path, monkeypatch, check_invariants)
+    refreshed = []
+
+    async def refresh(root):
+        refreshed.append(root)
+
+    monkeypatch.setattr(pre_run, "refresh_stale", refresh)
+    assert asyncio.run(validate_once(
+        job, tmp_path, authoring, secrets_path=secrets,
+        local_runtime=True, preserve_authored=preserve_authored,
+    )) == 1
+    assert refreshed == ([] if preserve_authored else [authoring])
+
+
 def test_connect_only_provider_repair_preserves_external_runtime_mode(
     tmp_path, monkeypatch
 ):

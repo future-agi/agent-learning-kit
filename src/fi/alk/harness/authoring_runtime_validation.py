@@ -878,7 +878,9 @@ async def validate_once(
     reuse_invariants_only: bool = False,
     review=None,
     readiness_only: bool = False,
+    preserve_authored: bool = False,
 ) -> int:
+    """Certify the live runtime; preserve_authored keeps approved pre-run conversations unchanged."""
     from .bundle_author_v2 import author_bundle_v2
     from .compose_integration import enabled as compose_enabled
     from .hosted_compose_bootstrap import initialize_hosted_compose
@@ -989,7 +991,7 @@ async def validate_once(
         phase = "runtime"
         try:
             bundle = work / "bundle"
-            if not readiness_only:
+            if not readiness_only and not preserve_authored:
                 # A pre-run session written from an actor record that has since changed is written again first.
                 from .pre_run import refresh_stale
 
