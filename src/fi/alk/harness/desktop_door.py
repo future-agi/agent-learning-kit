@@ -398,7 +398,7 @@ class DesktopSession:
         self._wm_proc: subprocess.Popen[bytes] | None = None
         self._vnc_proc: subprocess.Popen[bytes] | None = None
         self._vnc_port: int | None = None
-        self._vnc_password: str | None = None
+        self._vnc_auth_file: Path | None = None
         self.browser: BrowserSession | None = None
         self._daemon: ThreadingHTTPServer | None = None
         self._daemon_thread: threading.Thread | None = None
@@ -491,12 +491,17 @@ class DesktopSession:
             if self.enable_vnc:
                 x11vnc = shutil.which("x11vnc")
                 if x11vnc:
-                    self._vnc_password = secrets.token_urlsafe(12)
-                    pw_file = self.desktop_dir / ".vncpasswd"
-                    pw_file.write_text(self._vnc_password + "\n", encoding="utf-8")
-                    os.chmod(pw_file, 0o600)
+                    # Write an 8-byte RFB DES-auth key atomically at mode 0600 (no cleartext
+                    # password on disk or in argv; DES is bijective over 8-byte RFB blocks).
+                    auth_file = self.desktop_dir / ".vncauth"
+                    fd = os.open(auth_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        os.write(fd, secrets.token_bytes(8))
+                    finally:
+                        os.close(fd)
+                    self._vnc_auth_file = auth_file
                     if self._uid is not None and self._gid is not None and can_drop_privileges():
-                        safe_chown(pw_file, self._uid, self._gid)
+                        safe_chown(auth_file, self._uid, self._gid)
                     # Bind x11vnc on localhost port 5900 + display_num.
                     self._vnc_port = 5900 + self._display_num
                     self._vnc_proc = subprocess.Popen(
@@ -508,8 +513,8 @@ class DesktopSession:
                             "-rfbport",
                             str(self._vnc_port),
                             "-localhost",
-                            "-passwdfile",
-                            str(pw_file),
+                            "-rfbauth",
+                            str(auth_file),
                             "-forever",
                             "-shared",
                         ],
@@ -1260,6 +1265,9 @@ class DesktopSession:
         for proc in (self._vnc_proc, self._wm_proc, self._xvfb_proc):
             _kill_proc_group(proc)
         self._vnc_proc = None
+        if self._vnc_auth_file is not None:
+            self._vnc_auth_file.unlink(missing_ok=True)
+            self._vnc_auth_file = None
         self._wm_proc = None
         self._xvfb_proc = None
         if self._display_num is not None:

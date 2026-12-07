@@ -1033,7 +1033,10 @@ async def validate_once(
             if review is not None:
                 # Only the source data review, against this world, while scenarios are written.
                 await provider.reset(runtimes[0], work_directory=work)
-                world = await ProcessWorldFactory(work, surface_lookup=provider.world_surface).create(
+                surface_lookup = getattr(provider, "world_surface", None)
+                world = await ProcessWorldFactory(
+                    work, **({"surface_lookup": surface_lookup} if surface_lookup is not None else {})
+                ).create(
                     runtimes[0], rng=random.Random(job.seed or 0)
                 )
                 await review(world.read_only(), runtimes[0].endpoints)
@@ -1112,7 +1115,10 @@ async def validate_once(
                 # boundary to certify at that supported parallelism; clean lifecycle reuse is
                 # still proved independently by reset_equivalence.
                 world_isolation = _world_isolation_status(build_output)
-            factory = ProcessWorldFactory(work, bundle, surface_lookup=provider.world_surface)
+            surface_lookup = getattr(provider, "world_surface", None)
+            factory = ProcessWorldFactory(
+                work, bundle, **({"surface_lookup": surface_lookup} if surface_lookup is not None else {})
+            )
             runtime = runtimes[0]
             if readiness_only:
                 await _probe_runtime_readiness(
@@ -1680,13 +1686,16 @@ async def prove_on_sealed_runtime(
                 # Never more instances than cases: each one costs its start-up.
                 instances=max(1, min(live_proof.prove_concurrency(), cases)),
             )
+            surface_lookup = getattr(provider, "world_surface", None)
             return await live_proof.prove_live(
                 authoring=authoring,
                 contract=contract,
                 runtime=runtimes[0],
                 runtimes=runtimes,
                 provider=provider,
-                factory=hosted_entrypoint.ProcessWorldFactory(work, bundle, surface_lookup=provider.world_surface),
+                factory=hosted_entrypoint.ProcessWorldFactory(
+                    work, bundle, **({"surface_lookup": surface_lookup} if surface_lookup is not None else {})
+                ),
                 work=work,
                 seed=job.seed or 0,
                 keys=keys,

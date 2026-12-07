@@ -111,8 +111,8 @@ RUN groupadd --gid 2000 svc-control \
     && useradd --uid 2004 --gid 2004 --create-home --shell /usr/sbin/nologin svc-door \
     && groupadd --gid 2005 svc-browser \
     && useradd --uid 2005 --gid 2005 --create-home --shell /usr/sbin/nologin svc-browser \
-    && printf 'svc-control:100000:65536\nsvc-tools:524288:1\n' >> /etc/subuid \
-    && printf 'svc-control:100000:65536\nsvc-tools:524288:1\n' >> /etc/subgid \
+    && printf 'svc-control:100000:65536\nsvc-tools:655360:1\n' >> /etc/subuid \
+    && printf 'svc-control:100000:65536\nsvc-tools:655360:1\n' >> /etc/subgid \
     && install -d -o svc-control -g svc-control -m 0755 /work /work/artifacts \
     && install -d -o svc-control -g svc-control -m 0700 /run/futureagi /run/user/2000 \
     && install -d -o root -g root -m 0755 /opt/alk
