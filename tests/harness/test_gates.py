@@ -727,3 +727,33 @@ def test_reference_uses_episode_step(sealed_retail_single, tmp_path, monkeypatch
     )
     assert report.tasks[0].verdict == "ok"
     assert seen_ids == ["ref-0", "ref-1", "ref-2"]
+
+
+def test_customer_timeout_marks_run_unavailable_not_world_abort(sealed_retail_single, tmp_path):
+    from fi.alk.harness.episode_customer import CustomerTimeout
+
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+
+    class _TimeoutCustomer:
+        def opening(self) -> str:
+            raise CustomerTimeout("the customer did not answer within 120s")
+
+        def reply(self, agent_text: str) -> str:
+            raise CustomerTimeout("the customer did not answer within 120s")
+
+        def close(self) -> None:
+            pass
+
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=2,
+        roster=None,
+        customer_factory=lambda s, c, world_root=None: _TimeoutCustomer(),
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+    )
+    assert report.tasks[0].verdict == "unavailable"
+    assert report.tasks[0].reference == (None, None)
+    assert report.fatal() is False

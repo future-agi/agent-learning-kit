@@ -20,7 +20,7 @@ import httpx
 
 from fi.alk.environments.ready import MAX_FILES, MAX_UNPACKED_BYTES
 from fi.alk.harness.bundle_releases import BundleReleases, TaskUnavailable
-from fi.alk.harness.episode_customer import StageCustomer
+from fi.alk.harness.episode_customer import CustomerTimeout, StageCustomer
 from fi.alk.harness.episode_driver import EpisodeClosed, ToolNotPermitted
 from fi.alk.harness.joint_judge import judge_sub_goals_jointly
 from fi.alk.harness.judge import judge_sub_goal
@@ -314,7 +314,7 @@ def gate_world(
                     nop_val = reward_for(decision) if decision is not None else None
                 finally:
                     ep.close()
-            except TaskUnavailable:
+            except (TaskUnavailable, CustomerTimeout):
                 nop_val = None
 
             # 3. Reference x runs
@@ -327,8 +327,9 @@ def gate_world(
 
             if has_solution and has_deterministic:
                 for _ in range(runs):
-                    ep = releases.open_episode(world, split=None, index=None, task=task)
+                    ep = None
                     try:
+                        ep = releases.open_episode(world, split=None, index=None, task=task)
                         unsolvable = False
                         for i, step in enumerate(scenario.solution):
                             if step.environment_arguments:
@@ -350,8 +351,12 @@ def gate_world(
                         if unsolvable:
                             break
                         decision, checked = releases.grade_parts(ep)
+                    except CustomerTimeout:
+                        ref_results.append(None)
+                        continue
                     finally:
-                        ep.close()
+                        if ep is not None:
+                            ep.close()
 
                     if decision.failure_code == "check_broken":
                         check_broken_detail = decision.failure_detail or "check_broken"
