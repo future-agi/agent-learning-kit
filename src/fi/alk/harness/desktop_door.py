@@ -1514,6 +1514,7 @@ class DesktopSession:
         env = {
             "DISPLAY": self.display,
             "DISPLAY_NUM": display_num,
+            "XDG_SESSION_TYPE": "x11",
             "WIDTH": str(self.width),
             "HEIGHT": str(self.height),
             "ALK_DESKTOP_DISPLAY": self.display,

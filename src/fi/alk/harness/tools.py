@@ -2006,9 +2006,28 @@ def contract_tools(
                                         "websocket",
                                         "callable",
                                         "command",
+                                        "mcp",
                                     ],
                                     "description": RuntimeInterface.model_fields[
                                         "kind"
+                                    ].description,
+                                },
+                                "entrypoint": {
+                                    "type": "string",
+                                    "description": RuntimeInterface.model_fields[
+                                        "entrypoint"
+                                    ].description,
+                                },
+                                "mcp_tool": {
+                                    "type": "string",
+                                    "description": RuntimeInterface.model_fields[
+                                        "mcp_tool"
+                                    ].description,
+                                },
+                                "mcp_arg_name": {
+                                    "type": "string",
+                                    "description": RuntimeInterface.model_fields[
+                                        "mcp_arg_name"
                                     ].description,
                                 },
                                 "protocol": {
