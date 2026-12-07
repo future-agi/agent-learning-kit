@@ -2825,6 +2825,10 @@ class ServeRequest(BaseModel):
     # alias -> {"purpose": "target_provider", "value": "..."}. An alias is the process's environment variable name, and
     # a process gets the aliases whose purpose it claims; as in a hosted run, `target_provider` is the one an agent claims.
     secrets: dict[Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")], ServeSecret] = Field(default_factory=dict)
+    # Optional Browser/Desktop CUA surface config for serving CUA RL lanes on /rl/serve.
+    surface: Literal["chat", "browser", "desktop"] | None = None
+    browser_sites: list[str] | None = None
+    desktop_environment: dict[str, Any] | bool | None = None
 
 
 class _ServedReleases:
@@ -2863,7 +2867,11 @@ class _ServedReleases:
                     return self._summary(request.environment)  # a retry after a lost response
                 raise HTTPException(status_code=409, detail="this sandbox is already serving")
             try:
-                loaded = self._lane_releases(bundle, request) if built else self._bundle_releases(bundle, request)
+                cua_mode = self._detect_cua_mode(bundle, request)
+                if cua_mode is not None:
+                    loaded = self._cua_lane_releases(bundle, request, cua_mode)
+                else:
+                    loaded = self._lane_releases(bundle, request) if built else self._bundle_releases(bundle, request)
             except ReleaseError as exc:
                 raise HTTPException(status_code=400, detail=f"{exc.code}: {exc.detail}") from exc
             if loaded.environments() != [request.environment]:
@@ -2880,6 +2888,36 @@ class _ServedReleases:
         if hasattr(self._loaded, "lane_count"):  # a built environment: its lanes and what they cannot serve
             served |= {"lanes": self._loaded.lane_count, "unserved": self._loaded.unserved(environment)}
         return served
+
+    @staticmethod
+    def _detect_cua_mode(bundle: Path, request: ServeRequest) -> str | None:
+        """Route to ``CuaLaneReleases`` only when explicitly requested on ``ServeRequest`` (never hijacks existing chat/tool bundles)."""
+        del bundle
+        if request.surface in ("browser", "desktop"):
+            return request.surface
+        if request.desktop_environment:
+            return "desktop"
+        if request.browser_sites:
+            return "browser"
+        return None
+
+    @staticmethod
+    def _cua_lane_releases(bundle: Path, request: ServeRequest, mode: str) -> Any:
+        import tempfile
+
+        from .cua_rl_lane import load_cua_lane_releases
+
+        work = Path(tempfile.mkdtemp(prefix=f"rl-cua-{mode}-", dir=bundle.parent))
+        return load_cua_lane_releases(
+            bundle,
+            environment=request.environment,
+            mode=mode,
+            roster=request.roster,
+            lanes=request.lanes,
+            browser_sites=request.browser_sites,
+            desktop_environment=request.desktop_environment,
+            work_root=work,
+        )
 
     @staticmethod
     def _bundle_releases(bundle: Path, request: ServeRequest) -> Any:

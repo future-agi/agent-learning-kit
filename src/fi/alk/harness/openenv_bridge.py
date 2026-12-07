@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import base64
 import copy
-import hashlib
 import inspect
 import json
 import logging
@@ -26,15 +25,18 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from .browser_door import BrowserSession, _strip_url_secrets, safe_token_equal, validate_safe_url
+from .cua_rl_lane import ContentAddressedTrajectoryWriter
 from .desktop_door import DesktopSession
 from .egress_proxy import EgressProxy
 from .run.grade import evaluate_cua_guards
+from .visual_evidence import perceptually_changed
 from .world_door import AGENT, ActionLog
 
 logger = logging.getLogger(__name__)
@@ -333,6 +335,9 @@ class AlkOpenEnv:
         self._transcript_parts: list[str] = []
         self._last_observation: dict[str, Any] = {}
         self._last_frame_hash: str | None = None
+        self._last_dhash: str | None = None
+        self._last_frame_ref: str | None = None
+        self._rlds_writer = ContentAddressedTrajectoryWriter()
         self._last_guards: dict[str, Any] = {}
         self._prev_cdp_blocked = 0
         self._prev_egress_blocked = 0
@@ -502,22 +507,35 @@ class AlkOpenEnv:
             png = self.surface.screenshot()
         except Exception as exc:  # noqa: BLE001
             logger.warning("screenshot capture failed: %s", exc)
-        frame_hash = hashlib.sha256(png).hexdigest()[:16] if png else None
+        frame_ref, full_sha, dhash = self._rlds_writer.store_frame(png)
+        frame_hash = full_sha[:16] if full_sha else None
         obs: dict[str, Any] = {
             "mode": self.mode,
             "step": self._step_count,
             "viewport": self._viewport(),
             "screenshot_b64": base64.b64encode(png).decode("ascii") if (self.include_screenshot and png) else "",
+            "frame_ref": frame_ref,
+            "frame_sha256": full_sha,
+            "dhash": dhash,
         }
         browser = self._browser_session()
         if browser is not None:
             obs["url"] = browser.current_url()
             obs["title"] = browser.page_title()
             obs["dom_text"] = browser.dom_text(max_chars=self.max_dom_chars)
-            obs["elements"] = self._extract_browser_elements(browser)
+            obs["elements"] = (
+                browser.interactive_elements(max_elements=self.max_elements)
+                if hasattr(browser, "interactive_elements")
+                else self._extract_browser_elements(browser)
+            )
         if self.mode == "desktop":
             obs["active_window"] = self.surface.active_window() if hasattr(self.surface, "active_window") else ""
             obs["windows"] = self.surface.windows() if hasattr(self.surface, "windows") else []
+            obs["a11y_tree"] = (
+                self.surface.accessibility_tree(max_nodes=self.max_elements)
+                if hasattr(self.surface, "accessibility_tree")
+                else []
+            )
             obs["workspace_files"] = self.surface.workspace_files() if hasattr(self.surface, "workspace_files") else []
         return obs, frame_hash
 
@@ -563,6 +581,9 @@ class AlkOpenEnv:
             obs, frame_hash = self._capture_observation()
             self._last_observation = obs
             self._last_frame_hash = frame_hash
+            self._last_dhash = obs.get("dhash")
+            self._last_frame_ref = obs.get("frame_ref")
+            self._rlds_writer.reset()
             self._last_guards = evaluate_cua_guards(
                 self._guard_view,
                 claimed_done=False,
@@ -983,11 +1004,21 @@ class AlkOpenEnv:
                     action,
                 )
 
+            before_dhash = self._last_dhash
             obs, after_hash = self._capture_observation()
             obs["step"] = next_step
+            after_dhash = obs.get("dhash")
             self._last_observation = obs
             self._last_frame_hash = after_hash
-            changed = bool(before_hash and after_hash and before_hash != after_hash)
+            self._last_dhash = after_dhash
+            self._last_frame_ref = obs.get("frame_ref")
+            changed_val, visual_distance = perceptually_changed(
+                before_dhash,
+                after_dhash,
+                before_frame=before_hash,
+                after_frame=after_hash,
+            )
+            changed = bool(changed_val)
 
             if not claimed_done:
                 self._timeline_steps.append(
@@ -999,6 +1030,7 @@ class AlkOpenEnv:
                         "y": meta.get("y"),
                         "selector": meta.get("selector", ""),
                         "changed": changed,
+                        "visual_distance": visual_distance,
                     }
                 )
 
@@ -1071,13 +1103,33 @@ class AlkOpenEnv:
             if error is not None:
                 info["error"] = error
 
+            sanitized_act = _sanitize_action_for_log(action, active_element_sensitive=active_sensitive)
+            obs_summary = _summarize_observation(obs, after_hash)
+            self._rlds_writer.append_transition(
+                episode_id=str(self._episode_id),
+                task_id=str(self._seed if self._seed is not None else self._episode_id),
+                step=self._step_count,
+                mode=self.mode,
+                observation_summary=obs_summary,
+                frame_ref=obs.get("frame_ref"),
+                frame_sha256=obs.get("frame_sha256"),
+                dhash=after_dhash,
+                action=sanitized_act,
+                step_reward=milestone_reward + guard_reward,
+                terminal_reward=(terminal_reward if done else None),
+                done=done,
+                terminated=terminated,
+                truncated=truncated,
+                milestones_achieved=sorted(self._achieved_milestones),
+                cua_guards=guards,
+            )
             self._trajectory.append(
                 {
                     "episode_id": self._episode_id,
                     "step": self._step_count,
                     "timestamp": time.time(),
-                    "obs_summary": _summarize_observation(obs, after_hash),
-                    "action": _sanitize_action_for_log(action, active_element_sensitive=active_sensitive),
+                    "obs_summary": obs_summary,
+                    "action": sanitized_act,
                     "reward": step_reward,
                     "cumulative_reward": self._cumulative_reward,
                     "done": done,
@@ -1163,6 +1215,19 @@ class AlkOpenEnv:
         pq.write_table(table, target)
         return target
 
+    def export_rlds_jsonl(self, path: str | Path) -> Path:
+        """Export standard content-addressed RLDS/VERL JSONL (PNG frames stored once under ``frames/<sha256>.png``)."""
+        return self._rlds_writer.export_jsonl(path)
+
+    def export_rlds_parquet(self, path: str | Path) -> Path:
+        """Export content-addressed RLDS/VERL Parquet (falls back to RLDS JSONL when pyarrow is unavailable)."""
+        target = Path(path)
+        try:
+            return self._rlds_writer.export_parquet(target)
+        except ImportError:
+            fallback = target.with_suffix(".jsonl") if target.suffix.lower() == ".parquet" else target
+            return self._rlds_writer.export_jsonl(fallback)
+
     def capture_checkpoint(self) -> dict[str, Any]:
         """Capture an immutable mid-episode checkpoint (world DB + surface + episode bookkeeping)."""
         with self._lock:
@@ -1203,6 +1268,8 @@ class AlkOpenEnv:
                 "transcript_parts": list(self._transcript_parts),
                 "last_observation": copy.deepcopy(self._last_observation),
                 "last_frame_hash": self._last_frame_hash,
+                "last_dhash": self._last_dhash,
+                "rlds_records": self._rlds_writer.records(),
                 "last_guards": copy.deepcopy(self._last_guards),
                 "prev_cdp_blocked": self._prev_cdp_blocked,
                 "prev_egress_blocked": self._prev_egress_blocked,
@@ -1254,6 +1321,11 @@ class AlkOpenEnv:
             obs, frame_hash = self._capture_observation()
             self._last_observation = obs
             self._last_frame_hash = frame_hash
+            self._last_dhash = obs.get("dhash") or ckpt.get("last_dhash")
+            self._last_frame_ref = obs.get("frame_ref")
+            if "rlds_records" in ckpt and isinstance(ckpt["rlds_records"], list):
+                with self._rlds_writer._lock:
+                    self._rlds_writer._records = copy.deepcopy(ckpt["rlds_records"])
             # Realign guard baselines against the live restored world so pooled-world counts never double-penalize.
             live_guards = evaluate_cua_guards(
                 self._guard_view,
@@ -1299,18 +1371,38 @@ class AlkOpenEnv:
 
 
 class OpenEnvHttpServer:
-    """Lightweight authenticated HTTP server exposing ``AlkOpenEnv`` over standard OpenEnv endpoints."""
+    """Thin authenticated multi-session & vectorized OpenEnv HTTP adapter over ``AlkOpenEnv``.
+
+    Supports:
+    - Backward-compatible single-env mode (no ``X-Session-ID`` header -> routes to ``"default"``)
+    - Multi-session mode via ``X-Session-ID`` + ``POST /sessions``
+    - Vectorized concurrent ``POST /batch/reset`` & ``POST /batch/step`` across multiple sessions
+    """
 
     def __init__(
         self,
-        env: AlkOpenEnv,
+        env: AlkOpenEnv | None = None,
         *,
+        envs: Mapping[str, AlkOpenEnv] | None = None,
+        session_factory: Callable[[], AlkOpenEnv] | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         token: str | None = None,
         max_body_bytes: int = 1_048_576,
+        max_sessions: int = 32,
     ) -> None:
-        self.env = env
+        self._sessions: dict[str, AlkOpenEnv] = {}
+        self._sessions_lock = threading.Lock()
+        self._session_factory = session_factory
+        self._max_sessions = max(1, int(max_sessions))
+        if envs:
+            for sid, inst in envs.items():
+                self._sessions[str(sid)] = inst
+        if env is not None:
+            self._sessions.setdefault("default", env)
+        if not self._sessions and session_factory is None:
+            raise ValueError("OpenEnvHttpServer requires env, envs, or session_factory")
+        self.env = env if env is not None else self._sessions.get("default")  # type: ignore[assignment]
         self.host = host
         self._requested_port = int(port)
         self.token = token if token is not None else secrets.token_urlsafe(32)
@@ -1320,6 +1412,42 @@ class OpenEnvHttpServer:
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._bound_port: int | None = None
+
+    def _resolve_env(self, session_id: str | None) -> AlkOpenEnv:
+        sid = (session_id or "").strip() or "default"
+        with self._sessions_lock:
+            found = self._sessions.get(sid)
+            if found is not None:
+                return found
+        raise KeyError(f"unknown session_id: {sid!r}")
+
+    def allocate_session(self, session_id: str | None = None) -> tuple[str, AlkOpenEnv]:
+        sid = (session_id or "").strip() or f"sess_{secrets.token_hex(8)}"
+        with self._sessions_lock:
+            if sid in self._sessions:
+                return sid, self._sessions[sid]
+            if self._session_factory is None:
+                raise RuntimeError("multi-session allocation requires session_factory")
+            if len(self._sessions) >= self._max_sessions:
+                raise RuntimeError(f"maximum concurrent sessions ({self._max_sessions}) reached")
+        # Construct the env outside the lock so launching a browser never blocks concurrent requests.
+        inst = self._session_factory()
+        with self._sessions_lock:
+            if sid in self._sessions:
+                inst.close()
+                return sid, self._sessions[sid]
+            if len(self._sessions) >= self._max_sessions:
+                inst.close()
+                raise RuntimeError(f"maximum concurrent sessions ({self._max_sessions}) reached")
+            self._sessions[sid] = inst
+            return sid, inst
+
+    def remove_session(self, session_id: str | None) -> None:
+        sid = (session_id or "").strip() or "default"
+        if sid == "default":
+            return
+        with self._sessions_lock:
+            self._sessions.pop(sid, None)
 
     @property
     def port(self) -> int:
@@ -1385,27 +1513,35 @@ class OpenEnvHttpServer:
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
                 if path == "/healthz":
+                    primary = bridge.env
                     self._send_json(
                         200,
                         {
                             "ok": True,
-                            "mode": bridge.env.mode,
-                            "episode_id": bridge.env.episode_id,
-                            "closed": bridge.env.closed,
+                            "mode": primary.mode if primary is not None else "multi",
+                            "episode_id": primary.episode_id if primary is not None else 0,
+                            "closed": primary.closed if primary is not None else False,
+                            "sessions": len(bridge._sessions),
                         },
                     )
                     return
                 if not self._authorized():
                     self._send_json(401, {"error": "unauthorized"})
                     return
+                sid = self.headers.get("X-Session-ID")
+                try:
+                    target_env = bridge._resolve_env(sid)
+                except KeyError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                    return
                 if path == "/state":
-                    self._send_json(200, bridge.env.state())
+                    self._send_json(200, target_env.state())
                 elif path == "/trajectory":
-                    steps = bridge.env.trajectory()
+                    steps = target_env.trajectory()
                     self._send_json(
                         200,
                         {
-                            "episode_id": bridge.env.episode_id,
+                            "episode_id": target_env.episode_id,
                             "count": len(steps),
                             "steps": steps,
                         },
@@ -1421,20 +1557,64 @@ class OpenEnvHttpServer:
                 payload = self._read_json_body()
                 if payload is None:
                     return
+                sid = self.headers.get("X-Session-ID") or payload.get("session_id")
                 try:
+                    if path == "/sessions":
+                        new_sid, inst = bridge.allocate_session(
+                            str(payload.get("session_id") or "") or None
+                        )
+                        self._send_json(201, {"session_id": new_sid, "mode": inst.mode})
+                        return
+                    if path == "/batch/reset":
+                        items = payload.get("items") or []
+                        if not isinstance(items, list):
+                            raise ValueError("items must be a list")
+
+                        def _do_reset(item: Any) -> dict[str, Any]:
+                            item_sid = str(item.get("session_id") or "default") if isinstance(item, Mapping) else "default"
+                            item_seed = item.get("seed") if isinstance(item, Mapping) else None
+                            inst = bridge._resolve_env(item_sid)
+                            res = inst.reset(seed=int(item_seed) if item_seed is not None else None)
+                            return {"session_id": item_sid, **res.to_dict()}
+
+                        with ThreadPoolExecutor(max_workers=max(1, min(len(items), 16))) as pool:
+                            results = list(pool.map(_do_reset, items))
+                        self._send_json(200, {"results": results})
+                        return
+                    if path == "/batch/step":
+                        items = payload.get("items") or []
+                        if not isinstance(items, list):
+                            raise ValueError("items must be a list")
+
+                        def _do_step(item: Any) -> dict[str, Any]:
+                            item_sid = str(item.get("session_id") or "default") if isinstance(item, Mapping) else "default"
+                            act = item.get("action") if isinstance(item, Mapping) and isinstance(item.get("action"), Mapping) else {}
+                            inst = bridge._resolve_env(item_sid)
+                            res = inst.step(act)
+                            return {"session_id": item_sid, **res.to_dict()}
+
+                        with ThreadPoolExecutor(max_workers=max(1, min(len(items), 16))) as pool:
+                            results = list(pool.map(_do_step, items))
+                        self._send_json(200, {"results": results})
+                        return
+
+                    target_env = bridge._resolve_env(str(sid) if sid else None)
                     if path == "/reset":
                         seed = payload.get("seed")
-                        res = bridge.env.reset(seed=int(seed) if seed is not None else None)
+                        res = target_env.reset(seed=int(seed) if seed is not None else None)
                         self._send_json(200, res.to_dict())
                     elif path == "/step":
                         action = payload.get("action") if isinstance(payload.get("action"), Mapping) else payload
-                        res = bridge.env.step(action)
+                        res = target_env.step(action)
                         self._send_json(200, res.to_dict())
                     elif path == "/close":
-                        bridge.env.close()
+                        target_env.close()
+                        bridge.remove_session(str(sid) if sid else None)
                         self._send_json(200, {"ok": True, "closed": True})
                     else:
                         self._send_json(404, {"error": "not_found"})
+                except KeyError as exc:
+                    self._send_json(404, {"error": str(exc)})
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                 except RuntimeError as exc:

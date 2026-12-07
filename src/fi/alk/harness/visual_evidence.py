@@ -7,19 +7,234 @@ seals frames, ``timeline.json``, and ``recording.webm`` alongside transcripts an
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
 import shutil
 import signal
+import struct
 import subprocess
 import threading
 import time
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# Default Hamming distance threshold (out of 64 dHash bits) above which two frames are considered
+# visually distinct. Ignores minor cursor blinks, clock ticks, and antialiasing jitter while
+# immediately flagging real UI state changes.
+DEFAULT_DHASH_THRESHOLD = 2
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _decode_png_grayscale_pure(png_bytes: bytes) -> tuple[int, int, bytearray] | None:
+    """Minimal zero-dependency PNG decoder returning ``(width, height, 8-bit grayscale buffer)``.
+
+    Supports standard 8-bit non-interlaced PNGs (grayscale, RGB, RGBA, grayscale+alpha, indexed
+    palette) as emitted by Chromium CDP ``Page.captureScreenshot``, ``scrot``, and ``ffmpeg``.
+    Returns ``None`` on unsupported or malformed inputs so callers fall back cleanly.
+    """
+    if len(png_bytes) < 33 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    width = height = bit_depth = color_type = interlace = 0
+    idat_chunks: list[bytes] = []
+    palette: bytes = b""
+    total = len(png_bytes)
+    while pos + 12 <= total:
+        length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+        ctype = png_bytes[pos + 4 : pos + 8]
+        data_start = pos + 8
+        data_end = data_start + length
+        if data_end + 4 > total:
+            return None
+        chunk = png_bytes[data_start:data_end]
+        pos = data_end + 4
+        if ctype == b"IHDR" and length == 13:
+            width, height, bit_depth, color_type, compression, filt, interlace = struct.unpack(
+                ">IIBBBBB", chunk
+            )
+            if compression != 0 or filt != 0 or interlace != 0 or bit_depth != 8:
+                return None
+            if width <= 0 or height <= 0 or width > 8192 or height > 8192:
+                return None
+        elif ctype == b"PLTE":
+            palette = chunk
+        elif ctype == b"IDAT":
+            idat_chunks.append(chunk)
+        elif ctype == b"IEND":
+            break
+    if not width or not height or not idat_chunks:
+        return None
+    channels_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    bpp = channels_map.get(color_type)
+    if bpp is None:
+        return None
+    if color_type == 3 and not palette:
+        return None
+    stride = width * bpp
+    expected = height * (stride + 1)
+    try:
+        decomp = zlib.decompressobj()
+        raw = decomp.decompress(b"".join(idat_chunks), expected + 1)
+    except zlib.error:
+        return None
+    if len(raw) < expected:
+        return None
+
+    prev_row = bytearray(stride)
+    gray = bytearray(width * height)
+    src = 0
+    for y in range(height):
+        ftype = raw[src]
+        src += 1
+        row = bytearray(raw[src : src + stride])
+        src += stride
+        if ftype == 1:  # Sub
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:  # Up
+            for i in range(stride):
+                row[i] = (row[i] + prev_row[i]) & 0xFF
+        elif ftype == 3:  # Average
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev_row[i]) >> 1)) & 0xFF
+        elif ftype == 4:  # Paeth
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                up = prev_row[i]
+                up_left = prev_row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        elif ftype != 0:
+            return None
+        prev_row = row
+
+        row_offset = y * width
+        if color_type == 0:  # Grayscale
+            gray[row_offset : row_offset + width] = row
+        elif color_type == 4:  # Grayscale + Alpha
+            for x in range(width):
+                gray[row_offset + x] = row[x * 2]
+        elif color_type == 2:  # RGB
+            for x in range(width):
+                base = x * 3
+                gray[row_offset + x] = (
+                    row[base] * 77 + row[base + 1] * 150 + row[base + 2] * 29
+                ) >> 8
+        elif color_type == 6:  # RGBA
+            for x in range(width):
+                base = x * 4
+                gray[row_offset + x] = (
+                    row[base] * 77 + row[base + 1] * 150 + row[base + 2] * 29
+                ) >> 8
+        elif color_type == 3:  # Indexed palette
+            plen = len(palette)
+            for x in range(width):
+                pidx = row[x] * 3
+                if pidx + 2 < plen:
+                    gray[row_offset + x] = (
+                        palette[pidx] * 77 + palette[pidx + 1] * 150 + palette[pidx + 2] * 29
+                    ) >> 8
+    return width, height, gray
+
+
+def compute_dhash(png_bytes: bytes | None, *, hash_size: int = 8) -> str | None:
+    """Compute a 64-bit difference hash (dHash) hex string from PNG image bytes.
+
+    Uses Pillow when installed for fast Lanczos downsampling, and falls back to a pure-Python
+    PNG decoder + box-area downsampler when Pillow is unavailable. Returns ``None`` for empty
+    or non-PNG byte payloads.
+    """
+    if not png_bytes or len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    cols = hash_size + 1
+    rows = hash_size
+    grid: list[list[float]] | None = None
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            small = img.convert("L").resize((cols, rows))
+            pixels = small.tobytes()
+            grid = [
+                [float(pixels[r * cols + c]) for c in range(cols)]
+                for r in range(rows)
+            ]
+    except Exception:  # noqa: BLE001
+        decoded = _decode_png_grayscale_pure(png_bytes)
+        if decoded is None:
+            return None
+        width, height, gray = decoded
+        grid = []
+        for r in range(rows):
+            y0 = (r * height) // rows
+            y1 = max(y0 + 1, ((r + 1) * height) // rows)
+            row_vals: list[float] = []
+            for c in range(cols):
+                x0 = (c * width) // cols
+                x1 = max(x0 + 1, ((c + 1) * width) // cols)
+                # Full box-average over every pixel in the cell (no coarse subsampling blind spots).
+                acc = 0
+                cnt = (y1 - y0) * (x1 - x0)
+                for yy in range(y0, y1):
+                    base = yy * width
+                    acc += sum(gray[base + x0 : base + x1])
+                row_vals.append(acc / cnt if cnt else 0.0)
+            grid.append(row_vals)
+
+    bits = 0
+    for r in range(rows):
+        for c in range(hash_size):
+            bits = (bits << 1) | (1 if grid[r][c] > grid[r][c + 1] else 0)
+    hex_len = (hash_size * hash_size) // 4
+    return f"{bits:0{hex_len}x}"
+
+
+def hamming_distance(dhash_a: str | None, dhash_b: str | None) -> int | None:
+    """Bitwise Hamming distance between two hex dHash strings, or ``None`` if either is missing."""
+    if not dhash_a or not dhash_b or len(dhash_a) != len(dhash_b):
+        return None
+    try:
+        return (int(dhash_a, 16) ^ int(dhash_b, 16)).bit_count()
+    except ValueError:
+        return None
+
+
+def perceptually_changed(
+    before_dhash: str | None,
+    after_dhash: str | None,
+    *,
+    before_frame: str | None = None,
+    after_frame: str | None = None,
+    threshold: int = DEFAULT_DHASH_THRESHOLD,
+) -> tuple[bool | None, int | None]:
+    """Decide whether two screenshots show a meaningful visual change using perceptual dHash.
+
+    Returns ``(changed, hamming_distance)``. Falls back to exact content-hash comparison when
+    dHash could not be computed (e.g. non-PNG test stubs).
+    """
+    dist = hamming_distance(before_dhash, after_dhash)
+    if dist is not None:
+        return dist > max(0, int(threshold)), dist
+    if before_frame is not None and after_frame is not None:
+        return before_frame != after_frame, None
+    return None, None
 
 
 @dataclass
@@ -35,6 +250,9 @@ class TimelineEntry:
     before_frame: str | None = None
     after_frame: str | None = None
     changed: bool | None = None
+    before_dhash: str | None = None
+    after_dhash: str | None = None
+    visual_distance: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +266,9 @@ class TimelineEntry:
             "before_frame": self.before_frame,
             "after_frame": self.after_frame,
             "changed": self.changed,
+            **({"before_dhash": self.before_dhash} if self.before_dhash else {}),
+            **({"after_dhash": self.after_dhash} if self.after_dhash else {}),
+            **({"visual_distance": self.visual_distance} if self.visual_distance is not None else {}),
         }
 
 
@@ -74,9 +295,11 @@ class VisualRecorder:
         self._lock = threading.Lock()
         self._entries: list[TimelineEntry] = []
         self._saved_hashes: dict[str, str] = {}
+        self._frame_dhashes: dict[str, str | None] = {}
         self._ordered_frames: list[Path] = []
         self._video_proc: subprocess.Popen[bytes] | None = None
         self._video_path: Path | None = None
+        self._dhash_threshold = DEFAULT_DHASH_THRESHOLD
 
     @property
     def timeline_path(self) -> Path:
@@ -88,21 +311,23 @@ class VisualRecorder:
             return self._video_path
         return None
 
-    def _store_frame(self, png_bytes: bytes | None) -> str | None:
+    def _store_frame(self, png_bytes: bytes | None) -> tuple[str | None, str | None]:
         if not png_bytes:
-            return None
+            return None, None
         digest = hashlib.sha256(png_bytes).hexdigest()[:16]
         existing = self._saved_hashes.get(digest)
         if existing is not None:
-            return existing
+            return existing, self._frame_dhashes.get(existing)
         if len(self._saved_hashes) >= self._max_frames:
-            return None
+            return None, compute_dhash(png_bytes)
         rel = f"frames/{digest}.png"
         target = self.output_dir / rel
         target.write_bytes(png_bytes)
+        dhash = compute_dhash(png_bytes)
         self._saved_hashes[digest] = rel
+        self._frame_dhashes[rel] = dhash
         self._ordered_frames.append(target)
-        return rel
+        return rel, dhash
 
     def record_step(
         self,
@@ -117,11 +342,15 @@ class VisualRecorder:
         selector: str = "",
     ) -> dict[str, Any]:
         with self._lock:
-            before_rel = self._store_frame(before_png)
-            after_rel = self._store_frame(after_png)
-            changed: bool | None = None
-            if before_rel is not None and after_rel is not None:
-                changed = before_rel != after_rel
+            before_rel, before_dhash = self._store_frame(before_png)
+            after_rel, after_dhash = self._store_frame(after_png)
+            changed, visual_distance = perceptually_changed(
+                before_dhash,
+                after_dhash,
+                before_frame=before_rel,
+                after_frame=after_rel,
+                threshold=self._dhash_threshold,
+            )
             entry = TimelineEntry(
                 step=len(self._entries) + 1,
                 at=time.time(),
@@ -134,6 +363,9 @@ class VisualRecorder:
                 before_frame=before_rel,
                 after_frame=after_rel,
                 changed=changed,
+                before_dhash=before_dhash,
+                after_dhash=after_dhash,
+                visual_distance=visual_distance,
             )
             self._entries.append(entry)
             self._flush_timeline_unlocked()
@@ -148,19 +380,28 @@ class VisualRecorder:
             if idx < 0 or idx >= len(self._entries):
                 return None
             prev_rel: str | None = None
+            prev_dhash: str | None = None
             for earlier in reversed(self._entries[:idx]):
                 if earlier.after_frame is not None:
                     prev_rel = earlier.after_frame
+                    prev_dhash = earlier.after_dhash
                     break
-            rel = self._store_frame(after_png)
+            rel, dhash = self._store_frame(after_png)
             if rel is None:
                 return None
             entry = self._entries[idx]
             if entry.before_frame is None and prev_rel is not None:
                 entry.before_frame = prev_rel
+                entry.before_dhash = prev_dhash
             entry.after_frame = rel
-            if entry.before_frame is not None:
-                entry.changed = entry.before_frame != rel
+            entry.after_dhash = dhash
+            entry.changed, entry.visual_distance = perceptually_changed(
+                entry.before_dhash,
+                entry.after_dhash,
+                before_frame=entry.before_frame,
+                after_frame=entry.after_frame,
+                threshold=self._dhash_threshold,
+            )
             self._flush_timeline_unlocked()
             return rel
 
@@ -340,6 +581,7 @@ class VisualRecorder:
         with self._lock:
             self._entries.clear()
             self._saved_hashes.clear()
+            self._frame_dhashes.clear()
             self._ordered_frames.clear()
             self._video_path = None
             for child in self.frames_dir.glob("*"):

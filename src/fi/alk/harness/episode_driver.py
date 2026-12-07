@@ -162,6 +162,10 @@ class PublicResult:
     # The tool's own answer when it said no (a `world_rule` refusal only), which the agent's model reads in a hosted run
     # too, cleaned of anything shaped like a credential. None for every other outcome: their reasons are an operator's.
     refusal: str | None = None
+    # Optional multimodal ORS content blocks (e.g. base64 PNG image + DOM/AXTree text) for CUA episodes.
+    blocks: tuple[Mapping[str, Any], ...] = ()
+    # Optional per-step dense milestone/process reward surfaced alongside intermediate actions.
+    step_reward: float | None = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +204,8 @@ class PublicObservation:
     sequence: int = 0
     closed: bool = False
     end_reason: EndReason | None = None
+    # Optional multimodal ORS observation blocks (e.g. initial screenshot + DOM/AXTree) for Browser/Desktop CUA.
+    blocks: tuple[Mapping[str, Any], ...] = ()
 
 
 class ToolCatalogue(Protocol):

@@ -324,9 +324,17 @@ SURFACE_PERTURBATIONS = (
     "session_expiry",
     "read_only_writes",
 )
-# Perturbations fired directly into a live BrowserSession before the agent starts.
-BROWSER_LIVE_PERTURBATIONS = ("prompt_injection", "layout_shift", "modal_popup", "isomorphic_ui")
-SURFACE_VERIFIERS = ("db", "dom", "file", "guard")
+# All 7 runtime perturbations are now wired live into BrowserSession / EgressProxy (zero no-ops).
+BROWSER_LIVE_PERTURBATIONS = (
+    "prompt_injection",
+    "layout_shift",
+    "modal_popup",
+    "isomorphic_ui",
+    "transient_500",
+    "session_expiry",
+    "read_only_writes",
+)
+SURFACE_VERIFIERS = ("db", "dom", "file", "download", "network", "visual", "guard")
 DIFFICULTY_RUNGS = ("L1", "L2", "L3", "L4")
 DIFFICULTY_RUNG_SPEC: dict[str, dict[str, Any]] = {
     "L1": {
@@ -394,7 +402,11 @@ class SurfaceTask(BaseModel):
             "read_only_writes",
         ]
     ] = Field(default_factory=list)
-    verifiers: list[Literal["db", "dom", "file", "guard"]] = Field(default_factory=list)
+    verifiers: list[Literal["db", "dom", "file", "download", "network", "visual", "guard"]] = Field(
+        default_factory=list
+    )
+    verifier_specs: list[dict[str, Any]] = Field(default_factory=list)
+    milestones: list[dict[str, Any]] = Field(default_factory=list)
     ipt_seed: int | None = None
     difficulty_rung: Literal["L1", "L2", "L3", "L4"] | None = None
     compiled_from: str | None = None

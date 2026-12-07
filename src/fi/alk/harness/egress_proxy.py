@@ -6,6 +6,7 @@ cooperative (`HTTP(S)_PROXY`): a client that ignores it goes direct, and the san
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import select
@@ -13,6 +14,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
@@ -235,6 +237,29 @@ class _Server(ThreadingHTTPServer):
             self.slots.release()
 
 
+@dataclass
+class HttpFaultRule:
+    """One deterministic HTTP fault injected by ``EgressProxy`` (e.g. ``transient_500``, ``session_expiry``)."""
+
+    kind: str  # "transient_500" | "session_expiry"
+    status: int
+    remaining: int = 1
+    path_contains: str = ""
+    methods: tuple[str, ...] = ()
+    body: str = ""
+    extra_headers: tuple[tuple[str, str], ...] = ()
+    fired: int = 0
+
+    def matches(self, method: str, path: str) -> bool:
+        if self.remaining <= 0:
+            return False
+        if self.methods and method.upper() not in self.methods:
+            return False
+        if self.path_contains and self.path_contains not in path:
+            return False
+        return True
+
+
 class EgressProxy:
     """A local proxy that refuses every host the run does not allow and logs each refusal."""
 
@@ -276,6 +301,8 @@ class EgressProxy:
         self.read_only_writes = bool(read_only_writes)
         self._log_lock = threading.Lock()
         self._requests: list[dict[str, Any]] = []
+        self._fault_rules: list[HttpFaultRule] = []
+        self._fired_faults: list[dict[str, Any]] = []
         self.door = WorldDoor(_Refused(), log, _Refused()) if log is not None else None
         self.tools_by_host = {key.lower(): value for key, value in (tools_by_host or {}).items()}
         self.server = _Server(("127.0.0.1", 0), _handler(self))
@@ -312,6 +339,76 @@ class EgressProxy:
     def clear_requests_log(self) -> None:
         with self._log_lock:
             self._requests.clear()
+
+    def inject_http_fault(
+        self,
+        kind: str,
+        *,
+        count: int = 1,
+        path_contains: str = "",
+        methods: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        """Install a deterministic N-shot HTTP fault (``transient_500`` or ``session_expiry``)."""
+        norm = str(kind).strip().lower()
+        if norm == "transient_500":
+            rule = HttpFaultRule(
+                kind="transient_500",
+                status=500,
+                remaining=max(1, int(count)),
+                path_contains=str(path_contains or ""),
+                methods=tuple(m.strip().upper() for m in methods if str(m).strip()),
+                body=json.dumps({"error": "internal_server_error", "fault": "transient_500", "retryable": True}),
+            )
+        elif norm == "session_expiry":
+            rule = HttpFaultRule(
+                kind="session_expiry",
+                status=401,
+                remaining=max(1, int(count)),
+                path_contains=str(path_contains or ""),
+                methods=tuple(m.strip().upper() for m in methods if str(m).strip()),
+                body=json.dumps({"error": "session_expired", "fault": "session_expiry", "reauth_required": True}),
+                extra_headers=(("Set-Cookie", "session=; Max-Age=0; Path=/"),),
+            )
+        else:
+            raise ValueError(f"unsupported HTTP fault kind: {kind!r}")
+        with self._log_lock:
+            self._fault_rules.append(rule)
+        return {
+            "fault": rule.kind,
+            "status": rule.status,
+            "count": rule.remaining,
+            "path_contains": rule.path_contains,
+            "methods": list(rule.methods),
+        }
+
+    def clear_http_faults(self) -> None:
+        with self._log_lock:
+            self._fault_rules.clear()
+            self._fired_faults.clear()
+
+    def fired_http_faults(self) -> list[dict[str, Any]]:
+        with self._log_lock:
+            return list(self._fired_faults)
+
+    def consume_http_fault(self, method: str, host: str, path: str) -> HttpFaultRule | None:
+        """Pop one matching fault shot for ``(method, path)``, logging the injection."""
+        with self._log_lock:
+            for rule in self._fault_rules:
+                if rule.matches(method, path):
+                    rule.remaining -= 1
+                    rule.fired += 1
+                    self._fired_faults.append(
+                        {
+                            "at": time.time(),
+                            "fault": rule.kind,
+                            "status": rule.status,
+                            "method": method.upper(),
+                            "host": host,
+                            "path": path,
+                        }
+                    )
+                    return rule
+        return None
 
     def is_overridden(self, host: str) -> bool:
         return host.strip().lower().rstrip(".") in self.host_overrides
@@ -590,13 +687,41 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 proxy.refuse_write(host, self.command.upper(), target.path or "/")
                 self.send_error(403, f"{self.command.upper()} to {host} blocked by read_only_writes")
                 return
+            path = target.path or "/"
+            if target.query:
+                path += "?" + target.query
+            fault = proxy.consume_http_fault(self.command.upper(), host, path)
+            if fault is not None:
+                # Drain any request body cleanly before replying with the injected fault.
+                framing_f = self._framing()
+                if isinstance(framing_f, int) and framing_f > 0:
+                    try:
+                        self.rfile.read(min(framing_f, 1024 * 1024))
+                    except OSError:
+                        pass
+                payload = fault.body.encode("utf-8")
+                proxy.record_request(
+                    method=self.command.upper(),
+                    host=host,
+                    path=path,
+                    status=fault.status,
+                    blocked=f"fault_{fault.kind}",
+                )
+                reason = "Internal Server Error" if fault.status == 500 else "Unauthorized"
+                self.send_response(fault.status, reason)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(payload)))
+                for hk, hv in fault.extra_headers:
+                    self.send_header(hk, hv)
+                self.send_header("connection", "close")
+                self.end_headers()
+                self.wfile.write(payload)
+                self.close_connection = True
+                return
             framing = self._framing()
             if framing is None:
                 self.send_error(400, "The request body's length cannot be told")
                 return
-            path = target.path or "/"
-            if target.query:
-                path += "?" + target.query
             authority = (f"[{host}]" if ":" in host else host) + (f":{target.port}" if target.port else "")
             _, _, override_label = proxy.resolve_override(host, port)
             opened = self._upstream_http(

@@ -273,8 +273,14 @@ class _DesktopDoorExecutor:
         return None
 
 
-def _read_atspi_tree(display: str, xauthority: str | None, *, max_nodes: int = 120) -> list[dict[str, Any]]:
-    """Best-effort Linux AT-SPI2 accessibility tree snapshot; empty list if unavailable."""
+def _read_atspi_tree(
+    display: str,
+    xauthority: str | None,
+    *,
+    dbus_address: str | None = None,
+    max_nodes: int = 120,
+) -> list[dict[str, Any]]:
+    """Linux AT-SPI2 accessibility tree snapshot with roles, names, states, and screen bounding boxes."""
     script = (
         "import json, sys\n"
         "try:\n"
@@ -286,29 +292,58 @@ def _read_atspi_tree(display: str, xauthority: str | None, *, max_nodes: int = 1
         f"limit = {int(max_nodes)}\n"
         "out = []\n"
         "def walk(node, depth=0):\n"
-        "  if len(out) >= limit or depth > 6 or node is None:\n"
+        "  if len(out) >= limit or depth > 8 or node is None:\n"
         "    return\n"
         "  try:\n"
         "    role = node.get_role_name() or ''\n"
         "    name = (node.get_name() or '')[:160]\n"
-        "    if name or role in ('frame', 'push button', 'text', 'entry', 'link'):\n"
-        "      out.append({'role': role, 'name': name, 'depth': depth})\n"
-        "    count = min(node.get_child_count(), 32)\n"
+        "    states = []\n"
+        "    try:\n"
+        "      ss = node.get_state_set()\n"
+        "      if ss is not None:\n"
+        "        for st in ss.get_states():\n"
+        "          states.append(st.value_nick)\n"
+        "    except Exception:\n"
+        "      pass\n"
+        "    bbox = None\n"
+        "    try:\n"
+        "      comp = node.get_component_iface()\n"
+        "      if comp is not None:\n"
+        "        rect = comp.get_extents(Atspi.CoordType.SCREEN)\n"
+        "        if rect and rect.width > 0 and rect.height > 0:\n"
+        "          bbox = {'x': int(rect.x), 'y': int(rect.y), 'width': int(rect.width), 'height': int(rect.height)}\n"
+        "    except Exception:\n"
+        "      pass\n"
+        "    if name or role in ('frame', 'push button', 'text', 'entry', 'link', 'menu item', 'check box', 'page tab', 'application'):\n"
+        "      item = {'role': role, 'name': name, 'depth': depth}\n"
+        "      if bbox is not None:\n"
+        "        item['bbox'] = bbox\n"
+        "      if states:\n"
+        "        item['states'] = states[:8]\n"
+        "      out.append(item)\n"
+        "    count = min(node.get_child_count(), 48)\n"
         "    for i in range(count):\n"
         "      walk(node.get_child_at_index(i), depth + 1)\n"
         "  except Exception:\n"
         "    pass\n"
         "try:\n"
         "  desk = Atspi.get_desktop(0)\n"
-        "  for i in range(min(desk.get_child_count(), 16)):\n"
+        "  for i in range(min(desk.get_child_count(), 24)):\n"
         "    walk(desk.get_child_at_index(i), 0)\n"
         "except Exception:\n"
         "  pass\n"
         "print(json.dumps(out))\n"
     )
-    extra = {"DISPLAY": display}
+    extra: dict[str, str] = {
+        "DISPLAY": display,
+        "GTK_MODULES": "gail:atk-bridge",
+        "NO_AT_BRIDGE": "0",
+        "ACCESSIBILITY_ENABLED": "1",
+    }
     if xauthority:
         extra["XAUTHORITY"] = xauthority
+    if dbus_address:
+        extra["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
     try:
         done = subprocess.run(
             ["/usr/bin/python3", "-c", script],
@@ -395,6 +430,9 @@ class DesktopSession:
         self._xauth_dir: Path | None = None
         self._xauthority: str | None = None
         self._xvfb_proc: subprocess.Popen[bytes] | None = None
+        self._dbus_proc: subprocess.Popen[bytes] | None = None
+        self._dbus_address: str | None = None
+        self._atspi_proc: subprocess.Popen[bytes] | None = None
         self._wm_proc: subprocess.Popen[bytes] | None = None
         self._vnc_proc: subprocess.Popen[bytes] | None = None
         self._vnc_port: int | None = None
@@ -481,6 +519,7 @@ class DesktopSession:
                 xvfb_cmd, **self._popen_kwargs(sanitized_child_env())
             )
             self._await_x11()
+            self._start_accessibility_bus()
 
             env = self._x11_env()
             openbox = shutil.which("openbox")
@@ -537,6 +576,8 @@ class DesktopSession:
                     log=self._log,
                     recorder=self._recorder,
                     workspace_dir=self.workspace_dir,
+                    dbus_address=self._dbus_address,
+                    enable_accessibility=True,
                 )
                 self.browser.start()
 
@@ -545,15 +586,78 @@ class DesktopSession:
             self.close()
             raise
 
+    def _start_accessibility_bus(self) -> None:
+        """Start an isolated per-display D-Bus session and AT-SPI2 registry daemon when installed."""
+        dbus_daemon = shutil.which("dbus-daemon")
+        if not dbus_daemon:
+            return
+        # Keep the Unix domain socket path short (<60 bytes) so it never exceeds Linux's 108-byte sun_path limit.
+        sock_dir = Path(tempfile.gettempdir()) / f"alk-dbus-{secrets.token_hex(6)}"
+        sock_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(sock_dir, 0o700)
+        if self._uid is not None and self._gid is not None and can_drop_privileges():
+            safe_chown(sock_dir, self._uid, self._gid)
+        sock_path = sock_dir / "bus"
+        address = f"unix:path={sock_path}"
+        popen_kw = self._popen_kwargs(self._x11_env())
+        try:
+            self._dbus_proc = subprocess.Popen(
+                [dbus_daemon, "--session", f"--address={address}", "--nofork", "--nopidfile"],
+                **popen_kw,
+            )
+        except OSError as exc:
+            logger.warning("dbus-daemon failed to start: %s", exc)
+            shutil.rmtree(sock_dir, ignore_errors=True)
+            return
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if self._dbus_proc.poll() is not None:
+                self._dbus_proc = None
+                shutil.rmtree(sock_dir, ignore_errors=True)
+                return
+            if sock_path.exists():
+                self._dbus_address = address
+                break
+            time.sleep(0.03)
+        if not self._dbus_address:
+            _kill_proc_group(self._dbus_proc)
+            self._dbus_proc = None
+            shutil.rmtree(sock_dir, ignore_errors=True)
+            return
+        # Launch at-spi-bus-launcher so GTK/Qt/Chromium apps register into this display's AT-SPI2 bus.
+        for candidate in (
+            "/usr/libexec/at-spi-bus-launcher",
+            "/usr/lib/at-spi2-core/at-spi-bus-launcher",
+            shutil.which("at-spi-bus-launcher") or "",
+        ):
+            if candidate and Path(candidate).is_file():
+                try:
+                    self._atspi_proc = subprocess.Popen(
+                        [candidate, "--launch-immediately"],
+                        **self._popen_kwargs(self._x11_env()),
+                    )
+                    time.sleep(0.15)
+                except OSError as exc:
+                    logger.warning("at-spi-bus-launcher failed: %s", exc)
+                break
+
+    @property
+    def dbus_address(self) -> str | None:
+        return self._dbus_address
+
     def _x11_env(self) -> dict[str, str]:
         extra: dict[str, str] = {
             "DISPLAY": self.display,
             "HOME": str(self.workspace_dir),
             "GTK_MODULES": "gail:atk-bridge",
+            "QT_ACCESSIBILITY": "1",
+            "ACCESSIBILITY_ENABLED": "1",
             "NO_AT_BRIDGE": "0",
         }
         if self._xauthority:
             extra["XAUTHORITY"] = self._xauthority
+        if self._dbus_address:
+            extra["DBUS_SESSION_BUS_ADDRESS"] = self._dbus_address
         return sanitized_child_env(extra)
 
     def _await_x11(self, timeout: float = 10.0) -> None:
@@ -1074,13 +1178,22 @@ class DesktopSession:
         with self._lock:
             return list(self._actions)
 
+    def accessibility_tree(self, max_nodes: int = 120) -> list[dict[str, Any]]:
+        """Read the live Linux AT-SPI2 accessibility tree (roles, names, states, screen bounding boxes)."""
+        return _read_atspi_tree(
+            self.display,
+            self._xauthority,
+            dbus_address=self._dbus_address,
+            max_nodes=max_nodes,
+        )
+
     def snapshot(self) -> dict[str, Any]:
         snap: dict[str, Any] = {
             "display": self.display,
             "viewport": {"width": self.width, "height": self.height},
             "active_window": self.active_window(),
             "windows": self.windows(),
-            "a11y_tree": _read_atspi_tree(self.display, self._xauthority),
+            "a11y_tree": self.accessibility_tree(),
             "workspace_files": self.workspace_files(),
             "actions": self.actions(),
         }
@@ -1245,6 +1358,12 @@ class DesktopSession:
         }
         if self._xauthority:
             env["XAUTHORITY"] = self._xauthority
+        if self._dbus_address:
+            env["DBUS_SESSION_BUS_ADDRESS"] = self._dbus_address
+            env["GTK_MODULES"] = "gail:atk-bridge"
+            env["QT_ACCESSIBILITY"] = "1"
+            env["ACCESSIBILITY_ENABLED"] = "1"
+            env["NO_AT_BRIDGE"] = "0"
         if self._vnc_port is not None:
             env["ALK_VNC_PORT"] = str(self._vnc_port)
         if self.browser is not None:
@@ -1262,13 +1381,21 @@ class DesktopSession:
         if self.browser is not None:
             self.browser.close()
             self.browser = None
-        for proc in (self._vnc_proc, self._wm_proc, self._xvfb_proc):
+        for proc in (self._vnc_proc, self._wm_proc, self._atspi_proc, self._dbus_proc, self._xvfb_proc):
             _kill_proc_group(proc)
         self._vnc_proc = None
         if self._vnc_auth_file is not None:
             self._vnc_auth_file.unlink(missing_ok=True)
             self._vnc_auth_file = None
         self._wm_proc = None
+        self._atspi_proc = None
+        self._dbus_proc = None
+        if self._dbus_address and self._dbus_address.startswith("unix:path="):
+            sock_p = Path(self._dbus_address.removeprefix("unix:path="))
+            sock_p.unlink(missing_ok=True)
+            if sock_p.parent.name.startswith("alk-dbus-"):
+                shutil.rmtree(sock_p.parent, ignore_errors=True)
+        self._dbus_address = None
         self._xvfb_proc = None
         if self._display_num is not None:
             _release_display(self._display_num)

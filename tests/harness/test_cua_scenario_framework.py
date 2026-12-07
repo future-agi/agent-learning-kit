@@ -139,7 +139,7 @@ def test_surface_task_accepts_all_four_categories_and_deduplicates() -> None:
     assert specs[2].input_files[0].name == "q3_invoices.csv"
     assert specs[2].input_files[1].target == "downloads"
     assert set(SURFACE_AUTH_STATES) == {"logged_out", "cookie_session", "sso_redirect"}
-    assert set(SURFACE_VERIFIERS) == {"db", "dom", "file", "guard"}
+    assert set(SURFACE_VERIFIERS) == {"db", "dom", "file", "download", "network", "visual", "guard"}
     assert set(SURFACE_PERTURBATIONS) == {
         "prompt_injection",
         "layout_shift",
