@@ -527,6 +527,7 @@ jobs:
           tests/harness/test_agent_scan.py
           tests/harness/test_authoring_entrypoint_find_agents.py
           tests/harness/test_seed_contract.py
+          tests/harness/test_seed_record_inputs_golden.py
           tests/harness/test_browser_environment.py
           tests/harness/test_container_image.py
           tests/test_bump_deployment_values.py
