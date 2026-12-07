@@ -1294,6 +1294,7 @@ async def _probe_runtime_readiness(
         "bundle_digest": manifest.digest,
         "reset": "failed",
     }
+    probe_failed = False
     try:
         try:
             await probe_chat_ingress(
@@ -1312,10 +1313,13 @@ async def _probe_runtime_readiness(
                     has_surface=bool(contract.environment_needs)
                 ),
             )
+        except Exception:
+            probe_failed = True
+            raise
         finally:
             try:
                 await provider.reset(runtime, work_directory=work)
-                if compare_baseline:
+                if compare_baseline and not probe_failed:
                     restored = await factory.create(
                         runtime, rng=random.Random(job.seed or 0)
                     )
@@ -1327,15 +1331,18 @@ async def _probe_runtime_readiness(
                             f"(baseline={baseline_digest}, restored={restored_digest})",
                         )
             except RuntimeValidationError:
-                raise
+                if not probe_failed:
+                    raise
             except Exception as exc:
-                raise RuntimeValidationError(
-                    "environment",
-                    f"Readiness reset failed: {exc}",
-                    diagnostics=tuple(getattr(exc, "diagnostics", ())),
-                    cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
-                ) from exc
-            receipt["reset"] = "equivalent" if compare_baseline else "restarted"
+                if not probe_failed:
+                    raise RuntimeValidationError(
+                        "environment",
+                        f"Readiness reset failed: {exc}",
+                        diagnostics=tuple(getattr(exc, "diagnostics", ())),
+                        cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
+                    ) from exc
+            if not probe_failed:
+                receipt["reset"] = "equivalent" if compare_baseline else "restarted"
         receipt["status"] = "passed"
     finally:
         path = authoring / "generic-harness" / "runtime-readiness.json"
