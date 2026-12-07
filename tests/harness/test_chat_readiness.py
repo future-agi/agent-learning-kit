@@ -548,7 +548,7 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
     monkeypatch.setattr(
         scenario_source,
         "load_scenarios",
-        lambda *a: ([SimpleNamespace(
+        lambda *a, **k: ([SimpleNamespace(
             scenario_key="refusal", scenario_id="refusal-id", requires_tool_evidence=False,
             setup=lambda w: calls.append("refusal-setup"), ready=lambda w: True,
         )] if required_workflow else []) + [
