@@ -51,6 +51,42 @@ def test_workspace_is_created_before_real_source_build(tmp_path):
     assert not (source / "workspace").exists()
 
 
+@pytest.mark.parametrize("entry", ["link", "big.bin", "node_modules", ".venv", "venv", "fifo"])
+def test_workspace_build_names_unsnapshotable_entry(tmp_path, entry):
+    from fi.alk.harness.bundle_v2 import SourceProcess
+    from fi.alk.harness.process_runtime import ProcessRuntimeError, build_process_tree
+
+    source = tmp_path / "source"
+    workspace = source / "ws"
+    workspace.mkdir(parents=True)
+    if entry == "link":
+        (workspace / "a.txt").write_text("source")
+        (workspace / entry).symlink_to("a.txt")
+    elif entry == "big.bin":
+        with (workspace / entry).open("wb") as stream:
+            stream.truncate(1536 * 1024)
+
+    def build_step(argv, *, cwd, **kwargs):
+        path = cwd / "ws" / entry
+        if entry == "fifo":
+            os.mkfifo(path)
+        elif entry in {"node_modules", ".venv", "venv"}:
+            path.mkdir()
+        return subprocess.CompletedProcess(argv, 0)
+
+    process = SourceProcess(
+        name="agent", working_directory=".", user="svc-agent", workspaces={"w": "ws"},
+        build_commands=[["build"]], run_command=["agent"],
+    )
+    with pytest.raises(ProcessRuntimeError) as error:
+        build_process_tree(
+            process, source_root=source, build_root=tmp_path / "build",
+            run=build_step, user_resolver=lambda _: None,
+        )
+    assert error.value.stage == "build"
+    assert f"workspace 'w': ws/{entry}:" in str(error.value)
+
+
 def world(root):
     root.mkdir(exist_ok=True)
     return HostedWorld(
