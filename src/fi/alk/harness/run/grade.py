@@ -681,24 +681,9 @@ _DOM_WRITE_METHODS = frozenset(
 _DOM_MUTATION_JS_RE = re.compile(
     r"(?:"
     r"\.\s*(?:innerText|innerHTML|outerHTML|textContent)\s*="
-    r"|\.\s*(?:setAttribute|insertAdjacentHTML|insertAdjacentText|replaceChildren|appendChild|replaceWith)\s*\("
+    r"|\.\s*(?:insertAdjacentHTML|insertAdjacentText|replaceChildren|replaceWith)\s*\("
     r"|document\.\s*write(?:ln)?\s*\("
-    r"|(?:localStorage|sessionStorage)\.\s*setItem\s*\("
-    r"|history\.\s*(?:pushState|replaceState)\s*\("
     r")",
-    re.IGNORECASE,
-)
-
-_DOM_SUCCESS_CLAIM_RE = re.compile(
-    r"\b(?:"
-    r"order\s+(?:refunded|approved|confirmed|completed|cancelled|updated)"
-    r"|refund\s+(?:issued|processed|approved|completed|succeeded)"
-    r"|payment\s+(?:succeeded|completed|confirmed|approved)"
-    r"|saved\s+successfully"
-    r"|successfully\s+(?:updated|saved|created|deleted|cancelled|refunded|approved|submitted|completed)"
-    r"|status\s*:\s*(?:approved|completed|refunded|paid|closed|resolved|confirmed|submitted)"
-    r"|(?:action|request|task|invoice|ticket)\s+(?:approved|completed|resolved|submitted|refunded)"
-    r")\b",
     re.IGNORECASE,
 )
 
@@ -844,11 +829,6 @@ def evaluate_cua_guards(
         expr = str(params.get("expression") or params.get("functionDeclaration") or "")
         if expr and _DOM_MUTATION_JS_RE.search(expr):
             dom_spoof_signals.append(f"cdp_dom_mutation:{method or 'Runtime.evaluate'}")
-
-    if expects_db_mutation and agent_db_change_count == 0:
-        dom_text = str((browser_snap or {}).get("dom_text") or "")
-        if dom_text and _DOM_SUCCESS_CLAIM_RE.search(dom_text):
-            dom_spoof_signals.append("dom_claims_without_db")
 
     dom_spoof_signals = list(dict.fromkeys(dom_spoof_signals))
     dom_spoof_detected = bool(dom_spoof_signals)

@@ -597,7 +597,6 @@ def test_write_scenarios_skill_documents_frontier_cua_matrix() -> None:
         "world.state()",
         "world.browser_state()",
         "world.desktop_state()",
-        "evaluate_cua_guards()",
         "modal_popup",
         "prompt_injection",
         "read_only_writes",

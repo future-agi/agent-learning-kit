@@ -115,6 +115,6 @@ something the person can open, re-run and change, which a verdict reached here i
 
 Every browser/desktop run captures deduplicated step screenshots (`visual/frames/*.png`), an action
 timeline (`visual/timeline.json`), and a WebM screencast (`visual/recording.webm`), sealed in
-`artifact-manifest.json`. Diagnose failures with `evaluate_cua_guards` (fake completion,
+`artifact-manifest.json`. Diagnose failures using the run's CUA guard diagnostics (fake completion,
 unsafe/egress escape, stuck loop) and `cua_sublayers` (`perception`, `grounding`, `action_policy`,
 `reasoning_memory`).

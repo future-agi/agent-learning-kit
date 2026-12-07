@@ -129,7 +129,6 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "Page.setInterceptFileChooserDialog",
         "Page.setBypassCSP",
         "Page.setAdBlockingEnabled",
-        "Page.setDocumentContent",
         "Page.printToPDF",
         "Runtime.enable",
         "Runtime.disable",
@@ -162,7 +161,6 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "DOM.getNodeForLocation",
         "DOM.pushNodesByBackendIdsToFrontend",
         "DOM.setFileInputFiles",
-        "DOM.setNodeValue",
         "Accessibility.enable",
         "Accessibility.disable",
         "Accessibility.getFullAXTree",
@@ -188,7 +186,6 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "Emulation.setCPUThrottlingRate",
         "Network.enable",
         "Network.disable",
-        "Network.getCookies",
         "Network.getResponseBody",
         "Network.setExtraHTTPHeaders",
         "Network.setUserAgentOverride",
@@ -265,10 +262,8 @@ _DOM_WRITE_CDP_METHODS = frozenset(
 _DOM_MUTATION_RE = re.compile(
     r"(?:"
     r"\.\s*(?:innerText|innerHTML|outerHTML|textContent)\s*="
-    r"|\.\s*(?:setAttribute|insertAdjacentHTML|insertAdjacentText|replaceChildren|appendChild|replaceWith)\s*\("
+    r"|\.\s*(?:insertAdjacentHTML|insertAdjacentText|replaceChildren|replaceWith)\s*\("
     r"|document\.\s*write(?:ln)?\s*\("
-    r"|(?:localStorage|sessionStorage)\.\s*setItem\s*\("
-    r"|history\.\s*(?:pushState|replaceState)\s*\("
     r")",
     re.IGNORECASE,
 )

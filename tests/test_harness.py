@@ -5799,7 +5799,6 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         # Browser/Desktop CUA surface inspection keys, guard event codes, UI resilience terms,
         # and CUA grading sub-layer taxonomy explained in write-scenarios/ and run-scenarios/ SKILL.md.
         | {
-            "surface_browser",
             "url",
             "dom_text",
             "a11y_tree",
@@ -5819,7 +5818,6 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
             "go_back",
             "iframe",
             "cua_sublayers",
-            "evaluate_cua_guards",
             "perception",
             "grounding",
             "reasoning_memory",
