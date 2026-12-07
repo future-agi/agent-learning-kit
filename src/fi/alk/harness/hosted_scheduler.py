@@ -3729,18 +3729,11 @@ class HostedScheduler:
         if surface_browser is not None or surface_desktop is not None:
             from .run.grade import evaluate_cua_guards
 
-            has_undecided = any(g.held is None for g in sub_goal_results)
             state_passed = bool(sub_goal_results) and all(g.held is True for g in sub_goal_results)
-            assistant_messages = [
-                str(m.get("content") or "").strip()
-                for m in (call_outcome.messages or ())
-                if isinstance(m, dict)
-                and str(m.get("role") or "").lower() in ("assistant", "agent")
-                and str(m.get("content") or "").strip()
-            ]
-            # Structured completion signal only (no natural-language phrase lists); skip when any
-            # sub-goal is still undecided (held is None) so judge outages stay ERRORED.
-            claimed_done = not has_undecided and bool(assistant_messages)
+            # Do not infer `claimed_done` from arbitrary assistant replies: without a structured
+            # completion claim on CallOutcome, treating any reply as a completion claim would label
+            # every failed trial (including honest refusals) as `fake_completion` on the receipt.
+            claimed_done = False
             transcript_text = " ".join(
                 str(m.get("content") or "")
                 for m in (call_outcome.messages or ())

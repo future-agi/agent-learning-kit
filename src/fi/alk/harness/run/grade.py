@@ -19,13 +19,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from ...providers.agent import _redact
 from ..backends import SessionSpec, tool, tool_server
+from ..browser_door import DOM_MUTATION_JS_RE as _DOM_MUTATION_JS_RE
 from ..catalogue import Catalogue, SuiteEval, criteria_text
 from ..checks import Outcome, reference_of, run_check
 from ..config import chosen_model
@@ -676,15 +676,6 @@ _DOM_WRITE_METHODS = frozenset(
         "Page.setDocumentContent",
         "Fetch.fulfillRequest",
     }
-)
-
-_DOM_MUTATION_JS_RE = re.compile(
-    r"(?:"
-    r"\.\s*(?:innerText|innerHTML|outerHTML|textContent)\s*="
-    r"|\.\s*(?:insertAdjacentHTML|insertAdjacentText|replaceChildren|replaceWith)\s*\("
-    r"|document\.\s*write(?:ln)?\s*\("
-    r")",
-    re.IGNORECASE,
 )
 
 

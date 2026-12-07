@@ -259,7 +259,7 @@ _DOM_WRITE_CDP_METHODS = frozenset(
     }
 )
 
-_DOM_MUTATION_RE = re.compile(
+DOM_MUTATION_JS_RE = re.compile(
     r"(?:"
     r"\.\s*(?:innerText|innerHTML|outerHTML|textContent)\s*="
     r"|\.\s*(?:insertAdjacentHTML|insertAdjacentText|replaceChildren|replaceWith)\s*\("
@@ -267,6 +267,7 @@ _DOM_MUTATION_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_DOM_MUTATION_RE = DOM_MUTATION_JS_RE
 
 _IPT_SYNONYMS: dict[str, list[str]] = {
     "submit": ["Confirm", "Send", "Submit Form"],
