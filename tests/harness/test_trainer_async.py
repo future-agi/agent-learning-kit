@@ -494,3 +494,46 @@ def test_the_sync_keepalive_closes_the_connection_pool_it_opened(monkeypatch) ->
             pass
     pings = [p for p in made if p.timeout == 30.0]
     assert len(pings) == 3 and [p.closed for p in pings] == [1, 1, 1]
+
+
+def test_the_sync_episode_closes_its_own_connection_pool_however_it_ends(
+    monkeypatch,
+) -> None:
+    """TRL opens thousands of sync episodes per run; none may leak a requests.Session."""
+    made: list = []
+
+    class Pool(Service):
+        def __init__(self, timeout=None, create_timeout=None):
+            super().__init__()
+            self.closed = 0
+            made.append(self)
+
+        def close(self):
+            self.closed += 1
+
+    monkeypatch.setattr(sync_sdk, "RequestsTransport", Pool)
+    with episode(ENV, index=0, keepalive_seconds=None, **KEYS) as ep:
+        ep.finish()
+    assert made[0].paths()[-1] == "delete_session"
+
+    original = Pool.request
+
+    def refuse_create(self, method, url, **kwargs):
+        if url.endswith("/create"):
+            return 401, {"error": "unauthorized"}
+        return original(self, method, url, **kwargs)
+
+    monkeypatch.setattr(Pool, "request", refuse_create)
+    with pytest.raises(TrainerError):
+        with episode(ENV, index=0, keepalive_seconds=None, **KEYS):
+            pass
+
+    def no_session(self, method, url, **kwargs):
+        raise RuntimeError("connection refused")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(Pool, "stream", no_session)
+    with pytest.raises(RuntimeError):
+        with episode(ENV, index=0, keepalive_seconds=None, **KEYS):
+            pass
+    assert [p.closed for p in made] == [1, 1, 1]

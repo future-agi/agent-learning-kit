@@ -838,7 +838,40 @@ def episode(
     base = _root(base_url)
     # A session plays one environment, named when it opens: ORS leaves that to the deployment.
     headers = {**_headers(api_key, secret_key), "X-Deployment": environment}
-    tracked = _Tracked(transport or RequestsTransport(create_timeout=create_timeout))
+    # A transport made here is closed here, however the episode ends; one passed in belongs to the caller.
+    owned = RequestsTransport(create_timeout=create_timeout) if transport is None else None
+    try:
+        with _open_episode(
+            environment,
+            transport or owned,  # type: ignore[arg-type]
+            base=base,
+            headers=headers,
+            split=split,
+            index=index,
+            task=task,
+            keepalive_seconds=keepalive_seconds,
+            own_pings=transport is None,
+        ) as open_episode:
+            yield open_episode
+    finally:
+        if owned is not None:
+            owned.close()
+
+
+@contextmanager
+def _open_episode(
+    environment: str,
+    transport: Transport,
+    *,
+    base: str,
+    headers: Mapping[str, str],
+    split: str,
+    index: int | None,
+    task: str | None,
+    keepalive_seconds: float | None,
+    own_pings: bool,
+) -> Iterator[Episode]:
+    tracked = _Tracked(transport)
     client = _Patient(tracked)
 
     # /create_session is SSE; the session id is the `task_id` event's data.
@@ -853,7 +886,7 @@ def episode(
     if not session_id:
         raise TrainerError("the service did not return a session id")
 
-    opening = {"env_name": environment}
+    opening: dict[str, Any] = {"env_name": environment}
     if task is not None:
         opening["task_spec"] = task
     else:
@@ -876,13 +909,13 @@ def episode(
         # Only once the world is open: before that the "starting" wait covers the boot, and a ping has nothing to reach.
         if keepalive_seconds:
             # Its own transport: a requests.Session is not thread-safe. An injected transport (tests) is used as given.
-            ping_transport = RequestsTransport(timeout=30.0) if transport is None else None
+            ping_transport = RequestsTransport(timeout=30.0) if own_pings else None
             keepalive = _Keepalive(
                 url=f"{base}/ping",
                 headers=in_session,
                 every=keepalive_seconds,
                 tracked=tracked,
-                transport=transport or ping_transport,  # type: ignore[arg-type]
+                transport=ping_transport or transport,
             )
             keepalive.start()
         try:
