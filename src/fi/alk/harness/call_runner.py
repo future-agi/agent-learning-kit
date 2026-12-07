@@ -1880,11 +1880,20 @@ def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] 
         if first.get("error") != "response_lost" or index in repeated:
             continue
         action = logged_as(first)
+        # The proxy records the agent's tool beside the route; the chat door uses it as the row's name.
+        tool = own_tool(first) or str(first.get("name") or "")
+        reference = tool if tool and tool != action.rsplit(".", 1)[-1] else action
+        fixed = fixed_fields(solution, reference)
+        chosen = chosen_fields(solution, reference)
+        if reference != action and not (fixed or chosen):
+            # A reference step can also name the world action itself.
+            fixed = fixed_fields(solution, action)
+            chosen = chosen_fields(solution, action)
         for later_index in range(index + 1, len(rows)):
             later = rows[later_index]
             if later_index in repeated or logged_as(later) != action:
                 continue
-            if not same_write(first, later, fixed_fields(solution, action), chosen_fields(solution, action)):
+            if not same_write(first, later, fixed, chosen):
                 continue
             repeated.add(later_index)
             found.append(
@@ -2442,14 +2451,16 @@ def unmeasured_reasons(notices: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
 
 def _fault_applied(row: Mapping[str, Any], fault: Mapping[str, Any]) -> bool:
     """Whether the row is the door applying this fault, by what each mode leaves on it: held before commit with the
-    mode's own reason (`unavailable`, `timeout_before_commit`, an error's message), or committed with the answer lost
-    (`timeout_after_commit`). A world that failed, or a door that could not decide, leaves another row."""
+    mode's own reason (`unavailable`, `timeout_before_commit`, an error's message), or with the answer lost after a
+    commit or refusal (`timeout_after_commit`). A world that failed, or a door that could not decide, leaves another row."""
     mode = str(fault.get("mode") or "")
     error = str(row.get("error") or "")
     if row.get("refusal_code"):
         return False
     if mode == "timeout_after_commit":
-        return row.get("outcome") == "committed" and error == "response_lost"
+        return (row.get("outcome") == "committed" and error == "response_lost") or (
+            row.get("outcome") == "refused" and same_json(row.get("fault"), fault)
+        )
     if row.get("outcome") != "faulted":
         return False
     if mode == "error":

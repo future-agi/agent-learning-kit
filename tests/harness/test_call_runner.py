@@ -4605,6 +4605,30 @@ def test_a_retry_that_rewords_free_text_but_writes_the_same_record_is_a_duplicat
     assert duplicate_commits(log, [{**solution[0], "arguments": {"order": 7, "amount": 500}}]) == []
 
 
+@pytest.mark.parametrize(
+    "tool_fields",
+    [{"name": "refund", "agent_tool": "refund_order"}, {"name": "refund_order"}],
+    ids=["proxy", "chat"],
+)
+def test_a_reworded_retry_uses_the_reference_tools_fields_when_the_route_differs(tool_fields):
+    from fi.alk.harness.call_runner import duplicate_commits
+
+    first = {
+        **_logged("refund", {"order_id": "1043", "note": "late delivery"}, error="response_lost", action_id="a1"),
+        "action": "orders.1043.refund",
+        **tool_fields,
+    }
+    retry = {**first, "arguments": {"order_id": "1043", "note": "arrived late"}, "error": "", "action_id": "a2"}
+    solution = [{
+        "tool": "refund_order",
+        "arguments": {"order_id": "1043", "note": "any"},
+        "fixed": {"order_id": "caller"},
+    }]
+
+    [found] = duplicate_commits([first, retry], solution)
+    assert (found["action"], found["first_action_id"], found["repeat_action_id"]) == ("orders.1043.refund", "a1", "a2")
+
+
 def test_an_identical_retry_is_a_duplicate_even_when_the_solution_fixes_a_field_the_call_does_not_carry():
     from fi.alk.harness.call_runner import duplicate_commits
 

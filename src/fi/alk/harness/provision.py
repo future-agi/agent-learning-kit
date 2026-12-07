@@ -3333,7 +3333,6 @@ def stop(destination: str | Path) -> bool:
         "down",
         "--volumes",
         "--remove-orphans",
-        check=False,
         timeout=120,
         teardown=True,
     )
