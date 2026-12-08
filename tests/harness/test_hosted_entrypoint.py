@@ -12,7 +12,7 @@ import random
 import stat
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -727,6 +727,7 @@ class Harness:
 def _build_harness(
     *,
     scenarios: list[FakeScenario],
+    job: HarnessJob | None = None,
     fence_after: int | None = None,
     fence_on_url_substring: str | None = None,
     fence_on_terminal_event: bool = False,
@@ -758,7 +759,7 @@ def _build_harness(
         corrupt_bundle(bundle_dir)
 
     job_path = tmp / "job.json"
-    _write_job(job_path, _job(parallelism=parallelism, artifacts=artifacts))
+    _write_job(job_path, job or _job(parallelism=parallelism, artifacts=artifacts))
 
     if build_output is not None:
         # `write_build_output` (process_runtime.py) writes here; no test previously did, so
@@ -2287,6 +2288,101 @@ def test_e2e_two_scenarios_one_pass_one_fail_reaches_completed_and_exits_0() -> 
     asyncio.run(scenario())
 
 
+def test_certification_chat_two_scenarios_emit_bound_transcripts_and_provenance() -> None:
+    async def scenario() -> None:
+        certification = {
+            "campaign_id": "campaign-1",
+            "case_key": "chat-case",
+            "suite_digest": "a" * 64,
+        }
+        job = _job(connector="retell_chat").model_copy(
+            update={"metadata": {"certification": certification}}
+        )
+        scenarios = [
+            FakeScenario(
+                f"chat-{index}",
+                f"platform-chat-{index}",
+                [FakeSubGoal("holds", True)],
+            )
+            for index in range(2)
+        ]
+        harness = _build_harness(scenarios=scenarios, instances=1, job=job)
+
+        code = await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+        assert code == he.EXIT_OK
+        terminal = harness.transport.terminal_events()[0]
+        assert terminal["payload"]["certification"] == certification
+        for expected in scenarios:
+            receipt = harness.transport.receipts[("job-1", expected.scenario_key)]
+            transcript = receipt["call"]["transcript_artifact"]
+            assert receipt["status"] == "passed"
+            assert transcript is not None
+            assert transcript.removeprefix("sha256:") in harness.transport.artifacts
+            assert receipt["call"]["recording_artifacts"] == []
+
+    asyncio.run(scenario())
+
+
+def test_certification_voice_two_scenarios_emit_transcripts_and_recordings() -> None:
+    async def scenario() -> None:
+        certification = {
+            "campaign_id": "campaign-1",
+            "case_key": "voice-case",
+            "suite_digest": "b" * 64,
+        }
+
+        class RecordingCallRunner(FakeCallRunner):
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> CallOutcome:
+                outcome = await super().run(scenario, runtime)
+                recording = await self._adapter.upload_artifact(
+                    b"voice-recording",
+                    kind=ob.ArtifactKind.RECORDING_COMBINED,
+                    scenario_key=scenario.scenario_key,
+                )
+                return replace(
+                    outcome, recording_artifacts=(recording,) if recording else ()
+                )
+
+        job = _job(
+            connector="vapi",
+            artifacts=HarnessArtifactPolicy(level=ArtifactLevel.FULL),
+        ).model_copy(update={"metadata": {"certification": certification}})
+        scenarios = [
+            FakeScenario(
+                f"voice-{index}",
+                f"platform-voice-{index}",
+                [FakeSubGoal("holds", True)],
+            )
+            for index in range(2)
+        ]
+        harness = _build_harness(scenarios=scenarios, instances=1, job=job)
+        harness.deps.build_call_runner = lambda adapter, context: RecordingCallRunner(
+            adapter
+        )
+
+        code = await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+        assert code == he.EXIT_OK
+        terminal = harness.transport.terminal_events()[0]
+        assert terminal["payload"]["certification"] == certification
+        for expected in scenarios:
+            receipt = harness.transport.receipts[("job-1", expected.scenario_key)]
+            transcript = receipt["call"]["transcript_artifact"]
+            recordings = receipt["call"]["recording_artifacts"]
+            assert receipt["status"] == "passed"
+            assert transcript is not None
+            assert transcript.removeprefix("sha256:") in harness.transport.artifacts
+            assert len(recordings) == 1
+            assert recordings[0].removeprefix("sha256:") in harness.transport.artifacts
+
+    asyncio.run(scenario())
+
+
 # =================================================================================================
 # Additional tests closing mutation-honesty gaps -- cases where mutating the guarded code paths
 # would have passed the suite unnoticed.
@@ -2663,6 +2759,47 @@ def test_redaction_end_to_end_secret_never_crosses_any_channel() -> None:
         assert "***" in terminal["payload"]["failure"]["message"]
         receipt_body = transport.receipts[("job-1", "s1")]
         assert "***" in receipt_body["failure"]["message"]
+
+    asyncio.run(scenario())
+
+
+def test_terminal_event_echoes_the_jobs_certification_metadata() -> None:
+    # Campaign provenance passthrough: `run_job` wires `job.metadata.certification`
+    # into the adapter after job.json parses; the terminal event must return it
+    # verbatim so the platform can bind the terminal attempt to the campaign/case.
+    async def scenario() -> None:
+        transport = FakeTransport()
+        adapter = _build_adapter(transport)
+        adapter.set_certification_metadata(
+            {
+                "campaign_id": "cmp-123",
+                "case_key": "cert-case",
+                "suite_digest": "a" * 64,
+            }
+        )
+        await adapter.emit_terminal(stage=HarnessStage.COMPLETED)
+        await adapter.drain(complete=True)
+        terminal = transport.terminal_events()[0]
+        assert terminal["payload"]["certification"] == {
+            "campaign_id": "cmp-123",
+            "case_key": "cert-case",
+            "suite_digest": "a" * 64,
+        }
+
+    asyncio.run(scenario())
+
+
+def test_terminal_event_omits_certification_on_ordinary_runs() -> None:
+    # Ordinary (non-certification) jobs carry no `metadata.certification` — the
+    # key must be absent entirely, keeping their terminal payload byte-identical
+    # to before the echo existed.
+    async def scenario() -> None:
+        transport = FakeTransport()
+        adapter = _build_adapter(transport)
+        await adapter.emit_terminal(stage=HarnessStage.COMPLETED)
+        await adapter.drain(complete=True)
+        terminal = transport.terminal_events()[0]
+        assert "certification" not in terminal["payload"]
 
     asyncio.run(scenario())
 
@@ -4279,6 +4416,321 @@ def test_non_utf8_setup_file_is_contained_as_a_typed_failure_not_an_escape() -> 
     asyncio.run(scenario())
 
 
+class ProviderCleanupProvisioner(FakeProvisioner):
+    """Records, on one timeline, when the provider targets are deleted and the pool closed."""
+
+    def __init__(self, order: list[str], left: list[str] | None = None) -> None:
+        super().__init__(instances=1)
+        self.order = order
+        self.left = left or []
+
+    async def destroy_provider_targets(self) -> list[str]:
+        async with self._serialized("destroy_provider_targets"):
+            self.order.append("provider_targets_destroyed")
+            return list(self.left)
+
+    async def close(self, *, work_directory: Path) -> None:
+        await super().close(work_directory=work_directory)
+        self.order.append("pool_closed")
+
+
+async def _run_with_tracked_terminal(
+    harness: Harness,
+    order: list[str],
+    on_terminal: Callable[[], None] | None = None,
+) -> int:
+    original_emit = he.OutboundAdapter.emit_terminal
+
+    async def tracking_emit(self: he.OutboundAdapter, **kwargs: Any) -> bool:
+        order.append("terminal_emitted")
+        if on_terminal is not None:
+            on_terminal()
+        return await original_emit(self, **kwargs)
+
+    he.OutboundAdapter.emit_terminal = tracking_emit  # type: ignore[method-assign]
+    try:
+        return await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+    finally:
+        he.OutboundAdapter.emit_terminal = original_emit  # type: ignore[method-assign]
+
+
+def test_cancel_deletes_provider_targets_before_the_canceled_terminal() -> None:
+    # The platform may delete a stopped run's sandbox once the canceled terminal arrives, without
+    # waiting for the guest to close its pool: the clones in the customer's provider account go
+    # first.
+    async def scenario() -> None:
+        order: list[str] = []
+        scenarios = [
+            FakeScenario("first", "platform-first", [FakeSubGoal("holds", True)]),
+            FakeScenario("second", "platform-second", [FakeSubGoal("holds", True)]),
+        ]
+        harness = _build_harness(
+            scenarios=scenarios, cancel_on_scenario="first", instances=1
+        )
+        provisioner = ProviderCleanupProvisioner(order)
+        harness.deps.build_provider = lambda _capabilities, _transport: provisioner
+
+        code = await _run_with_tracked_terminal(harness, order)
+
+        assert code == he.EXIT_OK
+        terminals = harness.transport.terminal_events()
+        assert len(terminals) == 1
+        assert terminals[0]["payload"]["stage"] == "canceled"
+        assert order == ["provider_targets_destroyed", "terminal_emitted", "pool_closed"]
+        assert provisioner.overlaps == []
+
+    asyncio.run(scenario())
+
+
+def test_cancel_reports_provider_resources_it_could_not_delete_before_the_terminal() -> None:
+    async def scenario() -> None:
+        order: list[str] = []
+        scenarios = [
+            FakeScenario("first", "platform-first", [FakeSubGoal("holds", True)]),
+            FakeScenario("second", "platform-second", [FakeSubGoal("holds", True)]),
+        ]
+        harness = _build_harness(
+            scenarios=scenarios, cancel_on_scenario="first", instances=1
+        )
+        provisioner = ProviderCleanupProvisioner(order, left=["w0 assistant cloned-1"])
+        harness.deps.build_provider = lambda _capabilities, _transport: provisioner
+
+        code = await _run_with_tracked_terminal(harness, order)
+
+        assert code == he.EXIT_OK
+        records = harness.transport.event_records
+        log_index = next(
+            index
+            for index, record in enumerate(records)
+            if record.get("type") == "log"
+            and "provider_cleanup_incomplete" in record["payload"]["message"]
+        )
+        terminal_index = next(
+            index for index, record in enumerate(records) if record.get("type") == "terminal"
+        )
+        assert log_index < terminal_index
+        assert "w0 assistant cloned-1" in records[log_index]["payload"]["message"]
+
+    asyncio.run(scenario())
+
+
+def test_a_completed_run_still_emits_the_terminal_before_closing_the_pool() -> None:
+    # Only a canceled run deletes the provider targets ahead of its terminal; on every other
+    # terminal the platform waits for the guest, and the pool's own close deletes them.
+    async def scenario() -> None:
+        order: list[str] = []
+        scenarios = [
+            FakeScenario("first", "platform-first", [FakeSubGoal("holds", True)]),
+        ]
+        harness = _build_harness(scenarios=scenarios, instances=1)
+        provisioner = ProviderCleanupProvisioner(order)
+        harness.deps.build_provider = lambda _capabilities, _transport: provisioner
+
+        code = await _run_with_tracked_terminal(harness, order)
+
+        assert code == he.EXIT_OK
+        assert harness.transport.terminal_events()[0]["payload"]["stage"] == "completed"
+        assert order == ["terminal_emitted", "pool_closed"]
+
+    asyncio.run(scenario())
+
+
+def _logged(calls: Any) -> list[str]:
+    return [str(call.args[0]) for call in calls.call_args_list if call.args]
+
+
+def test_cancel_sends_the_terminal_when_provider_cleanup_outlasts_its_wait() -> None:
+    # The cleanup is still deleting when its share of the flush window runs out: the canceled
+    # terminal goes out anyway, and the cleanup goes on, shielded, until the pool closes.
+    async def scenario() -> None:
+        order: list[str] = []
+        release = asyncio.Event()
+        scenarios = [
+            FakeScenario("first", "platform-first", [FakeSubGoal("holds", True)]),
+            FakeScenario("second", "platform-second", [FakeSubGoal("holds", True)]),
+        ]
+        harness = _build_harness(
+            scenarios=scenarios, cancel_on_scenario="first", instances=1
+        )
+        harness.deps.flush_window_seconds = 2.0  # waits about 0.75 s for the cleanup
+
+        class SlowCleanupProvisioner(ProviderCleanupProvisioner):
+            async def destroy_provider_targets(self) -> list[str]:
+                async with self._serialized("destroy_provider_targets"):
+                    self.order.append("provider_cleanup_started")
+                    await release.wait()
+                    self.order.append("provider_targets_destroyed")
+                    return ["w0 assistant cloned-1"]
+
+        provisioner = SlowCleanupProvisioner(order)
+        harness.deps.build_provider = lambda _capabilities, _transport: provisioner
+
+        with mock.patch.object(he.logger, "warning", wraps=he.logger.warning) as warned:
+            try:
+                code = await asyncio.wait_for(
+                    _run_with_tracked_terminal(harness, order, on_terminal=release.set),
+                    timeout=30.0,
+                )
+            except asyncio.TimeoutError:
+                pytest.fail("the canceled terminal waited for the provider cleanup to end")
+
+        assert code == he.EXIT_OK
+        terminals = harness.transport.terminal_events()
+        assert len(terminals) == 1
+        assert terminals[0]["payload"]["stage"] == "canceled"
+        assert order == [
+            "provider_cleanup_started",
+            "terminal_emitted",
+            "provider_targets_destroyed",
+            "pool_closed",
+        ]
+        assert provisioner.overlaps == []
+        assert any(
+            "provider target cleanup did not finish" in message for message in _logged(warned)
+        )
+
+    asyncio.run(scenario())
+
+
+def test_cancel_sends_the_terminal_when_provider_cleanup_fails() -> None:
+    async def scenario() -> None:
+        order: list[str] = []
+        scenarios = [
+            FakeScenario("first", "platform-first", [FakeSubGoal("holds", True)]),
+            FakeScenario("second", "platform-second", [FakeSubGoal("holds", True)]),
+        ]
+        harness = _build_harness(
+            scenarios=scenarios, cancel_on_scenario="first", instances=1
+        )
+
+        class FailingCleanupProvisioner(ProviderCleanupProvisioner):
+            async def destroy_provider_targets(self) -> list[str]:
+                async with self._serialized("destroy_provider_targets"):
+                    self.order.append("provider_cleanup_started")
+                    raise RuntimeError("provider cleanup broke")
+
+        provisioner = FailingCleanupProvisioner(order)
+        harness.deps.build_provider = lambda _capabilities, _transport: provisioner
+
+        with mock.patch.object(
+            he.logger, "exception", wraps=he.logger.exception
+        ) as logged_exception:
+            code = await asyncio.wait_for(
+                _run_with_tracked_terminal(harness, order), timeout=30.0
+            )
+
+        assert code == he.EXIT_OK
+        terminals = harness.transport.terminal_events()
+        assert len(terminals) == 1
+        assert terminals[0]["payload"]["stage"] == "canceled"
+        assert order == ["provider_cleanup_started", "terminal_emitted", "pool_closed"]
+        assert provisioner.overlaps == []
+        assert any(
+            "provider target cleanup before the canceled terminal failed" in message
+            for message in _logged(logged_exception)
+        )
+
+    asyncio.run(scenario())
+
+
+def test_world_pool_provider_cleanup_waits_out_a_running_reconcile_and_closes_the_pool() -> (
+    None
+):
+    # A reconcile already provisioning could make a world a new clone after the cleanup; the
+    # cleanup waits it out, closes the pool to new leases and reconciles first, and the pool's
+    # own close waits for the cleanup rather than overlapping it.
+    from fi.alk.harness.hosted_scheduler import NoWorldsAvailable
+
+    async def scenario() -> None:
+        release_provision = asyncio.Event()
+        seen: list[str] = []
+
+        class BlockingProvisioner(FakeProvisioner):
+            async def provision(
+                self,
+                bundle: Any,
+                *,
+                source: Path,
+                bundle_dir: Path,
+                work_directory: Path,
+                contract: Any | None = None,
+                instances: int = 1,
+            ) -> list[EnvironmentRuntime]:
+                if self.provision_calls >= 1:  # the reconcile's, not start()'s
+                    await release_provision.wait()
+                    seen.append("reconcile_provisioned")
+                return await super().provision(
+                    bundle,
+                    source=source,
+                    bundle_dir=bundle_dir,
+                    work_directory=work_directory,
+                    contract=contract,
+                    instances=instances,
+                )
+
+            async def destroy_provider_targets(self) -> list[str]:
+                async with self._serialized("destroy_provider_targets"):
+                    reconcile = pool._reconcile_task
+                    seen.append(
+                        "destroy_after_reconcile"
+                        if reconcile is None or reconcile.done()
+                        else "destroy_during_reconcile"
+                    )
+                    await asyncio.sleep(0.05)
+                    seen.append("destroy_done")
+                    return ["w0 assistant cloned-1"]
+
+            async def close(self, *, work_directory: Path) -> None:
+                seen.append("close")
+                await super().close(work_directory=work_directory)
+
+        fake = BlockingProvisioner(instances=1)
+        work = Path(tempfile.mkdtemp(prefix="pool-provider-cleanup-"))
+        pool = WorldPool(
+            fake,
+            bundle=None,
+            source=work,
+            bundle_dir=work,
+            work_directory=work,
+            instances=1,
+        )
+        await pool.start()
+        world_index, _ = await pool.lease()
+        await pool.mark_unhealthy(world_index, cause="boom")  # a reconcile starts provisioning
+        await asyncio.sleep(0.05)
+        assert pool._reconcile_task is not None and not pool._reconcile_task.done()
+
+        cleanup = asyncio.create_task(pool.destroy_provider_targets())
+        await asyncio.sleep(0.05)
+        assert seen == []  # still waiting for the reconcile's provision
+        try:
+            await asyncio.wait_for(pool.lease(), timeout=1.0)
+        except NoWorldsAvailable as exc:
+            assert exc.reason == "closed"
+        else:
+            raise AssertionError("expected NoWorldsAvailable(reason='closed')")
+        close = asyncio.create_task(pool.close())
+        await asyncio.sleep(0.05)
+        assert not fake.closed
+
+        release_provision.set()
+        assert await asyncio.wait_for(cleanup, timeout=2.0) == ["w0 assistant cloned-1"]
+        await asyncio.wait_for(close, timeout=2.0)
+
+        assert seen == [
+            "reconcile_provisioned",
+            "destroy_after_reconcile",
+            "destroy_done",
+            "close",
+        ]
+        assert fake.provision_calls == 2
+        assert fake.overlaps == []
+
+    asyncio.run(scenario())
+
+
 TESTS = [
     test_resolve_parallelism_reads_the_raw_value_without_clamping,
     test_out_of_range_parallelism_is_rejected_by_preflight_not_clamped,
@@ -4351,6 +4803,12 @@ TESTS = [
     test_module_level_sys_exit_zero_in_setup_is_contained_as_a_typed_failure,
     test_module_level_sys_exit_three_in_setup_does_not_hijack_the_guests_exit_code,
     test_non_utf8_setup_file_is_contained_as_a_typed_failure_not_an_escape,
+    test_cancel_deletes_provider_targets_before_the_canceled_terminal,
+    test_cancel_reports_provider_resources_it_could_not_delete_before_the_terminal,
+    test_a_completed_run_still_emits_the_terminal_before_closing_the_pool,
+    test_cancel_sends_the_terminal_when_provider_cleanup_outlasts_its_wait,
+    test_cancel_sends_the_terminal_when_provider_cleanup_fails,
+    test_world_pool_provider_cleanup_waits_out_a_running_reconcile_and_closes_the_pool,
 ]
 
 
@@ -5322,6 +5780,47 @@ def test_hosted_compose_uses_broker_and_observation_world(monkeypatch):
     assert harness.provisioner.closed
 
 
+def test_a_scenario_start_reaches_the_platform_as_the_call_starts() -> None:
+    """Not held for the receipt: a call the person stops mid-way is known to be in flight while its seal is waited on."""
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    asyncio.run(adapter.scenario_started(scenario_key="s1", world_index=0, scenario_attempt=1))
+    assert [record["type"] for record in transport.event_records] == ["scenario_started"]
+
+
+def test_a_placed_call_reaches_the_platform_with_its_provider_id_while_live() -> None:
+    """Sent as the call is placed, not with its receipt: a stop checks this call with its provider by id."""
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    asyncio.run(adapter.call_connected(scenario_key="s1", provider_call_id="call-1"))
+    assert [(record["type"], record["payload"]) for record in transport.event_records] == [
+        ("call_connected", {"scenario_key": "s1", "provider_call_id": "call-1"})
+    ]
+
+
+def test_the_call_runner_s_hook_tells_the_platform_a_placed_call_under_its_scenario() -> None:
+    class ConnectingCallRunner(FakeCallRunner):
+        def __init__(self, adapter: he.OutboundAdapter, context: he.CallRunnerContext) -> None:
+            super().__init__(adapter)
+            self._context = context
+
+        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> CallOutcome:
+            assert self._context.call_connected is not None
+            await self._context.call_connected(scenario.scenario_key, "call-1")
+            return await super().run(scenario, runtime)
+
+    harness = _build_harness(
+        scenarios=[FakeScenario("voice-0", "platform-voice-0", [FakeSubGoal("holds", True)])]
+    )
+    harness.deps.build_call_runner = ConnectingCallRunner
+    assert _run(harness) == he.EXIT_OK
+    assert [
+        record["payload"]
+        for record in harness.transport.event_records
+        if record["type"] == "call_connected"
+    ] == [{"scenario_key": "voice-0", "provider_call_id": "call-1"}]
+
+
 def test_bad_subfolder_fails_terminal_before_compose(monkeypatch):
     from fi.alk.harness.source_folder import subfolder_not_found
 
@@ -5826,3 +6325,393 @@ def test_the_job_masks_every_value_in_spans_but_the_platform_settings(
     assert copy.attributes["llm.model_name"] == "gemini-2.5-flash-lite"
     assert copy.resource.attributes["project_name"] == "hosted-harness-prod"
     assert copy.attributes["input.value"] == "a *** b *** c *** d *** e *** f ***"
+
+
+def test_a_transcript_upload_the_platform_did_not_take_is_tried_again_before_the_receipt_drops_it() -> None:
+    # A backend restarted mid-run refused a transcript upload; the receipt used to drop the transcript at once.
+    from types import SimpleNamespace
+
+    class Flaky:
+        def __init__(self, real: Any, fails: int) -> None:
+            self.real, self.fails = real, fails
+
+        def upload(self, digest: str, data: bytes, **kwargs: Any) -> Any:
+            if self.fails > 0:
+                self.fails -= 1
+                down = ob.ChannelError(ob.ChannelOutcome.CHANNEL_FAILED, None, "channel_failed", "backend restarting")
+                return SimpleNamespace(error=down)
+            return self.real.upload(digest, data, **kwargs)
+
+    async def receipt_after(fails: int) -> tuple[dict[str, Any], FakeTransport]:
+        transport = FakeTransport()
+        adapter = _build_adapter(transport)
+        adapter._artifacts = Flaky(adapter._artifacts, fails)
+        adapter._upload_retry_backoff = (0.0, 0.0)
+        transcript = await adapter.upload_artifact(
+            b'{"messages": []}', kind=ob.ArtifactKind.TRANSCRIPT, scenario_key="s1"
+        )
+
+        class Call:
+            started_at = "2026-01-01T00:00:00.000Z"
+            ended_at = "2026-01-01T00:00:01.000Z"
+            duration_ms = 1000
+            turns = 1
+            transcript_artifact = transcript
+            recording_artifacts = ()
+
+        await adapter.receipt(
+            ResultReceipt(
+                scenario_key="s1",
+                scenario_id="platform-s1",
+                scenario_attempt=1,
+                world_index=0,
+                status="passed",
+                sub_goals=(),
+                evaluations=(),
+                call=Call(),
+                failure=None,
+            )
+        )
+        return transport.receipts[("job-1", "s1")], transport
+
+    body, transport = asyncio.run(receipt_after(fails=2))
+    assert body["call"]["transcript_artifact"] is not None
+    assert body["call"]["transcript_artifact"].split(":", 1)[1] in transport.artifacts
+    # Refused through every retry: only then is it left out of the receipt.
+    body, _ = asyncio.run(receipt_after(fails=10))
+    assert body["call"]["transcript_artifact"] is None
+
+    # A refusal that is final (an item the platform will never take) is not queued to try again.
+    async def refused_for_good() -> tuple[str | None, int]:
+        adapter = _build_adapter(FakeTransport())
+
+        class Refusing:
+            def upload(self, *_args: Any, **_kwargs: Any) -> Any:
+                final = ob.ChannelError(ob.ChannelOutcome.PERMANENT_ITEM, None, "artifact_budget_exceeded", "too big")
+                return SimpleNamespace(error=final)
+
+        adapter._artifacts = Refusing()
+        said = await adapter.upload_artifact(b"x", kind=ob.ArtifactKind.TRANSCRIPT, scenario_key="s1")
+        return said, len(adapter._failed_uploads)
+
+    assert asyncio.run(refused_for_good()) == (None, 0)
+
+
+def test_a_receipt_retries_only_within_the_best_effort_window_and_skips_an_upload_another_retry_took() -> None:
+    from types import SimpleNamespace
+
+    down = ob.ChannelError(ob.ChannelOutcome.CHANNEL_FAILED, None, "channel_failed", "backend restarting")
+
+    class Down:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def upload(self, *_args: Any, **_kwargs: Any) -> Any:
+            self.calls += 1
+            return SimpleNamespace(error=down)
+
+    async def window_spent() -> tuple[dict[str, Any], int]:
+        transport = FakeTransport()
+        adapter = _build_adapter(transport)
+        adapter._artifacts = Down()
+        adapter._upload_retry_backoff = (600.0,)
+        adapter.best_effort_deadline = lambda: time.monotonic() - 1
+        transcript = await adapter.upload_artifact(b"{}", kind=ob.ArtifactKind.TRANSCRIPT, scenario_key="s1")
+
+        class Call:
+            started_at = "2026-01-01T00:00:00.000Z"
+            ended_at = "2026-01-01T00:00:01.000Z"
+            duration_ms = 1000
+            turns = 1
+            transcript_artifact = transcript
+            recording_artifacts = ()
+
+        receipt = ResultReceipt(
+            scenario_key="s1", scenario_id="platform-s1", scenario_attempt=1, world_index=0, status="passed",
+            sub_goals=(), evaluations=(), call=Call(), failure=None,
+        )
+        await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
+        return transport.receipts[("job-1", "s1")], len(adapter._failed_uploads)
+
+    body, still_queued = asyncio.run(window_spent())
+    # No wait past the window: dropped from this receipt, still queued for the final flush.
+    assert body["call"]["transcript_artifact"] is None and still_queued == 1
+
+    # Mid-run, before any flush window, a receipt waits at most one backoff step, never the whole ladder.
+    async def mid_run() -> tuple[dict[str, Any], int]:
+        transport = FakeTransport()
+        adapter = _build_adapter(transport)
+        down_now = Down()
+        adapter._artifacts = down_now
+        adapter._upload_retry_backoff = (0.05, 600.0)
+        assert adapter.best_effort_deadline() is None
+        transcript = await adapter.upload_artifact(b"{}", kind=ob.ArtifactKind.TRANSCRIPT, scenario_key="s1")
+
+        class Call:
+            started_at = "2026-01-01T00:00:00.000Z"
+            ended_at = "2026-01-01T00:00:01.000Z"
+            duration_ms = 1000
+            turns = 1
+            transcript_artifact = transcript
+            recording_artifacts = ()
+
+        receipt = ResultReceipt(
+            scenario_key="s1", scenario_id="platform-s1", scenario_attempt=1, world_index=0, status="passed",
+            sub_goals=(), evaluations=(), call=Call(), failure=None,
+        )
+        await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
+        return transport.receipts[("job-1", "s1")], down_now.calls
+
+    body, tries = asyncio.run(mid_run())
+    # The first upload, a try at once and one after the first step: never the 600 s one.
+    assert body["call"]["transcript_artifact"] is None and tries == 3
+
+    async def taken_meanwhile() -> set[str]:
+        adapter = _build_adapter(FakeTransport())
+        adapter._upload_retry_backoff = ()
+        adapter._failed_uploads = {
+            "a": (b"a", ob.ArtifactKind.TRANSCRIPT, "s1"),
+            "b": (b"b", ob.ArtifactKind.TRANSCRIPT, "s1"),
+        }
+
+        class TakesTheOther:
+            def upload(self, digest: str, *_args: Any, **_kwargs: Any) -> Any:
+                adapter._failed_uploads.pop("b", None)
+                return SimpleNamespace(error=None)
+
+        adapter._artifacts = TakesTheOther()
+        await adapter.retry_failed_uploads()
+        return set(adapter._failed_uploads)
+
+    assert asyncio.run(taken_meanwhile()) == set()
+
+
+def test_a_receipt_s_duplicate_commits_reach_the_platform_as_a_field() -> None:
+    from fi.alk.harness.hosted_scheduler import CallSummary
+
+    async def sent(duplicates: int) -> dict[str, Any]:
+        transport = FakeTransport()
+        adapter = _build_adapter(transport)
+        call = CallSummary(
+            started_at="2026-01-01T00:00:00.000Z",
+            ended_at="2026-01-01T00:00:01.000Z",
+            duration_ms=1000,
+            turns=1,
+            duplicate_commits=duplicates,
+        )
+        receipt = ResultReceipt(
+            scenario_key="s1", scenario_id="platform-s1", scenario_attempt=1, world_index=0, status="failed",
+            sub_goals=(), evaluations=(), call=call, failure=None,
+        )
+        await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
+        return transport.receipts[("job-1", "s1")]
+
+    assert asyncio.run(sent(2))["call"]["duplicate_commits"] == 2
+    assert "duplicate_commits" not in asyncio.run(sent(0))["call"]
+
+
+def test_a_receipt_s_text_rehearsal_mode_reaches_the_platform_and_a_spoken_call_sends_none() -> (
+    None
+):
+    from fi.alk.harness.hosted_scheduler import CallSummary
+
+    async def sent(mode: str | None) -> dict[str, Any]:
+        transport = FakeTransport()
+        adapter = _build_adapter(transport)
+        call = CallSummary(
+            started_at="2026-01-01T00:00:00.000Z",
+            ended_at="2026-01-01T00:00:01.000Z",
+            duration_ms=1000,
+            turns=1,
+            mode=mode,
+        )
+        receipt = ResultReceipt(
+            scenario_key="s1",
+            scenario_id="platform-s1",
+            scenario_attempt=1,
+            world_index=0,
+            status="failed",
+            sub_goals=(),
+            evaluations=(),
+            call=call,
+            failure=None,
+        )
+        await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
+        return transport.receipts[("job-1", "s1")]
+
+    assert asyncio.run(sent("text_rehearsal"))["call"]["mode"] == "text_rehearsal"
+    assert "mode" not in asyncio.run(sent(None))["call"]
+
+
+# -- Tool content masked before an upload ---------------------------------------------------------
+
+_MASKED_KEY = "sk-proj-" + "Ab3x9Q" * 8
+
+
+def _uploads(adapter: he.OutboundAdapter, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    said: list[str] = []
+
+    async def log(*, level: str, message: str, **_: Any) -> None:
+        said.append(f"{level}: {message}")
+
+    monkeypatch.setattr(adapter, "log", log)
+    return said
+
+
+def test_an_uploaded_tool_trace_is_masked_and_named_by_its_masked_bytes() -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport, extra_secret_values=("declared-" + "Zq7" * 5,))
+    line = {
+        "name": "fetch",
+        "arguments": {"password": "plainpass1"},
+        "result": "declared-" + "Zq7" * 5,
+    }
+    raw = json.dumps(line, sort_keys=True).encode()
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1")
+    )
+
+    digest = artifact_id.removeprefix("sha256:")
+    sent = transport.artifacts[digest]
+    assert digest == hashlib.sha256(sent).hexdigest()
+    assert json.loads(sent) == {
+        "name": "fetch",
+        "arguments": {"password": "[redacted]"},
+        "result": "***",
+    }
+    spooled = list((adapter._spool.root / "artifacts").rglob(f"{digest}*"))
+    assert spooled and all(
+        b"plainpass1" not in path.read_bytes() for path in spooled if path.is_file()
+    )
+    assert [entry["artifact_id"] for entry in adapter._manifest_entries] == [
+        artifact_id
+    ]
+    # Sent again, the same masked bytes: the same id, uploaded once.
+    assert (
+        asyncio.run(
+            adapter.upload_artifact(
+                raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1"
+            )
+        )
+        == artifact_id
+    )
+
+
+def test_an_upload_with_nothing_to_mask_sends_the_bytes_it_was_handed() -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    raw = json.dumps(
+        {"name": "look_up_order", "arguments": {"order_id": "A-1001"}}
+    ).encode()
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1")
+    )
+
+    assert artifact_id == "sha256:" + hashlib.sha256(raw).hexdigest()
+    assert transport.artifacts[artifact_id.removeprefix("sha256:")] == raw
+
+
+def test_an_upload_whose_masking_fails_is_refused_and_never_sent_raw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    said = _uploads(adapter, monkeypatch)
+    raw = b"\xff\xfe " + _MASKED_KEY.encode()
+
+    assert (
+        asyncio.run(
+            adapter.upload_artifact(
+                raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1"
+            )
+        )
+        is None
+    )
+
+    assert transport.artifacts == {}
+    assert said == [
+        "error: artifact upload refused: kind=tool_trace, masking failed (UnicodeDecodeError)"
+    ]
+    assert _MASKED_KEY not in "".join(said)
+
+
+@pytest.mark.parametrize(
+    "kind", [ob.ArtifactKind.TOOL_TRACE, ob.ArtifactKind.TRANSCRIPT]
+)
+def test_a_withheld_kind_is_refused_before_it_is_masked(
+    kind: ob.ArtifactKind, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(
+        HarnessArtifactPolicy(level=ArtifactLevel.METADATA_ONLY)
+    )
+    said = _uploads(adapter, monkeypatch)
+
+    with mock.patch.object(he, "mask_artifact", side_effect=AssertionError("masked")):
+        assert (
+            asyncio.run(adapter.upload_artifact(b"{}", kind=kind, scenario_key="s1"))
+            is None
+        )
+
+    assert said == [
+        f"error: artifact upload refused: kind={kind.value} forbidden at level=metadata-only"
+    ]
+
+
+def test_an_upload_queued_to_try_again_holds_the_masked_bytes() -> None:
+    from types import SimpleNamespace
+
+    adapter = _build_adapter(FakeTransport())
+
+    class Busy:
+        def upload(self, *_args: Any, **_kwargs: Any) -> Any:
+            busy = ob.ChannelError(
+                ob.ChannelOutcome.RETRYABLE, None, "unavailable", "try later"
+            )
+            return SimpleNamespace(error=busy)
+
+    adapter._artifacts = Busy()
+    raw = json.dumps(
+        {"name": "fetch", "arguments": {"password": "plainpass1"}}
+    ).encode()
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1")
+    )
+
+    (queued, kind, _) = adapter._failed_uploads[artifact_id.removeprefix("sha256:")]
+    assert kind is ob.ArtifactKind.TOOL_TRACE
+    assert b"plainpass1" not in queued and b"[redacted]" in queued
+    assert hashlib.sha256(queued).hexdigest() == artifact_id.removeprefix("sha256:")
+
+
+def test_a_path_b_receipt_s_policy_call_count_reaches_the_platform_zero_included() -> None:
+    from fi.alk.harness.hosted_scheduler import CallSummary
+
+    async def sent(policy_calls: int | None) -> dict[str, Any]:
+        transport = FakeTransport()
+        adapter = _build_adapter(transport)
+        call = CallSummary(
+            started_at="2026-01-01T00:00:00.000Z",
+            ended_at="2026-01-01T00:00:01.000Z",
+            duration_ms=1000,
+            turns=1,
+            policy_calls=policy_calls,
+        )
+        receipt = ResultReceipt(
+            scenario_key="s1", scenario_id="platform-s1", scenario_attempt=1, world_index=0, status="passed",
+            sub_goals=(), evaluations=(), call=call, failure=None,
+        )
+        await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
+        return transport.receipts[("job-1", "s1")]
+
+    path_b = asyncio.run(sent(3))["call"]
+    # The rules the reward was scored by travel with it, so Platform can refuse rules it does not know.
+    assert (path_b["policy_calls"], path_b["reward_definition"]) == (3, "futureagi.reward.v1")
+    # Zero is the answer that the agent never called the trainer's model, so it is sent.
+    assert asyncio.run(sent(0))["call"]["policy_calls"] == 0
+    other = asyncio.run(sent(None))["call"]
+    assert "policy_calls" not in other and "reward_definition" not in other

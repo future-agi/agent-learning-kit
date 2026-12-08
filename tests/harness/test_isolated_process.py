@@ -4,6 +4,7 @@ import asyncio
 import os
 import shutil
 import signal
+import stat
 import sys
 from pathlib import Path
 
@@ -224,3 +225,133 @@ def test_a_worker_imports_the_same_code_as_its_parent_under_a_filtered_environme
     )
 
     assert result["marker"] == "parent"
+
+
+def test_a_stopped_worker_seals_and_still_returns_its_result(tmp_path):
+    """The stop reaches the worker as a signal it seals on (not SIGTERM's cleanup-only cancel), and the result comes back."""
+    import fi.alk.harness.isolated_process as isolated
+
+    (tmp_path / "stopping_worker.py").write_text(
+        "import asyncio, json, sys\n"
+        "from pathlib import Path\n"
+        "from fi.alk.harness import isolated_process\n"
+        "async def main():\n"
+        " json.load(sys.stdin)\n"
+        " try:\n"
+        "  await asyncio.sleep(30)\n"
+        "  sealed = 'finished'\n"
+        " except asyncio.CancelledError:\n"
+        "  if not isolated_process.stop_requested():\n"
+        "   raise\n"
+        "  sealed = 'stopped'\n"
+        " Path(sys.argv[1]).write_text(json.dumps({'sealed': sealed}))\n"
+        "isolated_process.run_worker(main, cancel_on_stop=True)\n"
+    )
+    src = str(Path(isolated.__file__).resolve().parents[3])
+    environ = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), src])}
+
+    async def run():
+        started = asyncio.get_running_loop().time()
+        stop = lambda: asyncio.get_running_loop().time() - started > 2  # noqa: E731
+        result = await run_json_worker(
+            "stopping_worker", {}, environ=environ, work_directory=tmp_path / "w", stop_requested=stop
+        )
+        return result, asyncio.get_running_loop().time() - started
+
+    result, elapsed = asyncio.run(run())
+    assert result == {"sealed": "stopped"}
+    assert elapsed < 15
+
+
+def test_a_stopped_worker_exits_without_waiting_on_a_call_stuck_in_a_thread(tmp_path):
+    """A stopped call can leave a thread blocked on the agent (a tool waiting on its upstream); the worker hands back
+    its sealed result and exits instead of waiting for that thread."""
+    import fi.alk.harness.isolated_process as isolated
+
+    (tmp_path / "stuck_worker.py").write_text(
+        "import asyncio, json, sys, time\n"
+        "from pathlib import Path\n"
+        "from fi.alk.harness import isolated_process\n"
+        "async def main():\n"
+        " json.load(sys.stdin)\n"
+        " try:\n"
+        "  await asyncio.to_thread(time.sleep, 60)\n"
+        " except asyncio.CancelledError:\n"
+        "  if not isolated_process.stop_requested():\n"
+        "   raise\n"
+        " Path(sys.argv[1]).write_text(json.dumps({'sealed': 'stopped'}))\n"
+        "isolated_process.run_worker(main, cancel_on_stop=True)\n"
+    )
+    src = str(Path(isolated.__file__).resolve().parents[3])
+    environ = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), src])}
+
+    async def run():
+        started = asyncio.get_running_loop().time()
+        stop = lambda: asyncio.get_running_loop().time() - started > 2  # noqa: E731
+        result = await run_json_worker(
+            "stuck_worker", {}, environ=environ, work_directory=tmp_path / "w", stop_requested=stop
+        )
+        return result, asyncio.get_running_loop().time() - started
+
+    result, elapsed = asyncio.run(run())
+    assert result == {"sealed": "stopped"}
+    assert elapsed < 20
+
+
+def test_a_new_work_directory_is_this_account_s_alone(tmp_path, worker_env):
+    work = tmp_path / "workers"
+    result = asyncio.run(run_json_worker("fixture_worker", {}, environ=worker_env, work_directory=work))
+    assert result["marker"] == "parent"
+    assert stat.S_IMODE(os.lstat(work).st_mode) == 0o700
+
+
+@pytest.mark.parametrize("made", ["writable by others", "a link"])
+def test_a_work_directory_another_account_could_change_is_not_used(tmp_path, worker_env, made):
+    """A worker's result is written in its work directory: one others may write in, or a link to one, is passed
+    over for a new private one, and the worker still runs."""
+    work = tmp_path / "workers"
+    if made == "a link":
+        (tmp_path / "elsewhere").mkdir(mode=0o700)
+        work.symlink_to(tmp_path / "elsewhere")
+    else:
+        work.mkdir()
+        work.chmod(0o777)
+    result = asyncio.run(run_json_worker("fixture_worker", {}, environ=worker_env, work_directory=work))
+    assert result["marker"] == "parent"
+    scratch = Path(result["tmp"]).resolve()
+    assert not scratch.is_relative_to(work.resolve()) and not scratch.is_relative_to((tmp_path / "elsewhere").resolve())
+    # The private directory used instead is gone with the worker.
+    assert not scratch.parent.exists()
+
+
+@pytest.mark.parametrize(("parent_mode", "used"), [(0o777, False), (0o1777, True)])
+def test_a_private_work_directory_under_a_parent_others_may_write_is_used_only_if_sticky(
+    tmp_path, worker_env, parent_mode, used
+):
+    """Another account that may write in the parent could rename the private directory away and put its own in
+    its place; a sticky parent lets only the directory's owner move it."""
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    parent.chmod(parent_mode)
+    work = parent / "workers"
+    work.mkdir(mode=0o700)
+    result = asyncio.run(run_json_worker("fixture_worker", {}, environ=worker_env, work_directory=work))
+    assert result["marker"] == "parent"
+    assert Path(result["tmp"]).resolve().is_relative_to(work.resolve()) is used
+
+
+def test_a_work_directory_reached_through_a_link_others_may_swap_is_used_by_its_real_path(tmp_path, worker_env):
+    """The path names a link in a directory anyone may change, to a private directory: the worker runs in the real
+    directory, so swapping the link afterwards changes nothing it reads or writes."""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    (shared / "link").symlink_to(private)
+    result = asyncio.run(
+        run_json_worker("fixture_worker", {}, environ=worker_env, work_directory=shared / "link" / "workers")
+    )
+    assert result["marker"] == "parent"
+    scratch = Path(result["tmp"])
+    assert scratch.is_relative_to(Path(os.path.realpath(private))) and not scratch.is_relative_to(shared)

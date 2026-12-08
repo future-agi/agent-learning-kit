@@ -1,6 +1,7 @@
 import asyncio
 import subprocess
 import sys
+from pathlib import Path
 
 from fi.alk.harness.process_runtime import (
     ProcessRuntimeProvider,
@@ -66,6 +67,246 @@ def test_retention_drops_split_credentials_and_rejects_symlinks(tmp_path):
         retain_process_log(
             log, work=work, destination=tmp_path / "artifacts", secrets={}
         )
+
+
+def test_retention_collapses_repeated_lines_so_the_real_error_survives(tmp_path):
+    from fi.alk.harness.process_diagnostics import (
+        _collapse_repeated_lines,
+        retain_process_log,
+    )
+
+    work = tmp_path / "work"
+    work.mkdir()
+    log = work / "process.log"
+    # A framework's steady chatter: two notices, each repeated back to back and stamped with changing times.
+    chatter = "".join(
+        f"12:{minute:02d}:{second:02d} INFO stream {kind} not consumed\n"
+        for kind in ("byte", "text")
+        for minute in range(4)
+        for second in range(60)
+    )
+    log.write_text(
+        "starting worker\n"
+        "ERROR stt: provider returned 402 Payment Required key=secret123\n"
+        + chatter
+        + "worker idle\n"
+    )
+    # A secret whose value is a digit must not split lines that differ only in digits.
+    retain_process_log(
+        log,
+        work=work,
+        destination=tmp_path / "artifacts",
+        secrets={"k": "secret123", "n": "1"},
+    )
+    body = next((tmp_path / "artifacts").rglob("*.log")).read_text()
+    assert "provider returned 402 Payment Required" in body
+    assert "secret123" not in body
+    assert body.endswith(
+        "[earlier copies of the next line omitted: 239]\n"
+        "<redacted>2:03:59 INFO stream byte not consumed\n"
+        "[earlier copies of the next line omitted: 239]\n"
+        "<redacted>2:03:59 INFO stream text not consumed\n"
+        "worker idle\n"
+    )
+    # A copy among distinct lines stays where it was written; a run of copies keeps its last, with the count.
+    assert _collapse_repeated_lines("error 402\nb\nerror 402\nc\n") == (
+        "error 402\nb\nerror 402\nc\n"
+    )
+    copy = "error 402 from the speech provider\n"
+    assert _collapse_repeated_lines("b\n" + copy * 10 + "c\n") == (
+        "b\n[earlier copies of the next line omitted: 9]\n" + copy + "c\n"
+    )
+
+
+def test_collapsing_keeps_each_traceback_whole_and_its_own_error():
+    from fi.alk.harness.process_diagnostics import _collapse_repeated_lines
+
+    frames = 'Traceback (most recent call last):\n  File "/app/agent.py", line 10, in run\n    speak()\n'
+    first = frames + "HTTPStatusError: 402 Payment Required\n"
+    second = frames + "RuntimeError: session closed\n"
+    # Two tracebacks sharing frames are two records; the same traceback twice in a row is one, with its count.
+    log = "INFO start\n" + first + "INFO poll\n" + second + second
+
+    assert _collapse_repeated_lines(log) == (
+        "INFO start\n"
+        + first
+        + "INFO poll\n"
+        + "[earlier copies of the next 4 lines omitted: 1]\n"
+        + second
+    )
+
+
+def test_a_chained_traceback_is_one_record_across_its_blank_lines():
+    import traceback
+
+    from fi.alk.harness.process_diagnostics import _collapse_repeated_lines, _records
+
+    def inner():
+        raise KeyError("api_key")
+
+    def outer(error):
+        try:
+            inner()
+        except KeyError as cause:
+            raise error from cause
+
+    printed = []
+    for error in (RuntimeError("config load failed"), ValueError("retry also failed")):
+        try:
+            outer(error)
+        except Exception:
+            printed.append(traceback.format_exc())
+    assert len(_records(printed[0].splitlines(keepends=True))) == 1
+    # The same cause under two different errors stays with each of them.
+    collapsed = _collapse_repeated_lines(
+        "INFO a\n" + printed[0] + "INFO b\n" + printed[1]
+    )
+    assert collapsed.count("KeyError: 'api_key'") == 2
+    assert "RuntimeError: config load failed" in collapsed
+    assert "ValueError: retry also failed" in collapsed
+
+
+def test_records_that_differ_in_a_status_or_exit_code_are_different_errors():
+    from fi.alk.harness.process_diagnostics import _collapse_repeated_lines
+
+    for first, second in (
+        (
+            "ERROR stt: provider returned HTTP 402 Payment Required",
+            "ERROR stt: provider returned HTTP 500 Server Error",
+        ),
+        ("worker exited with code 1", "worker exited with code 137"),
+        (
+            '{"level":"error","msg":"stt failed","status_code":402,"ts":"12:00:01"}',
+            '{"level":"error","msg":"stt failed","status_code":429,"ts":"12:00:09"}',
+        ),
+    ):
+        collapsed = _collapse_repeated_lines(f"{first}\nINFO poll\n{second}\n")
+        assert first in collapsed and second in collapsed, (first, second)
+
+
+def test_records_that_differ_only_in_times_ids_or_counters_still_collapse():
+    from fi.alk.harness.process_diagnostics import _shape
+
+    for first, second in (
+        (
+            '{"msg":"stt failed","status_code":402,"ts":"2026-11-09T12:00:01.123Z","req":"a1b2c3d4e5f6"}\n',
+            '{"msg":"stt failed","status_code":402,"ts":"2026-11-09T12:00:09.456Z","req":"f6e5d4c3b2a1"}\n',
+        ),
+        ("INFO poll 18342 took 0.53s\n", "INFO poll 18343 took 0.61s\n"),
+    ):
+        assert _shape([first]) == _shape([second]), (first, second)
+
+
+def test_poll_lines_with_iso_offset_timestamps_collapse_so_the_root_error_survives(
+    tmp_path,
+):
+    from fi.alk.harness.process_diagnostics import retain_process_log
+
+    work = tmp_path / "work"
+    work.mkdir()
+    log = work / "process.log"
+    # Milliseconds such as .123 sit next to a numeric offset, so they look like a bare code.
+    polls = "".join(
+        f"2026-11-09T12:{i // 60 % 60:02d}:{i % 60:02d}.{100 + i % 400:03d}+00:00 INFO poll ok\n"
+        for i in range(500)
+    )
+    log.write_text("ERROR stt: provider returned HTTP 402 Payment Required\n" + polls)
+    retain_process_log(log, work=work, destination=tmp_path / "artifacts", secrets={})
+    body = next((tmp_path / "artifacts").rglob("*.log")).read_text()
+    assert "provider returned HTTP 402 Payment Required" in body
+    assert "[earlier copies of the next line omitted: 499]" in body
+
+
+def test_omission_notes_that_outgrow_the_read_still_keep_the_last_root_error(tmp_path):
+    import itertools
+    import string
+
+    from fi.alk.harness.process_diagnostics import retain_process_log
+
+    work = tmp_path / "work"
+    work.mkdir()
+    log = work / "process.log"
+    # Short lines that each repeat once: every kept line gains a longer omission note.
+    words = ("".join(w) for w in itertools.product(string.ascii_lowercase, repeat=3))
+    pairs = "".join(f"{word}\n{word}\n" for word in itertools.islice(words, 5000))
+    log.write_text(pairs + "ERROR worker: root cause is a missing api key\n")
+    assert log.stat().st_size < 48 * 1024
+    retain_process_log(log, work=work, destination=tmp_path / "artifacts", secrets={})
+    body = next((tmp_path / "artifacts").rglob("*.log")).read_text()
+    assert body.endswith("ERROR worker: root cause is a missing api key\n")
+
+
+def test_poll_lines_with_letter_and_digit_ids_collapse_so_the_root_error_survives(
+    tmp_path,
+):
+    import random
+    import string
+
+    from fi.alk.harness.process_diagnostics import retain_process_log
+
+    work = tmp_path / "work"
+    work.mkdir()
+    log = work / "process.log"
+    pick = random.Random(7)
+    alphabet = string.ascii_letters + string.digits
+    polls = "".join(
+        "INFO polling job_"
+        + "".join(pick.choice(alphabet) for _ in range(15))
+        + str(i % 10)
+        + " state=pending\n"
+        for i in range(500)
+    )
+    log.write_text("ERROR stt: provider returned HTTP 402 Payment Required\n" + polls)
+    retain_process_log(log, work=work, destination=tmp_path / "artifacts", secrets={})
+    body = next((tmp_path / "artifacts").rglob("*.log")).read_text()
+    assert "provider returned HTTP 402 Payment Required" in body
+    assert "[earlier copies of the next line omitted: 499]" in body
+
+
+def test_short_names_with_digits_still_tell_two_errors_apart():
+    from fi.alk.harness.process_diagnostics import _collapse_repeated_lines
+
+    first = "ModuleNotFoundError: No module named 'boto3client'"
+    second = "ModuleNotFoundError: No module named 's3transfer2'"
+    collapsed = _collapse_repeated_lines(f"{first}\nINFO poll\n{second}\n")
+    assert first in collapsed and second in collapsed
+
+
+def test_a_long_dash_run_written_by_the_agent_collapses_in_linear_time():
+    import time
+
+    from fi.alk.harness.process_diagnostics import _collapse_repeated_lines
+
+    started = time.monotonic()
+    _collapse_repeated_lines("a-" * 32000 + "\n")
+    assert time.monotonic() - started < 1.0
+
+
+def test_an_underscore_prefixed_hex_id_collapses_like_any_other_id():
+    from fi.alk.harness.process_diagnostics import _collapse_repeated_lines
+
+    lines = "".join(
+        f"INFO poll req_{n:010x} state=pending\n"
+        for n in range(0x3941907E58, 0x3941907E58 + 10)
+    )
+    collapsed = _collapse_repeated_lines(lines + "ERROR root cause\n")
+    assert "[earlier copies of the next line omitted: 9]" in collapsed
+
+
+def test_a_nul_byte_in_the_log_does_not_break_collapsing(tmp_path):
+    from fi.alk.harness.process_diagnostics import retain_process_log
+
+    work = tmp_path / "work"
+    work.mkdir()
+    log = work / "process.log"
+    log.write_bytes(
+        b"binary \x00a\x00 junk\n" * 10
+        + b"ERROR worker: root cause is a missing api key\n"
+    )
+    retain_process_log(log, work=work, destination=tmp_path / "artifacts", secrets={})
+    body = next((tmp_path / "artifacts").rglob("*.log")).read_text()
+    assert body.endswith("ERROR worker: root cause is a missing api key\n")
+    assert "[earlier copies of the next line omitted: 9]" in body
 
 
 def test_retention_write_failure_does_not_prevent_cleanup(tmp_path, monkeypatch):
@@ -781,3 +1022,293 @@ def test_retained_log_drops_a_derived_world_role_password(tmp_path):
     text = next((tmp_path / "artifacts").rglob("*.log")).read_text()
     assert derived not in text
     assert "connect failed" in text and "@127.0.0.1:5432/w0" in text
+
+
+def _retained(tmp_path: Path, text: str) -> str:
+    from fi.alk.harness.process_diagnostics import retain_process_log
+
+    work = tmp_path / "work"
+    work.mkdir()
+    log = work / "process.log"
+    log.write_text(text)
+    retain_process_log(log, work=work, destination=tmp_path / "artifacts", secrets={})
+    return next((tmp_path / "artifacts").rglob("*.log")).read_text()
+
+
+def test_a_java_exception_keeps_its_own_cause_when_a_later_one_shares_it(tmp_path):
+    cause = "Caused by: java.net.ConnectException: Connection refused\n\tat Client.connect(Client.java:42)\n"
+    first = (
+        "java.lang.IllegalStateException: booking failed\n\tat Booking.book(Booking.java:10)\n"
+        + cause
+    )
+    second = (
+        "java.lang.IllegalArgumentException: bad slot\n\tat Booking.slot(Booking.java:20)\n"
+        + cause
+    )
+
+    body = _retained(tmp_path, first + "INFO retrying\n" + second)
+
+    assert first in body and second in body
+    assert "omitted" not in body
+
+
+def test_a_go_panic_keeps_its_goroutine_and_frames_when_a_later_panic_repeats_them(
+    tmp_path,
+):
+    def panic(message: str, line: int) -> str:
+        return f"panic: {message}\n\ngoroutine 1 [running]:\nmain.main()\n\t/app/main.go:{line} +0x1d\n"
+
+    first, second = panic("booking failed", 10), panic("bad slot", 20)
+    body = _retained(tmp_path, first + second)
+
+    assert first in body and second in body
+
+
+def test_a_python_traceback_still_keeps_its_own_frames_and_error(tmp_path):
+    frames = 'Traceback (most recent call last):\n  File "/app/agent.py", line 10, in run\n    speak()\n'
+    first, second = (
+        frames + "HTTPStatusError: 402 Payment Required\n",
+        frames + "RuntimeError: session closed\n",
+    )
+
+    body = _retained(tmp_path, first + "INFO poll\n" + second)
+
+    assert first in body and second in body
+
+
+def test_names_with_digits_are_compared_as_written(tmp_path):
+    """Short numbers and names are not volatile: gpt-4 and gpt-5 stay two records, and so do attempt-1, -2 and -3,
+    while the same line repeated back to back collapses."""
+    retries = "".join(
+        f"WARN retry attempt-{n} for model gpt-{n + 3}\n" for n in (1, 2, 3)
+    )
+    repeated = "WARN still waiting for gpt-4\n" * 3
+
+    body = _retained(tmp_path, retries + repeated)
+
+    assert retries in body
+    assert body.endswith(
+        "[earlier copies of the next line omitted: 2]\nWARN still waiting for gpt-4\n"
+    )
+
+
+def test_a_logged_exception_stays_under_its_own_message(tmp_path):
+    """SLF4J and logback print the message, then the exception unindented, then its frames: two messages that
+    share the exception each keep it."""
+    exception = "java.net.ConnectException: Connection refused\n\tat Client.connect(Client.java:42)\n"
+    first = "ERROR c.e.Booking - booking failed for slot A\n" + exception
+    second = "ERROR c.e.Refund - refund failed for order 7\n" + exception
+
+    body = _retained(tmp_path, first + second)
+
+    assert first in body and second in body
+    assert "omitted" not in body
+
+
+def test_a_rust_panic_keeps_its_own_location_and_message(tmp_path):
+    first = "thread 'main' panicked at src/main.rs:5:9:\nbooking failed\n"
+    second = "thread 'main' panicked at src/main.rs:12:9:\nbad slot\n"
+
+    body = _retained(tmp_path, first + second)
+
+    assert first in body and second in body
+
+
+def test_the_same_error_thrown_from_two_places_stays_two_records(tmp_path):
+    first = "Error: boom\n    at run (/app/index.js:3:9)\n"
+    second = "Error: boom\n    at run (/app/index.js:9:9)\n"
+
+    body = _retained(tmp_path, first + second)
+
+    assert first in body and second in body
+    assert "omitted" not in body
+
+
+def test_a_go_panic_keeps_its_created_by_frame(tmp_path):
+    def panic(message: str) -> str:
+        return (
+            f"panic: {message}\n\ngoroutine 7 [running]:\nmain.worker()\n\t/app/main.go:10 +0x1d\n"
+            "created by main.main in goroutine 1\n\t/app/main.go:4 +0x25\nexit status 2\n"
+        )
+
+    first, second = panic("booking failed"), panic("bad slot")
+    body = _retained(tmp_path, first + second)
+
+    assert first in body and second in body
+
+
+def test_a_bare_status_code_keeps_two_errors_apart_inside_chatter(tmp_path):
+    text = "".join(
+        f"INFO poll\nERROR upstream returned {code}\n" for code in (404, 500, 404, 500)
+    )
+
+    body = _retained(tmp_path, text)
+
+    # Read as one record, the two codes would collapse into the last 500 with the polling around them.
+    assert "returned 404" in body and "returned 500" in body
+
+
+def test_the_last_line_without_a_newline_is_still_a_copy_of_the_ones_before():
+    from fi.alk.harness.process_diagnostics import _collapse_repeated_lines
+
+    line = "INFO poll state=pending"
+    assert (
+        _collapse_repeated_lines(f"{line}\n" * 10 + line)
+        == f"[earlier copies of the next line omitted: 10]\n{line}"
+    )
+    assert (
+        _collapse_repeated_lines(f"{line}\r\n" * 10 + f"{line}\n")
+        == f"[earlier copies of the next line omitted: 10]\n{line}\n"
+    )
+
+
+def _retained_bytes(tmp_path, content: bytes) -> str:
+    from fi.alk.harness.process_diagnostics import retain_process_log
+
+    work = tmp_path / "work"
+    work.mkdir()
+    log = work / "process.log"
+    log.write_bytes(content)
+    retain_process_log(log, work=work, destination=tmp_path / "artifacts", secrets={})
+    return next((tmp_path / "artifacts").rglob("*.log")).read_text()
+
+
+def test_a_root_error_followed_by_megabytes_of_one_repeated_line_survives(tmp_path):
+    root = b"ERROR stt: provider returned HTTP 402 Payment Required\n"
+    noise = b"INFO stream byte not consumed\n" * 70_000  # about 2 MB, far past 64 KiB
+
+    body = _retained_bytes(tmp_path, b"starting worker\n" + root + noise)
+
+    assert root.decode() in body
+    assert body.endswith(
+        "[earlier copies of the next line omitted: 69999]\n"
+        "INFO stream byte not consumed\n"
+    )
+
+
+def test_many_short_distinct_repeated_pairs_never_push_out_the_root_error(tmp_path):
+    import itertools
+    import string
+
+    root = b"ERROR worker: root cause is a missing api key\n"
+    words = (
+        "".join(one) for one in itertools.product(string.ascii_lowercase, repeat=3)
+    )
+    pairs = b"".join(
+        f"{word}\n{word}\n".encode() for word in itertools.islice(words, 700)
+    )
+
+    body = _retained_bytes(tmp_path, root + pairs)
+
+    # Each pair is shorter than a note would be, so it stays as written, and the whole log fits.
+    assert body == (root + pairs).decode()
+
+
+def test_a_root_error_before_more_repeated_noise_than_the_scan_reads_survives(tmp_path):
+    """The root error, then more of one repeated line than the last _SCANNED_BYTES hold: the scan moves back past
+    the run that reaches into its window, so the run collapses and the error before it is kept."""
+    from fi.alk.harness import process_diagnostics
+
+    root = b"ERROR stt: provider returned HTTP 402 Payment Required\n"
+    line = b"INFO poll pending\n"
+    noise = line * (process_diagnostics._SCANNED_BYTES // len(line) + 100_000)
+    assert len(noise) > process_diagnostics._SCANNED_BYTES
+
+    body = _retained_bytes(tmp_path, b"starting worker\n" + root + noise)
+
+    assert root.decode() in body
+    assert body.endswith("INFO poll pending\n")
+
+
+def test_a_root_error_before_more_repeated_multiline_records_than_the_scan_reads_survives(tmp_path):
+    """The same, for a repeated record of a header and an indented continuation: the scan moves back a whole
+    record at a time, as the collapse groups them, so the error before the run is kept."""
+    from fi.alk.harness import process_diagnostics
+
+    root = b"ERROR root HTTP 402\n"
+    record = b"INFO poll pending\n  detail still pending\n"
+    noise = record * 500_000
+    assert len(noise) > process_diagnostics._SCANNED_BYTES
+
+    body = _retained_bytes(tmp_path, root + noise)
+
+    assert root.decode() in body
+    assert body.endswith(
+        "[earlier copies of the next 2 lines omitted: 499999]\n"
+        "INFO poll pending\n  detail still pending\n"
+    )
+
+
+class _CountingReads:
+    """A log stream that counts the bytes read from it."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self.read_bytes = 0
+
+    def read(self, size=-1):
+        data = self._stream.read(size)
+        self.read_bytes += len(data)
+        return data
+
+    def readline(self, size=-1):
+        data = self._stream.readline(size)
+        self.read_bytes += len(data)
+        return data
+
+    def seek(self, *args):
+        return self._stream.seek(*args)
+
+    def tell(self):
+        return self._stream.tell()
+
+
+def test_a_repeated_run_longer_than_the_back_scan_cap_falls_back_to_the_plain_window(tmp_path, monkeypatch):
+    """A crash loop that writes one line far longer than the back-scan cap: the walk back stops at the cap, reading
+    a bounded amount, and the plain window is read instead of the whole log."""
+    from fi.alk.harness import process_diagnostics
+
+    monkeypatch.setattr(process_diagnostics, "_SCANNED_BYTES", 64 * 1024)
+    monkeypatch.setattr(process_diagnostics, "_MAX_BACK_SCAN_BYTES", 256 * 1024)
+    line = b"2026-12-01T08:12:01.123Z ERROR worker crashed, restarting in 1s\n"
+    log = tmp_path / "process.log"
+    log.write_bytes(b"ERROR stt: provider returned HTTP 402 Payment Required\n" + line * (8 * 1024 * 1024 // len(line)))
+    size = log.stat().st_size
+
+    with log.open("rb") as raw:
+        stream = _CountingReads(raw)
+        offset = process_diagnostics._scan_start(stream, size)
+
+    assert offset == size - process_diagnostics._SCANNED_BYTES
+    window_and_cap = process_diagnostics._SCANNED_BYTES + process_diagnostics._MAX_BACK_SCAN_BYTES
+    assert stream.read_bytes <= window_and_cap + 2 * process_diagnostics._BACK_CHUNK
+
+
+def test_a_long_chain_of_tracebacks_is_split_in_linear_work():
+    """Chained-cause lines and Traceback headers alternating make one growing record: each header looks only at the
+    line before it, so the work grows with the lines, not with their square."""
+    from fi.alk.harness.process_diagnostics import _records
+
+    calls = 0
+
+    class _Line(str):
+        def strip(self, *args):
+            nonlocal calls
+            calls += 1
+            return str.strip(self, *args)
+
+    pairs = 2000
+    lines = [_Line("Traceback (most recent call last):\n")]
+    for _ in range(pairs):
+        lines += [
+            _Line('  File "app.py", line 1, in run\n'),
+            _Line("ValueError: bad input\n"),
+            _Line("\n"),
+            _Line("The above exception was the direct cause of the following exception:\n"),
+            _Line("\n"),
+            _Line("Traceback (most recent call last):\n"),
+        ]
+    lines.append(_Line("RuntimeError: gave up\n"))
+
+    assert len(_records(lines)) == 1
+    assert calls < 5 * len(lines)

@@ -101,18 +101,25 @@ describe('LocalEvaluator', () => {
 
             expect(() => {
                 strictEvaluator.evaluate('coherence', [{ response: 'test' }]);
-            }).toThrow("Metric 'coherence' cannot run locally");
+            }).toThrow(/^METRIC_NOT_LOCAL$/);
         });
 
-        it('should handle evaluation errors gracefully', () => {
+        it('should report an invalid-regex diagnostic as an error, not a zero score', () => {
             const result = evaluator.evaluate(
                 'regex',
                 [{ response: 'test' }],
                 { pattern: '[invalid' } // Invalid regex
             );
 
-            expect(result.errors).toHaveLength(1);
-            expect(result.results.eval_results[0]?.output).toBeNull();
+            expect(result.errors).toEqual([{ metric: 'regex', error: 'METRIC_CONFIG_INVALID' }]);
+            expect(result.results.eval_results).toEqual([{
+                name: 'regex',
+                output: null,
+                reason: 'METRIC_CONFIG_INVALID',
+                runtime: 0,
+                failure: true
+            }]);
+            expect(result.results.status).toBe('incomplete');
         });
 
         it('should extract response from different input keys', () => {

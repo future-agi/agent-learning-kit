@@ -6,6 +6,7 @@ import contextlib
 from typing import Optional, Callable
 
 from fi.simulate._logging import redacted_exc_info
+from fi.simulate._sunset import CLOUD_TEST_RUNNER, warn_legacy_simulate
 from fi.simulate.agent.generic import wrap_agent
 from fi.simulate.agent.wrapper import AgentWrapper, AgentInput, AgentResponse
 from fi.simulate.simulation.models import TestReport
@@ -16,6 +17,69 @@ from fi.simulate.utils.routes import APIRoutes
 current_execution_id = contextvars.ContextVar("current_execution_id", default=None)
 
 logger = logging.getLogger(__name__)
+
+# The engine keeps the agent's conversation itself. The platform's returned
+# message roles do not say who spoke: the opening message comes back as "user",
+# and a turn's history mixes the chat provider's own transcript with the agent's
+# reply as the engine sent it. So the simulated customer's messages (the opening
+# and each turn's output) are always "user", and the agent's replies, which the
+# engine appends as it sends them, are always "assistant".
+
+
+def _customer_messages(messages):
+    """The simulated customer's messages as the agent sees them: role "user".
+
+    System and tool messages (simulator artifacts) and empty messages (tool
+    calls with no text yet) are left out.
+    """
+    if isinstance(messages, dict):
+        messages = [messages]
+    customer = []
+    for msg in messages or []:
+        if not isinstance(msg, dict) or msg.get("role") in ("system", "tool"):
+            continue
+        content = msg.get("content", "")
+        if not content:
+            continue
+        customer.append({"role": "user", "content": content})
+    return customer
+
+
+def _tool_call_key(value):
+    """A tool call id usable for matching, or None."""
+    return value if isinstance(value, (str, int)) and value != "" else None
+
+
+def _agent_turn(content, tool_calls, tool_responses):
+    """The agent's reply as it goes into the agent's own history.
+
+    The next customer message follows this turn directly, and OpenAI-format
+    endpoints reject a history with a tool call no tool message answers, or a tool
+    message that answers no call. So a tool call stays only when a tool response
+    with its id came back with it, and a tool response only when it answers a call
+    kept here. The platform still gets every tool call and tool response.
+    """
+    responses = [r for r in tool_responses or [] if isinstance(r, dict)]
+    answered = {_tool_call_key(r.get("tool_call_id")) for r in responses} - {None}
+    calls = [
+        call
+        for call in tool_calls or []
+        if isinstance(call, dict) and _tool_call_key(call.get("id")) in answered
+    ]
+    kept = {call["id"] for call in calls}
+    message = {"role": "assistant", "content": content}
+    if calls:
+        message["tool_calls"] = calls
+    return [message] + [
+        {
+            "role": "tool",
+            "tool_call_id": response["tool_call_id"],
+            "content": response.get("content", ""),
+        }
+        for response in responses
+        if _tool_call_key(response.get("tool_call_id")) in kept
+    ]
+
 
 class CloudEngine(BaseEngine):
     """
@@ -67,6 +131,10 @@ class CloudEngine(BaseEngine):
         
         if not agent_callback:
             raise ValueError("CloudEngine requires an 'agent_callback' (function or AgentWrapper).")
+
+        # Every cloud run (TestRunner with run_id / run_test_name, or CloudEngine directly) comes
+        # through here; local text and LiveKit runs never do.
+        warn_legacy_simulate(CLOUD_TEST_RUNNER)
 
         self.api = APIRoutes(self.api_key, self.secret_key, self.api_url, timeout=self.timeout)
         
@@ -260,27 +328,8 @@ class CloudEngine(BaseEngine):
                 logger.warning(f"No initial message received for {call_execution_id}")
                 return
             
-            # Build conversation history for SDK format
-            # Convert backend "assistant" → SDK "user" (simulator messages)
-            conversation_history = []
-            for msg in message_history:
-                backend_role = msg.get("role", "user")
-                
-                # Filter out system and tool messages from backend (simulator artifacts)
-                if backend_role in ["system", "tool"]:
-                    continue
-                
-                # Filter out empty messages (often tool calls without output text yet)
-                content = msg.get("content", "")
-                if not content and backend_role == "assistant":
-                    continue
-
-                # Backend sends simulator messages as "assistant", convert to "user" for SDK
-                sdk_role = "user" if backend_role == "assistant" else backend_role
-                conversation_history.append({
-                    "role": sdk_role,
-                    "content": content
-                })
+            # The opening message is the simulated customer's.
+            conversation_history = _customer_messages(message_history)
             
             # Step 2: Conversation loop
             max_turns = 50  # Safety limit
@@ -293,10 +342,27 @@ class CloudEngine(BaseEngine):
                 if chat_ended:
                     break
 
-                # Get the last message (should be from simulator/user to reply to)
-                if not conversation_history:
+                # The agent answers the customer, so call it only when the customer
+                # spoke last. A turn with no output added no customer message: the
+                # conversation ends rather than handing the agent its own reply.
+                if not conversation_history or conversation_history[-1].get("role") != "user":
+                    logger.warning(
+                        f"No customer message to answer for {call_execution_id}; ending the conversation"
+                    )
+                    # End the call with a status, as a failed agent call does, so it
+                    # is not left ongoing; turns already taken can still be graded.
+                    status = "completed" if turn_count > 0 else "failed"
+                    try:
+                        await self.api.update_call_execution_status(
+                            call_execution_id,
+                            status,
+                            ended_reason="The simulated customer did not reply",
+                        )
+                    except Exception as status_error:
+                        logger.warning(f"Failed to update call execution status for {call_execution_id}: {status_error}")
+                    agent_call_failed = True
                     break
-                    
+
                 last_msg = conversation_history[-1]
                 
                 # Prepare AgentInput for user's wrapper
@@ -377,20 +443,20 @@ class CloudEngine(BaseEngine):
                 else:
                     response_content = str(agent_response)
                 
-                # Add agent response to history (with tool_calls if present)
+                # The agent's reply as sent to the platform (with every tool call)
                 assistant_msg = {
                     "role": "assistant",
                     "content": response_content
                 }
                 if tool_calls:
                     assistant_msg["tool_calls"] = tool_calls
-                conversation_history.append(assistant_msg)
-                
-                # Add tool role messages (tool responses) after assistant message with tool_calls
-                if tool_responses:
-                    for tool_response in tool_responses:
-                        conversation_history.append(tool_response)
-                
+
+                # The agent's reply in its own history: answered tool calls and
+                # their tool messages only (see _agent_turn).
+                conversation_history.extend(
+                    _agent_turn(response_content, tool_calls, tool_responses)
+                )
+
                 # Step 3: Send agent response to backend and get next message
                 # Send the assistant message with tool_calls and any tool responses
                 # SDK "assistant" (agent) → backend "user", SDK "tool" → backend "tool"
@@ -429,60 +495,15 @@ class CloudEngine(BaseEngine):
                     logger.warning(f"No response from backend for {call_execution_id}")
                     break
                 
-                # Update conversation history from backend response
+                # The simulated customer's reply this turn. The agent's own reply is
+                # already in the history, as "assistant".
+                customer = _customer_messages(
+                    result.get("output_message") or result.get("outputMessage")
+                )
+                # No output is no customer message: the history the platform returns
+                # then ends with the engine's own input, never a new customer turn.
+                conversation_history.extend(customer)
 
-                new_history_data = result.get("message_history") or result.get("messageHistory", [])
-                
-                if new_history_data:
-                    # Convert backend "assistant" → SDK "user" (simulator messages)
-                    conversation_history = []
-                    for msg in new_history_data:
-                        backend_role = msg.get("role", "user")
-                        
-                        # Filter out system and tool messages
-                        if backend_role in ["system", "tool"]:
-                            continue
-
-                        # Filter out empty messages
-                        content = msg.get("content", "")
-                        if not content and backend_role == "assistant":
-                            continue
-
-                        sdk_role = "user" if backend_role == "assistant" else backend_role
-                        conversation_history.append({
-                            "role": sdk_role,
-                            "content": content
-                        })
-                else:
-                    # Fallback: append output_message if history missing
-                    output_msgs = result.get("output_message") or result.get("outputMessage")
-                    if output_msgs:
-                        if isinstance(output_msgs, list):
-                            for om in output_msgs:
-                                backend_role = om.get("role", "user")
-                                if backend_role in ["system", "tool"]:
-                                    continue
-                                
-                                content = om.get("content", "")
-                                if not content and backend_role == "assistant":
-                                    continue
-
-                                sdk_role = "user" if backend_role == "assistant" else backend_role
-                                conversation_history.append({
-                                    "role": sdk_role,
-                                    "content": content
-                                })
-                        else:
-                            backend_role = output_msgs.get("role", "user")
-                            if backend_role not in ["system", "tool"]:
-                                content = output_msgs.get("content", "")
-                                if content or backend_role != "assistant":
-                                    sdk_role = "user" if backend_role == "assistant" else backend_role
-                                    conversation_history.append({
-                                        "role": sdk_role,
-                                        "content": content
-                                    })
-                
                 turn_count += 1
 
             # Only print success if the call didn't fail

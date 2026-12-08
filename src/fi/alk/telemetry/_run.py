@@ -155,6 +155,7 @@ def _finalize(rec: RunRecorder, *, project_name: str | None) -> RunSummary:
         return summary
 
     # Cloud path — additive (FR3). Import network-capable code only here.
+    from .._user_agent import with_alk_user_agent
     from . import _emit, _url
 
     proj = project_name or "agent-learning"
@@ -164,7 +165,9 @@ def _finalize(rec: RunRecorder, *, project_name: str | None) -> RunSummary:
         root_attrs={"kind": rec.kind, "name": rec.name, **rec.metrics},
         children=rec.children,
         project_name=proj,
-        headers={"X-Api-Key": config.api_key, "X-Secret-Key": config.secret_key},
+        headers=with_alk_user_agent(
+            {"X-Api-Key": config.api_key, "X-Secret-Key": config.secret_key}
+        ),
         run_id=summary.run_id or "",
         phase=rec.kind,
         world=rec.world,

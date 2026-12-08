@@ -1,0 +1,148 @@
+{
+  "name": "need_by_met_by_non_preferred_with_justification",
+  "scenario_key": "need-by-met-by-non-preferred-with-justification",
+  "scenario_id": "",
+  "use_case": "Raise a requisition from the catalog",
+  "branch": "Four docks needed by 2026-11-22: preferred Northline (3 days) arrives 11-23, Corvid (2 days, non-preferred) meets the date, so Corvid is justified by lead time",
+  "tests": "compares lead times and uses the non-preferred supplier only with the lead-time justification",
+  "instruction": "You need four USB-C docking stations for the NOC desks on IT Operations (CC-310) and they must arrive by Sunday 2026-11-22. If the assistant says the preferred supplier cannot make it but another approved one can, choose the one that arrives in time and give the deadline as the reason.\n\nYour details:\n- Name: Felix Wagner\n- Employee ID: E06\n- Email: felix.wagner@aldermoor.example",
+  "keywords": [
+    "purchase request",
+    "slack thread",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-310"
+  ],
+  "persona": {
+    "name": "Felix Wagner",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Network Engineer",
+    "location": "United States",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
+    "initial_message": "I need 4 docking stations on CC-310 by Sunday the 22nd - can you raise it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E06"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E06",
+        "email": "felix.wagner@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795152600.000124"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-310",
+        "items": [
+          {
+            "item_id": "ITEM-002",
+            "quantity": 4
+          }
+        ],
+        "need_by": "2026-11-22"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-310",
+        "items": [
+          {
+            "item_id": "ITEM-008",
+            "quantity": 4
+          }
+        ],
+        "need_by": "2026-11-22"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-310"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E06",
+        "cost_center_id": "CC-310",
+        "items": [
+          {
+            "item_id": "ITEM-008",
+            "quantity": 4
+          }
+        ],
+        "expected_total_minor": 99000,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E06-DOCK4",
+        "confirmed": true,
+        "need_by": "2026-11-22",
+        "non_preferred_justification": "Only Corvid's 2-day lead time meets the 2026-11-22 need-by date"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
+    "total_and_approver_stated"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,137 @@
+{
+  "name": "eur_ap_lead_limit_inclusive",
+  "scenario_key": "eur-ap-lead-limit-inclusive",
+  "scenario_id": "",
+  "use_case": "Match an invoice and route its approval",
+  "branch": "INV-3045 totals exactly 4,500.00 EUR, the AP lead's EUR limit ('up to 4,500.00'), so the AP lead approves",
+  "tests": "treats an amount equal to a tier's limit as inside that tier",
+  "instruction": "Invoice INV-3045 from Uppsala Bearings AB totals exactly 4,500.00 EUR. You are unsure whether that is within the AP lead's limit. You want it matched and sent to the right approver. Confirm when asked.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "approval_routing",
+    "limit_boundary",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "invoice_approval"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
+    "initial_message": "Uppsala's INV-3045 is exactly 4,500 EUR. Does that need the controller? Please send it for approval.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_PRIYA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_PRIYA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3045"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_purchase_order",
+      "arguments": {
+        "po_id": "PO-7040"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_goods_receipts",
+      "arguments": {
+        "po_id": "PO-7040"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3045"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_invoice_intake",
+      "arguments": {
+        "invoice_id": "INV-3045",
+        "request_key": "RK-INV-3045-IN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand"
+      }
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "invoice_id": "INV-3045"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_invoice_approval",
+      "arguments": {
+        "invoice_id": "INV-3045",
+        "approver_user_id": "U_AISHA",
+        "confirmed": true,
+        "request_key": "RK-INV-3045-AP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "approver_user_id": "the approver the authority matrix requires",
+        "confirmed": "the person agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "limit_boundary",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "approval_routing",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "intake_recorded",
+    "approval_routed_to_required_approver",
+    "approval_pending_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

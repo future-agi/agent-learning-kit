@@ -18,6 +18,31 @@ pnpm add @future-agi/agent-learning-kit
 yarn add @future-agi/agent-learning-kit
 ```
 
+### Runtime and imports
+
+Version 0.4.1 targets Node.js 18 or later and is **ESM-only**. Use `.mjs` files
+or set `"type": "module"` in your application's `package.json`; CommonJS
+`require()` is not supported. For TypeScript consumers, use TypeScript 5.9.3
+or later with `"module": "NodeNext"` and `"moduleResolution": "NodeNext"`.
+
+```typescript
+import { evaluate, type BatchRunResult } from '@future-agi/agent-learning-kit';
+import { LocalEvaluator } from '@future-agi/agent-learning-kit/local';
+
+// With API credentials configured, the optional third argument accepts modelName.
+const result: BatchRunResult = await evaluate(
+  'Factual Accuracy',
+  { response: ['Paris'], context: ['Paris is the capital of France.'] },
+  { modelName: 'gpt-4o' }
+);
+```
+
+`@future-agi/agent-learning-kit/evals` aliases the root entry point, and
+`@future-agi/agent-learning-kit/evals/local` aliases `/local`. Use `/local` for
+`AutoEvalPipeline`, `Scanner`, and `StreamingEvaluator`; the deeper paths
+`/local/autoeval`, `/local/scanner`, and `/local/streaming` are not public exports.
+There is no TypeScript CLI entry point.
+
 ## Quick Start
 
 ```typescript
@@ -36,9 +61,20 @@ const result = await evaluate(
   }
 );
 
-console.log(result.eval_results[0].output); // Score: 0-1
-console.log(result.eval_results[0].reason); // Explanation
+console.log(result.status);                  // 'completed' | 'failed' | 'incomplete'
+console.log(result.eval_results[0]?.output); // Score: 0-1
+// Fixed code, not explanation text: 'EVALUATION_COMPLETED' | 'EVALUATION_FAILED'
+// | 'EVALUATION_RESULT_INVALID' | 'EVALUATION_REQUEST_FAILED'
+console.log(result.eval_results[0]?.reason);
 ```
+
+On cloud results, `reason` is always one of those four codes.
+`EVALUATION_FAILED` means the backend marked the row failed,
+`EVALUATION_RESULT_INVALID` means the row was missing, malformed or not
+finished, and `EVALUATION_REQUEST_FAILED` means the request did not complete.
+The backend's explanation text is not returned (`metadata.explanation`, when
+present, is an empty object), so code migrated from `@future-agi/ai-evaluation`
+should not read explanations from `reason`.
 
 ## Features
 
@@ -72,16 +108,24 @@ const result = await evaluator.evaluate(
   { modelName: 'gpt-4o' }
 );
 
-// Async evaluation (returns immediately, poll for results)
-const asyncResult = await evaluator.evaluate(
+// Async evaluation: submit() returns an Execution handle immediately
+const execution = await evaluator.submit(
   'Factual Accuracy',
-  { response: ['...'], context: ['...'] },
-  { isAsync: true }
+  { response: ['...'], context: ['...'] }
 );
 
-// Get async result later
-const finalResult = await evaluator.getEvalResult(asyncResult.eval_id);
+// Poll until the run finishes (throws ExecutionError if it fails)
+const finished = await execution.wait({ timeout: 300, pollInterval: 2 });
+console.log(finished.status, finished.result);
+
+// Or look the run up later, from any process, by its id
+const later = await evaluator.getExecution(execution.id);
 ```
+
+`submit()` takes one template. `evaluate()` with `isAsync: true` still resolves
+to a `BatchRunResult`, never to a pollable handle: a row that is still pending
+comes back as `EVALUATION_RESULT_INVALID` with no `eval_id`, and the batch
+`status` is `'incomplete'`. Use `submit()` for async runs.
 
 ### Local Evaluation (Offline)
 
@@ -128,6 +172,21 @@ const bleuResult = evaluator.evaluate(
 | **String** | `regex`, `contains`, `contains_all`, `contains_any`, `contains_none`, `one_line`, `equals`, `starts_with`, `ends_with`, `length_less_than`, `length_greater_than`, `length_between` |
 | **JSON** | `contains_json`, `is_json`, `json_schema` |
 | **Similarity** | `bleu_score`, `rouge_score`, `recall_score`, `levenshtein_similarity`, `numeric_similarity`, `semantic_list_contains` |
+
+### Scanner pass/fail threshold
+
+A `Scanner` fails a scan when a finding reaches `failOnSeverity`. The default is
+`'high'`, so `new Scanner().scan(...)` passes when every finding is medium or
+lower; set `failOnSeverity: 'medium'` (or lower) to block those too. The preset
+helpers (`securityScan`, `privacyScan`, `quickScan`, and the `scanSecurity`,
+`scanPrivacy`, `scanQuality` and `scanRAG` methods) fail on medium findings,
+matching the standalone metrics: a JWT, a raw `.query("SELECT ...")`,
+`dangerouslySetInnerHTML`, or an email or phone number fails them, while an IP
+address (low) alone does not. On a `Scanner` configured with a lower
+`failOnSeverity`, the methods use that lower value. `quickScan` accepts
+`failOnSeverity` in its config to override the preset default of `'medium'`.
+Passing `failOnSeverity: 'high'` explicitly relaxes it, so medium findings no
+longer fail the scan; passing `'low'` makes it stricter.
 
 ### Hybrid Evaluation
 
@@ -210,6 +269,8 @@ const judgment = await llm.judge(
 Evaluate entire ML pipelines:
 
 ```typescript
+import { Evaluator } from '@future-agi/agent-learning-kit';
+
 const evaluator = new Evaluator();
 
 // Submit pipeline evaluation
@@ -234,6 +295,8 @@ const results = await evaluator.getPipelineResults(
 Enable observability with Langfuse:
 
 ```typescript
+import { Evaluator } from '@future-agi/agent-learning-kit';
+
 const evaluator = new Evaluator({
   fiApiKey: process.env.FI_API_KEY,
   fiSecretKey: process.env.FI_SECRET_KEY,

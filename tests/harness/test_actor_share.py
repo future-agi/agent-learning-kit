@@ -16,11 +16,17 @@ from fi.alk.harness.scenario import Scenario
 from fi.alk.harness.scenario_tools import CANONICAL_AXES, scenario_tools
 from fi.alk.harness.world import GeneratedWorld
 from fi.alk.harness.world.snapshot import save
-from fi.simulate.simulation.call_actors import SHARE_RANGE, at_least, default_share
+from fi.simulate.simulation.call_actors import SHARE_RANGE, default_share
 
-SHARE_REFUSAL = "include an actor who speaks"
+SHARE_REFUSAL = "include an actor or a fault"
 ACTOR = [{"id": "second", "instruction": "Take over when asked."}]
 PLACED = {axis: "plain" for axis in CANONICAL_AXES}
+
+
+@pytest.fixture(autouse=True)
+def _a_plan_that_holds_the_count(monkeypatch):
+    """The one-level grid here is a placeholder, not a plan too thin for the count."""
+    monkeypatch.setenv("ALK_HARNESS_CASES_PER_CELL", "1000")
 
 
 def _environment(root: Path) -> AgentContract:
@@ -87,32 +93,19 @@ def test_a_range_from_the_request_refuses_nothing(tmp_path):
     assert SHARE_REFUSAL not in _submit(tools, "s9", with_actor=False)
 
 
-def test_unset_the_drawn_default_is_a_minimum(tmp_path):
+def test_with_a_cast_listed_the_default_share_never_refuses_a_scenario_where_the_person_is_alone(
+    tmp_path, share_refused
+):
+    """The default share is a target: nine scenarios already written without an actor, and the tenth too, are never
+    refused for the share, whatever share was drawn, so no actor is forced into a situation that has no one else."""
     share = default_share(str(tmp_path))
     assert SHARE_RANGE[0] <= share <= SHARE_RANGE[1]
     tools = _stage(tmp_path, _written(9, with_actor=False))
-    refused = _submit(tools, "s9", with_actor=False)
-    assert SHARE_REFUSAL in refused and f"at least {at_least(share, 10)} must" in refused
+    assert not share_refused(lambda: _submit(tools, "s9", with_actor=False))
 
 
-def test_an_override_mid_suite_holds_from_the_next_submission(tmp_path):
-    tools = _stage(tmp_path, _written(9, with_actor=False))
-    assert SHARE_REFUSAL in _submit(tools, "s9", with_actor=False)
-    asyncio.run(tools["aim_for"]({"count": 10, "actor_share": {"min": 0, "max": 0}}))
-    assert SHARE_REFUSAL not in _submit(tools, "s9", with_actor=False)
 
 
-def test_the_default_refuses_only_once_later_scenarios_cannot_carry_the_shortfall(tmp_path):
-    needed = at_least(default_share(str(tmp_path)), 10)
-    # Room left: the scenarios still to come can carry the actors.
-    tools = _stage(tmp_path, _written(10 - needed - 1, with_actor=False))
-    assert SHARE_REFUSAL not in _submit(tools, "next", with_actor=False)
-    # The shortfall carried by scenarios already written: an actor-free one still fits.
-    carried = _written(needed, with_actor=True) + [
-        Scenario(name=f"a{n}", actors=[]) for n in range(9 - needed)
-    ]
-    tools = _stage(tmp_path, carried)
-    assert SHARE_REFUSAL not in _submit(tools, "last", with_actor=False)
 
 
 def test_an_actor_share_that_is_not_two_fractions_is_refused(tmp_path):
@@ -142,9 +135,98 @@ def test_an_actor_list_without_a_share_reads_and_saves_as_before(tmp_path):
     assert (tmp_path / ACTORS_FILE).read_text(encoding="utf-8") == before
 
 
-def test_renaming_an_actor_free_scenario_does_not_reset_the_loop_breaker(tmp_path):
-    tools = _stage(tmp_path, _written(9, with_actor=False))
-    said = [_submit(tools, f"renamed-{n}", with_actor=False) for n in range(3)]
-    assert all(SHARE_REFUSAL in one for one in said)
-    assert "submitting it again will not work" not in said[1]
-    assert "refusal 3 across the scenarios written here" in said[2]
+
+
+def _saved_share(tmp_path: Path) -> Any:
+    contract = _environment(tmp_path)
+    save_actors(
+        tmp_path,
+        load_actors(tmp_path).model_copy(
+            update={"actor_share": ActorShare(min=0.16, max=0.5)}
+        ),
+    )
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=10)
+    return next(one.handler for one in server.tools if one.name == "aim_for")
+
+
+def test_adding_a_case_keeps_the_environment_s_share(tmp_path):
+    aim = _saved_share(tmp_path)
+
+    said = asyncio.run(aim({"count": 11, "actor_share": {"min": 0.1, "max": 0.3}}))
+
+    reply = said["content"][0]["text"]
+    assert not said.get("is_error") and "stays 0.16-0.5" in reply
+    assert load_actors(tmp_path).actor_share == ActorShare(min=0.16, max=0.5)
+
+
+def test_a_share_the_person_asked_to_change_replaces_the_environment_s(tmp_path):
+    aim = _saved_share(tmp_path)
+
+    asyncio.run(
+        aim(
+            {
+                "count": 11,
+                "actor_share": {"min": 0.1, "max": 0.3},
+                "change_actor_share": True,
+            }
+        )
+    )
+
+    assert load_actors(tmp_path).actor_share == ActorShare(min=0.1, max=0.3)
+
+
+KIND_REFUSAL = "one kind takes at most"
+FAULT = [{"action": "put", "mode": "timeout_after_commit"}]
+
+
+def _with_an_approver(root: Path) -> None:
+    from fi.alk.harness.actors import Actor
+
+    listing = load_actors(root)
+    approver = Actor(id="lead", name="Morgan Hale", role="the lead who approves", permitted_actions=["approval.put"])
+    save_actors(root, listing.model_copy(update={"actors": [*listing.actors, approver]}))
+
+
+
+
+
+
+def test_the_plan_spreads_actor_scenarios_across_every_kind_the_environment_supports(tmp_path):
+    contract = _environment(tmp_path)
+    _with_an_approver(tmp_path)
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_save=False)
+    tools = {one.name: one.handler for one in server.tools}
+    aim = {"count": 40, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}, "actor_share": {"min": 0.5, "max": 0.5}}
+    said = asyncio.run(tools["aim_for"](aim))["content"][0]["text"]
+    assert "no one kind on more than 50% of them" in said
+    assert "an actor who speaks (second)" in said
+    assert "an actor who acts through the world (lead: approval.put)" in said
+    assert "approval_required held until lead approves" in said
+    assert "act through the world and no level is named for them yet: lead" in said
+
+
+def test_the_kind_refusal_is_off_unless_switched_on(tmp_path, monkeypatch):
+    monkeypatch.delenv("ALK_ACTOR_KIND_GATE", raising=False)
+    tools = _stage(tmp_path, [Scenario(name=f"h{n}", actors=ACTOR) for n in range(10)], wanted=40,
+                   actor_share={"min": 0.5, "max": 0.5})
+    assert KIND_REFUSAL not in _submit(tools, "h10", with_actor=True)
+
+
+def test_one_kind_of_actor_scenario_cannot_take_the_whole_share(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_ACTOR_KIND_GATE", "1")
+    spouse_like = [Scenario(name=f"h{n}", actors=ACTOR) for n in range(10)]
+    tools = _stage(tmp_path, spouse_like, wanted=40, actor_share={"min": 0.5, "max": 0.5})
+    refused = _submit(tools, "h10", with_actor=True)
+    assert KIND_REFUSAL in refused and "already carry second" in refused and "a fault on one of the agent's" in refused
+    faulted = {"name": "f0", "instruction": "Keep a note.", "coverage": PLACED, "faults": FAULT}
+    assert KIND_REFUSAL not in asyncio.run(tools["submit_scenario"](faulted))["content"][0]["text"]
+    # Editing one already in the suite never changes what it tests, so it is never refused for its kind.
+    assert KIND_REFUSAL not in _submit(tools, "h3", with_actor=True)
+
+
+def test_the_most_one_kind_may_take_is_a_setting(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_ACTOR_KIND_GATE", "1")
+    monkeypatch.setenv("ALK_ACTOR_KIND_MOST_SHARE", "1")
+    tools = _stage(tmp_path, [Scenario(name=f"h{n}", actors=ACTOR) for n in range(10)], wanted=40,
+                   actor_share={"min": 0.5, "max": 0.5})
+    assert KIND_REFUSAL not in _submit(tools, "h10", with_actor=True)

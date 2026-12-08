@@ -450,6 +450,8 @@ def _open_client(
     and multipart/form-data (with boundary) for the ``files=`` recording upload.
     A fixed application/json here silently breaks the multipart upload.
     """
+    from fi.alk._user_agent import with_alk_user_agent
+
     headers: dict[str, str] = {}
     if api_key and secret_key:
         headers.update({"x-api-key": api_key, "x-secret-key": secret_key})
@@ -461,6 +463,7 @@ def _open_client(
     # service-to-service fallback.
     elif internal_secret:
         headers["Authorization"] = f"Bearer {internal_secret}"
+    headers = with_alk_user_agent(headers)
     return httpx.Client(
         base_url=base_url.rstrip("/"),
         headers=headers,

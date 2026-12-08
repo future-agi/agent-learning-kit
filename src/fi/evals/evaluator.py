@@ -2,6 +2,7 @@ import inspect
 import json
 import logging
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
 from typing import Any, Dict, List, Optional, Union
 
@@ -12,7 +13,12 @@ from fi.api.types import HttpMethod, RequestConfig
 from fi.evals.execution import Execution, _normalize_status
 from fi.evals.templates import EvalTemplate
 from fi.evals.types import BatchRunResult, EvalResult
-from fi.utils.errors import InvalidAuthError
+from fi.utils.errors import (
+    EvaluationBadRequestError,
+    EvaluationBatchDenied,
+    EvaluationRefused,
+    InvalidAuthError,
+)
 from fi.utils.routes import Routes
 
 def _coerce_to_api_input(value: Any) -> Any:
@@ -31,6 +37,35 @@ def _coerce_to_api_input(value: Any) -> Any:
     return value
 
 
+def _batch_size(inputs: Any) -> int:
+    """Item count the backend uses: a batch when the first input value is a list."""
+    if isinstance(inputs, dict) and inputs:
+        first = next(iter(inputs.values()))
+        if isinstance(first, list):
+            return len(first)
+    return 1
+
+
+_CLOSING_TRY_AGAIN = re.compile(
+    r"(?i)(?:^|(?<=[.!?;]\s))(?:\s*(?:please\s+)?try\s+again(?:\s+later)?[.!\s]*)$"
+)
+
+
+def _unrun_batch_reason(denial: EvaluationBatchDenied, failed_index: int) -> str:
+    """Reason attached to items that did not run after a stopped batch."""
+    raw = str(denial).strip()
+    if "failed_index" in raw and not _CLOSING_TRY_AGAIN.search(raw):
+        return raw
+    cleaned = _CLOSING_TRY_AGAIN.sub("", raw).strip().rstrip(";,")
+    guidance = (
+        f"Batch stopped at index {failed_index}; this item did not run. "
+        f"Retry only items at or after index {failed_index}."
+    )
+    if cleaned:
+        return f"{guidance} ({cleaned})"
+    return guidance
+
+
 class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
     """Handles responses for evaluation requests"""
 
@@ -40,16 +75,70 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
 
     @classmethod
     def _handle_error(cls, response: Response) -> None:
-        if response.status_code == 400:
-            raise Exception(
-                f"Evaluation failed with a 400 Bad Request. Please check your input data and evaluation configuration. Response: {response.text}"
-            )
-        elif response.status_code == 403:
+        cls._raise_if_batch_denied(response)
+        if response.status_code == 403:
             raise InvalidAuthError()
-        else:
-            raise Exception(
-                f"Error in evaluation: {response.status_code}, response: {response.text}"
+        if response.status_code == 400:
+            raise EvaluationBadRequestError(
+                "Evaluation failed with a 400 Bad Request. Please check your "
+                "input data and evaluation configuration. "
+                f"Response: {response.text}"
             )
+        # Any other 4xx but a 408 timeout is the server refusing the request.
+        if 400 <= response.status_code < 500 and response.status_code != 408:
+            raise EvaluationRefused(
+                f"Error in evaluation: {response.status_code}, response: {response.text}",
+                status_code=response.status_code,
+            )
+        raise Exception(
+            f"Error in evaluation: {response.status_code}, response: {response.text}"
+        )
+
+    @classmethod
+    def _raise_if_batch_denied(cls, response: Response) -> None:
+        """Raise EvaluationBatchDenied when the response reports a stopped batch.
+
+        The response reports items that already ran in ``completed_results`` and
+        the first item that did not run in ``failed_index``. For 402 and 429,
+        any ``completed_results`` list (including empty) stops retries; for any
+        other status, a non-empty list stops retries so already-run items are
+        kept and never resent.
+        """
+        try:
+            body = response.json()
+        except ValueError:
+            return
+        if not isinstance(body, dict):
+            return
+        completed_results = body.get("completed_results")
+        if not isinstance(completed_results, list):
+            return
+        if not completed_results and response.status_code not in (402, 429):
+            return
+        failed_index = body.get("failed_index")
+        if (
+            isinstance(failed_index, bool)
+            or not isinstance(failed_index, int)
+            or failed_index < 0
+        ):
+            failed_index = None
+        default_message = (
+            f"Evaluation refused by a usage limit ({response.status_code})"
+            if response.status_code in (402, 429)
+            else f"Evaluation stopped partway ({response.status_code})"
+        )
+        raise EvaluationBatchDenied(
+            message=str(
+                body.get("message")
+                or body.get("detail")
+                or body.get("result")
+                or default_message
+            ),
+            status_code=response.status_code,
+            code=body.get("code"),
+            completed_results=completed_results,
+            failed_index=failed_index,
+        )
 
     @classmethod
     def convert_to_batch_results(cls, response: Dict[str, Any]) -> BatchRunResult:
@@ -94,6 +183,8 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
                             "error_localizer_enabled"
                         ),
                         error_localizer=evaluation.get("error_localizer"),
+                        skipped_step=evaluation.get("skipped_step"),
+                        refusal_code=evaluation.get("error_code"),
                     )
                 )
 
@@ -302,6 +393,7 @@ class Evaluator(APIKeyAuth):
         
         all_results = []
         failed_inputs = []
+        stopped_status_code: Optional[int] = None
         with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
             # Submit the batch only once
             future = executor.submit(
@@ -332,16 +424,67 @@ class Evaluator(APIKeyAuth):
                             runtime=0,
                         )
                     )
+                except EvaluationBatchDenied as denial:
+                    # Keep the items that already ran; mark the rest as not run.
+                    # A completed row that does not parse is marked not run too,
+                    # so the stop never becomes an error, and the result count
+                    # always matches the batch size.
+                    stopped_status_code = denial.status_code
+                    size = _batch_size(inputs)
+                    completed = []
+                    for row in denial.completed_results[:size]:
+                        try:
+                            parsed = EvalResponseHandler.convert_to_batch_results(
+                                {"result": [{"evaluations": [row]}]}
+                            ).eval_results
+                        except Exception:
+                            parsed = []
+                        if parsed:
+                            completed.extend(parsed)
+                        else:
+                            completed.append(
+                                EvalResult(
+                                    name=eval_name,
+                                    output=None,
+                                    reason=_unrun_batch_reason(denial, len(completed)),
+                                    runtime=0,
+                                    status_code=denial.status_code,
+                                )
+                            )
+                    all_results.extend(completed)
+                    failed_index = len(completed)
+                    refused = max(size - failed_index, 0)
+                    reason = _unrun_batch_reason(denial, failed_index)
+                    logging.getLogger(__name__).error(
+                        f"Evaluation refused for {refused} item(s) from index "
+                        f"{failed_index}: {denial}"
+                    )
+                    failed_inputs.append(future_to_input[future])
+                    all_results.extend(
+                        EvalResult(
+                            name=eval_name,
+                            output=None,
+                            reason=reason,
+                            runtime=0,
+                            status_code=denial.status_code,
+                        )
+                        for _ in range(refused)
+                    )
                 except Exception as exc:
                     input_case = future_to_input[future]
                     logging.error(f"Evaluation failed for input {input_case}: {str(exc)}")
                     failed_inputs.append(input_case)
+                    # Only a server refusal carries its HTTP status.
+                    status = exc.status_code if isinstance(exc, EvaluationRefused) else None
+                    if isinstance(exc, InvalidAuthError):
+                        status = 403
                     all_results.append(
                         EvalResult(
                             name=eval_name,
                             output=None,
                             reason=str(exc),
                             runtime=0,
+                            status_code=status,
                         )
                     )
 
@@ -349,7 +492,10 @@ class Evaluator(APIKeyAuth):
             logging.warning(f"Failed to evaluate {len(failed_inputs)} inputs out of {len(inputs)} total inputs")
 
         # Automatically enrich current span with evaluation results
-        result = BatchRunResult(eval_results=all_results)
+        result = BatchRunResult(
+            eval_results=all_results,
+            stopped_status_code=stopped_status_code,
+        )
         try:
             from fi.evals.otel.enrichment import enrich_span_with_batch_result, is_auto_enrichment_enabled
             if is_auto_enrichment_enabled():

@@ -50,8 +50,6 @@ def test_fallback_authoring_reads_gateway_key_without_deleting_control_channel(
                 "AGENTCC_API_KEY": "platform-key",
                 "AGENTCC_BASE_URL": "https://gateway.example.test",
                 "ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER": "1",
-                "ALK_CAB_GUEST_POC_TARGET_PHONE_NUMBER": "+15551234567",
-                "ALK_CAB_GUEST_POC_PIN": "7682",
                 "RETELL_API_KEY": "must-not-be-forwarded",
             }
         ),
@@ -70,11 +68,6 @@ def test_fallback_authoring_reads_gateway_key_without_deleting_control_channel(
     assert entrypoint.os.environ["AGENTCC_API_KEY"] == "platform-key"
     assert entrypoint.os.environ["AGENTCC_BASE_URL"] == "https://gateway.example.test"
     assert entrypoint.os.environ["ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER"] == "1"
-    assert (
-        entrypoint.os.environ["ALK_CAB_GUEST_POC_TARGET_PHONE_NUMBER"]
-        == "+15551234567"
-    )
-    assert entrypoint.os.environ["ALK_CAB_GUEST_POC_PIN"] == "7682"
     assert gateway.is_file()
     assert "RETELL_API_KEY" not in entrypoint.os.environ
 
@@ -149,7 +142,13 @@ def test_exhausted_runtime_repair_returns_nonretryable_exit(tmp_path, monkeypatc
     assert json.loads((tmp_path / "cause.json").read_text()) == {"cause": None}
 
 
-def test_runtime_validation_exit_records_only_the_closed_cause(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "cause",
+    ["agent_exited_before_ready", "dependency_not_ready_in_time"],
+)
+def test_runtime_validation_exit_records_only_the_closed_cause(
+    tmp_path, monkeypatch, cause
+):
     from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
     from fi.alk.harness.job import FailureCause
 
@@ -162,14 +161,12 @@ def test_runtime_validation_exit_records_only_the_closed_cause(tmp_path, monkeyp
         raise RuntimeValidationError(
             "environment",
             "agent: exited before started_check passed: RuntimeError: HELD-BACK CASE",
-            cause=FailureCause.AGENT_EXITED_BEFORE_READY,
+            cause=FailureCause(cause),
         )
 
     monkeypatch.setattr(entrypoint, "authoring_main", failed)
     assert entrypoint.main([]) == 78
-    assert json.loads(cause_path.read_text()) == {
-        "cause": "agent_exited_before_ready"
-    }
+    assert json.loads(cause_path.read_text()) == {"cause": cause}
 
 
 def test_runtime_validation_exit_replaces_what_the_agent_left_at_the_cause_path(
@@ -504,7 +501,7 @@ def test_authoring_masks_every_value_in_spans_but_the_platform_settings(
         encoding="utf-8",
     )
     # The gateway's default values: credentials among models and the Observe project, some under
-    # the same names as the customer's, and the guest-booking PIN and target number.
+    # the same names as the customer's, and a short code and a phone number.
     gateway.write_text(
         json.dumps(
             {
@@ -514,8 +511,8 @@ def test_authoring_masks_every_value_in_spans_but_the_platform_settings(
                 "ALK_HARNESS_MODEL": "vertex_ai/claude-sonnet-4-5",
                 "FI_HARNESS_PROJECT": "hosted-harness-prod",
                 "GOOGLE_CLOUD_PROJECT": "platform-project-1",
-                "ALK_CAB_GUEST_POC_PIN": "4821",
-                "ALK_CAB_GUEST_POC_TARGET_PHONE_NUMBER": "+15550104477",
+                "SOME_SHORT_GATEWAY_CODE": "4821",
+                "SOME_GATEWAY_PHONE_NUMBER": "+15550104477",
                 "SOME_NEW_GATEWAY_VALUE": "unlisted-gateway-value-42",
             }
         ),

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -16,7 +16,6 @@ from fi.alk.harness.chat_policy import (
     load_chat_policy,
 )
 from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
-from fi.alk.harness.poc_guest_booking import PIN_ENV, TARGET_PHONE_ENV
 from fi.alk.harness.hosted_conversation import (
     ConversationCapabilities,
     ConversationClient,
@@ -80,22 +79,6 @@ def test_conversation_turn_does_not_require_undeclared_history():
     asyncio.run(conversation.say("what is happening?"))
     asyncio.run(conversation.close())
     assert conversation.spent_usd == 0.25
-
-
-def test_hosted_chat_leaves_unrelated_invalid_jobs_on_generic_path(monkeypatch):
-    from fi.alk.harness.poc_guest_booking import guest_booking_policy_job
-
-    monkeypatch.setenv(TARGET_PHONE_ENV, "+15551234567")
-    monkeypatch.setenv(PIN_ENV, "7682")
-    job = {
-        "metadata": {"agent_name": "ordinary phone agent"},
-        "scenario_count": 10,
-        "agent": {"connector": "phone", "config": {"phone_number": "+15557654321"}},
-        # Deliberately not a complete SDK HarnessJob: generic chat accepted this before the POC.
-        "runtime": {"parallelism": 20, "cpu_units": 1},
-    }
-
-    assert guest_booking_policy_job(job) is None
 
 
 def test_conversation_client_starts_from_durable_command_watermark():
@@ -291,7 +274,9 @@ harness_chat:
 
 
 class QuestionClient:
-    def __init__(self) -> None:
+    def __init__(self, reply: str = "app/api.py", answered_by: str = "") -> None:
+        self.reply = reply
+        self.answered_by = answered_by
         self.capabilities = _capabilities()
         self.turn_context = self.capabilities.turn_context
         self.command_watermark = 0
@@ -311,7 +296,8 @@ class QuestionClient:
                 "message_id": "answer-1",
                 "kind": "user_response",
                 "payload": {
-                    "content": "Use app/api.py",
+                    "content": self.reply,
+                    **({"answered_by": self.answered_by} if self.answered_by else {}),
                     "reply_to": question["message_id"],
                 },
             }
@@ -353,12 +339,182 @@ harness_chat:
         )
     )
     assert result == {
-        "content": [{"type": "text", "text": "Use app/api.py"}],
+        "content": [{"type": "text", "text": "app/api.py"}],
         "is_error": False,
     }
     question = client.events[0]
     assert question["kind"] == "question_requested"
     assert question["payload"]["options"] == ["app/api.py", "worker.py"]
+
+
+def test_hosted_design_approval_emits_the_saved_structured_proposal(tmp_path):
+    from fi.alk.harness.design.workspace import Proposal, open_design, save_design
+
+    design = open_design(tmp_path, name="returns")
+    proposal = Proposal(
+        one_liner="Returns",
+        summary="Handle returns.",
+        use_cases=["Refund"],
+        tools=["Look up an order"],
+        rules=["Require approval"],
+        modality="voice",
+        modality_reason="you wrote 'callers'",
+    )
+    save_design(tmp_path, design.model_copy(update={"pending_proposal": proposal}))
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  lifecycle:\n    request_user_input: true\n"
+    )
+    client = QuestionClient()
+    runtime = HostedChatRuntime(
+        client=client,
+        policy=load_chat_policy(policy_path),
+        workspace=tmp_path,
+        source=tmp_path,
+        job={"metadata": {"design": {}}},
+    )
+    asyncio.run(
+        runtime._approve_design("Approve?", [{"id": "approve", "label": "Build this"}])
+    )
+    event = next(
+        event for event in client.events if event["kind"] == "question_requested"
+    )
+    assert event["payload"]["design_proposal"] == proposal.model_dump()
+    assert event["payload"]["design_proposal"]["modality"] == "voice"
+    assert event["payload"]["design_proposal"]["modality_reason"] == "you wrote 'callers'"
+
+
+@pytest.mark.parametrize("status", [400, 409, None])
+def test_only_a_platform_that_lacks_question_answered_may_refuse_it(tmp_path, status):
+    from fi.alk.harness.hosted_conversation import ConversationTransportError
+
+    class Platform(QuestionClient):
+        async def emit(self, kind, **kwargs):
+            if kind == "question_answered":
+                raise ConversationTransportError("refused", status=status)
+            return await super().emit(kind, **kwargs)
+
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        """schema_version: 1
+harness_chat:
+  enabled: true
+  stages:
+    reception:
+      enabled: true
+  lifecycle:
+    request_user_input: true
+    interrupt_response: true
+""",
+        encoding="utf-8",
+    )
+    runtime = HostedChatRuntime(
+        client=Platform(),  # type: ignore[arg-type]
+        policy=load_chat_policy(policy_path),
+        workspace=tmp_path,
+        source=tmp_path,
+        job={"metadata": {"agent_name": "demo"}, "scenario_count": 1},
+    )
+    asked = runtime._ask("AskUserQuestion", {"question": "Which entrypoint?"}, None)
+
+    if status == 400:
+        assert asyncio.run(asked)["content"][0]["text"] == "app/api.py"
+    else:
+        with pytest.raises(ConversationTransportError):
+            asyncio.run(asked)
+
+
+def test_the_adaptation_approval_carries_its_review_as_data(tmp_path):
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        """schema_version: 1
+harness_chat:
+  enabled: true
+  stages:
+    reception:
+      enabled: true
+  lifecycle:
+    request_user_input: true
+    interrupt_response: true
+""",
+        encoding="utf-8",
+    )
+    # Typed, not picked: code reads the answer as it was given.
+    client = QuestionClient("yes", "typed")
+    runtime = HostedChatRuntime(
+        client=client,  # type: ignore[arg-type]
+        policy=load_chat_policy(policy_path),
+        workspace=tmp_path,
+        source=tmp_path,
+        job={"metadata": {"agent_name": "demo"}, "scenario_count": 1},
+    )
+    data = {"mapped": [], "unscorable": [], "total": 1, "scorable": 1}
+    runtime.workbench = SimpleNamespace(approval_data=lambda: data)
+    answer = asyncio.run(runtime._approve("Use this binding?", ["yes", "no"]))
+    assert answer == "yes"
+    assert client.events[0]["payload"] == {
+        "prompt": "Use this binding?",
+        "options": ["yes", "no"],
+        "data": data,
+    }
+    # A question the model asks never carries data, whatever its input says.
+    client.events.clear()
+    (tmp_path / ".futureagi-pending-question.json").unlink(missing_ok=True)
+    asyncio.run(
+        runtime._ask("AskUserQuestion", {"question": "Which?", "data": data}, None)
+    )
+    assert "data" not in client.events[0]["payload"]
+
+
+def test_typed_text_sent_while_a_question_is_open_reaches_the_model_as_possibly_a_new_request(tmp_path):
+    """The live shape: asked how to restore one case, the person typed a request about another; the chat sent it as
+    the answer, and the builder took it as one."""
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        """schema_version: 1
+harness_chat:
+  enabled: true
+  stages:
+    reception:
+      enabled: true
+  lifecycle:
+    request_user_input: true
+""",
+        encoding="utf-8",
+    )
+    typed = "Bring back the scenario that was deleted a few versions ago"
+    asked = [
+        {
+            "question": "How would you like to restore it?",
+            "options": [{"label": "Exactly as it was", "description": "its history stays"}, {"label": "As a copy"}],
+        }
+    ]
+
+    def reply(content, answered_by="", questions=asked):
+        runtime = HostedChatRuntime(
+            client=QuestionClient(content, answered_by),  # type: ignore[arg-type]
+            policy=load_chat_policy(policy_path),
+            workspace=tmp_path,
+            source=tmp_path,
+            job={"metadata": {"agent_name": "demo"}, "scenario_count": 1},
+        )
+        result = asyncio.run(runtime._ask("AskUserQuestion", {"questions": questions}, None))
+        return result.updated_input["answers"][questions[0]["question"]]
+
+    # The chat records how the reply reached it. Typed into the message box while options were offered: said so.
+    framed = reply(typed, "typed")
+    assert typed in framed and "instead of picking one of the options" in framed and "different request" in framed
+    # Typed text that happens to read like an option is still typed: the words are never compared.
+    assert "instead of picking one of the options" in reply("Exactly as it was", "typed")
+    # Picked from the question's options, one or several, in any wording or language: as it is.
+    assert reply("Exactly as it was", "picked") == "Exactly as it was"
+    assert reply("Exactly as it was, As a copy", "picked") == "Exactly as it was, As a copy"
+    assert reply("जैसा था वैसा ही", "picked") == "जैसा था वैसा ही"
+    # A client that records nothing (an older page, the CLI) is taken at its word.
+    assert reply(typed) == typed
+    # A question with no options can only be answered by typing.
+    open_question = [{"question": "Which file starts the agent?"}]
+    assert reply("app/api.py", "typed", open_question) == "app/api.py"
 
 
 def test_runtime_reuses_warm_state_and_does_not_reexecute_cold_replays(
@@ -643,7 +799,7 @@ def test_answer_does_not_acknowledge_queued_followup(tmp_path, monkeypatch):
     result = asyncio.run(
         runtime._ask("AskUserQuestion", {"question": "Which file?"}, None)
     )
-    assert result["content"][0]["text"] == "Use app/api.py"
+    assert result["content"][0]["text"] == "app/api.py"
     assert runtime._turn_acknowledged_through == 1
     asyncio.run(runtime._handle((asyncio.run(client.commands()))[-1]))
     assert client.events[-1]["acknowledge_through"] == 4
@@ -667,9 +823,210 @@ def test_definite_conversation_errors_do_not_retry(status, monkeypatch):
     monkeypatch.setattr(asyncio, "sleep", unexpected_sleep)
     transport = Transport()
     client = ConversationClient(_capabilities(), transport=transport)
-    with pytest.raises(ConversationTransportError, match=f"HTTP {status}"):
+    with pytest.raises(ConversationTransportError, match=f"HTTP {status}") as refused:
         asyncio.run(client._request("GET", client.capabilities.endpoints.commands))
     assert transport.calls == 1
+    assert refused.value.status == status
+
+
+class _RefusedLeaseTransport:
+    """The platform refusing the conversation's lease on every call, counting what was sent."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def request(self, *args, **kwargs):
+        del args, kwargs
+        self.calls += 1
+        return SimpleNamespace(
+            status_code=401,
+            body={"code": "conversation_lease_expired", "detail": "conversation lease expired"},
+        )
+
+
+def test_a_refused_lease_sends_no_further_requests(tmp_path):
+    from fi.alk.harness.hosted_conversation import ConversationLeaseEnded
+
+    transport = _RefusedLeaseTransport()
+    client = ConversationClient(_capabilities(), transport=transport)
+
+    async def exercise():
+        with pytest.raises(ConversationLeaseEnded, match="HTTP 401") as refused:
+            await client.commands()
+        assert refused.value.status == 401
+        with pytest.raises(ConversationLeaseEnded):
+            await client.commands()
+        with pytest.raises(ConversationLeaseEnded):
+            await client.emit("authoring_activity")
+        with pytest.raises(ConversationLeaseEnded):
+            await client.checkpoint(tmp_path)
+
+    asyncio.run(exercise())
+    assert transport.calls == 1
+
+
+def test_a_turn_stops_polling_for_commands_once_the_lease_is_refused():
+    from fi.alk.harness.hosted_conversation import ConversationLeaseEnded
+
+    transport = _RefusedLeaseTransport()
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.client = ConversationClient(_capabilities(), transport=transport)
+    cancelled = []
+
+    async def endless_turn():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    async def exercise():
+        # Before, the refusal was swallowed and the commands endpoint polled every half second.
+        with pytest.raises(ConversationLeaseEnded):
+            await asyncio.wait_for(
+                runtime._turn_until_interrupted(endless_turn(), command_sequence=0),
+                timeout=5,
+            )
+
+    asyncio.run(exercise())
+    assert transport.calls == 1
+    assert cancelled == [True]
+
+
+def test_authoring_activity_pump_stops_once_the_lease_is_refused(tmp_path):
+    events_path = tmp_path / "harness-events.jsonl"
+    transport = _RefusedLeaseTransport()
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path
+    runtime.client = ConversationClient(_capabilities(), transport=transport)
+    runtime.stopping = asyncio.Event()
+
+    async def exercise():
+        task = asyncio.create_task(runtime._pump_authoring_activity())
+        await asyncio.sleep(0)
+        events_path.write_text(
+            json.dumps({"event_type": "harness.stage.done", "payload": {"stage": "run"}}) + "\n",
+            encoding="utf-8",
+        )
+        # Before, the line was sent again every half second for as long as the process lived.
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(exercise())
+    assert transport.calls == 1
+    assert not runtime.stopping.is_set()
+
+
+def test_a_request_backing_off_sends_nothing_once_another_call_is_refused(monkeypatch):
+    from fi.alk.harness.hosted_conversation import ConversationLeaseEnded
+
+    class Transport:
+        def __init__(self) -> None:
+            self.methods: list[str] = []
+
+        def request(self, method, *args, **kwargs):
+            del args, kwargs
+            self.methods.append(method)
+            # The first call finds the platform unavailable; every later one is refused.
+            status = 503 if len(self.methods) == 1 else 401
+            return SimpleNamespace(status_code=status, body={})
+
+    transport = Transport()
+    client = ConversationClient(_capabilities(), transport=transport)
+
+    async def another_call_is_refused(_delay):
+        # While the event waits to be sent again, the turn's command poll is refused.
+        with pytest.raises(ConversationLeaseEnded):
+            await client.commands()
+
+    monkeypatch.setattr(asyncio, "sleep", another_call_is_refused)
+
+    async def exercise():
+        with pytest.raises(ConversationLeaseEnded):
+            await client.emit("tool_started")
+
+    asyncio.run(exercise())
+    # Before, the waiting event was sent once more after the refusal.
+    assert transport.methods == ["POST", "GET"]
+
+
+def test_a_checkpoint_packed_while_the_lease_was_refused_is_not_sent(tmp_path, monkeypatch):
+    from fi.alk.harness import hosted_conversation
+    from fi.alk.harness.hosted_conversation import ConversationLeaseEnded
+
+    transport = _RefusedLeaseTransport()
+    client = ConversationClient(_capabilities(), transport=transport)
+
+    def pack_while_another_call_is_refused(_workspace):
+        client._end_lease("conversation endpoint returned HTTP 401")
+        return b"archive"
+
+    monkeypatch.setattr(
+        hosted_conversation, "_workspace_archive", pack_while_another_call_is_refused
+    )
+    with pytest.raises(ConversationLeaseEnded):
+        asyncio.run(client.checkpoint(tmp_path))
+    # Before, the packed workspace was still sent after the refusal.
+    assert transport.calls == 0
+
+
+def test_events_queued_after_the_lease_ended_are_dropped_without_tracebacks(
+    monkeypatch, capsys
+):
+    from fi.alk.harness import hosted_chat_entrypoint
+    from fi.alk.harness.hosted_conversation import ConversationLeaseEnded
+
+    class HeldUntilFlush:
+        """Holds every delta until the message ends, so the closing flush sends it."""
+
+        def feed(self, _text):
+            return ""
+
+        def flush(self):
+            return "held text"
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "_DeltaCleaner", HeldUntilFlush)
+    transport = _RefusedLeaseTransport()
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.client = ConversationClient(_capabilities(), transport=transport)
+    runtime.conversation = SimpleNamespace(stage_name="run")
+    runtime._unoffered_calls = set()
+    runtime._tool_names = {}
+    emitted_text: list[str] = []
+    turn_failures: list[str] = []
+
+    async def exercise():
+        with pytest.raises(ConversationLeaseEnded):
+            await runtime.client.commands()
+        queue: asyncio.Queue[RuntimeEvent | None] = asyncio.Queue()
+        for event in (
+            RuntimeEvent(kind="text", text="Working", detail={"stage": "run"}),
+            RuntimeEvent(kind="result", text="ok", detail={"stage": "run", "call_id": "call-1"}),
+            RuntimeEvent(kind="artifact", detail={"stage": "run", "path": "report.md"}),
+            RuntimeEvent(
+                kind="done", detail={"stage": "run", "outcome": "failed", "error": "stage failed"}
+            ),
+            None,
+        ):
+            queue.put_nowait(event)
+        await asyncio.wait_for(
+            runtime._pump_events(
+                queue,
+                assistant_message_id="assistant-1",
+                fallback_invocation_id="invocation-1",
+                emitted_text=emitted_text,
+                turn_failures=turn_failures,
+            ),
+            timeout=5,
+        )
+        await asyncio.wait_for(queue.join(), timeout=1)
+
+    asyncio.run(exercise())
+    # Before, each refused event, and the closing flush, printed a full traceback.
+    assert "Traceback" not in capsys.readouterr().err
+    assert transport.calls == 1
+    # What the turn said and whether it failed are still recorded.
+    assert emitted_text == ["Working"]
+    assert turn_failures == ["stage failed"]
 
 
 def test_unavailable_requests_stop_before_platform_stale_window(monkeypatch):
@@ -724,6 +1081,94 @@ def test_carrying_on_a_build_restates_how_many_scenarios_it_was_asked_for(tmp_pa
     assert asyncio.run(runtime._carry_on())
     assert "with 60 scenarios" in handled[0]
     assert "call finish_build" in handled[0]
+
+
+def test_idle_finished_design_is_sealed_instead_of_left_running(tmp_path, monkeypatch):
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path
+    runtime.job = {}
+    runtime._asking = False
+    runtime._last_progress = ("suite", 0)
+    runtime._idle_turns = 3
+
+    class Tools:
+        reopen = False
+        done = False
+
+        async def finish_design(self, _args):
+            self.done = True
+
+    runtime.design_tools = Tools()
+    monkeypatch.setattr(
+        "fi.alk.harness.design.workspace.load_design",
+        lambda _workspace: SimpleNamespace(stage="suite"),
+    )
+
+    assert asyncio.run(runtime._carry_on_designing())
+    assert runtime.design_tools.done
+
+
+def test_design_at_requested_scenario_count_is_sealed_before_another_model_turn(
+    tmp_path, monkeypatch
+):
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path
+    runtime.job = {"scenario_count": 2}
+    runtime._asking = False
+    runtime._last_progress = None
+    runtime._idle_turns = 0
+    for name in ("one", "two"):
+        scenario = tmp_path / "scenarios" / name
+        scenario.mkdir(parents=True)
+        (scenario / "scenario.json").write_text("{}", encoding="utf-8")
+
+    class Tools:
+        reopen = False
+        done = False
+
+        async def finish_design(self, _args):
+            self.done = True
+
+    runtime.design_tools = Tools()
+    handled = []
+    runtime._handle = handled.append
+    monkeypatch.setattr(
+        "fi.alk.harness.design.workspace.load_design",
+        lambda _workspace: SimpleNamespace(stage="suite"),
+    )
+
+    assert asyncio.run(runtime._carry_on_designing())
+    assert runtime.design_tools.done
+    assert handled == []
+
+
+def test_inherited_scenario_count_carries_seal_failure_to_builder(tmp_path, monkeypatch):
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path
+    runtime.job = {"scenario_count": 1}
+    runtime.client = SimpleNamespace(command_watermark=1)
+    runtime._asking = False
+    runtime._last_progress, runtime._idle_turns = None, 0
+    scenario = tmp_path / "scenarios" / "inherited"
+    scenario.mkdir(parents=True)
+    (scenario / "scenario.json").write_text("{}", encoding="utf-8")
+
+    class Tools:
+        reopen = False
+        done = False
+
+        async def finish_design(self, _args):
+            return {"content": [{"text": "Prove the six missing approved source cases."}]}
+
+    runtime.design_tools = Tools()
+    handled = []
+    async def handle(command):
+        handled.append(command["payload"]["content"])
+    runtime._handle = handle
+    monkeypatch.setattr("fi.alk.harness.design.workspace.load_design",
+                        lambda _workspace: SimpleNamespace(stage="suite"))
+    assert asyncio.run(runtime._carry_on_designing())
+    assert "six missing approved source cases" in handled[0]
 
 
 def test_open_for_building_passes_subfolder(tmp_path, monkeypatch):
@@ -858,3 +1303,100 @@ def test_a_file_that_shrinks_while_the_workspace_is_packed_does_not_fail_the_pac
     with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
         assert archive.extractfile("scenarios/one.json").read() == b"{}"
         assert archive.extractfile("contract.json").read() == b"{}"
+
+
+def test_a_checkpoint_keeps_the_agents_own_package_named_like_a_scratch_folder(tmp_path):
+    """The workspace's own scratch folders stay out of a checkpoint, but an agent's source package that happens to share
+    a name (OpenHands' `agent_server/telemetry`) is sealed with the rest of its source: without it the agent cannot
+    import in any lane or run."""
+    import io
+    import tarfile
+
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+
+    package = tmp_path / "environment-bundle" / "generated" / "source" / "agent" / "server" / "telemetry"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("SINK = 1\n")
+    (package / "__pycache__").mkdir()
+    (package / "__pycache__" / "x.pyc").write_bytes(b"\0")
+    for scratch in ("telemetry", "outbound-spool"):
+        (tmp_path / scratch).mkdir()
+        (tmp_path / scratch / "events.jsonl").write_text("{}\n")
+
+    with tarfile.open(fileobj=io.BytesIO(_workspace_archive(tmp_path)), mode="r:gz") as archive:
+        names = set(archive.getnames())
+    assert "environment-bundle/generated/source/agent/server/telemetry/__init__.py" in names
+    assert not any(name.startswith(("telemetry", "outbound-spool")) or "__pycache__" in name for name in names)
+
+
+def test_lost_ack_replays_identical_event_before_the_next_emit(monkeypatch):
+    from fi.alk.harness.hosted_conversation import ConversationTransportError
+
+    client = ConversationClient(_capabilities())
+    sent = []
+
+    async def send(method, url, *, json_body):
+        event = json_body["events"][0]
+        sent.append(event.copy())
+        if len(sent) == 1:
+            raise ConversationTransportError("ack lost after commit")
+        return {"acked_through_sequence": event["sequence"]}
+
+    monkeypatch.setattr(client, "_request", send)
+
+    async def exercise():
+        with pytest.raises(ConversationTransportError):
+            await client.emit("turn_started", acknowledge_through=3)
+        await client.emit("turn_completed")
+
+    asyncio.run(exercise())
+    assert sent[0] == sent[1]
+    assert [event["sequence"] for event in sent] == [1, 1, 2]
+    assert client.command_watermark == 3
+
+
+def test_tool_event_preview_escapes_binary_without_changing_the_tool_result():
+    from fi.alk.harness.hosted_conversation import _canonical_digest
+
+    class Transport:
+        def request(self, _method, _url, *, headers, json_body=None, timeout):
+            self.body = json_body
+            return type(
+                "Response",
+                (),
+                {
+                    "status_code": 200,
+                    "body": {"acked_through_sequence": 1},
+                },
+            )()
+
+    payload = {"output": ["before\x00after", {"text": "bad\ud800", "count": 2}]}
+    transport = Transport()
+    client = ConversationClient(_capabilities(), transport=transport)
+    asyncio.run(client.emit("tool_completed", payload=payload))
+    event = transport.body["events"][0]
+    assert event["payload"] == {
+        "output": ["before\\u0000after", {"text": "bad\\ud800", "count": 2}],
+    }
+    assert payload["output"][0] == "before\x00after"
+    assert event["digest"] == _canonical_digest(
+        {k: v for k, v in event.items() if k != "digest"}
+    )
+
+
+def test_adaptation_recovery_uses_question_transport_without_approval(tmp_path):
+    policy_path = tmp_path / 'policy.yaml'
+    policy_path.write_text('schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    reception:\n      enabled: true\n  lifecycle:\n    request_user_input: true\n    interrupt_response: true\n')
+    client = QuestionClient('Try repairing this mapping', 'typed')
+    runtime = HostedChatRuntime(
+        client=client, policy=load_chat_policy(policy_path), workspace=tmp_path,
+        source=tmp_path, job={'metadata': {'agent_name': 'demo'}, 'scenario_count': 1},
+    )
+    data = {'kind': 'adaptation_recovery', 'failed': [{'scenario_key': 'lock-only', 'reason': 'combined tool requires a dispute'}]}
+    def no_approval():
+        raise AssertionError('An unproved binding has no approval data.')
+    runtime.workbench = SimpleNamespace(recovery=data, approval_data=no_approval)
+    answer = asyncio.run(runtime._approve('The adaptation needs your input.', ['Try repairing this mapping', 'Cancel adaptation']))
+    assert answer == 'Try repairing this mapping'
+    assert client.events[0]['payload']['data'] == data
+    assert not client.events[0]['payload']['prompt'].startswith('Use this binding')

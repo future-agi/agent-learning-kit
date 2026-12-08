@@ -1891,6 +1891,8 @@ class _FutureAGISDKDatasetPublisher:
         metadata: Mapping[str, Any],
         **_: Any,
     ) -> Any:
+        from fi.alk._user_agent import alk_user_agent
+
         config_kwargs: dict[str, Any] = {
             "name": dataset_name,
             "model_type": self.ModelTypes.GENERATIVE_LLM,
@@ -1903,6 +1905,7 @@ class _FutureAGISDKDatasetPublisher:
             fi_secret_key=self.fi_secret_key,
             fi_base_url=self.fi_base_url,
             timeout=self.timeout,
+            user_agent=alk_user_agent(),
         )
         if dataset_id is None and _response_id(dataset_client.get_config()) is None:
             dataset_client = dataset_client.create()

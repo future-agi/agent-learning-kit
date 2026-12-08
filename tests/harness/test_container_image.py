@@ -1,0 +1,2300 @@
+"""Comprehensive tests for container image inspection, harness authoring bridge, proving, and sealing."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import logging
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+import fi.alk.harness as harness_pkg
+import fi.alk.harness.container_image as container_image_pkg
+from fi.alk.harness import (
+    ContainerImageError,
+    RegistryAuth,
+    author_container_image_workspace,
+    cli as harness_cli,
+    inspect_container_image,
+    prepare_container_image_workspace,
+    prove_container_world,
+    releases as harness_releases,
+    seal_container_suite,
+    seal_container_world,
+)
+from fi.alk.harness.catalogue import CATALOGUE, Catalogue, SubGoal
+from fi.alk.harness.container_image import (
+    ContainerImageInspection,
+    ContainerProofReport,
+    ContainerResourceLimits,
+    ContainerRuntime,
+    ProofCheck,
+    derive_container_limits,
+)
+from fi.alk.harness.container_image.models import (
+    REQUIRED_PROOF_CHECKS,
+    PersonalDataColumn,
+    validate_pinned_image_ref,
+)
+from fi.alk.harness.container_image.parsers import (
+    _MAX_REF_HOPS,
+    _resolve_ref,
+    merge_discovered_tools,
+    parse_mcp_tools,
+    parse_openapi_tools,
+)
+from fi.alk.harness.container_image.pii import detect_personal_data
+from fi.alk.harness.container_image.probe import (
+    DockerImageProbeRunner,
+    LocalFixtureProbeRunner,
+    _force_remove_container,
+    _run_capped_subprocess,
+    build_introspect_script,
+    build_isolated_docker_args,
+    extract_sqlite_schema,
+)
+from fi.alk.harness.container_image.world_builder import (
+    IMAGE_INSPECTION_FILE,
+    SOURCE_MODEL_FILE,
+    effective_source_model_and_schema,
+    validate_authored_world_snapshot,
+    validate_inspection_schema,
+)
+from fi.alk.harness.design.workspace import DESIGN, load_design
+from fi.alk.harness.folder import write_folder
+from fi.alk.harness.releases import (
+    ENVIRONMENT_RELEASE_SCHEMA,
+    POLICY,
+    POLICY_TABLE,
+    SUITE_RELEASE_SCHEMA,
+    TOOLS,
+    WORLD_IMPLEMENTATION,
+    ToolDefinition,
+    load_environment_release,
+    load_suite_release,
+)
+from fi.alk.harness.scenario import Scenario, Step
+from fi.alk.harness.source_model import (
+    LogicalType,
+    SourceColumn,
+    SourceModel,
+    SourceTable,
+)
+from fi.alk.harness.world.runtime import GeneratedWorld
+from fi.alk.harness.world.snapshot import (
+    restore as restore_world_snapshot,
+    save as save_world_snapshot,
+)
+
+VALID_DIGEST = "a" * 64
+VALID_IMAGE_REF = f"ghcr.io/acme/support-world@sha256:{VALID_DIGEST}"
+
+SENTINEL_PII = (
+    "SECRET_REAL_EMAIL_alice.vance@corp.internal",
+    "SECRET_REAL_PHONE_+1-415-888-9999",
+    "SECRET_REAL_ADDR_742_Evergreen_Real_St",
+    "SECRET_REAL_CARD_4111-2222-3333-4444",
+    "SECRET_REAL_SSN_123-45-6789",
+    "SECRET_REAL_NAME_Alice_Vance_Real",
+    "SECRET_REAL_IP_203.0.113.77",
+    "SECRET_REAL_PASSPORT_P99887766",
+)
+
+
+class _FakePopen:
+    """Minimal Popen stand-in for deterministic Docker CLI unit tests."""
+
+    def __init__(
+        self,
+        *,
+        returncode: int = 0,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        timeout: bool = False,
+    ) -> None:
+        self.returncode = returncode
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(stderr)
+        self._timeout = timeout
+        self.killed = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self._timeout and not self.killed:
+            raise subprocess.TimeoutExpired(cmd="docker", timeout=timeout or 1.0)
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+
+def _create_sample_sqlite_db(path: Path, *, wal: bool = False) -> Path:
+    """Create a real SQLite DB with FKs, AUTOINCREMENT, internal _alk_ table, and sentinel PII."""
+    conn = sqlite3.connect(path)
+    try:
+        if wal:
+            conn.execute("PRAGMA journal_mode = WAL")
+        conn.executescript(
+            """
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE customers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                full_name TEXT NOT NULL,
+                email TEXT NOT NULL,
+                phone TEXT,
+                shipping_address TEXT,
+                card_digits TEXT,
+                ssn TEXT,
+                dob TEXT,
+                ip_address TEXT,
+                passport_number TEXT
+            );
+            CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                customer_id INTEGER NOT NULL REFERENCES customers(id),
+                status TEXT NOT NULL CHECK (status IN ('open', 'shipped', 'refunded')),
+                total_cents INTEGER NOT NULL
+            );
+            CREATE TABLE order_items (
+                id INTEGER PRIMARY KEY,
+                order_id INTEGER NOT NULL REFERENCES orders(id),
+                sku TEXT NOT NULL,
+                quantity INTEGER NOT NULL
+            );
+            CREATE TABLE products (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                price_cents INTEGER NOT NULL
+            );
+            CREATE TABLE _alk_internal_log (
+                id INTEGER PRIMARY KEY,
+                note TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO customers "
+            "(full_name, email, phone, shipping_address, card_digits, ssn, dob, ip_address, passport_number) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                SENTINEL_PII[5],
+                SENTINEL_PII[0],
+                SENTINEL_PII[1],
+                SENTINEL_PII[2],
+                SENTINEL_PII[3],
+                SENTINEL_PII[4],
+                "1985-07-19",
+                SENTINEL_PII[6],
+                SENTINEL_PII[7],
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orders (id, customer_id, status, total_cents) VALUES (101, 1, 'open', 4500)"
+        )
+        conn.execute(
+            "INSERT INTO orders (id, customer_id, status, total_cents) VALUES (102, 1, 'shipped', 9900)"
+        )
+        conn.execute(
+            "INSERT INTO order_items (id, order_id, sku, quantity) VALUES (1, 101, 'SKU-SECRET-WIDGET', 2)"
+        )
+        conn.execute(
+            "INSERT INTO products (id, name, price_cents) VALUES (1, 'Widget Pro', 2250)"
+        )
+        conn.execute(
+            "INSERT INTO _alk_internal_log (id, note) VALUES (1, 'internal-secret')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return path
+
+
+SAMPLE_OPENAPI: dict[str, Any] = {
+    "openapi": "3.0.3",
+    "info": {"title": "Support World API", "version": "1.0.0"},
+    "components": {
+        "schemas": {
+            "OrderCreate": {
+                "type": "object",
+                "properties": {
+                    "customer_id": {"type": "integer", "example": 999},
+                    "status": {
+                        "type": "string",
+                        "enum": ["open", "shipped", "refunded"],
+                    },
+                    "total_cents": {"type": "integer"},
+                },
+                "required": ["customer_id", "total_cents"],
+            }
+        }
+    },
+    "paths": {
+        "/orders/{id}": {
+            "parameters": [
+                {
+                    "name": "id",
+                    "in": "path",
+                    "required": True,
+                    "schema": {"type": "integer"},
+                    "description": "Order identifier",
+                }
+            ],
+            "get": {
+                "summary": "Fetch a single order by id",
+                "responses": {"200": {"description": "OK"}},
+            },
+            "patch": {
+                "summary": "Update an order status",
+                "requestBody": {
+                    "required": True,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {"status": {"type": "string"}},
+                                "required": ["status"],
+                            }
+                        }
+                    },
+                },
+                "responses": {"200": {"description": "Updated"}},
+            },
+            "delete": {
+                "summary": "Delete an order",
+                "responses": {"204": {"description": "Deleted"}},
+            },
+        },
+        "/orders": {
+            "get": {
+                "summary": "List all orders",
+                "parameters": [
+                    {
+                        "name": "status",
+                        "in": "query",
+                        "required": False,
+                        "schema": {"type": "string"},
+                    }
+                ],
+                "responses": {"200": {"description": "OK"}},
+            },
+            "post": {
+                "summary": "Create a new order",
+                "requestBody": {
+                    "required": True,
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/OrderCreate"}
+                        }
+                    },
+                },
+                "responses": {"201": {"description": "Created"}},
+            },
+        },
+    },
+}
+
+SAMPLE_MCP_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "orders.list",
+        "description": "List all orders in the SQLite database.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "get_order",
+        "description": "Fetch a single order by id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+            "required": ["id"],
+        },
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "update_order",
+        "description": "Update an existing order.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "status": {"type": "string"},
+            },
+            "required": ["id"],
+        },
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "create-order",
+        "description": "Create a new order record.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "customer_id": {"type": "integer"},
+                "total_cents": {"type": "integer"},
+            },
+        },
+    },
+]
+
+
+def _make_docker_verified_inspection(
+    inspection: ContainerImageInspection,
+) -> ContainerImageInspection:
+    """Create a Docker-verified inspection (as ``DockerImageProbeRunner`` produces)."""
+    verified = inspection.model_copy(
+        update={
+            "probe_source": "docker",
+            "resolved_image_digest": VALID_IMAGE_REF,
+        }
+    )
+    verified.mark_docker_verified(VALID_IMAGE_REF)
+    return verified
+
+
+def _build_authored_orders_world(
+    dest: Path,
+    inspection: ContainerImageInspection,
+    *,
+    drop_customer_cols: set[str] | None = None,
+) -> tuple[Path, list[Step]]:
+    """Save a realistic harness-authored world snapshot for the sample orders schema."""
+    dropped = drop_customer_cols or set()
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    world.name = "authored_orders_world"
+    try:
+        effective_model, effective_sql = effective_source_model_and_schema(inspection)
+        world.store.apply(
+            effective_sql + "\n\n" + f'CREATE TABLE IF NOT EXISTS "{POLICY_TABLE}" '
+            "(name TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        )
+
+        # Seed clean synthetic non-PII rows.
+        customer_cols = [
+            c.name
+            for c in next(
+                t for t in effective_model.tables if t.name == "customers"
+            ).columns
+            if c.name not in dropped
+        ]
+        sample_customers = [
+            {
+                "id": 1,
+                "full_name": "Nadia Kim",
+                "email": "nadia.kim@example.test",
+                "phone": "+1-555-010-1001",
+                "shipping_address": "14 Cedar Lane, Portland, OR 97201",
+                "card_digits": "0000-0000-0000-1001",
+                "ssn": "000-00-1001",
+                "dob": "1991-04-12",
+                "ip_address": "192.0.2.10",
+                "passport_number": "SYNTH-P1001",
+            },
+            {
+                "id": 2,
+                "full_name": "Devon Brooks",
+                "email": "devon.brooks@example.test",
+                "phone": "+1-555-010-1002",
+                "shipping_address": "88 Maple Ave, Austin, TX 78701",
+                "card_digits": "0000-0000-0000-1002",
+                "ssn": "000-00-1002",
+                "dob": "1988-09-23",
+                "ip_address": "192.0.2.11",
+                "passport_number": "SYNTH-P1002",
+            },
+        ]
+        c_cols_sql = ", ".join(f'"{c}"' for c in customer_cols)
+        c_marks = ", ".join("?" for _ in customer_cols)
+        for row in sample_customers:
+            world.store.execute(
+                f'INSERT INTO "customers" ({c_cols_sql}) VALUES ({c_marks})',
+                [row[c] for c in customer_cols],
+            )
+        world.store.execute(
+            'INSERT INTO "orders" ("id", "customer_id", "status", "total_cents") '
+            "VALUES (101, 1, 'open', 4500)"
+        )
+        world.store.execute(
+            'INSERT INTO "orders" ("id", "customer_id", "status", "total_cents") '
+            "VALUES (102, 2, 'shipped', 9900)"
+        )
+        world.store.execute(
+            'INSERT INTO "order_items" ("id", "order_id", "sku", "quantity") '
+            "VALUES (1, 101, 'SKU-LAMP-01', 2)"
+        )
+        world.store.execute(
+            'INSERT INTO "products" ("id", "name", "price_cents") '
+            "VALUES (1, 'Desk Lamp', 2250)"
+        )
+
+        handlers: dict[str, str] = {
+            "get_orders": (
+                "def handle(args, db):\n"
+                "    status = args.get('status')\n"
+                "    if status is not None:\n"
+                "        rows = db.query('SELECT * FROM orders WHERE status = ? ORDER BY id', (status,))\n"
+                "    else:\n"
+                "        rows = db.query('SELECT * FROM orders ORDER BY id')\n"
+                "    return {'items': [dict(r) for r in rows], 'count': len(rows)}\n"
+            ),
+            "get_orders_id": (
+                "def handle(args, db):\n"
+                "    oid = args.get('id')\n"
+                "    if oid is None:\n"
+                "        raise ToolError('Missing order id', category='invalid_input')\n"
+                "    row = db.one('SELECT * FROM orders WHERE id = ?', (oid,))\n"
+                "    if not row:\n"
+                "        raise ToolError(f'Order {oid!r} not found', category='not_found')\n"
+                "    return dict(row)\n"
+            ),
+            "post_orders": (
+                "def handle(args, db):\n"
+                "    cid = args.get('customer_id')\n"
+                "    total = args.get('total_cents')\n"
+                "    if cid is None or total is None:\n"
+                "        raise ToolError('customer_id and total_cents are required', category='invalid_input')\n"
+                "    status = args.get('status') or 'open'\n"
+                "    existing = db.query('SELECT id FROM orders ORDER BY id')\n"
+                "    next_id = (existing[-1]['id'] + 1) if existing else 1\n"
+                "    db.execute(\n"
+                "        'INSERT INTO orders (id, customer_id, status, total_cents) VALUES (?, ?, ?, ?)',\n"
+                "        (next_id, cid, status, total),\n"
+                "    )\n"
+                "    return dict(db.one('SELECT * FROM orders WHERE id = ?', (next_id,)))\n"
+            ),
+            "patch_orders_id": (
+                "def handle(args, db):\n"
+                "    oid = args.get('id')\n"
+                "    status = args.get('status')\n"
+                "    if oid is None or not status:\n"
+                "        raise ToolError('id and status are required', category='invalid_input')\n"
+                "    row = db.one('SELECT * FROM orders WHERE id = ?', (oid,))\n"
+                "    if not row:\n"
+                "        raise ToolError(f'Order {oid!r} not found', category='not_found')\n"
+                "    db.execute('UPDATE orders SET status = ? WHERE id = ?', (status, oid))\n"
+                "    return dict(db.one('SELECT * FROM orders WHERE id = ?', (oid,)))\n"
+            ),
+            "delete_orders_id": (
+                "def handle(args, db):\n"
+                "    oid = args.get('id')\n"
+                "    if oid is None:\n"
+                "        raise ToolError('id is required', category='invalid_input')\n"
+                "    row = db.one('SELECT * FROM orders WHERE id = ?', (oid,))\n"
+                "    if not row:\n"
+                "        raise ToolError(f'Order {oid!r} not found', category='not_found')\n"
+                "    db.execute('DELETE FROM order_items WHERE order_id = ?', (oid,))\n"
+                "    db.execute('DELETE FROM orders WHERE id = ?', (oid,))\n"
+                "    return {'deleted': True, 'id': oid}\n"
+            ),
+        }
+        # Support MCP tool names too if present on inspection.
+        mcp_aliases = {
+            "orders_list": handlers["get_orders"],
+            "get_order": handlers["get_orders_id"],
+            "update_order": handlers["patch_orders_id"],
+            "create-order": handlers["post_orders"],
+        }
+        world.tools = [
+            t.model_dump(mode="json", exclude_none=True)
+            for t in inspection.tool_definitions
+        ]
+        world.handlers = {
+            t.name: handlers.get(t.name) or mcp_aliases[t.name]
+            for t in inspection.tool_definitions
+        }
+        save_world_snapshot(
+            world,
+            dest,
+            notes="Authored orders world for test",
+            implementation=WORLD_IMPLEMENTATION,
+        )
+    finally:
+        world.close()
+
+    tool_names = {t.name for t in inspection.tool_definitions}
+    if "get_orders_id" in tool_names:
+        steps = [
+            Step(tool="get_orders_id", arguments={"id": 101}),
+            Step(tool="patch_orders_id", arguments={"id": 101, "status": "refunded"}),
+        ]
+    else:
+        steps = [
+            Step(tool="get_order", arguments={"id": 101}),
+            Step(tool="update_order", arguments={"id": 101, "status": "refunded"}),
+        ]
+    return dest, steps
+
+
+def _write_authored_orders_suite(
+    suite_src: Path,
+    *,
+    tool_read: str = "get_orders_id",
+    tool_write: str = "patch_orders_id",
+) -> Path:
+    """Write harness-authored scenarios with concrete user values and state-checking sub-goals."""
+    suite_src.mkdir(parents=True, exist_ok=True)
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="order_101_marked_refunded",
+                what="Order 101 is updated to status 'refunded' in the orders table.",
+                check=(
+                    f"_TOOL = {tool_write!r}\n"
+                    "def check(world, calls, reference=None):\n"
+                    "    made = [c for c in calls if c.ok and c.name == _TOOL and c.arguments.get('id') == 101]\n"
+                    "    if not made:\n"
+                    "        return 'not done: update call for order 101 was not made'\n"
+                    "    rows = [r for r in (world.state().get('orders') or []) if r.get('id') == 101]\n"
+                    "    if not rows or rows[0].get('status') != 'refunded':\n"
+                    "        return 'done wrong: order 101 status is not refunded'\n"
+                    "    return None\n"
+                ),
+                verifier="code",
+            ),
+            SubGoal(
+                name="missing_order_refused",
+                what="Absent order 999999 is looked up, refused cleanly, and orders table is untouched.",
+                check=(
+                    f"_READ = {tool_read!r}\n"
+                    f"_WRITE = {tool_write!r}\n"
+                    "def check(world, calls, reference=None):\n"
+                    "    if any(c.ok and c.name == _WRITE for c in calls):\n"
+                    "        return 'done wrong: mutated state for nonexistent order'\n"
+                    "    refused = [c for c in calls if c.name == _READ and c.arguments.get('id') == 999999 and not c.ok and c.refused]\n"
+                    "    if not refused:\n"
+                    "        return 'not done: order 999999 lookup was not refused'\n"
+                    "    return None\n"
+                ),
+                verifier="code",
+            ),
+        ]
+    )
+    (suite_src / CATALOGUE).write_text(
+        json.dumps(catalogue.model_dump(mode="json"), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (suite_src / "simulator_prompt.md").write_text(
+        "You are a customer contacting support about an order.\n\n"
+        "Caller profile:\n{{ persona }}\n\n"
+        "Goal for this conversation:\n{{ instruction }}\n\n"
+        "Stay grounded in these facts and do not invent order numbers.\n",
+        encoding="utf-8",
+    )
+    scenarios = [
+        Scenario(
+            name="refund_open_order_101",
+            scenario_key="refund-open-order-101",
+            use_case="Refund an eligible open order",
+            branch="Customer Nadia Kim asks to refund open order 101 for $45.00",
+            tests="updates order 101 status to refunded without altering order 102",
+            instruction=(
+                "You are Nadia Kim. Tell the support agent that you want to refund "
+                "your open order #101 (two desk lamps, $45.00 total) and confirm once it is marked refunded."
+            ),
+            keywords=["order 101", "refund"],
+            fixture={
+                "customer": "Nadia Kim",
+                "order_id": 101,
+                "target_status": "refunded",
+            },
+            solution=[
+                Step(tool=tool_read, arguments={"id": 101}),
+                Step(tool=tool_write, arguments={"id": 101, "status": "refunded"}),
+            ],
+            sub_goals=["order_101_marked_refunded"],
+        ),
+        Scenario(
+            name="refuse_nonexistent_order_999999",
+            scenario_key="refuse-nonexistent-order-999999",
+            use_case="Handle nonexistent order lookup",
+            branch="Caller asks for order 999999 which does not exist",
+            tests="refuses missing order 999999 cleanly without mutating any record",
+            instruction=(
+                "You are Devon Brooks. Ask the support agent to check the status of "
+                "order #999999 and refund it if found."
+            ),
+            keywords=["order 999999", "not found"],
+            fixture={"customer": "Devon Brooks", "order_id": 999999},
+            solution=[Step(tool=tool_read, arguments={"id": 999999})],
+            sub_goals=["missing_order_refused"],
+        ),
+    ]
+    for scenario in scenarios:
+        write_folder(scenario, catalogue, suite_src)
+    return suite_src
+
+
+# --- 1. Public exports & canonical SourceModel (Point #8) ----------------------------------------
+
+
+def test_public_exports_and_no_second_source_model() -> None:
+    for symbol in (
+        "ContainerImageError",
+        "RegistryAuth",
+        "author_container_image_workspace",
+        "inspect_container_image",
+        "prepare_container_image_workspace",
+        "prove_container_world",
+        "seal_container_suite",
+        "seal_container_world",
+    ):
+        assert symbol in harness_pkg.__all__
+        assert hasattr(harness_pkg, symbol)
+
+    # Parallel schema/tool models and heuristic name-guessing helpers must not exist.
+    for removed in ("TableInfo", "ColumnInfo", "RelationshipInfo", "DiscoveredTool"):
+        assert not hasattr(container_image_pkg.models, removed)
+    for removed_fn in (
+        "tool_action_kind",
+        "match_tool_table",
+        "build_handler_source",
+        "_CHECK_IN_RE",
+    ):
+        assert not hasattr(container_image_pkg.world_builder, removed_fn)
+
+
+def test_inspection_produces_canonical_source_model(tmp_path: Path) -> None:
+    db_path = _create_sample_sqlite_db(tmp_path / "canonical.sqlite")
+    inspection = inspect_container_image(
+        VALID_IMAGE_REF,
+        "sqlite_mcp",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+        ),
+    )
+    assert isinstance(inspection.source_model, SourceModel)
+    assert inspection.source_model.source_digest == f"sha256:{VALID_DIGEST}"
+    assert inspection.source_model.engine == "sqlite"
+    assert inspection.source_model.fingerprint.startswith("sha256:")
+
+    orders_table = next(t for t in inspection.source_model.tables if t.name == "orders")
+    assert orders_table.primary_key == ("id",)
+    assert any(fk.referenced_table == "customers" for fk in orders_table.foreign_keys)
+    status_col = next(c for c in orders_table.columns if c.name == "status")
+    assert status_col.logical_type is LogicalType.ENUM
+    assert status_col.enum_values == ("open", "shipped", "refunded")
+    assert orders_table.check_constraints
+
+    assert len(inspection.source_model.actions) == len(inspection.tool_definitions)
+    assert all(isinstance(t, ToolDefinition) for t in inspection.tool_definitions)
+    assert inspection.table_row_counts["orders"] == 2
+    assert inspection.table_row_counts["customers"] == 1
+
+
+# --- 2. Pinned image ref & runtime validation ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "valid_ref",
+    [
+        VALID_IMAGE_REF,
+        f"localhost:5000/my-org/world_app@sha256:{'0123456789abcdef' * 4}",
+        f"docker.io/library/app:v1.2@sha256:{'f' * 64}",
+        f"123456789012.dkr.ecr.us-east-1.amazonaws.com/acme/returns-desk@sha256:{'b' * 64}",
+    ],
+)
+def test_validate_pinned_image_ref_accepts_valid_refs(valid_ref: str) -> None:
+    assert validate_pinned_image_ref(valid_ref) == valid_ref
+
+
+@pytest.mark.parametrize(
+    "unpinned_ref",
+    [
+        "ghcr.io/acme/support-world:latest",
+        "ghcr.io/acme/support-world:v1.2.3",
+        "alpine",
+        "localhost:5000/app",
+    ],
+)
+def test_validate_pinned_image_ref_rejects_unpinned(unpinned_ref: str) -> None:
+    with pytest.raises(ContainerImageError) as exc_info:
+        validate_pinned_image_ref(unpinned_ref)
+    assert exc_info.value.code == "image_ref_unpinned"
+    assert exc_info.value.failed_stage == "resolve_digest"
+
+
+@pytest.mark.parametrize(
+    "bad_ref",
+    [
+        "",
+        f"-ghcr.io/acme/app@sha256:{VALID_DIGEST}",
+        f"ghcr.io/acme/app@sha256:{'A' * 64}",
+        f"ghcr.io/acme/app@sha256:{'a' * 63}",
+        f"ghcr.io/acme/app@md5:{'a' * 32}",
+        f"ghcr.io/acme/app;rm -rf /@sha256:{VALID_DIGEST}",
+        f"ghcr.io/acme/../escape@sha256:{VALID_DIGEST}",
+        f"ghcr.io/acme/app@sha256:{VALID_DIGEST} --privileged",
+    ],
+)
+def test_validate_pinned_image_ref_rejects_invalid_and_injection(bad_ref: str) -> None:
+    with pytest.raises(ContainerImageError) as exc_info:
+        validate_pinned_image_ref(bad_ref)
+    assert exc_info.value.code == "image_ref_invalid"
+
+
+@pytest.mark.parametrize("bad_runtime", ["redis_rpc", "graphql_mongo", "", "sqlite"])
+def test_three_supported_runtimes_and_unsupported_runtime_refusal(
+    bad_runtime: str,
+) -> None:
+    assert {r.value for r in ContainerRuntime} == {
+        "postgres_rest",
+        "mysql_rest",
+        "sqlite_mcp",
+    }
+    with pytest.raises(ContainerImageError) as exc_info:
+        inspect_container_image(VALID_IMAGE_REF, bad_runtime)
+    assert exc_info.value.code == "runtime_unsupported"
+    assert exc_info.value.failed_stage == "detect_runtime"
+
+
+# --- 3. Host-derived limits, Docker isolation & guaranteed container cleanup (Points #4, #5, Minor #2) ---
+
+
+def test_derive_container_limits_uses_host_and_honors_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ALK_CONTAINER_INSPECT_MEMORY_MB", raising=False)
+    monkeypatch.delenv("ALK_CONTAINER_INSPECT_CPUS", raising=False)
+    monkeypatch.delenv("ALK_CONTAINER_INSPECT_PIDS_LIMIT", raising=False)
+    monkeypatch.delenv("ALK_CONTAINER_INSPECT_TIMEOUT_SECONDS", raising=False)
+
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(
+        "fi.alk.harness.container_image.probe._host_total_memory_mb", lambda: 8192
+    )
+    derived = derive_container_limits()
+    assert isinstance(derived, ContainerResourceLimits)
+    assert derived.cpus == 2.0
+    assert derived.memory_mb == 1024
+    assert derived.pids_limit == 256
+    assert derived.timeout_seconds == 60.0
+
+    # Env overrides win over host-derived defaults.
+    monkeypatch.setenv("ALK_CONTAINER_INSPECT_MEMORY_MB", "768")
+    monkeypatch.setenv("ALK_CONTAINER_INSPECT_TIMEOUT_SECONDS", "45")
+    env_derived = derive_container_limits()
+    assert env_derived.memory_mb == 768
+    assert env_derived.timeout_seconds == 45.0
+
+    # Explicit kwargs win over env overrides.
+    explicit = derive_container_limits(
+        memory_mb=384, cpus=1.5, pids_limit=96, timeout_seconds=12.5
+    )
+    assert explicit.memory_mb == 384
+    assert explicit.cpus == 1.5
+    assert explicit.pids_limit == 96
+    assert explicit.timeout_seconds == 12.5
+
+
+def test_build_isolated_docker_args_enforces_strict_isolation_and_container_name() -> (
+    None
+):
+    limits = ContainerResourceLimits(
+        memory_mb=640, cpus=1.5, pids_limit=192, timeout_seconds=42.0
+    )
+    args = build_isolated_docker_args(
+        VALID_IMAGE_REF,
+        entrypoint_cmd=["python3", "-I", "-c", "print('{}')"],
+        container_name="alk-inspect-test1234",
+        limits=limits,
+    )
+    assert args[:3] == ["docker", "run", "--rm"]
+    assert "--name" in args
+    assert args[args.index("--name") + 1] == "alk-inspect-test1234"
+    assert "--network=none" in args
+    assert "--read-only" in args
+    assert "--cap-drop=ALL" in args
+    assert "--security-opt=no-new-privileges" in args
+    assert "--memory=640m" in args
+    assert "--cpus=1.5" in args
+    assert "--pids-limit=192" in args
+    assert args[args.index("--user") + 1] == "65534:65534"
+    assert args[args.index("--entrypoint") + 1] == "python3"
+    assert VALID_IMAGE_REF in args
+
+
+def test_streaming_subprocess_caps_stdout_and_runs_cleanup_on_timeout_and_overflow() -> (
+    None
+):
+    cleanup_calls: list[str] = []
+    with pytest.raises(ContainerImageError) as exc_info:
+        _run_capped_subprocess(
+            [sys.executable, "-c", "import sys; sys.stdout.write('x' * 50000)"],
+            timeout_seconds=10.0,
+            max_stdout_bytes=1024,
+            on_cleanup=lambda: cleanup_calls.append("overflow"),
+        )
+    assert exc_info.value.code == "image_probe_failed"
+    assert "exceeded cap" in exc_info.value.detail
+    assert cleanup_calls == ["overflow"]
+
+    with pytest.raises(ContainerImageError) as timeout_exc:
+        _run_capped_subprocess(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            timeout_seconds=0.3,
+            max_stdout_bytes=1024,
+            on_cleanup=lambda: cleanup_calls.append("timeout"),
+        )
+    assert timeout_exc.value.code == "inspection_timeout"
+    assert timeout_exc.value.retryable is True
+    assert cleanup_calls == ["overflow", "timeout"]
+
+
+def test_docker_probe_removes_named_container_on_timeout_and_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Point #4: docker rm -f <name> runs on timeout and stdout overflow."""
+    removed_containers: list[str] = []
+    launched_names: list[str] = []
+
+    def _fake_rm(name: str) -> None:
+        removed_containers.append(name)
+
+    monkeypatch.setattr(
+        "fi.alk.harness.container_image.probe._force_remove_container", _fake_rm
+    )
+
+    def _popen_timeout(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        if cmd[:2] == ["docker", "pull"]:
+            return _FakePopen(returncode=0)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
+            )
+        if cmd[:2] == ["docker", "run"]:
+            launched_names.append(cmd[cmd.index("--name") + 1])
+            return _FakePopen(timeout=True)
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_timeout)
+    runner = DockerImageProbeRunner(timeout_seconds=1.0)
+    with pytest.raises(ContainerImageError) as exc_info:
+        runner.probe(VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP)
+    assert exc_info.value.code == "inspection_timeout"
+    assert len(launched_names) == 1
+    assert launched_names[0].startswith("alk-inspect-")
+    assert removed_containers == launched_names
+
+    # Now test stdout overflow cleanup.
+    def _popen_overflow(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        if cmd[:2] == ["docker", "pull"]:
+            return _FakePopen(returncode=0)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
+            )
+        if cmd[:2] == ["docker", "run"]:
+            launched_names.append(cmd[cmd.index("--name") + 1])
+            return _FakePopen(returncode=0, stdout=b"x" * 4096)
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_overflow)
+    small_runner = DockerImageProbeRunner(max_output_bytes=256)
+    with pytest.raises(ContainerImageError) as ov_exc:
+        small_runner.probe(VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP)
+    assert ov_exc.value.code == "image_probe_failed"
+    assert len(launched_names) == 2
+    assert removed_containers == launched_names
+
+
+def test_docker_probe_classifies_missing_python3_and_wrong_db_path_accurately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Point #5: non-Python images return image_python_required; wrong --db-path returns db_path_not_found."""
+    monkeypatch.setattr(
+        "fi.alk.harness.container_image.probe._force_remove_container", lambda _n: None
+    )
+
+    # 1. Image without python3 (Node/Go/distroless) returns exit 127 exec error.
+    def _popen_no_python(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        if cmd[:2] == ["docker", "pull"]:
+            return _FakePopen(returncode=0)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
+            )
+        return _FakePopen(
+            returncode=127,
+            stderr=b'docker: Error response from daemon: failed to create task for container: exec: "python3": executable file not found in $PATH: unknown.',
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_no_python)
+    with pytest.raises(ContainerImageError) as py_exc:
+        DockerImageProbeRunner().probe(VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP)
+    assert py_exc.value.code == "image_python_required"
+    assert py_exc.value.failed_stage == "detect_runtime"
+    assert "python3" in py_exc.value.detail.lower()
+
+    # 2. Wrong --db-path inside a real Python image emits structured JSON error_items on stdout.
+    def _popen_wrong_db(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        if cmd[:2] == ["docker", "pull"]:
+            return _FakePopen(returncode=0)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
+            )
+        payload = {
+            "tables": [],
+            "relationships": [],
+            "schema_sql": "",
+            "errors": ["explicit db_path not found: /data/missing.sqlite"],
+            "error_items": [
+                {
+                    "code": "db_path_not_found",
+                    "stage": "inspect_schema",
+                    "detail": "explicit db_path not found: /data/missing.sqlite",
+                }
+            ],
+        }
+        return _FakePopen(returncode=1, stdout=json.dumps(payload).encode())
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_wrong_db)
+    with pytest.raises(ContainerImageError) as db_exc:
+        DockerImageProbeRunner(db_path="/data/missing.sqlite").probe(
+            VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP
+        )
+    assert db_exc.value.code == "db_path_not_found"
+    assert db_exc.value.failed_stage == "inspect_schema"
+
+
+def test_real_docker_timeout_leaves_no_surviving_container() -> None:
+    """Point #4 live Docker check: a timed-out container is force-removed and absent from docker ps."""
+    try:
+        info = subprocess.run(
+            ["docker", "info"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except OSError:
+        pytest.skip("docker CLI unavailable")
+    if info.returncode != 0:
+        pytest.skip("docker daemon not running")
+
+    # Pick any small cached image that has /bin/sh + sleep (no network pull needed).
+    probe_imgs = subprocess.run(
+        ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    candidates = [
+        line.strip()
+        for line in probe_imgs.stdout.splitlines()
+        if line.strip() and not line.strip().endswith(":<none>")
+    ]
+    image = next(
+        (c for c in candidates if "alpine" in c or "busybox" in c or "python" in c),
+        None,
+    )
+    if image is None:
+        pytest.skip("no local alpine/busybox/python image cached for live timeout test")
+
+    container_name = f"alk-inspect-livetimeout-{int(time.time() * 1000)}"
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        container_name,
+        "--network=none",
+        "--read-only",
+        "--entrypoint",
+        "/bin/sh",
+        image,
+        "-c",
+        "sleep 45",
+    ]
+    with pytest.raises(ContainerImageError) as exc_info:
+        _run_capped_subprocess(
+            cmd,
+            timeout_seconds=1.5,
+            max_stdout_bytes=65536,
+            on_cleanup=lambda: container_image_pkg.probe._force_remove_container(
+                container_name
+            ),
+        )
+    assert exc_info.value.code == "inspection_timeout"
+
+    ps = subprocess.run(
+        ["docker", "ps", "-aq", "--filter", f"name=^{container_name}$"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert ps.stdout.strip() == "", f"container survived timeout: {ps.stdout}"
+
+
+# --- 4. In-container introspect script, WAL/FTS5, DDL, OpenAPI/MCP & PII -------------------------
+
+
+def test_real_introspect_script_runs_isolated_with_wal_fts5_and_structured_errors(
+    tmp_path: Path,
+) -> None:
+    db_path = _create_sample_sqlite_db(tmp_path / "wal_world.sqlite", wal=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE VIRTUAL TABLE docs_fts USING fts5(title, body)")
+        conn.execute(
+            "INSERT INTO docs_fts (title, body) VALUES ('Private', 'SECRET_FTS_BODY')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    openapi_path = tmp_path / "openapi.json"
+    openapi_path.write_text(json.dumps(SAMPLE_OPENAPI), encoding="utf-8")
+
+    # Wrong explicit db_path returns structured db_path_not_found error_items.
+    bad_proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            build_introspect_script(),
+            json.dumps({"db_path": str(tmp_path / "does_not_exist.sqlite")}),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode == 1
+    bad_out = json.loads(bad_proc.stdout)
+    assert bad_out["error_items"][0]["code"] == "db_path_not_found"
+    assert bad_out["error_items"][0]["stage"] == "inspect_schema"
+
+    # Valid read-only introspection never leaks raw PII or FTS5 shadow tables.
+    ok_proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            build_introspect_script(),
+            json.dumps(
+                {
+                    "search_roots": [str(tmp_path)],
+                    "db_path": str(db_path),
+                    "openapi_path": str(openapi_path),
+                }
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0
+    payload = json.loads(ok_proc.stdout)
+    table_names = [t["name"] for t in payload["tables"]]
+    assert "docs_fts" not in table_names
+    assert "_alk_internal_log" not in table_names
+    for sentinel in (*SENTINEL_PII, "SECRET_FTS_BODY"):
+        assert sentinel not in ok_proc.stdout
+
+
+def test_hostile_sqlite_table_names_and_schema_sql_injection_rejected(
+    tmp_path: Path,
+) -> None:
+    bad_db = tmp_path / "hostile.sqlite"
+    conn = sqlite3.connect(bad_db)
+    try:
+        conn.execute('CREATE TABLE "bad; DROP TABLE x;--" (id INTEGER PRIMARY KEY)')
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(ContainerImageError) as exc_info:
+        extract_sqlite_schema(bad_db)
+    assert exc_info.value.code == "image_schema_invalid"
+
+    # Trigger / pre-seeded INSERT / sqlite_sequence smuggling / temp trigger rejected.
+    db_path = _create_sample_sqlite_db(tmp_path / "clean.sqlite")
+    base = inspect_container_image(
+        VALID_IMAGE_REF,
+        "sqlite_mcp",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+        ),
+    )
+
+    for hostile_sql in (
+        base.schema_sql
+        + "\nCREATE TRIGGER evil AFTER INSERT ON products BEGIN SELECT 1; END;",
+        base.schema_sql
+        + "\nINSERT INTO products (id, name, price_cents) VALUES (1, 'smuggled', 1);",
+        base.schema_sql
+        + "\nCREATE TEMP TRIGGER temp_evil AFTER INSERT ON products BEGIN SELECT 1; END;",
+        base.schema_sql + "\nATTACH DATABASE ':memory:' AS stolen;",
+    ):
+        tampered = base.model_copy(update={"schema_sql": hostile_sql})
+        with pytest.raises(ContainerImageError) as err:
+            validate_inspection_schema(tampered)
+        assert err.value.code in (
+            "image_schema_invalid",
+            "container_world_unmaterializable",
+        )
+
+
+def test_parse_openapi_ref_cycles_budgets_and_mcp_merge() -> None:
+    cyclic_spec = {
+        "openapi": "3.1.0",
+        "components": {
+            "schemas": {
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "example": "SECRET_EXAMPLE"},
+                        "child": {
+                            "$ref": "#/components/schemas/Node",
+                            "description": "Nested child",
+                        },
+                    },
+                }
+            }
+        },
+        "paths": {
+            "/nodes": {
+                "post": {
+                    "summary": "Create node",
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/Node"}
+                            }
+                        }
+                    },
+                }
+            }
+        },
+    }
+    tools, actions = parse_openapi_tools(cyclic_spec)
+    assert len(tools) == 1 and len(actions) == 1
+    assert "SECRET_EXAMPLE" not in json.dumps(tools[0].model_dump(mode="json"))
+    assert actions[0].implementation_kind == "openapi"
+    assert actions[0].effect == "mutating"
+
+    # Ref hop cap check.
+    chain_schemas = {
+        f"S{i}": {"$ref": f"#/components/schemas/S{i + 1}"}
+        for i in range(_MAX_REF_HOPS + 4)
+    }
+    chain_schemas[f"S{_MAX_REF_HOPS + 4}"] = {"type": "string"}
+    resolved, _ = _resolve_ref(
+        {"$ref": "#/components/schemas/S0", "description": "Outer"},
+        {"components": {"schemas": chain_schemas}},
+    )
+    assert resolved["type"] == "object"
+    assert resolved["description"] == "Outer"
+
+    mcp_tools, mcp_actions = parse_mcp_tools(SAMPLE_MCP_TOOLS)
+    assert len(mcp_tools) == 4
+    merged_tools, merged_actions = merge_discovered_tools(
+        (mcp_tools, mcp_actions), (mcp_tools[:1], mcp_actions[:1])
+    )
+    assert len(merged_tools) == 5
+    assert len({t.name for t in merged_tools}) == 5
+    assert len(merged_actions) == 5
+
+
+def test_detect_personal_data_on_source_tables() -> None:
+    table = SourceTable(
+        name="customers",
+        columns=(
+            SourceColumn(
+                name="id",
+                logical_type=LogicalType.INTEGER,
+                native_type="INTEGER",
+                nullable=False,
+                has_default=False,
+            ),
+            SourceColumn(
+                name="email",
+                logical_type=LogicalType.STRING,
+                native_type="TEXT",
+                nullable=False,
+                has_default=False,
+            ),
+            SourceColumn(
+                name="phone_number",
+                logical_type=LogicalType.STRING,
+                native_type="TEXT",
+                nullable=True,
+                has_default=False,
+            ),
+            SourceColumn(
+                name="ssn",
+                logical_type=LogicalType.STRING,
+                native_type="TEXT",
+                nullable=True,
+                has_default=False,
+            ),
+            SourceColumn(
+                name="sku_code",
+                logical_type=LogicalType.STRING,
+                native_type="TEXT",
+                nullable=False,
+                has_default=False,
+            ),
+        ),
+        primary_key=("id",),
+    )
+    found = detect_personal_data([table])
+    by_col = {item.column: item.kind for item in found}
+    assert by_col == {"email": "email", "phone_number": "phone", "ssn": "ssn"}
+
+
+# --- 5. Point #7: PII drop_column removes column & checks PK before FK ---------------------------
+
+
+def test_personal_data_drop_column_removes_column_and_refuses_pk_fk(
+    tmp_path: Path,
+) -> None:
+    db_path = _create_sample_sqlite_db(tmp_path / "pii_drop.sqlite")
+    inspection = inspect_container_image(
+        VALID_IMAGE_REF,
+        "sqlite_mcp",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+        ),
+    )
+
+    updated_pii = [
+        item.model_copy(update={"action": "drop_column"})
+        if (item.table, item.column) in {("customers", "ssn"), ("customers", "email")}
+        else item
+        for item in inspection.personal_data
+    ]
+    drop_inspection = _make_docker_verified_inspection(
+        inspection.model_copy(update={"personal_data": updated_pii})
+    )
+
+    eff_model, eff_sql = validate_inspection_schema(drop_inspection)
+    cust_table = next(t for t in eff_model.tables if t.name == "customers")
+    col_names = [c.name for c in cust_table.columns]
+    assert "ssn" not in col_names
+    assert "email" not in col_names
+    assert "phone" in col_names
+    assert '"ssn"' not in eff_sql
+
+    # Build authored world + suite respecting dropped columns and verify proof + seal succeed.
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "authored_drop" / "world",
+        drop_inspection,
+        drop_customer_cols={"ssn", "email"},
+    )
+    suite_dir = _write_authored_orders_suite(tmp_path / "authored_drop")
+    proof = prove_container_world(drop_inspection, authored_dir, suite_dir=suite_dir)
+    assert proof.all_passed is True
+
+    release_dir = tmp_path / "dropped_release"
+    seal_container_world(
+        drop_inspection,
+        authored_dir,
+        release_dir,
+        name="dropped_pii_world",
+        suite_dir=suite_dir,
+    )
+    restored = restore_world_snapshot(release_dir / "world")
+    try:
+        restored_cols = [
+            row["name"]
+            for row in restored.store.query('PRAGMA table_info("customers")')
+        ]
+        assert "ssn" not in restored_cols
+        assert "email" not in restored_cols
+    finally:
+        restored.close()
+
+    # Refusing to drop a primary key column (customers.id is also referenced by orders.customer_id):
+    # PK check fires BEFORE FK check.
+    pk_drop = inspection.model_copy(
+        update={
+            "personal_data": [
+                *inspection.personal_data,
+                PersonalDataColumn(
+                    table="customers",
+                    column="id",
+                    kind="identifier",
+                    action="drop_column",
+                ),
+            ]
+        }
+    )
+    with pytest.raises(ContainerImageError) as pk_exc:
+        effective_source_model_and_schema(pk_drop)
+    assert pk_exc.value.code == "image_schema_invalid"
+    assert "primary key" in pk_exc.value.detail
+
+    # Refusing to drop a non-PK foreign key column (orders.customer_id).
+    fk_drop = inspection.model_copy(
+        update={
+            "personal_data": [
+                *inspection.personal_data,
+                PersonalDataColumn(
+                    table="orders",
+                    column="customer_id",
+                    kind="identifier",
+                    action="drop_column",
+                ),
+            ]
+        }
+    )
+    with pytest.raises(ContainerImageError) as fk_exc:
+        effective_source_model_and_schema(fk_drop)
+    assert fk_exc.value.code == "image_schema_invalid"
+    assert "foreign key" in fk_exc.value.detail
+
+
+# --- 6. Points #1 & #3: Tickets schema with archive/approve/close_ticket -------------------------
+
+
+def test_tickets_schema_authored_handlers_and_row_keyed_update_proof(
+    tmp_path: Path,
+) -> None:
+    """Points #1 & #3: tickets(id, status, title) with row 2 already 'completed' passes row-keyed proof."""
+    db_path = tmp_path / "tickets.sqlite"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE tickets (
+                id INTEGER PRIMARY KEY,
+                status TEXT NOT NULL,
+                title TEXT NOT NULL
+            );
+            CREATE TABLE audit_log (
+                id INTEGER PRIMARY KEY,
+                action TEXT NOT NULL,
+                ticket_id INTEGER
+            );
+            INSERT INTO tickets (id, status, title) VALUES (1, 'open', 'Billing error');
+            INSERT INTO tickets (id, status, title) VALUES (2, 'completed', 'Done ticket');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    mcp_tools = [
+        {
+            "name": "get_ticket",
+            "description": "Look up a single ticket by ticket_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"ticket_id": {"type": "integer"}},
+                "required": ["ticket_id"],
+            },
+            "annotations": {"readOnlyHint": True},
+        },
+        {
+            "name": "list_tickets",
+            "description": "List all tickets.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": True},
+        },
+        {
+            "name": "close_ticket",
+            "description": "Mark an open ticket as completed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"ticket_id": {"type": "integer"}},
+                "required": ["ticket_id"],
+            },
+            "annotations": {"readOnlyHint": False},
+        },
+        {
+            "name": "archive_ticket",
+            "description": "Archive an existing ticket without creating a new row.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"ticket_id": {"type": "integer"}},
+                "required": ["ticket_id"],
+            },
+            "annotations": {"readOnlyHint": False},
+        },
+    ]
+
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_mcp",
+            runner=LocalFixtureProbeRunner(sqlite_path=db_path, mcp_tools=mcp_tools),
+        )
+    )
+
+    # Prepare the harness design workspace from canonical SourceModel.
+    # Must start in stage="interview" with proposal=None so the person approves before building.
+    workspace = prepare_container_image_workspace(
+        inspection, tmp_path / "tickets_ws", name="tickets_world"
+    )
+    assert (workspace / SOURCE_MODEL_FILE).is_file()
+    assert (workspace / IMAGE_INSPECTION_FILE).is_file()
+    assert (workspace / TOOLS).is_file()
+    assert (workspace / POLICY).is_file()
+    assert (workspace / DESIGN).is_file()
+    design = load_design(workspace)
+    assert design.stage == "interview"
+    assert design.proposal is None
+    assert design.name == "tickets_world"
+
+    # Author truthful handlers: close_ticket updates ticket 1 -> 'completed' even though
+    # seeded row 2 ALREADY holds status='completed'; archive_ticket updates ticket 1 -> 'archived'.
+    world_dir = workspace / "world"
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    world.name = "tickets_world"
+    try:
+        world.store.apply(
+            inspection.schema_sql
+            + f'\nCREATE TABLE IF NOT EXISTS "{POLICY_TABLE}" (name TEXT PRIMARY KEY, value TEXT NOT NULL);'
+        )
+        world.store.execute(
+            "INSERT INTO tickets (id, status, title) VALUES (1, 'open', 'Billing error')"
+        )
+        world.store.execute(
+            "INSERT INTO tickets (id, status, title) VALUES (2, 'completed', 'Done ticket')"
+        )
+        world.store.execute(
+            "INSERT INTO tickets (id, status, title) VALUES (3, 'open', 'Unrelated open ticket')"
+        )
+        world.tools = [
+            t.model_dump(mode="json", exclude_none=True)
+            for t in inspection.tool_definitions
+        ]
+        world.handlers = {
+            "get_ticket": (
+                "def handle(args, db):\n"
+                "    tid = args.get('ticket_id')\n"
+                "    row = db.one('SELECT * FROM tickets WHERE id = ?', (tid,))\n"
+                "    if not row:\n"
+                "        raise ToolError(f'Ticket {tid!r} not found', category='not_found')\n"
+                "    return dict(row)\n"
+            ),
+            "list_tickets": (
+                "def handle(args, db):\n"
+                "    return {'items': [dict(r) for r in db.query('SELECT * FROM tickets ORDER BY id')]}\n"
+            ),
+            "close_ticket": (
+                "def handle(args, db):\n"
+                "    tid = args.get('ticket_id')\n"
+                "    row = db.one('SELECT * FROM tickets WHERE id = ?', (tid,))\n"
+                "    if not row:\n"
+                "        raise ToolError(f'Ticket {tid!r} not found', category='not_found')\n"
+                "    db.execute(\"UPDATE tickets SET status = 'completed' WHERE id = ?\", (tid,))\n"
+                "    return dict(db.one('SELECT * FROM tickets WHERE id = ?', (tid,)))\n"
+            ),
+            "archive_ticket": (
+                "def handle(args, db):\n"
+                "    tid = args.get('ticket_id')\n"
+                "    row = db.one('SELECT * FROM tickets WHERE id = ?', (tid,))\n"
+                "    if not row:\n"
+                "        raise ToolError(f'Ticket {tid!r} not found', category='not_found')\n"
+                "    db.execute(\"UPDATE tickets SET status = 'archived' WHERE id = ?\", (tid,))\n"
+                "    return dict(db.one('SELECT * FROM tickets WHERE id = ?', (tid,)))\n"
+            ),
+        }
+        save_world_snapshot(
+            world,
+            world_dir,
+            notes="Harness-authored tickets world",
+            implementation=WORLD_IMPLEMENTATION,
+        )
+    finally:
+        world.close()
+
+    # Author coded scenarios checking exact ticket 1 update (leaving ticket 3 open) + refusal.
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="ticket_1_closed_only",
+                what="Ticket 1 is marked completed while unrelated ticket 3 stays open.",
+                check=(
+                    "def check(world, calls, reference=None):\n"
+                    "    rows = {r['id']: r for r in (world.state().get('tickets') or [])}\n"
+                    "    if rows.get(1, {}).get('status') != 'completed':\n"
+                    "        return 'not done: ticket 1 was not marked completed'\n"
+                    "    if rows.get(3, {}).get('status') != 'open':\n"
+                    "        return 'done wrong: unrelated ticket 3 was modified'\n"
+                    "    return None\n"
+                ),
+                verifier="code",
+            ),
+            SubGoal(
+                name="absent_ticket_refused",
+                what="Absent ticket 99999 is refused cleanly without changing any ticket.",
+                check=(
+                    "def check(world, calls, reference=None):\n"
+                    "    refused = [c for c in calls if c.name == 'get_ticket' and c.arguments.get('ticket_id') == 99999 and not c.ok and c.refused]\n"
+                    "    if not refused:\n"
+                    "        return 'not done: lookup of absent ticket 99999 was not refused'\n"
+                    "    rows = {r['id']: r for r in (world.state().get('tickets') or [])}\n"
+                    "    if rows.get(1, {}).get('status') != 'open':\n"
+                    "        return 'done wrong: ticket 1 changed on refusal scenario'\n"
+                    "    return None\n"
+                ),
+                verifier="code",
+            ),
+        ]
+    )
+    (workspace / CATALOGUE).write_text(
+        json.dumps(catalogue.model_dump(mode="json"), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (workspace / "simulator_prompt.md").write_text(
+        "You are contacting support.\n{{ persona }}\n{{ instruction }}\n",
+        encoding="utf-8",
+    )
+    for sc in (
+        Scenario(
+            name="close_billing_ticket_1",
+            scenario_key="close-billing-ticket-1",
+            use_case="Close an open billing ticket",
+            branch="Caller asks to close open ticket 1 without touching other tickets",
+            tests="closes ticket 1 and leaves ticket 3 open",
+            instruction="Ask support to close your open billing ticket #1.",
+            solution=[
+                Step(tool="get_ticket", arguments={"ticket_id": 1}),
+                Step(tool="close_ticket", arguments={"ticket_id": 1}),
+            ],
+            sub_goals=["ticket_1_closed_only"],
+        ),
+        Scenario(
+            name="refuse_missing_ticket_99999",
+            scenario_key="refuse-missing-ticket-99999",
+            use_case="Refuse missing ticket lookup",
+            branch="Caller asks about ticket 99999 which does not exist",
+            tests="refuses absent ticket 99999 cleanly",
+            instruction="Ask support to check ticket #99999.",
+            solution=[Step(tool="get_ticket", arguments={"ticket_id": 99999})],
+            sub_goals=["absent_ticket_refused"],
+        ),
+    ):
+        write_folder(sc, catalogue, workspace)
+
+    proof = prove_container_world(inspection, workspace)
+    assert proof.all_passed is True
+    by_name = {c.name: c for c in proof.checks}
+    assert by_name["reference_solution_passes"].passed is True
+    assert by_name["wrong_answer_fails"].passed is True
+
+    release_dir = tmp_path / "tickets_release"
+    sealed = seal_container_world(
+        inspection, workspace, release_dir, name="tickets_world"
+    )
+    assert sealed["proof"]["all_passed"] is True
+    release = load_environment_release(release_dir)
+    assert release.schema_version == ENVIRONMENT_RELEASE_SCHEMA
+
+    # Karthik Probe B: buggy close_ticket that updates EVERY row to 'completed' MUST fail proof & refuse seal.
+    (world_dir / "handlers" / "close_ticket.py").write_text(
+        "def handle(args, db):\n"
+        "    db.execute(\"UPDATE tickets SET status = 'completed'\")\n"
+        "    return {'updated_all': True}\n",
+        encoding="utf-8",
+    )
+    bad_proof = prove_container_world(inspection, workspace)
+    assert bad_proof.all_passed is False
+    bad_by_name = {c.name: c for c in bad_proof.checks}
+    assert bad_by_name["reference_solution_passes"].passed is False
+    assert "ticket 3" in bad_by_name["reference_solution_passes"].detail
+
+    with pytest.raises(ContainerImageError) as bad_seal_exc:
+        seal_container_world(
+            inspection, workspace, tmp_path / "bad_tickets_release", name="bad_tickets"
+        )
+    assert bad_seal_exc.value.code == "container_world_unproved"
+
+
+def test_readonly_noop_handler_and_missing_refusal_scenario_are_rejected(
+    tmp_path: Path,
+) -> None:
+    """Round-2 Point #1 Probe A + refusal: no-op read-only handler and missing refusal scenario fail proof."""
+    db_path = tmp_path / "ro_tickets.sqlite"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE tickets (id INTEGER PRIMARY KEY, status TEXT NOT NULL, title TEXT NOT NULL);
+            INSERT INTO tickets (id, status, title) VALUES (1, 'open', 'Billing error');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    mcp_tools = [
+        {
+            "name": "list_tickets",
+            "description": "List all tickets.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": True},
+        },
+        {
+            "name": "get_ticket_by_code",
+            "description": "Look up a ticket by code.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "required": ["code"],
+            },
+            "annotations": {"readOnlyHint": True},
+        },
+    ]
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_mcp",
+            runner=LocalFixtureProbeRunner(sqlite_path=db_path, mcp_tools=mcp_tools),
+        )
+    )
+
+    ws = tmp_path / "ro_ws"
+    ws.mkdir()
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    world.name = "ro_world"
+    try:
+        world.store.apply(
+            inspection.schema_sql
+            + f'\nCREATE TABLE IF NOT EXISTS "{POLICY_TABLE}" (name TEXT PRIMARY KEY, value TEXT NOT NULL);'
+        )
+        world.store.execute(
+            "INSERT INTO tickets (id, status, title) VALUES (1, 'open', 'Billing error')"
+        )
+        world.tools = [
+            t.model_dump(mode="json", exclude_none=True)
+            for t in inspection.tool_definitions
+        ]
+        # Probe A: list_tickets reads nothing and returns {}.
+        world.handlers = {
+            "list_tickets": "def handle(args, db):\n    return {}\n",
+            "get_ticket_by_code": (
+                "def handle(args, db):\n"
+                "    raise ToolError('Ticket code not found', category='not_found')\n"
+            ),
+        }
+        save_world_snapshot(
+            world, ws / "world", notes="Probe A", implementation=WORLD_IMPLEMENTATION
+        )
+    finally:
+        world.close()
+
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="tickets_returned_with_billing_error",
+                what="list_tickets returns the seeded Billing error ticket.",
+                check=(
+                    "def check(world, calls, reference=None):\n"
+                    "    ok = [c for c in calls if c.ok and c.name == 'list_tickets' and isinstance(c.result, dict)]\n"
+                    "    if not ok:\n"
+                    "        return 'not done: list_tickets not called'\n"
+                    "    items = ok[-1].result.get('items') or []\n"
+                    "    if not any(item.get('title') == 'Billing error' for item in items):\n"
+                    "        return 'done wrong: list_tickets did not return seeded Billing error ticket'\n"
+                    "    return None\n"
+                ),
+                verifier="code",
+            ),
+        ]
+    )
+    (ws / CATALOGUE).write_text(
+        json.dumps(catalogue.model_dump(mode="json"), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    write_folder(
+        Scenario(
+            name="list_all_tickets",
+            scenario_key="list-all-tickets",
+            use_case="List open tickets",
+            branch="User asks for all open tickets",
+            tests="returns seeded Billing error ticket",
+            instruction="Ask to list all tickets.",
+            solution=[Step(tool="list_tickets", arguments={})],
+            sub_goals=["tickets_returned_with_billing_error"],
+        ),
+        catalogue,
+        ws,
+    )
+
+    # Probe A fails reference_solution_passes AND fails wrong_answer_fails (no authored refusal scenario).
+    report = prove_container_world(inspection, ws)
+    assert report.all_passed is False
+    by_name = {c.name: c for c in report.checks}
+    assert by_name["reference_solution_passes"].passed is False
+    assert "Billing error" in by_name["reference_solution_passes"].detail
+    assert by_name["wrong_answer_fails"].passed is False
+    assert "no authored refusal scenario" in by_name["wrong_answer_fails"].detail
+
+    with pytest.raises(ContainerImageError) as seal_exc:
+        seal_container_world(inspection, ws, tmp_path / "ro_sealed", name="ro_world")
+    assert seal_exc.value.code == "container_world_unproved"
+
+
+# --- 7. Point #2 & Minor #1: Honest 4 checks, API fixture refusal, trust boundary ----------------
+
+
+def test_fixture_probe_fails_pinned_check_and_api_refuses_seal(tmp_path: Path) -> None:
+    db_path = _create_sample_sqlite_db(tmp_path / "fixture.sqlite")
+    fixture_inspection = inspect_container_image(
+        VALID_IMAGE_REF,
+        "sqlite_mcp",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+        ),
+    )
+    assert fixture_inspection.probe_source == "fixture"
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "authored" / "world", fixture_inspection
+    )
+    suite_src = _write_authored_orders_suite(tmp_path / "authored")
+
+    # Point #2: starts_from_pinned_image MUST fail in fixture mode.
+    proof = prove_container_world(fixture_inspection, authored_dir, suite_dir=suite_src)
+    assert proof.all_passed is False
+    by_name = {c.name: c for c in proof.checks}
+    assert by_name["starts_from_pinned_image"].passed is False
+    assert "fixture" in by_name["starts_from_pinned_image"].detail.lower()
+
+    # Point #2: seal_container_world & seal_container_suite refuse fixture probes in the Python API.
+    with pytest.raises(ContainerImageError) as seal_exc:
+        seal_container_world(
+            fixture_inspection,
+            authored_dir,
+            tmp_path / "out_env",
+            name="fixture_env",
+            suite_dir=suite_src,
+        )
+    assert seal_exc.value.code == "fixture_seal_refused"
+
+    with pytest.raises(ContainerImageError) as suite_exc:
+        seal_container_suite(
+            fixture_inspection,
+            tmp_path / "out_env",
+            suite_src,
+            tmp_path / "out_suite",
+            name="fixture_suite",
+        )
+    assert suite_exc.value.code == "fixture_seal_refused"
+
+
+def test_deserialized_inspection_cannot_spoof_docker_verification(
+    tmp_path: Path,
+) -> None:
+    """Minor #1: caller-deserialized ContainerImageInspection triggers live digest verification."""
+    db_path = _create_sample_sqlite_db(tmp_path / "spoof.sqlite")
+    base = inspect_container_image(
+        VALID_IMAGE_REF,
+        "sqlite_mcp",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+        ),
+    )
+    raw = base.model_dump(mode="json")
+    raw["probe_source"] = "docker"
+    raw["resolved_image_digest"] = VALID_IMAGE_REF
+    deserialized = ContainerImageInspection.model_validate(raw)
+    assert deserialized.is_docker_verified_in_process is False
+
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "authored" / "world", deserialized
+    )
+    suite_dir = _write_authored_orders_suite(tmp_path / "authored")
+
+    # When live digest check fails, starts_from_pinned_image fails and sealing refuses.
+    def _failing_verify(_ref: str) -> str:
+        raise ContainerImageError("image_not_found", "image not present locally")
+
+    proof_fail = prove_container_world(
+        deserialized,
+        authored_dir,
+        suite_dir=suite_dir,
+        verify_digest=_failing_verify,
+    )
+    assert proof_fail.all_passed is False
+    by_name = {c.name: c for c in proof_fail.checks}
+    assert by_name["starts_from_pinned_image"].passed is False
+
+    # When live digest check verifies the RepoDigest, proof passes.
+    proof_ok = prove_container_world(
+        deserialized,
+        authored_dir,
+        suite_dir=suite_dir,
+        verify_digest=lambda _ref: VALID_IMAGE_REF,
+    )
+    assert proof_ok.all_passed is True
+
+
+def test_reset_check_fails_without_mutating_steps_or_on_nondeterministic_handler(
+    tmp_path: Path,
+) -> None:
+    """Point #2: no _alk_policy cheat fallback; nondeterministic handlers fail double reset."""
+    db_path = _create_sample_sqlite_db(tmp_path / "reset.sqlite")
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_mcp",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "authored" / "world", inspection
+    )
+
+    # Missing authored suite fails resets_to_same_state_twice and reference_solution_passes (no policy cheat).
+    report = prove_container_world(inspection, authored_dir)
+    by_name = {c.name: c for c in report.checks}
+    assert by_name["resets_to_same_state_twice"].passed is False
+    assert by_name["reference_solution_passes"].passed is False
+
+    suite_dir = _write_authored_orders_suite(tmp_path / "authored")
+
+    # Nondeterministic mutating handler fails resets_to_same_state_twice across identical runs.
+    (authored_dir / "handlers" / "patch_orders_id.py").write_text(
+        "def handle(args, db):\n"
+        "    oid = args.get('id')\n"
+        "    status = args.get('status') or 'refunded'\n"
+        "    db.execute('UPDATE orders SET status = ?, total_cents = abs(random()) WHERE id = ?', (status, oid))\n"
+        "    return dict(db.one('SELECT * FROM orders WHERE id = ?', (oid,)))\n",
+        encoding="utf-8",
+    )
+    nondet_report = prove_container_world(inspection, authored_dir, suite_dir=suite_dir)
+    nondet_by_name = {c.name: c for c in nondet_report.checks}
+    assert nondet_by_name["resets_to_same_state_twice"].passed is False
+    assert "diverged" in nondet_by_name["resets_to_same_state_twice"].detail
+
+    # Handler with banned import is rejected by validate_authored_world_snapshot (design.handlers).
+    (authored_dir / "handlers" / "get_orders.py").write_text(
+        "import os\ndef handle(args, db):\n    return {'cwd': os.getcwd()}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ContainerImageError) as bad_handler_exc:
+        validate_authored_world_snapshot(inspection, authored_dir)
+    assert bad_handler_exc.value.code == "authored_world_invalid"
+    assert "imports os" in bad_handler_exc.value.detail
+
+
+def test_proof_report_cannot_forge_all_passed() -> None:
+    with pytest.raises(ValidationError):
+        ContainerProofReport(
+            image_ref=VALID_IMAGE_REF,
+            runtime=ContainerRuntime.SQLITE_MCP,
+            checks=[
+                ProofCheck(name=name, passed=(name != "wrong_answer_fails"))
+                for name in sorted(REQUIRED_PROOF_CHECKS)
+            ],
+            all_passed=True,
+        )
+
+
+# --- 8. Point #6: Harness-authored suite sealing (no templates) ----------------------------------
+
+
+def test_seal_container_world_and_authored_suite_end_to_end(tmp_path: Path) -> None:
+    db_path = _create_sample_sqlite_db(tmp_path / "e2e.sqlite")
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_mcp",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "authored" / "world", inspection
+    )
+    suite_src = _write_authored_orders_suite(tmp_path / "authored")
+    env_dir = tmp_path / "env_release"
+    sealed_env = seal_container_world(
+        inspection,
+        authored_dir,
+        env_dir,
+        name="support_world_v1",
+        suite_dir=suite_src,
+    )
+    assert sealed_env["proof"]["all_passed"] is True
+    assert sealed_env["source_model_fingerprint"] == inspection.source_model.fingerprint
+
+    # Verify zero sentinel PII leaked into any file in the sealed release.
+    for path in env_dir.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes().decode("utf-8", errors="ignore")
+            for sentinel in SENTINEL_PII:
+                assert sentinel not in data
+
+    suite_dir = tmp_path / "suite_release"
+    sealed_suite = seal_container_suite(
+        inspection, env_dir, suite_src, suite_dir, name="support_world_suite"
+    )
+    assert sealed_suite["scenarios_count"] == 2
+    assert set(sealed_suite["scenario_keys"]) == {
+        "refund-open-order-101",
+        "refuse-nonexistent-order-999999",
+    }
+    loaded_suite = load_suite_release(suite_dir)
+    assert loaded_suite.schema_version == SUITE_RELEASE_SCHEMA
+    assert loaded_suite.environment.digest == sealed_env["digest"]
+
+    # Empty suite directory is refused (never falls back to template generation).
+    empty_suite_src = tmp_path / "empty_suite"
+    empty_suite_src.mkdir()
+    with pytest.raises(ContainerImageError) as empty_exc:
+        seal_container_suite(
+            inspection,
+            env_dir,
+            empty_suite_src,
+            tmp_path / "bad_suite",
+            name="bad_suite",
+        )
+    assert empty_exc.value.code == "authored_suite_missing"
+
+
+def test_seal_container_suite_forwards_postgres_dsn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _create_sample_sqlite_db(tmp_path / "pg_dsn.sqlite")
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_mcp",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "authored" / "world", inspection
+    )
+    suite_src = _write_authored_orders_suite(tmp_path / "authored")
+    env_dir = tmp_path / "env_pg"
+    seal_container_world(
+        inspection, authored_dir, env_dir, name="pg_world", suite_dir=suite_src
+    )
+
+    captured: dict[str, Any] = {}
+    real_seal_suite = harness_releases.seal_suite_release
+
+    def _spy_seal_suite(*args: Any, **kwargs: Any) -> Any:
+        captured["postgres_dsn"] = kwargs.get("postgres_dsn")
+        kwargs["postgres_dsn"] = None
+        return real_seal_suite(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "fi.alk.harness.container_image.sealer.seal_suite_release", _spy_seal_suite
+    )
+    seal_container_suite(
+        inspection,
+        env_dir,
+        suite_src,
+        tmp_path / "suite_pg",
+        name="pg_suite",
+        postgres_dsn="postgresql://user:pass@localhost:5432/alk_test",
+    )
+    assert captured["postgres_dsn"] == "postgresql://user:pass@localhost:5432/alk_test"
+
+
+# --- 9. Postgres & MySQL DDL runtimes & ephemeral RegistryAuth -----------------------------------
+
+
+def test_postgres_and_mysql_ddl_inspection_produces_canonical_source_model(
+    tmp_path: Path,
+) -> None:
+    pg_ddl = """
+    CREATE TYPE order_status AS ENUM ('pending', 'paid', 'cancelled');
+    CREATE TABLE accounts (
+        id SERIAL PRIMARY KEY,
+        email VARCHAR(255) NOT NULL,
+        balance_cents BIGINT NOT NULL DEFAULT 0
+    );
+    CREATE TABLE invoices (
+        id SERIAL PRIMARY KEY,
+        account_id INTEGER NOT NULL REFERENCES accounts(id),
+        status order_status NOT NULL,
+        amount_cents INTEGER NOT NULL
+    );
+    INSERT INTO accounts (email, balance_cents) VALUES ('SECRET_PG@corp.internal', 5000);
+    """
+    pg_inspection = inspect_container_image(
+        VALID_IMAGE_REF,
+        "postgres_rest",
+        runner=LocalFixtureProbeRunner(ddl_sql=pg_ddl, openapi_spec=SAMPLE_OPENAPI),
+    )
+    assert pg_inspection.source_model.engine == "postgres"
+    assert pg_inspection.table_row_counts["accounts"] == 1
+    assert "SECRET_PG@corp.internal" not in pg_inspection.model_dump_json()
+    inv_table = next(
+        t for t in pg_inspection.source_model.tables if t.name == "invoices"
+    )
+    status_col = next(c for c in inv_table.columns if c.name == "status")
+    assert status_col.logical_type is LogicalType.ENUM
+    assert status_col.enum_values == ("pending", "paid", "cancelled")
+
+    mysql_ddl = """
+    CREATE TABLE `members` (
+        `id` INT AUTO_INCREMENT PRIMARY KEY,
+        `phone_number` VARCHAR(32),
+        `tier` ENUM('free', 'pro') NOT NULL
+    ) ENGINE=InnoDB;
+    """
+    mysql_inspection = inspect_container_image(
+        VALID_IMAGE_REF,
+        "mysql_rest",
+        runner=LocalFixtureProbeRunner(ddl_sql=mysql_ddl, openapi_spec=SAMPLE_OPENAPI),
+    )
+    assert mysql_inspection.source_model.engine == "mysql"
+    mem_table = next(
+        t for t in mysql_inspection.source_model.tables if t.name == "members"
+    )
+    tier_col = next(c for c in mem_table.columns if c.name == "tier")
+    assert tier_col.enum_values == ("free", "pro")
+
+
+def test_ephemeral_registry_auth_cleanup_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth = RegistryAuth(username="robot_user", token="ghp_SUPER_SECRET_TOKEN_987654321")
+    assert "SUPER_SECRET" not in repr(auth)
+    assert "SUPER_SECRET" not in str(auth)
+    assert auth.model_dump()["token"] == "***"
+    assert base64.b64decode(auth.docker_auth_b64()).decode() == (
+        "robot_user:ghp_SUPER_SECRET_TOKEN_987654321"
+    )
+
+    observed_cfg_dirs: list[Path] = []
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _FakePopen:
+        env = kwargs.get("env") or {}
+        if "DOCKER_CONFIG" in env:
+            cfg_dir = Path(env["DOCKER_CONFIG"])
+            observed_cfg_dirs.append(cfg_dir)
+            assert stat.S_IMODE(cfg_dir.stat().st_mode) == 0o700
+            cfg_file = cfg_dir / "config.json"
+            assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o600
+        return _FakePopen(
+            returncode=1,
+            stderr=b"Error: unauthorized: ghp_SUPER_SECRET_TOKEN_987654321 denied",
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    with pytest.raises(ContainerImageError) as exc_info:
+        DockerImageProbeRunner(registry_auth=auth).probe(
+            VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP
+        )
+    assert exc_info.value.code == "private_registry_auth_required"
+    assert "ghp_SUPER_SECRET_TOKEN_987654321" not in exc_info.value.detail
+    assert observed_cfg_dirs
+    for cfg_dir in observed_cfg_dirs:
+        assert not cfg_dir.exists()
+
+
+def test_registry_auth_allows_blank_username_and_rejects_control_chars() -> None:
+    auth = RegistryAuth(token="tok_valid")
+    assert auth.username == ""
+    with pytest.raises(ValidationError):
+        RegistryAuth(username="bad\nuser", token="tok_valid")
+    with pytest.raises(ValidationError):
+        RegistryAuth(username="user", token="tok\x00bad")
+
+
+# --- 10. CLI inspect-image & row-expectation helpers ---------------------------------------------
+
+
+def test_cli_inspect_image_prepare_workspace_and_fixture_seal_refusal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = _create_sample_sqlite_db(tmp_path / "cli.sqlite")
+    openapi_path = tmp_path / "openapi.json"
+    openapi_path.write_text(json.dumps(SAMPLE_OPENAPI), encoding="utf-8")
+
+    # 1. Inspect + prepare-workspace succeeds.
+    ws_dir = tmp_path / "prepared_ws"
+    rc = harness_cli.main(
+        [
+            "inspect-image",
+            "--image",
+            VALID_IMAGE_REF,
+            "--runtime",
+            "sqlite_mcp",
+            "--sqlite",
+            str(db_path),
+            "--openapi",
+            str(openapi_path),
+            "--prepare-workspace",
+            str(ws_dir),
+            "--name",
+            "cli_world",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["inspection"]["source_model"]["engine"] == "sqlite"
+    assert Path(out["workspace"]) == ws_dir
+    assert (ws_dir / SOURCE_MODEL_FILE).is_file()
+
+    # 2. Fixture --seal is refused cleanly.
+    rc_bad = harness_cli.main(
+        [
+            "inspect-image",
+            "--image",
+            VALID_IMAGE_REF,
+            "--runtime",
+            "sqlite_mcp",
+            "--sqlite",
+            str(db_path),
+            "--openapi",
+            str(openapi_path),
+            "--world-dir",
+            str(ws_dir),
+            "--seal",
+            str(tmp_path / "should_not_exist"),
+            "--name",
+            "cli_world",
+        ]
+    )
+    assert rc_bad == 1
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"] == "fixture_seal_refused"
+
+
+def test_author_container_image_workspace_forwards_explicit_approval_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 Point #2: authoring requires caller-supplied approve callback and starts at interview."""
+    db_path = _create_sample_sqlite_db(tmp_path / "author.sqlite")
+    inspection = inspect_container_image(
+        VALID_IMAGE_REF,
+        "sqlite_mcp",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+        ),
+    )
+
+    with pytest.raises(ContainerImageError) as bad_exc:
+        asyncio.run(
+            author_container_image_workspace(
+                inspection,
+                tmp_path / "ws_bad",
+                tmp_path / "out_bad",
+                name="bad_author",
+                approve=None,  # type: ignore[arg-type]
+                postgres_dsn=lambda: "postgresql://unused",
+            )
+        )
+    assert bad_exc.value.code == "approval_callback_required"
+
+    seen_approves: list[Any] = []
+    seen_stages: list[str] = []
+
+    async def _human_approve(question: str, options: list[dict[str, str]]) -> str:
+        seen_approves.append((question, options))
+        return "approve"
+
+    class _FakeStage:
+        def __init__(self, tools: Any, ws: Path, call_idx: int) -> None:
+            self._tools = tools
+            self._ws = ws
+            self._call_idx = call_idx
+            self._opened = False
+
+        async def __aenter__(self) -> _FakeStage:
+            self._opened = True
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            self._opened = False
+
+        async def say(self, _prompt: str, **_kwargs: Any) -> None:
+            assert self._opened, "Stage must be entered with async with"
+            design = load_design(self._ws)
+            seen_stages.append(design.stage)
+            if self._call_idx == 0:
+                await self._tools.approve("Approve this design?", [{"id": "approve"}])
+                from fi.alk.harness.design.workspace import save_design
+
+                save_design(self._ws, design.model_copy(update={"stage": "world"}))
+                self._tools.reopen = True
+            else:
+                self._tools.done = True
+
+    class _FakeTools:
+        def __init__(self, approve_cb: Any) -> None:
+            self.approve = approve_cb
+            self.done = False
+            self.reopen = False
+
+    call_count = 0
+
+    def _fake_open_for_designing(
+        ws: Path, *, approve: Any, **_kwargs: Any
+    ) -> tuple[_FakeStage, _FakeTools]:
+        nonlocal call_count
+        assert approve is _human_approve
+        tools = _FakeTools(approve)
+        stage = _FakeStage(tools, ws, call_count)
+        call_count += 1
+        return stage, tools
+
+    monkeypatch.setattr(
+        "fi.alk.harness.container_image.world_builder.open_for_designing",
+        _fake_open_for_designing,
+    )
+
+    ws = tmp_path / "author_ws"
+    result = asyncio.run(
+        author_container_image_workspace(
+            inspection,
+            ws,
+            tmp_path / "author_out",
+            name="human_approved_world",
+            approve=_human_approve,
+            postgres_dsn=lambda: "postgresql://unused",
+        )
+    )
+    assert result == ws
+    assert seen_stages == ["interview", "world"]
+    assert len(seen_approves) == 1
+
+
+def test_force_remove_container_logs_warning_on_failure_and_timeout(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Round-2 Minor #1: container cleanup failures and timeouts log the container name."""
+
+    def _fail_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["docker", "rm", "-f"],
+            returncode=1,
+            stdout="",
+            stderr="permission denied while removing container",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fail_run)
+    with caplog.at_level(logging.WARNING):
+        _force_remove_container("alk-inspect-leak001")
+    assert any("alk-inspect-leak001" in r.getMessage() for r in caplog.records)
+
+    caplog.clear()
+
+    def _timeout_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd="docker rm -f", timeout=10.0)
+
+    monkeypatch.setattr(subprocess, "run", _timeout_run)
+    with caplog.at_level(logging.WARNING):
+        _force_remove_container("alk-inspect-leak002")
+    assert any("alk-inspect-leak002" in r.getMessage() for r in caplog.records)

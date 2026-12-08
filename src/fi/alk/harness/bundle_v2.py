@@ -58,6 +58,7 @@ class BundleV2Error(RuntimeError):
 
 class RuntimeKindV2(str, Enum):
     PROCESS = "process"
+    SCENARIOS_ONLY = "scenarios_only"
     EXTERNAL = "external"
     COMPOSE = "compose"
 
@@ -111,6 +112,14 @@ class ProcessUser(str, Enum):
     SVC_AGENT = "svc-agent"
     SVC_TOOLS = "svc-tools"
     SVC_DATA = "svc-data"
+    # The world's door (its tool proxy, in-process door and MCP Toolbox): kept apart from the agent's own tool
+    # services, so they cannot read its environment or its database role.
+    SVC_DOOR = "svc-door"
+
+
+# The processes the bundle author adds as the world's door, run as `svc-door`; a bundle sealed before it ran them as
+# `svc-tools`.
+DOOR_PROCESSES = frozenset({"tool-proxy", "world-door", "mcp-toolbox"})
 
 
 class SecretPurpose(str, Enum):
@@ -118,6 +127,8 @@ class SecretPurpose(str, Enum):
     SIMULATOR_PROVIDER = "simulator_provider"
     SOURCE_CHECKOUT = "source_checkout"
     OBSERVABILITY_EXPORT = "observability_export"
+    # The outside trainer's key (RL path B): read only by the policy relay, never by a customer process.
+    POLICY_ENDPOINT = "policy_endpoint"
 
 
 # §0 (v1.8): a process `name` is path-joined into `/work/build/<name>/` and
@@ -506,6 +517,17 @@ class EnvironmentBundleV2(BaseModel):
         ):
             raise ValueError("processes_and_seed_forbidden: kind=external")
 
+        if self.runtime.kind is RuntimeKindV2.SCENARIOS_ONLY and (
+            self.runtime.control_service is not None
+            or self.runtime.evidence_seam is not None
+            or len(self.processes) != 1
+            or not isinstance(self.processes[0], ManagedProcess)
+            or self.processes[0].name != "world-db"
+            or self.processes[0].engine is not ManagedEngine.POSTGRES
+            or not self.metadata.get("reviewed_source")
+        ):
+            raise ValueError("bundle_manifest_invalid: scenarios_only requires a reviewed world store")
+
         for process in self.processes:
             if isinstance(process, SourceProcess) and process.local_auth:
                 target = self.capabilities.get("target_http")
@@ -541,7 +563,7 @@ class EnvironmentBundleV2(BaseModel):
         # `external` omits `processes` entirely (§2a) and `compose` addresses services through its
         # own `document`, not this array. Gating here, rather than by emptying `known_names`,
         # keeps the duplicate-name check above meaningful for every runtime kind.
-        if self.runtime.kind is RuntimeKindV2.PROCESS:
+        if self.runtime.kind in {RuntimeKindV2.PROCESS, RuntimeKindV2.SCENARIOS_ONLY}:
             service_unresolved = {
                 slug: capability.service
                 for slug, capability in self.capabilities.items()
@@ -580,6 +602,12 @@ class EnvironmentBundleV2(BaseModel):
                     expected_user = ProcessUser.SVC_AGENT
                 else:
                     expected_user = ProcessUser.SVC_TOOLS
+                if (
+                    process.user is ProcessUser.SVC_DOOR
+                    and getattr(process, "source_origin", None) == "bundle"
+                    and process.name in DOOR_PROCESSES
+                ):
+                    continue
                 if process.user is not expected_user:
                     raise ValueError(
                         f"user_assignment_invalid: {process.name} must be "
@@ -813,6 +841,7 @@ __all__ = [
     "ManagedEngine",
     "ManagedProcess",
     "ProcessKind",
+    "DOOR_PROCESSES",
     "ProcessUser",
     "ReadinessProbeV2",
     "RuntimeKindV2",

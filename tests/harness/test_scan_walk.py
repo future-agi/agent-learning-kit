@@ -222,6 +222,70 @@ def test_a_relative_import_joins_the_sub_agent(tmp_path: Path) -> None:
     assert sorted(_entries(result)) == ["app/main.py", "deep/a/b/main.py", "pkg/run.py"]
 
 
+LIVEKIT_ENTRY = (
+    "from livekit.agents import AgentSession, cli\n"
+    "from ride.booking import RideAgent\n"
+    "session = AgentSession()\n"
+    "cli.run_app(None)\n"
+)
+LIVEKIT_AGENT_CLASS = "from livekit.agents import Agent\nclass RideAgent(Agent):\n    pass\n"
+
+
+def test_a_pyproject_that_does_not_parse_is_not_an_unread_file(tmp_path: Path) -> None:
+    _write(tmp_path, {"pyproject.toml": "[tool.setuptools\npackage-dir = {", "bot.py": CLIENT})
+
+    result = _walk(tmp_path)
+
+    assert _entries(result) == ["bot.py"]
+    assert result.unread_files == 0
+    assert result.stopped == ""
+
+
+def test_a_package_dir_outside_its_project_is_not_followed(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "svc/pyproject.toml": '[tool.setuptools]\npackage-dir = {ride = "../shared"}\n',
+            "svc/agent.py": LIVEKIT_ENTRY,
+            "shared/booking.py": LIVEKIT_AGENT_CLASS,
+        },
+    )
+
+    assert sorted(_entries(_walk(tmp_path))) == ["shared/booking.py", "svc/agent.py"]
+
+
+def test_an_import_through_a_setuptools_package_dir_joins_its_agent(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": (
+                '[tool.setuptools]\npackages = ["ride"]\npackage-dir = {ride = "agent"}\n'
+            ),
+            "agent/__init__.py": "",
+            "agent/agent.py": LIVEKIT_ENTRY,
+            "agent/booking.py": LIVEKIT_AGENT_CLASS,
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert _entries(result) == ["agent/agent.py"]
+    assert result.unread_files == 0
+
+
+def test_a_root_package_dir_is_an_import_root(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": '[tool.setuptools.package-dir]\n"" = "lib"\n',
+            "run.py": LIVEKIT_ENTRY,
+            "lib/ride/booking.py": LIVEKIT_AGENT_CLASS,
+        },
+    )
+
+    assert _entries(_walk(tmp_path)) == ["run.py"]
+
+
 def test_settings_tools_and_clients_are_read(tmp_path: Path) -> None:
     source = tmp_path / "one"
     _write(

@@ -1,0 +1,330 @@
+"""The ORS endpoints, served from inside the sandbox.
+
+The missing transport. `ors_adapter` maps the protocol onto an episode as pure functions;
+this exposes them over HTTP so something can actually call them. It lives here rather than in
+Platform because Platform does not import `fi.alk` at all -- ALK runs behind a sandbox
+boundary -- so the environment's own process is the only place that can serve a world. Platform
+authenticates the trainer, resolves which release and split it may touch, and proxies.
+
+Mounted as a router on the existing sandbox app, with that app's own authorization dependency.
+A second FastAPI app would mean a second port to open and a second auth story.
+
+Wire shapes follow the reference implementation (`openreward` 0.1.170), read as source; see
+`ORS_CONFORMANCE.md`. `/ping` is served because the reference client pings every ten seconds for
+a session's whole life and declares the session dead after five failures. Deliberately not
+served: `/num_tasks`, `/task` and `/task_range`, read-only conveniences that the client's normal
+flow never calls (it lists tasks with `/tasks`); add them if a trainer is shown to need them.
+
+The reference redirects a bare path (`/call`, `/tools`, ...) to the default environment, and its
+client uses bare paths unless told an environment name, so those six are redirected here too.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Iterator, Protocol, Sequence
+
+from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi.responses import RedirectResponse, StreamingResponse
+from pydantic import BaseModel
+
+from . import ors_adapter
+from .episode_driver import Episode, PublicTool
+from .ors_adapter import OrsError, SessionStore, Split
+from .terminal_verdict import Decision
+
+_SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+
+class Releases(Protocol):
+    """What the sandbox knows about the environments it is holding.
+
+    Injected rather than reached for, so the routes can be tested without a world and so the
+    sandbox stays the only thing that decides what exists.
+    """
+
+    def environments(self) -> list[str]: ...
+
+    def splits(self, environment: str) -> list[Split]: ...
+
+    def tools(self, environment: str) -> Sequence[PublicTool]:
+        """The environment's published tools, for `/tools`, which needs no session."""
+        ...
+
+    def task_handles(self, environment: str, split: str) -> list[str]: ...
+
+    def open_episode(
+        self, environment: str, *, split: str | None, index: int | None, task: str | None
+    ) -> Episode:
+        """Resolve the task server-side and build its episode.
+
+        Resolution happens here so a caller cannot substitute a task, a grader or a seed: it
+        passes a split and index, or an opaque handle, and nothing else.
+        """
+        ...
+
+    def grade(self, episode: Episode) -> Decision | None:
+        """The terminal decision for a finished episode, or None if it cannot be graded yet.
+
+        Must decide through `terminal_verdict.decide`, and must pass it `world_failures` read
+        from the episode's action log (`call_runner.world_failure_notices` ->
+        `world_failure_reasons`). The hosted driver refuses to grade a trial whose calls our
+        own door failed on; a grader that leaves `world_failures` out would hand a trainer a
+        reward for exactly those trials.
+        """
+        ...
+
+
+def _refuse(exc: OrsError) -> HTTPException:
+    detail = f"{exc.code}: {exc.detail}" if exc.code else exc.detail
+    return HTTPException(status_code=exc.status, detail=detail, headers=exc.headers or None)
+
+
+def _shaped(
+    tools: Sequence[PublicTool],
+    fmt: str | None,
+    *,
+    speech_tool: str | None = ors_adapter._UNSET,
+) -> dict[str, Any]:
+    """The tools in the asked format; an unknown format is a 400 that lists the supported ones.
+
+    ``speech_tool=`` (a name, or None for no conversation) is passed only where an episode is known.
+    """
+    try:
+        return ors_adapter.tools_response(tools, fmt, speech_tool=speech_tool)
+    except ors_adapter.UnknownToolFormat as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "unknown_tool_format",
+                "message": str(exc),
+                "supported": list(ors_adapter.TOOL_FORMATS),
+            },
+        ) from exc
+
+
+class _ListTasks(BaseModel):
+    split: str
+
+
+class _CreateBody(BaseModel):
+    env_name: str | None = None
+    task_spec: Any = None
+    split: str | None = None
+    index: int | None = None
+
+
+class _ToolCall(BaseModel):
+    # `name` is optional only so a bare `{"task_id"}` reconnect parses; see `call_events`.
+    name: str = ""
+    input: dict[str, Any] = {}
+    task_id: str | None = None
+
+
+def ors_router(
+    releases: Releases,
+    *,
+    store: SessionStore | None = None,
+    authorize: Callable[..., Any] | None = None,
+) -> APIRouter:
+    """The ORS routes for one sandbox.
+
+    `authorize` is the host app's dependency; passing None leaves the routes open, which is
+    only right when something in front of them has already authenticated the caller.
+    """
+    sessions = store or SessionStore()
+    router = APIRouter(dependencies=[authorize] if authorize is not None else [])
+
+    def _session(sid: str | None):
+        try:
+            return sessions.require(sid)
+        except OrsError as exc:
+            raise _refuse(exc) from exc
+
+    def _episode(sid: str | None) -> Episode:
+        session = _session(sid)
+        try:
+            return ors_adapter.require_episode(session)
+        except OrsError as exc:
+            raise _refuse(exc) from exc
+
+    def _environment(name: str | None) -> str:
+        """A known environment name; the first one when none is given, as the reference does."""
+        known = releases.environments()
+        name = name or (known[0] if known else "")
+        if name not in known:
+            raise HTTPException(status_code=404, detail=f"unknown environment {name!r}")
+        return name
+
+    # --- discovery ---------------------------------------------------------------------
+
+    @router.get("/list_environments")
+    async def list_environments() -> list[str]:
+        return releases.environments()
+
+    @router.get("/{environment}/splits")
+    async def splits(environment: str) -> list[dict[str, Any]]:
+        return ors_adapter.splits_response(releases.splits(_environment(environment)))
+
+    @router.post("/{environment}/tasks")
+    async def tasks(environment: str, body: _ListTasks) -> dict[str, Any]:
+        environment = _environment(environment)
+        if body.split not in [one.name for one in releases.splits(environment)]:
+            raise HTTPException(status_code=400, detail="Invalid split")
+        return ors_adapter.tasks_response(
+            environment, releases.task_handles(environment, body.split)
+        )
+
+    @router.get("/{environment}/tools")
+    async def tools(
+        environment: str, format: str | None = Query(default=None)
+    ) -> dict[str, Any]:  # noqa: A002
+        """Needs no session: the reference client asks before it has one. `format` picks the
+        shape (ors, openai, anthropic, mcp); an unknown one is a 400 naming the supported ones."""
+        return _shaped(releases.tools(_environment(environment)), format)
+
+    # --- lifecycle ---------------------------------------------------------------------
+
+    @router.post("/create_session")
+    async def create_session() -> StreamingResponse:
+        return StreamingResponse(
+            ors_adapter.create_session(sessions),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
+
+    @router.post("/ping")
+    async def ping(
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+    ) -> dict[str, Any]:
+        try:
+            return ors_adapter.ping(sessions, x_session_id)
+        except OrsError as exc:
+            raise _refuse(exc) from exc
+
+    @router.post("/create")
+    def create(  # sync: opening restores a world and waits on the customer, so it runs off the event loop
+        body: _CreateBody,
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+    ) -> dict[str, Any]:
+        # A plain def, so it runs off the loop: opening an episode resets a runtime lane.
+        sessions.reap()  # an abandoned session's lane goes back before this create asks for one
+        session = _session(x_session_id)
+        try:
+            ors_adapter.check_unopened(session)
+        except OrsError as exc:
+            raise _refuse(exc) from exc
+        environment = _environment(body.env_name)
+        # The reference's rule: a task handle, or a split together with an index; never both,
+        # never neither, never half of the second form.
+        has_task = body.task_spec is not None
+        has_index = body.split is not None and body.index is not None
+        if has_task == has_index or (body.split is None) != (body.index is None):
+            raise HTTPException(
+                status_code=400, detail="give exactly one of task_spec, or split with index"
+            )
+        if not has_task and body.split not in [one.name for one in releases.splits(environment)]:
+            raise HTTPException(status_code=400, detail="Invalid split")
+        # One create or teardown at a time per session: two creates would each lease a lane for a session that can
+        # hold one, and a delete beside a create would forget a lane the create is still taking.
+        with session.lock:
+            try:
+                ors_adapter.check_unopened(session)
+            except OrsError as exc:
+                raise _refuse(exc) from exc
+            try:
+                episode = releases.open_episode(
+                    environment,
+                    split=body.split,
+                    index=body.index,
+                    task=str(body.task_spec) if has_task else None,
+                )
+            except OrsError as exc:
+                # E.g. every runtime lane is busy: the caller may try again.
+                raise _refuse(exc) from exc
+            except (KeyError, ValueError, IndexError) as exc:
+                # A handle or index that resolves to nothing is the caller's error, not a fault.
+                detail = f"unknown task: {exc}" if has_task else "Invalid index"
+                raise HTTPException(status_code=400, detail=detail) from exc
+            try:
+                return ors_adapter.create_episode(session, episode)  # closes the episode if it refuses
+            except OrsError as exc:
+                raise _refuse(exc) from exc
+
+    @router.get("/{environment}/prompt")
+    async def prompt(
+        environment: str,
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+    ) -> list[dict[str, Any]]:
+        return ors_adapter.prompt_blocks(_episode(x_session_id).observe())
+
+    @router.get("/{environment}/task_tools")
+    async def task_tools(
+        environment: str,
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+        format: str | None = Query(default=None),  # noqa: A002
+    ) -> dict[str, Any]:
+        """This environment has one set of tools, so these are the same as `/tools`, plus `speech_tool`: the tool this
+        episode speaks to its person through, or null when it has no conversation."""
+        seen = _episode(x_session_id).observe()
+        return _shaped(seen.tools, format, speech_tool=seen.speech_tool)
+
+    # --- acting ------------------------------------------------------------------------
+
+    @router.post("/{environment}/call")
+    async def call(
+        environment: str,
+        body: _ToolCall,
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+    ) -> StreamingResponse:
+        _episode(x_session_id)  # refuse before streaming: a status code can't follow a 200
+        session = _session(x_session_id)
+
+        def stream() -> Iterator[str]:
+            yield from ors_adapter.call_events(
+                session,
+                name=body.name,
+                arguments=body.input,
+                task_id=body.task_id,
+                grade=releases.grade,
+            )
+
+        # The spec says a server returns SSE regardless of the Accept header.
+        return StreamingResponse(stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+    # --- finishing ---------------------------------------------------------------------
+
+    # Plain defs: each waits for a create or a grade in flight on its session, which must not hold up the loop.
+    @router.post("/delete")
+    def delete(  # sync: closing joins the customer's thread
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+    ) -> dict[str, Any]:
+        try:
+            return ors_adapter.delete_episode(sessions, x_session_id)
+        except OrsError as exc:
+            raise _refuse(exc) from exc
+
+    @router.post("/delete_session")
+    def delete_session(
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+    ) -> dict[str, Any]:
+        """Optional in the spec. Ends the session as `/delete` does, then forgets the id."""
+        try:
+            return ors_adapter.delete_session(sessions, x_session_id)
+        except OrsError as exc:
+            raise _refuse(exc) from exc
+
+    # --- bare paths --------------------------------------------------------------------
+
+    async def _to_default_environment(request: Request) -> RedirectResponse:
+        # 308 keeps the method and body, which a POST to /call needs.
+        target = f"/{_environment(None)}{request.url.path}"
+        return RedirectResponse(
+            f"{target}?{request.url.query}" if request.url.query else target, status_code=308
+        )
+
+    for path in ("/splits", "/tasks", "/tools", "/task_tools", "/prompt", "/call"):
+        router.add_api_route(
+            path, _to_default_environment, methods=["GET", "POST"], include_in_schema=False
+        )
+
+    return router

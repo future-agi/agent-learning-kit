@@ -1,0 +1,90 @@
+{
+  "name": "explain_bill_paid_already",
+  "scenario_key": "explain-bill-paid-already",
+  "scenario_id": "",
+  "use_case": "Bill explanation and reconciliation",
+  "branch": "B-50011-P3 paid on 10 November",
+  "tests": "confirms the payment from the records and explains the bill",
+  "instruction": "You paid your October bill by card on 10 November. You want to confirm it went through and what it covered.\n\nYour details:\n- Name: Mei Wong\n- Account number: UA-50011\n- Postcode: NV2 4WX\n- Email: mei.wong@example.com",
+  "keywords": [
+    "bills"
+  ],
+  "persona": {
+    "name": "Mei Wong",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Software tester",
+    "location": "United Kingdom",
+    "personality": "Professional and formal",
+    "communication_style": "Simple and clear",
+    "initial_message": "Did my October payment go through, and what was it for?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50011",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50011",
+        "postcode": "NV2 4WX"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "list_payments",
+      "arguments": {
+        "account_number": "UA-50011"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number"
+      }
+    },
+    {
+      "tool": "get_bill_lines",
+      "arguments": {
+        "bill_id": "B-50011-P3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "bills",
+    "disposition": "explain_and_confirm_paid",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "bill_question_handled",
+    "status_reported_from_records",
+    "bill_records_read"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

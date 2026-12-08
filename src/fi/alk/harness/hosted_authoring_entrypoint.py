@@ -16,7 +16,6 @@ from pathlib import Path
 from . import observability
 from .authoring_entrypoint import main as authoring_main
 from .backends import GOOGLE_ADK_APPROVAL_ENV
-from .poc_guest_booking import PIN_ENV, TARGET_PHONE_ENV
 from .privilege import IsolationUnavailable, establish_isolation
 from .secrets import mark_controller_process
 
@@ -35,10 +34,6 @@ _PASSTHROUGH = {
     "ALK_VOICEMAIL_SCENARIOS",
     "ALK_BACKGROUND_NOISE",
     "ALK_BACKGROUND_NOISE_CATALOG",
-    # Temporary, private guest-booking scenario policy. The exact
-    # target comes from platform deployment configuration, never from customer environment input.
-    TARGET_PHONE_ENV,
-    PIN_ENV,
     "ALK_CLAUDE_GATEWAY_URL",
     "ALK_CLAUDE_GATEWAY_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -186,13 +181,9 @@ def _write_failure_cause(cause: str | None) -> None:
         print(f"could not record the failure cause: {exc}", file=sys.stderr)
 
 
-def main(argv: list[str] | None = None) -> int:
-    try:
-        establish_isolation()
-    except IsolationUnavailable as exc:
-        # Infrastructure, not the environment (not 78): the platform retries within its budget.
-        print(f"IsolationUnavailable: {exc}", file=sys.stderr, flush=True)
-        return 2
+def configure_authoring_credentials() -> tuple[dict[str, str], dict[str, str]]:
+    """Put the platform's generation credentials in this process's environment; return every
+    value the secrets channel holds, and the gateway's values."""
     # This process authors the environment but never runs the submitted target. Do not let a
     # launcher-provided parent environment accidentally bypass the target-secrets file boundary.
     for name in _TARGET_CREDENTIAL_NAMES:
@@ -216,14 +207,23 @@ def main(argv: list[str] | None = None) -> int:
                 GOOGLE_ADK_APPROVAL_ENV,
                 "ALK_BACKGROUND_NOISE",
                 "ALK_BACKGROUND_NOISE_CATALOG",
-                TARGET_PHONE_ENV,
-                PIN_ENV,
             )
             if gateway_values.get(name)
         }
     )
     _configure_generation_environment(values)
     _configure_observability_environment(all_values)
+    return all_values, gateway_values
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        establish_isolation()
+    except IsolationUnavailable as exc:
+        # Infrastructure, not the environment (not 78): the platform retries within its budget.
+        print(f"IsolationUnavailable: {exc}", file=sys.stderr, flush=True)
+        return 2
+    all_values, gateway_values = configure_authoring_credentials()
     # This process holds the platform's generation credentials, and authoring loads the customer's
     # .env into it: only through the same allowlist as the sandbox controller.
     mark_controller_process()

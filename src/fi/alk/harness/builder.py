@@ -9,10 +9,12 @@ changes the environment only through the tools that prove each change.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .backends import (
     ASK_TOOL,
@@ -23,21 +25,36 @@ from .backends import (
     tool,
     tool_server,
 )
+from .actors import SEED_RECORDS_CONTEXT_ONLY, knowledge_roles, seed_records_loaded
 from .catalogue import Catalogue
 from .config import SKILLS_ROOT, chosen_model, discovered_skills, load_skill
 from .contract import AgentContract
 from .scenario import Scenario, voicemail_enabled
+from .scenario_tools import (
+    SCENARIO_SERVER,
+    attached_tools,
+    load_scenarios,
+    scenario_tools,
+    world_summary,
+)
 from .source_folder import contract_folder
-from .scenario_tools import SCENARIO_SERVER, load_scenarios, scenario_tools, world_summary
 from .scenarios import writer_worker
 from .session import Stage
 from .tools import schema
+from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
+
+if TYPE_CHECKING:
+    from .reviewed_build import ReviewedBuild
 
 BUILDER = "builder"
+BIND_AGENT = "bind-agent"
+# A design session's own skill: its system prompt in place of the builder's (`fi.alk.harness.design`).
+DESIGNER = "design-environment"
 KNOWLEDGE_SERVER = "knowledge"
 BUILDER_TURNS = 200
-# The builder's own skill is its system prompt; every other skill is loaded when needed.
-_NOT_LOADABLE = {BUILDER}
+
+# A session's own skill is its system prompt; every other skill is loaded when needed.
+_NOT_LOADABLE = {BUILDER, DESIGNER}
 
 
 def _description(path: Path) -> str:
@@ -154,18 +171,48 @@ def knowledge_server(contract: AgentContract | None, destination: Path) -> ToolS
     )
 
 
+def tab_lines(tab: dict[str, Any]) -> list[str]:
+    """The Scenarios tab's counts and each row's state with its reason, as the platform sent them; nothing when it
+    sent none."""
+    lines = []
+    counts = tab.get("counts")
+    if isinstance(counts, dict):
+        lines.append(
+            "On the Scenarios tab: "
+            + ", ".join(
+                f"{int(counts.get(key) or 0)} {label}"
+                for key, label in (("proved", "proved"), ("kept_as_written", "kept as written"), ("not_proved", "not proved"))
+            )
+            + "."
+        )
+    for row in tab.get("rows") or []:
+        life = row.get("lifecycle") if isinstance(row, dict) else None
+        if not isinstance(life, dict):
+            continue
+        reason = str(life.get("reason_text") or "").strip()
+        lines.append(f"#{row.get('number')} {row.get('name')}: {life.get('state')}" + (f" ({reason})" if reason else ""))
+    return lines
+
+
 def suite_server(
     out: Path,
     kept: list,
     contract: AgentContract | None = None,
     source_root: Path | None = None,
     sealed: bool = True,
+    postgres_proof: Callable[[Any, Any], str] | None = None,
+    tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
 ) -> ToolServer:
-    """Whole-suite operations the single-scenario tools would take one call per scenario to do."""
+    """Whole-suite operations the single-scenario tools would take one call per scenario to do. ``tab_status`` reads
+    the Scenarios tab's own states where the platform can be asked: its counts, and the rows of the scenarios
+    named (all of the first page when none are), each with its `lifecycle`. ``postgres_proof`` proves the scenarios
+    that call attached servers' tools, as submitting does."""
+    # Proofs made from here on are this chat's own; older ones may not be what the Scenarios tab shows.
+    opened_at = utc_stamp()
     from .catalogue import load_catalogue
-    from .proofs import record_proof
     from .prove import prove
     from .scenario_tools import write_scenarios
+
 
     @tool(
         "drop_scenarios",
@@ -182,11 +229,15 @@ def suite_server(
             return _err(f"none of these is in the suite: {', '.join(missing)}")
         if len(gone) == len(kept):
             return _err("that would remove every scenario; an environment keeps at least one")
+        keys = {one.name: one.scenario_key for one in kept if one.name in wanted}
         kept[:] = [one for one in kept if one.name not in wanted]
         write_scenarios(kept, out, load_catalogue(out))
         return _ok(
-            f"dropped {len(gone)}: {', '.join(gone)}. {len(kept)} left"
+            f"dropped {len(gone)}: {', '.join(f'{name} (scenario_key {keys[name]})' for name in gone)}. "
+            f"{len(kept)} left"
             + (f". Not found: {', '.join(missing)}" if missing else "")
+            + '. To restore one as it was, submit it with its scenario_key and restored_from {"key": its scenario_key}:'
+            " it takes that key back, and its history with it"
         )
 
     @tool(
@@ -205,15 +256,58 @@ def suite_server(
             if scenario is None:
                 lines.append(f"{name}: not in the suite")
                 continue
-            proof = prove(scenario, catalogue, out)
-            record_proof(out, scenario.scenario_key, proof)
+            proof = prove(scenario, catalogue, out, postgres_only=attached_tools(out), as_written=True)
+            record_proof(out, proof_key(scenario), proof, solution_steps=len(scenario.solution))
+            if proof.postgres_only and proof.holds:
+                said = (
+                    await asyncio.to_thread(postgres_proof, scenario, catalogue)
+                    if postgres_proof is not None
+                    else "no PostgreSQL proof in this session"
+                )
+                lines.append(
+                    f"{name}: {'holds on PostgreSQL' if not said else 'does not hold on PostgreSQL. ' + said}"
+                )
+                continue
             gates = ", ".join(f"{gate} {'yes' if held else 'no'}" for gate, held in proof.gates().items())
             lines.append(
                 f"{name}: {'holds' if proof.holds else 'does not hold'} ({gates})"
                 + ("" if proof.holds else f". {proof.why()}")
-                + (" Judged-only: nothing observable to check." if proof.judged_only else "")
+                + (
+                    " Judged-only: nothing observable to check."
+                    + ("" if proof.controls_failed else f" {proof.why()}")
+                    if proof.judged_only
+                    else ""
+                )
             )
         return _ok("\n".join(lines) or "name at least one scenario")
+
+    @tool(
+        "scenario_status",
+        "Each scenario's state and its reason as the Scenarios tab shows them, with the tab's counts, and each proof "
+        "made in this chat with its reason. Call it before you say how many scenarios are proved or held, or why one "
+        "is in its state, and quote it: the tab's state and reason are what the person sees. Passing is "
+        "a run's result, never a proof's: read it with read_runs. `names` narrows to some scenarios, `state` to one "
+        "of proved, kept as written, not proved.",
+        schema(
+            {
+                "names": {"type": "array", "items": {"type": "string"}},
+                "state": {"type": "string", "enum": ["proved", "kept as written", "not proved"]},
+            },
+            [],
+        ),
+    )
+    async def scenario_status(args: dict[str, Any]) -> dict[str, Any]:
+        names = [str(one) for one in args.get("names") or []]
+        tab = await tab_status(names) if tab_status is not None else {}
+        lines = tab_lines(tab)
+        lines += status_lines(
+            load_shown_proofs(out),
+            kept,
+            names=[str(one) for one in args.get("names") or []],
+            state=str(args.get("state") or ""),
+            since=opened_at,
+        )
+        return _ok("\n".join(lines))
 
     @tool(
         "check_health",
@@ -225,7 +319,8 @@ def suite_server(
         schema({"prove": bool}, []),
     )
     async def check_health(args: dict[str, Any]) -> dict[str, Any]:
-        problems = suite_health(contract_of(out), out, kept, prove_all=bool(args.get("prove")), sealed=sealed)
+        current = contract_of(out)
+        problems = suite_health(current, out, kept, prove_all=bool(args.get("prove")), sealed=sealed)
         return _ok("Healthy: nothing broken found." if not problems else "\n".join(problems))
 
     @tool(
@@ -283,6 +378,12 @@ def suite_server(
                     "<an amount field> -> <its minor unit and currency>; timeout -> milliseconds; "
                     "due -> ISO 8601 date.",
                 },
+                "arg_required": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": 'Arguments the tool cannot be called without, from the code (a parameter with no default) or the provider\'s schema (its `required` list): ["order_id"]. Leave out an argument that has a default.',
+                },
+                "arg_bounds": {"type": "object", "description": 'The lowest and highest value a number argument accepts, where the code or the provider\'s schema states one (a check, `ge`/`le`, `minimum`/`maximum`): {"quantity": {"min": 1, "max": 10}}. Only the sides that are stated.'},
                 "returns": {
                     "type": "object",
                     "description": "Each field the tool hands back, with its type and unit: "
@@ -298,7 +399,7 @@ def suite_server(
     async def declare_tool(args: dict[str, Any]) -> dict[str, Any]:
         from .amend import _persist
         from .backends.files import secret_text
-        from .contract import ToolSpec, validate_contract
+        from .contract import AmendmentRecord, ToolSpec, validate_contract
         from .source_folder import agent_scope, in_agent_scope
 
         if contract is None:
@@ -341,6 +442,8 @@ def suite_server(
                 "arg_types": dict(args.get("arg_types") or {}),
                 "arg_values": dict(args.get("arg_values") or {}),
                 "arg_units": {str(k): str(v) for k, v in dict(args.get("arg_units") or {}).items()},
+                "arg_required": [str(one) for one in args.get("arg_required") or []],
+                "arg_bounds": dict(args.get("arg_bounds") or {}),
                 "returns": {str(k): str(v) for k, v in dict(args.get("returns") or {}).items()},
             }
         )
@@ -351,12 +454,13 @@ def suite_server(
             contract.tools.pop()
             contract.amendments.pop()
             return _err("the contract would not be valid: " + "; ".join(problems))
+        contract.amendment_records.append(AmendmentRecord(kind="tool", key=name, action="added"))
         _persist(contract, out)
         return _ok(f"{name} added to the contract. Re-prove the scenarios that use it, then save_changes.")
 
     return tool_server(
         name="suite",
-        tools=[drop_scenarios, prove_scenarios, check_health, impact_of, change_world, declare_tool],
+        tools=[drop_scenarios, prove_scenarios, scenario_status, check_health, impact_of, change_world, declare_tool],
     )
 
 
@@ -504,7 +608,8 @@ def suite_health(
     problems: list[str] = []
     catalogue = load_catalogue(out)
     defined = {one.name for one in catalogue.sub_goals}
-    tools = contract.tool_names() if contract is not None else set()
+    attached = attached_tools(out)
+    tools = (contract.tool_names() | attached) if contract is not None else set()
     for scenario in kept:
         problems.extend(
             f"{scenario.name}: {one}"
@@ -548,11 +653,30 @@ def suite_health(
         from .prove import prove
 
         for scenario in kept:
-            proof = prove(scenario, catalogue, out)
+            proof = prove(scenario, catalogue, out, postgres_only=attached)
             if not proof.holds:
                 problems.append(f"{scenario.name}: proof no longer holds. {proof.why()}"[:600])
     return problems
 
+
+
+def attached_files_brief(contract: AgentContract, out: Path) -> list[str]:
+    """The attached files and their roles, each seed_records file marked context only where the agent's tools serve
+    their own data (`actors.seed_records_loaded`)."""
+    roles = knowledge_roles(out)
+    if not roles:
+        return []
+    loaded = seed_records_loaded(contract.model_dump(mode="json"))
+    lines = ["- Attached files:"]
+    for path, role in sorted(roles.items()):
+        note = f"; {SEED_RECORDS_CONTEXT_ONLY}" if role == "seed_records" and not loaded else ""
+        lines.append(f"  - {path} ({role}{note})")
+    if not loaded:
+        lines.append(
+            "  Ground each scenario only on records the agent's tools serve; read them through the tools, never from "
+            "an attached seed file."
+        )
+    return lines
 
 
 def environment_brief(contract: AgentContract, out: Path, overview: dict[str, Any] | None) -> str:
@@ -572,6 +696,7 @@ def environment_brief(contract: AgentContract, out: Path, overview: dict[str, An
         f"- Modality {contract.modality}; {len(contract.tools)} tools: "
         + (", ".join(tool.name for tool in contract.tools) or "none (judged from the conversation)")
     )
+    lines.extend(attached_files_brief(contract, out))
     if contract.amendments:
         lines.append("- Contract amendments made after the agent was read:")
         lines.extend(f"  - {one}" for one in contract.amendments[-10:])
@@ -650,6 +775,7 @@ def open_for_building(
     platform: ToolServer | None = None,
     ask: Callable[..., Any] | None = None,
     hosted_prompt: str = "",
+    reviewed: ReviewedBuild | None = None,
 ) -> Stage:
     """The same harness before its environment has a contract or a world: it has the tools for
     what can be done next, and gains the rest when it is opened again after saving."""
@@ -674,6 +800,8 @@ def open_for_building(
     }
     if platform is not None:
         servers[platform.name] = platform
+    if reviewed is not None:
+        servers.update(reviewed.tool_servers())
     spec = SessionSpec(
         system_prompt=(
             load_skill(BUILDER)
@@ -684,6 +812,7 @@ def open_for_building(
             + work.spec.system_prompt
             + f"\n\nThe environment is being built in {out}."
             + hosted_prompt
+            + (reviewed.brief() if reviewed is not None else "")
         ),
         servers=servers,
         builtins=tuple(dict.fromkeys((*work.spec.builtins, *FILE_TOOLS, ASK_TOOL))),
@@ -696,6 +825,75 @@ def open_for_building(
     return Stage(spec, name=BUILDER)
 
 
+def open_for_adapting(
+    workbench: Any,
+    *,
+    approve: Callable[[str, list[str]], Awaitable[str]],
+    ask: Callable[..., Any] | None = None,
+    hosted_prompt: str = "",
+) -> Stage:
+    """The same harness on a prebuilt environment it does not own, binding the person's agent to
+    it. The environment and its suite are sealed: the binding tools are the only way to change
+    anything, and they, not the session, decide whether the binding is proved and sealed."""
+    from .adaptation.workbench import binding_server
+
+    adaptation = binding_server(workbench, approve)
+    spec = SessionSpec(
+        system_prompt=(
+            load_skill(BUILDER)
+            + "\n\n## What you know\n\nLoad any of these with `read_skill` before you answer a "
+            "question it covers or do work it governs.\n\n"
+            + "\n".join(f"- `{name}`: {about}" for name, about in skill_index().items())
+            + "\n\n## The work in front of you now\n\n"
+            + load_skill(BIND_AGENT, preamble=False)
+            + "\n\n## This adaptation\n\n"
+            + workbench.brief()
+            + hosted_prompt
+        ),
+        servers={
+            adaptation.name: adaptation,
+            KNOWLEDGE_SERVER: knowledge_server(None, workbench.output),
+        },
+        builtins=(ASK_TOOL,) if ask is not None else (),
+        cwd=str(workbench.output),
+        max_turns=BUILDER_TURNS,
+        model=chosen_model(),
+        ask=ask,
+    )
+    return Stage(spec, name=BUILDER)
+
+
+def open_for_composition(
+    composition: Any,
+    *,
+    platform: ToolServer | None = None,
+    ask: Callable[..., Any] | None = None,
+    hosted_prompt: str = "",
+    postgres_proof: Callable[[Any, Any], str] | None = None,
+) -> Stage:
+    """The same harness on a composition: a prebuilt environment it does not own, bound to the
+    person's agent. Only the suite changes, so the tools that change the world or the contract
+    are left out; saving seals a child suite and re-proves the binding (`composition_edit`)."""
+    from .composition_edit import FIXED_ENVIRONMENT_TOOLS, trajectory_server
+
+    return open_builder(
+        composition.contract,
+        out=composition.workspace,
+        source_root=None,
+        platform=platform,
+        ask=ask,
+        hosted_prompt=hosted_prompt,
+        brief=composition.brief(),
+        sealed=False,
+        more_servers=(
+            {"composition": trajectory_server(composition)} if composition.routed else None
+        ),
+        files_note=composition.files_note(),
+        without=FIXED_ENVIRONMENT_TOOLS,
+        postgres_proof=postgres_proof,
+    )
+
+
 def open_builder(
     contract: AgentContract,
     *,
@@ -703,35 +901,62 @@ def open_builder(
     source_root: Path | None,
     platform: ToolServer | None = None,
     ask: Callable[..., Any] | None = None,
-    scenario_problem: Callable[[dict[str, Any]], str] | None = None,
     hosted_prompt: str = "",
     brief: str = "",
     sealed: bool = True,
     more_servers: dict[str, ToolServer] | None = None,
+    files_note: str = "",
+    without: frozenset[str] = frozenset(),
+    skill: str = BUILDER,
+    postgres_proof: Callable[[Any, Any], str] | None = None,
+    scenario_problem: Callable[[dict[str, Any]], str] | None = None,
     catalogue: Catalogue | None = None,
+    reviewed: ReviewedBuild | None = None,
+    removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
+    tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
 ) -> Stage:
     """The one session that owns an environment once it has a world: every tool, every skill.
     ``sealed`` is False while the environment is still being built and has no sealed bundle yet.
-    ``catalogue`` is shared with the caller's servers; the stage's ``kept`` is the suite list.
-    """
+    ``without`` names tools this session must not have; ``files_note`` replaces the file listing;
+    ``skill`` is the session's own method (a design's, in place of the builder's);
+    ``postgres_proof`` proves scenarios that call attached servers' tools; ``catalogue`` is shared
+    with the caller's servers; the stage's ``kept`` is the suite list."""
     existing = load_scenarios(out)
     server, kept = scenario_tools(
         contract,
         out,
         out,
-        wanted=max(len(existing), 1),
-        can_grow=True,
+        wanted=reviewed.evidence.get("scenario_count", len(reviewed.cases)) if reviewed is not None else max(len(existing), 1),
+        can_grow=reviewed is None,
         scenario_problem=scenario_problem,
         catalogue=catalogue,
+        postgres_proof=postgres_proof,
+        reviewed=reviewed,
+        removed_lookup=removed_lookup,
     )
     servers: dict[str, ToolServer] = {
         SCENARIO_SERVER: server,
         KNOWLEDGE_SERVER: knowledge_server(contract, out),
-        "suite": suite_server(out, kept, contract, source_root, sealed=sealed),
+        "suite": suite_server(
+            out,
+            kept,
+            contract,
+            source_root,
+            sealed=sealed,
+            postgres_proof=postgres_proof,
+            tab_status=tab_status,
+        ),
     }
     if platform is not None:
         servers[platform.name] = platform
+    if reviewed is not None:
+        servers.update(reviewed.tool_servers())
     servers.update(more_servers or {})
+    if without:
+        servers = {
+            name: replace(one, tools=[spec for spec in one.tools if spec.name not in without])
+            for name, one in servers.items()
+        }
     health = suite_health(contract, out, kept, sealed=sealed) if kept else []
     health_note = (
         "\n\n## Health when this conversation opened\n\n"
@@ -743,7 +968,7 @@ def open_builder(
         )
     )
     folder = contract_folder(contract)
-    where = (
+    where = files_note or (
         f"\n\nThe environment's files are in {out}: contract.json, sub_goals.json, coverage.json, "
         "simulator_prompt.md, scenarios/ and the sealed environment-bundle/."
         + (f" The agent's own source is in {source_root}." if source_root else "")
@@ -756,7 +981,7 @@ def open_builder(
     )
     spec = SessionSpec(
         system_prompt=(
-            load_skill(BUILDER)
+            load_skill(skill)
             + "\n\n## What you know\n\nLoad any of these with `read_skill` before you answer a "
             "question it covers or do work it governs. Answer internals from them, never from "
             "general knowledge.\n\n"
@@ -767,10 +992,11 @@ def open_builder(
             + (f"\n\n{brief}" if brief else "")
             + health_note
             + hosted_prompt
+            + (reviewed.brief() if reviewed is not None else "")
         ),
         servers=servers,
         builtins=(*FILE_TOOLS, ASK_TOOL, DELEGATE_TOOL),
-        workers=writer_worker(contract, out, server, BUILDER_TURNS),
+        workers=writer_worker(contract, out, server, BUILDER_TURNS, reviewed=reviewed),
         cwd=str(out),
         max_turns=BUILDER_TURNS,
         model=chosen_model(),

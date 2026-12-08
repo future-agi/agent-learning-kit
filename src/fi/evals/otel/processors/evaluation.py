@@ -336,12 +336,11 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
         results: List[EvaluationResult],
     ) -> None:
         """Handle evaluation results."""
-        # Log results
+        # Log results; the reason can quote the prompt or completion, so it is not logged.
         for result in results:
             logger.info(
                 f"Evaluation [{span_id}] {result.metric}: "
                 f"score={result.score:.3f}"
-                + (f" reason={result.reason[:50]}..." if result.reason else "")
             )
 
         # Call callback if configured

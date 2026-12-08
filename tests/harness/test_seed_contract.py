@@ -38,8 +38,8 @@ from fi.alk.harness.contract import (
 )
 from fi.alk.harness.framework_detection import detect_framework
 from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
+from fi.alk.harness.agent_type_check import EXIT_REFUSED
 from fi.alk.harness.job import HarnessJob
-from fi.alk.harness.poc_guest_booking import PIN_ENV, TARGET_PHONE_ENV
 from fi.alk.harness.reading_result import document
 from fi.alk.harness.seed_contract import (
     RECORD_KEY,
@@ -144,7 +144,9 @@ def _reading(tmp_path: Path, data: bytes) -> Path:
 # -- the record a reading leaves ---------------------------------------------------------------
 
 
-def test_a_reading_records_what_it_was_made_from(tmp_path):
+def test_a_reading_records_what_it_was_made_from(tmp_path, monkeypatch):
+    # The shell's own ALK_BUILD_ID must not decide what this test expects.
+    monkeypatch.delenv("ALK_BUILD_ID", raising=False)
     job = _job()
     original = json.dumps(CONTRACT, indent=1).encode()
 
@@ -158,11 +160,140 @@ def test_a_reading_records_what_it_was_made_from(tmp_path):
         "evals_sha256": hashlib.sha256(b'[{"name":"a"}]').hexdigest(),
         "generic_harness_v1": True,
     }
-    assert json.loads(saved)[RECORD_KEY] == record_for(job)
-    compact = json.dumps(record_for(job), separators=(",", ":")).encode()
+    stored = json.loads(saved)[RECORD_KEY]
+    # The kit build is beside what the reading was made from, not part of it.
+    assert stored.pop("made_by") is not None
+    assert stored == record_for(job)
+    compact = json.dumps(
+        {**record_for(job), "made_by": _made_by_now()}, separators=(",", ":")
+    ).encode()
     prefix = b'"reading_inputs": ' + compact + b", "
     assert saved[1 : 1 + len(prefix)] == prefix
     assert saved[:1] + saved[1 + len(prefix) :] == original
+
+
+def _made_from(body: dict) -> dict:
+    """The stored record without the entry that says which build wrote it."""
+    return {k: v for k, v in body[RECORD_KEY].items() if k != "made_by"}
+
+
+def _made_by_now() -> dict:
+    # The same reading of the environment the writer does (hex only, lower-case), not the raw value.
+    return seed_contract._made_by()
+
+
+def test_a_reading_records_the_kit_version_and_build_that_made_it(monkeypatch):
+    monkeypatch.setenv("ALK_BUILD_ID", "abc123def456")
+    from importlib.metadata import version
+
+    from fi.alk import __version__
+
+    saved = with_record(_job(), json.dumps(CONTRACT).encode())
+
+    assert saved is not None
+    assert __version__ == version("agent-learning-kit")
+    assert json.loads(saved)[RECORD_KEY]["made_by"] == {
+        "kit_version": __version__,
+        "build_id": "abc123def456",
+    }
+
+
+def test_a_reading_made_without_a_build_id_records_an_empty_one(monkeypatch):
+    monkeypatch.delenv("ALK_BUILD_ID", raising=False)
+
+    saved = with_record(_job(), json.dumps(CONTRACT).encode())
+
+    assert saved is not None
+    assert json.loads(saved)[RECORD_KEY]["made_by"]["build_id"] == ""
+
+
+@pytest.mark.parametrize(
+    ("given", "kept"),
+    [
+        (
+            "ABCDEF0123456789abcdef0123456789ABCDEF01",
+            "abcdef0123456789abcdef0123456789abcdef01",
+        ),
+        ("abc1234", "abc1234"),
+        ("abc123", ""),
+        ("a" * 41, ""),
+        ("v1.2_3-x\n; rm -rf /", ""),
+        ("zzzzzzzz", ""),
+        ("abc1234\n", ""),
+        ("", ""),
+    ],
+    ids=[
+        "lowercased",
+        "seven_hex",
+        "too_short",
+        "too_long",
+        "odd_text",
+        "non_hex",
+        "newline",
+        "empty",
+    ],
+)
+def test_the_build_id_is_stored_only_when_it_is_a_commit_hash(monkeypatch, given, kept):
+    monkeypatch.setenv("ALK_BUILD_ID", given)
+
+    saved = with_record(_job(), json.dumps(CONTRACT).encode())
+
+    assert saved is not None
+    assert json.loads(saved)[RECORD_KEY]["made_by"]["build_id"] == kept
+
+
+@pytest.mark.parametrize(
+    "made_by",
+    [
+        {"kit_version": "0.0.1", "build_id": "other"},
+        {"kit_version": "", "build_id": ""},
+        "odd",
+    ],
+    ids=["another_build", "empty", "not_an_object"],
+)
+def test_a_reading_made_by_another_build_is_still_reused(tmp_path, made_by):
+    job = _job()
+    body = json.loads(_seed_bytes(job))
+    body[RECORD_KEY]["made_by"] = made_by
+
+    assert differs(body, job) == []
+    seed = _place(tmp_path, json.dumps(body).encode())
+    assert use_seed(seed, job, _source(tmp_path), tmp_path / "authoring") == (
+        "used",
+        [],
+    )
+
+
+def test_a_reading_without_made_by_is_reused_as_before(tmp_path):
+    job = _job()
+    body = json.loads(_seed_bytes(job))
+    assert "made_by" not in body[RECORD_KEY]
+
+    assert differs(body, job) == []
+    seed = _place(tmp_path, _seed_bytes(job))
+    assert use_seed(seed, job, _source(tmp_path), tmp_path / "authoring") == (
+        "used",
+        [],
+    )
+
+
+def test_the_only_new_bytes_in_a_stored_reading_are_the_made_by_entry(monkeypatch):
+    monkeypatch.setenv("ALK_BUILD_ID", "abc1234")
+    job = _job()
+    original = json.dumps(CONTRACT, indent=2).encode()
+
+    saved = with_record(job, original)
+
+    assert saved is not None
+    made_by = json.dumps(_made_by_now(), separators=(",", ":")).encode()
+    without = saved.replace(b',"made_by":' + made_by, b"", 1)
+    assert without != saved
+    assert without == _seed_bytes_like(job, original)
+
+
+def _seed_bytes_like(job: HarnessJob, raw: bytes) -> bytes:
+    # What the reading stored before made_by existed: the same splice of record_for alone.
+    return seed_contract._splice(raw, record_for(job), empty=False)
 
 
 def test_the_record_never_reaches_the_agent_document(tmp_path):
@@ -175,7 +306,8 @@ def test_the_record_never_reaches_the_agent_document(tmp_path):
     text = (reading / "agent.json").read_text(encoding="utf-8")
     assert RECORD_KEY not in text
     saved = json.loads((reading / "contract.json").read_text(encoding="utf-8"))
-    assert saved[RECORD_KEY] == record_for(job)
+    stored = {k: v for k, v in saved[RECORD_KEY].items() if k != "made_by"}
+    assert stored == record_for(job)
     contract = AgentContract.model_validate(saved).model_dump(mode="json")
     framework = detect_framework(source / FOLDER, repo_root=source, package_dir=None)
     assert json.loads(text)["agent"] == build_authored_agent(
@@ -214,6 +346,53 @@ def test_the_record_is_skipped_near_the_size_cap(tmp_path, monkeypatch, size):
         assert parsed == []
 
 
+def test_a_reading_that_only_fits_without_made_by_still_gets_its_record():
+    job = _job()
+    base = json.dumps(CONTRACT).encode()
+    old = seed_contract._splice(base, record_for(job), empty=False)
+    # Padded so the record alone lands exactly on the cap, and made_by would cross it.
+    raw = base + b" " * (SEED_LIMIT_BYTES - len(old))
+    assert len(seed_contract._splice(raw, record_for(job), empty=False)) == (
+        SEED_LIMIT_BYTES
+    )
+
+    saved = with_record(job, raw)
+
+    assert saved is not None
+    assert len(saved) == SEED_LIMIT_BYTES
+    stored = json.loads(saved)[RECORD_KEY]
+    assert "made_by" not in stored
+    assert stored == record_for(job)
+    assert saved == seed_contract._splice(raw, record_for(job), empty=False)
+
+
+def test_a_reading_that_lands_on_the_cap_with_made_by_keeps_made_by(monkeypatch):
+    monkeypatch.setenv("ALK_BUILD_ID", "abc1234")
+    job = _job()
+    base = json.dumps(CONTRACT).encode()
+    full = {**record_for(job), "made_by": seed_contract._made_by()}
+    # Padded so the record with made_by lands exactly on the cap.
+    raw = base + b" " * (
+        SEED_LIMIT_BYTES - len(seed_contract._splice(base, full, empty=False))
+    )
+    assert len(seed_contract._splice(raw, full, empty=False)) == SEED_LIMIT_BYTES
+
+    saved = with_record(job, raw)
+
+    assert saved is not None
+    assert len(saved) == SEED_LIMIT_BYTES
+    assert json.loads(saved)[RECORD_KEY]["made_by"]["build_id"] == "abc1234"
+
+
+def test_a_reading_over_the_cap_even_without_made_by_keeps_no_record():
+    job = _job()
+    base = json.dumps(CONTRACT).encode()
+    old = seed_contract._splice(base, record_for(job), empty=False)
+    raw = base + b" " * (SEED_LIMIT_BYTES - len(old) + 1)
+
+    assert with_record(job, raw) is None
+
+
 def test_a_record_is_never_parsed_from_a_contract_over_the_cap(monkeypatch):
     parsed: list[int] = []
 
@@ -232,7 +411,7 @@ def test_a_record_is_never_parsed_from_a_contract_over_the_cap(monkeypatch):
 
 
 def test_a_failed_record_keeps_the_reading(tmp_path, monkeypatch):
-    def broken(job, raw):
+    def broken(job, raw, profile=None):
         raise OSError("the disk refused the write")
 
     monkeypatch.setattr(seed_contract, "with_record", broken)
@@ -245,7 +424,7 @@ def test_a_failed_record_keeps_the_reading(tmp_path, monkeypatch):
 
 
 def test_a_failed_record_keeps_its_traceback(tmp_path, monkeypatch, caplog):
-    def broken(job, raw):
+    def broken(job, raw, profile=None):
         raise RuntimeError("rec-9")
 
     monkeypatch.setattr(seed_contract, "with_record", broken)
@@ -277,7 +456,7 @@ def test_a_save_after_the_read_is_never_overwritten(tmp_path, monkeypatch, later
     reading = _reading(tmp_path, _READ)
     real = seed_contract.with_record
 
-    def saved_meanwhile(job, raw):
+    def saved_meanwhile(job, raw, profile=None):
         # The session saves again while the record is being made.
         (reading / "contract.json").write_bytes(later)
         return real(job, raw)
@@ -299,7 +478,7 @@ def test_the_record_is_made_from_the_bytes_the_document_used(
     real = seed_contract.with_record
     seen: list[bytes] = []
 
-    def spy(job, raw):
+    def spy(job, raw, profile=None):
         seen.append(raw)
         return real(job, raw)
 
@@ -370,7 +549,7 @@ def test_no_record_without_a_source_identity(tmp_path, make, made_from):
     else:
         assert record_for(job)["source"] == made_from
         assert record_for(job)["subfolder"] == ""
-        assert json.loads(saved)[RECORD_KEY] == record_for(job)
+        assert _made_from(json.loads(saved)) == record_for(job)
 
 
 def test_the_record_lowercases_the_commit():
@@ -878,8 +1057,6 @@ def _handle_command(runtime, command) -> None:
 def _builder(
     tmp_path: Path, monkeypatch, *, marker=True, state=None, control_only=True
 ) -> HostedChatRuntime:
-    monkeypatch.delenv(TARGET_PHONE_ENV, raising=False)
-    monkeypatch.delenv(PIN_ENV, raising=False)
     job = _job()
     workspace = tmp_path / "authoring"
     workspace.mkdir()
@@ -928,13 +1105,95 @@ def test_opening_the_builder_installs_an_accepted_seed(tmp_path, monkeypatch):
     assert runtime.order == ["after_saved", "open"]
 
 
-def test_a_seed_without_the_marker_is_not_used(tmp_path, monkeypatch):
-    runtime = _builder(tmp_path, monkeypatch, marker=False)
-    runtime._what_exists = HostedChatRuntime._what_exists.__get__(runtime)
+def test_builder_waits_for_controller_acceptance(tmp_path, monkeypatch, capsys):
+    runtime = _real_world(_builder(tmp_path, monkeypatch, marker=False))
+    waits = []
 
-    assert _open(runtime).contract is None
+    def controller_accepts(_seconds):
+        waits.append(True)
+        assert not runtime._seed_taken
+        assert not runtime.order  # No model stage may open while acceptance is pending.
+        assert not (runtime.workspace / SEED_RESULT).exists()
+        assert seed_contract.accept_seed(_seed_path(tmp_path), runtime.workspace) is None
 
-    assert not (tmp_path / "authoring" / "contract.json").exists()
+    monkeypatch.setattr("fi.alk.harness.hosted_chat_entrypoint.time.sleep", controller_accepts)
+    assert _open(runtime).contract is not None
+    assert waits == [True]
+    assert _outcome(tmp_path) == {"seed": "used", "differs": []}
+    assert "waiting for controller acceptance" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("refuse_start", [False, True], ids=["accepted", "refused"])
+def test_waiting_builder_requires_the_final_starting_check(tmp_path, monkeypatch, refuse_start):
+    from fi.alk.harness.job import FailureDomain, HarnessFailure, HarnessStage
+
+    runtime = _real_world(_builder(tmp_path, monkeypatch, marker=False))
+    calls = _watch_authoring(monkeypatch)
+    checked = []
+    validate = seed_contract.validate_seed
+
+    def validate_first(path, output):
+        result = validate(path, output)
+        assert result is None
+        checked.append("seed")
+        return result
+
+    def starting_check(*_args):
+        assert checked == ["seed"]
+        checked.append("starting")
+        # The controller has validated the seed, but must not release the waiting builder.
+        assert not _marker(tmp_path).exists()
+        assert not (runtime.workspace / "contract.json").exists()
+        assert not runtime.order
+        if refuse_start:
+            return HarnessFailure(
+                domain=FailureDomain.PLATFORM_SYNC,
+                stage=HarnessStage.UNDERSTANDING_AGENT,
+                code="starting_environment_unavailable",
+                message="The starting environment is unavailable.",
+                retryable=False,
+            )
+        return None
+
+    def controller_runs(_seconds):
+        assert _build(tmp_path, *_seeded(tmp_path)) == (EXIT_REFUSED if refuse_start else 0)
+
+    monkeypatch.setattr(seed_contract, "validate_seed", validate_first)
+    monkeypatch.setattr(authoring_entrypoint, "_starting_environment_failure", starting_check)
+    monkeypatch.setattr("fi.alk.harness.hosted_chat_entrypoint.time.sleep", controller_runs)
+    if refuse_start:
+        with pytest.raises(RuntimeError, match="build stopped"):
+            _open(runtime)
+        assert not runtime.order
+        assert not (runtime.workspace / "contract.json").exists()
+        assert not (runtime.workspace / SEED_RESULT).exists()
+        assert not _marker(tmp_path).exists()
+        assert json.loads((runtime.workspace / "failure.json").read_text())["code"] == "starting_environment_unavailable"
+        assert calls == []
+    else:
+        assert _open(runtime).contract is not None
+        assert _outcome(tmp_path) == {"seed": "used", "differs": []}
+        assert calls == ["compose", "await"]
+    assert checked == ["seed", "starting"]
+
+
+@pytest.mark.parametrize("stop", ["refused", "canceled", "failed"])
+def test_controller_stop_while_waiting_never_opens_a_reading(tmp_path, monkeypatch, stop):
+    runtime = _real_world(_builder(tmp_path, monkeypatch, marker=False))
+
+    def controller_stops(_seconds):
+        if stop == "refused":
+            seed_contract.accept_seed(tmp_path / "wrong-path.json", runtime.workspace)
+        else:
+            runtime.client.turn_context["status"] = {"state": stop}
+
+    monkeypatch.setattr("fi.alk.harness.hosted_chat_entrypoint.time.sleep", controller_stops)
+    with pytest.raises(RuntimeError, match="build stopped"):
+        _open(runtime)
+    assert not runtime.order
+    assert not (runtime.workspace / "contract.json").exists()
+    if stop == "refused":
+        assert json.loads((runtime.workspace / "failure.json").read_text())["code"] == "seed_contract_invalid"
 
 
 @pytest.mark.parametrize("case", ["contract", "failure", "world", "build_over"])
@@ -960,12 +1219,16 @@ def test_the_seed_is_left_alone_when(tmp_path, monkeypatch, case):
     elif case == "world":
         runtime._what_exists = lambda: (True, True)
 
-        def built(contract, overview, policy_job):
+        def built(contract, overview):
             raise _Opened(contract)
 
         runtime._open_built = built
 
-    _open(runtime)
+    if case in {"failure", "build_over"}:
+        with pytest.raises(RuntimeError, match="build stopped"):
+            _open(runtime)
+    else:
+        _open(runtime)
 
     if case == "contract":
         assert (workspace / "contract.json").read_bytes() == kept
@@ -1013,26 +1276,26 @@ def _real_world(runtime) -> HostedChatRuntime:
     return runtime
 
 
-def test_a_later_opening_never_installs(tmp_path, monkeypatch):
+def test_acceptance_timeout_never_opens_a_reading_even_after_restart(tmp_path, monkeypatch):
     runtime = _real_world(_builder(tmp_path, monkeypatch, marker=False))
-    workspace = tmp_path / "authoring"
+    workspace = runtime.workspace
+    monkeypatch.setattr("fi.alk.harness.hosted_chat_entrypoint._SEED_ACCEPTANCE_TIMEOUT_SECONDS", 0)
 
-    assert _open(runtime).contract is None
-    decided = (workspace / SEED_RESULT).read_bytes()
-    assert json.loads(decided) == {"seed": "not_accepted", "differs": []}
+    with pytest.raises(RuntimeError, match="did not accept"):
+        _open(runtime)
+    assert not runtime.order
+    assert _outcome(tmp_path) == {"seed": "acceptance_timeout", "differs": []}
+    failure = json.loads((workspace / "failure.json").read_text())
+    assert failure["code"] == "seed_acceptance_timeout"
+    assert failure["retryable"] is True
 
-    # The build command's mark lands after the builder's first opening.
+    # A late acceptance cannot turn a timed-out build into an unapproved reading.
     _marker(tmp_path).write_bytes(b"")
-    assert _open(runtime).contract is None
-
+    for opening in (runtime, _restarted(runtime)):
+        with pytest.raises(RuntimeError, match="build stopped"):
+            _open(opening)
     assert not (workspace / "contract.json").exists()
-    assert _marker(tmp_path).is_file()
-    assert (workspace / SEED_RESULT).read_bytes() == decided
-
-    # A new process finds only the file to go by.
-    assert _open(_restarted(runtime)).contract is None
-    assert not (workspace / "contract.json").exists()
-    assert (workspace / SEED_RESULT).read_bytes() == decided
+    assert _outcome(tmp_path) == {"seed": "acceptance_timeout", "differs": []}
 
 
 def _restarted(runtime) -> HostedChatRuntime:
@@ -1129,7 +1392,8 @@ def test_no_outcome_after_a_refusal(tmp_path, monkeypatch):
     )
     (tmp_path / "authoring" / "failure.json").write_text("{}", encoding="utf-8")
 
-    _open(runtime)
+    with pytest.raises(RuntimeError, match="build stopped"):
+        _open(runtime)
 
     assert not (tmp_path / "authoring" / SEED_RESULT).exists()
 
@@ -1142,7 +1406,7 @@ def _install_breaks(tmp_path, monkeypatch, runtime) -> None:
 
 
 def _check_breaks(tmp_path, monkeypatch, runtime) -> None:
-    def breaks(body, job):
+    def breaks(body, job, profile=None):
         raise RuntimeError("boom-7")
 
     monkeypatch.setattr(seed_contract, "differs", breaks)
@@ -1226,7 +1490,7 @@ def _install_holds_values(tmp_path, monkeypatch, runtime) -> None:
 
 
 def _check_holds_values(tmp_path, monkeypatch, runtime) -> None:
-    def fails(body, job):
+    def fails(body, job, profile=None):
         raise _holding_values()
 
     monkeypatch.setattr(seed_contract, "differs", fails)
@@ -1312,20 +1576,22 @@ def test_the_outcome_is_written_whole_or_not_at_all(tmp_path, monkeypatch, capsy
     assert (workspace / "contract.json").read_bytes() == installed
 
 
-def test_a_lost_outcome_never_lets_a_reopen_install(tmp_path, monkeypatch):
+def test_a_lost_timeout_outcome_cannot_open_an_unapproved_reading(tmp_path, monkeypatch):
     runtime = _real_world(_builder(tmp_path, monkeypatch, marker=False))
-    workspace = tmp_path / "authoring"
+    workspace = runtime.workspace
+    monkeypatch.setattr("fi.alk.harness.hosted_chat_entrypoint._SEED_ACCEPTANCE_TIMEOUT_SECONDS", 0)
     _result_write_fails(monkeypatch, times=1)
 
-    assert _open(runtime).contract is None
+    with pytest.raises(RuntimeError, match="did not accept"):
+        _open(runtime)
     assert not (workspace / SEED_RESULT).exists()
+    assert (workspace / "failure.json").exists()
 
-    # The build command's mark lands while the reading is under way.
     _marker(tmp_path).write_bytes(b"")
-    assert _open(runtime).contract is None
-
+    with pytest.raises(RuntimeError, match="build stopped"):
+        _open(_restarted(runtime))
     assert not (workspace / "contract.json").exists()
-    assert _outcome(tmp_path) == {"seed": "not_accepted", "differs": []}
+    assert not runtime.order
 
 
 def test_a_restart_after_the_install_says_it_was_used(tmp_path, monkeypatch):
@@ -1724,7 +1990,7 @@ def test_the_builder_hands_over_the_agents_source(tmp_path, monkeypatch):
     runtime._what_exists = HostedChatRuntime._what_exists.__get__(runtime)
     handed = []
 
-    def use(seed, job, source, output):
+    def use(seed, job, source, output, profile=None):
         handed.append((source, output))
         return "mismatch", []
 
@@ -1976,7 +2242,283 @@ def test_a_readings_saves_hold_only_the_record_the_reading_put_in(tmp_path):
         assert RECORD_KEY not in json.loads(saved.read_bytes())
 
     assert document(job, source, reading) == 0
-    assert json.loads(saved.read_bytes())[RECORD_KEY] == record_for(job)
+    assert _made_from(json.loads(saved.read_bytes())) == record_for(job)
 
     write_contract(contract, reading)
-    assert json.loads(saved.read_bytes())[RECORD_KEY] == record_for(job)
+    assert _made_from(json.loads(saved.read_bytes())) == record_for(job)
+
+
+HOSTED_SOURCE = {"kind": "provider", "visibility": "public"}
+HOSTED_CONTRACT = {
+    "agent": "support",
+    "modality": "chat",
+    "real_use_cases": ["order"],
+    "tools": [{"name": "add", "args": ["item_id"]}],
+}
+VAPI = {
+    "connector": "vapi",
+    "mode": "connect_only",
+    "config": {"assistant_id": "asst-1"},
+}
+PHONE = {
+    "connector": "phone",
+    "mode": "connect_only",
+    "config": {"phone_number": "+14155550123", "target_system_prompt": "Be kind."},
+}
+PROFILE = {
+    "provider": "vapi",
+    "modality": "voice",
+    "system_prompt": "Book a table.",
+    "tools": [{"name": "book", "parameters": {"type": "object"}}],
+}
+
+
+def _hosted(agent: dict = VAPI) -> HarnessJob:
+    return _job(source=HOSTED_SOURCE, agent=agent)
+
+
+def _config_profile(job: HarnessJob) -> dict:
+    return authoring_entrypoint._load_provider_import_profile(job, None)
+
+
+@pytest.mark.parametrize("agent", [VAPI, PHONE], ids=["vapi", "phone"])
+def test_a_hosted_reading_is_recorded_by_its_profile(agent):
+    job = _hosted(agent)
+    profile = PROFILE if agent is VAPI else _config_profile(job)
+
+    assert record_for(job, profile) == {
+        "version": 1,
+        "source": {
+            "kind": "provider",
+            "connector": agent["connector"],
+            "profile_sha256": hashlib.sha256(seed_contract._canon(profile)).hexdigest(),
+        },
+        "subfolder": "",
+        "evals_sha256": hashlib.sha256(b'[{"name":"a"}]').hexdigest(),
+        "generic_harness_v1": True,
+    }
+
+
+def test_no_hosted_record_without_a_profile_or_for_an_import():
+    assert record_for(_hosted()) is None
+    assert record_for(_hosted({**VAPI, "mode": "provider_import"}), PROFILE) is None
+    assert with_record(_hosted(), json.dumps(HOSTED_CONTRACT).encode()) is None
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {**PROFILE, "system_prompt": "Cancel a table."},
+        {**PROFILE, "tools": [*PROFILE["tools"], {"name": "cancel"}]},
+    ],
+    ids=["prompt", "tool"],
+)
+def test_a_hosted_reading_differs_once_its_profile_changes(changed):
+    job = _hosted()
+    body = json.loads(
+        _seed_bytes(job, HOSTED_CONTRACT, record=record_for(job, PROFILE))
+    )
+
+    assert differs(body, job, PROFILE) == []
+    assert differs(body, job, changed) == ["source"]
+    assert differs(body, job) == ["source"]
+
+
+def test_a_phone_reading_differs_once_its_prompt_changes():
+    job = _hosted(PHONE)
+    body = json.loads(
+        _seed_bytes(job, HOSTED_CONTRACT, record=record_for(job, _config_profile(job)))
+    )
+    edited = _hosted(
+        {**PHONE, "config": {**PHONE["config"], "target_system_prompt": "Be brief."}}
+    )
+
+    assert differs(body, job, _config_profile(job)) == []
+    assert differs(body, edited, _config_profile(edited)) == ["source"]
+
+
+def test_a_hosted_seed_is_used_on_an_empty_source(tmp_path):
+    job = _hosted()
+    seed = _place(
+        tmp_path, _seed_bytes(job, HOSTED_CONTRACT, record=record_for(job, PROFILE))
+    )
+    source = tmp_path / "source"
+    source.mkdir()
+    output = tmp_path / "authoring"
+
+    assert use_seed(seed, job, source, output, PROFILE) == ("used", [])
+
+    assert (output / "contract.json").read_bytes() == seed.read_bytes()
+    assert (output / "generic-harness" / "source-model.json").is_file()
+
+
+def _no_provider_api(*_args, **_kwargs):
+    raise AssertionError("a seeded build never asks the provider for the profile")
+
+
+def _hosted_builder(tmp_path: Path, job: HarnessJob) -> HostedChatRuntime:
+    workspace = tmp_path / "authoring"
+    workspace.mkdir()
+    runtime = _runtime(workspace)
+    runtime.job = job.model_dump(mode="json")
+    runtime.source = tmp_path / "source"
+    runtime.source.mkdir()
+    return runtime
+
+
+def test_the_builder_checks_a_hosted_seed_against_the_cached_profile(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        authoring_entrypoint, "inspect_provider_target", _no_provider_api
+    )
+    job = _hosted()
+    seed = _place(
+        tmp_path, _seed_bytes(job, HOSTED_CONTRACT, record=record_for(job, PROFILE))
+    )
+    runtime = _hosted_builder(tmp_path, job)
+    (tmp_path / "provider-import-profile.json").write_text(
+        json.dumps(PROFILE), encoding="utf-8"
+    )
+
+    assert runtime._use_seed(seed) == ("used", [])
+
+    assert (tmp_path / "authoring" / "contract.json").read_bytes() == seed.read_bytes()
+
+
+def test_a_hosted_seed_without_the_cached_profile_is_read_again(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(
+        authoring_entrypoint, "inspect_provider_target", _no_provider_api
+    )
+    job = _hosted()
+    seed = _place(
+        tmp_path, _seed_bytes(job, HOSTED_CONTRACT, record=record_for(job, PROFILE))
+    )
+    runtime = _hosted_builder(tmp_path, job)
+
+    assert runtime._use_seed(seed) == ("mismatch", ["source"])
+
+    assert not (tmp_path / "authoring" / "contract.json").exists()
+    assert "seed contract: mismatch; differs: source" in capsys.readouterr().err
+
+
+def test_a_phone_seed_is_checked_against_the_jobs_prompt(tmp_path):
+    job = _hosted(PHONE)
+    seed = _place(
+        tmp_path,
+        _seed_bytes(job, HOSTED_CONTRACT, record=record_for(job, _config_profile(job))),
+    )
+    runtime = _hosted_builder(tmp_path, job)
+
+    assert runtime._use_seed(seed) == ("used", [])
+
+
+# -- a seed whose agent needs a browser ----------------------------------------------------------
+
+
+_NEEDS_BROWSER = {**CONTRACT, "modality": "chat", "environment_needs": ["browser"]}
+
+
+def _build_job(tmp_path: Path, job: HarnessJob, *flags: str) -> int:
+    return authoring_entrypoint.main(
+        [
+            str(_job_file(tmp_path, job)),
+            "--source",
+            str(_source(tmp_path)),
+            "--output",
+            str(tmp_path / "authoring"),
+            *flags,
+        ]
+    )
+
+
+def _code(tmp_path: Path) -> str:
+    return json.loads((tmp_path / "authoring" / "failure.json").read_text(encoding="utf-8"))["code"]
+
+
+def test_a_seed_that_needs_a_browser_the_job_doesnt_give_is_refused_before_anything(
+    tmp_path, monkeypatch
+):
+    calls = _watch_authoring(monkeypatch)
+    job = _job()
+    _place(tmp_path, _seed_bytes(job, _NEEDS_BROWSER))
+
+    assert _build_job(tmp_path, job, *_seeded(tmp_path)) == EXIT_REFUSED
+
+    assert _code(tmp_path) == "browser_environment_required"
+    # Nothing was started, and the conversation's harness can't take the seed.
+    assert calls == []
+    assert not _marker(tmp_path).exists()
+
+
+def test_a_seed_that_needs_a_browser_the_job_gives_is_accepted(tmp_path, monkeypatch):
+    calls = _watch_authoring(monkeypatch)
+    job = _job(
+        metadata={
+            "available_evals": EVALS,
+            "generic_harness_v1": True,
+            "browser_allowed_sites": ["shop.example.com"],
+        }
+    )
+    _place(tmp_path, _seed_bytes(job, _NEEDS_BROWSER))
+
+    assert _build_job(tmp_path, job, *_seeded(tmp_path)) == 0
+
+    assert _marker(tmp_path).is_file()
+    assert not (tmp_path / "authoring" / "failure.json").exists()
+    assert calls == ["compose", "await"]
+
+
+def test_a_contract_an_earlier_build_left_is_checked_too(tmp_path, monkeypatch):
+    calls = _watch_authoring(monkeypatch)
+    output = tmp_path / "authoring"
+    output.mkdir()
+    (output / "contract.json").write_text(json.dumps(_NEEDS_BROWSER), encoding="utf-8")
+
+    assert _build_job(tmp_path, _job()) == EXIT_REFUSED
+
+    assert _code(tmp_path) == "browser_environment_required"
+    assert calls == []
+
+
+@pytest.mark.parametrize("sites", [[], ["https://shop.example.com"]])
+def test_a_broken_site_list_is_refused_at_intake(tmp_path, monkeypatch, sites):
+    calls = _watch_authoring(monkeypatch)
+    job = _job(metadata={"browser_allowed_sites": sites})
+    _place(tmp_path, _seed_bytes(job))
+
+    assert _build_job(tmp_path, job, *_seeded(tmp_path)) == EXIT_REFUSED
+
+    assert _code(tmp_path) == "browser_allowed_sites_invalid"
+    assert calls == []
+    assert not _marker(tmp_path).exists()
+
+
+def test_the_contract_on_disk_is_checked_over_a_seed(tmp_path, monkeypatch):
+    # The build keeps a contract already on disk over any seed, so that is the one checked.
+    calls = _watch_authoring(monkeypatch)
+    job = _job()
+    _place(tmp_path, _seed_bytes(job))
+    output = tmp_path / "authoring"
+    output.mkdir()
+    (output / "contract.json").write_text(json.dumps(_NEEDS_BROWSER), encoding="utf-8")
+
+    assert _build_job(tmp_path, job, *_seeded(tmp_path)) == EXIT_REFUSED
+
+    assert _code(tmp_path) == "browser_environment_required"
+    assert calls == []
+
+
+def test_a_seed_that_doesnt_match_the_job_is_left_to_be_read_again(tmp_path, monkeypatch):
+    # Its kind is not this build's: the agent is read again, and that reading checked once saved.
+    calls = _watch_authoring(monkeypatch)
+    job = _job()
+    older = _job(source={**GITHUB, "commit_sha": OTHER_COMMIT})
+    _place(tmp_path, _seed_bytes(older, _NEEDS_BROWSER))
+
+    assert _build_job(tmp_path, job, *_seeded(tmp_path)) == 0
+
+    assert not (tmp_path / "authoring" / "failure.json").exists()
+    assert calls == ["compose", "await"]
