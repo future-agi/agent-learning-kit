@@ -1164,7 +1164,10 @@ class HostedChatRuntime:
             await self.client.emit(
                 "authoring_activity",
                 stage="builder",
-                payload={"event_type": "finish_build_progress", "event": {"message": message}},
+                payload={
+                    "event_type": "finish_build_progress",
+                    "event": {"text": message, "message": message},
+                },
             )
         except ConversationLeaseEnded:
             pass
@@ -1911,7 +1914,7 @@ class HostedChatRuntime:
                 finally:
                     if pending_progress:
                         await asyncio.gather(
-                            *(asyncio.wrap_future(future) for future in pending_progress),
+                            *(asyncio.wrap_future(future) for future in list(pending_progress)),
                             return_exceptions=True,
                         )
             if not missing and len(kept) < asked:

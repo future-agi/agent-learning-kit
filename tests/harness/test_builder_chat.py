@@ -6321,13 +6321,15 @@ def test_finish_build_emits_per_scenario_progress_events(tmp_path, monkeypatch):
     assert stage.tool_progress_at() > 0.0
     assert emitted_during_prove[0] >= 1
 
-    progress_messages = [
-        ev["payload"]["event"]["message"]
+    progress_events = [
+        ev["payload"]["event"]
         for ev in client.events
         if ev.get("kind") == "authoring_activity"
         and (ev.get("payload") or {}).get("event_type") == "finish_build_progress"
     ]
-    assert progress_messages == ["proving 1 of 3", "proving 2 of 3", "proving 3 of 3"]
+    expected = ["proving 1 of 3", "proving 2 of 3", "proving 3 of 3"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
 
 
 def test_finish_build_ignores_progress_emit_failures(tmp_path, monkeypatch):
@@ -6337,6 +6339,7 @@ def test_finish_build_ignores_progress_emit_failures(tmp_path, monkeypatch):
     class FailingEmitClient(BuilderClient):
         def __init__(self):
             super().__init__()
+            self.emit_attempts = 0
             self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
 
         async def overview(self):
@@ -6344,6 +6347,7 @@ def test_finish_build_ignores_progress_emit_failures(tmp_path, monkeypatch):
 
         async def emit(self, kind, **kwargs):
             if kind == "authoring_activity":
+                self.emit_attempts += 1
                 raise RuntimeError("transient emit failure")
             return await super().emit(kind, **kwargs)
 
@@ -6361,6 +6365,7 @@ def test_finish_build_ignores_progress_emit_failures(tmp_path, monkeypatch):
 
     said = asyncio.run(finish.handler({}))
     assert not said.get("is_error")
+    assert _client.emit_attempts >= 1
 
 
 def test_suite_health_ignores_failing_progress_callback(tmp_path, monkeypatch):
