@@ -351,6 +351,93 @@ def rule_id(rule: str) -> str:
     return "rule-" + hashlib.sha256(str(rule).encode("utf-8")).hexdigest()[:12]
 
 
+_RULE_AMENDMENT_PREFIX = re.compile(
+    r"^-?\s*rule\s+(?:added|reworded|edited|changed|updated)\s*(?:—|–|-|:)?\s*(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_RULE_REWORDED_TO = re.compile(
+    r"^-?\s*rule\s+reworded\s+from:.*\n\s*to:\s*(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def resolve_contract_rule(contract: "AgentContract", ref: str) -> str | None:
+    """Resolve a `rule_id` or rule text against `contract.hard_constraints`."""
+    wanted = str(ref or "").strip()
+    if not wanted:
+        return None
+    rules = list(getattr(contract, "hard_constraints", None) or [])
+    for rule in rules:
+        if rule_id(rule) == wanted or rule.strip() == wanted:
+            return rule
+    lowered = wanted.casefold()
+    for rule in rules:
+        if rule.strip().casefold() == lowered:
+            return rule
+    return None
+
+
+def amended_rules(contract: "AgentContract") -> list[str]:
+    """Active hard-constraint rules that were added or edited/reworded via contract amendments."""
+    active = list(getattr(contract, "hard_constraints", None) or [])
+    if not active:
+        return []
+    by_id = {rule_id(rule): rule for rule in active}
+    by_text = {rule.strip(): rule for rule in active}
+    by_lower = {rule.strip().casefold(): rule for rule in active}
+    matched_ids: set[str] = set()
+
+    for rec in getattr(contract, "amendment_records", None) or []:
+        if getattr(rec, "kind", "") == "rule" and getattr(rec, "action", "") in ("added", "changed"):
+            found = (
+                by_id.get(getattr(rec, "key", ""))
+                or by_text.get(str(getattr(rec, "text", "") or "").strip())
+                or by_lower.get(str(getattr(rec, "text", "") or "").strip().casefold())
+            )
+            if found is not None:
+                matched_ids.add(rule_id(found))
+
+    for entry in getattr(contract, "amendments", None) or []:
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        reworded = _RULE_REWORDED_TO.match(text)
+        if reworded:
+            target = reworded.group(1).strip()
+            found = by_text.get(target) or by_lower.get(target.casefold())
+            if found is not None:
+                matched_ids.add(rule_id(found))
+            continue
+        prefixed = _RULE_AMENDMENT_PREFIX.match(text)
+        if not prefixed:
+            continue
+        body = prefixed.group(1).strip()
+        found = by_text.get(body) or by_lower.get(body.casefold())
+        if found is None:
+            to_match = re.search(r"\bto:\s*(.+)$", body, re.IGNORECASE | re.DOTALL)
+            if to_match:
+                candidate = to_match.group(1).strip()
+                found = by_text.get(candidate) or by_lower.get(candidate.casefold())
+        if found is None:
+            body_cf = body.casefold()
+            candidates = [
+                rule
+                for rule in active
+                if rule.strip()
+                and (
+                    body_cf == rule.strip().casefold()
+                    or body_cf.startswith(rule.strip().casefold())
+                    or rule.strip().casefold() in body_cf
+                )
+            ]
+            if candidates:
+                found = max(candidates, key=lambda r: len(r.strip()))
+        if found is not None:
+            matched_ids.add(rule_id(found))
+
+    return [rule for rule in active if rule_id(rule) in matched_ids]
+
+
 class AmendmentRecord(BaseModel):
     """One change an amendment made to the contract, beside its line in `amendments`, for a reader that must not
     parse that line: what changed (`kind`: rule, tool, modality, worker), which one (`key`: a rule's `rule_id`, a

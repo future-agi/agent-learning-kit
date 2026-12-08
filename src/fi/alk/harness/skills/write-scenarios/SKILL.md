@@ -785,7 +785,9 @@ The order for one scenario:
    will actually face. Confirm the sub-goals you intend to name respond to it: run each check on the
    solution with `try_check` before you submit, since a reference that fails its own checks is refused.
 4. `submit_scenario`. Read what comes back: a refusal names exactly what is wrong.
-5. `save_scenarios` once you have what was asked for.
+5. `save_scenarios` once you have what was asked for. Every testable edited or added contract rule
+   (and every rule-covering sub-goal in the catalogue) MUST be exercised by at least one kept
+   scenario and named in its `sub_goals`; `save_scenarios` refuses to save if any is uncovered.
 
 A scenario is written to disk the moment it is kept, so proved work survives a stopped turn. Submit
 as you go rather than composing a whole suite before the first call.

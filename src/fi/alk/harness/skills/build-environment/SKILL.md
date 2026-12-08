@@ -801,6 +801,10 @@ Never work around a contract you believe is wrong. Everything after you inherits
    worker whose actions the world records, one sub-goal with `subject: worker:<id>` that checks that
    worker's own work: what it called and tried, never an outcome the world enforces for it (a refused
    tool, a deadline), which holds for every agent.
+   - **Edited or added contract rules (`amendments` / `hard_constraints`)**: every edited or added
+     rule MUST be covered by at least one sub-goal via `add_sub_goal(..., covers_rules=["rule-..."])`
+     (passing its `rule_id` or exact text). If a rule genuinely cannot be tested on this agent's
+     channel or tools, record why with `mark_rule_untestable(rule="rule-...", reason="...")`.
 9. `write_env_file` and `run_env_command`, where this agent's code needs a store or a service
    stood up. Nothing to do when it keeps its state in its own process.
 10. `add_world_check` for what has to be true of the environment itself.
@@ -812,7 +816,8 @@ Whatever you are changing is not what is failing.
 
 `save_world` refuses an environment that fails its checks, has no declared sequence, has no
 sub-goals, has only judged sub-goals, is missing a simulator prompt for a conversational agent,
-or still holds rows left over from your own testing.
+leaves any edited or added contract rule without a covering sub-goal or `mark_rule_untestable`
+entry, or still holds rows left over from your own testing.
 
 ## Finishing
 
