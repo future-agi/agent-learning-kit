@@ -1012,7 +1012,7 @@ _ALLOWED_SERVICE_FIELDS = frozenset(
         "dns_search", "labels", "annotations", "logging", "extra_hosts", "container_name",
         "deploy", "cap_drop", "profiles", "links", "scale", "pull_policy", "tty",
         "stdin_open", "post_start", "pre_stop", "attach", "develop", "network_mode", "pid", "ipc",
-        "uts", "userns_mode", "cgroup", "volumes_from", "security_opt",
+        "uts", "userns_mode", "cgroup", "volumes_from", "security_opt", "secrets", "configs",
         "blkio_config", "cpu_count", "cpu_percent", "cpu_rt_runtime", "cpu_rt_period",
     }
 )  # fmt: skip
@@ -1060,6 +1060,21 @@ def _cache_path_is_outside(entry: Any, key: str, roots: tuple[str, ...]) -> bool
     return not _inside_source(fields.get(key, ""), roots)
 
 
+def _names_own_file(
+    entry: Any, defined: Any, roots: tuple[str, ...], *, inline: bool = False
+) -> bool:
+    """True when a ``secrets`` or ``configs`` entry names a top-level spec that is the job's own:
+    a ``file`` inside its folders or, where ``inline`` allows it, the spec's own ``content``.
+    ``environment`` reads the harness's variables and ``external`` something made elsewhere."""
+    reference = entry.get("source") if isinstance(entry, dict) else entry
+    spec = defined.get(str(reference)) if isinstance(defined, dict) else None
+    if not isinstance(spec, dict) or spec.get("environment") or spec.get("external"):
+        return False
+    if spec.get("file"):
+        return _inside_source(spec["file"], roots)
+    return inline and "content" in spec
+
+
 def _build_violations(
     name: str, build: Any, config: dict[str, Any], roots: tuple[str, ...]
 ) -> list[str]:
@@ -1094,20 +1109,13 @@ def _build_violations(
             break
     if build.get("ssh"):
         found.append(f"{name}: build.ssh")
-    defined = config.get("secrets") or {}
-    for entry in build.get("secrets") or []:
-        reference = entry.get("source") if isinstance(entry, dict) else entry
-        spec = defined.get(str(reference)) if isinstance(defined, dict) else None
-        # A secret from the harness's environment or from a host file outside the source would
-        # be readable from a RUN step.
-        if (
-            not isinstance(spec, dict)
-            or spec.get("environment")
-            or not spec.get("file")
-            or not _inside_source(spec["file"], roots)
-        ):
-            found.append(f"{name}: build.secrets")
-            break
+    # A secret from the harness's environment or from a host file outside the source would be
+    # readable from a RUN step.
+    if not all(
+        _names_own_file(entry, config.get("secrets"), roots)
+        for entry in build.get("secrets") or []
+    ):
+        found.append(f"{name}: build.secrets")
     for key, path_key in (("cache_from", "src"), ("cache_to", "dest")):
         entries = build.get(key) or []
         if isinstance(entries, (str, dict)):
@@ -1118,7 +1126,7 @@ def _build_violations(
 
 
 _HARDENING_SECURITY_OPTIONS = frozenset(
-    {"no-new-privileges:true", "no-new-privileges=true"}
+    {"no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"}
 )
 _ALLOWED_DEPLOY_FIELDS = frozenset(
     {
@@ -1238,15 +1246,15 @@ def _validate_compose_security(
             if value and value != "private":
                 violations.append(f"{name}: {key} outside the project")
         for entry in service.get("volumes_from") or []:
-            source = str(entry)
-            if source.startswith("container:"):
+            donor = str(entry)
+            if donor.startswith("container:"):
                 violations.append(f"{name}: volumes_from outside the project")
                 continue
             for suffix in (":ro", ":rw"):
-                if source.endswith(suffix):
-                    source = source[: -len(suffix)]
+                if donor.endswith(suffix):
+                    donor = donor[: -len(suffix)]
                     break
-            if source not in services:
+            if donor not in services:
                 violations.append(f"{name}: volumes_from outside the project")
         build = service.get("build")
         if isinstance(build, dict):
@@ -1258,6 +1266,14 @@ def _validate_compose_security(
             if build.get("entitlements"):
                 violations.append(f"{name}: build.entitlements")
         violations.extend(_build_violations(name, build, config, roots))
+        # Both are mounted into the running container.
+        for key in ("secrets", "configs"):
+            entries = service.get(key) or []
+            if not isinstance(entries, list) or not all(
+                _names_own_file(entry, config.get(key), roots, inline=key == "configs")
+                for entry in entries
+            ):
+                violations.append(f"{name}: {key}")
         if service.get("devices"):
             violations.append(f"{name}: host devices")
         # Hardening only: ``seccomp=unconfined``, ``apparmor=unconfined`` or ``label=disable``
