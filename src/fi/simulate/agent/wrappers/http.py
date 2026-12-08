@@ -343,7 +343,7 @@ class HTTPAgentWrapper(AgentWrapper):
                 )
             if (
                 self.protocol == "json_template"
-                and not self.sse
+                and stream_result is None
                 and self._is_async_job_launch(status_code, response_payload)
             ):
                 (
@@ -809,6 +809,23 @@ class HTTPAgentWrapper(AgentWrapper):
                         .lower()
                     )
                     if content_type != "text/event-stream":
+                        if content_type == "application/json" or content_type.endswith("+json"):
+                            raw = b""
+                            async for chunk in response.aiter_raw():
+                                raw += chunk
+                                if len(raw) > 1024 * 1024:
+                                    break
+                            if len(raw) <= 1024 * 1024:
+                                self._response_text = raw.decode("utf-8", errors="replace")
+                                try:
+                                    parsed = json.loads(self._response_text) if raw else {}
+                                except json.JSONDecodeError:
+                                    parsed = None
+                                if isinstance(parsed, Mapping) and self._is_async_job_launch(
+                                    status, parsed
+                                ):
+                                    self._cookies.update(response.cookies)
+                                    return status, parsed, None
                         self._record_incomplete_stream(
                             decoder, reducer, reason="sse_content_type"
                         )
