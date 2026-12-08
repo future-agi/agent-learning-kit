@@ -935,9 +935,9 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     (args.output / SEED_ACCEPTED).unlink(missing_ok=True)
     if args.seed_contract is not None:
         if args.await_harness:
-            from .seed_contract import accept_seed
+            from .seed_contract import validate_seed
 
-            refused = accept_seed(args.seed_contract, args.output)
+            refused = validate_seed(args.seed_contract, args.output)
             if refused is not None:
                 return refused
         else:
@@ -953,10 +953,13 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         args.seed_contract if args.seed_contract is not None and args.await_harness else None,
     )
     if starting is not None:
-        (args.output / SEED_ACCEPTED).unlink(missing_ok=True)
         write_failure_file(starting, args.output.resolve())
         print(f"{starting.code}: {starting.message}", file=sys.stderr, flush=True)
         return EXIT_REFUSED
+    if args.seed_contract is not None and args.await_harness:
+        from .seed_contract import mark_seed_accepted
+
+        mark_seed_accepted(args.output)
     broker_socket = initialize_hosted_compose(job, args.source.resolve())
     if broker_socket is not None:
         os.environ["ALK_COMPOSE_BROKER_SOCKET"] = str(broker_socket)
