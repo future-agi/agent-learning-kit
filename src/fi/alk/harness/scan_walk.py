@@ -37,6 +37,7 @@ from .framework_detection import (
     _has_long_line,
     _is_side_file,
     _is_side_part,
+    _is_test_file,
     _OverBudget,
     _own_modules,
     _read_file,
@@ -532,13 +533,7 @@ def _is_side_path(path: str) -> bool:
 
 def _is_test_path(path: str) -> bool:
     parts = path.split("/")
-    name = parts[-1]
-    return (
-        any(part in _TEST_FOLDERS for part in parts[:-1])
-        or name == "conftest.py"
-        or (name.startswith("test_") and name.endswith(".py"))
-        or name.endswith("_test.py")
-    )
+    return any(part in _TEST_FOLDERS for part in parts[:-1]) or _is_test_file(parts[-1])
 
 
 def _is_written_script(path: str) -> bool:
@@ -639,8 +634,10 @@ class _OwnReader:
                     continue
                 if prev not in ("def", "class"):
                     line = token.start[0]
-                    listed = (
-                        self._tool_list == self._depth != 0 and prev in ("[", "(", ",")
+                    listed = self._tool_list == self._depth != 0 and prev in (
+                        "[",
+                        "(",
+                        ",",
                     )
                     parts, token = _chain(token, tokens)
                     token = self._call(
@@ -727,9 +724,9 @@ class _OwnReader:
                 if len(self.clients) < _NAMES_PER_FILE:
                     self.clients.setdefault(sdk, line)
             else:
-                self._client_keys = _MODEL_KEYS.get(tuple(parts[-2:])) or _MODEL_KEYS.get(
-                    tuple(parts[-1:])
-                )
+                self._client_keys = _MODEL_KEYS.get(
+                    tuple(parts[-2:])
+                ) or _MODEL_KEYS.get(tuple(parts[-1:]))
             if parts in _SETTING_CALLS:
                 # `_setting` takes the bracket, so it is counted here.
                 self._depth += 1
@@ -881,16 +878,16 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
         ),
         default=0,
     )
-    keys = own.keys.union(*(_FRAMEWORK_KEYS.get(framework, ()) for framework, _ in builds))
+    keys = own.keys.union(
+        *(_FRAMEWORK_KEYS.get(framework, ()) for framework, _ in builds)
+    )
     return _Facts(
         builds=tuple(builds),
         models=tuple(models),
         found_any=bool(scan.found),
         openai_agents=openai_agents,
         provider=own.provider,
-        clients=tuple(
-            sorted(own.clients.items(), key=lambda item: (item[1], item[0]))
-        ),
+        clients=tuple(sorted(own.clients.items(), key=lambda item: (item[1], item[0]))),
         env=tuple(sorted(own.env)),
         tools=tuple(sorted(own.tools)),
         keys=tuple(sorted(keys)),
@@ -996,13 +993,15 @@ def _template_names(data: bytes) -> set[str]:
             # read as a setting with no value.
             continue
         name = match.group(1)
-        if (
-            name in _VERTEX_FLAGS
-            and value.split(" #", 1)[0].strip().strip("'\"").lower()
-            in {"false", "0", "no", "off"}
-        ):
+        if name in _VERTEX_FLAGS and value.split(" #", 1)[0].strip().strip(
+            "'\""
+        ).lower() in {"false", "0", "no", "off"}:
             continue
-        if _good_env_name(name) and not _looks_encoded(name) and len(names) < _NAMES_PER_FILE:
+        if (
+            _good_env_name(name)
+            and not _looks_encoded(name)
+            and len(names) < _NAMES_PER_FILE
+        ):
             names.add(name)
     return names
 

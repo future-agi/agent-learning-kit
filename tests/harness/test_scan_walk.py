@@ -294,7 +294,13 @@ def test_a_getenv_default_is_never_an_env_name(tmp_path: Path) -> None:
 
     [agent] = _walk(tmp_path).agents
 
-    assert agent.env_names == ("API_KEY", "BASE_URL", "MODEL", "REGION", "OPENAI_API_KEY")
+    assert agent.env_names == (
+        "API_KEY",
+        "BASE_URL",
+        "MODEL",
+        "REGION",
+        "OPENAI_API_KEY",
+    )
     assert "sk-fake-123" not in repr(agent)
 
 
@@ -1546,7 +1552,10 @@ def test_a_template_the_decoder_rejects_marks_the_row_short(
     # The entry, and a file after the template that is still read: its setting is kept.
     _write(
         tmp_path,
-        {"app/bot.py": KEYED_CLIENT, "app/tool.py": "import os\nos.getenv('TOOL_KEY')\n"},
+        {
+            "app/bot.py": KEYED_CLIENT,
+            "app/tool.py": "import os\nos.getenv('TOOL_KEY')\n",
+        },
     )
     (tmp_path / "app" / ".env.example").write_bytes(EVEN_UTF16_TEMPLATE)
     readable = describe_entry(tmp_path, "app/bot.py", "app", deadline=FOREVER)
@@ -2585,7 +2594,8 @@ def test_a_value_line_that_spells_an_sdk_name_adds_it(tmp_path: Path) -> None:
 def test_a_template_name_matches_exactly(tmp_path: Path) -> None:
     alone = tmp_path / "alone"
     _write(
-        alone, {"bot.py": KEYED_CLIENT, ".env.example": "openai_api_key=\nOpenAI_Api_Key=\n"}
+        alone,
+        {"bot.py": KEYED_CLIENT, ".env.example": "openai_api_key=\nOpenAI_Api_Key=\n"},
     )
     beside = tmp_path / "beside"
     _write(
@@ -2858,7 +2868,8 @@ def test_test_files_are_read_for_imports_but_never_agents(tmp_path: Path) -> Non
             "app/graph.py": GRAPH,
             "agents/agent.py": CLIENT,
             "agents/test_message_params.py": CLIENT,
-            "computer_use/tests/test_loop_hosted.py": GRAPH + "from app.graph import graph\n",
+            "computer_use/tests/test_loop_hosted.py": GRAPH
+            + "from app.graph import graph\n",
             "computer_use/tests/helpers/fake_agent.py": GRAPH,
             "lib/test/fixture.py": CLIENT,
             "lib/loop_test.py": GRAPH,
@@ -2879,11 +2890,24 @@ def test_test_files_are_read_for_imports_but_never_agents(tmp_path: Path) -> Non
 def test_a_side_helper_that_only_calls_a_model_is_dropped_beside_any_agent_outside_them(
     tmp_path: Path,
 ) -> None:
+    clients_only = tmp_path / "clients_only"
     _write(
-        tmp_path,
+        clients_only,
         {
             "pyproject.toml": "",
-            # Outside side folders, and only a client: still enough to drop the helpers.
+            # No framework agent anywhere: only a client outside side folders drops side helpers.
+            "pkg/core.py": CLIENT,
+            "examples/support_bot/prep_data.py": CLIENT,
+            "examples/support_bot/data/query_docs/handler.py": CLIENT,
+        },
+    )
+    with_framework_example = tmp_path / "with_framework_example"
+    _write(
+        with_framework_example,
+        {
+            "pyproject.toml": "",
+            # Outside side folders, and only a client: still enough to drop the helpers,
+            # while a stronger framework example in examples/ is kept.
             "pkg/core.py": CLIENT,
             "examples/support_bot/prep_data.py": CLIENT,
             "examples/support_bot/data/query_docs/handler.py": CLIENT,
@@ -2892,9 +2916,12 @@ def test_a_side_helper_that_only_calls_a_model_is_dropped_beside_any_agent_outsi
         },
     )
 
-    result = _walk(tmp_path)
-
-    assert {agent.entry: agent.sign for agent in result.agents} == {
+    assert {agent.entry: agent.sign for agent in _walk(clients_only).agents} == {
+        "pkg/core.py": "client",
+    }
+    assert {
+        agent.entry: agent.sign for agent in _walk(with_framework_example).agents
+    } == {
         "pkg/core.py": "client",
         "examples/airline/main.py": "framework",
     }
@@ -2934,7 +2961,10 @@ def test_an_examples_only_repository_still_lists_its_helpers(tmp_path: Path) -> 
 
     result = _walk(tmp_path)
 
-    assert sorted(_entries(result)) == ["examples/chat/run.py", "examples/summary/run.py"]
+    assert sorted(_entries(result)) == [
+        "examples/chat/run.py",
+        "examples/summary/run.py",
+    ]
     assert all(agent.side and agent.sign == "client" for agent in result.agents)
     assert not result.candidate_outside_side
 
@@ -2994,12 +3024,18 @@ def test_app_setting_names_outside_os_list_are_kept(tmp_path: Path) -> None:
     ("code", "expected"),
     [
         ("from openai import OpenAI\nclient = OpenAI()\n", ("OPENAI_API_KEY",)),
-        ("from openai import AsyncOpenAI\nAsyncOpenAI(\n    base_url=url,\n)\n", ("OPENAI_API_KEY",)),
+        (
+            "from openai import AsyncOpenAI\nAsyncOpenAI(\n    base_url=url,\n)\n",
+            ("OPENAI_API_KEY",),
+        ),
         ("from anthropic import Anthropic\nAnthropic()\n", ("ANTHROPIC_API_KEY",)),
         ("from mistralai import Mistral\nMistral()\n", ("MISTRAL_API_KEY",)),
         ("import cohere\ncohere.ClientV2()\n", ("CO_API_KEY",)),
         ("from groq import Groq\nGroq()\n", ("GROQ_API_KEY",)),
-        ("from google import genai\ngenai.Client()\n", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+        (
+            "from google import genai\ngenai.Client()\n",
+            ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        ),
         ("from google import genai\ngenai.Client(vertexai=True, project=p)\n", ()),
         ("import litellm\nlitellm.completion(model=m)\n", ()),
         ("from openai import AzureOpenAI\nAzureOpenAI()\n", ()),
@@ -3113,7 +3149,9 @@ def test_a_vertex_flag_in_the_code_drops_the_google_keys(tmp_path: Path) -> None
     assert agent.env_names == ("GOOGLE_GENAI_USE_VERTEXAI",)
 
 
-def test_a_false_vertex_flag_in_a_template_still_asks_for_google_keys(tmp_path: Path) -> None:
+def test_a_false_vertex_flag_in_a_template_still_asks_for_google_keys(
+    tmp_path: Path,
+) -> None:
     false_dir = tmp_path / "false_flag"
     true_dir = tmp_path / "true_flag"
     client = "from google import genai\ngenai.Client()\n"
@@ -3142,7 +3180,9 @@ def test_a_false_vertex_flag_in_a_template_still_asks_for_google_keys(tmp_path: 
     assert set(true_agent.env_names) == {"GOOGLE_GENAI_USE_VERTEXAI"}
 
 
-def test_tools_listed_by_name_are_counted_once_beside_decorated_ones(tmp_path: Path) -> None:
+def test_tools_listed_by_name_are_counted_once_beside_decorated_ones(
+    tmp_path: Path,
+) -> None:
     react = tmp_path / "react"
     _write(
         react,
@@ -3172,4 +3212,3 @@ def test_tools_listed_by_name_are_counted_once_beside_decorated_ones(tmp_path: P
     assert [agent.tools for agent in _walk(mixed).agents] == [3]
     described = describe_entry(mixed, "graph.py", "", deadline=FOREVER)
     assert described is not None and described.tools == 3
-

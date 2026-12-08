@@ -465,7 +465,8 @@ def test_side_rows_and_ai_rows_together_keep_fifty(tmp_path, checker, ai) -> Non
     # The last pair repeats a walk entry under a different folder.
     ai.outcome = _outcome(
         "pairs",
-        [("ai", f"ai/bot_{index:02d}.py") for index in range(30)] + [("", "examples/bot_00.py")],
+        [("ai", f"ai/bot_{index:02d}.py") for index in range(30)]
+        + [("", "examples/bot_00.py")],
     )
 
     assert _scan(_job(), source, tmp_path / "out") == 0
@@ -473,7 +474,9 @@ def test_side_rows_and_ai_rows_together_keep_fifty(tmp_path, checker, ai) -> Non
     document = _agents(tmp_path / "out")
     assert len(document["agents"]) == 50
     assert document["truncated"] is True
-    repeated = [agent for agent in document["agents"] if agent["entry"] == "examples/bot_00.py"]
+    repeated = [
+        agent for agent in document["agents"] if agent["entry"] == "examples/bot_00.py"
+    ]
     assert [agent["subfolder"] for agent in repeated] == ["examples"]
     assert AI_SENTENCE not in repeated[0]["evidence"]
     # 30 walk rows and 30 new AI rows; the repeated entry is never checked.
@@ -992,10 +995,13 @@ def test_an_uploads_model_row_in_a_side_folder_loses_to_a_python_client(tmp_path
 
 
 @pytest.mark.parametrize("helper", sorted(HELPERS))
-def test_hints_count_the_model_helpers_outside_side_folders(tmp_path, ai, helper) -> None:
+def test_hints_count_the_model_helpers_outside_side_folders(
+    tmp_path, ai, helper
+) -> None:
     source = _write(
         # A framework agent, so the side row stays beside the helper outside side folders.
-        tmp_path / "source", {**_beside_a_script_agent(helper), "examples/bot.py": GRAPH}
+        tmp_path / "source",
+        {**_beside_a_script_agent(helper), "examples/bot.py": GRAPH},
     )
 
     assert _read_mode("github", source, tmp_path / "out") == 0
