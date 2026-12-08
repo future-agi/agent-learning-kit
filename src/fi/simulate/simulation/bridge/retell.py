@@ -267,7 +267,9 @@ class RetellWebCallConnector(ProviderConnector):
             raise RetellWebCallError("retell_webcall_response_invalid") from exc
         except aiohttp.ClientConnectionError as exc:
             # Refused or reset before Retell answered: it passes, so the case is retried.
-            raise RetellWebCallError("retell_webcall_create_failed", transient=True) from exc
+            raise RetellWebCallError(
+                "retell_webcall_create_failed", transient=True
+            ) from exc
         except aiohttp.ClientError as exc:
             raise RetellWebCallError("retell_webcall_create_failed") from exc
         if not isinstance(payload, dict):
@@ -331,7 +333,9 @@ class RetellWebCallConnector(ProviderConnector):
         except (aiohttp.ContentTypeError, ValueError) as exc:
             raise RetellWebCallError("retell_webcall_session_response_invalid") from exc
         except aiohttp.ClientConnectionError as exc:
-            raise RetellWebCallError("retell_webcall_session_failed", transient=True) from exc
+            raise RetellWebCallError(
+                "retell_webcall_session_failed", transient=True
+            ) from exc
         except aiohttp.ClientError as exc:
             raise RetellWebCallError("retell_webcall_session_failed") from exc
         session_id = answer.get("session_id") if isinstance(answer, dict) else None
