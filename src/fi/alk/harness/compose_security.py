@@ -20,7 +20,16 @@ _ENV_FILES_KEY = "x-alk-env-files"
 # ``env_file``, read from the files themselves. ``*`` stands for a file that could not be parsed
 # but names one. Like ``_ENV_FILES_KEY`` it is the harness's own and never reaches the run.
 _ENV_FILE_DECLARED_KEY = "x-alk-env-file-declared"
-_HARNESS_KEYS = (_ENV_FILES_KEY, _ENV_FILE_DECLARED_KEY)
+# The files the project itself is read from (Compose files and their ``.env``), and what in them
+# is refused outright. The harness's own, like the two above.
+_MODEL_FILES_KEY = "x-alk-model-files"
+_FILE_REFUSALS_KEY = "x-alk-file-refusals"
+_HARNESS_KEYS = (
+    _ENV_FILES_KEY,
+    _ENV_FILE_DECLARED_KEY,
+    _MODEL_FILES_KEY,
+    _FILE_REFUSALS_KEY,
+)
 
 
 def _env_file_paths(entries: Any) -> list[str]:
@@ -327,12 +336,43 @@ _ALLOWED_BUILD_FIELDS = frozenset(
 )
 
 
+def _host_path(volume: Any) -> str | None:
+    """The host path a mount takes, as Compose reads it: a bind's source. None for a named or
+    unnamed volume and for tmpfs."""
+    if isinstance(volume, dict):
+        if str(volume.get("type") or "bind") != "bind":
+            return None
+        return str(volume.get("source") or "")
+    source, separator, _ = str(volume).partition(":")
+    if not separator or not source.startswith(("/", ".", "~")):
+        return None
+    return source
+
+
+def _is_read_only(volume: Any) -> bool:
+    if isinstance(volume, dict):
+        return volume.get("read_only") is True
+    parts = str(volume).split(":")
+    return len(parts) > 2 and "ro" in parts[2].split(",")
+
+
+def _may_bind(source: str, roots: tuple[str, ...]) -> bool:
+    """A bind takes the job's own folders, or ``/dev/null``, which repositories use as a
+    placeholder for a credential file."""
+    if source == "/dev/null":
+        return _readings(source) == (source, source)
+    return bool(roots) and not source.startswith("~") and _inside_source(source, roots)
+
+
 def _inside_source(path: Any, roots: tuple[str, ...], base: str | None = None) -> bool:
     """True when ``path`` resolves inside one of the job's folders (its source, then the folder of
     its compose file). A relative path is read from ``base``, a folder of the first root. A URL is
     never inside, and with no folder given nothing absolute is."""
     text = str(path)
-    if not text or "://" in text or text.startswith("git@"):
+    # A name with ``$`` is not the name Compose will use once it has substituted.
+    if not text or "$" in text or "$" in (base or ""):
+        return False
+    if "://" in text or text.startswith("git@"):
         return False
     anchor = roots[0] if roots else "/.alk-no-source"
     readings = _readings(posixpath.join(anchor, base or "", text))
@@ -343,22 +383,36 @@ def _inside_source(path: Any, roots: tuple[str, ...], base: str | None = None) -
     )
 
 
-def _cache_path_is_outside(entry: Any, key: str, roots: tuple[str, ...]) -> bool:
-    """A ``type=local`` cache entry reads (``src``) or writes (``dest``) a path on the host."""
+def _cache_fields(entry: Any) -> dict[str, str] | None:
+    """A cache entry's fields by lower-cased name, or None when it is not one readable record."""
     if isinstance(entry, dict):
         pairs = [(str(name), str(value)) for name, value in entry.items()]
     else:
         # The builder reads an entry as a CSV record, so a field may be quoted and spaces around
         # a name or value do not count; its names are case-insensitive.
+        if "\r" in str(entry) or "\n" in str(entry):
+            return None
         try:
             record = next(csv.reader([str(entry)], skipinitialspace=True), [])
         except csv.Error:
-            record = str(entry).split(",")
+            return None
         pairs = [tuple(field.split("=", 1)) for field in record if "=" in field]
-    fields = {name.strip().lower(): value.strip() for name, value in pairs}
-    if fields.get("type", "").lower() != "local":
-        return False
-    return not _inside_source(fields.get(key, ""), roots)
+    return {name.strip().lower(): value.strip() for name, value in pairs}
+
+
+def _cache_path(entry: Any, key: str) -> str | None:
+    """The host path of a ``type=local`` cache entry: ``src`` is read, ``dest`` written."""
+    fields = _cache_fields(entry)
+    if fields is None or fields.get("type", "").lower() != "local":
+        return None
+    return fields.get(key, "")
+
+
+def _cache_path_is_outside(entry: Any, key: str, roots: tuple[str, ...]) -> bool:
+    if _cache_fields(entry) is None:
+        return True
+    path = _cache_path(entry, key)
+    return path is not None and not _inside_source(path, roots)
 
 
 def _names_own_file(
@@ -425,6 +479,76 @@ def _build_violations(
             _cache_path_is_outside(entry, path_key, roots) for entry in entries
         ):
             found.append(f"{name}: build.{key}")
+    return found
+
+
+def _build_paths(build: Any) -> list[str]:
+    """The host paths a ``build`` reads or writes."""
+    if isinstance(build, str):
+        build = {"context": build}
+    if not isinstance(build, dict):
+        return []
+    context = str(build.get("context") or ".")
+    paths = [context]
+    if build.get("dockerfile"):
+        paths.append(posixpath.join(context, str(build["dockerfile"])))
+    contexts = build.get("additional_contexts") or {}
+    if isinstance(contexts, list):
+        contexts = dict(
+            str(item).split("=", 1) for item in contexts if "=" in str(item)
+        )
+    if isinstance(contexts, dict):
+        paths.extend(
+            str(value)
+            for value in contexts.values()
+            if not str(value).startswith(("service:", "docker-image://"))
+        )
+    for key, path_key in (("cache_from", "src"), ("cache_to", "dest")):
+        entries = build.get(key) or []
+        for entry in entries if isinstance(entries, list) else [entries]:
+            if (path := _cache_path(entry, path_key)) is not None:
+                paths.append(path)
+    return paths
+
+
+def _writable_mount_violations(
+    config: dict[str, Any], roots: tuple[str, ...]
+) -> list[str]:
+    """Refuse a writable bind that holds anything else the project reads. Services may share one
+    writable folder, but not mount something from inside another's."""
+    if not roots:
+        return []
+    read = [str(path) for path in config.get(_MODEL_FILES_KEY) or ()]
+    for key in ("secrets", "configs"):
+        specs = config.get(key)
+        for spec in specs.values() if isinstance(specs, dict) else ():
+            if isinstance(spec, dict) and spec.get("file"):
+                read.append(str(spec["file"]))
+    mounts: list[tuple[str, str, bool]] = []
+    for name, service in config["services"].items():
+        for volume in service.get("volumes") or []:
+            if source := _host_path(volume):
+                mounts.append((name, source, not _is_read_only(volume)))
+        read.extend(_env_file_paths(service.get("env_file")))
+        read.extend(_env_file_paths((config.get(_ENV_FILES_KEY) or {}).get(name)))
+        read.extend(_build_paths(service.get("build")))
+
+    def places(path: str) -> tuple[str, ...]:
+        return _readings(posixpath.join(roots[0], path)) or ()
+
+    read_at = {place for path in read for place in places(path)}
+    mounted_at = {place for _, source, _ in mounts for place in places(source)}
+    found = []
+    for name, source, writable in mounts:
+        if not writable:
+            continue
+        for top in places(source):
+            below = top.rstrip("/") + "/"
+            if top in read_at or any(
+                place.startswith(below) for place in read_at | mounted_at
+            ):
+                found.append(f"{name}: writable mount holds a path the project reads")
+                break
     return found
 
 
@@ -631,6 +755,9 @@ def _validate_compose_security(
                 continue  # already reported above
             violations.append(f"{name}: field {key} is not allowed")
         for volume in service.get("volumes") or []:
+            source_path = _host_path(volume)
+            if source_path is not None and not _may_bind(source_path, roots):
+                violations.append(f"{name}: mount outside the project")
             if _mounts_kernel_folder(volume, root):
                 violations.append(f"{name}: /proc or /sys mount")
             if _mounts_docker_socket(volume, root):
@@ -643,6 +770,8 @@ def _validate_compose_security(
                 "tmpfs",
             }:
                 violations.append(f"{name}: volume type")
+    violations.extend(_writable_mount_violations(config, roots))
+    violations.extend(str(refusal) for refusal in config.get(_FILE_REFUSALS_KEY) or ())
     project = str(config.get("name") or "")
     for key, spec in (config.get("volumes") or {}).items():
         if not isinstance(spec, dict):

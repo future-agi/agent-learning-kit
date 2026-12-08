@@ -37,8 +37,11 @@ import yaml
 from .compose_security import (
     _ENV_FILE_DECLARED_KEY,
     _ENV_FILES_KEY,
+    _FILE_REFUSALS_KEY,
     _HARNESS_KEYS,
+    _MODEL_FILES_KEY,
     _env_file_paths,
+    _inside_source,
     _validate_compose_security,
 )
 from .packaging import PackagingKind, inspect_packaging
@@ -822,7 +825,12 @@ def _config(
         if isinstance(service, dict)
         and (listed := _env_file_paths(service.get("env_file")))
     }
-    value[_ENV_FILE_DECLARED_KEY] = sorted(_declared_env_file_services(environment))
+    read: set[str] = set()
+    refused: set[str] = set()
+    declared = _declared_env_file_services(environment, read, refused)
+    value[_ENV_FILE_DECLARED_KEY] = sorted(declared)
+    value[_MODEL_FILES_KEY] = sorted(read)
+    value[_FILE_REFUSALS_KEY] = sorted(refused)
     return value
 
 
@@ -846,104 +854,140 @@ def _construct_tagged(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> 
 _TagLoader.add_multi_constructor("!", _construct_tagged)
 
 
-def _declared_env_file_services(environment: ProvisionedEnvironment) -> set[str]:
+def _declared_env_file_services(
+    environment: ProvisionedEnvironment,
+    read: set[str] | None = None,
+    refused: set[str] | None = None,
+) -> set[str]:
     """Services that have an ``env_file`` in the raw Compose files, whatever the render says.
 
     Reads the file, the override and every local file named by ``include`` or ``extends``,
     recursively. A file that cannot be parsed but contains the text ``env_file`` counts as
     naming one for every service (``*``); one that cannot be read at all contributes nothing,
     because Compose could not read it either.
+
+    ``read`` collects those files and their ``.env``; ``refused`` what no project may do: a file
+    that is not readable YAML, an ``include`` or ``.env`` that leads out of the job, or an
+    ``include`` with its own ``env_file``.
     """
+    read = set() if read is None else read
+    refused = set() if refused is None else refused
+    roots = _source_roots(environment)
     found: set[str] = set()
     seen: set[str] = set()
-    documents: dict[str, dict[str, Any] | None] = {}
+    documents: dict[str, list[dict[str, Any]]] = {}
 
-    def load(path: str) -> dict[str, Any] | None:
+    def load(path: str) -> list[dict[str, Any]]:
         if path not in documents:
+            documents[path] = []
             try:
                 text = Path(path).read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError, ValueError):
-                documents[path] = None
-                return None
+                return []
             try:
-                document = yaml.load(text, Loader=_TagLoader)
+                loaded = list(yaml.load_all(text, Loader=_TagLoader))
             except yaml.YAMLError:
-                document = None
+                refused.add("Compose file is not readable YAML")
                 if "env_file" in text:
                     found.add("*")
-            documents[path] = document if isinstance(document, dict) else None
+                return []
+            documents[path] = [item for item in loaded if isinstance(item, dict)]
         return documents[path]
+
+    def services_of(path: str) -> list[tuple[str, dict[str, Any]]]:
+        return [
+            (str(name), service)
+            for document in load(path)
+            if isinstance(document.get("services"), dict)
+            for name, service in document["services"].items()
+            if isinstance(service, dict)
+        ]
 
     def has_env_file(path: str, name: str, trail: frozenset[tuple[str, str]]) -> bool:
         """True when service ``name`` of ``path`` has an env_file itself or through extends."""
         if (path, name) in trail:
             return False
-        document = load(path)
-        services = document.get("services") if document else None
-        service = services.get(name) if isinstance(services, dict) else None
-        if not isinstance(service, dict):
-            return False
-        if _env_file_paths(service.get("env_file")):
-            return True
-        extends = service.get("extends")
-        if isinstance(extends, str):
-            extends = {"service": extends}
-        if not isinstance(extends, dict) or not extends.get("service"):
-            return False
-        target = path
-        if extends.get("file"):
-            target = os.path.normpath(
-                os.path.join(os.path.dirname(path), str(extends["file"]))
-            )
-        return has_env_file(target, str(extends["service"]), trail | {(path, name)})
+        for candidate, service in services_of(path):
+            if candidate != name:
+                continue
+            if _env_file_paths(service.get("env_file")):
+                return True
+            extends = service.get("extends")
+            if isinstance(extends, str):
+                extends = {"service": extends}
+            if not isinstance(extends, dict) or not extends.get("service"):
+                continue
+            target = path
+            if extends.get("file"):
+                target = os.path.normpath(
+                    os.path.join(os.path.dirname(path), str(extends["file"]))
+                )
+            if has_env_file(target, str(extends["service"]), trail | {(path, name)}):
+                return True
+        return False
 
-    def walk(path: str) -> None:
+    def dot_env(folder: str) -> None:
+        path = os.path.join(folder, ".env")
+        read.add(path)
+        if not _inside_source(path, roots):
+            refused.add("a .env outside the project")
+
+    def walk(path: str, folder: str) -> None:
         path = os.path.normpath(path)
         if path in seen:
             return
         seen.add(path)
-        document = load(path)
-        if not document:
-            return
-        services = document.get("services")
-        if isinstance(services, dict):
-            for name in services:
-                if has_env_file(path, str(name), frozenset()):
-                    found.add(str(name))
-                service = services[name]
-                extends = service.get("extends") if isinstance(service, dict) else None
-                if isinstance(extends, dict) and extends.get("file"):
-                    walk(os.path.join(os.path.dirname(path), str(extends["file"])))
-        includes = document.get("include") or []
-        if not isinstance(includes, list):
-            includes = [includes]
-        for entry in includes:
-            targets = entry.get("path") if isinstance(entry, dict) else entry
-            if not isinstance(targets, list):
-                targets = [targets]
-            for target in targets:
-                if isinstance(target, str) and target and "://" not in target:
-                    walk(os.path.join(os.path.dirname(path), target))
+        read.add(path)
+        for name, service in services_of(path):
+            if has_env_file(path, name, frozenset()):
+                found.add(name)
+            extends = service.get("extends")
+            if isinstance(extends, dict) and extends.get("file"):
+                target = os.path.join(os.path.dirname(path), str(extends["file"]))
+                walk(target, os.path.dirname(target))
+        for document in load(path):
+            includes = document.get("include") or []
+            for entry in includes if isinstance(includes, list) else [includes]:
+                include(entry, folder)
 
+    def include(entry: Any, folder: str) -> None:
+        spec = entry if isinstance(entry, dict) else {"path": entry}
+        if spec.get("env_file"):
+            refused.add("include with env_file")
+        targets = spec.get("path")
+        targets = targets if isinstance(targets, list) else [targets]
+        project = str(spec.get("project_directory") or "")
+        if project and not _inside_source(project, roots, base=folder):
+            refused.add("include outside the project")
+        for target in targets:
+            if not isinstance(target, str) or not target:
+                continue
+            if not _inside_source(target, roots, base=folder):
+                refused.add("include outside the project")
+                continue
+            path = os.path.join(folder, target)
+            own = os.path.join(folder, project) if project else os.path.dirname(path)
+            dot_env(own)
+            walk(path, own)
+
+    compose_folder = os.path.dirname(
+        os.path.join(environment.source, environment.compose_file)
+    )
+    dot_env(compose_folder)
     for name in (environment.compose_file, environment.compose_override_file):
         if name:
-            walk(os.path.join(environment.source, name))
+            walk(os.path.join(environment.source, name), compose_folder)
     # The harness's own override drops a dotenv the upload does not carry, so Compose reads none
     # for that service. Only this file's reset counts, not one in a submitted file.
     if environment.compose_override_file:
-        override = load(
-            os.path.normpath(
-                os.path.join(environment.source, environment.compose_override_file)
-            )
+        override = os.path.normpath(
+            os.path.join(environment.source, environment.compose_override_file)
         )
-        services = (override or {}).get("services")
-        if isinstance(services, dict):
-            found -= {
-                str(name)
-                for name, service in services.items()
-                if isinstance(service, dict)
-                and isinstance(service.get("env_file"), _Reset)
-            }
+        found -= {
+            name
+            for name, service in services_of(override)
+            if isinstance(service.get("env_file"), _Reset)
+        }
     return found
 
 

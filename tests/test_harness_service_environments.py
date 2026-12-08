@@ -2428,7 +2428,6 @@ def test_a_named_volume_that_reaches_outside_the_project_is_rejected(config, exp
             volumes=[
                 {"type": "volume", "source": "data", "target": "/h"},
                 {"type": "tmpfs", "target": "/t"},
-                {"type": "bind", "source": "/srv/data", "target": "/b"},
                 {
                     "type": "volume",
                     "source": "data",
@@ -3256,16 +3255,18 @@ def test_a_bind_under_proc_or_sys_is_rejected(source, form):
 
 
 @pytest.mark.parametrize("source", ["/procfs", "/system", "/srv/proc", "/sysdata/x"])
-def test_a_bind_beside_proc_or_sys_is_accepted(source):
-    _validate_compose_security(
-        {
-            "services": {
-                "agent": {
-                    "volumes": [{"type": "bind", "source": source, "target": "/h"}]
+def test_a_bind_beside_proc_or_sys_is_not_taken_for_them(source):
+    with pytest.raises(ProvisionError, match="agent: mount outside") as error:
+        _validate_compose_security(
+            {
+                "services": {
+                    "agent": {
+                        "volumes": [{"type": "bind", "source": source, "target": "/h"}]
+                    }
                 }
             }
-        }
-    )
+        )
+    assert "/proc or /sys" not in str(error.value)
 
 
 # --- runtime sockets by what the path is ----------------------------------------------------
@@ -3630,7 +3631,15 @@ def _mount(path, form, read_only=True):
 
 @pytest.mark.parametrize(
     "path",
-    ["/srv/data", "/var/lib/docker", "/dev", "/tmp", "../other-job", "./out", "~/canary"],
+    [
+        "/srv/data",
+        "/var/lib/docker",
+        "/dev",
+        "/tmp",
+        "../other-job",
+        "./out",
+        "~/canary",
+    ],
 )
 @pytest.mark.parametrize("form", ["long", "short"])
 def test_a_bind_outside_the_job_is_refused(tmp_path, path, form):
@@ -3650,7 +3659,9 @@ def test_a_bind_outside_the_job_is_refused(tmp_path, path, form):
         {"type": "tmpfs", "target": "/h"},
     ],
 )
-def test_the_jobs_own_folder_dev_null_and_unnamed_volumes_are_accepted(tmp_path, volume):
+def test_the_jobs_own_folder_dev_null_and_unnamed_volumes_are_accepted(
+    tmp_path, volume
+):
     _validate_compose_security(_svc(volumes=[volume]), str(_job_folder(tmp_path)))
 
 
@@ -3720,7 +3731,10 @@ _PLAIN = "services:\n  db:\n    image: y\n"
     [
         ("  - path: inner.yml\n    env_file: vars.env\n", "include with env_file"),
         ("  - ../other-job/inner.yml\n", "include outside the project"),
-        ("  - path: inner.yml\n    project_directory: ..\n", "include outside the project"),
+        (
+            "  - path: inner.yml\n    project_directory: ..\n",
+            "include outside the project",
+        ),
         ("  - https://example.invalid/compose.yml\n", "include outside the project"),
         ("  - linked/inner.yml\n", ".env outside the project"),
     ],
@@ -3824,4 +3838,3 @@ def test_services_may_share_one_writable_folder(tmp_path):
     _validate_compose_security(
         {"services": {"agent": shared, "worker": shared}}, str(tmp_path)
     )
-
