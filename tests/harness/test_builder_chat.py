@@ -7048,3 +7048,158 @@ def test_check_health_prove_scales_budget_past_1800_for_large_suite(tmp_path, mo
     assert len(seen_budgets) == 1
     assert seen_budgets[0] > 1800.0
     assert seen_budgets[0] == 3300.0
+
+
+def test_suite_budget_cap_derives_from_authoring_max_duration_env(monkeypatch):
+    from fi.alk.harness.progress import (
+        AUTHORING_MAX_DURATION_ENV,
+        suite_budget_cap_seconds,
+        suite_budget_seconds,
+    )
+
+    monkeypatch.delenv(AUTHORING_MAX_DURATION_ENV, raising=False)
+    assert suite_budget_cap_seconds() == 3400.0
+    assert suite_budget_seconds(5000) == 3400.0
+
+    for invalid in ("", "not-a-number", "0", "-100", "nan", "inf"):
+        monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, invalid)
+        assert suite_budget_cap_seconds() == 3400.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "3600")
+    assert suite_budget_cap_seconds() == 3400.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "10800")
+    assert suite_budget_cap_seconds() == 10600.0
+    assert suite_budget_seconds(343) == 10590.0
+    assert suite_budget_seconds(344) == 10600.0
+    assert suite_budget_seconds(5000) == 10600.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "1200")
+    assert suite_budget_cap_seconds() == 1800.0
+
+
+def test_nudge_report_update_and_end_of_turn_recheck_share_one_guard(tmp_path, monkeypatch):
+    import threading
+
+    from fi.alk.harness import nudge, progress
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[dict] = []
+
+    def slow_report_update(*args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            entered.set()
+            release.wait(timeout=5.0)
+        return {"passed": True, "restore_failed": []}
+
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    runtime._nudge = {
+        "stage": nudge.SUITE,
+        "summary": "Check suite after agent update",
+        "from_version": "1",
+        "to_version": "2",
+    }
+    nudge_stage = asyncio.run(runtime._open_builder())
+    report = next(
+        one for one in nudge_stage.spec.servers[nudge.NUDGE_SERVER].tools if one.name == "report_update"
+    )
+
+    monkeypatch.setattr(nudge, "report_update", slow_report_update)
+    orig_run_blocking = progress.run_blocking_with_progress
+
+    async def short_timeout(*args, **kwargs):
+        kwargs["max_duration_seconds"] = 0.05
+        kwargs["keepalive_interval"] = 0.0
+        return await orig_run_blocking(*args, **kwargs)
+
+    monkeypatch.setattr(nudge, "run_blocking_with_progress", short_timeout)
+
+    async def exercise():
+        res = await report.handler({"changed": True, "notes": "tool call"})
+        assert res.get("is_error") is True
+        assert "timed out" in res["content"][0]["text"].lower()
+        assert entered.is_set()
+        assert runtime._nudge_guard.is_running()
+
+        runtime._nudge_dirty = True
+        runtime._nudge_reported = {"changed": True, "notes": "after"}
+        await runtime._report_again_if_written()
+        assert len(calls) == 1
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_step_guard_grace_period_raises_abandoned_and_fails_build_cleanly(tmp_path, monkeypatch):
+    import threading
+
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.progress import (
+        StepAbandonedError,
+        StepGuard,
+        StepInFlightError,
+        run_blocking_with_progress,
+    )
+
+    guard = StepGuard("scenario admission", grace_seconds=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def stuck_writer(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=5.0)
+        return {"content": [{"type": "text", "text": "Kept"}], "is_error": False}
+
+    async def exercise_guard():
+        with pytest.raises(TimeoutError):
+            await run_blocking_with_progress(
+                stuck_writer,
+                max_duration_seconds=0.03,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        assert entered.is_set()
+        with pytest.raises(StepInFlightError, match="still stopping"):
+            await run_blocking_with_progress(
+                stuck_writer,
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        await asyncio.sleep(0.06)
+        with pytest.raises(StepAbandonedError, match="retry the build"):
+            await run_blocking_with_progress(
+                stuck_writer,
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+
+    try:
+        asyncio.run(exercise_guard())
+    finally:
+        release.set()
+
+    # Also verify a tool caller records a retryable FAILURE_FILE when StepAbandonedError hits.
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    stage = asyncio.run(runtime._open_builder())
+    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+    kept = scenario_tools.load_scenarios(runtime.workspace)
+    payload = kept[0].model_dump(mode="json")
+
+    async def always_abandoned(*args, **kwargs):
+        raise StepAbandonedError("Previous scenario admission is stuck and cannot be stopped; retry the build.")
+
+    monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", always_abandoned)
+    res = asyncio.run(submit.handler(dict(payload)))
+    assert res.get("is_error") is True
+    assert "retry the build" in res["content"][0]["text"].lower()
+    failure = json.loads((runtime.workspace / FAILURE_FILE).read_text(encoding="utf-8"))
+    assert failure["code"] == "step_abandoned"
+    assert failure["retryable"] is True
+    assert "retry the build" in failure["message"].lower()

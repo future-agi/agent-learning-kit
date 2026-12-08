@@ -30,14 +30,17 @@ from .catalogue import (
     validate_sub_goal,
 )
 from .contract import validate_contract
+from .failure_file import write_retryable_timeout_failure
 from .outbound import _redact_validation_error
 from .proofs import load_proofs, record_proof, record_unprovable
 from .progress import (
     AsyncProgressBridge,
+    StepAbandonedError,
     StepGuard,
     report_progress,
     run_blocking_with_progress,
     suite_budget_seconds,
+    tool_error_result,
     with_tool_timeout,
 )
 from .prove import (
@@ -1148,6 +1151,7 @@ def nudge_server(
     reported: dict[str, Any] | None = None,
     world: dict[str, Any] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
+    report_guard: StepGuard | None = None,
 ) -> ToolServer:
     """``retire_sub_goal`` and ``report_update`` for one nudge turn.
 
@@ -1201,7 +1205,7 @@ def nudge_server(
         )
         return _err(said) if said.startswith("Not retired") else _ok(said)
 
-    report_guard = StepGuard("suite update check")
+    guard = report_guard if report_guard is not None else StepGuard("suite update check")
 
     @tool(
         "report_update",
@@ -1225,17 +1229,21 @@ def nudge_server(
             "restored": restored,
             "unrestorable": unrestorable,
         }
-        suite_count = len(kept) if kept is not None else len(before)
-        result = await run_blocking_with_progress(
-            report_update,
-            workspace,
-            nudge=nudge,
-            max_duration_seconds=suite_budget_seconds(suite_count),
-            progress_factory=progress_factory,
-            keepalive_message="checking updated suite",
-            guard=report_guard,
-            **done,
-        )
+        suite_count = len(kept) if kept is not None else len(before or {})
+        try:
+            result = await run_blocking_with_progress(
+                report_update,
+                workspace,
+                nudge=nudge,
+                max_duration_seconds=suite_budget_seconds(suite_count),
+                progress_factory=progress_factory,
+                keepalive_message="checking updated suite",
+                guard=guard,
+                **done,
+            )
+        except StepAbandonedError as exc:
+            write_retryable_timeout_failure(workspace, code="step_abandoned", message=str(exc))
+            return tool_error_result(str(exc))
         if kept is not None and result["restore_failed"]:
             # Saving the session's list again must not bring a failed restore back.
             out = {one["key"] for one in result["restore_failed"]}

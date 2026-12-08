@@ -34,15 +34,18 @@ from fi.simulate.simulation.call_actors import (
 )
 
 from .backends import MOST_WORKERS_AT_ONCE, tool, tool_server
-from .job import actors_on, current_actors_switch
+from .failure_file import write_retryable_timeout_failure
+from .job import HarnessStage, actors_on, current_actors_switch
 
 from .amend import add_rule, drop_rule, fix_tool, set_worker_tools, widen
 from .progress import (
     AsyncProgressBridge,
+    StepAbandonedError,
     StepGuard,
     report_progress,
     run_blocking_with_progress,
     suite_budget_seconds,
+    tool_error_result,
     with_tool_timeout,
 )
 from .background_noise import place_for, places
@@ -4065,42 +4068,51 @@ def scenario_tools(
             args, attached, catalogue, postgres_proof, progress_factory=progress_factory
         ):
             return _refuse(said)
-        result = await run_blocking_with_progress(
-            accept_scenario,
-            args,
-            world_root=world_root,
-            catalogue=catalogue,
-            kept=kept,
-            simulator_prompt=simulator_prompt,
-            hard_constraints=contract.hard_constraints,
-            allow_empty_solution=tool_free_target or (
-                reviewed is not None
-                and SOURCE_FIXTURE in (args.get("fixture") or {})
-                and bool(args.get("sub_goals"))
-                and all(
-                    (goal := catalogue.named(name)) and goal.conversation_only()
-                    for name in args["sub_goals"]
-                )
-            ),
-            persist=can_save,
-            rename_on_collision=rename_on_collision,
-            vocabulary=target.get("keywords"),
-            spoken=_is_spoken(contract),
-            instructions="\n".join(
-                [contract.system_prompt_excerpt, *contract.hard_constraints]
-            ),
-            call_actor_list=load_call_actors(destination),
-            tools=set(contract.tool_names()),
-            used=used,
-            attached=attached,
-            service_tools=_service_tools(contract),
-            guard=accept_guard,
-            read_tools=_read_tools(contract),
-            case_key=reviewed is not None,
-            max_duration_seconds=600.0,
-            progress_factory=progress_factory,
-            keepalive_message="proving scenario",
-        )
+        try:
+            result = await run_blocking_with_progress(
+                accept_scenario,
+                args,
+                world_root=world_root,
+                catalogue=catalogue,
+                kept=kept,
+                simulator_prompt=simulator_prompt,
+                hard_constraints=contract.hard_constraints,
+                allow_empty_solution=tool_free_target or (
+                    reviewed is not None
+                    and SOURCE_FIXTURE in (args.get("fixture") or {})
+                    and bool(args.get("sub_goals"))
+                    and all(
+                        (goal := catalogue.named(name)) and goal.conversation_only()
+                        for name in args["sub_goals"]
+                    )
+                ),
+                persist=can_save,
+                rename_on_collision=rename_on_collision,
+                vocabulary=target.get("keywords"),
+                spoken=_is_spoken(contract),
+                instructions="\n".join(
+                    [contract.system_prompt_excerpt, *contract.hard_constraints]
+                ),
+                call_actor_list=load_call_actors(destination),
+                tools=set(contract.tool_names()),
+                used=used,
+                attached=attached,
+                service_tools=_service_tools(contract),
+                guard=accept_guard,
+                read_tools=_read_tools(contract),
+                case_key=reviewed is not None,
+                max_duration_seconds=600.0,
+                progress_factory=progress_factory,
+                keepalive_message="proving scenario",
+            )
+        except StepAbandonedError as exc:
+            write_retryable_timeout_failure(
+                destination,
+                code="step_abandoned",
+                message=str(exc),
+                stage=HarnessStage.GENERATING_SCENARIOS,
+            )
+            return tool_error_result(str(exc))
         if not result.get("is_error"):
             exploration["since_submit"] = 0
             if dealt := deals.get(deal):
@@ -5163,20 +5175,29 @@ def scenario_tools(
             return await renamed(held, name)
 
     async def renamed(held: Scenario, name: str) -> dict[str, Any]:
-        result = await run_blocking_with_progress(
-            accept_scenario,
-            {**held.model_dump(), "name": name},
-            world_root=world_root,
-            catalogue=catalogue,
-            kept=kept,
-            persist=can_save,
-            used=used,
-            renaming=True,
-            max_duration_seconds=600.0,
-            progress_factory=progress_factory,
-            keepalive_message="renaming scenario",
-            guard=accept_guard,
-        )
+        try:
+            result = await run_blocking_with_progress(
+                accept_scenario,
+                {**held.model_dump(), "name": name},
+                world_root=world_root,
+                catalogue=catalogue,
+                kept=kept,
+                persist=can_save,
+                used=used,
+                renaming=True,
+                max_duration_seconds=600.0,
+                progress_factory=progress_factory,
+                keepalive_message="renaming scenario",
+                guard=accept_guard,
+            )
+        except StepAbandonedError as exc:
+            write_retryable_timeout_failure(
+                destination,
+                code="step_abandoned",
+                message=str(exc),
+                stage=HarnessStage.GENERATING_SCENARIOS,
+            )
+            return tool_error_result(str(exc))
         if result.get("is_error"):
             said = str((result.get("content") or [{}])[0].get("text") or "")
             seen = _count_refusal(refused, held.name, said)

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import math
+import os
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
@@ -19,6 +21,9 @@ DEFAULT_SUITE_BUDGET_BASE_SECONDS = 300.0
 DEFAULT_SUITE_BUDGET_PER_ITEM_SECONDS = 30.0
 DEFAULT_SUITE_BUDGET_MIN_SECONDS = 1800.0
 DEFAULT_SUITE_BUDGET_MAX_SECONDS = 3400.0
+DEFAULT_SUITE_BUDGET_MARGIN_SECONDS = 200.0
+AUTHORING_MAX_DURATION_ENV = "ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS"
+DEFAULT_STEP_GRACE_SECONDS = 15.0
 
 _PROGRESS_REPORTER: contextvars.ContextVar[ProgressReporter | None] = contextvars.ContextVar(
     "alk_progress_reporter", default=None
@@ -153,13 +158,24 @@ class StepInFlightError(RuntimeError):
     """Raised when an abandoned worker thread for a mutating step is still alive."""
 
 
+class StepAbandonedError(RuntimeError):
+    """Raised when an abandoned worker thread remains stuck past the grace period."""
+
+
 class StepGuard:
     """Tracks whether a blocking worker thread for a mutating step is still alive."""
 
-    def __init__(self, label: str = "step") -> None:
+    def __init__(
+        self,
+        label: str = "step",
+        *,
+        grace_seconds: float = DEFAULT_STEP_GRACE_SECONDS,
+    ) -> None:
         self._label = label
+        self._grace_seconds = max(0.0, float(grace_seconds))
         self._lock = threading.Lock()
         self._active_done: threading.Event | None = None
+        self._abandoned_at: float | None = None
 
     @property
     def label(self) -> str:
@@ -170,16 +186,53 @@ class StepGuard:
         with self._lock:
             return self._active_done is not None and not self._active_done.is_set()
 
+    def mark_abandoned(self) -> None:
+        """Record when the current in-flight worker thread was abandoned on timeout."""
+        with self._lock:
+            if (
+                self._active_done is not None
+                and not self._active_done.is_set()
+                and self._abandoned_at is None
+            ):
+                self._abandoned_at = time.monotonic()
+
     def try_acquire(self) -> threading.Event:
-        """Claim this step if idle, or raise StepInFlightError while the previous thread is alive."""
+        """Claim this step if idle, or raise StepInFlightError / StepAbandonedError."""
         with self._lock:
             if self._active_done is not None and not self._active_done.is_set():
+                now = time.monotonic()
+                if self._abandoned_at is None:
+                    self._abandoned_at = now
+                elif now - self._abandoned_at >= self._grace_seconds:
+                    raise StepAbandonedError(
+                        f"Previous {self._label} is stuck and cannot be stopped; retry the build."
+                    )
                 raise StepInFlightError(
                     f"Previous {self._label} is still stopping; wait a moment and try again."
                 )
+            self._abandoned_at = None
             done = threading.Event()
             self._active_done = done
             return done
+
+
+def suite_budget_cap_seconds(
+    *,
+    fallback: float = DEFAULT_SUITE_BUDGET_MAX_SECONDS,
+    min_seconds: float = DEFAULT_SUITE_BUDGET_MIN_SECONDS,
+    margin_seconds: float = DEFAULT_SUITE_BUDGET_MARGIN_SECONDS,
+) -> float:
+    """Derive the whole-suite timeout cap from ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS."""
+    raw = os.environ.get(AUTHORING_MAX_DURATION_ENV, "").strip()
+    if not raw:
+        return fallback
+    try:
+        authoring_max = float(raw)
+    except ValueError:
+        return fallback
+    if not math.isfinite(authoring_max) or authoring_max <= 0:
+        return fallback
+    return max(min_seconds, authoring_max - margin_seconds)
 
 
 def suite_budget_seconds(
@@ -188,12 +241,13 @@ def suite_budget_seconds(
     base_seconds: float = DEFAULT_SUITE_BUDGET_BASE_SECONDS,
     per_item_seconds: float = DEFAULT_SUITE_BUDGET_PER_ITEM_SECONDS,
     min_seconds: float = DEFAULT_SUITE_BUDGET_MIN_SECONDS,
-    max_seconds: float = DEFAULT_SUITE_BUDGET_MAX_SECONDS,
+    max_seconds: float | None = None,
 ) -> float:
     """Scale a whole-suite timeout budget with scenario count, capped below stage/platform limits."""
     count = max(0, int(item_count))
+    cap = suite_budget_cap_seconds(min_seconds=min_seconds) if max_seconds is None else max_seconds
     scaled = base_seconds + count * per_item_seconds
-    return min(max_seconds, max(min_seconds, scaled))
+    return min(cap, max(min_seconds, scaled))
 
 
 def tool_error_result(message: str) -> dict[str, Any]:
@@ -254,7 +308,11 @@ async def run_blocking_with_progress(
     guard: StepGuard | None = None,
     **kwargs: Any,
 ) -> T:
-    """Run a blocking callable in a worker thread with context progress, keepalives, and a max budget."""
+    """Run a blocking callable in a worker thread with context progress, keepalives, and a max budget.
+
+    Uses the default executor pool (``min(32, (os.cpu_count() or 1) + 4)`` workers); each
+    abandoned thread occupies one pool worker until its blocking call returns.
+    """
     if max_duration_seconds <= 0:
         raise ValueError(f"max_duration_seconds must be positive, got {max_duration_seconds}")
 
@@ -295,6 +353,8 @@ async def run_blocking_with_progress(
                     expired.set()
                     if task.cancel() and not started.is_set() and done_event is not None:
                         done_event.set()
+                    elif guard is not None:
+                        guard.mark_abandoned()
                     label = keepalive_message or getattr(func, "__name__", "blocking call")
                     raise TimeoutError(
                         f"{label} exceeded its {max_duration_seconds:.1f}s budget"

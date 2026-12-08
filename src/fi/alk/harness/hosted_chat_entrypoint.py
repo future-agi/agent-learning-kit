@@ -44,7 +44,7 @@ from .releases import ReleaseError
 from .reviewed_build import PIN_FILE, ReviewedBuild, prepare_reviewed_build
 from .chat_policy import EffectiveChatPolicy, apply_chat_policy, load_chat_policy
 from .dropped import restore_note
-from .failure_file import FAILURE_FILE, write_failure_file
+from .failure_file import FAILURE_FILE, write_failure_file, write_retryable_timeout_failure
 from .hosted_conversation import (
     _UNAVAILABLE_BUDGET_SECONDS,
     ConversationClient,
@@ -56,11 +56,13 @@ from .hosted_conversation import (
 from .proofs import load_proofs, proof_counts, proof_key
 from .progress import (
     AsyncProgressBridge,
+    StepAbandonedError,
     StepGuard,
     StepInFlightError,
     progress_bridge_factory_scope,
     run_blocking_with_progress,
     suite_budget_seconds,
+    tool_error_result,
     with_tool_timeout,
 )
 from .session import (
@@ -993,6 +995,14 @@ class HostedChatRuntime:
             # sandbox of this conversation already recorded otherwise.
             self._mint_published()
 
+    def _step_guard(self, attr: str, label: str) -> StepGuard:
+        """Return a per-runtime StepGuard, initializing lazily when constructed without __init__."""
+        guard = getattr(self, attr, None)
+        if guard is None:
+            guard = StepGuard(label)
+            setattr(self, attr, guard)
+        return guard
+
     def _conversation(self) -> BuilderConversation | CoordinatorConversation:
         if self._side_chat():
             return self._coordinator()
@@ -1025,7 +1035,16 @@ class HostedChatRuntime:
                 if contract is not None:
                     try:
                         # What follows a saved contract is done before the world stage opens.
-                        await asyncio.to_thread(self._after_saved)
+                        await run_blocking_with_progress(
+                            self._after_saved,
+                            max_duration_seconds=600.0,
+                            bridge=self._make_progress_bridge(),
+                            keepalive_message="sealing environment",
+                            guard=self._step_guard("_after_saved_guard", "environment seal"),
+                        )
+                    except StepAbandonedError as exc:
+                        await self._fail_on_seal_timeout(exc, code="step_abandoned")
+                        raise RuntimeError(str(exc)) from exc
                     except Exception as exc:  # noqa: BLE001 - the world stage opens without it; it is tried again after a turn, at finish_build and at the next opening
                         from .seed_contract import print_trace
 
@@ -1296,10 +1315,13 @@ class HostedChatRuntime:
                 max_duration_seconds=600.0,
                 bridge=self._make_progress_bridge(),
                 keepalive_message="sealing suite changes",
-                guard=self._composition_seal_guard,
+                guard=self._step_guard("_composition_seal_guard", "composition seal"),
             )
         except CompositionEditError as exc:
             return {"applied": False, "code": exc.code, "message": exc.message[:2000]}
+        except StepAbandonedError as exc:
+            await self._fail_on_seal_timeout(exc, code="step_abandoned")
+            return {"applied": False, "code": "step_abandoned", "message": str(exc)}
         except Exception as exc:  # noqa: BLE001 - reported to the model, never swallowed
             traceback.print_exc()
             return {
@@ -1411,6 +1433,7 @@ class HostedChatRuntime:
             reported=self._nudge_reported,
             world=world,
             progress_factory=self._make_progress_bridge,
+            report_guard=self._step_guard("_nudge_guard", "suite update check"),
         )
         stage.configure(
             nudge.filtered_spec(replace(stage.spec, servers=servers), allowed)
@@ -1958,14 +1981,18 @@ class HostedChatRuntime:
             if missing:
                 return text("Not finished:\n- " + "\n- ".join(missing[:60]), error=True)
             # The bundle is sealed from the world as it is now, after every change made during the build.
-            await run_blocking_with_progress(
-                self._after_saved,
-                world_changed=True,
-                max_duration_seconds=600.0,
-                bridge=self._make_progress_bridge(),
-                keepalive_message="sealing environment",
-                guard=self._after_saved_guard,
-            )
+            try:
+                await run_blocking_with_progress(
+                    self._after_saved,
+                    world_changed=True,
+                    max_duration_seconds=600.0,
+                    bridge=self._make_progress_bridge(),
+                    keepalive_message="sealing environment",
+                    guard=self._step_guard("_after_saved_guard", "environment seal"),
+                )
+            except StepAbandonedError as exc:
+                await self._fail_on_seal_timeout(exc, code="step_abandoned")
+                return tool_error_result(str(exc))
             proofs = load_proofs(self.workspace)
             keys = [proof_key(one) for one in kept]
             counts = proof_counts(proofs, keys)
@@ -2257,7 +2284,7 @@ class HostedChatRuntime:
                         max_duration_seconds=600.0,
                         bridge=self._make_progress_bridge(),
                         keepalive_message="resealing scenarios",
-                        guard=self._reseal_guard,
+                        guard=self._step_guard("_reseal_guard", "scenario reseal"),
                     )
                 else:
                     await run_blocking_with_progress(
@@ -2266,8 +2293,11 @@ class HostedChatRuntime:
                         max_duration_seconds=600.0,
                         bridge=self._make_progress_bridge(),
                         keepalive_message="resealing scenarios",
-                        guard=self._reseal_guard,
+                        guard=self._step_guard("_reseal_guard", "scenario reseal"),
                     )
+            except StepAbandonedError as exc:
+                await self._fail_on_seal_timeout(exc, code="step_abandoned")
+                return {"applied": False, "code": "step_abandoned", "message": str(exc)}
             except Exception as exc:  # noqa: BLE001 - reported to the model, never swallowed
                 traceback.print_exc()
                 return {
@@ -2632,10 +2662,11 @@ class HostedChatRuntime:
                     max_duration_seconds=600.0,
                     bridge=self._make_progress_bridge(),
                     keepalive_message="sealing environment",
-                    guard=self._after_saved_guard,
+                    guard=self._step_guard("_after_saved_guard", "environment seal"),
                 )
-            except (TimeoutError, StepInFlightError) as exc:
-                await self._fail_on_seal_timeout(exc)
+            except (TimeoutError, StepInFlightError, StepAbandonedError) as exc:
+                code = "step_abandoned" if isinstance(exc, StepAbandonedError) else "environment_seal_timeout"
+                await self._fail_on_seal_timeout(exc, code=code)
                 return False
             if self._opened_with is not None and exists != self._opened_with:
                 await self.conversation.close()
@@ -2660,28 +2691,33 @@ class HostedChatRuntime:
         )
         return True
 
-    async def _fail_on_seal_timeout(self, exc: TimeoutError | StepInFlightError) -> None:
-        """Record a clear failure file and chat message when post-turn sealing times out."""
+    async def _fail_on_seal_timeout(
+        self,
+        exc: TimeoutError | StepInFlightError | StepAbandonedError,
+        *,
+        code: str = "environment_seal_timeout",
+    ) -> None:
+        """Record a clear failure file and chat message when a timed-out or abandoned step ends the build."""
         try:
             stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
         except ValueError:
             stage = HarnessStage.GENERATING_ENVIRONMENT
-        message = f"Sealing the environment timed out ({exc}). Retry the build."
-        write_failure_file(
-            HarnessFailure(
-                domain=FailureDomain.ARTIFACT,
-                stage=stage,
-                code="environment_seal_timeout",
-                message=message,
-                retryable=True,
-            ),
+        message = (
+            str(exc)
+            if isinstance(exc, StepAbandonedError)
+            else f"Sealing the environment timed out ({exc}). Retry the build."
+        )
+        write_retryable_timeout_failure(
             self.workspace,
+            code=code,
+            message=message,
+            stage=stage,
         )
         await self.client.emit(
             "assistant_message",
             message_id=str(uuid.uuid4()),
-            stage=self.conversation.stage_name,
-            payload={"text": message, "error": "environment_seal_timeout"},
+            stage=getattr(self.conversation, "stage_name", stage.value),
+            payload={"text": message, "error": code},
         )
 
     async def _carry_on_designing(self) -> bool:
@@ -2738,30 +2774,6 @@ class HostedChatRuntime:
             }
         )
         return True
-
-    async def _fail_on_seal_timeout(self, exc: TimeoutError | StepInFlightError) -> None:
-        """Record a clear failure file and chat message when post-turn sealing times out."""
-        try:
-            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
-        except ValueError:
-            stage = HarnessStage.GENERATING_ENVIRONMENT
-        message = f"Sealing the environment timed out ({exc}). Retry the build."
-        write_failure_file(
-            HarnessFailure(
-                domain=FailureDomain.ARTIFACT,
-                stage=stage,
-                code="environment_seal_timeout",
-                message=message,
-                retryable=True,
-            ),
-            self.workspace,
-        )
-        await self.client.emit(
-            "assistant_message",
-            message_id=str(uuid.uuid4()),
-            stage=self.conversation.stage_name,
-            payload={"text": message, "error": "environment_seal_timeout"},
-        )
 
     async def _resume_question(self) -> str:
         """The question a design parked on, asked again under its own message id; what to tell
@@ -3087,9 +3099,12 @@ class HostedChatRuntime:
                 max_duration_seconds=suite_budget_seconds(suite_count),
                 bridge=self._make_progress_bridge(),
                 keepalive_message="checking updated suite",
-                guard=self._nudge_guard,
+                guard=self._step_guard("_nudge_guard", "suite update check"),
                 **{**self._nudge_reported, "changed": True, "notes": notes},
             )
+        except StepAbandonedError as exc:
+            (self.workspace / NUDGE_RESULT).unlink(missing_ok=True)
+            await self._fail_on_seal_timeout(exc, code="step_abandoned")
         except Exception:  # noqa: BLE001 - no result fails the rebuild as unreported
             traceback.print_exc()
             (self.workspace / NUDGE_RESULT).unlink(missing_ok=True)
