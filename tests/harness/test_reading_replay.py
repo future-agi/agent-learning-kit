@@ -27,7 +27,10 @@ from test_bundle_author_v2 import (
     _repo,
     author_bundle_v2,
 )
-from fi.alk.harness.bundle_author_v2 import _CALLBACK_SPAN_ENVIRONMENT, _callback_adapter_source
+from fi.alk.harness.bundle_author_v2 import (
+    _CALLBACK_SPAN_ENVIRONMENT,
+    _callback_adapter_source,
+)
 from fi.alk.harness.tools import accept_contract
 
 HERE = Path(__file__).parent
@@ -243,7 +246,9 @@ SERVED = {
 }
 
 
-_RECORDED_ADAPTER = '"""HTTP bridge embedded into hosted bundles for ``fi.simulate`` callbacks.'
+_RECORDED_ADAPTER = (
+    '"""HTTP bridge embedded into hosted bundles for ``fi.simulate`` callbacks.'
+)
 
 
 def _sha(text: str) -> str:
@@ -332,7 +337,9 @@ def _golden() -> dict:
     for record in golden.values():
         if "run_command" in record:
             record["run_command"] = [
-                _callback_adapter_source() if part.startswith(_RECORDED_ADAPTER) else part
+                _callback_adapter_source()
+                if part.startswith(_RECORDED_ADAPTER)
+                else part
                 for part in record["run_command"]
             ]
     return golden

@@ -1760,7 +1760,12 @@ class _CrewOutput(BaseModel):
         ({"result": Decimal("12.50")}, "12.50"),
         ({"result": {"type": "order", "id": 1}}, '{"type": "order", "id": 1}'),
         (
-            {"result": {"type": "order", "message": {"role": "assistant", "content": "x"}}},
+            {
+                "result": {
+                    "type": "order",
+                    "message": {"role": "assistant", "content": "x"},
+                }
+            },
             "",
         ),
     ],
@@ -1779,7 +1784,9 @@ def test_a_structured_reply_is_read_as_the_record_it_is(reply, expected):
 
 
 def test_a_crewai_reply_is_its_raw_answer():
-    reply = _CrewOutput(raw="Your order shipped today.", token_usage={"total_tokens": 10})
+    reply = _CrewOutput(
+        raw="Your order shipped today.", token_usage={"total_tokens": 10}
+    )
     assert _generic_reply(reply) == "Your order shipped today."
 
 
@@ -1798,7 +1805,9 @@ def test_the_unreadable_record_is_capped():
 def test_the_report_says_which_turn_was_unreadable(reply, marked):
     scenario = Scenario(
         name="unreadable",
-        dataset=[Persona(persona={"name": "Morgan"}, situation="status", outcome="done")],
+        dataset=[
+            Persona(persona={"name": "Morgan"}, situation="status", outcome="done")
+        ],
     )
     report = asyncio.run(
         ChatEnvironment().run(
@@ -1810,4 +1819,3 @@ def test_the_report_says_which_turn_was_unreadable(reply, marked):
     )
     turn = next(m for m in report.results[0].messages if m["role"] == "assistant")
     assert ("reply_unreadable" in turn) is marked
-

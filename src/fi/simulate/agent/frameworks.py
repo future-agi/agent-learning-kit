@@ -1939,7 +1939,9 @@ async def _run_probe_case(
     if isinstance(raw_response, AgentResponse):
         response = raw_response
         if not isinstance(response.content, str):
-            response = response.model_copy(update={"content": text_of(response.content)})
+            response = response.model_copy(
+                update={"content": text_of(response.content)}
+            )
     else:
         response = AgentResponse(content=text_of(raw_response))
     response_payload = _probe_response_payload(response)

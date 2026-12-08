@@ -341,7 +341,9 @@ class GenericAgentWrapper(AgentWrapper):
             unreadable = _unreadable_record(raw)
             metadata = {**metadata, "reply_unreadable": unreadable}
             _LOG.warning(
-                "reply_unreadable: the agent reply held no answer text (type=%s, keys=%s)", unreadable["type"], unreadable["keys"]
+                "reply_unreadable: the agent reply held no answer text (type=%s, keys=%s)",
+                unreadable["type"],
+                unreadable["keys"],
             )
 
         return AgentResponse(

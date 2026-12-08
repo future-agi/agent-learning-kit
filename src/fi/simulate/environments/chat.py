@@ -226,7 +226,9 @@ class ChatEnvironment:
             if isinstance(raw_response, AgentResponse):
                 response = raw_response
                 if not isinstance(response.content, str):
-                    response = response.model_copy(update={"content": text_of(response.content)})
+                    response = response.model_copy(
+                        update={"content": text_of(response.content)}
+                    )
             else:
                 response = AgentResponse(content=text_of(raw_response))
             # Per-turn agent latency (wall-clock around the target call) so the

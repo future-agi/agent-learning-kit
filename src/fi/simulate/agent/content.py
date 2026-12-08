@@ -292,7 +292,15 @@ MOST_DEPTH = _MOST_DEPTH
 
 # --- Reading a whole reply, for the generic wrapper. The hosted adapters do not copy this. ---
 
-_WALKED_TEXT_FIELDS = ("type", "role", "content", "text", "thought", "refusal", "messages")
+_WALKED_TEXT_FIELDS = (
+    "type",
+    "role",
+    "content",
+    "text",
+    "thought",
+    "refusal",
+    "messages",
+)
 
 
 def _present(node: Any, name: str) -> tuple:
@@ -342,7 +350,12 @@ def _readable(value: Any, depth: int = 0, is_node: bool = True) -> Any:
                 kept[name] = True
         elif isinstance(field, str):
             kept[name] = field
-    if is_node and not isinstance(kept.get("type"), str) and "content" not in kept and not kept.get("messages"):
+    if (
+        is_node
+        and not isinstance(kept.get("type"), str)
+        and "content" not in kept
+        and not kept.get("messages")
+    ):
         return None
     return kept
 
@@ -362,9 +375,7 @@ def _is_bare_block_list(value: Any) -> bool:
         return False
     if any(isinstance(item, (str, bytes)) or is_history_item(item) for item in value):
         return False
-    return any(
-        is_block_or_message(item) or is_untyped_text(item) for item in value
-    )
+    return any(is_block_or_message(item) or is_untyped_text(item) for item in value)
 
 
 def _list_text(items: Any) -> Optional[str]:
@@ -392,9 +403,7 @@ def _looks_like_parts(value: Any, parts: Any) -> bool:
     """True for a Gemini ``Content`` (a role and its parts), not a record with a ``parts`` field."""
     if _field(value, "role") in CHAT_ROLES:
         return True
-    return any(
-        is_block_or_message(part) or is_untyped_text(part) for part in parts
-    )
+    return any(is_block_or_message(part) or is_untyped_text(part) for part in parts)
 
 
 def _has_field(item: Any, name: str) -> bool:
@@ -488,7 +497,9 @@ def _message_content(message: Any) -> str:
         return message
     kind = _field(message, "type")
     if isinstance(kind, str):
-        return _answer_text(message)  # a typed block or message: only its own text rules
+        return _answer_text(
+            message
+        )  # a typed block or message: only its own text rules
     if _field(message, "thought") is True:
         return ""
     if isinstance(message, dict):
@@ -538,7 +549,11 @@ def _unreadable_record(raw: Any) -> Dict[str, Any]:
     mapped = _object_mapping(raw)
     if mapped is None and not isinstance(raw, (list, tuple, set)):
         mapped = getattr(raw, "__dict__", None)
-    keys = sorted(str(key)[:64] for key in mapped)[:50] if isinstance(mapped, Mapping) else []
+    keys = (
+        sorted(str(key)[:64] for key in mapped)[:50]
+        if isinstance(mapped, Mapping)
+        else []
+    )
     return {"type": type(raw).__name__, "keys": keys}
 
 
@@ -555,7 +570,11 @@ def _unreadable_stream_record(chunks: List[Any]) -> Dict[str, Any]:
             mapped = getattr(chunk, "__dict__", None)
         if isinstance(mapped, Mapping):
             keys.update(str(key)[:64] for key in mapped)
-    return {"type": "stream", "keys": sorted(keys)[:50], "chunk_types": sorted(kinds)[:50]}
+    return {
+        "type": "stream",
+        "keys": sorted(keys)[:50],
+        "chunk_types": sorted(kinds)[:50],
+    }
 
 
 def _stringify(value: Any) -> str:
@@ -583,11 +602,19 @@ _VALUE_TYPES = (date, time_of_day, Decimal, UUID, Enum)
 
 
 _REASONING_KEYS = frozenset(
-    {"thought_signature", "signature", "encrypted_content", "reasoning_content", "reasoningContent"}
+    {
+        "thought_signature",
+        "signature",
+        "encrypted_content",
+        "reasoning_content",
+        "reasoningContent",
+    }
 )
 
 
-_REASONING_ITEM_KINDS = frozenset({"thinking", "redacted_thinking", "reasoning", "reasoning_content"})
+_REASONING_ITEM_KINDS = frozenset(
+    {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
+)
 
 
 def _scrubbed(node: Any) -> Any:
@@ -609,7 +636,10 @@ def _scrubbed(node: Any) -> Any:
             if not (
                 isinstance(item, Mapping)
                 and (
-                    (isinstance(item.get("type"), str) and item["type"] in _REASONING_ITEM_KINDS)
+                    (
+                        isinstance(item.get("type"), str)
+                        and item["type"] in _REASONING_ITEM_KINDS
+                    )
                     or item.get("thought") is True
                 )
             )
@@ -665,7 +695,11 @@ def _is_plain_data(node: Any, depth: int = 0) -> bool:
 
 def _found_text(node: Any, depth: int = 0) -> str:
     """Only the answer text a walk of ``node`` finds; a part is never printed whole."""
-    if depth > MOST_DEPTH or node is None or isinstance(node, (str, bytes, bool, int, float, *_VALUE_TYPES)):
+    if (
+        depth > MOST_DEPTH
+        or node is None
+        or isinstance(node, (str, bytes, bool, int, float, *_VALUE_TYPES))
+    ):
         return ""
     text = _read_reply(node)
     if text is not None:
@@ -684,7 +718,11 @@ def _found_text(node: Any, depth: int = 0) -> str:
         if isinstance(candidates, (list, tuple)) and candidates:
             return _reply_content(_field(candidates[0], "content"))
         role = _field(node, "role")
-        if (isinstance(role, str) and role in CHAT_ROLES) or _has_field(node, "content") or _has_field(node, "messages"):
+        if (
+            (isinstance(role, str) and role in CHAT_ROLES)
+            or _has_field(node, "content")
+            or _has_field(node, "messages")
+        ):
             return _message_content(node)
         if isinstance(node, Mapping):
             children = list(node.values())
@@ -701,15 +739,9 @@ def _reply_content(content: Any) -> str:
 
 def _object_mapping(value: Any) -> Optional[Dict[str, Any]]:
     if isinstance(value, Mapping):
-        return {
-            str(key): _plain_value(item)
-            for key, item in value.items()
-        }
+        return {str(key): _plain_value(item) for key, item in value.items()}
     if is_dataclass(value) and not isinstance(value, type):
-        return {
-            str(key): _plain_value(item)
-            for key, item in asdict(value).items()
-        }
+        return {str(key): _plain_value(item) for key, item in asdict(value).items()}
     for method_name in ("model_dump", "dict"):
         method = getattr(value, method_name, None)
         if not callable(method):
@@ -722,10 +754,7 @@ def _object_mapping(value: Any) -> Optional[Dict[str, Any]]:
             except TypeError:
                 continue
         if isinstance(dumped, Mapping):
-            return {
-                str(key): _plain_value(item)
-                for key, item in dumped.items()
-            }
+            return {str(key): _plain_value(item) for key, item in dumped.items()}
     return None
 
 
@@ -735,10 +764,7 @@ def _plain_value(value: Any) -> Any:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     if isinstance(value, Mapping):
-        return {
-            str(key): _plain_value(item)
-            for key, item in value.items()
-        }
+        return {str(key): _plain_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set)):
         return [_plain_value(item) for item in value]
     mapping = _object_mapping(value)
