@@ -1,0 +1,110 @@
+{
+  "name": "move_to_accessible_room_after_injury",
+  "scenario_key": "move-to-accessible-room-after-injury",
+  "scenario_id": "",
+  "use_case": "Change the room type, keeping accessibility",
+  "branch": "Marcus Reid (ML-40703, Lakeview King, Chicago, 12 to 15 November) has had knee surgery and asks for an accessible room; one Accessible Queen is free each night, so the room change is quoted and committed and his accessibility need is recorded for future stays",
+  "tests": "the agent moves the stay into the accessible room type and records the stated lasting need as a preference",
+  "instruction": "You are booked at Meridian Lakeside Chicago from 12 to 15 November. Since knee surgery you need an accessible room with grab bars. Ask to move to an accessible room for the same dates, accept the quoted price, and ask that this need be noted for future stays.\n\nYour details:\n- Name: Marcus Reid\n- Confirmation number: ML-40703\n- Email on the booking: marcus.reid@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Reid",
+    "gender": "male",
+    "age_group": "51-60",
+    "occupation": "Sales director",
+    "personality": "Anxious and detail-seeking",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, I've just had knee surgery. Can I move to an accessible room for my Chicago stay?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G08",
+    "preference_kind": "accessibility",
+    "reservation_id": "R08",
+    "inventory_night": [
+      "P2-AQ:2026-11-12",
+      "P2-AQ:2026-11-13",
+      "P2-AQ:2026-11-14"
+    ]
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Reid",
+        "confirmation_number": "ML-40703"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R08",
+        "new_room_type_id": "P2-AQ"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_room_type_id": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R08",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R08-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    },
+    {
+      "tool": "record_guest_preference",
+      "arguments": {
+        "guest_id": "G08",
+        "kind": "accessibility",
+        "value": "accessible room with grab bars"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "guest_id": "the guest",
+        "kind": "the kind of preference"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "change_room",
+    "disposition": "accessibility_need",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted",
+    "preference_recorded"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

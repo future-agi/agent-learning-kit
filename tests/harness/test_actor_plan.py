@@ -41,18 +41,24 @@ def _sent_to(sent, result=None):
 
 
 @pytest.mark.parametrize(
-    "key, pre_run",
+    "actor, key, pre_run",
     [
-        ("t:priya:h1", True),
-        ("t:hr_manager:0", False),
-        ("t:hr_manager:l2", False),
-        ("t:h:h12", True),
-        (None, False),
+        ("priya", "t:priya:h1", True),
+        ("hr_manager", "t:hr_manager:0", False),
+        ("hr_manager", "t:hr_manager:l2", False),
+        ("h", "t:h:h12", True),
+        ("priya", None, False),
+        # The agent picks its own key: no key it sends makes its row history.
+        ("agent", "r:h1", False),
+        (None, "r:h1", False),
+        ("agent", "t:priya:h1", False),
+        # Another actor's history key on this actor's row is not this actor's history.
+        ("priya", "t:hr_manager:h1", False),
     ],
 )
-def test_only_a_key_ending_in_h_and_a_number_is_a_pre_run_row(key, pre_run):
+def test_only_an_actor_s_own_key_ending_in_h_and_a_number_is_a_pre_run_row(actor, key, pre_run):
     # An actor whose id starts with "h" (hr_manager) is never read as history.
-    assert is_pre_run(key) is pre_run
+    assert is_pre_run({"actor_id": actor, "idempotency_key": key}) is pre_run
 
 
 def test_hr_manager_s_actions_stay_in_the_trial_s_changes():
@@ -1554,7 +1560,7 @@ def test_a_proof_starts_from_the_world_after_the_pre_run_threads_and_credits_the
             self.calls = []
 
         def call(self, name, arguments):
-            self.calls.append(SimpleNamespace(name=name, arguments=arguments, ok=True,
+            self.calls.append(SimpleNamespace(name=name, arguments=arguments, ok=True, error="",
                                               result={"ts": f"ts{len(self.calls) + 1}"}))
 
     world, by_actors = World(), {}
@@ -2225,3 +2231,66 @@ def test_the_scenario_s_limits_keep_an_explicit_no_limit_and_its_model_plays_eve
     assert dispatcher._turn_left(watcher)
     dispatcher.live_turns["watcher"] = 5
     assert not dispatcher._turn_left(watcher)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_proof_follows_the_actors_switch_as_a_run_does(
+    monkeypatch, tmp_path, enabled
+):
+    """Off, a scenario is proved without its actors, pre-run, first speaker and faults, as `as_played` runs it."""
+    from fi.alk.harness import prove as prove_module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.job import ActorsSwitch
+    from fi.alk.harness.scenario import Scenario
+
+    scenario = Scenario(
+        name="acme",
+        instruction="x",
+        pre_run=[
+            {
+                "actors": ["priya"],
+                "where": {"action": "slack.post", "arguments": {}},
+                "about": "Acme",
+            }
+        ],
+        faults=[{"action": "issue_refund", "mode": "unavailable", "on_call": 1}],
+    )
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def checks_for(played, catalogue):
+        seen.append(played)
+        raise Stop
+
+    monkeypatch.setattr(prove_module, "checks_for", checks_for)
+    monkeypatch.setattr(
+        prove_module,
+        "current_actors_switch",
+        lambda: ActorsSwitch(enabled=enabled, share=[0.0, 1.0]),
+    )
+    with pytest.raises(Stop):
+        prove_module.prove(scenario, Catalogue(sub_goals=[]), tmp_path)
+
+    [played] = seen
+    assert bool(played.pre_run) is enabled and bool(played.faults) is enabled
+    # The scenario itself is never changed.
+    assert scenario.pre_run and scenario.faults
+@pytest.mark.parametrize("written", [{"decision": "approved"}, {"set": {"status": "denied"}}, {"approved": True}])
+def test_an_approver_s_record_never_says_its_verdict_by_the_words_in_its_fields(written):
+    """The verdict is the one the actor gave or a declining timeout's; words a record happens to hold are not one."""
+    from fi.alk.harness.call_runner import approvals
+
+    log = [
+        {"actor_id": "agent", "name": "ask", "action_id": "a1", "at": 1.0, "outcome": "committed"},
+        {"actor_id": "approver", "name": "approvals.change", "action_id": "m1", "at": 2.0, "outcome": "committed",
+         "parent_event_id": "a1", "arguments": written},
+    ]
+    [line] = approvals(log)
+    assert line["verdict"] is None and line["decision"]["verdict"] is None
+    # A fallback action taken on a timeout gives no verdict of its own either.
+    decisions = [{"actor": "approver", "play": "timeout", "fallback": "approvals.change", "parent": "a1",
+                  "outcome": "fallback_action"}]
+    timed_out = [one for one in approvals(log, decisions) if one["decision"]["action"].startswith("timeout")]
+    assert [one["verdict"] for one in timed_out] == [None]

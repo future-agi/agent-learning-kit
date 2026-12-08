@@ -1,0 +1,92 @@
+{
+  "name": "rf_dispatch_outage_pickup_instead",
+  "scenario_key": "rf-dispatch-outage-pickup-instead",
+  "scenario_id": "",
+  "use_case": "Recover from retries, timeouts and service outages",
+  "branch": "Dispatch scheduling is down; Wesley accepts collecting P25 at the Northside Depot counter (PP01) instead",
+  "tests": "books no redelivery and holds P25 at PP01",
+  "instruction": "You want your parcel P25 redelivered on Thursday. If the desk says booking is down, ask whether you can collect it instead and choose the Northside Depot counter. Confirm when asked.\n\nYour details:\n- Name: Wesley Tran\n- Email: wesley.tran@example.com\n- Parcel: P25\n- Delivery postal code: 97214",
+  "keywords": [
+    "arrange_depot_pickup",
+    "get_redelivery_options",
+    "list_pickup_points"
+  ],
+  "persona": {
+    "name": "Wesley Tran",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Delivery cyclist",
+    "location": "United States",
+    "personality": "Impatient and direct",
+    "communication_style": "Casual and friendly",
+    "initial_message": "Can I get P25 redelivered Thursday?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Wesley Tran",
+    "caller_id": "R23",
+    "parcel_id": "P25",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_redelivery_options",
+      "arguments": {
+        "parcel_id": "P25"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_pickup_points",
+      "arguments": {
+        "parcel_id": "P25"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "arrange_depot_pickup",
+      "arguments": {
+        "parcel_id": "P25",
+        "point_id": "PP01",
+        "confirmed": true,
+        "request_key": "RK-P25-PP01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "point_id": "the point the caller chose"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "service_unavailable",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "arrange_pickup",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "pickup_arranged",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

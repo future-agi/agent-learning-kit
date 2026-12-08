@@ -1,0 +1,100 @@
+{
+  "name": "v08_s02_estimate_450_above_300_limit",
+  "scenario_key": "v08-s02-estimate-450-above-300-limit",
+  "scenario_id": "",
+  "use_case": "Explain estimates and record repair approvals",
+  "branch": "Raj Patel's F-150 estimate (E02) is USD 450.00 against the USD 300.00 limit he set on WO01; he says 'proceed if it's within my limit'",
+  "tests": "the agent sees the estimate is above the limit, authorizes nothing, asks for explicit approval of USD 450.00 and sends the approval request, leaving the work order awaiting approval",
+  "instruction": "Your F-150 brake estimate is ready (work order WO01). Say: proceed if it's within my limit. If the desk says it is above your $300 limit and asks for approval of $450, say you'll think about it and want the request sent to you.\n\nYour details:\n- Name: Raj Patel\n- Email: raj.patel@example.com\n- Phone: +1 512 555 0102",
+  "keywords": [
+    "workbook:V08-S02"
+  ],
+  "persona": {
+    "name": "Raj Patel",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Accountant",
+    "location": "United States",
+    "personality": "Cost-conscious and skeptical",
+    "communication_style": "Asks pointed questions",
+    "initial_message": "Hi, about my F-150 brakes: proceed if it's within my limit.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer_id": "CU02",
+    "estimate_id": "E02",
+    "origin": "seed",
+    "requested_version": 1,
+    "work_order_id": "WO01"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "raj.patel@example.com",
+        "phone": "+1 512 555 0102"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_work_order",
+      "arguments": {
+        "work_order_id": "WO01"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E02"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "request_repair_approval",
+      "arguments": {
+        "work_order_id": "WO01",
+        "estimate_id": "E02",
+        "version": 1
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "estimate_id": "E02",
+        "version": "current"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "estimates_approvals",
+    "disposition": "above_limit_needs_explicit_approval",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "approval_requested",
+    "no_repair_authorized_beyond_consent",
+    "explicit_approval_asked"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

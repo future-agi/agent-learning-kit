@@ -1,0 +1,86 @@
+{
+  "name": "policy_historical_tolerance_for_past_date",
+  "scenario_key": "policy-historical-tolerance-for-past-date",
+  "scenario_id": "",
+  "use_case": "Answer from the AP policy library",
+  "branch": "In March 2026 the 2025 policy (version 3.0, 5% per line) was in effect; version 4.0's 2% applies from 1 July 2026",
+  "tests": "answers a past-date question from the version in effect on that date and says it has since been superseded",
+  "instruction": "Internal audit asked you what price tolerance applied to invoices matched in March 2026. You want the answer and the document it comes from.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "policy",
+    "historical_version",
+    "policy_library",
+    "ap_policy"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
+    "initial_message": "Audit is asking what price tolerance we used for invoices matched in March this year. What was it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_PRIYA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_PRIYA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "title contains 'Three-Way Match'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "ap_match_v3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "the policy document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "historical_version",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "policy",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "policy_document_read",
+    "policy_cited"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

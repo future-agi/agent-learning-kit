@@ -10,7 +10,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import Any, Protocol
 
 from fi.simulate.simulation.call_actors import (
@@ -133,14 +133,50 @@ def _request_arguments(cause: str, log: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def form_of(action: str, actor: Actor) -> str:
-    """`record` for a record change the actor is permitted (`approvals.change`), else `tool`."""
-    from .world_door import record_action
+    """`record` for a permitted record change, `surface` for a permitted browser/desktop action, else `tool`."""
+    from .world_door import record_action, surface_action
 
-    return (
-        "record"
-        if record_action(action) is not None and action in actor.permitted_actions
-        else "tool"
-    )
+    if record_action(action) is not None and action in actor.permitted_actions:
+        return "record"
+    if surface_action(action) and action in actor.permitted_actions:
+        return "surface"
+    return "tool"
+
+
+def _args_match(arguments: Any, expected: Mapping[str, str] | None) -> bool:
+    """True when every key in ``expected`` matches the corresponding tool argument via substring or regex."""
+    if not expected:
+        return True
+    if isinstance(arguments, (str, bytes)):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return False
+    if not isinstance(arguments, Mapping):
+        return False
+    for key, pattern in expected.items():
+        val = arguments.get(key)
+        if val is None and "." in str(key):
+            cur: Any = arguments
+            for part in str(key).split("."):
+                if isinstance(cur, Mapping) and part in cur:
+                    cur = cur[part]
+                else:
+                    cur = None
+                    break
+            val = cur
+        if val is None:
+            return False
+        text = str(val)
+        pat = str(pattern)
+        if pat in text:
+            continue
+        try:
+            if re.search(pat, text) is None:
+                return False
+        except re.error:
+            return False
+    return True
 
 
 class ActorDispatcher:
@@ -270,17 +306,31 @@ class ActorDispatcher:
             row
             for row in log
             if (row.get("actor_id") or AGENT) == AGENT
-            and not is_pre_run(row.get("idempotency_key"))
+            and not is_pre_run(row)
             and is_attempt(row)
         ]
 
     def _moment(
-        self, actor: Actor, elapsed: float, agent_rows: list[dict[str, Any]], watched: str = ""
+        self,
+        actor: Actor,
+        elapsed: float,
+        agent_rows: list[dict[str, Any]],
+        watched: str = "",
+        args_match: Mapping[str, str] | None = None,
     ) -> Moment:
         # A row logged before actions were logged in full still matches the watched name.
+        if watched and args_match:
+            tools_called = [
+                watched for row in agent_rows if self._calls(row, watched, args_match)
+            ]
+        else:
+            tools_called = [
+                watched if watched and self._calls(row, watched) else logged_as(row)
+                for row in agent_rows
+            ]
         return Moment(
             agent_turns=None,
-            tools_called=[watched if watched and self._calls(row, watched) else logged_as(row) for row in agent_rows],
+            tools_called=tools_called,
             elapsed=elapsed,
             contacted=any(contacts(row.get("arguments"), actor) for row in agent_rows),
             records=self.records,
@@ -300,15 +350,22 @@ class ActorDispatcher:
             # A scheduled action's chance was drawn once, when the trial began; one still pending was drawn in.
             return ""
         agent_rows = self._agent_rows(log)
+        args_match = getattr(trigger, "args_match", None) if trigger.kind == "on_tool" else None
         if not due(
             trigger.model_dump(),
-            self._moment(actor, elapsed, agent_rows, trigger.tool if trigger.kind == "on_tool" else ""),
+            self._moment(
+                actor,
+                elapsed,
+                agent_rows,
+                trigger.tool if trigger.kind == "on_tool" else "",
+                args_match=args_match,
+            ),
             seed=self.seed,
             actor_id=actor.id,
         ):
             return None
         if trigger.kind == "on_tool":
-            calls = [row for row in agent_rows if self._calls(row, trigger.tool)]
+            calls = [row for row in agent_rows if self._calls(row, trigger.tool, args_match)]
             return (
                 str(calls[trigger.on_call - 1].get("action_id") or "")
                 if len(calls) >= trigger.on_call
@@ -325,9 +382,7 @@ class ActorDispatcher:
     def _sees(self, actor: Actor, row: dict[str, Any]) -> bool:
         """Whether an action in the log is one this actor can see: never its own or a pre-run row; one addressed to it;
         or one taken where it can act itself (the same action, by the agent or another actor)."""
-        if (row.get("actor_id") or AGENT) == actor.id or is_pre_run(
-            row.get("idempotency_key")
-        ):
+        if (row.get("actor_id") or AGENT) == actor.id or is_pre_run(row):
             return False
         return contacts(row.get("arguments"), actor) or any(
             same_action(row, one) for one in actor.permitted_actions
@@ -341,13 +396,21 @@ class ActorDispatcher:
             trigger is not None
             and trigger.kind == "on_tool"
             and (row.get("actor_id") or AGENT) == AGENT
-            and self._calls(row, trigger.tool)
+            and self._calls(row, trigger.tool, getattr(trigger, "args_match", None))
         )
 
     @staticmethod
-    def _calls(row: dict[str, Any], tool: str) -> bool:
+    def _calls(
+        row: dict[str, Any],
+        tool: str,
+        args_match: Mapping[str, str] | None = None,
+    ) -> bool:
         """Whether an agent's row is a call an `on_tool` trigger on `tool` waits for."""
-        return same_action(row, tool) or calls_tool(logged_as(row), tool)
+        if not (same_action(row, tool) or calls_tool(logged_as(row), tool)):
+            return False
+        if args_match:
+            return _args_match(row.get("arguments"), args_match)
+        return True
 
     # -- acting ------------------------------------------------------------------------------------------------
 

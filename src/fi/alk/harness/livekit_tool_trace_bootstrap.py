@@ -149,7 +149,7 @@ def _record(event: Any) -> None:
                 # Epoch seconds when the model issued the call; places it in the transcript.
                 "at": getattr(call, "created_at", None),
                 # An agent may also write its own line to this file for the same call; the
-                # collector merges the two by this marker (call_runner._collect_file_tool_calls).
+                # collector merges the two by this marker (call_runner.collect_file_tool_calls).
                 "source": "livekit",
             }
         )
@@ -428,7 +428,17 @@ class _ChatStyleLoader:
             _set_openai_agents_chat_style(module)
 
     def __getattr__(self, name: str) -> Any:
+        # Only reached for a name the wrapper lacks. Its own fields are absent while copy or
+        # pickle rebuilds it, and asking the loader for them would call this again without end.
+        if name in {"_loader", "_finder"}:
+            raise AttributeError(name)
         return getattr(self._loader, name)
+
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:
+        # isinstance(agents.__loader__, SourceFileLoader) holds as it does without the kit, so a
+        # tool that picks its handling by the loader's class (pkg_resources) is unchanged.
+        return type(self._loader)
 
 
 class _OpenAIAgentsFinder:
@@ -439,10 +449,22 @@ class _OpenAIAgentsFinder:
 
     def __init__(self) -> None:
         self.armed = True
+        self._walking = threading.local()
 
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
         if fullname != "agents" or not self.armed:
             return None
+        # A finder ahead of this one that walks the list again (or a second copy of the hook)
+        # must not call back into this walk without end.
+        if getattr(self._walking, "active", False):
+            return None
+        self._walking.active = True
+        try:
+            return self._find_spec(fullname, path, target)
+        finally:
+            self._walking.active = False
+
+    def _find_spec(self, fullname: str, path: Any, target: Any) -> Any:
         spec = None
         for finder in list(sys.meta_path):
             if finder is self:
@@ -549,6 +571,8 @@ def _install_declared_python_tools() -> None:
     )
 
     def matches_module(frame: Any, module: str) -> bool:
+        # The world's door applies the same file rule at start under route mode
+        # (`in_process_door_bootstrap.module_started_from_file`); keep the two alike.
         loaded_as = frame.f_globals.get("__name__")
         if loaded_as == module:
             return True
@@ -1064,6 +1088,14 @@ if os.environ.get("ALK_WORLD_DOOR_URL", "").strip():
     try:
         import in_process_door_bootstrap
 
-        in_process_door_bootstrap.install()
+        _world_door_installed = in_process_door_bootstrap.install()
     except Exception:  # noqa: BLE001 - the door must never cost the agent its tools
+        _world_door_installed = False
         sys.stderr.write("world door hook: failed\n")
+    if not _world_door_installed and os.environ.get("ALK_WORLD_DOOR_ROUTE") == "mcp":
+        # Under route mode the agent's own backend is not in the world: without the
+        # door its tools would run their own bodies against it, so the process
+        # stops before any of them can.
+        sys.stderr.write("world door hook: not installed, so no tool can be routed\n")
+        sys.stderr.flush()
+        os._exit(1)

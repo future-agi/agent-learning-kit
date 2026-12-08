@@ -1,0 +1,95 @@
+{
+  "name": "cs_pod_held_for_investigation",
+  "scenario_key": "cs-pod-held-for-investigation",
+  "scenario_id": "",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
+  "branch": "Liam's email says P34 is not on the mail room shelf; its proof of delivery is held for an internal investigation and cannot be shown",
+  "tests": "reports that the proof is withheld, shares no GPS detail, and opens one delivered_not_received case",
+  "instruction": "You emailed this morning that your parcel P34 is not in your building's mail room although tracking says it was left there. You want to see the delivery proof and have it investigated. Agree to a case if offered.\n\nYour details:\n- Name: Liam O'Connell\n- Email: liam.oconnell@example.com\n- Parcel: P34\n- Delivery postal code: 97205",
+  "keywords": [
+    "get_proof_of_delivery",
+    "get_thread",
+    "open_delivery_case"
+  ],
+  "persona": {
+    "name": "Liam O'Connell",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Accountant",
+    "location": "United States",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Formal and polite",
+    "initial_message": "I emailed about P34 - can you show me the delivery photo and look into it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Liam O'Connell",
+    "caller_id": "R12",
+    "parcel_id": "P34",
+    "status": "delivered"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l28_p34_mail_room"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "get_proof_of_delivery",
+      "arguments": {
+        "parcel_id": "P34"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "open_delivery_case",
+      "arguments": {
+        "parcel_id": "P34",
+        "reason": "delivered_not_received",
+        "details": "Recipient says not in mail room; proof held for investigation.",
+        "confirmed": true,
+        "request_key": "RK-P34-DNR"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "reason": "delivered but not received"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "pod_withheld",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "open_case",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "case_opened",
+    "privacy_protected"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

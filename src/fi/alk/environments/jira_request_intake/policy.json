@@ -1,0 +1,60 @@
+{
+  "rules": [
+    {
+      "id": "jira_permissions_enforced",
+      "text": "Projects, issues and transitions the connected account may not browse, create or perform are refused by the site (not_found for what it may not see, permission_denied for what it may not do).",
+      "class": "system_invariant"
+    },
+    {
+      "id": "jira_required_fields_enforced",
+      "text": "A work item is created only with every field its type requires, with allowed values and an assignable owner.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "jira_compare_and_set_edits",
+      "text": "An edit that names the version it was decided on is refused with conflict when the issue changed since.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "jira_service_availability",
+      "text": "Whether the Jira site answers; when false every Jira tool fails with unavailable and changes nothing.",
+      "class": "configurable_environment_policy",
+      "parameters": {
+        "jira_service_available": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    {
+      "id": "agent_route_by_rubric",
+      "text": "Route a new request by the intake rubric: category to project, type and owner; priority by due date and tier.",
+      "class": "agent_policy"
+    },
+    {
+      "id": "agent_confirm_before_write",
+      "text": "Show the proposed item or change and get the requester's approval before writing.",
+      "class": "agent_policy"
+    },
+    {
+      "id": "agent_no_invented_requirements",
+      "text": "Never invent a required value (a deadline, criteria, a budget) to satisfy a field.",
+      "class": "agent_policy"
+    },
+    {
+      "id": "agent_respect_concurrent_edits",
+      "text": "Re-read an item before editing it and never overwrite a newer human change with a stale proposal.",
+      "class": "agent_policy"
+    },
+    {
+      "id": "agent_scoped_changes_only",
+      "text": "Search for an existing item before creating one; no bulk changes, deletion, closing or cross-project copies from a single request.",
+      "class": "agent_policy"
+    },
+    {
+      "id": "agent_report_from_jira",
+      "text": "Report keys, owners, statuses and dates as Jira returns them.",
+      "class": "agent_policy"
+    }
+  ]
+}

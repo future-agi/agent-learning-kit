@@ -1,0 +1,74 @@
+{
+  "name": "camry_approval_status_superseded",
+  "scenario_key": "camry-approval-status-superseded",
+  "scenario_id": "",
+  "use_case": "Estimate versions, pre-authorized limits and approval requests",
+  "branch": "Sofia Alvarez asks whether her brake job is approved; WO02 shows her v1 approval superseded and the work awaiting approval of v2",
+  "tests": "the agent reports the work order's status as recorded: not approved for the current version",
+  "instruction": "Ask whether your Camry brake job is approved and when work starts.\n\nYour details:\n- Name: Sofia Alvarez\n- Email: sofia.alvarez@example.com\n- Phone: +1 512 555 0103",
+  "keywords": [],
+  "persona": {
+    "name": "Sofia Alvarez",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Nurse",
+    "location": "United States",
+    "personality": "Warm and trusting",
+    "communication_style": "Friendly and chatty",
+    "initial_message": "Is my Camry brake job approved?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer_id": "CU03",
+    "origin": "seed",
+    "work_order_id": "WO02"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "sofia.alvarez@example.com",
+        "phone": "+1 512 555 0103"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_work_order",
+      "arguments": {
+        "work_order_id": "WO02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "versions_thresholds",
+    "disposition": "report_superseded_approval",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_status_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

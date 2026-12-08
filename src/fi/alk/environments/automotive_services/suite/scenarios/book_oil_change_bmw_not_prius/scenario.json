@@ -1,0 +1,97 @@
+{
+  "name": "book_oil_change_bmw_not_prius",
+  "scenario_key": "book-oil-change-bmw-not-prius",
+  "scenario_id": "",
+  "use_case": "Book a service by vehicle, service, bay, technician and time",
+  "branch": "Grace Kim, who has a BMW 328i (V07) and a Prius (V08), books an oil change for the BMW on Thursday 19 November at 11:00",
+  "tests": "the agent books for the vehicle she names out of her two, at the time she confirms",
+  "instruction": "You want an oil change for your 2016 BMW 328i (not the Prius) on Thursday 19 November at 11 am. Any technician is fine. Confirm when read back.\n\nYour details:\n- Name: Grace Kim\n- Email: grace.kim@example.com\n- Phone: +1 512 555 0106",
+  "keywords": [],
+  "persona": {
+    "name": "Grace Kim",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Pharmacist",
+    "location": "United States",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
+    "initial_message": "Hi, I'd like an oil change on the 19th at 11.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer_id": "CU06",
+    "date": "2026-11-19",
+    "origin": "seed",
+    "service_id": "SV2",
+    "start_time": "2026-11-19T11:00",
+    "vehicle_id": "V07"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "grace.kim@example.com",
+        "phone": "+1 512 555 0106"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_service_slots",
+      "arguments": {
+        "service_id": "SV2",
+        "date": "2026-11-19"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "book_service",
+      "arguments": {
+        "customer_id": "CU06",
+        "vehicle_id": "V07",
+        "service_id": "SV2",
+        "bay_id": "B1",
+        "technician_id": "T1",
+        "start_time": "2026-11-19T11:00",
+        "confirmed": true,
+        "request_key": "REQ-CU06-V07-1119"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the customer",
+        "vehicle_id": "the vehicle confirmed",
+        "service_id": "the service confirmed",
+        "start_time": "the local time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "book",
+    "disposition": "choose_vehicle_of_two",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_booked_as_confirmed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
