@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -292,4 +293,73 @@ def test_the_browser_check_fails_a_browser_it_should_not_certify(
     script, tmp_path, case
 ):
     result = _run_browser_check(script, tmp_path, **case)
+    assert result.returncode != 0
+
+
+def _root_lock_probe(script) -> str:
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    command = dict(script._base_checks(catalog))["root-locked-and-no-su-setuid"]
+    # The root-lock half only; the setuid half reads this machine's own files.
+    return command.split(" && test ", 1)[0]
+
+
+@pytest.mark.parametrize(
+    ("status", "passes"),
+    [
+        ("root L 2024-01-01 0 99999 7 -1\n", True),
+        ("root LK 2024-01-01 0 99999 7 -1\n", True),
+        ("root P 2024-01-01 0 99999 7 -1\n", False),  # a usable password
+        ("root NP 2024-01-01 0 99999 7 -1\n", False),  # no password at all
+        ("", False),  # what a non-root user sees: passwd prints only to stderr
+    ],
+)
+def test_the_root_lock_probe_passes_only_a_locked_root(script, status, passes):
+    probe = _root_lock_probe(script)
+    assert probe.startswith("passwd -S root | ")
+    shell = probe.replace("passwd -S root", "printf '%s' \"$STATUS\"", 1)
+    result = subprocess.run(["sh", "-c", shell], env={**os.environ, "STATUS": status}, check=False)
+    assert (result.returncode == 0) is passes
+
+
+def test_the_root_lock_probe_runs_as_root_and_the_rest_as_svc_control(script):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    users = {label: script._base_check_user(label) for label, _ in script._base_checks(catalog)}
+    assert users.pop("root-locked-and-no-su-setuid") == "root"
+    assert set(users.values()) == {"svc-control"}
+
+
+def _dockerfile_setuid_strip() -> str:
+    text = (ROOT / "Dockerfile.hosted").read_text()
+    start = text.index("RUN passwd -l root")
+    return text[start : text.index("\n\n", start)]
+
+
+def test_the_template_checks_every_binary_the_image_strips_setuid_from(script):
+    block = _dockerfile_setuid_strip()
+    stripped = re.search(r"for f in ([^;]+);", block).group(1).split()
+    assert tuple(stripped) == script.SETUID_STRIPPED
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    probe = dict(script._base_checks(catalog))["root-locked-and-no-su-setuid"]
+    for path in stripped:
+        assert f"test ! -u {path}" in probe
+
+
+def test_the_image_fails_its_build_when_a_setuid_strip_fails(tmp_path):
+    block = _dockerfile_setuid_strip().replace("\\\n", " ")
+    loop = block[block.index("for f in ") :]
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.write_text("")
+    second.write_text("")
+    file_list = re.search(r"for f in ([^;]+);", loop).group(1)
+    loop = loop.replace(file_list, f"{first} {second}", 1)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_chmod = fake_bin / "chmod"
+    fake_chmod.write_text(f'#!/bin/sh\n[ "$2" = "{first}" ] && exit 1\nexit 0\n')
+    fake_chmod.chmod(0o755)
+
+    env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+    result = subprocess.run(["sh", "-c", loop], env=env, check=False)
     assert result.returncode != 0
