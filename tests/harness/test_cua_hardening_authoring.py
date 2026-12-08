@@ -1091,3 +1091,55 @@ def test_d3_save_site_refuses_empty_placeholder_scaffold_and_accepts_real_html(
 
     accepted = asyncio.run(by_name["save_site"].handler({}))
     assert not accepted.get("is_error"), accepted
+
+
+def test_d4_scaffold_site_renders_populated_rows_kpi_cards_and_passes_csp(
+    tmp_path: Path,
+) -> None:
+    """scaffold_site must render seeded rows directly into <tbody>, KPI summary cards,
+    table filter inputs, status badges, and pass strict CSP validation."""
+    from fi.alk.harness.cua_site_builder import scaffold_site
+    from fi.alk.harness.releases import ToolDefinition, _check_site
+
+    handlers = {
+        "approve_order": {
+            "description": "Approve a pending customer order.",
+            "args": ["order_id"],
+        }
+    }
+    schema = {
+        "orders": [
+            {"id": "ORD-101", "customer": "Maya Patel", "status": "pending", "total": 149.5},
+            {"id": "ORD-102", "customer": "Liam Chen", "status": "approved", "total": 89.0},
+        ]
+    }
+    files = scaffold_site(handlers, schema, host="orders.test", name="Northstar Orders")
+    index_html = files["index.html"]
+    assert "ORD-101" in index_html
+    assert "Maya Patel" in index_html
+    assert "badge-warning" in index_html
+    assert "badge-success" in index_html
+    assert 'class="stats-grid"' in index_html
+    assert 'data-filter-table="orders"' in index_html
+    assert "wireTableFilters" in files["app.js"]
+    assert "applyCollectionRoute" in files["app.js"]
+
+    # Must pass strict CSP check (zero inline scripts/styles/event handlers)
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    for rel, content in files.items():
+        if rel == "site.json":
+            (tmp_path / "site.json").write_text(content, encoding="utf-8")
+        else:
+            (site_dir / rel).write_text(content, encoding="utf-8")
+    _check_site(
+        tmp_path,
+        [
+            ToolDefinition(
+                name="approve_order",
+                description="Approve",
+                mutates_state=True,
+                parameters={"type": "object", "properties": {"order_id": {"type": "string"}}},
+            )
+        ],
+    )

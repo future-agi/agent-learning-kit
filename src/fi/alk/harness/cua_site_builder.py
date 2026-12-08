@@ -111,6 +111,60 @@ def _extract_schema_columns(schema: Mapping[str, Any]) -> dict[str, list[str]]:
     return collections
 
 
+_MAX_INITIAL_ROWS = 25
+_STATUS_BADGE_CLASSES: dict[str, str] = {
+    "approved": "badge badge-success",
+    "accepted": "badge badge-success",
+    "completed": "badge badge-success",
+    "delivered": "badge badge-success",
+    "active": "badge badge-success",
+    "paid": "badge badge-success",
+    "published": "badge badge-success",
+    "open": "badge badge-info",
+    "ordered": "badge badge-info",
+    "in_progress": "badge badge-info",
+    "scheduled": "badge badge-info",
+    "pending": "badge badge-warning",
+    "review": "badge badge-warning",
+    "draft": "badge badge-warning",
+    "rejected": "badge badge-danger",
+    "cancelled": "badge badge-danger",
+    "canceled": "badge badge-danger",
+    "failed": "badge badge-danger",
+    "closed": "badge badge-neutral",
+}
+
+
+def _extract_schema_rows(schema: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Extract initial seeded rows (up to ``_MAX_INITIAL_ROWS`` per collection) when present."""
+    rows_by_table: dict[str, list[dict[str, Any]]] = {}
+    for raw_table, definition in schema.items():
+        table = str(raw_table or "").strip()
+        if not table or table.startswith(_INTERNAL_PREFIXES):
+            continue
+        if isinstance(definition, (list, tuple)):
+            rows = [dict(r) for r in definition[:_MAX_INITIAL_ROWS] if isinstance(r, Mapping)]
+            if rows:
+                rows_by_table[table] = rows
+    return rows_by_table
+
+
+def _format_cell_html(col: str, value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        text = json.dumps(value, ensure_ascii=False)
+    else:
+        text = str(value)
+    if len(text) > 120:
+        text = text[:117] + "..."
+    esc = html.escape(text)
+    if col.lower() in {"status", "state", "priority", "severity", "role"}:
+        cls = _STATUS_BADGE_CLASSES.get(text.strip().lower(), "badge badge-neutral")
+        return f'<span class="{cls}">{esc}</span>'
+    return esc
+
+
 def _render_page_shell(
     *,
     display_name: str,
@@ -397,39 +451,83 @@ EMPTY_ACTIONS_PLACEHOLDER = "No actions declared."
 
 
 def _build_index_html(
-
     *,
     display_name: str,
     handler_specs: list[tuple[str, list[str], str]],
     collections: dict[str, list[str]],
+    initial_rows: Mapping[str, list[dict[str, Any]]] | None = None,
     extra_nav_links: Sequence[tuple[str, str]] = (),
 ) -> str:
     nav_items: list[tuple[str, str]] = [("/", "Overview")]
     for table in collections:
-        nav_items.append((f"/{table}", table))
+        nav_items.append((f"/{table}", table.replace("_", " ").title()))
     for href, label in extra_nav_links:
         if (href, label) not in nav_items:
             nav_items.append((href, label))
 
+    rows_map = initial_rows or {}
+    stat_cards: list[str] = []
+    for table in collections:
+        row_count = len(rows_map.get(table) or ())
+        esc_label = html.escape(table.replace("_", " ").title())
+        stat_cards.append(
+            f'        <div class="stat-card" data-stat-collection="{html.escape(table)}">\n'
+            f'          <div class="stat-label">{esc_label}</div>\n'
+            f'          <div class="stat-value">{row_count}</div>\n'
+            "        </div>"
+        )
+    if handler_specs:
+        stat_cards.append(
+            '        <div class="stat-card">\n'
+            '          <div class="stat-label">Available Actions</div>\n'
+            f'          <div class="stat-value">{len(handler_specs)}</div>\n'
+            "        </div>"
+        )
+    stats_block = (
+        '      <section class="stats-grid" aria-label="Workspace summary">\n'
+        + "\n".join(stat_cards)
+        + "\n      </section>\n"
+        if stat_cards
+        else ""
+    )
+
     collection_sections: list[str] = []
     for table, cols in collections.items():
         esc_table = html.escape(table)
-        headers = "".join(f"<th>{html.escape(col)}</th>" for col in (cols or ["value"]))
+        esc_title = html.escape(table.replace("_", " ").title())
+        display_cols = cols or ["value"]
+        headers = "".join(f"<th>{html.escape(col)}</th>" for col in display_cols)
+        seeded = rows_map.get(table) or []
+        rendered_rows: list[str] = []
+        for row in seeded:
+            cells = "".join(
+                f"<td>{_format_cell_html(col, row.get(col))}</td>"
+                for col in display_cols
+            )
+            rendered_rows.append(f"            <tr>{cells}</tr>")
+        tbody_html = "\n".join(rendered_rows)
         collection_sections.append(
-            f'      <section class="panel" data-collection="{esc_table}">\n'
-            f"        <h2>{esc_table}</h2>\n"
-            f'        <table class="data-table">\n'
-            f"          <thead><tr>{headers}</tr></thead>\n"
-            f'          <tbody data-collection-body="{esc_table}"></tbody>\n'
-            f"        </table>\n"
-            f"      </section>"
+            f'      <section class="panel collection-panel" data-collection="{esc_table}">\n'
+            '        <div class="panel-header">\n'
+            f'          <h2>{esc_title} <span class="count-pill">{len(seeded)}</span></h2>\n'
+            f'          <input type="search" class="table-filter" data-filter-table="{esc_table}" '
+            f'placeholder="Filter {esc_title.lower()}..." aria-label="Filter {esc_title}">\n'
+            "        </div>\n"
+            '        <div class="table-wrap">\n'
+            '          <table class="data-table">\n'
+            f"            <thead><tr>{headers}</tr></thead>\n"
+            f'            <tbody data-collection-body="{esc_table}">\n{tbody_html}\n            </tbody>\n'
+            "          </table>\n"
+            "        </div>\n"
+            "      </section>"
         )
 
     form_sections: list[str] = []
     for tool_name, args, description in handler_specs:
         esc_tool = html.escape(tool_name)
+        esc_label = html.escape(tool_name.replace("_", " ").title())
         desc_html = (
-            f'<p class="muted">{html.escape(description)}</p>\n' if description else ""
+            f'        <p class="muted">{html.escape(description)}</p>\n' if description else ""
         )
         inputs = []
         for arg in args:
@@ -441,15 +539,15 @@ def _build_index_html(
             )
         inputs_html = "\n".join(inputs)
         form_sections.append(
-            f'      <section class="panel">\n'
-            f"        <h3>{esc_tool}</h3>\n"
-            f"        {desc_html}"
+            f'      <section class="panel action-panel">\n'
+            f"        <h3>{esc_label}</h3>\n"
+            f"{desc_html}"
             f'        <form class="tool-form" data-tool="{esc_tool}">\n'
             f"{inputs_html}\n"
             f'          <button type="submit">Run {esc_tool}</button>\n'
-            f"        </form>\n"
+            "        </form>\n"
             f'        <pre class="tool-output" data-tool-output="{esc_tool}"></pre>\n'
-            f"      </section>"
+            "      </section>"
         )
 
     collections_block = (
@@ -457,11 +555,15 @@ def _build_index_html(
         or f'      <p class="muted">{EMPTY_COLLECTIONS_PLACEHOLDER}</p>'
     )
     forms_block = (
-        "\n".join(form_sections)
-        or f'      <p class="muted">{EMPTY_ACTIONS_PLACEHOLDER}</p>'
+        '      <div class="actions-grid">\n'
+        + "\n".join(form_sections)
+        + "\n      </div>"
+        if form_sections
+        else f'      <p class="muted">{EMPTY_ACTIONS_PLACEHOLDER}</p>'
     )
 
     main_html = (
+        f"{stats_block}"
         '      <div class="collections">\n'
         f"{collections_block}\n"
         "      </div>\n"
@@ -793,33 +895,90 @@ def _build_app_js(
         "      });\n"
         "    }\n"
         "  }\n\n"
+        "  function wireTableFilters() {\n"
+        '    const inputs = document.querySelectorAll("input.table-filter");\n'
+        "    for (const input of inputs) {\n"
+        '      input.addEventListener("input", function () {\n'
+        '        const tableName = input.getAttribute("data-filter-table") || "";\n'
+        '        const q = String(input.value || "").trim().toLowerCase();\n'
+        '        const tbody = document.querySelector(\'[data-collection-body="\' + tableName + \'"]\');\n'
+        "        if (!tbody) return;\n"
+        '        for (const tr of tbody.querySelectorAll("tr")) {\n'
+        '          const match = !q || (tr.textContent || "").toLowerCase().indexOf(q) !== -1;\n'
+        '          tr.classList.toggle("hidden", !match);\n'
+        "        }\n"
+        "      });\n"
+        "    }\n"
+        "  }\n\n"
+        "  function applyCollectionRoute() {\n"
+        '    const path = (window.location.pathname || "/").replace(/\\/+$/, "") || "/";\n'
+        '    const activeCollection = path.startsWith("/") ? path.slice(1) : "";\n'
+        "    const isKnown = COLLECTIONS.indexOf(activeCollection) !== -1;\n"
+        '    for (const panel of document.querySelectorAll(".collection-panel")) {\n'
+        '      const col = panel.getAttribute("data-collection") || "";\n'
+        '      panel.classList.toggle("hidden", isKnown && col !== activeCollection);\n'
+        "    }\n"
+        '    for (const link of document.querySelectorAll(".nav a[data-nav]")) {\n'
+        '      const href = link.getAttribute("data-nav") || "";\n'
+        '      link.classList.toggle("active", href === path || (path === "/" && href === "/"));\n'
+        "    }\n"
+        "  }\n\n"
         '  document.addEventListener("DOMContentLoaded", function () {\n'
         "    wireForms();\n"
         "    wireUploadForms();\n"
         "    wireLoginForms();\n"
         "    wireDownloadForms();\n"
+        "    wireTableFilters();\n"
+        "    applyCollectionRoute();\n"
         "  });\n"
         "})();\n"
     )
 
 
-_STYLES_CSS = """body { font-family: system-ui, sans-serif; margin: 0; background: #f8fafc; color: #0f172a; }
-.shell { max-width: 1120px; margin: 0 auto; padding: 16px; }
-.topbar { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px solid #cbd5e1; }
-.brand { font-weight: 700; text-decoration: none; color: inherit; }
-.nav a { margin-left: 12px; text-decoration: none; color: #2563eb; }
-.panel { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 16px; margin-top: 16px; }
-.tool-form, .upload-form, .login-form, .download-form { display: grid; gap: 8px; max-width: 480px; }
-.tool-form input, .upload-form input, .login-form input, .download-form input { padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 4px; }
-.tool-form button, .upload-form button, .login-form button, .download-form button { padding: 8px 12px; background: #2563eb; color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
-.secondary-button { margin-top: 8px; padding: 8px 12px; background: #475569; color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
-.auth-status { padding: 8px 10px; border-radius: 4px; background: #f1f5f9; margin-bottom: 12px; font-weight: 600; }
-.data-table { width: 100%; border-collapse: collapse; }
-.data-table th, .data-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e2e8f0; }
-.banner { padding: 10px 12px; border-radius: 4px; margin-top: 12px; background: #fee2e2; color: #991b1b; }
+_STYLES_CSS = """* { box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; background: #f1f5f9; color: #0f172a; line-height: 1.5; }
+.shell { max-width: 1200px; margin: 0 auto; padding: 0 20px 32px; }
+.topbar { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; margin: 0 -20px 20px; background: #0f172a; color: #f8fafc; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.16); }
+.brand { font-weight: 700; font-size: 1.05rem; letter-spacing: -0.01em; text-decoration: none; color: #ffffff; }
+.nav { display: flex; gap: 6px; flex-wrap: wrap; }
+.nav a { padding: 6px 12px; border-radius: 6px; text-decoration: none; color: #cbd5e1; font-size: 0.875rem; font-weight: 500; }
+.nav a:hover, .nav a.active { background: #1e293b; color: #ffffff; }
+.stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stat-card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px 16px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04); }
+.stat-label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: #64748b; font-weight: 600; }
+.stat-value { font-size: 1.5rem; font-weight: 700; color: #0f172a; margin-top: 4px; }
+.panel { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 18px 20px; margin-top: 16px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04); }
+.panel-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.panel-header h2 { margin: 0; font-size: 1.05rem; display: flex; align-items: center; gap: 8px; }
+.count-pill { font-size: 0.75rem; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: #e2e8f0; color: #334155; }
+.table-filter { padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.85rem; min-width: 220px; }
+.table-wrap { overflow-x: auto; }
+.actions-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+.action-panel { margin-top: 0; }
+.action-panel h3 { margin: 0 0 6px; font-size: 0.98rem; color: #0f172a; }
+.tool-form, .upload-form, .login-form, .download-form { display: grid; gap: 8px; }
+.tool-form label, .upload-form label, .login-form label, .download-form label { font-size: 0.82rem; font-weight: 600; color: #334155; }
+.tool-form input, .upload-form input, .login-form input, .download-form input { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.88rem; }
+.tool-form button, .upload-form button, .login-form button, .download-form button { padding: 8px 14px; background: #2563eb; color: #ffffff; border: 0; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 0.88rem; margin-top: 4px; }
+.tool-form button:hover, .upload-form button:hover, .login-form button:hover, .download-form button:hover { background: #1d4ed8; }
+.secondary-button { margin-top: 8px; padding: 8px 12px; background: #475569; color: #ffffff; border: 0; border-radius: 6px; cursor: pointer; }
+.auth-status { padding: 8px 12px; border-radius: 6px; background: #f1f5f9; margin-bottom: 12px; font-weight: 600; }
+.data-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+.data-table th { text-align: left; padding: 8px 10px; border-bottom: 2px solid #e2e8f0; background: #f8fafc; color: #475569; font-weight: 600; white-space: nowrap; }
+.data-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #1e293b; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+.data-table tbody tr:hover { background: #f8fafc; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; text-transform: capitalize; }
+.badge-success { background: #dcfce7; color: #166534; }
+.badge-warning { background: #fef3c7; color: #92400e; }
+.badge-danger { background: #fee2e2; color: #991b1b; }
+.badge-info { background: #dbeafe; color: #1e40af; }
+.badge-neutral { background: #e2e8f0; color: #334155; }
+.tool-output { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 10px; font-size: 0.78rem; overflow-x: auto; max-height: 220px; margin: 10px 0 0; }
+.tool-output:empty { display: none; }
+.banner { padding: 10px 14px; border-radius: 6px; margin-bottom: 12px; background: #fee2e2; color: #991b1b; font-weight: 500; }
 .banner.success { background: #dcfce7; color: #166534; }
 .hidden { display: none; }
-.muted { color: #64748b; }
+.muted { color: #64748b; font-size: 0.86rem; }
 """
 
 
@@ -896,6 +1055,7 @@ def scaffold_site(
     resolved_templates = _normalize_templates(templates, known_handlers)
 
     collections = _extract_schema_columns(schema)
+    initial_rows = _extract_schema_rows(schema)
     pages = ["/"] + [f"/{table}" for table in collections]
     extra_nav_links: list[tuple[str, str]] = []
     for kind, _cfg in resolved_templates:
@@ -906,7 +1066,7 @@ def scaffold_site(
 
     nav_items: list[tuple[str, str]] = [("/", "Overview")]
     for table in collections:
-        nav_items.append((f"/{table}", table))
+        nav_items.append((f"/{table}", table.replace("_", " ").title()))
     for href, label in extra_nav_links:
         if (href, label) not in nav_items:
             nav_items.append((href, label))
@@ -926,6 +1086,7 @@ def scaffold_site(
             display_name=display_name,
             handler_specs=handler_specs,
             collections=collections,
+            initial_rows=initial_rows,
             extra_nav_links=extra_nav_links,
         ),
         "app.js": _build_app_js(
