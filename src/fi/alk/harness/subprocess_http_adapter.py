@@ -87,6 +87,8 @@ def _input_spec(command: list[str]) -> dict[str, Any]:
 
 
 COMMAND = _command()
+EXECUTABLE = COMMAND[0]
+COMMAND_ARGS = COMMAND[1:]
 INPUT_SPEC = _input_spec(COMMAND)
 
 
@@ -137,28 +139,37 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
             input_path = Path(temp_dir.name) / INPUT_SPEC["filename"]
             input_path.write_text(utterance, encoding="utf-8")
             os.chmod(input_path, 0o600)
-            arg_index = INPUT_SPEC["arg_index"]
-            argv = [*COMMAND[:arg_index], str(input_path), *COMMAND[arg_index:]]
+            insert_index = INPUT_SPEC["arg_index"] - 1
+            command_args = [
+                *COMMAND_ARGS[:insert_index],
+                str(input_path),
+                *COMMAND_ARGS[insert_index:],
+            ]
             stdin_payload = ""
         elif mode is InputMode.ARGV:
-            arg_index = INPUT_SPEC["arg_index"]
-            argv = [*COMMAND[:arg_index], utterance, *COMMAND[arg_index:]]
+            insert_index = INPUT_SPEC["arg_index"] - 1
+            command_args = [
+                *COMMAND_ARGS[:insert_index],
+                utterance,
+                *COMMAND_ARGS[insert_index:],
+            ]
             stdin_payload = ""
         elif mode is InputMode.STDIN_TEXT:
-            argv = COMMAND
+            command_args = COMMAND_ARGS
             stdin_payload = utterance
         else:
-            argv = COMMAND
+            command_args = COMMAND_ARGS
             stdin_payload = encoded
 
-        completed = subprocess.run(  # noqa: S603 - argv is sealed in the bundle manifest
-            argv,
+        completed = subprocess.run(  # noqa: S603 - executable is sealed in ALK_SUBPROCESS_COMMAND
+            [EXECUTABLE, *command_args],
             input=stdin_payload,
             text=True,
             capture_output=True,
             env=environment,
             timeout=timeout,
             check=False,
+            shell=False,
         )
     finally:
         if temp_dir is not None:

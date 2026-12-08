@@ -50,6 +50,7 @@ from .contract import (
     prompt_quote,
     CALL_DIRECTIONS,
     AgentContract,
+    COMMAND_INPUT_FILENAME_PATTERN,
     CommandInput,
     CommandInputMode,
     Runtime,
@@ -1966,7 +1967,7 @@ def contract_tools(
                                         },
                                         "filename": {
                                             "type": "string",
-                                            "pattern": r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+                                            "pattern": COMMAND_INPUT_FILENAME_PATTERN,
                                             "description": CommandInput.model_fields["filename"].description,
                                         },
                                     },
