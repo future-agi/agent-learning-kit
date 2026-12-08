@@ -1093,7 +1093,8 @@ class _Raising:
         return None
 
 
-_HOST = SimpleNamespace(ssl=None, host="api.retellai.com", port=443)
+# What aiohttp reads from a connection key when one of its connector errors is printed.
+_HOST = SimpleNamespace(ssl=True, is_ssl=True, host="api.retellai.com", port=443)
 
 
 @pytest.mark.parametrize(
@@ -1119,7 +1120,8 @@ _HOST = SimpleNamespace(ssl=None, host="api.retellai.com", port=443)
 )
 def test_a_tls_failure_is_not_retried(monkeypatch, answered, code, error) -> None:
     http = _Http([*answered, _Raising(error)])
-    _install(monkeypatch, http, _PeerConnection())
+    pc = _PeerConnection()
+    _install(monkeypatch, http, pc)
 
     with pytest.raises(RetellWebCallError) as exc:
         asyncio.run(_connector().connect())
@@ -1127,6 +1129,11 @@ def test_a_tls_failure_is_not_retried(monkeypatch, answered, code, error) -> Non
     assert exc.value.code == code
     assert exc.value.status is None
     assert exc.value.retryable is False
+    assert exc.value.__cause__ is error
+    assert str(error)
+    assert [request[0] for request in http.requests].count("POST") == len(answered) + 1
+    if answered:
+        assert pc.closed
     assert http.closed
 
 
