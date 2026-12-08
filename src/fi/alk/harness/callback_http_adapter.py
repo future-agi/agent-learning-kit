@@ -260,7 +260,14 @@ def _text_of(content: Any, depth: int = 0) -> str:
         and isinstance(content.get("messages"), list)
         and content["messages"]
     ):
-        return _text_of(content["messages"][-1], depth + 1)
+        # Only the agent's own turn is its reply: never the caller's words or a tool's output.
+        messages = content["messages"]
+        turns = [item for item in messages if _is_agent_turn(item)]
+        if turns:
+            return _text_of(turns[-1], depth + 1)
+        if any(_is_history_item(item) for item in messages):
+            return ""
+        return _text_of(messages[-1], depth + 1)
     if isinstance(content, dict):
         inner = content.get("content", _MISSING)
     else:

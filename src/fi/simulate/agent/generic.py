@@ -3,7 +3,12 @@ import json
 import logging
 import time
 from dataclasses import asdict, is_dataclass
+from datetime import date
+from datetime import time as time_of_day
+from decimal import Decimal
+from enum import Enum
 from typing import Any, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Union
+from uuid import UUID
 
 from fi.simulate.environment import (
     normalize_agent_control_plane,
@@ -463,6 +468,9 @@ class GenericAgentWrapper(AgentWrapper):
                 return _last_message_content(raw_mapping["messages"])
             if "choices" in raw_mapping:
                 return _choices_content(raw_mapping["choices"])
+            # CrewAI's ``CrewOutput`` keeps its answer in ``raw``.
+            if isinstance(raw_mapping.get("raw"), str):
+                return raw_mapping["raw"]
             realtime_text = _realtime_last_text(raw_mapping)
             if realtime_text:
                 return realtime_text
@@ -8492,11 +8500,14 @@ def _stringify(value: Any) -> str:
         return value
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
-    if isinstance(value, (bool, int, float)):
+    if isinstance(value, (bool, int, float, *_VALUE_TYPES)):
         return str(value)
     plain = _plain_value(value)
     return _plain_json(plain) or _found_text(plain)
 
+
+# Values a record may hold that JSON writes as text.
+_VALUE_TYPES = (date, time_of_day, Decimal, UUID, Enum)
 
 _REASONING_KEYS = frozenset(
     {"thought_signature", "signature", "encrypted_content", "reasoning_content", "reasoningContent"}
@@ -8535,7 +8546,7 @@ def _plain_json(value: Any) -> str:
     """JSON for plain data in which no part looks like a message, else nothing."""
     plain = _plain_value(value)
     if isinstance(plain, (dict, list, tuple)) and _is_plain_data(plain):
-        return json.dumps(_scrubbed(plain))
+        return json.dumps(_scrubbed(plain), default=str)
     return ""
 
 
@@ -8562,8 +8573,9 @@ def _message_like(node: Any) -> bool:
 
 
 def _is_plain_data(node: Any, depth: int = 0) -> bool:
-    """Mappings, lists, strings, numbers, booleans and null with no part that looks like a message."""
-    if node is None or isinstance(node, (str, bool, int, float)):
+    """Mappings, lists, strings, numbers, booleans, null and plain values (dates, decimals, ids,
+    enums) with no part that looks like a message."""
+    if node is None or isinstance(node, (str, bool, int, float, *_VALUE_TYPES)):
         return True
     if depth > MOST_DEPTH:
         return False
@@ -8578,7 +8590,7 @@ def _is_plain_data(node: Any, depth: int = 0) -> bool:
 
 def _found_text(node: Any, depth: int = 0) -> str:
     """Only the answer text a walk of ``node`` finds; a part is never printed whole."""
-    if depth > MOST_DEPTH or node is None or isinstance(node, (str, bytes, bool, int, float)):
+    if depth > MOST_DEPTH or node is None or isinstance(node, (str, bytes, bool, int, float, *_VALUE_TYPES)):
         return ""
     text = _read_reply(node)
     if text is not None:

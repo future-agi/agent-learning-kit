@@ -232,6 +232,10 @@ class ChatEnvironment:
             # Per-turn agent latency (wall-clock around the target call) so the
             # platform's avg_latency_ms populates for every target type.
             assistant_message = {"role": "assistant", "content": response.content, "latency_ms": _agent_latency_ms}
+            unreadable = (response.metadata or {}).get("reply_unreadable")
+            if unreadable:
+                # So the report says why this turn is empty.
+                assistant_message["reply_unreadable"] = unreadable
             if response.tool_calls:
                 assistant_message["tool_calls"] = response.tool_calls
                 tool_calls.extend(response.tool_calls)
