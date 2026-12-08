@@ -2,6 +2,9 @@
 
 The graph remains submitted source code. This adapter only translates the harness chat
 request into LangGraph's standard messages state; it never edits or substitutes the graph.
+For a compiled graph declaring a dataclass or Pydantic context, an empty context lets LangGraph
+initialize the source's defaults on each invocation. A context explicitly bound by the source is kept.
+Required context values without defaults are not invented.
 
 Every request runs on one event loop, on a daemon thread that lives as long as the process,
 so a model client built when the graph's module is imported keeps a live loop across turns.
@@ -104,6 +107,29 @@ def _is_set(checkpointer: Any) -> bool:
     return checkpointer is not None and checkpointer is not False
 
 
+def _context_kwargs(graph: Any) -> dict[str, Any]:
+    """Initialize declared context through LangGraph, preserving source-bound context."""
+    from dataclasses import is_dataclass
+
+    compiled = _compiled_graph(graph)
+    schema = getattr(compiled, "context_schema", None)
+    if schema is None:
+        return {}
+    from langchain_core.runnables.base import RunnableBindingBase
+    from pydantic import BaseModel
+
+    if not (is_dataclass(schema) or (isinstance(schema, type) and issubclass(schema, BaseModel))):
+        return {}
+
+    while isinstance(graph, RunnableBindingBase):
+        if "context" in graph.kwargs:
+            return {}
+        graph = graph.bound
+    # LangGraph coerces this fresh mapping to its context schema (dataclass/Pydantic
+    # defaults included). Passing None skips that coercion and leaves runtime.context None.
+    return {"context": {}}
+
+
 GRAPH = _load_graph()
 
 
@@ -194,9 +220,10 @@ async def _run_graph(
     # graph's own TimeoutError on every Python version, and SystemExit can't stop the loop.
     deadline = asyncio.get_running_loop().call_later(timeout, expire)
     try:
+        kwargs = _context_kwargs(GRAPH)
         if config is None:
-            return await GRAPH.ainvoke({"messages": messages})
-        return await GRAPH.ainvoke({"messages": messages}, config=config)
+            return await GRAPH.ainvoke({"messages": messages}, **kwargs)
+        return await GRAPH.ainvoke({"messages": messages}, config=config, **kwargs)
     except asyncio.CancelledError:
         # Once the request is abandoned nobody reads this task's result, so it ends cancelled.
         if expired and not abandoned.is_set():

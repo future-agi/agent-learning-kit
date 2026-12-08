@@ -38,6 +38,20 @@ def _patch(contract: AgentContract, **changes) -> RuntimePlanPatch:
     )
 
 
+@pytest.mark.parametrize("outcome", ["success", "failed", "cancelled"])
+def test_repair_session_completion_does_not_claim_runtime_validation(outcome, capsys):
+    from fi.alk.harness.runtime_repair import _repair_progress
+    from fi.alk.harness.session import Event
+
+    _repair_progress(Event(kind="done", detail={"outcome": outcome}))
+    output = capsys.readouterr().out
+    if outcome == "success":
+        assert "validation still required" in output
+        assert "runtime repair: success" not in output
+    else:
+        assert f"runtime repair: {outcome}" in output
+
+
 def test_runtime_patch_changes_only_runtime_contract_metadata(tmp_path) -> None:
     source = tmp_path / "source"
     service = source / "service"
