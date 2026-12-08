@@ -19,7 +19,7 @@ import threading
 import time
 from pathlib import Path
 import tempfile
-from typing import Any
+from typing import Any, Mapping
 
 from pydantic import ValidationError
 
@@ -74,6 +74,21 @@ def _persist_authored_scenario_count(
 
 
 CERTIFY_REPORT = "certify-report.json"
+RL_SERVE_FILE = "rl-serve.json"
+
+
+def _write_rl_serve_data(output: Path, endpoints: Mapping[str, Any]) -> None:
+    """Write pre-session unserved and tool metadata for Platform to seal at build/certify time."""
+    from .lane_releases import classify_unserved, published_tools_spec
+
+    payload = {
+        "unserved": classify_unserved(output, endpoints),
+        "published_tools": published_tools_spec(output, endpoints),
+    }
+    (output / RL_SERVE_FILE).write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
 
 
 def _job_document(path: Path) -> dict[str, Any]:
@@ -407,12 +422,14 @@ def _certify_only(args: argparse.Namespace) -> int:
     output = args.output.resolve()
     bundle_output = args.bundle_output.resolve()
     report_path = output / CERTIFY_REPORT
+    rl_serve_path = output / RL_SERVE_FILE
     try:
         if args.target_secrets is not None:
             # One-shot provider credential; certify-only never uses it, so drop it before any
             # environment process starts.
             args.target_secrets.unlink(missing_ok=True)
         report_path.unlink(missing_ok=True)
+        rl_serve_path.unlink(missing_ok=True)
     except OSError as exc:
         raise RuntimeValidationError(
             "environment", f"Certify-only could not clear stale files: {_one_line(exc)}"
@@ -459,13 +476,18 @@ def _certify_only(args: argparse.Namespace) -> int:
     async def refuse_repair(phase: str, guidance: str) -> int:
         raise RuntimeValidationError(phase, "Certify-only does not repair")
 
+    certify_endpoints: dict[str, Any] = {}
     try:
         asyncio.run(
             validate_and_repair(
                 runtime_job,
                 source,
                 output,
-                validate=partial(validate_once, reuse_invariants_only=True),
+                validate=partial(
+                    validate_once,
+                    reuse_invariants_only=True,
+                    endpoints_out=certify_endpoints,
+                ),
                 repair=refuse_repair,
                 controller=RepairController(
                     RepairBudgets(
@@ -485,11 +507,13 @@ def _certify_only(args: argparse.Namespace) -> int:
     if getattr(args, "prove_scenarios", False):
         _prove_scenarios(output, getattr(args, "deadline_at", None), agent_document=getattr(args, "agent_document", None))
     try:
+        _write_rl_serve_data(output, certify_endpoints)
         # Written before sealing: the platform's fill gate keys on the sealed certificate.
         report_path.write_text(
             json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-    except OSError as exc:
+    except Exception as exc:
+        rl_serve_path.unlink(missing_ok=True)
         _discard_certify_report(report_path)
         raise RuntimeValidationError(
             "environment",
@@ -1047,16 +1071,19 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                     (args.output / "provider-import-profile.json").write_text(
                         json.dumps(profile) + "\n", encoding="utf-8"
                     )
+                build_endpoints: dict[str, Any] = {}
                 asyncio.run(
                     validate_and_repair(
                         runtime_job,
                         args.source.resolve(),
                         args.output.resolve(),
                         deadline_at=build_deadline(args, started),
+                        endpoints_out=build_endpoints,
                     )
                 )
                 # A fresh build shows each case's verdict from the live runtime it was just played on.
                 _prove_scenarios(args.output.resolve(), None, stage="build")
+                _write_rl_serve_data(args.output.resolve(), build_endpoints)
         finally:
             if previous_profile_path is None:
                 os.environ.pop(PROVIDER_IMPORT_PROFILE_PATH_ENV, None)

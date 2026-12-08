@@ -732,3 +732,49 @@ def test_an_episode_without_a_customer_reports_no_usage() -> None:
     session = _new(store)
     create_episode(session, _episode())
     assert "futureagi_usage" not in _result(_terminal(session))["output"]["metadata"]
+
+
+def test_ors_step_limit_auto_grades_on_final_step() -> None:
+    store = SessionStore()
+    session = _new(store)
+    episode = Episode(
+        episode_id="ep-step-ok",
+        prompt="Refund.",
+        door=_Door(),  # type: ignore[arg-type]
+        catalogue=_Catalogue(),
+        step_limit=2,
+    )
+    create_episode(session, episode)
+    first = _result(_call(session, name="look_up_order", arguments={"order_id": "o1"}))["output"]
+    assert first["finished"] is False
+    second = _result(_call(session, name="look_up_order", arguments={"order_id": "o1"}))["output"]
+    assert second["finished"] is True
+    assert second["metadata"][GRADING_FIELD]["ended"] == "step_limit"
+    assert second["reward"] == 1.0
+
+
+def test_ors_step_limit_grades_even_on_final_tool_refusal() -> None:
+    class _RefuseSecondDoor(_Door):
+        def enter(self, call: ToolCall) -> Outcome:
+            self.calls.append(call)
+            if len(self.calls) == 2:
+                return Outcome(outcome="refused", status=403, refusal_code="not_permitted")
+            return self.outcome
+
+    store = SessionStore()
+    session = _new(store)
+    episode = Episode(
+        episode_id="ep-step-refuse",
+        prompt="Refund.",
+        door=_RefuseSecondDoor(),  # type: ignore[arg-type]
+        catalogue=_Catalogue(),
+        step_limit=2,
+    )
+    create_episode(session, episode)
+    first = _result(_call(session, name="look_up_order", arguments={"order_id": "o1"}))["output"]
+    assert first["finished"] is False
+    second = _result(_call(session, name="refund", arguments={"order_id": "o1"}))["output"]
+    assert second["finished"] is True
+    assert second["metadata"][GRADING_FIELD]["ended"] == "step_limit"
+    assert second["reward"] == 1.0
+    assert session.finished is True

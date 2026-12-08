@@ -81,13 +81,20 @@ from .certification import GenericHarnessArtifactStore
 from .chat_call_runner import _tools, chat_door, handler_child_at, service_actions, tool_world
 from .contract import AgentContract
 from .episode_customer import CustomerTimeout
-from .episode_driver import Episode, PublicTool
+from .episode_driver import Episode, PublicTool, default_step_limit
 from .handler_child import HandlerChannel, HandlerChild
 from .hosted_entrypoint import ProcessWorldFactory
 from .judge import judge_sub_goal
 from .live_proof import fresh_world, set_up
-from .ors_adapter import OrsError
-from .process_runtime import AgentProcess, EnvironmentRuntime, ProcessRuntimeProvider, RuntimeState, hosted_user_resolution
+from .ors_adapter import OrsError, _ors_tools_response
+from .process_runtime import (
+    AgentProcess,
+    EnvironmentRuntime,
+    ProcessRuntimeProvider,
+    RuntimeEndpoint,
+    RuntimeState,
+    hosted_user_resolution,
+)
 from .proofs import load_shown_proofs, proof_key, proof_status
 from .prove import BlockedReason
 from .releases import ReleaseError
@@ -438,10 +445,7 @@ class LaneReleases(Served):
         drivable = drivable_tools(contract, report, endpoints)
         scenarios = {proof_key(one): one for one in load_scenarios(root)}
         proofs = load_shown_proofs(root)
-        unserved: dict[str, str] = {}
-        for key, scenario in scenarios.items():
-            if why := _unplayable(proofs.get(key), scenario, drivable):
-                unserved[key] = why
+        unserved = _classify_unserved_from(scenarios, proofs, drivable)
         if roster is None:
             split = plan([Task(key, category(one.use_case)) for key, one in scenarios.items()], {}, seed=name).splits
         else:
@@ -617,6 +621,8 @@ class LaneReleases(Served):
                 catalogue=built.tools,
                 customer=customer,
                 speech_tool=speech or SPEECH_TOOL,
+                step_limit=default_step_limit(scenario.max_turns),
+                turn_limit=max(1, scenario.max_turns) if customer is not None else None,
                 release=lease.release,
             )
         except CustomerTimeout as exc:  # the opening line: the lane is sound and goes back to the pool
@@ -806,3 +812,41 @@ def _unplayable(proof: Mapping[str, Any] | None, scenario: Scenario, drivable: M
         if drivable.get(str(step.tool), "it is not a tool of this agent") is not None
     }
     return "its solution needs " + "; ".join(f"{tool} ({reason})" for tool, reason in sorted(stuck.items())) if stuck else ""
+
+
+def _load_contract_and_drivable(
+    root: Path, endpoints: Mapping[str, RuntimeEndpoint]
+) -> tuple[AgentContract, Mapping[str, str | None]]:
+    contract = AgentContract.model_validate_json((root / BUNDLE / "contract.json").read_text(encoding="utf-8"))
+    report = GenericHarnessArtifactStore(root / CERTIFICATIONS).read_tool_certification()
+    return contract, drivable_tools(contract, report, endpoints)
+
+
+def _classify_unserved_from(
+    scenarios: Mapping[str, Scenario],
+    proofs: Mapping[str, Mapping[str, Any]],
+    drivable: Mapping[str, str | None],
+) -> dict[str, str]:
+    unserved: dict[str, str] = {}
+    for key, scenario in scenarios.items():
+        if why := _unplayable(proofs.get(key), scenario, drivable):
+            unserved[key] = why
+    return unserved
+
+
+def classify_unserved(root: Path, endpoints: Mapping[str, RuntimeEndpoint]) -> dict[str, str]:
+    """Classify scenarios under an authoring root that cannot be served for ``endpoints``."""
+    _, drivable = _load_contract_and_drivable(root, endpoints)
+    scenarios = {proof_key(one): one for one in load_scenarios(root)}
+    proofs = load_shown_proofs(root)
+    return _classify_unserved_from(scenarios, proofs, drivable)
+
+
+def published_tools_spec(root: Path, endpoints: Mapping[str, RuntimeEndpoint]) -> dict[str, Any]:
+    """Return the pre-session ORS tool specs and speech tool name for ``root`` and ``endpoints``."""
+    contract, drivable = _load_contract_and_drivable(root, endpoints)
+    catalogue = _LaneCatalogue(contract, drivable, speaks=False)
+    return {
+        "tools": _ors_tools_response(catalogue.published())["tools"],
+        "speech_tool": speech_tool_name(contract.tool_names()),
+    }

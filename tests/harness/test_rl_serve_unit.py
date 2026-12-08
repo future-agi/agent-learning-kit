@@ -1,0 +1,248 @@
+"""Unit tests for WS-5 ALK scope: classify_unserved, published_tools_spec, rl-serve.json, and LaneReleases limits."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from fi.alk.harness import authoring_entrypoint, lane_releases
+from fi.alk.harness.episode_driver import EndReason, default_step_limit
+from fi.alk.harness.lane_releases import (
+    LaneReleases,
+    classify_unserved,
+    published_tools_spec,
+)
+from fi.alk.harness.ors_adapter import _ors_tools_response
+from fi.alk.harness.process_runtime import RuntimeEndpoint, RuntimeState
+from fi.alk.harness.tool_certification import TOOLS_SERVICE
+from fi.alk.harness.world_door import Outcome
+
+import lane_fixture
+
+
+class _FakeLanes:
+    def __init__(self, endpoints: dict[str, RuntimeEndpoint], bundle: Path) -> None:
+        self.runtimes = [
+            SimpleNamespace(
+                world_index=0,
+                endpoints=endpoints,
+                state=RuntimeState.READY,
+                runtime_id="lane-0",
+                _local_auth_values={},
+            )
+        ]
+        self.provider = SimpleNamespace(
+            reset=self._reset,
+            close=lambda *a, **kw: None,
+            agent_process=lambda lane: SimpleNamespace(environment={}),
+        )
+        self.factory = None
+        self.bundle = bundle
+        self.work = Path(".")
+        self.secrets: dict[str, str] = {}
+
+    async def _reset(self, *args, **kwargs) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    "endpoints",
+    [
+        {},
+        {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")},
+    ],
+)
+def test_classify_unserved_matches_lane_load(tmp_path: Path, endpoints: dict[str, RuntimeEndpoint]) -> None:
+    built = lane_fixture.build(tmp_path)
+    releases = LaneReleases(built.authoring, _FakeLanes(endpoints, built.bundle), name="orders", source=built.source)  # type: ignore[arg-type]
+    try:
+        assert classify_unserved(built.authoring, endpoints) == dict(releases.unserved("orders"))
+        spec = published_tools_spec(built.authoring, endpoints)
+        assert spec["speech_tool"] == "say"
+        assert spec["tools"] == _ors_tools_response(releases.tools("orders"))["tools"]
+    finally:
+        releases.close()
+
+
+def _patch_lane_open(monkeypatch) -> None:
+    fake_world = SimpleNamespace(
+        set_up=lambda *a, **kw: Outcome(outcome="committed", status=200),
+        ready=lambda *a, **kw: Outcome(outcome="committed", status=200),
+        calls=[],
+        release=lambda: None,
+    )
+
+    async def _fresh_world(*args, **kwargs):
+        return fake_world
+
+    monkeypatch.setattr(lane_releases, "fresh_world", _fresh_world)
+    monkeypatch.setattr(lane_releases, "set_up", lambda *a, **kw: None)
+    monkeypatch.setattr(lane_releases, "handler_child_at", lambda *a, **kw: None)
+    monkeypatch.setattr(lane_releases, "tool_world", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(
+        lane_releases,
+        "chat_door",
+        lambda *a, **kw: SimpleNamespace(enter=lambda call: Outcome(outcome="committed", status=200, result={"ok": True})),
+    )
+
+
+def test_lane_releases_wires_step_limit_and_turn_limit(tmp_path: Path, monkeypatch) -> None:
+    built = lane_fixture.build(tmp_path)
+    endpoints = {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")}
+    releases = LaneReleases(
+        built.authoring,
+        _FakeLanes(endpoints, built.bundle),  # type: ignore[arg-type]
+        name="orders",
+        source=built.source,
+        customer=lambda scenario, contract, *, world_root: SimpleNamespace(
+            opening=lambda: "Hi",
+            reply=lambda text: "Okay",
+            close=lambda: None,
+        ),
+    )
+    try:
+        _patch_lane_open(monkeypatch)
+        ep = releases.open_episode("orders", split=None, index=None, task="cancel-processing-order")
+        scenario = releases._releases["orders"].scenarios["cancel-processing-order"]
+        assert ep.step_limit == default_step_limit(scenario.max_turns)
+        assert ep.turn_limit == max(1, scenario.max_turns)
+        ep.close()
+    finally:
+        releases.close()
+
+
+def test_lane_releases_two_turn_scenario_ends_at_turn_limit(tmp_path: Path, monkeypatch) -> None:
+    built = lane_fixture.build(tmp_path)
+    endpoints = {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")}
+    releases = LaneReleases(
+        built.authoring,
+        _FakeLanes(endpoints, built.bundle),  # type: ignore[arg-type]
+        name="orders",
+        source=built.source,
+        customer=lambda scenario, contract, *, world_root: SimpleNamespace(
+            opening=lambda: "Hi",
+            reply=lambda text: "Still here",
+            close=lambda: None,
+        ),
+    )
+    try:
+        built_env = releases._releases["orders"]
+        scenario = built_env.scenarios["cancel-processing-order"]
+        built_env.scenarios["cancel-processing-order"] = scenario.model_copy(update={"max_turns": 2})  # type: ignore[index]
+        _patch_lane_open(monkeypatch)
+
+        ep = releases.open_episode("orders", split=None, index=None, task="cancel-processing-order")
+        assert ep.turn_limit == 2
+        assert ep.step_limit == 25
+        ep.step(action_id="t1", tool="say", arguments={"message": "hello"})
+        assert ep.observe().closed is False
+        ep.step(action_id="t2", tool="say", arguments={"message": "second"})
+        obs = ep.observe()
+        assert obs.closed is True
+        assert obs.end_reason is EndReason.STEP_LIMIT
+        ep.close()
+    finally:
+        releases.close()
+
+
+def test_rl_serve_written_on_certify_without_prove(tmp_path: Path, monkeypatch) -> None:
+    import test_certify_only as certify_helpers
+
+    source, authoring, job_path = certify_helpers._assembled(tmp_path, {"one": ["works"]})
+    built = lane_fixture.build(tmp_path / "built_fixture")
+    certify_helpers._forbid_models(monkeypatch)
+    bundle = tmp_path / "bundle"
+    stale_rl_serve = authoring / authoring_entrypoint.RL_SERVE_FILE
+    stale_rl_serve.write_text('{"stale": true}\n', encoding="utf-8")
+
+    endpoints = {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")}
+    monkeypatch.setattr(
+        lane_releases,
+        "classify_unserved",
+        lambda root, eps: classify_unserved(built.authoring, eps),
+    )
+    monkeypatch.setattr(
+        lane_releases,
+        "published_tools_spec",
+        lambda root, eps: published_tools_spec(built.authoring, eps),
+    )
+
+    base_validate = certify_helpers._certifying_validate([])
+
+    async def _validate_with_endpoints(job, src, out, *, reuse_invariants_only=False, endpoints_out=None):
+        if endpoints_out is not None:
+            endpoints_out.update(endpoints)
+        return await base_validate(job, src, out)
+
+    monkeypatch.setattr(
+        authoring_entrypoint.authoring_runtime_validation,
+        "validate_once",
+        _validate_with_endpoints,
+    )
+    monkeypatch.setattr(
+        authoring_entrypoint,
+        "_prove_scenarios",
+        lambda *a, **kw: pytest.fail("_prove_scenarios must not run without --prove-scenarios"),
+    )
+
+    rc = certify_helpers._hosted(tmp_path, monkeypatch, certify_helpers._argv(source, authoring, job_path, bundle))
+    assert rc == 0
+    written = json.loads(stale_rl_serve.read_text(encoding="utf-8"))
+    assert written["unserved"] == classify_unserved(built.authoring, endpoints)
+    assert written["published_tools"] == published_tools_spec(built.authoring, endpoints)
+    assert written["published_tools"]["speech_tool"] == "say"
+
+
+def test_rl_serve_written_on_certify_and_build(tmp_path: Path, monkeypatch) -> None:
+    import test_certify_only as certify_helpers
+
+    source, authoring, job_path = certify_helpers._assembled(tmp_path, {"one": ["works"]})
+    built = lane_fixture.build(tmp_path / "built_fixture")
+    endpoints = {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")}
+
+    monkeypatch.setattr(
+        lane_releases,
+        "classify_unserved",
+        lambda root, eps: classify_unserved(built.authoring, eps),
+    )
+    monkeypatch.setattr(
+        lane_releases,
+        "published_tools_spec",
+        lambda root, eps: published_tools_spec(built.authoring, eps),
+    )
+    async def _fake_auto(*a, **kw):
+        return 0
+
+    monkeypatch.setattr(authoring_entrypoint, "_auto", _fake_auto)
+    monkeypatch.setattr(authoring_entrypoint, "refuse_unusable_folder", lambda *a, **kw: False)
+    monkeypatch.setattr(authoring_entrypoint, "_persist_authored_scenario_count", lambda *a, **kw: None)
+    monkeypatch.setattr(authoring_entrypoint, "initialize_hosted_compose", lambda *a, **kw: None)
+
+    async def _fake_validate_and_repair(job, src, out, *, deadline_at=None, endpoints_out=None, **kwargs):
+        if endpoints_out is not None:
+            endpoints_out.update(endpoints)
+
+    monkeypatch.setattr(
+        authoring_entrypoint.authoring_runtime_validation,
+        "validate_and_repair",
+        _fake_validate_and_repair,
+    )
+    monkeypatch.setattr(authoring_entrypoint, "_prove_scenarios", lambda *a, **kw: None)
+
+    rc = authoring_entrypoint.main(
+        [
+            str(job_path),
+            "--source",
+            str(source),
+            "--output",
+            str(authoring),
+        ],
+        validate_runtime=True,
+    )
+    assert rc == 0
+    written = json.loads((authoring / authoring_entrypoint.RL_SERVE_FILE).read_text(encoding="utf-8"))
+    assert written["unserved"] == classify_unserved(built.authoring, endpoints)
+    assert written["published_tools"] == published_tools_spec(built.authoring, endpoints)

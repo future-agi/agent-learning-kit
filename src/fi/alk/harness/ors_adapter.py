@@ -808,6 +808,13 @@ def _run_tool(
 
     public = receipt.public
     if not public.ok:
+        if episode.observe().end_reason in _CONVERSATION_OVER:
+            return _finish(
+                session,
+                episode,
+                grade,
+                [{"type": "text", "text": refusal_error(name, public.error)}],
+            )
         return run_tool_error(refusal_error(name, public.error))
     blocks = [{"type": "text", "text": json.dumps(public.output)}]
     if episode.observe().end_reason in _CONVERSATION_OVER:

@@ -878,6 +878,7 @@ async def validate_once(
     reuse_invariants_only: bool = False,
     review=None,
     readiness_only: bool = False,
+    endpoints_out: dict[str, Any] | None = None,
 ) -> int:
     from .bundle_author_v2 import author_bundle_v2
     from .compose_integration import enabled as compose_enabled
@@ -1543,6 +1544,9 @@ async def validate_once(
                 # artifacts are one example).  The consumer re-verifies the certificate and all
                 # authoring fingerprints before accepting this directory.
                 _freeze_certified_bundle(bundle, authoring)
+            if endpoints_out is not None:
+                endpoints_out.clear()
+                endpoints_out.update(runtime.endpoints)
             return len(scenarios)
         except RuntimeValidationError as exc:
             validation_error = RuntimeValidationError(
@@ -2238,6 +2242,7 @@ async def validate_and_repair(
     sleeper=asyncio.sleep,
     readiness_only: bool = False,
     deadline_at: float | None = None,
+    endpoints_out: dict[str, Any] | None = None,
 ) -> None:
     """Two repairs per phase; environment repairs cannot exhaust setup's budget. `deadline_at` (epoch seconds) is when
     the build is stopped, when known: handing held cases back never runs into it."""
@@ -2253,6 +2258,7 @@ async def validate_and_repair(
             sleeper=sleeper,
             readiness_only=readiness_only,
             deadline_at=deadline_at,
+            endpoints_out=endpoints_out,
         )
     finally:
         _SOURCE_MASKS.reset(token)
@@ -2269,6 +2275,7 @@ async def _validate_and_repair(
     sleeper,
     readiness_only: bool,
     deadline_at: float | None = None,
+    endpoints_out: dict[str, Any] | None = None,
 ) -> None:
     from .job import HarnessJob
 
@@ -2284,7 +2291,19 @@ async def _validate_and_repair(
         if readiness_only:
 
             async def validate(job, source, authoring):
-                return await validate_once(job, source, authoring, readiness_only=True)
+                return await validate_once(
+                    job,
+                    source,
+                    authoring,
+                    readiness_only=True,
+                    endpoints_out=endpoints_out,
+                )
+        elif endpoints_out is not None:
+
+            async def validate(job, source, authoring):
+                return await validate_once(
+                    job, source, authoring, endpoints_out=endpoints_out
+                )
         else:
             validate = validate_once
     generic = bool(
