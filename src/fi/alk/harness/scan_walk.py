@@ -94,7 +94,28 @@ _MODULE_PATH_MAX = 4_096
 _STRENGTH = {"framework": 3, "graph": 2, "agent_py": 1, "client": 0, "model": 0}
 # A file that only talks to a model: listed unless a stronger agent shares its project.
 _WEAKEST = frozenset({"client", "model"})
-_PROJECT_FILES = ("pyproject.toml", "requirements.txt", "setup.py")
+_PYPROJECT = "pyproject.toml"
+_PROJECT_FILES = (_PYPROJECT, "requirements.txt", "setup.py")
+# The largest pyproject.toml inspected to tell a project manifest from a tool-only config
+# (for example `[tool.pyright]` or `[tool.ruff]` at a monorepo root), and the most bytes of
+# pyproject.toml files inspected in one walk. Past either cap, a pyproject.toml still counts.
+_PYPROJECT_BYTES = 256 * 1024
+_PYPROJECTS_BYTES = 4 * 1024 * 1024
+_PYPROJECT_PROJECT_KEYS = ("project", "build-system")
+_PYPROJECT_PROJECT_TOOLS = frozenset(
+    {
+        "flit",
+        "hatch",
+        "maturin",
+        "meson-python",
+        "pdm",
+        "pixi",
+        "poetry",
+        "rye",
+        "scikit-build",
+        "setuptools",
+    }
+)
 _PACKAGE_FILE = "package.json"
 _TEMPLATES = (".env.example", ".env.sample", ".env.template")
 # The setting names an SDK reads for itself when the code passes no value, so the customer's
@@ -854,6 +875,27 @@ def _script_names(data: bytes) -> set[str]:
     return names
 
 
+def _is_project_pyproject(data: bytes) -> bool:
+    """Whether ``data`` from a ``pyproject.toml`` declares a Python project rather than only
+    repo-wide tool settings (such as ``[tool.pyright]``, ``[tool.ruff]``, ``[tool.pytest]``, or
+    a ``[tool.uv.workspace]`` root with no ``[project]``). Empty or unreadable files still count
+    as projects so a broken or stub manifest never drops a project's folder."""
+    if not data.strip():
+        return True
+    try:
+        import tomllib
+
+        document = tomllib.loads(data.decode("utf-8-sig"))
+    except (ImportError, ValueError, RecursionError):
+        return True
+    if not isinstance(document, dict) or not document:
+        return True
+    if any(isinstance(document.get(key), dict) for key in _PYPROJECT_PROJECT_KEYS):
+        return True
+    tool = document.get("tool")
+    return isinstance(tool, dict) and any(key in _PYPROJECT_PROJECT_TOOLS for key in tool)
+
+
 class _Projects:
     """Which folders hold a project file, and each folder's nearest project, looked up once per
     folder. ``charge`` counts each entry before it is kept."""
@@ -866,6 +908,19 @@ class _Projects:
         self._charge = charge
         self._file: dict[str, str | None] = {}
         self._nearest: dict[str, str | None] = {}
+        self._pyproject_bytes = 0
+
+    def _pyproject_is_project(self, path: str) -> bool:
+        if self._pyproject_bytes >= _PYPROJECTS_BYTES:
+            return True
+        try:
+            data = _read_file(path, _PYPROJECT_BYTES + 1)
+        except OSError:
+            return True
+        self._pyproject_bytes += len(data)
+        if len(data) > _PYPROJECT_BYTES:
+            return True
+        return _is_project_pyproject(data)
 
     def file_in(self, folder: str) -> str | None:
         if folder not in self._file:
@@ -873,6 +928,8 @@ class _Projects:
             for name in self._names:
                 path = os.path.join(self._top, folder, name)
                 if os.path.isfile(path) and not os.path.islink(path):
+                    if name == _PYPROJECT and not self._pyproject_is_project(path):
+                        continue
                     found = name
                     break
             if self._charge is not None:
