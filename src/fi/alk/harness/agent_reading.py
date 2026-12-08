@@ -35,6 +35,7 @@ from .reading_entry import (
     READING_JOB_INVALID,
     MaskSecrets,
     ReadingMode,
+    _masked,
     limit_seconds,
     reading_failure,
     write_reading_cost,
@@ -228,10 +229,17 @@ def _reminder_due(stage: _ReadingStage, output: Path, stopping: asyncio.Event) -
 class _ReadingProgress:
     """Concise, secret-masked progress lines emitted while an unattended reading runs."""
 
-    def __init__(self, source_root: Path) -> None:
+    def __init__(self, source_root: Path, output: Path) -> None:
         self._source_root = source_root
+        self._output = output
         self._steps = 0
         self._pending: dict[str, str] = {}
+
+    @staticmethod
+    def _clean_snippet(text: str, limit: int) -> str:
+        # Mask before normalizing and truncating so a secret straddling the cut boundary cannot
+        # survive half-matched.
+        return " ".join(_masked(text).split())[:limit]
 
     def _relative(self, raw_path: str) -> str:
         try:
@@ -245,25 +253,26 @@ class _ReadingProgress:
         args = detail.get("arguments")
         if isinstance(args, dict):
             if tool in ("Agent", "Task"):
-                subagent = str(args.get("subagent_type") or "").strip()
-                desc = str(args.get("description") or "").strip()[:80]
+                subagent = self._clean_snippet(str(args.get("subagent_type") or ""), 40)
+                desc = self._clean_snippet(str(args.get("description") or ""), 80)
                 if subagent and desc:
                     return f"{subagent}: {desc}"
                 return subagent or desc
             raw_path = args.get("file_path") or args.get("path")
             if isinstance(raw_path, str) and raw_path.strip():
-                shown = self._relative(raw_path.strip())
+                shown = self._clean_snippet(self._relative(raw_path.strip()), 120)
                 pattern = args.get("pattern")
                 if isinstance(pattern, str) and pattern.strip() and tool in ("Glob", "Grep"):
-                    return f"{pattern.strip()[:60]} in {shown}"[:120]
-                return shown[:120]
+                    clean_pattern = self._clean_snippet(pattern, 60)
+                    return self._clean_snippet(f"{clean_pattern} in {shown}", 120)
+                return shown
             pattern = args.get("pattern")
             if isinstance(pattern, str) and pattern.strip():
-                return pattern.strip()[:120]
+                return self._clean_snippet(pattern, 120)
         target = str(detail.get("target") or "").strip()
         if not target:
             return ""
-        return self._relative(target)[:120]
+        return self._clean_snippet(self._relative(target), 120)
 
     def __call__(self, event: Event) -> None:
         if event.kind == TOOL:
@@ -285,7 +294,11 @@ class _ReadingProgress:
                 if event.detail.get("is_error"):
                     logger.info("reading: submit_contract validation failed, retrying")
                 else:
-                    logger.info("reading: contract saved")
+                    saved = saved_file(self._output)
+                    if saved == FAILURE_FILE:
+                        logger.info("reading: agent refused")
+                    elif saved == CONTRACT_FILE:
+                        logger.info("reading: contract saved")
             return
         if event.kind == DONE:
             logger.info(
@@ -441,7 +454,7 @@ async def _reading(
         backend=backend,
     )
     stopping = asyncio.Event()
-    progress = _ReadingProgress(source.resolve())
+    progress = _ReadingProgress(source.resolve(), output)
     logger.info(
         "reading agent %s (source=%s, call_budget=%d)",
         name,

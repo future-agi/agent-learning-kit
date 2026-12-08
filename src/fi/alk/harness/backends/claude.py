@@ -286,7 +286,12 @@ def _filter_non_claude_stderr(line: str) -> None:
     sys.stderr.flush()
 
 
-def _refuse_after_budget(options: ClaudeAgentOptions, calls: _CallCount) -> None:
+def _refuse_after_budget(
+    options: ClaudeAgentOptions,
+    calls: _CallCount,
+    *,
+    extra_save_tools: frozenset[str] = frozenset(),
+) -> None:
     """Refuse every tool a call past the budget asks for: a guard against a late save, not the
     stop. The call that reaches the budget keeps its tools, so a save made on it still counts.
 
@@ -304,7 +309,7 @@ def _refuse_after_budget(options: ClaudeAgentOptions, calls: _CallCount) -> None
         if _CONTRACT_SAVE_TOOL in allowed
         else "the stage's save tool"
     )
-    save_tools = TERMINAL_SAVE_TOOLS | {_CONTRACT_SAVE_TOOL}
+    save_tools = TERMINAL_SAVE_TOOLS | {_CONTRACT_SAVE_TOOL} | extra_save_tools
 
     async def refuse(payload: dict[str, Any], tool_use_id: Any, _context: Any) -> dict[str, Any]:
         if not calls.may_run(tool_use_id or payload.get("tool_use_id")):
@@ -369,6 +374,36 @@ def _refuse_after_budget(options: ClaudeAgentOptions, calls: _CallCount) -> None
     options.hooks = hooks
 
 
+def _stop_after_terminal_save(
+    options: ClaudeAgentOptions,
+    terminal_save_tools: frozenset[str],
+    stopped: list[bool],
+) -> None:
+    """Stop Claude Code synchronously after a terminal save succeeds, before it sends another
+    full-context API turn."""
+    from claude_agent_sdk.types import HookMatcher
+
+    if not (set(options.allowed_tools or ()) & terminal_save_tools):
+        return
+
+    async def stop_after_save(
+        payload: dict[str, Any], _tool_use_id: Any, _context: Any
+    ) -> dict[str, Any]:
+        if payload.get("agent_id"):
+            return {}
+        if str(payload.get("tool_name") or "") not in terminal_save_tools:
+            return {}
+        response = payload.get("tool_response")
+        if isinstance(response, dict) and response.get("is_error"):
+            return {}
+        stopped.append(True)
+        return {"continue_": False, "stopReason": "terminal save succeeded"}
+
+    hooks = dict(options.hooks or {})
+    hooks["PostToolUse"] = [*hooks.get("PostToolUse", []), HookMatcher(hooks=[stop_after_save])]
+    options.hooks = hooks
+
+
 class ClaudeSession:
     """One Claude Code session, translated to the neutral reply vocabulary."""
 
@@ -380,6 +415,7 @@ class ClaudeSession:
         streaming: bool = False,
         interrupt_on_terminal_save: bool = True,
         terminal_save_tools: frozenset[str] = TERMINAL_SAVE_TOOLS,
+        stopped_by_hook: list[bool] | None = None,
         calls: _CallCount | None = None,
     ) -> None:
         self._options = options
@@ -388,6 +424,7 @@ class ClaudeSession:
         self._streaming = streaming
         self._interrupt_on_terminal_save = interrupt_on_terminal_save
         self._terminal_save_tools = terminal_save_tools
+        self._stopped_by_hook = stopped_by_hook if stopped_by_hook is not None else []
         self._client: ClaudeSDKClient | None = None
         self._mirror_errors: list[str] = []
         self._tool_names: dict[str, str] = {}
@@ -408,10 +445,11 @@ class ClaudeSession:
         self._client = ClaudeSDKClient(options=self._options)
         # `can_use_tool` stays wired alongside `allowed_tools` so `AskUserQuestion` (omitted from
         # `allowed_tools`) reaches our ask gate while PreToolUse enforces the deny-by-default gate.
-        with warnings.catch_warnings():
-            if CanUseToolShadowedWarning is not None:
-                warnings.filterwarnings("ignore", category=CanUseToolShadowedWarning)
-            await self._client.connect()
+        # Register the ignore filter directly (idempotent, no catch_warnings snapshot/restore race
+        # across concurrent awaits).
+        if CanUseToolShadowedWarning is not None:
+            warnings.filterwarnings("ignore", category=CanUseToolShadowedWarning)
+        await self._client.connect()
 
     async def stop(self) -> None:
         if self._client is not None:
@@ -421,6 +459,7 @@ class ClaudeSession:
     async def send(self, message: str) -> None:
         if self._client is None:
             raise RuntimeError("session is not open")
+        self._stopped_by_hook.clear()
         await self._client.query(message)
 
     async def interrupt(self) -> bool:
@@ -450,7 +489,15 @@ class ClaudeSession:
             if closing:
                 self._calls.add(closing)
                 counted = True
-            for reply in self._translate(received):
+            translated = self._translate(received)
+            if self._terminal_save_succeeded:
+                self._terminal_save_succeeded = False
+                terminal = True
+                # Only send an explicit interrupt if the synchronous PostToolUse hook did not
+                # already stop the CLI loop.
+                if not self._stopped_by_hook:
+                    await self._client.interrupt()
+            for reply in translated:
                 if isinstance(reply, StageDone):
                     if (
                         terminal
@@ -467,10 +514,6 @@ class ClaudeSession:
                 yield reply
             if counted and self._calls.past:
                 yield CallBudgetSpent(calls=self._calls.total)
-            if self._terminal_save_succeeded:
-                self._terminal_save_succeeded = False
-                terminal = True
-                await self._client.interrupt()
 
     def _follow_workers(self, received: AssistantMessage) -> None:
         """Note the workers this message sends out, and, when a worker made it, whether its call
@@ -744,13 +787,20 @@ class ClaudeBackend:
         options = self._options(spec)
         calls = _CallCount(spec.call_budget)
         if spec.call_budget > 0:
-            _refuse_after_budget(options, calls)
+            _refuse_after_budget(
+                options, calls, extra_save_tools=spec.extra_terminal_save_tools
+            )
+        terminal_save_tools = TERMINAL_SAVE_TOOLS | spec.extra_terminal_save_tools
+        stopped_by_hook: list[bool] = []
+        if context is None:
+            _stop_after_terminal_save(options, terminal_save_tools, stopped_by_hook)
         return ClaudeSession(
             options,
             reported_model=reported,
             streaming=bool(context and context.streaming),
             interrupt_on_terminal_save=context is None,
-            terminal_save_tools=TERMINAL_SAVE_TOOLS | spec.extra_terminal_save_tools,
+            terminal_save_tools=terminal_save_tools,
+            stopped_by_hook=stopped_by_hook,
             calls=calls,
         )
 
@@ -802,7 +852,7 @@ class ClaudeBackend:
         environment = dict(provider_env(spec.model))
         # A whole skill with its references is one tool result; the default cap refuses it.
         environment.setdefault("MAX_MCP_OUTPUT_TOKENS", "60000")
-        environment.setdefault("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+        environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
         environment.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         environment.setdefault("CLAUDE_CODE_ENABLE_TELEMETRY", "0")
         environment.setdefault("DISABLE_TELEMETRY", "1")
@@ -810,7 +860,6 @@ class ClaudeBackend:
         environment.setdefault("DISABLE_AUTOUPDATER", "1")
         context = spec.conversation
         if context is not None:
-            environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
             environment["CLAUDE_CODE_PROJECT_DIR_NAME"] = context.session_id
             if context.config_dir:
                 environment["CLAUDE_CONFIG_DIR"] = context.config_dir
@@ -828,7 +877,9 @@ class ClaudeBackend:
         if not (context is not None and context.resume_session_id):
             # Naming the session up front disables Claude Code's background
             # `generate_session_title` calls and their unrecognized-model stderr warnings.
-            extra_args["name"] = context.session_id if context is not None else "alk-stage"
+            extra_args["name"] = (
+                (context.session_id or "alk-stage") if context is not None else "alk-stage"
+            )
         options = ClaudeAgentOptions(
             tools=builtins,
             system_prompt=_prompt_for(spec.system_prompt),

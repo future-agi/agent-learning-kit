@@ -155,6 +155,7 @@ def _gateway_common_env(wire: str) -> dict[str, str]:
     """Shared gateway flags that keep prompts cache-stable and non-Claude windows declared."""
     env = {
         **dict.fromkeys(_OTHER_CLAUDE_ROUTES, ""),
+        "ANTHROPIC_API_KEY": "",
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
         "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING": "1",
         "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
@@ -221,7 +222,6 @@ def provider_env(model: str | None = None) -> dict[str, str]:
             "ANTHROPIC_SMALL_FAST_MODEL": wire,
             "CLAUDE_CODE_SUBAGENT_MODEL": wire,
             "CLAUDE_CODE_USE_VERTEX": "",
-            "ANTHROPIC_API_KEY": "",
             "ANTHROPIC_BASE_URL": gateway_url.rstrip("/"),
             "ANTHROPIC_AUTH_TOKEN": gateway_key,
             **_gateway_common_env(wire),

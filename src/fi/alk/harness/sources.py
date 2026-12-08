@@ -12,6 +12,7 @@ registering one class, not editing any stage.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -57,7 +58,7 @@ _IGNORED_DIRS = frozenset(
         ".tox",
         ".eggs",
         ".vercel",
-        "coverage",
+        ".nyc_output",
     }
 )
 _LOCKFILES = frozenset(
@@ -115,6 +116,8 @@ _BINARY_SUFFIXES = frozenset(
     }
 )
 _SMALL_REPO_FILE_LIMIT = 30
+_MAX_INDEXED_FILES = 240
+_MAX_LOCKFILES = 20
 
 
 @dataclass
@@ -137,7 +140,7 @@ class RepoSource:
     def servers(self) -> dict[str, Any]:
         return {}
 
-    def _indexed_files(self) -> tuple[list[str], list[str], bool]:
+    def _indexed_files(self) -> tuple[list[str], list[str], bool, bool]:
         from .backends.files import secret_text
         from .source_folder import SubfolderNotFound, agent_folder
 
@@ -151,36 +154,51 @@ class RepoSource:
                 missing = True
         indexed: list[str] = []
         lockfiles: list[str] = []
-        for path in [] if missing else sorted(listed.rglob("*")):
-            try:
-                relative = path.relative_to(base)
-            except ValueError:
-                continue
-            if any(part in _IGNORED_DIRS for part in relative.parts) or not path.is_file():
-                continue
-            posix = relative.as_posix()
-            if secret_text(posix):
-                # A listed file is not named to the model, in the list or anywhere else.
-                continue
-            if path.name in _LOCKFILES:
-                lockfiles.append(posix)
-                continue
-            if path.suffix.lower() in _BINARY_SUFFIXES:
-                continue
-            indexed.append(posix)
-            if len(indexed) >= 240:
-                break
-        return indexed, lockfiles, missing
+        truncated = False
+        if not missing and listed.is_dir():
+            for current, dirnames, filenames in os.walk(listed):
+                # Prune ignored directories before descending so large node_modules/.git trees
+                # are never traversed.
+                dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
+                current_path = Path(current)
+                for filename in sorted(filenames):
+                    path = current_path / filename
+                    try:
+                        relative = path.relative_to(base)
+                    except ValueError:
+                        continue
+                    if any(part in _IGNORED_DIRS for part in relative.parts) or not path.is_file():
+                        continue
+                    posix = relative.as_posix()
+                    if secret_text(posix):
+                        # A listed file is not named to the model, in the list or anywhere else.
+                        continue
+                    if filename in _LOCKFILES:
+                        if len(lockfiles) < _MAX_LOCKFILES:
+                            lockfiles.append(posix)
+                        continue
+                    if path.suffix.lower() in _BINARY_SUFFIXES:
+                        continue
+                    if len(indexed) >= _MAX_INDEXED_FILES:
+                        truncated = True
+                        break
+                    indexed.append(posix)
+                if truncated:
+                    break
+        return indexed, lockfiles, missing, truncated
 
-    def _file_list_briefing(self, indexed: list[str], lockfiles: list[str]) -> str:
+    def _file_list_briefing(
+        self, indexed: list[str], lockfiles: list[str], *, truncated: bool = False
+    ) -> str:
+        count_label = f"first {len(indexed)} files" if truncated else f"{len(indexed)} files"
         size_hint = (
             " (small repository: batch related files with parallel Read calls and finish directly "
             "without spawning agent_reader sub-agents)"
-            if 0 < len(indexed) <= _SMALL_REPO_FILE_LIMIT
+            if not truncated and 0 < len(indexed) <= _SMALL_REPO_FILE_LIMIT
             else ""
         )
         lines = [
-            f"Start from this pre-indexed source/config file list ({len(indexed)} files){size_hint} "
+            f"Start from this pre-indexed source/config file list ({count_label}){size_hint} "
             "and read only relevant files:",
             *(f"- {name}" for name in indexed),
         ]
@@ -192,7 +210,7 @@ class RepoSource:
         return "\n".join(lines)
 
     def briefing(self) -> str:
-        indexed, lockfiles, missing = self._indexed_files()
+        indexed, lockfiles, missing, truncated = self._indexed_files()
         return (
             f"This agent is a repository at {self.root}. Its truth is the source code: the tool "
             "registrations, the function signatures, the validation logic, and whatever holds "
@@ -200,7 +218,7 @@ class RepoSource:
             "code describes behaviour, and where they disagree the code wins. Never glob the "
             "entire repository: dependency caches such as .venv and node_modules are irrelevant. "
             f"{self._folder_note(missing)}"
-            f"{self._file_list_briefing(indexed, lockfiles)}"
+            f"{self._file_list_briefing(indexed, lockfiles, truncated=truncated)}"
         )
 
     def _folder_note(self, missing: bool) -> str:
@@ -230,13 +248,13 @@ class GitHubSource(RepoSource):
     kind: str = "github"
 
     def briefing(self) -> str:
-        indexed, lockfiles, missing = self._indexed_files()
+        indexed, lockfiles, missing, truncated = self._indexed_files()
         return (
             f"This agent was cloned from {self.url or 'GitHub'} into {self.root}. Its truth is "
             "the cloned source code: the tool registrations, function signatures, validation "
             "logic, and whatever holds its data. Read it with Read, Glob and Grep. "
             f"{self._folder_note(missing)}"
-            f"{self._file_list_briefing(indexed, lockfiles)}"
+            f"{self._file_list_briefing(indexed, lockfiles, truncated=truncated)}"
         )
 
 

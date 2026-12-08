@@ -819,18 +819,18 @@ _JS_TS_SUFFIXES = frozenset(
     {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
 )
 # Explicit JS/TS property, assignment, arrow-function, or return opening a template literal on the
-# first non-blank line. Horizontal whitespace only after `:`/`=`/`return` so prose headings such as
-# `Notes:\n`tool`` inside a template literal never match across a newline.
+# first non-blank line. Property keys require balanced quotes (or none) and horizontal whitespace
+# only after `:`/`=`/`return` so prose headings and quoted strings never falsely match.
 _JS_TEMPLATE_PREFIX_OPEN_RE = re.compile(
     r"^[ \t\r\n]*(?:"
-    r"(?:(?:['\"])?[A-Za-z_$][\w$-]*(?:['\"])?[ \t]*:[ \t]*(?:(?:async[ \t]+)?\([^)]*\)[ \t]*=>[ \t]*)?)"
+    r"(?P<prop>(?:(?P<q>['\"])[A-Za-z_$][\w$-]*(?P=q)|[A-Za-z_$][\w$-]*)[ \t]*:[ \t]*(?:(?:async[ \t]+)?\([^)]*\)[ \t]*=>[ \t]*)?)"
     r"|(?:(?:export[ \t]+)?(?:(?:const|let|var|readonly|private|public|protected|static)[ \t]+)*"
     r"[A-Za-z_$][\w$.]*(?:[ \t]*:[ \t]*[^=`\n]+?)?[ \t]*=[ \t]*(?:(?:async[ \t]+)?\([^)]*\)[ \t]*=>[ \t]*)?)"
     r"|(?:return[ \t]+)"
     r")`"
 )
 _JS_TEMPLATE_CLOSE_RE = re.compile(
-    r"(?P<slashes>\\*)`(?:\s*\.(?:trim|trimStart|trimEnd)\(\))*\s*[,;)]*\s*$"
+    r"(?P<slashes>\\*)`(?P<tail>(?:\s*\.(?:trim|trimStart|trimEnd)\(\))*\s*[,;)]*)\s*$"
 )
 _JS_TEMPLATE_TRAILING_CLOSE_LINE_RE = re.compile(
     r"\n[ \t]*`(?!``)(?:\s*\.(?:trim|trimStart|trimEnd)\(\))*\s*[,;)]*\s*$"
@@ -838,20 +838,41 @@ _JS_TEMPLATE_TRAILING_CLOSE_LINE_RE = re.compile(
 _JS_TEMPLATE_UNESCAPE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\(`|\$\{)")
 
 
-def _has_unescaped_backtick(text: str) -> bool:
+def _has_unescaped_backtick_outside_expr(text: str) -> bool:
+    """Return True if an unescaped backtick appears outside JS ``${...}`` interpolations."""
     index = 0
-    while True:
-        found = text.find("`", index)
-        if found < 0:
-            return False
-        backslashes = 0
-        pos = found - 1
-        while pos >= 0 and text[pos] == "\\":
-            backslashes += 1
-            pos -= 1
-        if backslashes % 2 == 0:
-            return True
-        index = found + 1
+    length = len(text)
+    expr_depth = 0
+    while index < length:
+        ch = text[index]
+        if ch == "\\":
+            index += 2
+            continue
+        if expr_depth == 0:
+            if ch == "`":
+                return True
+            if ch == "$" and index + 1 < length and text[index + 1] == "{":
+                expr_depth = 1
+                index += 2
+                continue
+        else:
+            if ch == "{":
+                expr_depth += 1
+            elif ch == "}":
+                expr_depth -= 1
+            elif ch in ("'", '"', "`"):
+                quote = ch
+                index += 1
+                while index < length:
+                    inner = text[index]
+                    if inner == "\\":
+                        index += 2
+                        continue
+                    if inner == quote:
+                        break
+                    index += 1
+        index += 1
+    return False
 
 
 def _strip_js_template_literal(excerpt: str, path: str | Path) -> str:
@@ -861,10 +882,13 @@ def _strip_js_template_literal(excerpt: str, path: str | Path) -> str:
     stripped = excerpt
     opened = False
     closed = False
+    is_property_only = False
+    close_has_js_tail = False
     match = _JS_TEMPLATE_PREFIX_OPEN_RE.match(stripped)
     if match is not None:
         stripped = stripped[match.end() :]
         opened = True
+        is_property_only = bool(match.group("prop")) and "=>" not in match.group("prop")
     else:
         leading = stripped.lstrip(" \t\r\n")
         if leading.startswith("`") and not leading.startswith("```"):
@@ -872,7 +896,7 @@ def _strip_js_template_literal(excerpt: str, path: str | Path) -> str:
             close = _JS_TEMPLATE_CLOSE_RE.search(candidate)
             if close is not None and len(close.group("slashes")) % 2 == 0:
                 inner = candidate[: close.start()] + close.group("slashes")
-                if not _has_unescaped_backtick(inner):
+                if not _has_unescaped_backtick_outside_expr(inner):
                     stripped = inner
                     opened = True
                     closed = True
@@ -880,12 +904,26 @@ def _strip_js_template_literal(excerpt: str, path: str | Path) -> str:
         if not closed:
             close = _JS_TEMPLATE_CLOSE_RE.search(stripped)
             if close is not None and len(close.group("slashes")) % 2 == 0:
+                close_has_js_tail = bool(close.group("tail").strip())
                 stripped = stripped[: close.start()] + close.group("slashes")
+            if _has_unescaped_backtick_outside_expr(stripped):
+                return excerpt
+            if (
+                is_property_only
+                and "\n" not in excerpt
+                and not close_has_js_tail
+                and not any(ch.isspace() for ch in stripped)
+            ):
+                # Avoid mistaking single-line Markdown prose like "Tool: `webSearchTool`" for a
+                # JS object property template literal.
+                return excerpt
     else:
         # Handle partial-start slices that begin inside a template literal and end on its closing
         # delimiter line (e.g. "  `," or "  `.trim(),").
         close_line = _JS_TEMPLATE_TRAILING_CLOSE_LINE_RE.search(stripped)
-        if close_line is None or _has_unescaped_backtick(stripped[: close_line.start()]):
+        if close_line is None or _has_unescaped_backtick_outside_expr(
+            stripped[: close_line.start()]
+        ):
             return excerpt
         stripped = stripped[: close_line.start()]
     stripped = _JS_TEMPLATE_UNESCAPE_RE.sub(r"\1\2", stripped)

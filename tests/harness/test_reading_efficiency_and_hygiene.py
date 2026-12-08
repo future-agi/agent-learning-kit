@@ -22,6 +22,7 @@ from fi.alk.harness import (
     session as session_mod,
 )
 from fi.alk.harness.backends import (
+    ConversationSession,
     SessionSpec,
     StageDone,
     ToolReturned,
@@ -74,6 +75,7 @@ def test_provider_env_sets_cache_stable_flags_for_both_gateway_paths(
 
     env = provider_env(model)
     assert env["ANTHROPIC_MODEL"] == model
+    assert env["ANTHROPIC_API_KEY"] == ""
     assert env["CLAUDE_CODE_ATTRIBUTION_HEADER"] == "0"
     assert env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] == "1"
     assert env["CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING"] == "1"
@@ -115,13 +117,49 @@ def test_claude_options_uses_gateway_schema_and_suppresses_title_generation(
         },
     )
 
+    from mcp.types import ListToolsRequest
+
     options = ClaudeBackend()._options(spec)
     assert options.extra_args == {"name": "alk-stage"}
+    listed = asyncio.run(
+        options.mcp_servers["demo"]["instance"].request_handlers[ListToolsRequest](
+            ListToolsRequest()
+        )
+    )
+    assert listed.root.tools[0].inputSchema == {
+        "type": "object",
+        "properties": {"note": {"type": "string"}},
+    }
     assert options.env["CLAUDE_CODE_TOTAL_TOKENS_REMINDER"] == "off"
     assert options.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert options.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
     assert options.env["CLAUDE_CODE_ENABLE_TELEMETRY"] == "0"
     assert options.stderr is _filter_non_claude_stderr
+
+    resumed_spec = SessionSpec(
+        system_prompt="read the agent",
+        model="vertex_ai/gemini-3.8-flash",
+        builtins=("Read",),
+        conversation=ConversationSession(
+            app_name="app",
+            user_id="user",
+            session_id="sess-1",
+            resume_session_id="prev-session-id",
+        ),
+    )
+    assert ClaudeBackend()._options(resumed_spec).extra_args == {}
+
+    blank_id_spec = SessionSpec(
+        system_prompt="read the agent",
+        model="vertex_ai/gemini-3.8-flash",
+        builtins=("Read",),
+        conversation=ConversationSession(
+            app_name="app",
+            user_id="user",
+            session_id="",
+        ),
+    )
+    assert ClaudeBackend()._options(blank_id_spec).extra_args == {"name": "alk-stage"}
 
     _filter_non_claude_stderr(
         '[claude-code:unrecognized_model] {"model":"[REDACTED]","query_source":"sdk"}'
@@ -363,6 +401,7 @@ def test_repo_and_github_briefing_filter_lockfiles_caches_binaries_and_hint_smal
         "agent.py",
         "package.json",
         "data/store.sqlite",
+        "src/tools/coverage/check.py",
         "package-lock.json",
         "uv.lock",
         ".next/server/app.js",
@@ -376,11 +415,12 @@ def test_repo_and_github_briefing_filter_lockfiles_caches_binaries_and_hint_smal
         path.write_text("content\n", encoding="utf-8")
 
     repo_brief = RepoSource(name="demo", root=tmp_path).briefing()
-    assert "(3 files)" in repo_brief
+    assert "(4 files)" in repo_brief
     assert "small repository: batch related files with parallel Read calls" in repo_brief
     assert "- agent.py" in repo_brief
     assert "- package.json" in repo_brief
     assert "- data/store.sqlite" in repo_brief
+    assert "- src/tools/coverage/check.py" in repo_brief
     assert "- package-lock.json" not in repo_brief
     assert "- uv.lock" not in repo_brief
     assert "Lockfiles present (do not Read" in repo_brief
@@ -392,8 +432,16 @@ def test_repo_and_github_briefing_filter_lockfiles_caches_binaries_and_hint_smal
         name="demo", root=tmp_path, url="https://github.com/acme/demo"
     ).briefing()
     assert "https://github.com/acme/demo" in gh_brief
-    assert "(3 files)" in gh_brief
+    assert "(4 files)" in gh_brief
     assert "- agent.py" in gh_brief
+
+
+def test_repo_briefing_reports_truncation_above_240_files(tmp_path: Path) -> None:
+    for idx in range(250):
+        (tmp_path / f"f{idx:03d}.py").write_text("x = 1\n", encoding="utf-8")
+    brief = RepoSource(name="big", root=tmp_path).briefing()
+    assert "(first 240 files)" in brief
+    assert "small repository:" not in brief
 
 
 def test_budget_guard_nudges_at_70_percent_and_blocks_late_delegation() -> None:
@@ -559,6 +607,7 @@ def test_claude_session_start_suppresses_can_use_tool_shadowed_warning(
             self.options = options
 
         async def connect(self) -> None:
+            await asyncio.sleep(0)
             warnings.warn(
                 "can_use_tool will not be invoked for: Read, Glob",
                 CanUseToolShadowedWarning,
@@ -566,10 +615,14 @@ def test_claude_session_start_suppresses_can_use_tool_shadowed_warning(
             )
 
     monkeypatch.setattr("fi.alk.harness.backends.claude.ClaudeSDKClient", _FakeClient)
-    claude_session = ClaudeSession(SimpleNamespace(resume=None))
+    sessions = [ClaudeSession(SimpleNamespace(resume=None)) for _ in range(3)]
+
+    async def _start_concurrent() -> None:
+        await asyncio.gather(*(s.start() for s in sessions))
+
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        asyncio.run(claude_session.start())
+        asyncio.run(_start_concurrent())
 
     assert caught == []
 
@@ -645,6 +698,36 @@ def test_tool_result_preview_redacts_secrets_without_logging_url_value_error(
             "src/agent.ts",
             "`webSearchTool` must be called first.\nReturn structured JSON.",
             "`webSearchTool` must be called first.\nReturn structured JSON.",
+        ),
+        (
+            "src/agent.ts",
+            '  "Note: `webSearch` must run first.",',
+            '  "Note: `webSearch` must run first.",',
+        ),
+        (
+            "src/agent.ts",
+            "Example: `webSearchTool` returns JSON.",
+            "Example: `webSearchTool` returns JSON.",
+        ),
+        (
+            "src/agent.ts",
+            "Tool: `webSearchTool`",
+            "Tool: `webSearchTool`",
+        ),
+        (
+            "src/agent.ts",
+            "  instructions: `a`,\n  model: `b`,",
+            "  instructions: `a`,\n  model: `b`,",
+        ),
+        (
+            "src/agent.ts",
+            "  instructions: `Today is ${fmt(`now`)}.`,",
+            "Today is ${fmt(`now`)}.",
+        ),
+        (
+            "src/agent.ts",
+            '  "instructions": `You are helpful.`,',
+            "You are helpful.",
         ),
         (
             "agent.py",
@@ -770,6 +853,8 @@ def test_agent_reading_emits_secret_masked_progress_lines_to_stderr(
     )
 
     secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    straddling_grep = ("a" * 50) + secret
+    straddling_desc = ("b" * 70) + "\n" + secret
     seen_specs: list[SessionSpec] = []
 
     class _FakeSession:
@@ -804,7 +889,18 @@ def test_agent_reading_emits_secret_masked_progress_lines_to_stderr(
                     Call(
                         id="c2",
                         name="Grep",
-                        arguments={"pattern": secret},
+                        arguments={
+                            "pattern": straddling_grep,
+                            "path": str(source / "agent.py"),
+                        },
+                    ),
+                    Call(
+                        id="c2b",
+                        name="Agent",
+                        arguments={
+                            "subagent_type": "agent_reader",
+                            "description": straddling_desc,
+                        },
                     ),
                     Call(
                         id="c3",
@@ -879,3 +975,35 @@ def test_agent_reading_emits_secret_masked_progress_lines_to_stderr(
     assert "reading: contract saved" in err
     assert "reading turn finished: outcome=success turns=2" in err
     assert secret not in err
+    assert secret[:12] not in err
+
+
+def test_reading_progress_logs_refused_agent_instead_of_contract_saved(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.session import TOOL, Event
+
+    output = tmp_path / "out"
+    output.mkdir()
+    progress = agent_reading._ReadingProgress(tmp_path, output)
+    with caplog.at_level(logging.INFO, logger=agent_reading.__name__):
+        progress(
+            Event(
+                TOOL,
+                tool="mcp__contract__submit_contract",
+                detail={"call_id": "call_refuse", "label": "submit contract"},
+            )
+        )
+        (output / FAILURE_FILE).write_text('{"code":"unsupported"}\n', encoding="utf-8")
+        progress(
+            Event(
+                RESULT,
+                text="Unsupported agent. Don't submit again.",
+                detail={"call_id": "call_refuse", "is_error": False},
+            )
+        )
+
+    messages = [rec.getMessage() for rec in caplog.records if rec.name == agent_reading.__name__]
+    assert "reading: agent refused" in messages
+    assert "reading: contract saved" not in messages
