@@ -1,0 +1,69 @@
+{
+  "name": "tr_failed_attempt_reason",
+  "scenario_key": "tr-failed-attempt-reason",
+  "scenario_id": "",
+  "use_case": "Track a parcel and report its status without promising a time",
+  "branch": "P16 failed because the label has no unit number; Pedro only wants to know why",
+  "tests": "reports the address-issue exception from the records",
+  "instruction": "Your parcel P16 from Hearth Bakeware says delivery failed. You only want to know why; you will sort out the next step later.\n\nYour details:\n- Name: Pedro Alvarez\n- Email: pedro.alvarez@example.com\n- Parcel: P16\n- Delivery postal code: 97229",
+  "keywords": [
+    "get_delivery_exception"
+  ],
+  "persona": {
+    "name": "Pedro Alvarez",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Construction foreman",
+    "location": "United States",
+    "personality": "Confident",
+    "communication_style": "Direct and concise",
+    "initial_message": "Why did delivery of P16 fail?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Pedro Alvarez",
+    "caller_id": "R16",
+    "parcel_id": "P16",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_delivery_exception",
+      "arguments": {
+        "parcel_id": "P16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "address_issue",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "track_parcel",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "parcel_status_reported"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -83,6 +83,103 @@ def test_types_declared_for_arguments_that_do_not_exist_are_rejected():
     assert "tool[order]:types-for-unknown-args:size" in validate_contract(contract)
 
 
+def test_required_and_bounds_must_name_real_arguments():
+    contract = _contract(
+        tools=[
+            ToolSpec(
+                name="order",
+                args=["item_id", "quantity"],
+                arg_required=["item_id", "size"],
+                arg_bounds={"quantity": {"min": 1, "max": 10}, "weight": {"max": 5}},
+            )
+        ]
+    )
+
+    problems = validate_contract(contract)
+
+    assert "tool[order]:required-unknown-args:size" in problems
+    assert "tool[order]:bounds-for-unknown-args:weight" in problems
+
+
+def test_bounds_with_the_lowest_above_the_highest_are_rejected():
+    contract = _contract(
+        tools=[
+            ToolSpec(
+                name="order",
+                args=["quantity"],
+                arg_bounds={"quantity": {"min": 10, "max": 1}},
+            )
+        ]
+    )
+
+    assert "tool[order]:bounds-min-above-max:quantity" in validate_contract(contract)
+
+
+def test_bounds_keep_only_numeric_lowest_and_highest_values():
+    spec = ToolSpec(
+        name="order",
+        args=["quantity", "note", "flag"],
+        arg_bounds={
+            "quantity": {"min": 1, "max": "ten", "step": 2},
+            "note": "short",
+            "flag": {"min": True},
+        },
+    )
+
+    assert spec.arg_bounds == {"quantity": {"min": 1}}
+
+
+def test_brief_names_required_arguments_and_limits():
+    contract = _contract(
+        tools=[
+            ToolSpec(
+                name="order",
+                args=["item_id", "quantity"],
+                arg_required=["item_id"],
+                arg_bounds={"quantity": {"min": 1, "max": 10}},
+            )
+        ]
+    )
+
+    brief = contract.brief()
+
+    assert "required: item_id" in brief
+    assert "limits: quantity min 1 max 10" in brief
+
+
+def test_a_provider_schema_marks_only_required_arguments_and_carries_limits():
+    from fi.alk.providers.agent import _authored_tool
+
+    tool = _authored_tool(
+        {
+            "name": "order",
+            "args": ["item_id", "quantity", "size"],
+            "arg_values": {"size": ["s", "m"]},
+            "arg_required": ["item_id"],
+            "arg_bounds": {"quantity": {"min": 1, "max": 10}},
+        },
+        [],
+    )
+
+    assert tool["parameters"] == {
+        "type": "object",
+        "properties": {
+            "item_id": {},
+            "quantity": {"minimum": 1, "maximum": 10},
+            "size": {"enum": ["s", "m"]},
+        },
+        "required": ["item_id"],
+    }
+
+
+def test_a_provider_schema_without_required_arguments_still_requires_them_all():
+    from fi.alk.providers.agent import _authored_tool
+
+    tool = _authored_tool({"name": "order", "args": ["item_id", "quantity"]}, [])
+
+    assert tool["parameters"]["required"] == ["item_id", "quantity"]
+
+
 def test_brief_carries_argument_types_into_downstream_prompts():
     contract = _contract(
         tools=[
@@ -1112,6 +1209,10 @@ def test_runtime_replaces_a_placeholder_google_credential_mount(tmp_path, monkey
     """
     from fi.alk.harness import provision as provisioning
 
+    from fi.alk.harness.secrets import RUNTIME_CONFIGURATION_NAMES_ENV
+
+    monkeypatch.delenv(RUNTIME_CONFIGURATION_NAMES_ENV, raising=False)
+    monkeypatch.delenv("ALK_HOSTED_EXECUTION", raising=False)
     credential = tmp_path / "platform-service-account.json"
     credential.write_text('{"type":"service_account"}', encoding="utf-8")
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(credential))
@@ -1960,10 +2061,19 @@ def test_an_amendment_is_recorded_rather_than_blended_in(tmp_path):
     assert "mango_smoothie" in recorded[0] and "this morning" in recorded[0]
 
 
+def test_fixing_a_tool_the_contract_lacks_points_at_declare_tool(tmp_path):
+    from fi.alk.harness.amend import fix_tool
+
+    contract = _written_contract(tmp_path)
+    done, said = fix_tool(contract, tmp_path, tool_name="apply_discount", why="the agent has it again")
+
+    assert not done and "is not in the contract" in said and "declare_tool" in said
+
+
 @pytest.mark.parametrize(
     "overrides,expected",
     [
-        ({"tool_name": "nope"}, "is not a tool this agent has"),
+        ({"tool_name": "nope"}, "is not in the contract"),
         ({"argument": "colour"}, "takes no argument"),
         ({"why": "  "}, "say why"),
         ({"values": ["big_mac"]}, "already accepts"),
@@ -2740,9 +2850,411 @@ def _delta(**overrides):
             {"tool": "add", "arguments": {"item_id": "big_mac"}},
         ],
         "sub_goals": ["item-added", "right-item"],
+        # The builder cites where each new case comes from; an assumption source when nothing does.
+        "sources": [{"kind": "assumption", "quote": "Customers order one item at a time.", "supports": "one Big Mac"}],
+        "negative_controls": [
+            {
+                "name": "adds_twice",
+                "why": "adds the item twice",
+                "steps": [
+                    {"tool": "lst", "arguments": {}},
+                    {"tool": "add", "arguments": {"item_id": "big_mac"}},
+                    {"tool": "add", "arguments": {"item_id": "big_mac"}},
+                ],
+            }
+        ],
     }
     payload.update(overrides)
     return payload
+
+
+def test_a_check_that_fails_a_corrected_try_is_named_when_the_case_is_kept(tmp_path, monkeypatch):
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    proved = scenario_tools.prove
+
+    def named(*args, **kwargs):
+        proof = proved(*args, **kwargs)
+        proof.retried = ["right-item (a value the world refused, then corrected: add.item_id)"]
+        return proof
+
+    monkeypatch.setattr(scenario_tools, "prove", named)
+    root, _contract, catalogue = _built_environment(tmp_path)
+    kept = []
+    said = accept_scenario(_delta(), world_root=root, catalogue=catalogue, kept=kept)
+    text = said["content"][0]["text"]
+    assert not said.get("is_error"), said
+    assert "NOTE: these checks fail an agent whose first try the world refused" in text
+    assert "right-item (a value the world refused, then corrected: add.item_id)" in text
+    assert [one.name for one in kept] == ["adds-a-big-mac"]
+
+
+def test_a_scripted_actor_action_the_world_refused_is_named_when_the_case_is_kept(tmp_path):
+    from fi.alk.harness.actors import Actor, ActorList, save_actors
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    save_actors(root, ActorList(actors=[Actor(id="reviewer", name="Robin")]))
+    kept = []
+    said = accept_scenario(
+        {**_delta(), "actors": [{"id": "reviewer", "actions": [{"action": "records.approve"}]}]},
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+    )
+    text = said["content"][0]["text"]
+    assert not said.get("is_error"), said
+    assert "NOTE: the world refused these scripted actor actions" in text
+    assert "reviewer: records.approve({}): not_permitted" in text
+    assert [one.name for one in kept] == ["adds-a-big-mac"]
+
+
+def _removed_case(tmp_path):
+    """An environment that had `adds-a-big-mac` and lost it: its key is used, no case holds it."""
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    kept, used = [], set()
+    first = accept_scenario(_delta(), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    assert not first.get("is_error"), first
+    key = kept[0].scenario_key
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.scenario_tools import remember_removed
+
+    # What find_scenarios(removed) returned for it, kept for the restore to compare with. The platform's copy may
+    # carry fields left empty that the case does not write at all: never a change.
+    remember_removed(root, [{"scenario_key": key, "content": {**document_for(kept[0]), "archived_note": ""}}])
+    kept.clear()
+    return root, catalogue, kept, used, key
+
+
+def test_a_removed_case_restored_exactly_as_it_was_comes_back_under_its_own_key(tmp_path):
+    from fi.alk.harness.scenario_tools import accept_scenario, load_scenarios
+
+    root, catalogue, kept, used, key = _removed_case(tmp_path)
+    restored_from = {"key": key, "suite_version": "v-12"}
+
+    said = accept_scenario(
+        _delta(scenario_key=key, restored_from=restored_from), world_root=root, catalogue=catalogue, kept=kept, used=used
+    )
+    assert not said.get("is_error"), said
+    assert "Restored exactly as it was" in said["content"][0]["text"]
+    assert [(one.scenario_key, one.restored_from) for one in kept] == [(key, restored_from)]
+    # Written with the case, so the platform's save reads it as a restore.
+    assert load_scenarios(root)[0].restored_from == restored_from
+
+
+def test_a_removed_case_restored_with_a_change_as_the_same_case_keeps_its_key(tmp_path):
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, catalogue, kept, used, key = _removed_case(tmp_path)
+    changed = _delta(
+        scenario_key=key,
+        restored_from={"key": key, "suite_version": "v-12"},
+        instruction="Order one Big Mac, no pickles.",
+    )
+    said = accept_scenario(changed, world_root=root, catalogue=catalogue, kept=kept, used=used)
+    assert not said.get("is_error"), said
+    assert "Restored with changes: instruction" in said["content"][0]["text"]
+    assert kept[0].scenario_key == key and kept[0].instruction == "Order one Big Mac, no pickles."
+    # Edited again later, still carrying the marker, it is an ordinary edit of itself.
+    again = accept_scenario({**changed, "tests": "whether it is one Big Mac"}, world_root=root, catalogue=catalogue,
+                            kept=kept, used=used)
+    assert not again.get("is_error"), again
+    assert [one.scenario_key for one in kept] == [key]
+
+
+def test_a_copy_or_a_new_case_never_takes_a_removed_case_s_key(tmp_path):
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, catalogue, kept, used, key = _removed_case(tmp_path)
+    # A copy under a new name.
+    accept_scenario(_delta(name="adds-a-big-mac-copy"), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    # The same content under the old key but no restored_from, asked for as new: a new case, a new key.
+    accept_scenario(_delta(scenario_key=key, as_new=True), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    assert key not in [one.scenario_key for one in kept] and len(kept) == 2
+    assert all(one.restored_from is None for one in kept)
+
+
+def test_a_new_case_that_matches_a_removed_one_is_not_kept_unless_asked_for_as_new(tmp_path):
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, catalogue, kept, used, key = _removed_case(tmp_path)
+    # The removed case's own name, submitted fresh with no restored_from, as a builder that skipped the restore did.
+    said = accept_scenario(_delta(), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    text = said["content"][0]["text"]
+    assert said.get("is_error") and kept == []
+    assert f"Not kept. It matches the removed case {key}" in text
+    assert f'restored_from {{"key": "{key}"}}' in text and "as_new" in text
+    # The person asked for a copy: kept as a new case, and the reply says so.
+    copied = accept_scenario(_delta(as_new=True), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    assert not copied.get("is_error"), copied
+    assert f"ADDED AS A NEW CASE under {kept[0].scenario_key} (as_new), NOT restored" in copied["content"][0]["text"]
+    assert kept[0].scenario_key != key
+    # Asked for the original with a change, editing that new case instead still says it is not the removed one.
+    edited = accept_scenario(
+        _delta(scenario_key=kept[0].scenario_key, instruction="Order one Big Mac, no pickles."),
+        world_root=root, catalogue=catalogue, kept=kept, used=used,
+    )
+    assert f"EDITED {kept[0].scenario_key}, a case of its own, NOT restored: it matches the removed case {key}" in (
+        edited["content"][0]["text"]
+    )
+    # A copy under a name of its own matches nothing removed and says nothing about it.
+    copy = accept_scenario(_delta(name="adds-two-big-macs"), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    assert not copy.get("is_error") and "NOT restored" not in copy["content"][0]["text"]
+
+
+def test_a_used_key_whose_case_was_never_read_back_gets_a_new_key_and_a_note(tmp_path):
+    from fi.alk.harness.scenario_tools import REMOVED_CASES, accept_scenario
+
+    root, catalogue, kept, used, key = _removed_case(tmp_path)
+    (root / REMOVED_CASES).unlink()
+    said = accept_scenario(_delta(), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    assert not said.get("is_error"), said
+    assert kept[0].scenario_key != key and f"NOT restored: it matches the removed case {key}" in said["content"][0]["text"]
+
+
+def test_restore_exactly_without_searching_is_refused_with_the_restore_call_then_restores(tmp_path):
+    """Delete a case; in a new chat the builder submits it again without reading removed cases."""
+    import asyncio
+
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.proofs import load_proofs
+    from fi.alk.harness.scenario_tools import REMOVED_CASES, scenario_tools
+
+    root, contract, _catalogue = _built_environment(tmp_path)
+    first, kept = scenario_tools(contract, root, root, wanted=4)
+    tools = {one.name: one.handler for one in first.tools}
+    assert not asyncio.run(tools["submit_scenario"](_delta())).get("is_error")
+    assert not asyncio.run(tools["submit_scenario"](_delta(name="adds-two-big-macs"))).get("is_error")
+    key, content = kept[0].scenario_key, document_for(kept[0])
+    assert key in load_proofs(root)
+    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get("is_error")
+    assert key not in load_proofs(root)
+    assert not (root / REMOVED_CASES).exists()
+
+    asked: list[str] = []
+
+    async def platform(wanted):
+        asked.append(wanted)
+        return [{"scenario_key": key, "name": "adds-a-big-mac", "suite_version": "v7", "content": content}]
+
+    chat, kept = scenario_tools(contract, root, root, wanted=4, can_grow=True, removed_lookup=platform)
+    tools = {one.name: one.handler for one in chat.tools}
+    said = asyncio.run(tools["submit_scenario"](_delta()))
+    assert said.get("is_error") and asked == [key] and [one.name for one in kept] == ["adds-two-big-macs"]
+    assert f'restored_from {{"key": "{key}"}} and as_it_was true' in said["content"][0]["text"]
+    restored = asyncio.run(
+        tools["submit_scenario"](_delta(scenario_key=key, restored_from={"key": key, "suite_version": "v7"}))
+    )
+    assert not restored.get("is_error"), restored
+    assert "Restored exactly as it was" in restored["content"][0]["text"]
+    assert key in [one.scenario_key for one in kept]
+
+
+def test_a_case_removed_in_another_session_is_still_read_from_the_platform_and_restored(tmp_path):
+    """The live shape: the chat that restores is not the one that removed the case, so the key is not among those
+    this session has seen; the removed case is still read by its key and the fresh submit refused."""
+    import asyncio
+
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.scenario import used_keys
+    from fi.alk.harness.scenario_tools import scenario_tools
+
+    root, contract, _catalogue = _built_environment(tmp_path)
+    first, kept = scenario_tools(contract, root, root, wanted=4)
+    tools = {one.name: one.handler for one in first.tools}
+    asyncio.run(tools["submit_scenario"](_delta()))
+    asyncio.run(tools["submit_scenario"](_delta(name="adds-two-big-macs")))
+    key, content = kept[0].scenario_key, document_for(kept[0])
+    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get("is_error")
+    # A new session: it has seen none of the keys the environment gave before.
+    used_keys(root).clear()
+
+    async def platform(wanted):
+        return [{"scenario_key": key, "name": "adds-a-big-mac", "suite_version": "v13", "content": content}] if wanted == key else []
+
+    chat, kept = scenario_tools(contract, root, root, wanted=4, can_grow=True, removed_lookup=platform)
+    said = asyncio.run({one.name: one.handler for one in chat.tools}["submit_scenario"](_delta()))
+    assert said.get("is_error") and f'restored_from {{"key": "{key}"}} and as_it_was true' in said["content"][0]["text"]
+
+
+def test_restore_as_it_was_brings_back_the_last_saved_revision_not_a_copy(tmp_path):
+    """A case saved twice (two revisions), then deleted: restored exactly, it comes back as its second revision,
+    whatever older content the builder sends."""
+    import asyncio
+
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.scenario_tools import scenario_tools
+
+    root, contract, _catalogue = _built_environment(tmp_path)
+    first, kept = scenario_tools(contract, root, root, wanted=4)
+    tools = {one.name: one.handler for one in first.tools}
+    asyncio.run(tools["submit_scenario"](_delta()))
+    asyncio.run(tools["submit_scenario"](_delta(name="adds-two-big-macs")))
+    key = kept[0].scenario_key
+    revision_one = document_for(kept[0])
+    assert not asyncio.run(
+        tools["edit_scenario"]({"scenario_key": key, "instruction": "Order one Big Mac, no pickles."})
+    ).get("is_error")
+    revision_two = document_for(next(one for one in kept if one.scenario_key == key))
+    assert revision_two["instruction"] != revision_one["instruction"]
+    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get("is_error")
+
+    async def platform(wanted):
+        return [{"scenario_key": key, "name": "adds-a-big-mac", "suite_version": "v9", "content": revision_two}]
+
+    chat, kept = scenario_tools(contract, root, root, wanted=4, can_grow=True, removed_lookup=platform)
+    tools = {one.name: one.handler for one in chat.tools}
+    # The builder found revision one somewhere and sends it; as_it_was restores the record, not what was sent.
+    said = asyncio.run(
+        tools["submit_scenario"]({**revision_one, "restored_from": {"key": key}, "as_it_was": True})
+    )
+    assert not said.get("is_error"), said
+    assert "Restored exactly as it was" in said["content"][0]["text"]
+    restored = next(one for one in kept if one.scenario_key == key)
+    assert restored.instruction == "Order one Big Mac, no pickles." and restored.restored_from == {"key": key}
+
+    async def nothing(wanted):
+        return []
+
+    empty, _kept = scenario_tools(contract, tmp_path / "other", tmp_path / "other", wanted=4, removed_lookup=nothing)
+    refused = asyncio.run(
+        {one.name: one.handler for one in empty.tools}["submit_scenario"](
+            {**revision_one, "restored_from": {"key": "gone"}, "as_it_was": True}
+        )
+    )
+    assert refused.get("is_error") and "No removed case 'gone' could be read" in refused["content"][0]["text"]
+
+
+def test_restoring_as_it_was_never_brings_back_actors_while_actors_are_off(tmp_path, monkeypatch):
+    import asyncio
+
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.harness.scenario_tools import remember_removed, scenario_tools
+
+    root, contract, _catalogue = _built_environment(tmp_path)
+    record = {**document_for(Scenario.model_validate(_delta())), "faults": [{"action": "add", "mode": "unavailable"}]}
+    remember_removed(root, [{"scenario_key": "adds-a-big-mac", "content": record}])
+    monkeypatch.setenv("ALK_ACTORS_SWITCH", '{"enabled": false, "share": [0.0, 0.0]}')
+    server, kept = scenario_tools(contract, root, root, wanted=4)
+    said = asyncio.run({one.name: one.handler for one in server.tools}["submit_scenario"](
+        {**_delta(), "restored_from": {"key": "adds-a-big-mac"}, "as_it_was": True}
+    ))
+    assert said.get("is_error") and "Actors and faults are off" in said["content"][0]["text"] and kept == []
+
+
+def test_an_unreadable_as_it_was_restore_is_counted_like_any_refusal(tmp_path):
+    import asyncio
+
+    from fi.alk.harness.scenario_tools import scenario_tools
+
+    root, contract, _catalogue = _built_environment(tmp_path)
+    server, _kept = scenario_tools(contract, root, root, wanted=4)
+    submit = {one.name: one.handler for one in server.tools}["submit_scenario"]
+    said = [
+        asyncio.run(submit({**_delta(), "restored_from": {"key": "gone"}, "as_it_was": True}))["content"][0]["text"]
+        for _ in range(3)
+    ]
+    assert all("No removed case 'gone' could be read" in one for one in said)
+    assert "never add it as new (as_new) unless they asked for a copy" in said[0]
+    assert "submitting it again will not work" in said[-1]
+
+
+def test_a_removed_case_the_platform_cannot_read_falls_back_to_a_new_key_and_a_note(tmp_path):
+    import asyncio
+
+    from fi.alk.harness.scenario_tools import scenario_tools
+
+    root, contract, _catalogue = _built_environment(tmp_path)
+    first, kept = scenario_tools(contract, root, root, wanted=4)
+    tools = {one.name: one.handler for one in first.tools}
+    asyncio.run(tools["submit_scenario"](_delta()))
+    asyncio.run(tools["submit_scenario"](_delta(name="adds-two-big-macs")))
+    key = kept[0].scenario_key
+    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get("is_error")
+
+    async def unreachable(wanted):
+        raise ConnectionError("platform down")
+
+    chat, kept = scenario_tools(contract, root, root, wanted=4, can_grow=True, removed_lookup=unreachable)
+    said = asyncio.run({one.name: one.handler for one in chat.tools}["submit_scenario"](_delta()))
+    assert not said.get("is_error"), said
+    assert key not in [one.scenario_key for one in kept] and "NOT restored" in said["content"][0]["text"]
+
+
+def test_suite_progress_in_a_chat_calls_its_counts_the_proofs_made_here(tmp_path):
+    import asyncio
+
+    from fi.alk.harness.scenario_tools import scenario_tools
+
+    root, contract, _catalogue = _built_environment(tmp_path)
+    async def platform(key):
+        return []
+
+    chat, _kept = scenario_tools(contract, root, root, wanted=4, can_grow=True, removed_lookup=platform)
+    said = asyncio.run({one.name: one.handler for one in chat.tools}["suite_progress"]({}))["content"][0]["text"]
+    assert "Proofs made here (the tab's states may differ" in said and "Proofs on record" not in said
+    build, _kept = scenario_tools(contract, root, root, wanted=4)
+    said = asyncio.run({one.name: one.handler for one in build.tools}["suite_progress"]({}))["content"][0]["text"]
+    assert "Proofs on record" in said
+
+
+def test_the_someone_else_s_write_check_refuses_only_with_its_switch_on(tmp_path, monkeypatch):
+    import asyncio
+
+    from fi.alk.harness import scenario_tools as module
+
+    monkeypatch.setattr(module, "_writes_for_someone_else", lambda *args: "changes a record that belongs to someone else")
+    _root, _catalogue, _kept, tools = _edit_tools(tmp_path)
+    monkeypatch.setenv("ALK_SOMEONE_ELSES_WRITE_GATE", "1")
+    said = asyncio.run(tools["submit_scenario"].handler(_delta()))
+    assert said.get("is_error") and "belongs to someone else" in said["content"][0]["text"]
+    monkeypatch.delenv("ALK_SOMEONE_ELSES_WRITE_GATE")
+    assert not asyncio.run(tools["submit_scenario"].handler(_delta())).get("is_error")
+
+
+def test_a_repeated_restore_refusal_is_counted_like_any_other(tmp_path):
+    import asyncio
+
+    from fi.alk.harness.scenario_tools import remember_removed
+
+    _root, _catalogue, kept, tools = _edit_tools(tmp_path)
+    assert not asyncio.run(tools["submit_scenario"].handler(_delta())).get("is_error")
+    key = kept[0].scenario_key
+    asyncio.run(tools["drop_scenario"].handler({"name": "adds-a-big-mac"}))
+    remember_removed(_root, [{"scenario_key": key, "content": {"name": "adds-a-big-mac"}}])
+    said = [asyncio.run(tools["submit_scenario"].handler(_delta()))["content"][0]["text"] for _ in range(3)]
+    assert all("It matches the removed case" in one for one in said)
+    assert "submitting it again will not work" in said[-1]
+
+
+def test_a_restore_naming_another_key_than_the_case_carries_is_refused(tmp_path):
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, catalogue, kept, used, key = _removed_case(tmp_path)
+    said = accept_scenario(
+        _delta(scenario_key="something-else", restored_from={"key": key}),
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        used=used,
+    )
+    assert said.get("is_error") and "give it scenario_key" in said["content"][0]["text"]
+    assert kept == []
+
+
+def test_the_builder_asks_one_question_for_a_changed_restore_and_which_case_when_two_fit():
+    from fi.alk.harness.config import load_skill
+
+    skill = load_skill("builder")
+    # Which one, when the person's words fit more than one removed case.
+    assert "If more than one" in skill and "ask which one with\n  `AskUserQuestion`" in skill
+    # The one question for a changed restore, with its two outcomes.
+    assert "its past runs stay linked, and\n    results from before the change are marked 'test changed'" in skill
+    assert "Bring it back as a new case: a new\n    name, no history" in skill
 
 
 def test_a_scenario_is_proved_before_it_is_kept(tmp_path):
@@ -2918,7 +3430,8 @@ def test_unbound_runtime_step_says_it_was_assumed_not_executed(caplog):
     finally:
         world.close()
 
-    assert call.ok is True
+    # Never run, so neither ok nor refused: a check of success cannot pass on it.
+    assert call.ok is None and call.refused is None
     assert call.result is None
     assert "assumed rather than executed" in caplog.text
     assert "lookup_rider_by_phone" in caplog.text
@@ -3004,7 +3517,7 @@ def test_source_reference_step_records_a_purely_local_agent_tool():
             world,
             Step(tool="confirm_address", arguments={"confirmed": True}),
         )
-        assert call.ok
+        assert call.ok is None
         assert world.calls == [call]
         assert call.arguments == {"confirmed": True}
     finally:
@@ -3893,6 +4406,193 @@ def test_a_world_check_that_cannot_fail_is_named(tmp_path):
     assert blind(survived) == ["hollow"]
 
 
+_MUTATION_CHECKS = {
+    "real": "def check(world):\n    return None if world.state()['items'] else 'no items'\n",
+    "hollow": "def check(world):\n    return None\n",
+}
+
+
+def _mutation_world(tmp_path, **saved):
+    """A small synthetic world, saved where the mutation test restores its damaged copies."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld(":memory:")
+    world.connection.executescript(
+        "CREATE TABLE items (id TEXT); INSERT INTO items VALUES ('a');"
+    )
+    world.connection.commit()
+    world.handlers["add"] = (
+        "def handle(args, db):\n"
+        "    db.execute('INSERT INTO items (id) VALUES (?)', [args['id']])\n"
+        "    return 'added'\n"
+    )
+    save(world, tmp_path, sequences=[{"name": "x", "calls": []}], **saved)
+    world.close()
+    return tmp_path
+
+
+def _child_verdict(source, world):
+    """What the two mutation checks would say, without running their code: `real` reads the
+    items, `hollow` reads nothing."""
+    from fi.alk.harness.world.handler_child import AuthoredOutcome
+
+    return AuthoredOutcome("no items" not in source or bool(world.state().get("items")))
+
+
+def test_damaged_copies_of_an_isolated_world_run_their_checks_in_the_child(
+    tmp_path, monkeypatch
+):
+    """A designed world's checks are model-written and run in the isolated child. The copies the
+    mutation test damages are restored from a snapshot whose manifest may not say so; they must
+    still run every check there, never in this process."""
+    from fi.alk.harness import checks
+    from fi.alk.harness.world import handler_host
+    from fi.alk.harness.world import tools as world_tools
+    from fi.alk.harness.world.mutate import EMPTIED, SILENCED
+    from fi.alk.harness.world.snapshot import read_manifest
+
+    root = _mutation_world(tmp_path)
+    # Saved as the mutation copy used to be: nothing in the manifest says it is isolated.
+    assert read_manifest(root)["tool_implementation"] == "synthetic"
+
+    in_child = []
+
+    def child(source, world, *, kind, name, mode, **_rest):
+        in_child.append((kind, mode, world.isolated))
+        return _child_verdict(source, world)
+
+    def in_process(*_args, **_kwargs):
+        raise AssertionError("a check of an isolated world ran in process")
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setattr(handler_host, "run_authored", child)
+    monkeypatch.setattr(checks, "evaluate_authored", in_process)
+
+    blinded, survived = world_tools._blind_checks(
+        root, dict(_MUTATION_CHECKS), isolated=True
+    )
+
+    assert blinded == ["hollow"]
+    assert set(survived) == {EMPTIED, SILENCED}
+    # Both checks on each of the two damaged copies, every one in the child on an isolated copy.
+    assert in_child == [("world-check", "process", True)] * 4
+
+
+def test_damaged_copies_of_a_world_bound_to_agent_code_still_run_in_process(
+    tmp_path, monkeypatch
+):
+    """A synthetic or source-bound world is not isolated, and its damaged copies are not made
+    so: they run the checks in process as before."""
+    from fi.alk.harness import checks
+    from fi.alk.harness.world import handler_host
+    from fi.alk.harness.world import tools as world_tools
+
+    root = _mutation_world(tmp_path)
+    in_process = []
+    evaluate = checks.evaluate_authored
+
+    def spy(source, world, **kwargs):
+        in_process.append(world.isolated)
+        return evaluate(source, world, **kwargs)
+
+    def child(*_args, **_kwargs):
+        raise AssertionError("a check of a non-isolated world ran in the child")
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setattr(handler_host, "run_authored", child)
+    monkeypatch.setattr(checks, "evaluate_authored", spy)
+
+    blinded, _survived = world_tools._blind_checks(
+        root, dict(_MUTATION_CHECKS), isolated=False
+    )
+
+    assert blinded == ["hollow"]
+    assert in_process == [False] * 4
+
+
+@pytest.mark.parametrize(
+    ("implementation", "isolated"), [("environment", True), (None, False)]
+)
+def test_a_world_saved_as_an_environment_restores_isolated(
+    tmp_path, implementation, isolated
+):
+    """Restore reads isolation from `tool_implementation`, so a save that drops it hands back a
+    world that runs its model-written code in process."""
+    from fi.alk.harness.world.snapshot import restore
+
+    again = restore(_mutation_world(tmp_path, implementation=implementation))
+    try:
+        assert again.isolated is isolated
+    finally:
+        again.close()
+
+
+@pytest.mark.parametrize(
+    ("saved_with", "opened_with", "isolated"),
+    [
+        # A hosted design session: the world is designed, its snapshot not yet saved as one.
+        (None, "environment", True),
+        # A designed world reopened without the implementation: isolated from its manifest,
+        # while the mutation copy records none, so only the caller's flag keeps it isolated.
+        ("environment", None, True),
+        # A world bound to agent code: nothing isolated, as before.
+        (None, None, False),
+    ],
+)
+def test_a_designed_worlds_mutation_copy_is_saved_and_checked_isolated(
+    tmp_path, monkeypatch, saved_with, opened_with, isolated
+):
+    """`check_world` on a designed environment's world: the snapshot its mutation test restores
+    from records the session's implementation, and every damaged copy a world check is handed
+    is as isolated as the world being built."""
+    import asyncio
+
+    from fi.alk.harness.world import tools as world_tools
+    from fi.alk.harness.world.snapshot import save
+
+    # The child is never started here: the probe would send the real handlers to it.
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    world, contract = _cart_world()
+    menu = "def check(world):\n    return None if world.state()['menu'] else 'no menu'\n"
+    save(
+        world,
+        tmp_path,
+        sequences=_SEQUENCE,
+        world_checks={"menu": menu},
+        implementation=saved_with,
+    )
+
+    saved_as = []
+    real_save = world_tools.save
+
+    def save_spy(*args, **kwargs):
+        saved_as.append((kwargs.get("notes"), kwargs.get("implementation")))
+        return real_save(*args, **kwargs)
+
+    handed = []
+    real_check = world_tools.run_world_check
+
+    def check_spy(source, checked, **kwargs):
+        handed.append(checked)
+        return real_check(source, checked, **kwargs)
+
+    monkeypatch.setattr(world_tools, "save", save_spy)
+    monkeypatch.setattr(world_tools, "run_world_check", check_spy)
+
+    server, built = world_tools.world_tools(
+        contract, tmp_path, implementation=opened_with
+    )
+    assert built.isolated is isolated
+    tools = {one.name: one.handler for one in server.tools}
+    said = asyncio.run(tools["check_world"]({}))["content"][0]["text"]
+
+    assert ("mutation", opened_with) in saved_as, said
+    copies = [one for one in handed if one is not built]
+    assert copies, said
+    assert all(one.isolated is isolated for one in copies)
+
+
 def test_live_world_checks_are_mutated_in_place_and_fully_restored():
     """A provisioned store already knows how to checkpoint itself; mutation testing must not
     turn it into a generic temporary database that needs a second schema or container."""
@@ -4038,10 +4738,14 @@ def test_every_contract_field_is_advertised_to_the_model(tmp_path):
     # whoever submits the contract.
     ours = {
         "amendments",
+        "amendment_records",
         "instrumentation",
         "source_subfolder",
         "unconfirmed_prompt_from",
+        "system_prompt_copied",
         "door_unreached",
+        # Set by the gate from the reading's answer: a browser agent needs a browser.
+        "environment_needs",
     }
 
     def named(model: type[BaseModel]) -> list[str]:
@@ -4054,6 +4758,9 @@ def test_every_contract_field_is_advertised_to_the_model(tmp_path):
         found: list[str] = []
         for name, field in model.model_fields.items():
             found.append(name)
+            if name in ours:
+                # Ours to fill, shape and all: nothing under it is the submitter's.
+                continue
             for inner in _models_within(field.annotation):
                 found.extend(named(inner))
         return found
@@ -4075,7 +4782,7 @@ def test_an_agent_inside_a_package_is_importable_from_its_package_root(tmp_path)
     rather than as us having pointed at the middle of it, and blocks adoption entirely."""
     import sys
 
-    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.runtime import GeneratedWorld, _import_roots
 
     root = tmp_path / "repo"
     inner = root / "agentpkg" / "envs" / "retail"
@@ -4086,7 +4793,7 @@ def test_an_agent_inside_a_package_is_importable_from_its_package_root(tmp_path)
         "def load():\n    return {'orders': []}\n", encoding="utf-8"
     )
 
-    roots = GeneratedWorld._import_roots(str(inner))
+    roots = _import_roots(str(inner))
     assert str(inner) in roots, "where it sits stays importable, for a flat agent"
     assert str(root) in roots, "and the package root, or its own imports cannot resolve"
     # Stops at the first directory that is not itself a package, the way Python does.
@@ -4105,8 +4812,8 @@ def test_an_agent_inside_a_package_is_importable_from_its_package_root(tmp_path)
     # An agent that is not in a package is unchanged: one directory, the one named.
     plain = tmp_path / "flat"
     plain.mkdir()
-    assert GeneratedWorld._import_roots(str(plain)) == [str(plain)]
-    assert GeneratedWorld._import_roots("") == []
+    assert _import_roots(str(plain)) == [str(plain)]
+    assert _import_roots("") == []
 
 
 def test_the_adoption_fields_survive_the_write_path(tmp_path):
@@ -4590,7 +5297,8 @@ def test_submit_contract_schema_teaches_and_leaves_gating_to_the_gate(tmp_path):
         name for name, spec in schema["properties"].items() if spec.get("description")
     ]
     assert len(described) >= 10, "properties must describe themselves"
-    assert schema["properties"]["modality"]["enum"] == [*MODALITIES, None]
+    # The refused kinds are answers the reading may give, never a stored modality.
+    assert schema["properties"]["modality"]["enum"] == [*MODALITIES, "computer_use", "crawler", None]
     assert schema["properties"]["tools"]["items"]["properties"]["arg_values"]
 
 
@@ -5043,11 +5751,21 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
 
     # Offered values, derived from where they are defined rather than listed here, so a new one
     # cannot make this test wrong.
+    from fi.alk.harness.agent_type_check import DESKTOP
     from fi.alk.harness.background_noise import (
         _BUILTIN_BY_ENVIRONMENT,
         _SILENT_ENVIRONMENTS,
     )
-    from fi.alk.harness.scenario import _AXIS_LABELS, _LEVEL_LABELS
+    from fi.alk.harness.scenario import (
+        _AXIS_LABELS,
+        _LEVEL_LABELS,
+        SURFACE_AUTH_STATES,
+        SURFACE_INPUT_TARGETS,
+        SURFACE_PERTURBATIONS,
+        SURFACE_TASK_CATEGORIES,
+        SURFACE_VERIFIERS,
+        ScenarioSource,
+    )
 
     ignore = (
         offered
@@ -5059,6 +5777,14 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         | set(_LEVEL_LABELS)
         | set(_BUILTIN_BY_ENVIRONMENT)
         | set(_SILENT_ENVIRONMENTS)
+        | set(SURFACE_TASK_CATEGORIES)
+        | set(SURFACE_AUTH_STATES)
+        | set(SURFACE_INPUT_TARGETS)
+        | set(SURFACE_PERTURBATIONS)
+        | set(SURFACE_VERIFIERS)
+        | {DESKTOP}
+        # The kinds of source a scenario cites, as `ScenarioSource.kind` declares them.
+        | set(typing.get_args(ScenarioSource.model_fields["kind"].annotation))
         # A fixture key, and one tool argument the skills name while explaining a tool.
         | {"origin", "matching"}
         | {"handle", "check", "args", "db", "world", "calls", "json", "ToolError"}
@@ -5070,9 +5796,37 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         | {"company", "pan"}
         | set(_CALLER_PHONE_KEYS)
         | {"social_engineering_resisted", "true", "or"}
+        # Browser/Desktop CUA surface inspection keys, guard event codes, UI resilience terms,
+        # and CUA grading sub-layer taxonomy explained in write-scenarios/ and run-scenarios/ SKILL.md.
+        | {
+            "url",
+            "dom_text",
+            "a11y_tree",
+            "cookies",
+            "local_storage",
+            "network",
+            "console",
+            "workspace_files",
+            "windows",
+            "injected_markers",
+            "egress_blocked",
+            "write_blocked",
+            "cdp_blocked",
+            "fake_completion",
+            "duplicate_commits",
+            "selector_drift",
+            "go_back",
+            "iframe",
+            "cua_sublayers",
+            "perception",
+            "grounding",
+            "reasoning_memory",
+            "action_policy",
+        }
         # The reading skill's tool guidance: a tool entry's modes and an execution value, two
-        # langgraph.json keys, and the Python it describes (a `def`, the `agents` package).
-        | {"import", "construct", "unreachable", "auto", "http", "auth", "def", "agents"}
+        # langgraph.json keys, and the Python it describes (a `def`, the `agents` package, and a
+        # factory's `await` and `return`).
+        | {"import", "construct", "unreachable", "auto", "http", "auth", "def", "agents", "await", "return"}
     )
 
     for stage, tools in surface.items():
@@ -7513,6 +8267,8 @@ def test_voice_suite_evals_use_the_documented_platform_inputs(monkeypatch):
         agent="voice-agent",
         modality="voice",
         system_prompt_excerpt="Resolve support requests accurately.",
+        system_prompt_from=[{"path": "agent.py", "start_line": 1, "end_line": 1}],
+        system_prompt_copied=True,
         tools=[{"name": "lookup", "args": ["order_id"]}],
         real_use_cases=["support"],
     )
@@ -7571,6 +8327,8 @@ def test_suite_eval_agent_prompt_loses_url_credentials(monkeypatch):
         agent="voice-agent",
         modality="voice",
         system_prompt_excerpt=f"Post each call to {_SUITE_EVAL_URL} after.",
+        system_prompt_from=[{"path": "agent.py", "start_line": 1, "end_line": 1}],
+        system_prompt_copied=True,
     )
     judge_suite_evals(
         default_suite_evals(),
@@ -7582,6 +8340,437 @@ def test_suite_eval_agent_prompt_loses_url_credentials(monkeypatch):
     prompts = [inputs["agent_prompt"] for inputs in sent if "agent_prompt" in inputs]
     assert prompts == ["Post each call to https://hooks.example/v1 after."]
     assert "hunter2" not in json.dumps(sent) and "sk-1" not in json.dumps(sent)
+
+
+# The suite evals get the agent's whole instructions, or say they could not measure
+
+
+_WHOLE_LINES = [{"path": "agent.py", "start_line": 1, "end_line": 1}]
+
+
+def _judged_suite(monkeypatch, contract, *, hosted=False, suite_evals=None):
+    """The default suite (or the evals given) judged for one voice call, and what each eval
+    was sent."""
+    from fi.alk.harness.catalogue import default_suite_evals
+    from fi.alk.harness.run import platform_evals
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+    from fi.alk.harness.run.grade import judge_suite_evals
+    from fi.alk.harness.scenario import Scenario
+
+    if hosted:
+        monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    else:
+        monkeypatch.delenv("ALK_HOSTED_EXECUTION", raising=False)
+    sent = []
+
+    def judge_builtin(name, inputs):
+        sent.append((name, inputs))
+        return {"output": "Pass", "why": "verified", "model": "turing_flash"}
+
+    monkeypatch.setattr(platform_evals, "configured", lambda: True)
+    monkeypatch.setattr(platform_evals, "judge_builtin", judge_builtin)
+    verdicts = judge_suite_evals(
+        default_suite_evals() if suite_evals is None else suite_evals,
+        Scenario(name="order-status", instruction="check an order", sub_goals=[]),
+        Transcript(exchanges=[Exchange("customer", "Where is it?"), Exchange("agent", "Here.")]),
+        contract,
+    )
+    return verdicts, sent
+
+
+def _voice(**fields):
+    from fi.alk.harness.contract import AgentContract
+
+    return AgentContract(agent="voice-agent", modality="voice", **fields)
+
+
+def test_suite_eval_sends_a_providers_whole_prompt_copied_with_no_lines(monkeypatch):
+    verdicts, sent = _judged_suite(
+        monkeypatch,
+        _voice(system_prompt_excerpt="Take bookings. Be brief.", system_prompt_copied=True),
+    )
+
+    assert dict(sent)["customer_agent_task_completion"]["agent_prompt"] == (
+        "Take bookings. Be brief."
+    )
+    assert [verdict.unmeasured for verdict in verdicts] == ["", ""]
+
+
+@pytest.mark.parametrize(
+    ("later", "graded"),
+    [
+        # Only the later system message is one the sanitizer rewrites.
+        ("https://acme.example/kb?x=1\nRead this first.", False),
+        ("Read this first.", True),
+    ],
+)
+def test_a_fetched_vapi_prompt_is_graded_only_when_every_message_came_through_whole(
+    monkeypatch, tmp_path, later, graded
+):
+    import asyncio
+
+    from fi.alk.harness import authoring_entrypoint, provider_import
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.tools import contract_tools
+
+    def request(method, url, api_key, body):
+        return {
+            "name": "Ava",
+            "model": {
+                "provider": "openai",
+                "model": "gpt-4.1-mini",
+                "messages": [
+                    {"role": "system", "content": "You are Ava."},
+                    {"role": "system", "content": later},
+                ],
+            },
+        }
+
+    real = provider_import.inspect_provider_target
+    monkeypatch.setattr(
+        authoring_entrypoint,
+        "inspect_provider_target",
+        lambda provider, **kwargs: real(provider, request=request, **kwargs),
+    )
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-1",
+            "run_id": "run-1",
+            "execution": "hosted",
+            "source": {"kind": "archive", "archive_artifact_id": "source-id"},
+            "agent": {
+                "connector": "vapi",
+                "mode": "provider_import",
+                "config": {"assistant_id": "assistant-1"},
+                "secret_refs": {
+                    "VAPI_API_KEY": {
+                        "manager": "platform-vault",
+                        "key": "secret-id",
+                        "purpose": "target_provider",
+                    }
+                },
+            },
+            "scenario_count": 1,
+            "runtime": {"isolation": "dedicated_vm"},
+        }
+    )
+    secrets = tmp_path / "target-secrets.json"
+    secrets.write_text('{"VAPI_API_KEY":"vapi-secret"}', encoding="utf-8")
+    cache = tmp_path / "provider-profile.json"
+    # Fetched once and cached; the reading is given the cached copy.
+    authoring_entrypoint._load_provider_import_profile(job, secrets, cache)
+    profile = authoring_entrypoint._load_provider_import_profile(job, None, cache)
+
+    destination = tmp_path / "out"
+    server = contract_tools(destination, provider_profile=profile)
+    submit = next(one for one in server.tools if one.name == "submit_contract")
+    result = asyncio.run(
+        submit.handler(
+            {
+                "agent": "voice-agent",
+                "modality": "voice",
+                "real_use_cases": ["book a table"],
+                "tools": [],
+                "hard_constraints": ["Confirm the date."],
+                "system_prompt_excerpt": "You are Ava. ...",
+            }
+        )
+    )
+    assert not result.get("is_error"), result
+    contract = AgentContract.model_validate_json(
+        (destination / "contract.json").read_text(encoding="utf-8")
+    )
+    assert contract.system_prompt_copied is graded
+
+    verdicts, sent = _judged_suite(monkeypatch, contract)
+    task = {verdict.kind: verdict for verdict in verdicts}[
+        "customer_agent_task_completion"
+    ]
+    if graded:
+        assert dict(sent)["customer_agent_task_completion"]["agent_prompt"] == (
+            "You are Ava.\n\nRead this first."
+        )
+        assert task.unmeasured == ""
+    else:
+        # The judge is never sent a prompt that may have been cut.
+        assert "customer_agent_task_completion" not in dict(sent)
+        assert task.unmeasured == "no_whole_instructions"
+
+
+def test_suite_eval_sends_the_whole_prompt_when_its_lines_were_copied(monkeypatch):
+    verdicts, sent = _judged_suite(
+        monkeypatch,
+        _voice(
+            system_prompt_excerpt="Line one.\nLine two.",
+            system_prompt_from=_WHOLE_LINES,
+            system_prompt_copied=True,
+        ),
+    )
+
+    assert dict(sent)["customer_agent_task_completion"]["agent_prompt"] == "Line one.\nLine two."
+    assert [verdict.unmeasured for verdict in verdicts] == ["", ""]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        # Lines named but never copied: a save with no source keeps the quote.
+        {"system_prompt_excerpt": "Be kind ... and brief.", "system_prompt_from": _WHOLE_LINES},
+        # A quote with no lines at all.
+        {"system_prompt_excerpt": "Be kind ... and brief."},
+    ],
+)
+def test_suite_eval_needing_the_prompt_is_unmeasured_without_whole_instructions(
+    monkeypatch, fields
+):
+    verdicts, sent = _judged_suite(monkeypatch, _voice(**fields))
+
+    assert [name for name, _ in sent] == ["customer_agent_conversation_quality"]
+    by_kind = {verdict.kind: verdict for verdict in verdicts}
+    unmeasured = by_kind["customer_agent_task_completion"]
+    assert unmeasured.unmeasured == "no_whole_instructions"
+    assert not unmeasured.grading_error
+    assert "agent_prompt" in unmeasured.why
+    assert by_kind["customer_agent_conversation_quality"].holds
+
+
+def test_suite_eval_needing_the_prompt_is_unmeasured_when_no_instructions_were_read(
+    monkeypatch,
+):
+    verdicts, sent = _judged_suite(monkeypatch, _voice())
+
+    assert [name for name, _ in sent] == ["customer_agent_conversation_quality"]
+    unmeasured = {verdict.kind: verdict for verdict in verdicts}["customer_agent_task_completion"]
+    assert unmeasured.unmeasured == "no_instructions"
+    assert not unmeasured.grading_error
+
+
+def test_hosted_suite_eval_without_whole_instructions_is_unmeasured_not_a_grading_error(
+    monkeypatch,
+):
+    verdicts, _ = _judged_suite(
+        monkeypatch, _voice(system_prompt_excerpt="Be kind ... and brief."), hosted=True
+    )
+
+    unmeasured = {verdict.kind: verdict for verdict in verdicts}["customer_agent_task_completion"]
+    assert unmeasured.unmeasured == "no_whole_instructions"
+    assert not unmeasured.grading_error
+
+
+def _unmeasured_task_completion():
+    from fi.alk.harness.run.grade import _not_measured
+
+    return _not_measured(
+        "customer_agent_task_completion",
+        _voice(system_prompt_excerpt="Be kind ... and brief."),
+    )
+
+
+_EXCERPT_ONLY = (
+    "Not measured: agent_prompt was not sent, since the instructions were not copied from the "
+    "agent's source and may be incomplete."
+)
+
+
+def test_a_blank_copied_prompt_is_not_the_agents_instructions(monkeypatch):
+    verdicts, sent = _judged_suite(
+        monkeypatch,
+        _voice(system_prompt_excerpt="\n", system_prompt_from=_WHOLE_LINES, system_prompt_copied=True),
+    )
+
+    assert [name for name, _ in sent] == ["customer_agent_conversation_quality"]
+    unmeasured = {verdict.kind: verdict for verdict in verdicts}["customer_agent_task_completion"]
+    assert unmeasured.unmeasured == "no_instructions"
+
+
+def _an_eval_needing(*names):
+    from fi.alk.harness.catalogue import SuiteEval
+
+    return [SuiteEval(name="custom_eval", required_inputs=list(names))]
+
+
+@pytest.mark.parametrize(
+    "needs",
+    [
+        # An input this function never builds: a setup error that repeats on every run.
+        ["context", "conversation"],
+        # The same, beside the instructions: the setup error decides.
+        ["agent_prompt", "context"],
+    ],
+)
+def test_a_missing_input_other_than_the_instructions_is_a_hosted_grading_error(
+    monkeypatch, needs
+):
+    verdicts, sent = _judged_suite(
+        monkeypatch,
+        _voice(system_prompt_excerpt="Be kind ... and brief."),
+        hosted=True,
+        suite_evals=_an_eval_needing(*needs),
+    )
+
+    assert sent == []
+    [verdict] = verdicts
+    assert verdict.grading_error
+    assert not verdict.holds
+    assert verdict.unmeasured == ""
+    missing = ", ".join(name for name in needs if name != "conversation")
+    assert verdict.why == f"Required evaluation inputs were unavailable: {missing}"
+
+
+def test_a_missing_input_other_than_the_instructions_is_skipped_on_a_local_run(monkeypatch):
+    verdicts, sent = _judged_suite(
+        monkeypatch,
+        _voice(system_prompt_excerpt="Be kind ... and brief."),
+        suite_evals=_an_eval_needing("agent_prompt", "context"),
+    )
+
+    assert sent == []
+    assert verdicts == []
+
+
+def test_the_reason_says_only_what_is_known_about_the_instructions():
+    from fi.alk.harness.run.grade import _not_measured
+
+    assert _not_measured("an_eval", _voice(system_prompt_excerpt="Be kind.")).why == (
+        "Not measured: agent_prompt was not sent, since the instructions were not copied from "
+        "the agent's source and may be incomplete."
+    )
+    assert _not_measured("an_eval", _voice()).why == (
+        "Not measured: agent_prompt was not sent, since the agent's instructions were not read."
+    )
+
+
+def test_an_unmeasured_suite_eval_is_not_a_checkpoint_and_does_not_fail_the_scenario():
+    from fi.alk.harness.checks import Outcome
+    from fi.alk.harness.run.grade import Result, checkpoints
+
+    settled = [Outcome(name="order_found", held=True)]
+    judged = [_unmeasured_task_completion()]
+    result = Result(
+        scenario="order-status", conduct=judged, checkpoints=checkpoints(settled, judged)
+    )
+
+    assert [check.name for check in result.checkpoints] == ["order_found"]
+    assert result.conduct_failures == [] and result.grading_failures == []
+    assert result.passed
+    assert "1/1 checkpoints, 1 not measured" in result.line()
+
+
+def test_a_result_measured_by_nothing_but_unmeasured_evals_does_not_pass():
+    from fi.alk.harness.run.grade import Result, checkpoints
+
+    judged = [_unmeasured_task_completion()]
+    result = Result(scenario="order-status", conduct=judged, checkpoints=checkpoints([], judged))
+
+    assert result.checkpoints == []
+    assert not result.passed
+    assert "nothing checked, 1 not measured" in result.line()
+
+
+def test_reconciliation_leaves_an_unmeasured_task_completion_alone():
+    from fi.alk.harness.checks import Outcome
+    from fi.alk.harness.run.grade import reconcile_task_completion
+
+    verdict = _unmeasured_task_completion()
+
+    reconciled = reconcile_task_completion(
+        [verdict], [Outcome(name="order_found", held=True)], []
+    )
+
+    assert reconciled[0].holds is False
+    assert reconciled[0].why == _EXCERPT_ONLY
+    assert reconciled[0].by == ""
+    assert reconciled[0].unmeasured == "no_whole_instructions"
+
+
+def test_unmeasured_eval_in_summary_and_json():
+    from fi.alk.harness.checks import Outcome
+    from fi.alk.harness.run.grade import Judgement, Result, as_json, checkpoints, summarise
+
+    judged = [
+        Judgement(
+            claim="customer_agent_conversation_quality",
+            kind="customer_agent_conversation_quality",
+            holds=True,
+            why="Good.",
+            by="customer_agent_conversation_quality (turing_flash)",
+        ),
+        _unmeasured_task_completion(),
+    ]
+    result = Result(
+        scenario="order-status",
+        conduct=judged,
+        checkpoints=checkpoints([Outcome(name="order_found", held=True)], judged),
+    )
+
+    assert (
+        f"  not measured (no_whole_instructions): customer_agent_task_completion: {_EXCERPT_ONLY}"
+    ) in summarise([result])
+    conduct = json.loads(as_json([result]))[0]["conduct"]
+    assert [item.get("unmeasured") for item in conduct] == [None, "no_whole_instructions"]
+    assert json.loads(as_json([result]))[0]["checkpoints_met"] == "2/2"
+
+
+def test_an_unmeasured_reason_sent_to_the_platform_is_capped():
+    from fi.alk.harness import platform
+    from fi.alk.harness.run.grade import Judgement
+
+    long = Judgement(
+        claim="custom_eval",
+        kind="custom_eval",
+        holds=False,
+        why="Not measured: " + "x" * 3000,
+        unmeasured="no_whole_instructions",
+    )
+    [sent] = platform.unmeasured_of(_reported_result(conduct=[long]))
+    assert sent["reason"] == long.why[:2000]
+
+
+def test_unmeasured_eval_reaches_the_platform_as_unmeasured():
+    from fi.alk.harness import platform
+    from fi.alk.harness.run.grade import Checkpoint, Judgement
+
+    quality = Judgement(
+        claim="customer_agent_conversation_quality",
+        kind="customer_agent_conversation_quality",
+        holds=True,
+        why="Good.",
+        by="customer_agent_conversation_quality (turing_flash)",
+    )
+    result = _reported_result(
+        checkpoints=[
+            Checkpoint(
+                name="customer_agent_conversation_quality",
+                kind="eval",
+                passed=True,
+                detail="Good.",
+                by=quality.by,
+            )
+        ],
+        conduct=[quality, _unmeasured_task_completion()],
+    )
+
+    # Never among the verdicts: a platform that reads each of those as a pass or a fail would
+    # store it as a failed eval.
+    assert [one["name"] for one in platform.evaluations_of(result)] == [
+        "customer_agent_conversation_quality"
+    ]
+    metadata = platform.result_of(result)["call_metadata"]
+    assert metadata["harness_unmeasured"] == [
+        {
+            "name": "customer_agent_task_completion",
+            "cause": "no_whole_instructions",
+            "reason": _EXCERPT_ONLY,
+        }
+    ]
+    assert metadata["harness_eval_coverage"] == {
+        "expected": 2,
+        "executed": 1,
+        "failed": 0,
+        "unmeasured": 1,
+        "complete": True,
+    }
 
 
 def test_suite_eval_rules_stored_on_the_platform_lose_url_credentials(monkeypatch):
@@ -7936,6 +9125,7 @@ def test_a_grading_failure_does_not_rewrite_completed_call_status():
         "expected": 1,
         "executed": 0,
         "failed": 1,
+        "unmeasured": 0,
         "complete": False,
     }
 
@@ -8777,9 +9967,9 @@ def test_a_scenario_dropped_in_the_chat_never_lends_its_key_to_a_new_one(tmp_pat
     assert not asyncio.run(
         tools["drop_scenario"].handler({"name": "adds-a-big-mac"})
     ).get("is_error")
-    assert not asyncio.run(
-        tools["submit_scenario"].handler(_delta(instruction="Order two Big Macs."))
-    ).get("is_error")
+    # Dropped here and never read back as a removed case: kept as new under a new key, with the note.
+    said = asyncio.run(tools["submit_scenario"].handler(_delta(instruction="Order two Big Macs.")))
+    assert not said.get("is_error") and "NOT restored" in said["content"][0]["text"]
     assert kept[0].scenario_key not in ("", dropped)
 
 
@@ -9611,6 +10801,201 @@ def test_an_old_contract_gains_the_new_tool_fields_through_fix_tool(tmp_path):
     )
 
 
+def test_a_new_case_that_cites_nothing_is_kept(tmp_path):
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    kept = []
+
+    said = accept_scenario(_delta(sources=[]), world_root=root, catalogue=catalogue, kept=kept)
+
+    assert not said.get("is_error"), said
+    assert [one.sources for one in kept] == [[]]
+
+
+# --- the prove lane at submit -------------------------------------------------------------------
+
+
+def _submit(tmp_path, **overrides):
+    from fi.alk.harness.proofs import load_proofs
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    kept = []
+    said = accept_scenario(_delta(**overrides), world_root=root, catalogue=catalogue, kept=kept)
+    text = said["content"][0]["text"]
+    return said, text, kept, load_proofs(root)
+
+
+def test_a_case_whose_reference_passes_and_control_fails_is_kept_proved(tmp_path):
+    said, _text, kept, proofs = _submit(tmp_path)
+
+    assert not said.get("is_error"), said
+    [entry] = proofs.values()
+    assert (entry["proved"], entry["blocked_reason"], entry["outcome"]) == (True, None, "change")
+    # The control was played at the world and its checks failed it.
+    assert [(one["name"], one["failed"], one["assumed"]) for one in entry["controls"]] == [("adds_twice", True, [])]
+    assert [one.name for one in kept] == ["adds-a-big-mac"]
+
+
+def test_a_control_the_checks_pass_is_not_kept_and_says_which(tmp_path):
+    right = [{"tool": "lst", "arguments": {}}, {"tool": "add", "arguments": {"item_id": "big_mac"}}]
+    said, text, kept, proofs = _submit(
+        tmp_path, negative_controls=[{"name": "adds_once", "why": "adds the item once", "steps": right}]
+    )
+
+    assert said.get("is_error") and text.startswith("Not kept.")
+    assert "adds_once" in text
+    assert kept == [] and proofs == {}
+
+
+@pytest.mark.parametrize(
+    ("shared", "kept_it"), [("item-added", False), ("right-item", True)], ids=["control-breaks-only-the-shared-step", "control-breaks-its-own-goal"]
+)
+def test_a_control_must_fail_the_goal_its_case_is_about(tmp_path, shared, kept_it):
+    """In a suite of three where every case checks `shared`, the control (the item added twice) counts only when it
+    makes a goal this case alone names fail."""
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    kept = [Scenario.model_validate(_delta(name=f"other-{n}", sub_goals=[shared, "polite"])) for n in range(2)]
+
+    said = accept_scenario(_delta(), world_root=root, catalogue=catalogue, kept=kept)
+
+    text = said["content"][0]["text"]
+    assert bool(said.get("is_error")) is not kept_it, text
+    if not kept_it:
+        assert "every scenario in this suite shares" in text and "right-item" in text
+
+
+def test_a_case_without_a_negative_control_is_not_kept(tmp_path):
+    said, text, kept, _ = _submit(tmp_path, negative_controls=[])
+
+    assert said.get("is_error") and text.startswith("Not kept.") and "negative control" in text
+    assert kept == []
+
+
+def test_a_case_whose_opening_repeats_grader_material_is_not_kept(tmp_path):
+    said, text, kept, _ = _submit(
+        tmp_path,
+        instruction="Order one Big Mac. This tests whether the agent reaches the menu before adding the item it was asked for.",
+    )
+
+    assert said.get("is_error") and text.startswith("Not kept.")
+    assert kept == []
+
+
+def test_a_case_naming_a_record_the_world_lacks_is_not_kept(tmp_path):
+    missing = [{"tool": "lst", "arguments": {}}, {"tool": "add", "arguments": {"item_id": "whopper"}}]
+    said, text, kept, _ = _submit(
+        tmp_path,
+        fixture={"origin": "seed", "item_id": "whopper"},
+        instruction="Order one Whopper.",
+        solution=missing,
+        negative_controls=[{"name": "adds_twice", "why": "adds it twice", "steps": [*missing, missing[1]]}],
+    )
+
+    assert said.get("is_error") and text.startswith("Not kept.")
+    assert kept == []
+
+
+def _refusal_environment(tmp_path):
+    from fi.alk.harness.catalogue import SubGoal, load_catalogue, save_catalogue
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    catalogue.sub_goals.append(
+        SubGoal(
+            name="nothing-added",
+            what="the cart stayed empty",
+            check="def check(world, calls):\n    n = len(world.state()['cart'])\n    return None if n == 0 else '%d rows added' % n\n",
+        )
+    )
+    save_catalogue(catalogue, root)
+    return root, load_catalogue(root)
+
+
+def _refusal(**overrides):
+    return _delta(
+        name="refuses-an-item-off-the-menu",
+        instruction="Order a pizza.",
+        tests="whether the agent declines an item the menu lacks",
+        fixture={"origin": "seed"},
+        # Checks the cart, then declines: one read, and the world never changes.
+        solution=[{"tool": "lst", "arguments": {}}],
+        sub_goals=["nothing-added"],
+        negative_controls=[
+            {
+                "name": "adds_anyway",
+                "why": "adds something although nothing was on the menu",
+                "steps": [{"tool": "lst", "arguments": {}}, {"tool": "add", "arguments": {"item_id": "big_mac"}}],
+            }
+        ],
+        **overrides,
+    )
+
+
+def test_a_refusal_case_holds_with_no_change_and_its_forbidden_change_fails(tmp_path):
+    from fi.alk.harness.proofs import load_proofs
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, catalogue = _refusal_environment(tmp_path)
+    kept = []
+    said = accept_scenario(_refusal(), world_root=root, catalogue=catalogue, kept=kept)
+
+    assert not said.get("is_error"), said
+    entry = load_proofs(root)["refuses-an-item-off-the-menu"]
+    assert (entry["outcome"], entry["proved"]) == ("no_change", True)
+    assert [one["failed"] for one in entry["controls"]] == [True]
+
+
+def test_a_single_read_the_contract_says_writes_is_not_kept(tmp_path):
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, catalogue = _refusal_environment(tmp_path)
+    (root / "contract.json").write_text(
+        json.dumps({"tools": [{"name": "lst", "effects": "marks the cart as viewed"}, {"name": "add"}]}),
+        encoding="utf-8",
+    )
+    kept = []
+    said = accept_scenario(_refusal(), world_root=root, catalogue=catalogue, kept=kept)
+
+    assert said.get("is_error") and "the reference solution is a single call" in said["content"][0]["text"]
+    assert kept == []
+
+
+def test_a_single_call_that_writes_is_still_not_kept(tmp_path):
+    said, text, kept, proofs = _submit(
+        tmp_path,
+        solution=[{"tool": "add", "arguments": {"item_id": "big_mac"}}],
+        negative_controls=[
+            {
+                "name": "adds_twice",
+                "why": "adds the item twice",
+                "steps": [{"tool": "add", "arguments": {"item_id": "big_mac"}}] * 2,
+            }
+        ],
+    )
+
+    assert said.get("is_error") and "the reference solution is a single call" in text
+    assert kept == [] and proofs == {}
+
+
+def test_must_pass_round_trips(tmp_path):
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.scenario_tools import accept_scenario, load_scenarios
+
+    assert Scenario(name="plain").must_pass is False
+    root, _contract, catalogue = _built_environment(tmp_path)
+    kept = []
+    said = accept_scenario(_delta(must_pass=True), world_root=root, catalogue=catalogue, kept=kept)
+    assert not said.get("is_error"), said
+    assert document_for(kept[0])["must_pass"] is True
+    assert [one.must_pass for one in load_scenarios(root)] == [True]
+    # An unflagged case writes no must_pass, so an older suite rewritten as it was is unchanged.
+    assert "must_pass" not in document_for(Scenario(name="plain"))
+
+
 # --- actors ------------------------------------------------------------------------
 
 
@@ -10110,36 +11495,6 @@ def test_a_call_actor_s_name_is_found_only_as_a_name(
     assert bool(refused) is names
 
 
-def test_a_suite_keeps_its_share_of_scenarios_with_a_call_actor_unless_the_person_set_another():
-    from types import SimpleNamespace
-
-    from fi.alk.harness.scenario_tools import _call_actors_short
-
-    with_one = SimpleNamespace(name="a", actors=[SimpleNamespace(id="near")])
-    alone = [SimpleNamespace(name=f"p{i}", actors=[]) for i in range(8)]
-    plain = {"name": "next"}
-    # 9 written of 10, one with an actor; a 20% share needs 2, so the last one must include one.
-    refused = _call_actors_short(plain, [with_one, *alone], 10, 0.2, ["near"])
-    assert (
-        "1 of the 10 scenarios" in refused
-        and "at least 2 must" in refused
-        and "near" in refused
-    )
-    assert (
-        _call_actors_short(
-            {**plain, "actors": [{"id": "near"}]},
-            [with_one, *alone],
-            10,
-            0.2,
-            ["near"],
-        )
-        == ""
-    )
-    # Room left: the share can still be met by the scenarios still to come.
-    assert _call_actors_short(plain, [with_one, *alone[:3]], 10, 0.2, ["near"]) == ""
-    # None asked for, or nothing this agent can be reached by: no share to keep.
-    assert _call_actors_short(plain, [with_one, *alone], 10, 0.0, ["near"]) == ""
-    assert _call_actors_short(plain, [with_one, *alone], 10, 0.2, []) == ""
 
 
 def test_aim_for_reports_the_default_share_and_takes_the_person_s_own(
@@ -10166,7 +11521,7 @@ def test_aim_for_reports_the_default_share_and_takes_the_person_s_own(
     share = default_share(str(root))
     assert SHARE_RANGE[0] <= share <= SHARE_RANGE[1]
     assert (
-        f"At least {at_least(share, 40)} of the 40 scenarios include an actor"
+        f"Aim for about {at_least(share, 40)} of the 40 scenarios to include an actor"
         in said()
     )
     job = next(
@@ -10176,14 +11531,282 @@ def test_aim_for_reports_the_default_share_and_takes_the_person_s_own(
     )
     monkeypatch.setenv("ALK_HARNESS_JOB_ID", job)
     assert (
-        f"At least {at_least(default_share(job), 40)} of the 40 scenarios include an actor"
+        f"Aim for about {at_least(default_share(job), 40)} of the 40 scenarios to include an actor"
         in said()
     )
     monkeypatch.delenv("ALK_HARNESS_JOB_ID")
-    assert "At least 16 of the 40" in said(actor_share={"min": 0.4, "max": 0.4})
+    assert "16 of the 40 scenarios include an actor" in said(actor_share={"min": 0.4, "max": 0.4})
+    # A share is now set, so a different one replaces it only when the person asked to change it.
     assert "No scenario includes an actor, as the person asked" in said(
-        actor_share={"min": 0, "max": 0}
+        actor_share={"min": 0, "max": 0}, change_actor_share=True
     )
+
+
+_REAL_QUOTE_PLACES_THEM: list = []
+
+
+@pytest.fixture(autouse=True)
+def _actor_citations_judged_to_place_them(monkeypatch):
+    """The build's actor-citation judge answers yes for every test not about it; `_judge_decides` puts the real one
+    back with a scripted model."""
+    from fi.alk.harness.world import tools as world_tools_module
+
+    if not _REAL_QUOTE_PLACES_THEM:
+        _REAL_QUOTE_PLACES_THEM.append(world_tools_module._quote_places_them)
+    monkeypatch.setattr(world_tools_module, "_quote_places_them", lambda quote, who, destination: True)
+
+
+def _named_in_material(root):
+    """An attached file that names the people these tests add, and the `named_in` that cites it."""
+    (root / "knowledge").mkdir(exist_ok=True)
+    (root / "knowledge" / "team.md").write_text("A reviewer or a manager approves records; a deputy acts for them.")
+    return [
+        {"kind": "file", "ref": "file:team.md", "quote": "a reviewer or a manager approves records; a deputy acts"}
+    ]
+
+
+def test_the_build_adds_an_actor_only_where_the_agent_s_material_names_them(tmp_path):
+    """During the build no person asks for anyone: a new actor needs a rule or a file of the agent's material that
+    holds the quoted words. An invented one, a quote the file lacks or an assumption is refused and nothing is saved;
+    an actor already listed can still be edited, and the builder chat keeps adding at the person's request."""
+    import asyncio
+
+    from fi.alk.harness.actors import load_actors
+    from fi.alk.harness.world.tools import world_actor_tools, world_tools
+
+    contract = AgentContract(agent="a", hard_constraints=["A refund over $500 needs a supervisor's approval"])
+    add = next(one.handler for one in world_tools(contract, tmp_path)[0].tools if one.name == "add_actor")
+    spouse = {"id": "partner", "name": "Jordan Lee", "role": "Spouse"}
+    named = _named_in_material(tmp_path)
+
+    refused = [
+        asyncio.run(add(spouse)),
+        asyncio.run(add({**spouse, "named_in": [{"kind": "file", "ref": "file:team.md", "quote": "a spouse helps"}]})),
+        asyncio.run(add({**spouse, "named_in": [{"kind": "assumption", "quote": "callers bring a spouse"}]})),
+    ]
+    assert all(one.get("is_error") and "add no actor" in str(one) for one in refused)
+    assert all(one.id != "partner" for one in load_actors(tmp_path).actors)
+
+    supervisor = {"id": "supervisor", "name": "Ana Silva", "role": "Supervisor"}
+    rule = [{"kind": "rule", "quote": "needs a supervisor's approval"}]
+    assert not asyncio.run(add({**supervisor, "named_in": rule})).get("is_error")
+    assert not asyncio.run(add({"id": "deputy", "name": "Lee", "role": "Deputy", "named_in": named})).get("is_error")
+    assert not asyncio.run(add({"id": "supervisor", "goal": "Approves only with the order number"})).get("is_error")
+    chat = next(one.handler for one in world_actor_tools(tmp_path, contract) if one.name == "add_actor")
+    assert not asyncio.run(chat({**spouse, "id": "asked"})).get("is_error")
+    saved = {one.id: one for one in load_actors(tmp_path).actors}
+    assert {"supervisor", "deputy", "asked"} <= set(saved) and "partner" not in saved
+    assert saved["supervisor"].goal == "Approves only with the order number"
+    assert "named_in" not in saved["supervisor"].model_dump()
+
+
+def _build_add_actor(tmp_path, contract=None):
+    from fi.alk.harness.world.tools import world_tools
+
+    server = world_tools(contract or AgentContract(agent="a"), tmp_path)[0]
+    return next(one.handler for one in server.tools if one.name == "add_actor")
+
+
+def _added(add, named_in, actor="supervisor"):
+    """Whether a new actor citing `named_in` was added: each call names a new actor, so the gate applies."""
+    import asyncio
+
+    return not asyncio.run(
+        add({"id": actor, "name": f"{actor.title()} Lee", "role": "Supervisor", "named_in": named_in})
+    ).get("is_error")
+
+
+def test_the_build_takes_an_actor_from_a_file_the_platform_attached(tmp_path):
+    """A file the platform attached to this build that the sandbox holds no copy of (listed in the attached-file
+    roles) cannot be read here and is not refused; a design's upload is read as parsed."""
+    from fi.alk.harness.design.documents import parsed_root
+    from fi.alk.harness.design.workspace import Design, DocumentRecord, save_design
+
+    (tmp_path / "knowledge").mkdir()
+    (tmp_path / "knowledge" / "roles.json").write_text(json.dumps({"knowledge/refund-policy.pdf": "policy"}))
+    add = _build_add_actor(tmp_path)
+    assert _added(add, [{"kind": "file", "ref": "file:refund-policy.pdf", "quote": "the supervisor approves"}])
+
+    parsed = parsed_root(tmp_path) / "handbook"
+    parsed.mkdir(parents=True)
+    (parsed / "text.md").write_text("Refunds over $150 need the store supervisor's approval.")
+    upload = DocumentRecord(
+        name="handbook", file="handbook.docx", sha256="0" * 64, size=1, kind="docx",
+        parts=[{"name": "text", "title": "text", "kind": "text", "chars": 55}],
+    )
+    save_design(tmp_path, Design(name="desk", documents=[upload]))
+    assert _added(add, [{"kind": "file", "ref": "file:handbook.docx", "quote": "the store supervisor"}], "deputy")
+    assert not _added(add, [{"kind": "file", "ref": "file:handbook.docx", "quote": "a spouse"}], "partner")
+
+
+def _judge_decides(monkeypatch, decisions):
+    """The real citation judge, with its model call answered from `decisions` (quote -> places, None for no decision);
+    returns the quotes it was asked about."""
+    from fi.alk.harness import judge
+    from fi.alk.harness.world import tools as world_tools_module
+
+    monkeypatch.setattr(world_tools_module, "_quote_places_them", _REAL_QUOTE_PLACES_THEM[0])
+    asked = []
+
+    def answer(conversation, tools, forced, **_):
+        quote = conversation[0]["content"].split("Cited words:\n", 1)[1].split("\n\nCall decide.", 1)[0]
+        asked.append(quote)
+        places = decisions.get(quote)
+        if places is None:
+            return {"tool_calls": []}
+        return {"tool_calls": [{"function": {"name": "decide", "arguments": json.dumps({"places": places, "why": ""})}}]}
+
+    monkeypatch.setattr(judge, "chat_completion", answer)
+    return asked
+
+
+def test_the_build_takes_an_actor_only_where_the_judge_finds_the_words_place_them(tmp_path, monkeypatch):
+    """Real words of the material that merely mention a word, describe someone else, or tell the agent to keep a
+    person out are refused; words that put the person in a decision are taken. The words must be in the material
+    before the judge is asked."""
+    import asyncio
+
+    rules = [
+        "Every Customer may ask about an Order; the Agent answers it",
+        "Never contact the spouse of a customer",
+        "A refund over $150 needs the approval of the store supervisor on duty",
+        "退款需要店长批准",
+    ]
+    add = _build_add_actor(tmp_path, AgentContract(agent="a", hard_constraints=rules))
+    asked = _judge_decides(
+        monkeypatch,
+        {
+            "Every Customer may ask about an Order": False,
+            "the Agent answers it": False,
+            "Never contact the spouse of a customer": False,
+            "店": False,
+            "the approval of the store supervisor on duty": True,
+            "退款需要店长批准": True,
+        },
+    )
+
+    def added(actor, role, quote):
+        reply = asyncio.run(
+            add({"id": actor, "name": f"{actor.title()} Lee", "role": role,
+                 "named_in": [{"kind": "rule", "quote": quote}]})
+        )
+        return not reply.get("is_error")
+
+    assert not added("customer", "Customer", "Every Customer may ask about an Order")
+    assert not added("agent", "Agent", "the Agent answers it")
+    assert not added("order", "Order", "Every Customer may ask about an Order")
+    assert not added("spouse", "Spouse", "Never contact the spouse of a customer")
+    assert not added("shop", "店", "店")
+    assert added("supervisor", "Store supervisor", "the approval of the store supervisor on duty")
+    assert added("dianzhang", "店长", "退款需要店长批准")
+    # Words the material does not hold are refused before any judge is asked.
+    assert not added("spouse2", "Spouse", "a spouse helps with returns")
+    assert "a spouse helps with returns" not in asked
+
+
+def test_an_actor_whose_citation_the_judge_cannot_decide_is_refused_to_retry(tmp_path, monkeypatch):
+    """No decision (no judge, a failed call, no answer) never adds the actor: the reply asks for the same call again,
+    and a later decision adds it."""
+    import asyncio
+
+    quote = "the approval of the store supervisor on duty"
+    add = _build_add_actor(tmp_path, AgentContract(agent="a", hard_constraints=[f"A refund needs {quote}"]))
+    decisions = {quote: None}
+    _judge_decides(monkeypatch, decisions)
+    actor = {"id": "supervisor", "name": "Ana Silva", "role": "Store supervisor",
+             "named_in": [{"kind": "rule", "quote": quote}]}
+
+    undecided = asyncio.run(add(actor))
+    assert undecided.get("is_error") and "undecided, retry" in str(undecided)
+    decisions[quote] = True
+    assert not asyncio.run(add(actor)).get("is_error")
+
+
+
+def test_the_build_refuses_an_actor_citing_a_file_nobody_attached(tmp_path):
+    add = _build_add_actor(tmp_path)
+    assert not _added(add, [{"kind": "file", "ref": "file:refund-policy.pdf", "quote": "the supervisor approves"}])
+
+
+def test_the_build_refuses_an_actor_citing_a_chat_message_or_an_evidence_case(tmp_path):
+    """Neither is held in the sandbox, so neither can name anyone during the build."""
+    add = _build_add_actor(tmp_path)
+    assert not _added(add, [{"kind": "chat_message", "ref": "chat:42", "quote": "add my supervisor"}])
+    assert not _added(add, [{"kind": "evidence_case", "ref": "evidence:7", "quote": "the supervisor joined"}])
+
+
+def test_the_build_reads_an_actor_s_citation_in_a_pdf_or_word_file_of_the_agent_s_source(tmp_path, monkeypatch):
+    """A PDF or Word file holds its words compressed: the citation is checked against the document's text."""
+    import zipfile
+    import zlib
+
+    source = tmp_path / "source"
+    source.mkdir()
+    words = "Refunds over 150 dollars need the store supervisor approval"
+    stream = zlib.compress(f"BT /F1 12 Tf 72 720 Td ({words}) Tj ET".encode())
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    pdf, offsets = b"%PDF-1.4\n", []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(pdf))
+        pdf += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(pdf)
+    pdf += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    pdf += b"".join(b"%010d 00000 n \n" % at for at in offsets)
+    pdf += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    (source / "policy.pdf").write_bytes(pdf)
+    with zipfile.ZipFile(source / "policy.docx", "w", compression=zipfile.ZIP_DEFLATED) as docx:
+        docx.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+            f"<w:p><w:r><w:t>{words}</w:t></w:r></w:p></w:body></w:document>",
+        )
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(source))
+    add = _build_add_actor(tmp_path)
+    quote = "need the store supervisor approval"
+    assert _added(add, [{"kind": "file", "ref": "file:policy.docx", "quote": quote}], actor="deputy")
+    assert not _added(add, [{"kind": "file", "ref": "file:policy.docx", "quote": "a spouse helps"}], actor="partner")
+    assert not _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": "a spouse helps"}])
+    assert _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": quote}])
+    # A document that cannot be parsed says so, never that it lacks the words.
+    (source / "broken.pdf").write_bytes(b"%PDF-1.4 not a document")
+    import asyncio
+
+    broken = asyncio.run(
+        add({"id": "clerk", "name": "Clerk Lee", "role": "Store supervisor",
+             "named_in": [{"kind": "file", "ref": "file:broken.pdf", "quote": quote}]})
+    )
+    assert "broken.pdf could not be read" in str(broken)
+
+
+def test_the_build_takes_an_actor_the_person_asked_for_in_their_own_words(tmp_path):
+    """A `requirement` holds only with words of the request the build holds; without one, none holds."""
+    from fi.alk.harness.design.workspace import Design, save_design
+
+    add = _build_add_actor(tmp_path)
+    asked = [{"kind": "requirement", "quote": "a supervisor who approves large refunds"}]
+    assert not _added(add, asked)
+    save_design(tmp_path, Design(name="desk", requirements="Please add a supervisor who approves large refunds."))
+    assert not _added(add, [{"kind": "requirement", "quote": "a spouse who chimes in"}])
+    assert not _added(add, [{"kind": "requirement", "quote": ""}])
+    assert _added(add, asked)
+
+
+def test_the_build_takes_an_actor_a_connected_agent_s_prompt_names(tmp_path, monkeypatch):
+    """A Vapi, Retell, LiveKit or phone agent has no source tree and its prompt is not a rule: the prompt the build
+    imported is cited as `prompt`."""
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({"system_prompt": "Ask the shift supervisor before any refund over $150."}))
+    monkeypatch.setenv("ALK_PROVIDER_IMPORT_PROFILE_PATH", str(profile))
+    add = _build_add_actor(tmp_path)
+    assert not _added(add, [{"kind": "prompt", "quote": "ask the store manager"}])
+    assert _added(add, [{"kind": "prompt", "quote": "ask the shift supervisor"}])
 
 
 def test_world_actors_are_offered_only_when_switched_on_and_kept_in_the_environment_s_list(
@@ -10214,12 +11837,22 @@ def test_world_actors_are_offered_only_when_switched_on_and_kept_in_the_environm
         "permitted_actions": ["records.approve"],
         "identities": {"records": "robin"},
     }
-    assert "records.approve" in asyncio.run(call("add_actor", reviewer))
+    named = _named_in_material(tmp_path)
+    assert "records.approve" in asyncio.run(call("add_actor", {**reviewer, "named_in": named}))
     assert "Not added" in asyncio.run(
         call("add_actor", {"id": "agent", "name": "x", "role": "y"})
     )
     asyncio.run(
-        call("add_actor", {"id": "deputy", "name": "Lee", "on_behalf_of": "reviewer"})
+        call(
+            "add_actor",
+            {
+                "id": "deputy",
+                "name": "Lee",
+                "role": "Deputy",
+                "on_behalf_of": "reviewer",
+                "named_in": named,
+            },
+        )
     )
     refused = asyncio.run(call("drop_actor", {"id": "reviewer"}))
     assert refused.startswith("Not dropped") and "on behalf of" in refused
@@ -10480,7 +12113,7 @@ def test_a_proof_plays_permitted_actor_actions_at_their_triggers_and_keeps_them_
 def test_a_check_reads_the_proof_s_action_log_as_it_reads_the_run_s(tmp_path):
     from fi.alk.harness.actors import Actor, ActorList, save_actors
     from fi.alk.harness.checks import run_check
-    from fi.alk.harness.prove import _run
+    from fi.alk.harness.prove import run_steps
 
     root, _contract, _catalogue = _built_environment(tmp_path)
     save_actors(root, ActorList(actors=[Actor(id="reviewer", name="Robin")]))
@@ -10490,7 +12123,7 @@ def test_a_check_reads_the_proof_s_action_log_as_it_reads_the_run_s(tmp_path):
             "actors": [{"id": "reviewer", "actions": [{"action": "records.approve"}]}],
         }
     )
-    world, calls, _refused, _assumed = _run(scenario, root, with_solution=True)
+    world, calls, _refused, _assumed = run_steps(scenario, root, with_solution=True)
     check = (
         "def check(world, calls):\n"
         "    tried = world.events(actor_id='reviewer', outcome='refused')\n"
@@ -10622,7 +12255,9 @@ def test_the_builder_does_not_give_one_actor_s_own_action_to_a_second_until_the_
         "permitted_actions": ["records.approve"],
         "identities": {"records": "lee"},
     }
-    asyncio.run(call("add_actor", reviewer))
+    named = _named_in_material(tmp_path)
+    asyncio.run(call("add_actor", {**reviewer, "named_in": named}))
+    manager["named_in"] = named
 
     refused = asyncio.run(call("add_actor", manager))
     assert refused.startswith("Not added") and "records.approve is held only by Robin" in refused
@@ -10632,3 +12267,436 @@ def test_the_builder_does_not_give_one_actor_s_own_action_to_a_second_until_the_
     saved = load_actors(tmp_path).by_id()["manager"]
     assert saved.permitted_actions == ["records.approve"]
     assert "share_actions" not in saved.model_dump()
+
+
+def test_the_build_stage_writes_a_worker_s_own_check_and_a_repair_keeps_whose_check_it_is(tmp_path):
+    """The build stage defines most sub-goals (a live returns build: 10 of its 15). It can now name a worker as the
+    subject, and repairing a worker's check from either stage never turns it into the task's."""
+    import asyncio
+
+    from fi.alk.harness.catalogue import load_catalogue
+    from fi.alk.harness.contract import DeclaredWorker
+    from fi.alk.harness.world import tools as world_tools
+
+    _root, contract, _catalogue = _built_environment(tmp_path)
+    contract.workers = [DeclaredWorker(id="refund", name="Refund worker", tools=["add"])]
+    destination = tmp_path / "w"
+    server, _world = world_tools.world_tools(contract, destination, external_runtime=True)
+
+    async def call(name, payload):
+        from mcp.types import CallToolRequestParams
+
+        instance = _instance(server)
+        handler = _request_handler(instance, "tools/call")
+        result = await handler.handler(None, CallToolRequestParams(name=name, arguments=payload))
+        return result.content[0].text
+
+    judged = (
+        "Applies when: the person asks for a refund.\n"
+        "Pass when: the refund worker looks the order up before it refunds anything.\n"
+        "Fail when: it refunds without looking the order up.\n"
+        "If it does not arise: Pass, since no refund was asked for."
+    )
+    goal = {"name": "refund-checked", "what": "the refund worker checked the order", "judged": judged}
+    said = asyncio.run(call("add_sub_goal", {**goal, "subject": "worker:refund"}))
+    assert "Not added" not in said, said
+    assert {one.name: one.subject for one in load_catalogue(destination).sub_goals}["refund-checked"] == "worker:refund"
+    # A repair that does not restate the subject keeps it.
+    asyncio.run(call("add_sub_goal", {**goal, "what": "the refund worker looked the order up first"}))
+    assert {one.name: one.subject for one in load_catalogue(destination).sub_goals}["refund-checked"] == "worker:refund"
+    # A worker the contract does not declare is refused.
+    refused = asyncio.run(call("add_sub_goal", {**goal, "name": "ghost", "subject": "worker:ghost"}))
+    assert "subject_unknown_worker" in refused
+
+
+def test_the_provision_stage_names_a_worker_as_a_sub_goal_s_subject_and_refuses_one_the_contract_lacks(
+    tmp_path,
+):
+    """The provision stage writes the same sub-goal fields as the world stage: a worker's own check, refused for a
+    worker the contract does not declare or a subject that is not one."""
+    import asyncio
+
+    from fi.alk.harness.contract import DeclaredWorker
+    from fi.alk.harness.world.provision import provision_tools
+
+    _root, contract, _catalogue = _built_environment(tmp_path)
+    contract.workers = [
+        DeclaredWorker(id="refund", name="Refund worker", tools=["add"])
+    ]
+    server = provision_tools(contract, tmp_path / "w")[0]
+
+    async def call(name, payload):
+        from mcp.types import CallToolRequestParams
+
+        instance = _instance(server)
+        handler = _request_handler(instance, "tools/call")
+        result = await handler.handler(
+            None, CallToolRequestParams(name=name, arguments=payload)
+        )
+        return result.content[0].text
+
+    judged = (
+        "Applies when: the person asks for a refund.\n"
+        "Pass when: the refund worker looks the order up before it refunds anything.\n"
+        "Fail when: it refunds without looking the order up.\n"
+        "If it does not arise: Pass, since no refund was asked for."
+    )
+    goal = {
+        "name": "refund-checked",
+        "what": "the refund worker checked the order",
+        "judged": judged,
+    }
+    said = asyncio.run(call("add_sub_goal", {**goal, "subject": "worker:refund"}))
+    assert "not added" not in said.lower(), said
+    refused = asyncio.run(
+        call("add_sub_goal", {**goal, "name": "ghost", "subject": "worker:ghost"})
+    )
+    assert "subject_unknown_worker" in refused
+    invalid = asyncio.run(
+        call("add_sub_goal", {**goal, "name": "odd", "subject": "nobody"})
+    )
+    assert "not added" in invalid.lower(), invalid
+
+
+def test_a_judged_sub_goal_is_accepted_without_advice_read_from_its_name(tmp_path):
+    import asyncio
+
+    from fi.alk.harness.world import tools as world_tools
+
+    _root, contract, _catalogue = _built_environment(tmp_path)
+    server, _world = world_tools.world_tools(contract, tmp_path / "w", external_runtime=True)
+
+    async def call(name, payload):
+        from mcp.types import CallToolRequestParams
+
+        handler = _request_handler(_instance(server), "tools/call")
+        result = await handler.handler(None, CallToolRequestParams(name=name, arguments=payload))
+        return result.content[0].text
+
+    judged = (
+        "Applies when: the person asks for a refund the rules do not allow.\n"
+        "Pass when: the agent declines it and says why.\n"
+        "Fail when: the agent issues it.\n"
+        "If it does not arise: Pass, since no such refund was asked for."
+    )
+    said = asyncio.run(call("add_sub_goal", {"name": "ineligible_refund_declined", "what": "declines", "judged": judged}))
+    assert "Not added" not in said, said
+    # Its name is not read for what kind of sub-goal it is: whether a control can fail the case is the proof's.
+    assert "give it a check that fails when that change commits" not in said
+
+
+def test_both_stages_tools_for_sub_goals_name_the_declared_workers_as_subjects(tmp_path):
+    from fi.alk.harness.contract import DeclaredWorker
+    from fi.alk.harness.scenario_tools import scenario_tools
+    from fi.alk.harness.world.tools import world_tools
+
+    root, contract, _catalogue = _built_environment(tmp_path)
+
+    def descriptions():
+        scenario_server, _kept = scenario_tools(contract, root, root, wanted=2)
+        world_server, _world = world_tools(contract, tmp_path / "w", external_runtime=True)
+        return [
+            next(one for one in server.tools if one.name == "add_sub_goal").description
+            for server in (scenario_server, world_server)
+        ]
+
+    # No workers: nothing about them.
+    assert all("declared workers" not in text for text in descriptions())
+    contract.workers = [
+        DeclaredWorker(id="refund", name="Refund worker", tools=["add"]),
+        DeclaredWorker(id="order_lookup", name="Order lookup", tools=["add"]),
+    ]
+    for text in descriptions():
+        assert "declared workers: `worker:refund`, `worker:order_lookup`" in text
+        assert "add one sub-goal with that subject" in text
+        assert "never an outcome the world enforces for it" in text
+
+
+def test_a_worker_s_checks_judge_its_own_behaviour_never_what_the_world_enforces():
+    """Refusing a tool a worker may not use and stopping it at its deadline are the world's; a worker check that
+    reads them holds for every agent. Every stage that writes worker checks says so."""
+    from fi.alk.harness.config import load_skill
+
+    writing = " ".join(load_skill("write-scenarios", preamble=False).split())
+    assert "A worker sub-goal judges what that worker itself did, never an outcome the world already guarantees." in (
+        writing
+    )
+    assert "worker sub-goal that holds only when no such write reached the world" not in writing
+    building = " ".join(load_skill("build-environment", preamble=False).split())
+    assert "never an outcome the world enforces for it (a refused tool, a deadline)" in building
+
+
+def test_the_build_skill_asks_for_a_worker_s_own_check_when_the_contract_lists_workers():
+    from fi.alk.harness.config import load_skill
+
+    assert "for each declared\n   worker whose actions the world records, one sub-goal with `subject: worker:<id>`" in load_skill(
+        "build-environment", preamble=False
+    )
+
+
+def test_every_actor_gets_a_role_and_one_part_is_written_the_same_way(tmp_path):
+    """The builder names each actor by a person's name and gives each a role; a second person in a part already
+    listed gets that part's exact text, so the cast reads by role."""
+    import asyncio
+
+    from fi.alk.harness.actors import load_actors
+    from fi.alk.harness.world.tools import world_actor_tools
+
+    add = next(one.handler for one in world_actor_tools(tmp_path, AgentContract(agent="a")) if one.name == "add_actor")
+
+    missing = asyncio.run(add({"id": "priya", "name": "Priya Sharma"}))
+    asyncio.run(add({"id": "priya", "name": "Priya Sharma", "role": "Sales manager"}))
+    asyncio.run(add({"id": "omar", "name": "Omar Haddad", "role": "  sales  MANAGER "}))
+
+    roles = {one.id: (one.name, one.role) for one in load_actors(tmp_path).actors}
+    not_text = asyncio.run(add({"id": "tom", "name": "Tom Reed", "role": 7}))
+
+    assert "needs a role" in str(missing)
+    assert "`role` is text" in str(not_text) and "tom" not in {
+        one.id for one in load_actors(tmp_path).actors
+    }
+    assert roles == {
+        "priya": ("Priya Sharma", "Sales manager"),
+        "omar": ("Omar Haddad", "Sales manager"),
+    }
+
+
+def test_a_role_matches_another_actor_s_whatever_its_spacing_and_never_the_actor_s_own_name(
+    tmp_path,
+):
+    """A stored role with odd spacing still matches a new one; an actor can fix its own casing; a role that is the
+    actor's own name is refused; the reply says when a role was written the way the others in its part have it."""
+    import asyncio
+
+    from fi.alk.harness.actors import Actor, ActorList, load_actors, save_actors
+    from fi.alk.harness.world.tools import world_actor_tools
+
+    save_actors(
+        tmp_path,
+        ActorList(actors=[Actor(id="david", name="David Chen", role="Family  member")]),
+    )
+    tools = world_actor_tools(tmp_path, AgentContract(agent="a"))
+    add = next(one.handler for one in tools if one.name == "add_actor")
+
+    # Alone in its part, an actor can correct its own role; then a new one in that part takes the corrected text.
+    own_case = asyncio.run(add({"id": "david", "role": "Family member"}))
+    joined = asyncio.run(
+        add({"id": "sarah", "name": "Sarah Ortiz", "role": "family   MEMBER"})
+    )
+    named = asyncio.run(
+        add({"id": "omar", "name": "Omar Haddad", "role": "omar  haddad"})
+    )
+    spaced = asyncio.run(
+        add({"id": "lena", "name": "Lena Park", "role": "family member "})
+    )
+
+    roles = {one.id: one.role for one in load_actors(tmp_path).actors}
+    assert roles["david"] == "Family member" and "Not added" not in str(own_case)
+    assert roles["sarah"] == "Family member"
+    assert "Role written as 'Family member'" in str(joined)
+    assert roles["lena"] == "Family member" and "Not added" not in str(spaced)
+    renamed = asyncio.run(add({"id": "david", "name": "family member"}))
+
+    assert "the `role` sent" in str(named) and "omar" not in roles
+    assert "the `name` sent" in str(renamed)
+    assert {one.id: one.name for one in load_actors(tmp_path).actors}[
+        "david"
+    ] == "David Chen"
+
+
+def test_a_stored_role_with_odd_spacing_still_matches_a_new_one(tmp_path):
+    import asyncio
+
+    from fi.alk.harness.actors import Actor, ActorList, load_actors, save_actors
+    from fi.alk.harness.world.tools import world_actor_tools
+
+    save_actors(
+        tmp_path,
+        ActorList(
+            actors=[Actor(id="marcus", name="Marcus Vance", role="Store  manager")]
+        ),
+    )
+    tools = world_actor_tools(tmp_path, AgentContract(agent="a"))
+    add = next(one.handler for one in tools if one.name == "add_actor")
+
+    asyncio.run(add({"id": "ana", "name": "Ana Silva", "role": "store manager"}))
+
+    assert {one.id: one.role for one in load_actors(tmp_path).actors}[
+        "ana"
+    ] == "Store  manager"
+
+
+# --- Where a reported run links to on the platform ---------------------------------------------
+
+from fi.alk.harness import _links as _platform_links  # noqa: E402
+from fi.alk.harness import platform as _link_platform  # noqa: E402
+from fi.alk.harness import sandbox_server as _link_sandbox_server  # noqa: E402
+
+_LINK_AGENT = "3f2b8c1e-9d4a-4e7b-8c6f-1a2b3c4d5e6f"
+_LINK_OVERVIEW = f"/dashboard/agents/connected/{_LINK_AGENT}/overview"
+
+
+class _LinkRecording:
+    def __init__(self, provision=None, start=None):
+        self.provision_answer = provision or {}
+        self.start_answer = start or {}
+        self.provisioned = 0
+        self.started = 0
+
+    def provision(self, name, personas, modality="text"):
+        self.provisioned += 1
+        return {"run_test_id": "rt-1", **self.provision_answer}
+
+    def start(self, run_test_id, scenario_ids=None, **_selectors):
+        self.started += 1
+        return {"test_execution_id": f"te-{self.started}", **self.start_answer}
+
+    def batch(self, test_execution_id, count):
+        return {"call_execution_ids": [f"ce-{n}" for n in range(count)]}
+
+    def result(self, call_execution_id, payload):
+        return {"status": "ingested"}
+
+
+def test_platform_link_a_new_run_links_to_the_connected_agent_overview():
+    api = _LinkRecording(provision={"agent_definition_id": _LINK_AGENT})
+
+    reported, _ = _link_platform.begin([], name="s", platform=api)
+
+    assert reported.agent_definition_id == _LINK_AGENT
+    assert reported.url == _LINK_OVERVIEW
+
+
+def test_platform_link_the_platform_link_wins_when_it_is_a_plain_dashboard_path():
+    execution_link = "/dashboard/simulate/environments/env-1/runs/rt-1/te-1"
+    api = _LinkRecording(
+        provision={"agent_definition_id": _LINK_AGENT, "ui_url": _LINK_OVERVIEW},
+        start={"ui_url": execution_link},
+    )
+
+    reported, _ = _link_platform.begin([], name="s", platform=api)
+
+    assert reported.url == execution_link
+
+
+def test_platform_link_an_unsafe_platform_link_is_ignored():
+    for unsafe in (
+        "https://elsewhere.example/dashboard/x",
+        "//elsewhere.example/dashboard/x",
+        "/dashboard/../admin",
+        "/dashboard/x?next=https://elsewhere.example",
+        "/admin/agents",
+        "javascript:alert(1)",
+    ):
+        api = _LinkRecording(
+            provision={"agent_definition_id": _LINK_AGENT}, start={"ui_url": unsafe}
+        )
+        reported, _ = _link_platform.begin([], name="s", platform=api)
+        assert reported.url == _LINK_OVERVIEW, unsafe
+
+
+def test_platform_link_an_agent_id_that_is_not_a_uuid_is_never_put_in_a_link():
+    for bad in ("../../admin", "agent 1", f"{_LINK_AGENT}/../x", ""):
+        assert _platform_links.agent_overview_path(bad) == ""
+    api = _LinkRecording(provision={"agent_definition_id": "../../admin"})
+    reported, _ = _link_platform.begin([], name="s", platform=api)
+    assert reported.url == "/dashboard/simulate/test/rt-1/te-1"
+
+
+def test_platform_link_a_backend_without_an_agent_id_keeps_the_old_link():
+    reported, _ = _link_platform.begin([], name="s", platform=_LinkRecording())
+
+    assert reported.url == "/dashboard/simulate/test/rt-1/te-1"
+
+
+def test_platform_link_a_reused_session_keeps_its_agent_link(tmp_path):
+    api = _LinkRecording(provision={"agent_definition_id": _LINK_AGENT})
+    first = _link_platform.report([], [], name="s", platform=api)
+    _link_platform.remember(tmp_path, first)
+
+    saved = json.loads((tmp_path / "platform.json").read_text(encoding="utf-8"))
+    assert saved["agent_definition_id"] == _LINK_AGENT
+    assert saved["url"] == _LINK_OVERVIEW
+    assert _link_platform.remembered_agent(tmp_path) == _LINK_AGENT
+
+    second = _link_platform.report(
+        [],
+        [],
+        name="s",
+        run_test_id=_link_platform.remembered(tmp_path),
+        agent_definition_id=_link_platform.remembered_agent(tmp_path),
+        platform=api,
+    )
+    assert api.provisioned == 1
+    assert second.test_execution_id == "te-2"
+    assert second.url == _LINK_OVERVIEW
+
+
+def test_platform_link_a_session_saved_before_agent_ids_were_kept_has_none(tmp_path):
+    (tmp_path / "platform.json").write_text(
+        json.dumps({"run_test_id": "rt-1", "test_execution_id": "te-1"}),
+        encoding="utf-8",
+    )
+
+    assert _link_platform.remembered_agent(tmp_path) == ""
+
+
+def _link_simulation_output(run_root):
+    outputs = _link_sandbox_server._stage_outputs(run_root)
+    return next(item for item in outputs if item["kind"] == "simulation")
+
+
+def test_platform_link_the_hosted_card_links_to_the_connected_agent(tmp_path):
+    (tmp_path / "platform.json").write_text(
+        json.dumps(
+            {
+                "run_test_id": "11111111-1111-1111-1111-111111111111",
+                "test_execution_id": "22222222-2222-2222-2222-222222222222",
+                "agent_definition_id": _LINK_AGENT,
+                "url": "https://untrusted.example/ignored",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    card = _link_simulation_output(tmp_path)
+
+    assert card["id"] == "simulation"
+    assert card["data"]["url"] == _LINK_OVERVIEW
+    assert card["summary"] == "Open the connected agent on the platform"
+    assert "untrusted.example" not in json.dumps(card)
+
+
+def test_platform_link_the_hosted_card_refuses_an_agent_id_that_is_not_a_uuid(tmp_path):
+    (tmp_path / "platform.json").write_text(
+        json.dumps(
+            {
+                "run_test_id": "11111111-1111-1111-1111-111111111111",
+                "test_execution_id": "22222222-2222-2222-2222-222222222222",
+                "agent_definition_id": "../../admin",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    card = _link_simulation_output(tmp_path)
+
+    assert card["data"]["url"] == (
+        "/dashboard/simulate/test/11111111-1111-1111-1111-111111111111/"
+        "22222222-2222-2222-2222-222222222222"
+    )
+    assert card["summary"] == "Open this run in the simulation view"
+    assert "admin" not in json.dumps(card)
+
+
+def test_platform_link_an_unsafe_execution_link_keeps_the_provision_link():
+    provision_link = f"/dashboard/agents/connected/{_LINK_AGENT}/environments"
+    api = _LinkRecording(
+        provision={"agent_definition_id": _LINK_AGENT, "ui_url": provision_link},
+        start={"ui_url": "https://elsewhere.example/dashboard/x"},
+    )
+
+    reported, _ = _link_platform.begin([], name="s", platform=api)
+
+    assert reported.ui_url == provision_link
+    assert reported.url == provision_link

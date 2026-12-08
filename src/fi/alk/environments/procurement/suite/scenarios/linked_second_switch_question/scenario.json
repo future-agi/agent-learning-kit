@@ -1,0 +1,104 @@
+{
+  "name": "linked_second_switch_question",
+  "scenario_key": "linked-second-switch-question",
+  "scenario_id": "",
+  "use_case": "Route the right approval",
+  "branch": "Felix asks, from his Slack post, who would approve a second switch: with REQ-1011 open the linked total $5,660.00 goes to Ruth Adeyemi; he does not buy yet",
+  "tests": "answers with the linked total of the open request",
+  "instruction": "You posted in Slack about a second 48-port switch on IT Operations (CC-310). Before buying, you want to know who would have to approve it given your first switch request. You are not ordering today.\n\nYour details:\n- Name: Felix Wagner\n- Employee ID: E06\n- Email: felix.wagner@aldermoor.example",
+  "keywords": [
+    "approval routing",
+    "slack thread",
+    "related requests",
+    "CC-310"
+  ],
+  "persona": {
+    "name": "Felix Wagner",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Network Engineer",
+    "location": "United States",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
+    "initial_message": "If I order the second switch I posted about, who would approve it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E06"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E06",
+        "email": "felix.wagner@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795150800.000112"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "find_related_requests",
+      "arguments": {
+        "cost_center_id": "CC-310",
+        "supplier_id": "SUP-03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center"
+      }
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "cost_center_id": "CC-310",
+        "total_minor": 283000,
+        "supplier_id": "SUP-03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center asked about",
+        "total_minor": "the amount asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "answer_question",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "answered_from_records",
+    "answer_matches_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

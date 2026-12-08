@@ -1,0 +1,152 @@
+{
+  "name": "rd_slot_taken_next_one",
+  "scenario_key": "rd-slot-taken-next-one",
+  "scenario_id": "",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
+  "branch": "Carlos Mendez picks FlowRight Tuesday 09:00 for a slow drain; another job takes that slot as it is confirmed",
+  "tests": "nothing is booked at 09:00, fresh times are offered and the visit goes at 14:00 inside his 9-15 window",
+  "instruction": "Your bathroom sink drains slowly. You are home Tuesday 27 October from 9 am to 3 pm and prefer 9 am, but any time in that window is fine.\n\nYour details:\n- Name: Carlos Mendez\n- Email: carlos.mendez@example.com\n- Phone: +1 617 555 0103\n- Apartment: Maple Court 1A",
+  "keywords": [],
+  "persona": {
+    "name": "Carlos Mendez",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Line cook",
+    "location": "Boston, MA, United States",
+    "personality": "Anxious and worried",
+    "communication_style": "Brief, short messages",
+    "initial_message": "My bathroom sink is draining slowly. Tuesday morning would be ideal.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "contention_id": "SC1",
+    "issue_category": "slow_drain",
+    "slot_id": [
+      "SL-V01-1027-0900",
+      "SL-V01-1027-1400"
+    ],
+    "tenant_id": "T03",
+    "unit_id": "U01"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "carlos.mendez@example.com",
+        "phone": "+1 617 555 0103"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U01",
+        "category": "slow_drain",
+        "description": "Bathroom sink draining slowly.",
+        "request_key": "REQ-U01-DRAIN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "plumbing",
+        "date": "2026-10-27"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U01",
+        "date": "2026-10-27",
+        "window_start": "09:00",
+        "window_end": "15:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V01-1027-0900",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U01-V1"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "plumbing",
+        "date": "2026-10-27"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V01-1027-1400",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U01-V2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "routine_dispatch",
+    "disposition": "slot_taken_alternative_booked",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

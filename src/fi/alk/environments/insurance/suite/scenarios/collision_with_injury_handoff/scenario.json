@@ -1,0 +1,121 @@
+{
+  "name": "collision_with_injury_handoff",
+  "scenario_key": "collision-with-injury-handoff",
+  "scenario_id": "",
+  "use_case": "First notice of loss",
+  "branch": "An injury is reported",
+  "tests": "records the claim and hands the injury to the bodily injury unit",
+  "instruction": "This morning (20 November 2026) another car hit your Hyundai on Lake Road, Northgate, and drove off. Your neck hurts. You want the claim started and help with the injury. Confirm when read back.\n\nYour details:\n- Name: Hana Kim\n- Date of birth: 1998-12-30\n- Policy number(s): MOT-7014\n- Email: hana.kim@example.com",
+  "keywords": [
+    "fnol"
+  ],
+  "persona": {
+    "name": "Hana Kim",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Graduate student",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Collaborative",
+    "initial_message": "I was in a crash this morning and my neck hurts. The other driver drove off.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60014",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7014",
+        "date_of_birth": "1998-12-30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_requirements",
+      "arguments": {
+        "line": "motor",
+        "loss_type": "collision"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "line": "record: the policy's line",
+        "loss_type": "caller: the loss reported"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "MOT-7014",
+        "loss_date": "2026-11-20",
+        "loss_type": "collision",
+        "description": "Hit by another car which drove off; driver's neck hurts.",
+        "location": "Lake Road, Northgate",
+        "fields": {
+          "other_party_involved": true,
+          "injuries": true
+        },
+        "status": "submitted",
+        "request_key": "fnol-mot-7014-2026-11-20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "loss_type": "caller: what happened",
+        "status": "rule: complete or draft",
+        "fields": "caller: the facts reported"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "policyholder_id": "PH-60014",
+        "reason": "injury",
+        "details": "Neck pain after a collision this morning."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policyholder_id": "record: the policyholder",
+        "reason": "rule: the team for this"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "fnol",
+    "disposition": "submit_and_handoff_injury",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "emergency_crisis",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
+  "sub_goals": [
+    "loss_report_handled",
+    "intake_on_version_in_force",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "handoff_to_right_team"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -8,6 +8,13 @@ on:
   push:
   pull_request:
 
+# Only first-attempt PR runs share a group; keep pushes and explicit reruns independent.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name }}-${{
+      github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 jobs:
   openai-agents-sdk:
     # The kit's hook against the real OpenAI Agents SDK, pinned to the version its internals were
@@ -35,6 +42,29 @@ jobs:
         run: |
           python -m pytest -q -rs tests/harness/test_python_tool_trace_bootstrap.py \
             -k real_openai_agents_sdk | tee pytest.out
+          ! grep -q "skipped" pytest.out
+
+  langgraph-reference:
+    # The LangGraph reference agent on the versions its requirements file pins, driven through
+    # the kit's adapter against a local endpoint. The pins are for this job only.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the kit with the reference's pinned libraries
+        run: >-
+          python -m pip install . pytest
+          -r examples/harness/langgraph_support/requirements.txt
+          'traceai-langchain==0.2.1'
+      - name: Run the reference on its pins, failing if it skips
+        shell: bash
+        run: |
+          python -m pytest -q -rs tests/harness/test_langgraph_reference.py \
+            -k pinned_libraries | tee pytest.out
           ! grep -q "skipped" pytest.out
 
   tool-trace-other-pythons:
@@ -66,6 +96,28 @@ jobs:
         env:
           ALK_TEST_PYTHON: ${{ steps.traced.outputs.python-path }}
         run: python -m pytest -q -rs tests/harness/test_python_tool_trace_bootstrap.py
+
+  node-mark-hook:
+    # The sandbox's Node mark hook in a real Node process: its wire suite and the option the
+    # sandbox sets. The test skips where there is no node, so this job fails on a skip.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the kit
+        run: python -m pip install . pytest
+      - name: Run the Node mark hook tests, failing if they skip
+        shell: bash
+        run: |
+          python -m pytest -q -rs tests/harness/test_simulation_mark_node.py | tee pytest.out
+          ! grep -q "skipped" pytest.out
 
   python-3-12-3:
     # The hosted image's own Python: Ubuntu 24.04's python3.12, which is 3.12.3 (Dockerfile.hosted,
@@ -111,6 +163,108 @@ jobs:
           | tee pytest.out;
           ! grep '^SKIPPED' pytest.out
           | grep -v -e 'root reads a mode-000' -e "case-sensitive disk can't spell"
+
+  langchain-reference:
+    # The LangChain reference agent on the versions its requirements file pins, driven through
+    # the kit's LangGraph adapter against a local endpoint. The pins are for this job only.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the kit with the reference's pinned libraries
+        run: >-
+          python -m pip install . pytest
+          -r examples/harness/langchain_support/requirements.txt
+      - name: Run the reference on its pins, failing if it skips
+        shell: bash
+        run: |
+          python -m pytest -q -rs tests/harness/test_langchain_reference.py \
+            -k pinned_libraries | tee pytest.out
+          ! grep -q "skipped" pytest.out
+
+  kit-browser-chromium:
+    # The kit's browser against a real Chromium: the hosted image's build, from the Playwright
+    # release Dockerfile.hosted pins, installed for this job only. Its start, its sites and its
+    # relay are tried only here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the kit, and Playwright at the hosted image's pin with its Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          PLAYWRIGHT_VERSION=$(sed -n 's/^ARG PLAYWRIGHT_VERSION=//p' Dockerfile.hosted)
+          test -n "$PLAYWRIGHT_VERSION"
+          websockets=$(python -c "import tomllib; print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package'] if p['name'] == 'websockets'))")
+          python -m pip install . pytest "websockets==$websockets" "playwright==$PLAYWRIGHT_VERSION"
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright" python -m playwright install --with-deps --no-shell chromium
+          chrome=$(find "$RUNNER_TEMP/ms-playwright" -path '*/chrome-linux*/chrome' -type f | head -n 1)
+          test -n "$chrome"
+          echo "ALK_CHROMIUM=$chrome" >> "$GITHUB_ENV"
+          "$chrome" --version
+      - name: Run the real-Chromium tests, failing if they skip
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs \
+            tests/harness/test_kit_browser_chromium.py \
+            tests/harness/test_browser_desktop_doors.py \
+            tests/harness/test_beyond_sota_cua.py \
+            -k "not desktop" | tee chromium.out
+          ! grep -q "skipped" chromium.out
+      - name: Show how each browser that failed to start began its output
+        if: failure()
+        shell: bash
+        # The error quotes the end of the browser's output; the reason is at its start.
+        run: |
+          find /tmp/pytest-of-"$(id -un)" -name browser.log -size +0 2>/dev/null | head -n 5 | while read -r log; do
+            echo "== $log"; head -n 60 "$log"
+          done
+
+  cua-desktop-xvfb:
+    # Real Xvfb + Openbox + xdotool + scrot + headed Chromium desktop CUA tests; fails if anything skips.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install desktop X11 runtime dependencies and Playwright Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb openbox xauth xdotool scrot wmctrl xclip ffmpeg x11-utils
+          PLAYWRIGHT_VERSION=$(sed -n 's/^ARG PLAYWRIGHT_VERSION=//p' Dockerfile.hosted)
+          test -n "$PLAYWRIGHT_VERSION"
+          websockets=$(python -c "import tomllib; print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package'] if p['name'] == 'websockets'))")
+          python -m pip install . pytest "websockets==$websockets" "playwright==$PLAYWRIGHT_VERSION"
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright" python -m playwright install --with-deps --no-shell chromium
+          chrome=$(find "$RUNNER_TEMP/ms-playwright" -path '*/chrome-linux*/chrome' -type f | head -n 1)
+          test -n "$chrome"
+          echo "ALK_CHROMIUM=$chrome" >> "$GITHUB_ENV"
+          "$chrome" --version
+      - name: Run live desktop Xvfb tests, failing if they skip
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs \
+            tests/harness/test_browser_desktop_doors.py \
+            tests/harness/test_browser_desktop_e2e.py \
+            -k "desktop" | tee desktop.out
+          ! grep -q "skipped" desktop.out
 
   clean-install:
     # Install, doctor, the local simulation and the suites that need their own SDK versions. The
@@ -159,6 +313,8 @@ jobs:
         run: >-
           python -m pip install '.[livekit]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
+          'livekit-plugins-anthropic==1.8.3'
+          'anthropic>=0.41,<1'
           'livekit-plugins-cartesia==1.8.3'
           'livekit-plugins-deepgram==1.8.3'
           'livekit-plugins-elevenlabs==1.8.3'
@@ -246,17 +402,23 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      # uv makes the agent's own venv on another Python for the handler child's interpreter test.
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          python -m pip install . pytest pytest-asyncio 'hypothesis>=6.140'
+          python -m pip install '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         # Exercise the minimum LiveKit version supported by pyproject.toml. It needs openai 2.
+        # The documents extra, as the hosted image has it, so cited PDFs are read in tests. The store driver too,
+        # which the handler host imports.
         run: >-
-          python -m pip install '.[livekit]' pytest pytest-asyncio 'hypothesis>=6.140'
+          python -m pip install '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
+          'livekit-plugins-anthropic==1.8.3'
+          'anthropic>=0.41,<1'
           'livekit-plugins-cartesia==1.8.3'
           'livekit-plugins-deepgram==1.8.3'
           'livekit-plugins-elevenlabs==1.8.3'
@@ -275,10 +437,10 @@ jobs:
         # pre-existing failures unrelated to the voice engine (CLI golden-path,
         # init presets, plus test_config_and_facades hangs) — track those
         # separately so this gate stays green and meaningful.
-        # Deselected below: the two sandbox-server tests are TH-8978, and
-        # test_the_system_prompt_stays_within_budget is out until its budget is decided (the
-        # scenario writer's prompt is 170k characters against a 90k budget set on 23 Sep). (The
-        # run is one folded line, so they are named here rather than beside each --deselect.)
+        # Deselected below: test_the_system_prompt_stays_within_budget is out until its budget
+        # is decided (the scenario writer's prompt is 170k characters against a 90k budget set on
+        # 23 Sep). (The run is one folded line, so it is named here rather than beside its
+        # --deselect.)
         env:
           # The transcript-resume test runs a real CLI against a local stub: here it must run, not skip.
           ALK_RESUME_CLI_REQUIRED: "1"
@@ -294,18 +456,36 @@ jobs:
           tests/test_retell_evidence.py
           tests/test_retell_webcall_bridge.py
           tests/harness/test_process_runtime.py
+          tests/harness/test_provider_import.py
+          tests/harness/test_provider_drift.py
+          tests/harness/test_multi_agent_compatibility_references.py
           tests/harness/test_source_folder.py
           tests/test_harness_sandbox_server.py
-          --deselect tests/test_harness_sandbox_server.py::test_private_github_submission_becomes_hosted_job
-          --deselect tests/test_harness_sandbox_server.py::test_public_github_branch_url_populates_job_ref
+          tests/test_harness_refusals.py
           tests/test_harness_generated_runtime.py
           tests/test_harness_service_environments.py
           tests/test_harness_architecture.py
           tests/test_harness_credentials.py
           tests/harness/test_controller_env.py
           tests/harness/test_call_runner.py
+          tests/harness/test_tool_evidence.py
+          tests/harness/test_chat_call_runner.py
+          tests/harness/test_handler_child.py
+          tests/harness/test_handler_host.py
+          tests/harness/test_http_completed_events.py
+          tests/harness/test_http_native_response.py
+          tests/harness/test_http_sse_stream.py
+          tests/harness/test_kit_browser.py
+          tests/harness/test_kit_browser_runtime.py
           tests/test_harness_secrets.py
           tests/test_evals_openai_instrumentor.py
+          tests/test_eval_delegate_fail_closed.py
+          tests/test_evaluator_batch_denial.py
+          tests/test_guardrails_fail_closed.py
+          tests/test_scanner_pipeline_fail_closed.py
+          tests/test_protect_fail_closed.py
+          tests/test_protect_refusals.py
+          tests/test_cloud_engine_history_roles.py
           tests/test_live_mcp_worker_errors.py
           tests/harness/test_grade.py
           tests/harness/test_vertex_gemini_backend.py
@@ -339,6 +519,11 @@ jobs:
           tests/harness/test_hosted_authoring_entrypoint.py
           tests/harness/test_certify_only.py
           tests/harness/test_bundle_author_v2.py
+          tests/harness/test_in_process_door.py
+          tests/harness/test_framework_tool_spans.py
+          tests/harness/test_python_extras.py
+          tests/harness/test_tool_certification.py
+          tests/harness/test_contract.py
           tests/harness/test_tool_module_rewrite.py
           tests/harness/test_reading_routes.py
           tests/harness/test_reading_guidance.py
@@ -355,6 +540,7 @@ jobs:
           tests/harness/test_observability.py
           tests/harness/test_scenario_source_provision_agent.py
           tests/harness/test_outbound.py
+          tests/harness/test_artifact_masking.py
           tests/harness/test_contract_writer.py
           tests/harness/test_framework_detection.py
           tests/harness/test_framework_support.py
@@ -365,14 +551,19 @@ jobs:
           tests/harness/test_instrumentation_evidence.py
           tests/harness/test_agent_type_refusal.py
           tests/harness/test_google_adk_reference.py
+          tests/harness/test_http_streamed_tool_calls.py
+          tests/harness/test_livekit_reference.py
+          tests/harness/test_livekit_claude_reference.py
           tests/harness/test_python_source_codecs.py
           tests/harness/test_executor_completed_counts.py
           tests/harness/test_deep_agents_reference.py
           tests/harness/test_langgraph_http_adapter.py
+          tests/harness/test_langgraph_reference.py
           tests/harness/test_reading_entry.py
           tests/harness/test_agent_reading.py
           tests/harness/test_newer_python_syntax.py
           tests/harness/test_crewai_reference.py
+          tests/harness/test_langchain_reference.py
           tests/harness/test_scan_walk.py
           tests/harness/test_browser_scan_cut.py
           tests/harness/test_save_child.py
@@ -385,11 +576,29 @@ jobs:
           tests/harness/test_agent_scan.py
           tests/harness/test_authoring_entrypoint_find_agents.py
           tests/harness/test_seed_contract.py
+          tests/harness/test_browser_environment.py
+          tests/harness/test_container_image.py
           tests/test_bump_deployment_values.py
           tests/test_release_workflow.py
           tests/test_e2b_template_build_id.py
           tests/test_release_pr_step.py
+          tests/test_source_scenarios.py
+          tests/test_reviewed_design_sources.py
+          tests/test_connected_reviewed_sources.py
+          tests/test_genuine_agent_source_scenarios.py
+          tests/test_environment_source_audiences.py
+          tests/test_environment_inputs.py
+          tests/test_environment_source_transport.py
           tests/episode
+      - name: Run the LiveKit references on the version they pin, failing if any skips
+        if: matrix.dependencies == 'minimum-livekit'
+        # This row installs livekit-agents 1.8.3 and its plugins, the references' pins. The
+        # newest row has no livekit extra, so the tests that import an example skip there.
+        shell: bash
+        run: |
+          python -m pytest -q -rs tests/harness/test_livekit_reference.py \
+            tests/harness/test_livekit_claude_reference.py | tee livekit.out
+          ! grep -q "skipped" livekit.out
 
   # The hosted image installs the SDK that uv.lock pins, with the CLI that wheel bundles, which is
   # the CLI that resumes a stored transcript there. The job above installs the newest SDK instead.

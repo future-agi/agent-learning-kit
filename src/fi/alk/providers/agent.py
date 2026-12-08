@@ -190,11 +190,26 @@ def build_authored_agent(
         agent["extension"]["source"] = {"subfolder": subfolder}
     if source_note:
         agent["extension"].setdefault("source", {}).update(source_note)
+    model_source = _authored_model_source(contract.get("model"))
+    if model_source is not None:
+        agent["extension"]["model_source"] = model_source
     agent["setup_hash"] = compute_setup_hash(agent)
     try:
         return Agent.model_validate(agent).model_dump(mode="json")
     except ValidationError as error:
         raise AgentBuildError("agent_invalid", _error_path(error)) from None
+
+
+def _parameter(values: Any, bound: Any) -> dict[str, Any]:
+    parameter: dict[str, Any] = {}
+    if isinstance(values, list):
+        parameter["enum"] = values
+    if isinstance(bound, Mapping):
+        if "min" in bound:
+            parameter["minimum"] = bound["min"]
+        if "max" in bound:
+            parameter["maximum"] = bound["max"]
+    return parameter
 
 
 def _authored_tool(
@@ -206,17 +221,16 @@ def _authored_tool(
     )
     args = spec.get("args") or []
     arg_values = spec.get("arg_values") or {}
+    arg_bounds = spec.get("arg_bounds") or {}
+    required = [arg for arg in spec.get("arg_required") or [] if arg in args]
     parameters = None
     if args:
         parameters = {
             "type": "object",
             "properties": {
-                arg: {"enum": arg_values[arg]}
-                if isinstance(arg_values.get(arg), list)
-                else {}
-                for arg in args
+                arg: _parameter(arg_values.get(arg), arg_bounds.get(arg)) for arg in args
             },
-            "required": list(args),
+            "required": required or list(args),
         }
     return {
         "name": name,
@@ -236,6 +250,42 @@ def _authored_model(value: Any) -> dict[str, Any] | None:
         return None
     provider = str(value.get("provider") or "").strip()[:_NAME_MAX] or None
     return {"provider": provider, "name": name, "temperature": None, "max_tokens": None}
+
+
+# The setting a model is read from, as a contract records it: an environment variable's name in
+# capitals, digits and _, not starting with a digit, at most LONGEST_SETTING characters. The
+# contract save (harness.model_citation) checks a setting with is_a_setting_name and the document
+# writes only a setting that passes it, so the two can't drift.
+LONGEST_SETTING = 255
+_SETTING = re.compile(r"[A-Z_][A-Z0-9_]*")
+
+
+def is_a_setting_name(setting: str) -> bool:
+    """Whether ``setting`` is written as the name of an environment variable a model is read
+    from."""
+    return len(setting) <= LONGEST_SETTING and _SETTING.fullmatch(setting) is not None
+
+
+def _authored_model_source(value: Any) -> dict[str, Any] | None:
+    """Where the model is set, when the code reads it from an environment variable: the
+    setting's name and the line that reads it, or None when the contract's model has no
+    setting. This is a projection of ``extension.contract.model`` (its setting, path and line),
+    written beside the contract so the platform need not read the contract. The document's model
+    is unchanged (the default, when the line gives one): the platform reads this beside it, so it
+    can say where the model comes from rather than show the default as the model a run uses.
+    Read from the redacted contract, so a setting the cleaner changed is not an environment name
+    any more and is left out."""
+    if not isinstance(value, Mapping):
+        return None
+    setting = str(value.get("setting") or "").strip()
+    if not is_a_setting_name(setting):
+        return None
+    line = value.get("line")
+    return {
+        "setting": setting,
+        "path": str(value.get("path") or ""),
+        "line": line if isinstance(line, int) and not isinstance(line, bool) else 0,
+    }
 
 
 def _redact(

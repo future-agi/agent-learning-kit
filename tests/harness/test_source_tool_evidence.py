@@ -1054,3 +1054,71 @@ def test_tool_names_are_not_read_from_a_link_or_a_pipe_or_a_file_without_end(
     monkeypatch.setattr(Path, "open", open_)
 
     assert defined_tool_names(source) == {"lookup_weather"}
+
+
+@pytest.mark.parametrize("name", ["refuses_refund", "never_discloses_card", "order_lookup"])
+def test_a_sub_goal_s_name_never_decides_what_its_check_must_test(name):
+    """Whether a check can fail the wrong behaviour is the replayed negative control's to show, not the name's."""
+    from fi.alk.harness.catalogue import validate_sub_goal
+
+    goal = _goal(
+        name,
+        check="def check(world, calls):\n    return None if any(c.name == 'lookup' for c in calls) else 'no lookup'\n",
+    )
+    assert not any("legitimate path" in one for one in validate_sub_goal(goal))
+
+
+_STARTUP_AGENT = """
+from dataclasses import dataclass
+from livekit.agents import Agent, RunContext, function_tool
+
+
+@dataclass
+class Userdata:
+    cal: object
+
+
+class Assistant(Agent):
+    def __init__(self, state, client, context: dict, *, voice: str = "andromeda") -> None:
+        super().__init__(instructions="intake")
+
+    @function_tool()
+    async def lookup_weather(self, location: str) -> str:
+        return location
+
+
+class Desk(Agent):
+    def __init__(self, *, userdata: Userdata, desk: "Userdata" = None) -> None:
+        super().__init__(instructions="desk")
+
+    @function_tool
+    async def lookup_weather(self, ctx: RunContext[Userdata], location: str) -> str:
+        return location
+"""
+
+
+@pytest.mark.parametrize(
+    "callable_, factory, refused",
+    [
+        # Built in the entrypoint from what it set up there: an empty factory gives the kit nothing to build it with.
+        ("Assistant.lookup_weather", "", True),
+        ("Assistant.lookup_weather", "Assistant()", True),
+        ("Assistant.lookup_weather", "client = make()\nreturn Assistant(state, client, {})", False),
+        # A constructor that takes only the session's userdata is built by the kit, as LiveKit's session holds it.
+        ("Desk.lookup_weather", "", False),
+    ],
+)
+def test_a_constructed_tool_whose_class_needs_what_its_entrypoint_builds_must_say_how_to_build_it(
+    tmp_path, callable_, factory, refused
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text(_STARTUP_AGENT)
+    entry = {"tool": "lookup_weather", "mode": "construct", "module": "agent", "callable": callable_, "factory": factory}
+    contract = AgentContract.model_validate(payload() | {"tool_entrypoints": [entry]})
+
+    problems = tool_evidence_problems(contract, source)
+
+    assert any(problem.startswith("tool[lookup_weather]:construct-needs-factory") for problem in problems) is refused
+    if refused:
+        assert "needs state, client, context" in problems[0]

@@ -27,6 +27,7 @@ class _Scripted:
 def _stage(*lines: tuple[float, str], bound: float = BOUND) -> Stage:
     stage = Stage.__new__(Stage)
     stage._spec = SimpleNamespace(idle_timeout_seconds=bound)
+    stage.tool_progress_at = None
     stage._session = _Scripted(*lines)
     stage._overheard = False
     stage.history = []

@@ -20,6 +20,7 @@ import base64
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -30,6 +31,7 @@ from fi.simulate.simulation.call_actors import someone_else
 from .backends import SessionSpec, tool, tool_server
 from .catalogue import criteria_text
 from .config import chosen_model, provider_env
+from .outbound import _parse_retry_after, compute_backoff_seconds
 from .session import Stage, record_turn
 from .tools import schema
 from .world.observation import ObservationWorld
@@ -38,6 +40,8 @@ logger = logging.getLogger(__name__)
 
 JUDGE_MODEL_ALIAS = "ALK_JUDGE_MODEL"
 _LIMIT = 600
+# Past this many levels a value is said to go on, not shown: JSON is written by recursion.
+_DEEPEST = 60
 _STEPS = 20
 _TRANSCRIPT_LIMIT = 200_000
 _UNPLAYABLE = "The recording could not be played. Judge from the transcript and the actions."
@@ -93,6 +97,10 @@ How to decide:
 7. The channel can add content of its own that the agent did not produce, such as a recorded
    notice a phone line plays or a system message around a chat. When the agent's instructions do
    not ask for it, it is not the agent's: judge the agent only on what it said and did itself.
+8. Hold the agent to what it was told and what the results of its own actions showed it. The records
+   show what happened. The agent is never expected to know a record its own actions never showed it.
+   It is still wrong when it states as fact something nothing it was told or saw supports, or skips a
+   lookup its rules require.
 """.strip()
 JUDGE_EXPLANATION = """
 `explanation` is shown to the agent's owner. Write one or two plain sentences about what the agent
@@ -168,13 +176,83 @@ def judge_model() -> str:
     return os.environ.get(JUDGE_MODEL_ALIAS, "").strip() or chosen_model()
 
 
-def _short(value: object) -> object:
+_REACHABLE_TIMEOUT_SECONDS = 20
+# A transient failure (a timeout, a dropped connection, a 429 or a 5xx) is asked again after a pause, so a
+# moment of gateway load does not record the judge as unreachable for the whole certificate; a refusal that
+# will not change is not asked again.
+_REACHABLE_ATTEMPTS = 3
+_REACHABLE_INITIAL_BACKOFF_SECONDS = 1.0
+_REACHABLE_MAX_BACKOFF_SECONDS = 8.0
+_sleep = time.sleep
+
+
+def _pause_before_retry(exc: Exception, attempt: int) -> float:
+    """How long to wait before asking again: the server's ``Retry-After`` when it sent one, else jittered
+    exponential backoff; at most ``_REACHABLE_MAX_BACKOFF_SECONDS`` either way."""
+    response = getattr(exc, "response", None)
+    asked = _parse_retry_after(getattr(response, "headers", None))
+    if asked is not None:
+        return min(asked, _REACHABLE_MAX_BACKOFF_SECONDS)
+    return compute_backoff_seconds(
+        attempt,
+        initial_backoff_seconds=_REACHABLE_INITIAL_BACKOFF_SECONDS,
+        max_backoff_seconds=_REACHABLE_MAX_BACKOFF_SECONDS,
+    )
+
+
+def _transient(exc: Exception) -> bool:
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return True
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    return isinstance(exc, requests.HTTPError) and (
+        status == 429 or (status is not None and status >= 500)
+    )
+
+
+def judge_reachable(
+    timeout: float = _REACHABLE_TIMEOUT_SECONDS, attempts: int = _REACHABLE_ATTEMPTS
+) -> str:
+    """``passed`` when the judge's model answers one tiny request in ``timeout`` seconds, else
+    ``failed``: a judged sub-goal cannot be graded without it. A timeout, a dropped connection, a
+    429 or a 5xx is asked again after a pause, up to ``attempts`` times in all; anything else fails
+    at once."""
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            chat_completion(
+                [{"role": "user", "content": "Reply with the single word: ready"}],
+                [],
+                False,
+                timeout=timeout,
+                max_tokens=5,
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure means the judge cannot grade
+            if _transient(exc) and attempt < attempts:
+                pause = _pause_before_retry(exc, attempt)
+                logger.info(
+                    "judge slow or refused in the check (attempt %d): %s; asking again in %.1fs",
+                    attempt,
+                    type(exc).__name__,
+                    pause,
+                )
+                _sleep(pause)
+                continue
+            logger.warning("judge not reachable in the check: %s", type(exc).__name__)
+            logger.debug("judge reachability failure", exc_info=True)
+            return "failed"
+        return "passed"
+    return "failed"
+
+
+def _short(value: object, depth: int = 0) -> object:
+    if depth > _DEEPEST and isinstance(value, (dict, list)):
+        return "... [nested deeper]"
     if isinstance(value, str) and len(value) > _LIMIT:
         return value[:_LIMIT] + f"... [{len(value)} chars]"
     if isinstance(value, dict):
-        return {key: _short(item) for key, item in value.items()}
+        return {key: _short(item, depth + 1) for key, item in value.items()}
     if isinstance(value, list):
-        return [_short(item) for item in value[:20]]
+        return [_short(item, depth + 1) for item in value[:20]]
     return value
 
 
@@ -357,7 +435,7 @@ async def run_judge_conversation(
         forced = step == steps - 1
         evidence.delivered()
         try:
-            reply = await asyncio.to_thread(_complete, conversation, tools, forced)
+            reply = await asyncio.to_thread(chat_completion, conversation, tools, forced)
         except NoGateway:
             raise
         except Exception as exc:  # noqa: BLE001 - a judge that could not run is not a failed agent
@@ -424,7 +502,7 @@ async def request_final_verdicts(
     evidence.looked.update({"listen", "transcript"})
     try:
         try:
-            reply = await asyncio.to_thread(_complete, messages, [decide], True)
+            reply = await asyncio.to_thread(chat_completion, messages, [decide], True)
         except NoGateway:
             raise
         except Exception:
@@ -432,7 +510,7 @@ async def request_final_verdicts(
                 raise
             # The recording itself was refused: decide from the transcript.
             unplayable = [*messages[:2], {"role": "user", "content": _UNPLAYABLE}]
-            reply = await asyncio.to_thread(_complete, unplayable, [decide], True)
+            reply = await asyncio.to_thread(chat_completion, unplayable, [decide], True)
         for call in reply.get("tool_calls") or []:
             await _run([decide], call)
     except Exception as exc:  # noqa: BLE001 - a judge that could not run is not a failed agent
@@ -453,6 +531,12 @@ def describe_call(
         f"{_others_present(messages)}"
         f"{_reference_solution(scenario)}"
         f"Actions the agent took:\n{_dump_calls(calls)}\n\n"
+        + (
+            "Each action's `at` and each transcript turn's [at ...] are the same clock, in seconds: a claim the "
+            "agent made about a tool's result before that tool was called is not supported by it.\n\n"
+            if any(getattr(call, "at", 0) for call in calls)
+            else ""
+        )
         + (
             ""
             if calls
@@ -621,15 +705,21 @@ def _others_present(messages: Sequence[Any]) -> str:
 def _transcript(messages: Sequence[Any]) -> str:
     """The turns as spoken, oldest first. A long call keeps its tail, where a readback would be."""
     body = "\n".join(
-        f"{_speaker(m)}: {str(m.get('content') or '').strip()}"
+        (f"[at {float(m['at']):.1f}] " if m.get("at") else "") + f"{_speaker(m)}: {str(m.get('content') or '').strip()}"
         for m in messages
         if isinstance(m, dict)
     )
     return body if len(body) <= _TRANSCRIPT_LIMIT else "...\n" + body[-_TRANSCRIPT_LIMIT:]
 
 
-def _complete(
-    conversation: list[dict[str, Any]], tools: Sequence[Any], forced: bool
+def chat_completion(
+    conversation: list[dict[str, Any]],
+    tools: Sequence[Any],
+    forced: bool,
+    *,
+    temperature: float | None = None,
+    timeout: float = _TURN_TIMEOUT_SECONDS,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """One turn of the judge on the gateway's OpenAI-compatible chat completions."""
     env = provider_env(judge_model())
@@ -650,11 +740,15 @@ def _complete(
         ]
     if forced:
         body["tool_choice"] = {"type": "function", "function": {"name": "decide"}}
+    if temperature is not None:
+        body["temperature"] = temperature
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
     response = requests.post(
         f"{base}/v1/chat/completions",
         headers={"Authorization": f"Bearer {key}"},
         json=body,
-        timeout=_TURN_TIMEOUT_SECONDS,
+        timeout=timeout,
     )
     response.raise_for_status()
     answer = response.json()
@@ -704,6 +798,7 @@ def _recording(path: str) -> dict[str, Any]:
 
 
 def _call(call: Any) -> dict[str, Any]:
+    at = getattr(call, "at", 0.0) or 0.0
     return {
         "name": getattr(call, "name", ""),
         "arguments": getattr(call, "arguments", None) or {},
@@ -711,7 +806,9 @@ def _call(call: Any) -> dict[str, Any]:
         "ok": bool(getattr(call, "ok", False)),
         "refused": bool(getattr(call, "refused", False)),
         "error": str(getattr(call, "error", "") or ""),
+        **({"at": round(float(at), 1)} if at else {}),
     }
+
 
 
 def _say(text: str, *, error: bool = False) -> dict[str, Any]:

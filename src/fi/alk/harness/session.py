@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
@@ -240,6 +241,10 @@ class Stage:
         self._backend = backend
         # None follows the process-wide setting, read when each message is sent.
         self._idle_retries = idle_retries
+        # Local validation can advance without a provider message. Monotonic, actual work only.
+        self.tool_progress_at: Callable[[], float] | None = None
+        # Replaying a turn is unsafe while its local work is still running or unwinding.
+        self.idle_retry_allowed: Callable[[], bool] | None = None
         # Whether this stage's turns are echoed to the run's conversation channel.
         self._overheard = overheard
         self._session: HarnessSession | None = None
@@ -298,6 +303,7 @@ class Stage:
 
     async def __aexit__(self, *_exc: Any) -> None:
         if self._session is not None:
+            self._record_interrupted_usage()
             await self._session.stop()
             self._session = None
 
@@ -309,8 +315,12 @@ class Stage:
         for one in said:
             self.channel.record("said", one, stage=self.name)
         await self._session.send(folded_in(message, said))
-        async for event in self._pending_events():
-            yield event
+        try:
+            async for event in self._pending_events():
+                yield event
+        except GeneratorExit:
+            self._record_interrupted_usage()
+            raise
 
     async def resume(self, invocation_id: str) -> AsyncIterator[Event]:
         """Resume one interrupted provider invocation."""
@@ -320,8 +330,12 @@ class Stage:
         if resume is None:
             raise RuntimeError("the selected backend cannot resume interrupted turns")
         await resume(invocation_id)
-        async for event in self._pending_events():
-            yield event
+        try:
+            async for event in self._pending_events():
+                yield event
+        except GeneratorExit:
+            self._record_interrupted_usage()
+            raise
 
     async def _pending_events(self) -> AsyncIterator[Event]:
         turn = Turn()
@@ -338,11 +352,19 @@ class Stage:
             # each wait: a generator may be stepped by another task than the one that began it.
             task = asyncio.current_task()
             expired = False
+            waiting_since = time.monotonic()
 
-            def expire(task: asyncio.Task[Any] | None = task) -> None:
+            def expire(
+                task: asyncio.Task[Any] | None = task, waiting_since: float = waiting_since
+            ) -> None:
                 nonlocal watcher, expired
                 if _ASKING:
                     watcher = loop.call_later(idle_bound, expire)
+                    return
+                progress = self.tool_progress_at() if self.tool_progress_at else 0.0
+                remaining = idle_bound - (time.monotonic() - max(waiting_since, progress))
+                if remaining > 0:
+                    watcher = loop.call_later(remaining, expire)
                     return
                 expired = True
                 if task is not None:
@@ -354,6 +376,7 @@ class Stage:
             except StopAsyncIteration:
                 break
             except asyncio.CancelledError as exc:
+                self._record_interrupted_usage()
                 if not expired:
                     raise
                 # A reply that lands just as the watcher fires is lost to a timeout: an exact-edge race, accepted.
@@ -378,6 +401,28 @@ class Stage:
                     )
                 yield event
         self.history.append(turn)
+
+    def _record_interrupted_usage(self) -> None:
+        take = getattr(self._session, "take_interrupted_usage", None)
+        if take is not None:
+            usage = take()
+            if usage is not None:
+                self._record_usage(usage)
+
+    def _record_usage(self, received: StageDone) -> None:
+        spend.record(
+            self.name,
+            received.cost_usd,
+            received.turns,
+            received.models,
+            received.tokens_in,
+            received.tokens_out,
+            received.tokens_cached,
+            dict(self.tool_calls),
+            dict(self.tool_refusals),
+            calls=received.calls,
+            call_limit=self._spec.call_budget,
+        )
 
     def _events(self, received: Any, turn: Turn) -> list[Event]:
         if isinstance(received, SessionOpened):
@@ -451,19 +496,7 @@ class Stage:
             turn.tokens_in = received.tokens_in
             turn.tokens_out = received.tokens_out
             turn.tokens_cached = received.tokens_cached
-            # Every harness model call passes here, so the spend ledger is fed once rather than
-            # per stage: a writer added later is counted without anybody remembering to.
-            spend.record(
-                self.name,
-                received.cost_usd,
-                received.turns,
-                received.models,
-                received.tokens_in,
-                received.tokens_out,
-                received.tokens_cached,
-                dict(self.tool_calls),
-                dict(self.tool_refusals),
-            )
+            self._record_usage(received)
             turn.error = _why_it_failed(received) if failed else ""
             self.session_id = received.session_id or self.session_id
             self.models_used |= received.models
@@ -507,7 +540,9 @@ class Stage:
                         on_event(event)
                 return self.history[-1]
             except StageIdleTimeout:
-                if attempt >= retries:
+                if attempt >= retries or (
+                    self.idle_retry_allowed is not None and not self.idle_retry_allowed()
+                ):
                     raise
                 # A timed-out receive has been cancelled and the provider session may still be
                 # waiting on a dead stream.  Reusing it can only reproduce the dead stream.

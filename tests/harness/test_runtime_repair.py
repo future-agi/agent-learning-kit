@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import PurePosixPath
 
 import pytest
@@ -66,6 +67,43 @@ def test_runtime_patch_changes_only_runtime_contract_metadata(tmp_path) -> None:
     assert (service / "app.py").read_text() == "# entrypoint\n"
 
 
+_LIVEKIT_NAMES = ["DEEPGRAM_API_KEY", "LIVEKIT_API_KEY", "LIVEKIT_URL", "OPENAI_API_KEY"]
+
+
+def _service(tmp_path):
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("print('agent')\n")
+
+
+def test_runtime_patch_turns_back_required_environment_keyed_by_environment_name(tmp_path):
+    # A repair after a seed failure wrote {env name: [process]}; sealing failed later with
+    # runtime_required_environment_scope_unknown: DEEPGRAM_API_KEY, LIVEKIT_API_KEY, ...
+    _service(tmp_path)
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    patch = _patch(contract, required_environment={name: ["agent"] for name in _LIVEKIT_NAMES})
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+
+    assert repaired.runtime.required_environment == {"agent": _LIVEKIT_NAMES}
+
+
+@pytest.mark.parametrize("names", [[], ["OPENAI_API_KEY"]])
+def test_runtime_patch_refuses_required_environment_keyed_by_environment_name(tmp_path, names):
+    _service(tmp_path)
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    patch = _patch(contract, required_environment={"OPENAI_API_KEY": names})
+
+    with pytest.raises(ValueError, match="keyed_by_environment_name") as raised:
+        validate_runtime_plan_patch(
+            tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+        )
+    assert "Key it by one of: agent" in str(raised.value)
+
+
 @pytest.mark.parametrize("interface", [
     None,
     {"kind": "", "protocol": "acp"},
@@ -88,6 +126,34 @@ def test_runtime_patch_rejects_unsupported_chat_without_writing(tmp_path, interf
         "interface": RuntimeInterface.model_validate(interface) if interface is not None else None,
     })})
     with pytest.raises(ValueError, match="chat-interface"):
+        apply_runtime_plan_patch(
+            tmp_path, path, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+        )
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("placeholder", ["{{alk.user_message}}", "{{ new_message_content }}"])
+def test_runtime_patch_refuses_a_placeholder_the_renderer_cannot_fill(tmp_path, placeholder):
+    # Parsing no longer refuses it (a sealed contract is parsed on every call), so repair must.
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("print('agent')\n")
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    path = tmp_path / "contract.json"
+    path.write_text(contract.model_dump_json())
+    original = path.read_bytes()
+    patch = _patch(contract)
+    patch = patch.model_copy(update={"runtime": patch.runtime.model_copy(update={
+        "interface": RuntimeInterface.model_validate({
+            "kind": "http", "port": 8080, "path": "/run", "protocol": "json_template",
+            "request_template": {"message": placeholder},
+        }),
+    })})
+    with pytest.raises(
+        ValueError,
+        match=f"runtime_http_request_unknown_placeholders: {re.escape(placeholder.strip('{}'))}:",
+    ):
         apply_runtime_plan_patch(
             tmp_path, path, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
         )
@@ -118,6 +184,73 @@ def test_runtime_patch_preserves_supported_chat_and_voice(tmp_path, modality, in
         tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
     )
     assert repaired.runtime == patch.runtime
+
+
+def _adk_patch(tmp_path, contract, *apps, command=("adk", "web", "--port", "8080", ".")):
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("print('agent')\n")
+    for app in apps:
+        (service / app).mkdir()
+        (service / app / "__init__.py").write_text("from . import agent\n")
+        (service / app / "agent.py").write_text("root_agent = None\n")
+    # The README is the evidence for the `adk` launcher, as in the kit's own ADK example.
+    (service / "README.md").write_text("Run it with `adk web --port 8080 .`\n")
+    patch = _patch(contract)
+    return patch.model_copy(update={
+        "runtime": patch.runtime.model_copy(update={
+            "command": list(command), "interface": None,
+        }),
+        "evidence_paths": (*patch.evidence_paths, "service/README.md"),
+    })
+
+
+def test_runtime_patch_keeps_an_adk_web_command_without_a_written_interface(tmp_path):
+    # The build writes ADK's interface for this command, so a repair isn't asked for one either.
+    contract = AgentContract(agent="agent", modality="chat")
+    patch = _adk_patch(tmp_path, contract, "support_agent")
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+    assert repaired.runtime == patch.runtime
+    assert repaired.runtime.interface is None
+
+
+def test_runtime_patch_keeps_an_adk_web_command_in_a_recorded_folder(tmp_path):
+    # The contract records its folder, so the patch's runtime is bound to it before this check.
+    contract = AgentContract(
+        agent="agent",
+        modality="chat",
+        runtime=Runtime(language="python", workdir="service", source_subfolder="service"),
+    )
+    patch = _adk_patch(tmp_path, contract, "support_agent")
+    (tmp_path / "another_agent").mkdir()
+    (tmp_path / "another_agent" / "__init__.py").write_text("")
+    (tmp_path / "another_agent" / "agent.py").write_text("root_agent = None\n")
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+    assert repaired.runtime.source_subfolder == "service"
+    assert repaired.runtime.command[:2] == ["adk", "web"]
+    assert repaired.runtime.interface is None
+
+
+@pytest.mark.parametrize("apps,command", [
+    (("support_agent", "billing_agent"), ("adk", "web", "--port", "8080", ".")),
+    ((), ("adk", "web", "--port", "8080", ".")),
+    (("support_agent",), ("python", "app.py")),
+])
+def test_runtime_patch_still_needs_an_interface_the_build_does_not_write(
+    tmp_path, apps, command
+):
+    contract = AgentContract(agent="agent", modality="chat")
+    patch = _adk_patch(tmp_path, contract, *apps, command=command)
+    with pytest.raises(ValueError, match="missing-chat-interface"):
+        validate_runtime_plan_patch(
+            tmp_path, contract, patch,
+            allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+        )
 
 
 def test_runtime_patch_rejects_missing_or_outside_evidence(tmp_path) -> None:
@@ -3522,3 +3655,122 @@ def test_a_submitted_patch_holding_a_credential_is_rejected_by_the_tool_naming_t
     assert text.startswith("patch rejected: ContractCredentialRefused")
     assert "runtime.install" in text
     assert password not in text
+
+
+@pytest.mark.parametrize(("config", "refused"), [("pyproject.toml", True), ("langgraph.json", False)])
+def test_a_repair_that_points_langgraph_dev_at_a_file_other_than_its_config_is_refused(tmp_path, config, refused):
+    """As a live repair tried it on the deep agents repository: `--config pyproject.toml`."""
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("graph = object()\n")
+    (service / "langgraph.json").write_text(json.dumps({"graphs": {"agent": "./app.py:graph"}}))
+    contract = AgentContract(agent="agent", modality="chat")
+    patch = _patch(contract)
+    patch = patch.model_copy(update={"runtime": patch.runtime.model_copy(update={
+        "command": ["python", "-m", "langgraph", "dev", "--config", config],
+    })})
+
+    def validate():
+        return validate_runtime_plan_patch(
+            tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+        )
+
+    if refused:
+        with pytest.raises(ValueError, match="runtime_repair_langgraph_config_invalid: --config pyproject.toml is not"):
+            validate()
+    else:
+        assert validate().runtime.command[-1] == "langgraph.json"
+
+
+def _bun_patch(contract: AgentContract, workdir: str) -> RuntimePlanPatch:
+    return RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=Runtime(
+            language="bun",
+            workdir=workdir,
+            command=["bun", "run", "server.ts"],
+            interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+        ),
+        evidence_paths=(f"{workdir}/package.json",),
+        diagnostic_codes=("generated_runtime_plan_invalid",),
+        summary="Run the chat package.",
+    )
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [("traced", "plain", "none"), ("plain", "traced", "traceai")],
+)
+def test_a_repair_that_moves_a_node_agent_recomputes_its_instrumentation(
+    tmp_path, before, after, expected
+):
+    """The saved label follows the runtime the repair selects, not the one it replaced."""
+    for name, dependencies in (("traced", {"@traceai/fi-core": "^1.4.1"}), ("plain", {})):
+        package = tmp_path / "packages" / name
+        package.mkdir(parents=True)
+        (package / "package.json").write_text(json.dumps({"name": name, "dependencies": dependencies}))
+        (package / "server.ts").write_text("export const ready = true\n")
+    contract = AgentContract(
+        agent="chat",
+        runtime=Runtime(language="bun", workdir=f"packages/{before}"),
+        instrumentation="traceai" if expected == "none" else "none",
+    )
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        _bun_patch(contract, f"packages/{after}"),
+        allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+    )
+
+    assert repaired.instrumentation == expected
+
+
+def test_a_repair_that_changes_only_the_command_recomputes_its_instrumentation(tmp_path):
+    """Same language (none) and workdir: the command alone moves the agent from Python to Node."""
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "package.json").write_text(
+        json.dumps({"name": "chat", "dependencies": {"@traceai/fi-core": "^1.4.1"}})
+    )
+    (service / "server.js").write_text("require('http');\n")
+    (service / "helper.py").write_text("import json\n")
+    interface = RuntimeInterface(kind="http", port=8080, path="/chat")
+    contract = AgentContract(
+        agent="chat",
+        runtime=Runtime(workdir="service", command=["python", "helper.py"], interface=interface),
+        instrumentation="none",
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=Runtime(workdir="service", command=["node", "server.js"], interface=interface),
+        evidence_paths=("service/package.json",),
+        diagnostic_codes=("generated_runtime_plan_invalid",),
+        summary="Run the chat server.",
+    )
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+
+    assert repaired.instrumentation == "traceai"
+
+
+def test_a_repair_that_keeps_the_runtimes_reader_keeps_the_saved_instrumentation(tmp_path):
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("print('agent')\n")
+    contract = AgentContract(
+        agent="agent",
+        modality="chat",
+        runtime=Runtime(language="python", workdir="service", command=["python", "app.py"]),
+        instrumentation="traceai",
+    )
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, _patch(contract), allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+
+    assert repaired.instrumentation == "traceai"
