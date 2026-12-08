@@ -134,12 +134,8 @@ def _clean(path: str) -> str:
 
 
 def _resolved(path: str) -> str | None:
-    """The real path of ``path``, or None where it cannot be followed.
-
-    A part that does not exist stands as written. Every other failure (a link or a folder this
-    user may not read, a loop) gives None: the daemon follows the path with its own rights.
-    ``os.path.realpath`` swallows those failures and leaves the link unfollowed.
-    """
+    """The real path of ``path``, or None where it cannot be followed. A part that does not exist
+    stands as written."""
     done, links = "/", 0
     parts = posixpath.join(os.getcwd(), path).split("/")[::-1]
     while parts:
@@ -150,7 +146,7 @@ def _resolved(path: str) -> str | None:
             done = posixpath.dirname(done)
             continue
         step = posixpath.join(done, part)
-        # Links in there are read against whoever follows them, not against the daemon.
+        # Nothing under the kernel's folders is followed.
         if any(step == top or step.startswith(top + "/") for top in _KERNEL_FOLDERS):
             return None
         try:
@@ -182,9 +178,7 @@ def _readings(path: str) -> tuple[str, str] | None:
     return followed, folded
 
 
-# Folders the kernel fills with views of other processes and of the host: ``/proc/1/root`` is the
-# host's root as seen by the daemon, so a bind of anything below it can name a socket or a folder
-# that is refused elsewhere.
+# Folders the kernel fills; none of them is a job's to mount.
 _KERNEL_FOLDERS = ("/proc", "/sys")
 # As many links as Linux follows in one path.
 _MAX_LINKS = 40
@@ -205,14 +199,9 @@ def _mounts_kernel_folder(volume: Any, root: str | None = None) -> bool:
 
 
 def _mounts_docker_socket(volume: Any, root: str | None = None) -> bool:
-    """True for a bind (long or short form) whose source, once resolved, is a runtime socket or a
-    folder that holds one.
-
-    The runner resolves the source on the host before Docker mounts it, so a link in the job's
-    own folder that points at the socket mounts the socket: compare the real path as well. What
-    counts is what the path is, not a list of runtimes: ``/run`` and ``/var/run`` and everything
-    beneath them (every runtime keeps its sockets there), any name ending in ``.sock``, and any
-    path that is a Unix socket on this host.
+    """True for a bind (long or short form) whose source, as written or resolved, is a runtime
+    socket or a folder that holds one: ``/run`` and ``/var/run`` and everything beneath them, any
+    name ending in ``.sock``, and any path that is a Unix socket on this host.
     """
     if not isinstance(volume, dict) and "docker.sock:" in str(volume):
         return True
@@ -371,7 +360,7 @@ def _inside_source(path: Any, roots: tuple[str, ...], base: str | None = None) -
     its compose file). A relative path is read from ``base``, a folder of the first root. A URL is
     never inside, and with no folder given nothing absolute is."""
     text = str(path)
-    # A name with ``$`` is not the name Compose will use once it has substituted.
+    # A path with a variable is refused, as an ``env_file`` path is.
     if not text or "$" in text or "$" in (base or ""):
         return False
     if "://" in text or text.startswith("git@"):
@@ -420,8 +409,7 @@ def _holds_a_link(folder: str) -> bool:
 
 
 def _cache_path_is_outside(entry: Any, key: str, roots: tuple[str, ...]) -> bool:
-    """A local cache must be a folder of the job with no link below it: the builder follows
-    what it finds there."""
+    """A local cache must be a folder of the job with no link below it."""
     if _cache_fields(entry) is None:
         return True
     path = _cache_path(entry, key)
@@ -569,8 +557,7 @@ def _writable_mount_violations(
     return found
 
 
-# The images the harness itself runs, by repository. A job's build may not take one of their
-# names, or the harness would later run the job's image as its own.
+# Image names the harness uses, by repository. A job's build may not take one.
 _HARNESS_IMAGES = frozenset(
     {
         "clickhouse/clickhouse-server",
@@ -579,7 +566,9 @@ _HARNESS_IMAGES = frozenset(
         "mongo",
         "mysql",
         "nats",
+        "node",
         "postgres",
+        "python",
         "qdrant/qdrant",
         "rabbitmq",
         "redis",
@@ -906,7 +895,7 @@ def _validate_compose_security(
         if spec.get("driver_opts"):
             violations.append(f"network {key}: driver_opts")
             network_rule_failed = True
-        # A chosen subnet or IPv6 changes the host's own routes; Docker picks them.
+        # Docker chooses the addressing.
         for field in ("ipam", "enable_ipv6"):
             if spec.get(field):
                 violations.append(f"network {key}: {field}")

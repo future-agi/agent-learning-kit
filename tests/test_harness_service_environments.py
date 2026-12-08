@@ -3522,7 +3522,7 @@ def test_devices_under_reservations_is_still_a_host_device():
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads every link")
 def test_a_link_this_user_cannot_follow_is_refused(tmp_path):
-    """``/proc/1/root`` is a link only root may read, and the daemon runs as root."""
+    """A link this user may not read is refused, not raised on."""
     (tmp_path / "up").symlink_to("/proc/1/root")
     for fields in (
         {"volumes": ["./up/etc:/h:ro"]},
@@ -3605,7 +3605,7 @@ def test_a_path_that_climbs_out_once_its_dots_are_folded_is_refused(tmp_path):
     source = tmp_path / "job"
     (source / "a" / "b" / "c").mkdir(parents=True)
     (source / "link").symlink_to(source / "a" / "b" / "c")
-    # Followed, this is a/taken inside the source; folded first, it is beside the source.
+    # Both ways of reading ``..`` have to stay inside the source.
     with pytest.raises(ProvisionError, match="agent: build.dockerfile"):
         _validate_compose_security(
             _svc(build={"context": ".", "dockerfile": "link/../../taken"}), str(source)
@@ -3843,8 +3843,7 @@ def test_services_may_share_one_writable_folder(tmp_path):
 # --- kernel links, local cache folders, and settings that reach past the job ------------------
 
 
-def test_a_path_through_the_kernels_own_links_is_refused(tmp_path, monkeypatch):
-    # ``/proc/self`` means whoever is reading, and the reader here is not the daemon.
+def test_a_path_that_goes_through_proc_is_refused(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "here").symlink_to("/proc/self/cwd")
     with pytest.raises(ProvisionError, match="agent: env_file outside the project"):
@@ -3872,7 +3871,7 @@ def test_a_bind_is_read_with_its_dots_folded_too(tmp_path):
     (tmp_path / "a" / "b").mkdir(parents=True)
     (tmp_path / "lnk").symlink_to(tmp_path / "a" / "b")
     (tmp_path / "x").symlink_to("/run")
-    # Followed, this is a/x; folded first, it is the link to /run.
+    # Both ways of reading ``..`` are checked.
     with pytest.raises(ProvisionError, match="agent: Docker socket mount"):
         _validate_compose_security(_svc(volumes=["./lnk/../x:/h:ro"]), str(tmp_path))
 
@@ -3922,6 +3921,8 @@ def test_a_local_cache_folder_holding_a_link_is_refused(tmp_path, key):
                 "docker:27-cli",
                 "redis:7-alpine",
                 "docker.io/library/postgres:16",
+                "python:3.12-slim",
+                "node:22-slim",
                 "minio/minio",
             )
         ],
