@@ -3521,3 +3521,26 @@ def test_devices_under_reservations_is_still_a_host_device():
         _validate_compose_security(
             _svc(deploy={"resources": {"reservations": {"devices": [_GPU]}}})
         )
+
+
+def test_a_link_this_user_cannot_follow_is_refused(tmp_path):
+    """``/proc/1/root`` is a link only root may read, and the daemon runs as root."""
+    (tmp_path / "up").symlink_to("/proc/1/root")
+    for fields in ({"volumes": ["./up/etc:/h:ro"]}, {"env_file": ["up/etc/environment"]}):
+        with pytest.raises(ProvisionError, match="forbidden host access"):
+            _validate_compose_security(_svc(**fields), str(tmp_path))
+
+
+
+def test_a_path_that_cannot_be_resolved_is_refused(tmp_path, monkeypatch):
+    resolve = os.path.realpath
+
+    def locked(path, **kwargs):
+        if "locked" in str(path):
+            raise PermissionError(13, "Permission denied", str(path))
+        return resolve(path, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", locked)
+    for fields in ({"volumes": ["./locked:/h:ro"]}, {"env_file": ["locked/.env"]}):
+        with pytest.raises(ProvisionError, match="forbidden host access"):
+            _validate_compose_security(_svc(**fields), str(tmp_path))

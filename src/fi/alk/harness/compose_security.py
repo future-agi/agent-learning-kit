@@ -124,6 +124,15 @@ def _clean(path: str) -> str:
     return posixpath.normpath(re.sub(r"/{2,}", "/", path))
 
 
+def _resolved(path: str) -> str | None:
+    """The real path, or None where this user cannot follow a link on the way (``/proc/1/root``).
+    The daemon can, with its own rights, so every caller refuses what it cannot resolve."""
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return None
+
+
 # Folders the kernel fills with views of other processes and of the host: ``/proc/1/root`` is the
 # host's root as seen by the daemon, so a bind of anything below it can name a socket or a folder
 # that is refused elsewhere.
@@ -131,17 +140,15 @@ _KERNEL_FOLDERS = ("/proc", "/sys")
 
 
 def _mounts_kernel_folder(volume: Any, root: str | None = None) -> bool:
-    """True for a bind whose source is ``/proc`` or ``/sys`` or beneath either.
-
-    Read the spelled path, not only the resolved one: where ``/proc/1/root`` cannot be read the
-    resolved path stays as written, and the daemon resolves it with its own rights.
-    """
+    """True for a bind whose source is ``/proc`` or ``/sys`` or beneath either, as spelled or once
+    resolved, and for a source that cannot be resolved."""
     source = _bind_source(volume, root)
     if source is None:
         return False
-    return any(
+    real = _resolved(source)
+    return real is None or any(
         path == folder or path.startswith(folder + "/")
-        for path in (_clean(source), _clean(os.path.realpath(source)))
+        for path in (_clean(source), _clean(real))
         for folder in _KERNEL_FOLDERS
     )
 
@@ -161,9 +168,9 @@ def _mounts_docker_socket(volume: Any, root: str | None = None) -> bool:
     source = _bind_source(volume, root)
     if source is None:
         return False
-    return any(
-        _is_daemon_socket_path(_clean(path))
-        for path in (source, os.path.realpath(source))
+    real = _resolved(source)
+    return real is None or any(
+        _is_daemon_socket_path(_clean(path)) for path in (source, real)
     )
 
 
@@ -289,9 +296,9 @@ def _inside_source(path: Any, roots: tuple[str, ...], base: str | None = None) -
     if not text or "://" in text or text.startswith("git@"):
         return False
     anchor = roots[0] if roots else "/.alk-no-source"
-    candidate = os.path.realpath(
-        posixpath.normpath(posixpath.join(anchor, base or "", text))
-    )
+    candidate = _resolved(posixpath.normpath(posixpath.join(anchor, base or "", text)))
+    if candidate is None:
+        return False
     for top in map(os.path.realpath, roots or (anchor,)):
         if candidate == top or candidate.startswith(top.rstrip("/") + "/"):
             return True
