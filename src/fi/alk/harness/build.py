@@ -337,6 +337,17 @@ def open_stage(
             "key_flows, CSP-safe external styles.css and app.js with zero inline scripts/styles or "
             "empty placeholders), and call save_site before save_world."
         )
+    if contract.environment_needs:
+        from .scenario_tools import _contract_has_cua_surface, _service_tools
+
+        if _contract_has_cua_surface(contract) and not _service_tools(contract):
+            environment_note += (
+                "\n\nThis browser/desktop agent executes its surface tools in-process; its "
+                "browser/desktop actions are NOT recorded in `calls`. Never write sub-goal "
+                "`check(world, calls, ...)` code that reads `calls` — verify simulated-site "
+                "database state via `world.state()` or author `judged` sub-goals (per-scenario "
+                "URL/DOM/DB/file verifiers are attached via `surface_task` in the scenario stage)."
+            )
     server, _world = world_tools(
         contract,
         destination,

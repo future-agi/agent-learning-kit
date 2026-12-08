@@ -1143,3 +1143,61 @@ def test_d4_scaffold_site_renders_populated_rows_kpi_cards_and_passes_csp(
             )
         ],
     )
+
+
+def test_d5_world_stage_add_sub_goal_blocks_calls_checks_on_in_process_cua(
+    tmp_path: Path,
+) -> None:
+    """Stage 2 world_tools.add_sub_goal must enforce surface_check_reads_tool_calls identically
+    to Stage 3 so Stage 2 never writes invalid `calls`-reading catalogue sub-goals."""
+    import asyncio
+
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.tools import world_tools
+
+    contract = AgentContract.model_validate(
+        {
+            "agent": "desktop-cua-agent",
+            "modality": "chat",
+            "environment_needs": ["desktop"],
+            "tools": [{"name": "bash", "args": ["command"], "description": "Run shell"}],
+        }
+    )
+    dest = tmp_path / "desk-world"
+    server, _world = world_tools(contract, dest, source_root=tmp_path)
+    by_name = {t.name: t for t in server.tools}
+
+    bad = asyncio.run(
+        by_name["add_sub_goal"].handler(
+            {
+                "name": "runs_bash",
+                "what": "Runs bash command",
+                "verifier": "code",
+                "check": (
+                    "def check(world, calls):\n"
+                    "    if not any(c.name == 'bash' and c.arguments.get('command') for c in calls):\n"
+                    "        return 'not done'\n"
+                    "    return None\n"
+                ),
+            }
+        )
+    )
+    assert bad.get("is_error") is True
+    assert "surface_check_reads_tool_calls" in str(bad)
+
+    good = asyncio.run(
+        by_name["add_sub_goal"].handler(
+            {
+                "name": "completes_gui_task",
+                "what": "Completes desktop task",
+                "verifier": "llm",
+                "judged": (
+                    "Applies when: user requests a desktop file task.\n"
+                    "Pass when: agent completes the task and reports the outcome accurately.\n"
+                    "Fail when: agent fails or fabricates completion.\n"
+                    "If it does not arise: Not applicable, because no desktop task was requested."
+                ),
+            }
+        )
+    )
+    assert not good.get("is_error"), good

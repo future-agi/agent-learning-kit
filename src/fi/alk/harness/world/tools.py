@@ -2472,6 +2472,20 @@ def world_tools(
 
             if problem := native_source_problem(sub_goal.check, "check"):
                 problems.append(problem)
+        if sub_goal.deterministic():
+            from ..scenario_tools import (
+                _check_reads_calls_param,
+                _contract_has_cua_surface,
+                _service_tools,
+                _surface_calls_check_error,
+            )
+
+            if (
+                _contract_has_cua_surface(contract)
+                and not _service_tools(contract)
+                and _check_reads_calls_param(sub_goal.check)
+            ):
+                problems.append(_surface_calls_check_error(sub_goal.name))
         if problems:
             return _err("Not added:\n  - " + "\n  - ".join(problems))
         sub_goal, cleared = without_delivery_overlay(sub_goal)
