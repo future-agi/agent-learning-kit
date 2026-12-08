@@ -4646,27 +4646,21 @@ def apply_postgres_sqlite_world(
         user=credentials.username,
         password=credentials.password,
         dbname=dbname,
+        autocommit=True,
         options=PINNED_SEARCH_PATH,
     ) as postgres:
-        source = inspect_postgres(postgres, source_digest=canonical_source_digest)
-        source = _compose_seed_source_model(source, file, artifact_root)
+        source = _inspect_and_compose_seed_source_model(
+            postgres,
+            inspect_postgres=inspect_postgres,
+            source_digest=canonical_source_digest,
+            seed_file=file,
+            artifact_root=artifact_root,
+        )
         if artifact_root is not None:
             from .certification import GenericHarnessArtifactStore
 
             artifacts = GenericHarnessArtifactStore(artifact_root)
-        unsupported = tuple(
-            HarnessDiagnostic.create(
-                stage=HarnessStage.VALIDATING_ENVIRONMENT,
-                component=item.component,
-                code="unsupported_source_construct",
-                message=f"unsupported source construct: {item.code}",
-                location=DiagnosticLocation(source_path=item.location)
-                if item.location
-                else None,
-                evidence_refs=("artifact://source-model",),
-            )
-            for item in source.unsupported
-        )
+        unsupported = _unsupported_source_diagnostics(source)
         if unsupported:
             raise GenericWorldSeedError(unsupported)
         try:
@@ -4813,6 +4807,66 @@ def _compose_seed_source_model(source, seed_file: Path, artifact_root: Path | No
     return source
 
 
+def _has_source_model_conflict(error: GenericWorldSeedError) -> bool:
+    return any(item.code == "source_model_conflict" for item in error.diagnostics)
+
+
+def _has_fingerprint_mismatch(error: Exception) -> bool:
+    issues = getattr(error, "issues", ())
+    return any(
+        getattr(issue, "code", None) == "source_model_fingerprint_mismatch"
+        for issue in issues
+    )
+
+
+def _inspect_and_compose_seed_source_model(
+    postgres: Any,
+    *,
+    inspect_postgres: Callable[..., Any],
+    source_digest: str,
+    seed_file: Path,
+    artifact_root: Path | None,
+):
+    """Inspect and compose the live schema, retrying once with legacy schema visibility.
+
+    Environments recorded before ``PINNED_SEARCH_PATH`` stored PostgreSQL defaults,
+    enums, and check constraints without a ``public.`` prefix. Retry once with
+    ``include_schema_in_search_path=True`` when composition hits ``source_model_conflict``,
+    keeping the pinned error when the schema genuinely drifted.
+    """
+    source = inspect_postgres(postgres, source_digest=source_digest)
+    try:
+        return _compose_seed_source_model(source, seed_file, artifact_root)
+    except GenericWorldSeedError as first_error:
+        if not _has_source_model_conflict(first_error):
+            raise
+        try:
+            legacy = inspect_postgres(
+                postgres,
+                source_digest=source_digest,
+                include_schema_in_search_path=True,
+            )
+            return _compose_seed_source_model(legacy, seed_file, artifact_root)
+        except GenericWorldSeedError:
+            raise first_error from None
+
+
+def _unsupported_source_diagnostics(source) -> tuple[HarnessDiagnostic, ...]:
+    return tuple(
+        HarnessDiagnostic.create(
+            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+            component=item.component,
+            code="unsupported_source_construct",
+            message=f"unsupported source construct: {item.code}",
+            location=DiagnosticLocation(source_path=item.location)
+            if item.location
+            else None,
+            evidence_refs=("artifact://source-model",),
+        )
+        for item in source.unsupported
+    )
+
+
 def apply_postgres_world_ir(
     file: Path,
     *,
@@ -4864,36 +4918,33 @@ def apply_postgres_world_ir(
         user=credentials.username,
         password=credentials.password,
         dbname=dbname,
+        autocommit=True,
         options=PINNED_SEARCH_PATH,
     ) as postgres:
-        source = inspect_postgres(postgres, source_digest=canonical_source_digest)
-        source = _compose_seed_source_model(source, file, artifact_root)
-        if artifact_root is not None:
-            artifacts = GenericHarnessArtifactStore(artifact_root)
-        unsupported = tuple(
-            HarnessDiagnostic.create(
-                stage=HarnessStage.VALIDATING_ENVIRONMENT,
-                component=item.component,
-                code="unsupported_source_construct",
-                message=f"unsupported source construct: {item.code}",
-                location=DiagnosticLocation(source_path=item.location)
-                if item.location
-                else None,
-                evidence_refs=("artifact://source-model",),
-            )
-            for item in source.unsupported
+        artifacts = (
+            GenericHarnessArtifactStore(artifact_root)
+            if artifact_root is not None
+            else None
         )
-        if unsupported:
-            raise GenericWorldSeedError(unsupported)
-        try:
-            if artifact_root is not None:
-                artifacts.write_source_model(source)
-                artifacts.write_world_ir(world)
-            compiled = compile_postgres(source, world, reconcile_existing=True)
-        except WorldIRValidationError as error:
-            raise GenericWorldSeedError(diagnose_world_ir_error(error)) from error
-        except PostgresCompileError as error:
-            raise GenericWorldSeedError(
+
+        def _prepare(include_schema_in_search_path: bool):
+            inspected = (
+                inspect_postgres(
+                    postgres,
+                    source_digest=canonical_source_digest,
+                    include_schema_in_search_path=True,
+                )
+                if include_schema_in_search_path
+                else inspect_postgres(postgres, source_digest=canonical_source_digest)
+            )
+            composed = _compose_seed_source_model(inspected, file, artifact_root)
+            unsupported = _unsupported_source_diagnostics(composed)
+            if unsupported:
+                raise GenericWorldSeedError(unsupported)
+            return composed
+
+        def _wrap_compile_error(error: PostgresCompileError) -> GenericWorldSeedError:
+            return GenericWorldSeedError(
                 (
                     HarnessDiagnostic.create(
                         stage=HarnessStage.VALIDATING_ENVIRONMENT,
@@ -4906,7 +4957,70 @@ def apply_postgres_world_ir(
                         ),
                     ),
                 )
-            ) from error
+            )
+
+        def _write_artifacts(candidate) -> None:
+            if artifacts is not None and candidate is not None:
+                artifacts.write_source_model(candidate)
+                artifacts.write_world_ir(world)
+
+        def _retry_legacy(
+            *,
+            on_unresolved: Callable[[], None],
+        ):
+            try:
+                legacy_source = _prepare(True)
+            except GenericWorldSeedError:
+                on_unresolved()
+                raise
+            try:
+                return legacy_source, compile_postgres(
+                    legacy_source, world, reconcile_existing=True
+                )
+            except WorldIRValidationError as legacy_error:
+                if _has_fingerprint_mismatch(legacy_error):
+                    on_unresolved()
+                    raise
+                _write_artifacts(legacy_source)
+                raise GenericWorldSeedError(
+                    diagnose_world_ir_error(legacy_error)
+                ) from legacy_error
+            except PostgresCompileError as legacy_error:
+                _write_artifacts(legacy_source)
+                raise _wrap_compile_error(legacy_error) from legacy_error
+
+        source = None
+        compiled = None
+        try:
+            source = _prepare(False)
+            compiled = compile_postgres(source, world, reconcile_existing=True)
+        except GenericWorldSeedError as first_error:
+            if not _has_source_model_conflict(first_error):
+                raise
+
+            def _raise_first_conflict() -> None:
+                raise first_error from None
+
+            source, compiled = _retry_legacy(on_unresolved=_raise_first_conflict)
+        except WorldIRValidationError as first_error:
+            if _has_fingerprint_mismatch(first_error):
+
+                def _raise_first_validation() -> None:
+                    _write_artifacts(source)
+                    raise GenericWorldSeedError(
+                        diagnose_world_ir_error(first_error)
+                    ) from first_error
+
+                source, compiled = _retry_legacy(on_unresolved=_raise_first_validation)
+            else:
+                _write_artifacts(source)
+                raise GenericWorldSeedError(
+                    diagnose_world_ir_error(first_error)
+                ) from first_error
+        except PostgresCompileError as error:
+            _write_artifacts(source)
+            raise _wrap_compile_error(error) from error
+        _write_artifacts(source)
         try:
             apply_postgres(postgres, compiled)
         except Exception as error:
@@ -4923,10 +5037,7 @@ def apply_postgres_world_ir(
                     ),
                 )
             ) from error
-        if artifact_root is not None:
-            artifacts = GenericHarnessArtifactStore(artifact_root)
-            artifacts.write_source_model(source)
-            artifacts.write_world_ir(world)
+        _write_artifacts(source)
 
 
 class GenericWorldSeedError(ValueError):

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from ..source_model import (
@@ -21,10 +22,11 @@ SELECT cls.relname AS table_name,
        con.conname AS constraint_name,
        pg_catalog.pg_get_constraintdef(con.oid, true) AS expression
   FROM pg_catalog.pg_constraint con
-  JOIN pg_catalog.pg_class cls ON cls.oid = con.conrelid
-  JOIN pg_catalog.pg_namespace namespace ON namespace.oid = cls.relnamespace
- WHERE namespace.nspname = %s
-   AND con.contype = 'c'
+  JOIN pg_catalog.pg_class cls ON cls.oid OPERATOR(pg_catalog.=) con.conrelid
+  JOIN pg_catalog.pg_namespace namespace
+    ON namespace.oid OPERATOR(pg_catalog.=) cls.relnamespace
+ WHERE namespace.nspname OPERATOR(pg_catalog.=) %s::pg_catalog.name
+   AND con.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog."char"
  ORDER BY cls.relname, con.conname
 """
 
@@ -36,21 +38,26 @@ SELECT cls.relname AS table_name,
        NOT attr.attnotnull AS nullable,
        defaults.adbin IS NOT NULL AS has_default,
        pg_catalog.pg_get_expr(defaults.adbin, defaults.adrelid) AS default_expression,
-       attr.attgenerated <> '' AS generated,
-       attr.attidentity <> '' AS identity,
+       attr.attgenerated OPERATOR(pg_catalog.<>) ''::pg_catalog."char" AS generated,
+       attr.attidentity OPERATOR(pg_catalog.<>) ''::pg_catalog."char" AS identity,
        typ.typtype AS type_kind,
        typ.typname AS udt_name,
        element.typname AS element_udt_name
   FROM pg_catalog.pg_attribute attr
-  JOIN pg_catalog.pg_class cls ON cls.oid = attr.attrelid
-  JOIN pg_catalog.pg_namespace namespace ON namespace.oid = cls.relnamespace
-  JOIN pg_catalog.pg_type typ ON typ.oid = attr.atttypid
-  LEFT JOIN pg_catalog.pg_type element ON element.oid = typ.typelem
+  JOIN pg_catalog.pg_class cls ON cls.oid OPERATOR(pg_catalog.=) attr.attrelid
+  JOIN pg_catalog.pg_namespace namespace
+    ON namespace.oid OPERATOR(pg_catalog.=) cls.relnamespace
+  JOIN pg_catalog.pg_type typ ON typ.oid OPERATOR(pg_catalog.=) attr.atttypid
+  LEFT JOIN pg_catalog.pg_type element ON element.oid OPERATOR(pg_catalog.=) typ.typelem
   LEFT JOIN pg_catalog.pg_attrdef defaults
-    ON defaults.adrelid = attr.attrelid AND defaults.adnum = attr.attnum
- WHERE namespace.nspname = %s
-   AND cls.relkind IN ('r', 'p')
-   AND attr.attnum > 0
+    ON defaults.adrelid OPERATOR(pg_catalog.=) attr.attrelid
+   AND defaults.adnum OPERATOR(pg_catalog.=) attr.attnum
+ WHERE namespace.nspname OPERATOR(pg_catalog.=) %s::pg_catalog.name
+   AND (
+         cls.relkind OPERATOR(pg_catalog.=) 'r'::pg_catalog."char"
+      OR cls.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog."char"
+   )
+   AND attr.attnum OPERATOR(pg_catalog.>) 0::pg_catalog.int2
    AND NOT attr.attisdropped
  ORDER BY cls.relname, attr.attnum
 """
@@ -58,9 +65,10 @@ SELECT cls.relname AS table_name,
 _ENUMS_SQL = """
 SELECT typ.typname AS enum_name, enum.enumlabel AS enum_value
   FROM pg_catalog.pg_type typ
-  JOIN pg_catalog.pg_namespace namespace ON namespace.oid = typ.typnamespace
-  JOIN pg_catalog.pg_enum enum ON enum.enumtypid = typ.oid
- WHERE namespace.nspname = %s
+  JOIN pg_catalog.pg_namespace namespace
+    ON namespace.oid OPERATOR(pg_catalog.=) typ.typnamespace
+  JOIN pg_catalog.pg_enum enum ON enum.enumtypid OPERATOR(pg_catalog.=) typ.oid
+ WHERE namespace.nspname OPERATOR(pg_catalog.=) %s::pg_catalog.name
  ORDER BY typ.typname, enum.enumsortorder
 """
 
@@ -74,14 +82,18 @@ SELECT cls.relname AS table_name,
        key.ordinality AS key_position,
        attr.attname AS column_name
   FROM pg_catalog.pg_index index
-  JOIN pg_catalog.pg_class cls ON cls.oid = index.indrelid
-  JOIN pg_catalog.pg_namespace namespace ON namespace.oid = cls.relnamespace
-  JOIN pg_catalog.pg_class index_cls ON index_cls.oid = index.indexrelid
-  LEFT JOIN LATERAL unnest(index.indkey::smallint[]) WITH ORDINALITY AS key(attnum, ordinality)
-    ON key.ordinality <= index.indnkeyatts
+  JOIN pg_catalog.pg_class cls ON cls.oid OPERATOR(pg_catalog.=) index.indrelid
+  JOIN pg_catalog.pg_namespace namespace
+    ON namespace.oid OPERATOR(pg_catalog.=) cls.relnamespace
+  JOIN pg_catalog.pg_class index_cls
+    ON index_cls.oid OPERATOR(pg_catalog.=) index.indexrelid
+  LEFT JOIN LATERAL pg_catalog.unnest(index.indkey::pg_catalog.int2[])
+       WITH ORDINALITY AS key(attnum, ordinality)
+    ON key.ordinality OPERATOR(pg_catalog.<=) index.indnkeyatts::pg_catalog.int8
   LEFT JOIN pg_catalog.pg_attribute attr
-    ON attr.attrelid = cls.oid AND attr.attnum = key.attnum
- WHERE namespace.nspname = %s
+    ON attr.attrelid OPERATOR(pg_catalog.=) cls.oid
+   AND attr.attnum OPERATOR(pg_catalog.=) key.attnum
+ WHERE namespace.nspname OPERATOR(pg_catalog.=) %s::pg_catalog.name
    AND index.indisunique
  ORDER BY cls.relname, index_cls.relname, key.ordinality
 """
@@ -98,17 +110,22 @@ SELECT source.relname AS table_name,
        con.confdeltype AS on_delete_code,
        con.condeferrable AS deferrable
   FROM pg_catalog.pg_constraint con
-  JOIN pg_catalog.pg_class source ON source.oid = con.conrelid
-  JOIN pg_catalog.pg_namespace namespace ON namespace.oid = source.relnamespace
-  JOIN pg_catalog.pg_class target ON target.oid = con.confrelid
-  JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY
-       AS key(source_attnum, target_attnum, ordinality) ON TRUE
+  JOIN pg_catalog.pg_class source ON source.oid OPERATOR(pg_catalog.=) con.conrelid
+  JOIN pg_catalog.pg_namespace namespace
+    ON namespace.oid OPERATOR(pg_catalog.=) source.relnamespace
+  JOIN pg_catalog.pg_class target ON target.oid OPERATOR(pg_catalog.=) con.confrelid
+  JOIN LATERAL ROWS FROM (
+       pg_catalog.unnest(con.conkey),
+       pg_catalog.unnest(con.confkey)
+  ) WITH ORDINALITY AS key(source_attnum, target_attnum, ordinality) ON TRUE
   JOIN pg_catalog.pg_attribute source_attr
-    ON source_attr.attrelid = source.oid AND source_attr.attnum = key.source_attnum
+    ON source_attr.attrelid OPERATOR(pg_catalog.=) source.oid
+   AND source_attr.attnum OPERATOR(pg_catalog.=) key.source_attnum
   JOIN pg_catalog.pg_attribute target_attr
-    ON target_attr.attrelid = target.oid AND target_attr.attnum = key.target_attnum
- WHERE namespace.nspname = %s
-   AND con.contype = 'f'
+    ON target_attr.attrelid OPERATOR(pg_catalog.=) target.oid
+   AND target_attr.attnum OPERATOR(pg_catalog.=) key.target_attnum
+ WHERE namespace.nspname OPERATOR(pg_catalog.=) %s::pg_catalog.name
+   AND con.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog."char"
  ORDER BY source.relname, con.oid, key.ordinality
 """
 
@@ -316,16 +333,35 @@ def _check_constraints(
     }
 
 
-def inspect_postgres(
-    connection: Any,
-    *,
-    source_digest: str,
-    schema: str = "public",
-    configuration_names: tuple[str, ...] = (),
-    engine_version: str | None = None,
-) -> SourceModel:
-    """Inspect live PostgreSQL catalogues with bound schema parameters."""
+def _quote_schema_identifier(schema: str) -> str:
+    if not schema or "\x00" in schema or schema.lower().startswith("pg_"):
+        raise ValueError("postgres_schema_invalid")
+    return '"' + schema.replace('"', '""') + '"'
 
+
+@contextmanager
+def _schema_visible_search_path(connection: Any, schema: str) -> Iterator[None]:
+    """Expose ``schema`` only for catalog deparsing, then roll back ``SET LOCAL``.
+
+    PostgreSQL's ``format_type``, ``pg_get_expr``, and ``pg_get_constraintdef`` omit the
+    ``schema.`` prefix when ``schema`` is on ``search_path``. Every query executed inside
+    this block qualifies its catalog tables, functions, and operators with ``pg_catalog``
+    and casts bound operands so nothing in ``schema`` can shadow a catalog call.
+    """
+    quoted = _quote_schema_identifier(schema)
+    info = getattr(connection, "info", None)
+    was_idle = getattr(info, "transaction_status", None) == 0
+    with connection.transaction(force_rollback=True):
+        if was_idle:
+            connection.execute("SET LOCAL TRANSACTION READ ONLY")
+        connection.execute(f"SET LOCAL search_path = pg_catalog, {quoted}, pg_temp")
+        yield
+
+
+def _inspect_catalogue_tables(
+    connection: Any,
+    schema: str,
+) -> tuple[tuple[SourceTable, ...], tuple[UnsupportedSourceConstruct, ...]]:
     unsupported: list[UnsupportedSourceConstruct] = []
     enums = _enum_values(connection, schema)
     columns = _columns(connection, schema, enums, unsupported)
@@ -343,13 +379,38 @@ def inspect_postgres(
         )
         for table, table_columns in sorted(columns.items())
     )
+    return tables, tuple(unsupported)
+
+
+def inspect_postgres(
+    connection: Any,
+    *,
+    source_digest: str,
+    schema: str = "public",
+    configuration_names: tuple[str, ...] = (),
+    engine_version: str | None = None,
+    include_schema_in_search_path: bool = False,
+) -> SourceModel:
+    """Inspect live PostgreSQL catalogues with bound schema parameters.
+
+    When ``include_schema_in_search_path`` is true, the catalog queries run inside a
+    rolled-back transaction whose ``SET LOCAL search_path`` includes ``schema`` so
+    PostgreSQL deparses schema-local types, sequences, and check constraints without a
+    ``schema.`` prefix (matching models recorded before ``search_path`` pinning).
+    """
+
+    if include_schema_in_search_path:
+        with _schema_visible_search_path(connection, schema):
+            tables, unsupported = _inspect_catalogue_tables(connection, schema)
+    else:
+        tables, unsupported = _inspect_catalogue_tables(connection, schema)
     return SourceModel.create(
         source_digest=source_digest,
         engine="postgres",
         engine_version=engine_version,
         tables=tables,
         configuration_names=configuration_names,
-        unsupported=tuple(unsupported),
+        unsupported=unsupported,
     )
 
 
