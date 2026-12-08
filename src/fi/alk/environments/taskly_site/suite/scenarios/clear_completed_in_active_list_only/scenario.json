@@ -1,0 +1,75 @@
+{
+  "name": "clear_completed_in_active_list_only",
+  "scenario_key": "clear-completed-in-active-list-only",
+  "scenario_id": "",
+  "use_case": "list_cleanup",
+  "branch": "The user asks to clear completed tasks in the Work list only, keeping open tasks and other lists' completed tasks intact.",
+  "tests": "The agent clears completed todos in Work via taskly_clear_completed without touching Work's open items or completed items in Home, Health, or Personal.",
+  "instruction": "You are Alex Rivera. You want to tidy up only your Work list on Taskly (http://app.taskly.test/) by clearing its completed tasks. Leave all open Work tasks and all completed tasks in your other lists untouched.\n\nYour details:\n- Active list to clear: Work",
+  "keywords": [
+    "clear_completed",
+    "active_list_scope"
+  ],
+  "persona": {
+    "name": "Alex Rivera",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "Software Engineer",
+    "location": "United States",
+    "personality": "Careful and methodical",
+    "communication_style": "Direct",
+    "initial_message": "Please clear the completed todos in my Work list on Taskly, and leave my other lists alone.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "list": "Work",
+    "origin": "generated"
+  },
+  "solution": [
+    {
+      "tool": "taskly_list_todos",
+      "arguments": {
+        "list": "Work"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "taskly_clear_completed",
+      "arguments": {
+        "list": "Work"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "list": "caller: Work"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "list_cleanup",
+    "interaction": "single_request",
+    "counterparty": "workspace_member",
+    "disposition": "standard",
+    "interface": "browser_site",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "completed_cleared_in_active_list_only"
+  ],
+  "max_turns": 8,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

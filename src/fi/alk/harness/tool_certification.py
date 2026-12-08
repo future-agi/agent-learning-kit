@@ -9,15 +9,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from enum import Enum
 from pathlib import Path
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contract import AgentContract, runtime_owns_tools
+from .source_tool_evidence import module_defines_top_level_function
 from .world_door import READ_METHODS
+
+if TYPE_CHECKING:
+    from .process_runtime import RuntimeEndpoint
 
 TOOL_CERTIFICATION_SCHEMA_VERSION = "futureagi.tool-certification.v1"
 
@@ -70,6 +75,36 @@ class ToolCertificationReport(BaseModel):
         raw["fingerprint"] = _fingerprint(raw)
         return cls.model_validate(raw)
 
+    @property
+    def external_driver_blockers(self) -> tuple[ToolCertification, ...]:
+        """Tools that stop this bundle serving a driver outside the submitted agent's process.
+
+        An external RL trainer never runs the submitted agent, so a tool is only usable when
+        this layer can execute it: ``CERTIFIED`` with ``DISPOSABLE_WORLD``, meaning a compiled
+        handler exists in the bundle and its effects land in a world we own.
+
+        ``RUNTIME_ONLY`` is the blocker that matters. Those tools are declared but execute
+        inside the agent's own process or service, so a trainer calling one is acknowledged
+        while nothing in the world changes -- see ``ProvisionedWorld.call``, which answers
+        ``ok=True`` with ``execution="submitted_agent_runtime"``. Reward earned that way is
+        measuring a tool that did nothing. ``REJECTED`` blocks for the plainer reason that no
+        seam was found at all.
+        """
+        return tuple(
+            item
+            for item in self.tools
+            if item.availability is not ToolAvailability.CERTIFIED
+            or item.probe_mode is not ToolProbeMode.DISPOSABLE_WORLD
+        )
+
+    @property
+    def serves_external_driver(self) -> bool:
+        """Whether every declared tool can be driven without the submitted agent running.
+
+        A bundle with no tools is not serviceable: there is nothing for a trainer to do.
+        """
+        return bool(self.tools) and not self.external_driver_blockers
+
     @model_validator(mode="after")
     def _canonical(self) -> "ToolCertificationReport":
         if self.schema_version != TOOL_CERTIFICATION_SCHEMA_VERSION:
@@ -100,6 +135,111 @@ def _fingerprint(raw: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
+def framework_coordination(tool: Any, entry: Any, contract: AgentContract, source: Path) -> bool:
+    """Whether a tool is the agent framework's own worker coordination, in a contract with workers, reading and
+    changing no world table: imported from a package the submitted source does not contain, or, recorded as having no
+    importable seam (a framework middleware injects it while the agent runs), defined nowhere in the source."""
+    if not contract.workers or tool.tables_read or tool.tables_changed:
+        return False
+    if entry.mode in {"", "unreachable"}:
+        # Only on positive evidence: a known framework injects this tool, and the source uses that framework.
+        from .framework_servers import framework_injected
+
+        return framework_injected(tool.name, entry.notes, lambda package: _source_imports(source, package)) is not None
+    if entry.mode not in {"import", "construct"}:
+        return False
+    package = entry.module.strip().split(".")[0]
+    if not package:
+        return False
+    found = _source_modules(source, package)
+    # Absent from the source, or shipped there only as the framework's own library that the app depends on (a
+    # framework's monorepo holds both the library and its example apps).
+    return not found or _library_the_app_depends_on(source, package, found)
+
+
+def _watched_in_source(entry: Any, source: Path) -> bool:
+    """Whether an entry with no callable seam still names a module-level function the submitted source defines,
+    so the bundle can watch it while the agent runs: mode ``unreachable`` (or unset), a dotted module that resolves
+    to a file in the source (or its ``src/``), and that file defining the callable at module level."""
+    if entry.mode not in {"", "unreachable"}:
+        return False
+    return module_defines_top_level_function(source, entry.module.strip(), entry.callable.strip())
+
+
+def _source_imports(source: Path, package: str) -> bool:
+    """Whether the submitted source's own Python code imports `package`."""
+    pattern = re.compile(rf"^\s*(?:from\s+{re.escape(package)}(?:\.|\s)|import\s+{re.escape(package)}\b)", re.M)
+    for path in source.rglob("*.py"):
+        if any(
+            part.startswith(".") or part in {"site-packages", "node_modules"}
+            for part in path.relative_to(source).parts
+        ):
+            continue
+        try:
+            if pattern.search(path.read_text(encoding="utf-8", errors="ignore")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _source_modules(source: Path, package: str) -> list[Path]:
+    """Where the submitted source holds the top-level module or package `package`, outside hidden directories."""
+    return [
+        path
+        for path in (*source.rglob(f"{package}.py"), *source.rglob(package))
+        if not any(
+            part.startswith(".") or part in {"site-packages", "node_modules"}
+            for part in path.relative_to(source).parts
+        )
+    ]
+
+
+def _library_the_app_depends_on(source: Path, package: str, found: list[Path]) -> bool:
+    """Whether every place the source holds `package` is a distribution of that name (its nearest pyproject names it)
+    which another project in the source depends on: a library the app installs, not the app's own code."""
+    from packaging.utils import canonicalize_name
+
+    from .generated_runtime import _pyproject_document
+
+    name = canonicalize_name(package)
+    owners: set[Path] = set()
+    for path in found:
+        owner = next(
+            (
+                folder
+                for folder in (path, *path.parents)
+                if folder.is_relative_to(source) and (folder / "pyproject.toml").is_file()
+            ),
+            None,
+        )
+        project = _pyproject_document(owner / "pyproject.toml").get("project", {}) if owner else {}
+        if owner is None or canonicalize_name(str(project.get("name") or "")) != name:
+            return False
+        owners.add(owner)
+    for manifest in source.rglob("pyproject.toml"):
+        if manifest.parent in owners or any(part.startswith(".") for part in manifest.relative_to(source).parts):
+            continue
+        dependencies = _pyproject_document(manifest).get("project", {}).get("dependencies") or []
+        if any(
+            (match := re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", item)) and canonicalize_name(match.group(1)) == name
+            for item in dependencies
+            if isinstance(item, str)
+        ):
+            return True
+    return False
+
+
+def _http_seam(matches: list[Any]) -> bool:
+    """Whether a tool's one entrypoint is an HTTP route of the repository's own backend: the provider calls that route,
+    but the backend serves it, so the provider agent does not own the tool."""
+    return (
+        len(matches) == 1
+        and matches[0].mode == "service"
+        and bool((matches[0].endpoint or matches[0].service) and matches[0].method)
+    )
+
+
 def certify_tool_inventory(
     contract: AgentContract,
     bundle_dir: Path,
@@ -122,7 +262,7 @@ def certify_tool_inventory(
     results: list[ToolCertification] = []
     for tool in contract.tools:
         matches = entries.get(tool.name, [])
-        if external_provider:
+        if external_provider and not _http_seam(matches):
             results.append(
                 ToolCertification(
                     tool=tool.name,
@@ -208,6 +348,21 @@ def certify_tool_inventory(
                     ),
                 )
             )
+        elif source is not None and framework_coordination(tool, entry, contract, source):
+            # The multi-agent framework's own tool (an async sub-agent launch or check): it starts and follows the
+            # workers, so it has no world code to compile and touches no table; its calls are observed in the run.
+            results.append(
+                ToolCertification(
+                    tool=tool.name,
+                    entrypoint_mode=entry.mode,
+                    probe_mode=ToolProbeMode.RUNTIME_ONLY,
+                    availability=ToolAvailability.RUNTIME_ONLY,
+                    schema_validated=True,
+                    implementation_validated=False,
+                    reason=f"provided by the agent framework ({entry.module.split('.')[0] or 'injected as it runs'}) "
+                    "to coordinate its workers; not a world action",
+                )
+            )
         elif entry.mode in {"import", "construct"}:
             handler = bundle_dir / "handlers" / f"{tool.name}.py"
             reachable = handler.is_file() and not handler.is_symlink()
@@ -242,6 +397,21 @@ def certify_tool_inventory(
                     reason="service seam is declared; semantic effects are captured during calls",
                 )
             )
+        elif source is not None and _watched_in_source(entry, source):
+            # A tool the agent runs inside its own process with no seam the harness can call on its own (a function
+            # a framework wraps in its own tool object): the bundle watches the named callable while the agent runs,
+            # so its calls and effects are observed in the run, not probed here.
+            results.append(
+                ToolCertification(
+                    tool=tool.name,
+                    entrypoint_mode=entry.mode or "unreachable",
+                    probe_mode=ToolProbeMode.RUNTIME_ONLY,
+                    availability=ToolAvailability.RUNTIME_ONLY,
+                    schema_validated=True,
+                    implementation_validated=False,
+                    reason=f"runs inside the agent ({entry.module}.{entry.callable}); its calls are watched in the run",
+                )
+            )
         else:
             results.append(
                 ToolCertification(
@@ -271,6 +441,54 @@ def certify_tool_inventory(
         )
     return ToolCertificationReport.create(results)
 
+
+
+# The runtime capability a trainer's door calls for a `service` tool: the agent's own tools service.
+TOOLS_SERVICE = "tools_api"
+# The door (`chat_door`) has no MCP route yet, so a tool only an MCP Toolbox serves cannot be played through it. The one
+# place that rule lives: what a sandbox offers a trainer and what the audit script reports both read it here.
+_TOOLBOX_NOT_CALLED = "an MCP Toolbox serves it, and a trainer's door does not call a toolbox yet"
+
+
+def drivable_tools(
+    contract: AgentContract, certification: ToolCertificationReport, endpoints: Mapping[str, RuntimeEndpoint]
+) -> dict[str, str | None]:
+    """Each contract tool, mapped to None when a driver outside the agent can play it and otherwise to why not.
+
+    Drivable: a tool whose sealed handler runs in a world we own (`serves_external_driver`'s own rule), and a `service`
+    tool with a route of its own, which the door forwards to the runtime's tools service (`tools_api`). Everything else
+    runs inside the agent's own process or the provider's, or is served by an MCP Toolbox the door does not call yet:
+    playing it would be acknowledged with nothing changed in the world."""
+    from .live_proof import outside_the_agent, served_by_toolbox
+
+    rows = {row.tool: row for row in certification.tools}
+    blocked = {row.tool for row in certification.external_driver_blockers}
+    toolbox = served_by_toolbox(endpoints) & outside_the_agent(contract)
+    verdicts: dict[str, str | None] = {}
+    for name in sorted(contract.tool_names()):
+        row = rows.get(name)
+        entry = contract.entry_for(name)
+        route = str(entry.endpoint or "").strip("/") if entry is not None and entry.mode == "service" else ""
+        if row is None:
+            verdicts[name] = "the tool certification has no row for it"
+        elif name not in blocked:
+            verdicts[name] = None
+        elif row.availability is ToolAvailability.REJECTED:
+            verdicts[name] = row.reason
+        elif not route:
+            if name in toolbox:
+                verdicts[name] = _TOOLBOX_NOT_CALLED
+            elif entry is not None and entry.mode == "service":
+                verdicts[name] = f"{row.reason}; its entry names no route, so the door has nothing to call"
+            else:
+                verdicts[name] = f"{row.reason}; the agent's tools service does not serve it"
+        elif TOOLS_SERVICE not in endpoints:
+            verdicts[name] = f"{row.reason}; no tools service in the runtime serves it"
+        elif "{" in route:
+            verdicts[name] = f"its route /{route} takes a path parameter, which only a handler could fill"
+        else:
+            verdicts[name] = None
+    return verdicts
 
 
 def compare_declared_tables(
@@ -320,4 +538,5 @@ __all__ = [
     "ToolProbeMode",
     "certify_tool_inventory",
     "compare_declared_tables",
+    "drivable_tools",
 ]

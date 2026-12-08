@@ -7,8 +7,10 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import signal
 import socket
+import stat
 import struct
 import sys
 import tempfile
@@ -18,6 +20,17 @@ from typing import Any
 
 MAX_RESULT_BYTES = 16 * 1024 * 1024
 GRACEFUL_SHUTDOWN_SECONDS = 90.0
+# The person stopped the run: the worker seals what its call kept and writes its result, unlike SIGTERM.
+STOP_SIGNAL = signal.SIGUSR1
+_STOP_POLL_SECONDS = 0.5
+_stop_requested = False
+
+
+def stop_requested() -> bool:
+    """Inside a worker: whether its parent passed on the person's stop."""
+    return _stop_requested
+
+
 # The worker finds its end of the parent's channel under this name, when the parent serves one.
 CHANNEL_FD_ENV = "ALK_WORKER_CHANNEL_FD"
 # A 1 MiB workspace file, JSON-escaped, stays under it.
@@ -111,8 +124,9 @@ async def _finish(task: asyncio.Task) -> bool:
     return canceled
 
 
-def run_worker(main: Callable[[], Awaitable[None]]) -> None:
-    """Translate termination into one cancellation so async cleanup can finish."""
+def run_worker(main: Callable[[], Awaitable[None]], *, cancel_on_stop: bool = False) -> None:
+    """Translate termination into one cancellation so async cleanup can finish. The stop signal sets
+    `stop_requested()`; with `cancel_on_stop` it also cancels `main` once, so a call seals its partial evidence."""
 
     logging.basicConfig(
         level=logging.WARNING,
@@ -133,11 +147,30 @@ def run_worker(main: Callable[[], Awaitable[None]]) -> None:
             if not getattr(task, "cancelling", lambda: 0)():
                 task.cancel()
 
+        def stop() -> None:
+            global _stop_requested
+            if _stop_requested:
+                return
+            _stop_requested = True
+            logging.getLogger(__name__).info("isolated_worker_stop_received")
+            if cancel_on_stop and not termination_requested and not task.done():
+                task.cancel()
+
         loop.add_signal_handler(signal.SIGTERM, cancel_once)
+        loop.add_signal_handler(STOP_SIGNAL, stop)
+        finished = False
         try:
             await task
+            finished = True
         finally:
             loop.remove_signal_handler(signal.SIGTERM)
+            loop.remove_signal_handler(STOP_SIGNAL)
+            if _stop_requested:
+                # A thread blocked on the agent would hold the loop's shutdown: exit with what was written.
+                logging.shutdown()
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os._exit(0 if finished else 1)
 
     asyncio.run(supervised())
 
@@ -172,6 +205,63 @@ async def _reap(
         await process.wait()
 
 
+async def _communicate(
+    process: asyncio.subprocess.Process, payload: bytes, stop_requested: Callable[[], bool] | None
+) -> None:
+    exchange = asyncio.ensure_future(process.communicate(payload))
+    try:
+        stopped = stop_requested is None
+        while not exchange.done():
+            await asyncio.wait({exchange}, timeout=_STOP_POLL_SECONDS)
+            if not stopped and not exchange.done() and stop_requested():
+                stopped = True
+                logging.getLogger(__name__).info("isolated_worker_stop_sent pid=%s", process.pid)
+                try:
+                    process.send_signal(STOP_SIGNAL)
+                except ProcessLookupError:
+                    pass
+        exchange.result()
+    finally:
+        if not exchange.done():
+            exchange.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await exchange
+
+
+def _held_parents(directory: Path) -> bool:
+    """No other account can rename or replace ``directory``: every directory above it is root's or this account's,
+    and writable by no one else unless sticky (where only an entry's owner may move it)."""
+    for parent in Path(directory.parent, "_").parents:
+        found = os.stat(parent)
+        if found.st_uid not in (0, os.geteuid()):
+            return False
+        if found.st_mode & 0o022 and not found.st_mode & stat.S_ISVTX:
+            return False
+    return True
+
+
+def _private_directory(directory: Path) -> tuple[Path, bool]:
+    """``directory`` made this process's own (0700), or, where it is not (another account owns it or may write in it,
+    it is a link, or a directory above it lets another account move it), a new private one in its place: a worker's result is written inside it, so such a directory
+    could be made to hand back another result."""
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    # Checked and used by its real path: a link above it, in a directory another account may change, can then be
+    # swapped without moving where the worker writes.
+    directory = Path(os.path.realpath(directory.parent), directory.name)
+    with contextlib.suppress(FileExistsError):
+        directory.mkdir(mode=0o700)
+    found = os.lstat(directory)
+    if (
+        stat.S_ISDIR(found.st_mode)
+        and found.st_uid == os.geteuid()
+        and not found.st_mode & 0o022
+        and _held_parents(directory)
+    ):
+        return directory, False
+    logging.getLogger(__name__).warning("worker directory %s is not this account's alone; using a private one instead", directory)
+    return Path(tempfile.mkdtemp(prefix="alk-workers-")), True
+
+
 async def run_json_worker(
     module: str,
     payload: Mapping[str, Any],
@@ -179,18 +269,20 @@ async def run_json_worker(
     environ: Mapping[str, str],
     work_directory: Path,
     suppress_output: bool = False,
+    stop_requested: Callable[[], bool] | None = None,
     pass_fds: tuple[int, ...] = (),
     serve: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run a fresh interpreter; cancellation waits for process-group termination.
 
+    Once `stop_requested()` reads true the worker gets the stop signal once and still returns its result.
     The worker inherits `pass_fds`; the caller keeps its own copies and closes them.
     With ``serve``, the worker also gets a channel to this process (its descriptor is named by
     ``CHANNEL_FD_ENV``), and ``serve`` answers each of its requests while it runs.
     """
     if os.name != "posix":
         raise IsolatedWorkerError("isolated workers require POSIX process groups")
-    work_directory.mkdir(parents=True, exist_ok=True)
+    work_directory, made_here = _private_directory(work_directory)
     parent_end, child_end = socket.socketpair() if serve is not None else (None, None)
     try:
         return await _run_json_worker(
@@ -199,6 +291,7 @@ async def run_json_worker(
             environ,
             work_directory,
             suppress_output,
+            stop_requested,
             pass_fds,
             serve,
             parent_end,
@@ -208,6 +301,9 @@ async def run_json_worker(
         for end in (parent_end, child_end):
             if end is not None:
                 end.close()
+        if made_here:
+            # The private directory made in place of the given one is this call's alone.
+            shutil.rmtree(work_directory, ignore_errors=True)
 
 
 async def _run_json_worker(
@@ -216,6 +312,7 @@ async def _run_json_worker(
     environ,
     work_directory,
     suppress_output,
+    stop_requested,
     pass_fds,
     serve,
     parent_end,
@@ -271,7 +368,7 @@ async def _run_json_worker(
         try:
             if canceled:
                 raise asyncio.CancelledError
-            await process.communicate(json.dumps(payload).encode())
+            await _communicate(process, json.dumps(payload).encode(), stop_requested)
             if process.returncode != 0:
                 logging.getLogger(__name__).error(
                     "isolated_worker_failed module=%s exit_status=%s result_present=%s",

@@ -1,0 +1,658 @@
+"""TH-10041: a batch refused partway must keep its finished results and not be resent.
+
+The backend (future-agi/future-agi#3798) answers a batch that hits a usage limit
+partway with 429 (rate limit) or 402 (usage limit) and a body carrying
+``completed_results`` (items that already ran and may be charged) and
+``failed_index`` (the first item that did not run). These tests drive the real
+``Evaluator.evaluate`` through ``requests`` against a local fake server.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+from requests import Response
+
+from fi.evals.evaluator import EvalResponseHandler, Evaluator
+from fi.utils.errors import EvaluationBatchDenied, InvalidAuthError
+
+EVAL_NAME = "synthetic_eval"
+EVAL_ROUTE = "/sdk/api/v1/new-eval/"
+
+
+def _completed(index: int) -> dict:
+    return {
+        "name": EVAL_NAME,
+        "reason": f"finished item {index}",
+        "runtime": 10 + index,
+        "output": "Passed",
+        "output_type": "Pass/Fail",
+        "eval_id": f"eval-{index}",
+    }
+
+
+def _denial(status: int, completed: int) -> tuple[int, dict]:
+    code = "rate_limited" if status == 429 else "FREE_TIER_LIMIT"
+    message = (
+        "Evaluation rate limit reached."
+        if status == 429
+        else "Free tier limit reached."
+    )
+    message += " Retry only items at or after failed_index."
+    return status, {
+        "status": False,
+        "type": "rate_limit_error" if status == 429 else "billing_error",
+        "code": code,
+        "detail": message,
+        "message": message,
+        "error": message,
+        "result": message,
+        "completed_results": [_completed(i) for i in range(completed)],
+        "failed_index": completed,
+    }
+
+
+class _FakeBackend:
+    """Serves a scripted reply per POST to the eval route; repeats the last one."""
+
+    def __init__(self, replies: list[tuple[int, dict]]) -> None:
+        self.replies = replies
+        self.posts: list[dict] = []
+        backend = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if self.path != EVAL_ROUTE:
+                    self._send(404, {"status": False, "message": "not found"})
+                    return
+                backend.posts.append(body)
+                index = min(len(backend.posts), len(backend.replies)) - 1
+                self._send(*backend.replies[index])
+
+            def _send(self, status: int, payload: dict) -> None:
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):  # keep test output quiet
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _evaluate(backend: _FakeBackend, texts: list[str]):
+    evaluator = Evaluator(
+        fi_api_key="synthetic-api-key",
+        fi_secret_key="synthetic-secret-key",
+        fi_base_url=backend.url,
+        timeout=10,
+    )
+    return evaluator.evaluate(
+        eval_templates=EVAL_NAME,
+        inputs={"text": texts},
+        skip_input_mapping=True,
+    )
+
+
+@pytest.mark.parametrize("status", [429, 402])
+def test_partial_batch_denial_keeps_finished_results_and_is_not_resent(status):
+    # First reply: 2 of 3 items ran. Any resend is refused at item 0 (as in the ticket).
+    replies = [_denial(status, completed=2), _denial(status, completed=0)]
+    with _FakeBackend(replies) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1, "a partially-executed batch must not be resent"
+    assert len(result.eval_results) == 3
+
+    finished = result.eval_results[:2]
+    assert [r.output for r in finished] == ["Passed", "Passed"]
+    assert [r.reason for r in finished] == ["finished item 0", "finished item 1"]
+    assert [r.eval_id for r in finished] == ["eval-0", "eval-1"]
+    assert [r.runtime for r in finished] == [10, 11]
+
+    refused = result.eval_results[2]
+    assert refused.name == EVAL_NAME
+    assert refused.output is None
+    assert "Retry only items at or after failed_index" in refused.reason
+
+
+def test_batch_denied_at_first_item_marks_every_item_refused_without_resending():
+    with _FakeBackend([_denial(429, completed=0)]) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert all(r.output is None for r in result.eval_results)
+    assert all("rate limit" in r.reason for r in result.eval_results)
+
+
+def test_server_error_is_still_retried():
+    # Ordinary failures keep the existing retry behaviour.
+    with _FakeBackend([(500, {"status": False, "message": "boom"})]) as backend:
+        result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 3
+    assert len(result.eval_results) == 1
+    assert result.eval_results[0].output is None
+
+
+def test_rate_limit_without_batch_progress_is_a_refusal_sent_once():
+    # A 429 is the server refusing the request: it is final, so it is sent once and
+    # recorded with its status for callers that block on refusals.
+    reply = (429, {"status": False, "code": "rate_limited", "message": "slow down"})
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 1
+    assert result.eval_results[0].output is None
+    assert result.eval_results[0].status_code == 429
+
+
+@pytest.mark.parametrize("failed_index", [-1_000_000_000, 1_000_000_000])
+def test_an_out_of_range_failed_index_refuses_at_most_the_batch(failed_index):
+    # Aligned to len(completed_results) and capped to the batch, an out-of-range
+    # index can neither allocate extra rows nor drop unrun items.
+    status, body = _denial(429, 0)
+    body["failed_index"] = failed_index
+    with _FakeBackend([(status, body)]) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 2
+    assert all(r.output is None and r.status_code == 429 for r in result.eval_results)
+
+
+def test_a_400_is_sent_once():
+    reply = (400, {"status": False, "message": "bad input"})
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 1
+    assert result.eval_results[0].output is None
+    assert "400 Bad Request" in result.eval_results[0].reason
+
+
+def test_a_400_with_empty_completed_results_is_sent_once():
+    reply = (
+        400,
+        {
+            "status": False,
+            "message": "bad first item",
+            "completed_results": [],
+            "failed_index": 0,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 1
+    assert result.eval_results[0].output is None
+    assert "400 Bad Request" in result.eval_results[0].reason
+
+
+def test_a_400_with_completed_results_keeps_them_and_is_sent_once():
+    reply = (
+        400,
+        {
+            "status": False,
+            "code": "invalid_request",
+            "message": "item 2 failed to grade",
+            "completed_results": [_completed(0), _completed(1)],
+            "failed_index": 2,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert [r.output for r in result.eval_results[:2]] == ["Passed", "Passed"]
+    assert [r.eval_id for r in result.eval_results[:2]] == ["eval-0", "eval-1"]
+    refused = result.eval_results[2]
+    assert refused.name == EVAL_NAME
+    assert refused.output is None
+    assert "item 2 failed to grade" in refused.reason
+
+
+def test_a_500_with_completed_results_keeps_them_and_is_sent_once():
+    reply = (
+        500,
+        {
+            "status": False,
+            "code": "server_error",
+            "message": "Failed to run standalone eval",
+            "completed_results": [_completed(0), _completed(1)],
+            "failed_index": 2,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert [r.output for r in result.eval_results[:2]] == ["Passed", "Passed"]
+    assert [r.eval_id for r in result.eval_results[:2]] == ["eval-0", "eval-1"]
+    refused = result.eval_results[2]
+    assert refused.name == EVAL_NAME
+    assert refused.output is None
+    assert "Failed to run standalone eval" in refused.reason
+
+
+def test_a_500_with_an_empty_list_is_still_retried():
+    reply = (
+        500,
+        {
+            "status": False,
+            "code": "server_error",
+            "message": "Failed to run standalone eval",
+            "completed_results": [],
+            "failed_index": 0,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 3
+    assert len(result.eval_results) == 1
+    assert result.eval_results[0].output is None
+
+
+def test_an_entry_marked_not_stored_shows_its_marker():
+    reply = (
+        200,
+        {
+            "status": True,
+            "result": [
+                {
+                    "evaluations": [
+                        {
+                            "name": EVAL_NAME,
+                            "reason": "graded item 0",
+                            "runtime": 12,
+                            "output": "Passed",
+                            "output_type": "Pass/Fail",
+                            "eval_id": None,
+                            "skipped_step": "not_stored",
+                        }
+                    ]
+                }
+            ],
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 1
+    entry = result.eval_results[0]
+    assert entry.output == "Passed"
+    assert entry.eval_id is None
+    assert entry.skipped_step == "not_stored"
+    assert entry.refusal_code is None
+
+
+def test_a_size_refused_entry_shows_its_code():
+    reply = (
+        200,
+        {
+            "status": True,
+            "result": [
+                {
+                    "evaluations": [
+                        {
+                            "status": "not_graded",
+                            "name": EVAL_NAME,
+                            "reason": "Input exceeds maximum size.",
+                            "runtime": 0,
+                            "output": None,
+                            "output_type": "score",
+                            "eval_id": None,
+                            "error_code": "input_too_large_not_sent",
+                        }
+                    ]
+                }
+            ],
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 1
+    entry = result.eval_results[0]
+    assert entry.output is None
+    assert entry.eval_id is None
+    assert entry.refusal_code == "input_too_large_not_sent"
+    assert entry.skipped_step is None
+
+
+def _json_response(status: int, payload: dict) -> Response:
+    response = Response()
+    response.status_code = status
+    response._content = json.dumps(payload).encode()
+    response.headers["Content-Type"] = "application/json"
+    return response
+
+
+def test_a_403_with_completed_results_keeps_them_and_is_sent_once():
+    reply = (
+        403,
+        {
+            "status": False,
+            "message": "forbidden after item 1",
+            "completed_results": [_completed(0), _completed(1)],
+            "failed_index": 2,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert [r.output for r in result.eval_results[:2]] == ["Passed", "Passed"]
+    assert [r.eval_id for r in result.eval_results[:2]] == ["eval-0", "eval-1"]
+    refused = result.eval_results[2]
+    assert refused.output is None
+    assert "did not run" in refused.reason.lower()
+    assert "index 2" in refused.reason
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"status": False, "message": "forbidden"},
+        {"status": False, "message": "forbidden", "completed_results": []},
+    ],
+)
+def test_a_403_without_completed_results_raises_invalid_auth(payload):
+    with pytest.raises(InvalidAuthError):
+        EvalResponseHandler._handle_error(_json_response(403, payload))
+
+
+def test_mismatched_failed_index_below_completed_count_matches_batch_size():
+    reply = (
+        500,
+        {
+            "status": False,
+            "message": "server fault",
+            "completed_results": [_completed(0), _completed(1)],
+            "failed_index": 0,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert [r.eval_id for r in result.eval_results[:2]] == ["eval-0", "eval-1"]
+    assert result.eval_results[2].output is None
+    assert "index 2" in result.eval_results[2].reason
+
+
+def test_mismatched_failed_index_above_completed_count_matches_batch_size():
+    reply = (
+        500,
+        {
+            "status": False,
+            "message": "server fault",
+            "completed_results": [_completed(0)],
+            "failed_index": 2,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert result.eval_results[0].eval_id == "eval-0"
+    assert all(r.output is None for r in result.eval_results[1:])
+    assert all("index 1" in r.reason for r in result.eval_results[1:])
+
+
+def test_a_500_stop_replaces_try_again_guidance_with_partial_retry_note():
+    reply = (
+        500,
+        {
+            "status": False,
+            "code": "server_error",
+            "message": "Unable to run standalone evaluation. Please try again.",
+            "completed_results": [_completed(0)],
+            "failed_index": 1,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert result.eval_results[0].eval_id == "eval-0"
+    for unrun in result.eval_results[1:]:
+        assert unrun.output is None
+        assert "try again" not in unrun.reason.lower()
+        assert "did not run" in unrun.reason.lower()
+        assert "retry only" in unrun.reason.lower()
+        assert "index 1" in unrun.reason
+
+
+@pytest.mark.parametrize("bad_index", [True, False, -1])
+def test_bool_and_negative_failed_index_are_ignored(bad_index):
+    response = _json_response(
+        500,
+        {
+            "status": False,
+            "message": "server fault",
+            "completed_results": [_completed(0)],
+            "failed_index": bad_index,
+        },
+    )
+    with pytest.raises(EvaluationBatchDenied) as exc_info:
+        EvalResponseHandler._handle_error(response)
+
+    assert exc_info.value.failed_index is None
+
+
+@pytest.mark.parametrize(
+    "status, extra_fields, expected_text",
+    [
+        (500, {"detail": "detail fallback text"}, "detail fallback text"),
+        (500, {"result": "result fallback text"}, "result fallback text"),
+        (500, {}, "Evaluation stopped partway (500)"),
+        (429, {}, "Evaluation refused by a usage limit (429)"),
+    ],
+)
+def test_stopped_batch_message_fallbacks(status, extra_fields, expected_text):
+    payload = {
+        "status": False,
+        "completed_results": [_completed(0)],
+        "failed_index": 1,
+        **extra_fields,
+    }
+    with pytest.raises(EvaluationBatchDenied) as exc_info:
+        EvalResponseHandler._handle_error(_json_response(status, payload))
+
+    assert expected_text in str(exc_info.value)
+
+
+def test_stopped_batch_preserves_skipped_step_and_refusal_code_in_completed_results():
+    reply = (
+        500,
+        {
+            "status": False,
+            "code": "server_error",
+            "message": "Unable to run standalone evaluation. Please try again.",
+            "completed_results": [
+                {
+                    "name": EVAL_NAME,
+                    "reason": "graded item 0",
+                    "runtime": 10,
+                    "output": "Passed",
+                    "output_type": "Pass/Fail",
+                    "eval_id": None,
+                    "skipped_step": "not_stored",
+                },
+                {
+                    "status": "not_graded",
+                    "name": EVAL_NAME,
+                    "reason": "Input exceeds maximum size.",
+                    "runtime": 0,
+                    "output": None,
+                    "output_type": "score",
+                    "eval_id": None,
+                    "error_code": "input_too_large_not_sent",
+                },
+            ],
+            "failed_index": 2,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    first, second, third = result.eval_results
+    assert first.output == "Passed"
+    assert first.eval_id is None
+    assert first.skipped_step == "not_stored"
+    assert first.refusal_code is None
+    assert second.output is None
+    assert second.eval_id is None
+    assert second.refusal_code == "input_too_large_not_sent"
+    assert second.skipped_step is None
+    assert third.output is None
+    assert "try again" not in third.reason.lower()
+    assert "index 2" in third.reason
+
+
+@pytest.mark.parametrize(
+    "server_message",
+    [
+        "Rate limit reached. Please try again in 30 seconds.",
+        "Usage limit reached; try again later; failed_index 1",
+    ],
+)
+def test_mid_string_try_again_message_stays_whole_in_stopped_batch_reason(
+    server_message,
+):
+    reply = (
+        500,
+        {
+            "status": False,
+            "message": server_message,
+            "completed_results": [_completed(0)],
+            "failed_index": 1,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 2
+    assert result.eval_results[0].eval_id == "eval-0"
+    unrun = result.eval_results[1]
+    assert unrun.output is None
+    assert server_message in unrun.reason
+
+
+@pytest.mark.parametrize("status", [402, 429])
+@pytest.mark.parametrize("size", [1, 3])
+def test_refusal_stop_filling_batch_returns_exact_size_and_stopped_status(status, size):
+    texts = [f"item-{i}" for i in range(size)]
+    with _FakeBackend([_denial(status, completed=size)]) as backend:
+        result = _evaluate(backend, texts)
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == size
+    assert [r.eval_id for r in result.eval_results] == [f"eval-{i}" for i in range(size)]
+    assert all(r.output == "Passed" for r in result.eval_results)
+    assert result.stopped_status_code == status
+
+
+@pytest.mark.parametrize("size", [1, 3])
+def test_500_stop_filling_batch_returns_exact_size_and_stopped_status(size):
+    reply = (
+        500,
+        {
+            "status": False,
+            "code": "server_error",
+            "message": "stopped after grading",
+            "completed_results": [_completed(i) for i in range(size)],
+            "failed_index": size,
+        },
+    )
+    texts = [f"item-{i}" for i in range(size)]
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, texts)
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == size
+    assert [r.eval_id for r in result.eval_results] == [f"eval-{i}" for i in range(size)]
+    assert all(r.output == "Passed" for r in result.eval_results)
+    assert result.stopped_status_code == 500
+
+
+@pytest.mark.parametrize("status", [400, 402, 429, 500])
+def test_partial_stop_sets_stopped_status_and_keeps_unrun_row_status(status):
+    reply = (
+        status,
+        {
+            "status": False,
+            "message": f"stopped with {status}",
+            "completed_results": [_completed(0), _completed(1)],
+            "failed_index": 2,
+        },
+    )
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a", "b", "c"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert [r.eval_id for r in result.eval_results[:2]] == ["eval-0", "eval-1"]
+    assert result.eval_results[2].output is None
+    assert result.eval_results[2].status_code == status
+    assert result.stopped_status_code == status
+
+
+def test_200_and_generic_failure_leave_stopped_status_code_none():
+    ok_reply = (
+        200,
+        {"status": True, "result": [{"evaluations": [_completed(0)]}]},
+    )
+    with _FakeBackend([ok_reply]) as backend:
+        ok_result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(ok_result.eval_results) == 1
+    assert ok_result.eval_results[0].output == "Passed"
+    assert ok_result.stopped_status_code is None
+
+    bad_request_reply = (400, {"status": False, "message": "bad input"})
+    with _FakeBackend([bad_request_reply]) as backend:
+        err_result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(err_result.eval_results) == 1
+    assert err_result.eval_results[0].output is None
+    assert err_result.eval_results[0].status_code == 400
+    assert err_result.stopped_status_code is None
+

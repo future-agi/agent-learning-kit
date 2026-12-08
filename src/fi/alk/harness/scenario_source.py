@@ -36,6 +36,7 @@ from .catalogue import CATALOGUE, NO_OVERLAY, SubGoal
 from .contract import AgentContract
 from .framework_detection import FrameworkFolders, detect_framework
 from .job import FailureDomain, SourceKind
+from .scenario import SurfaceTask
 
 if TYPE_CHECKING:
     from .hosted_entrypoint import ScenariosClient
@@ -205,7 +206,7 @@ def _compile_entry(
     right behavior for "no setup/ready code here" -- would silently turn "there is no check" into
     "the check passed": a vacuous deterministic pass, which is exactly what `hosted_scheduler.py`
     forbids one scenario level up ("scenario declared zero sub_goals"). Absence of the file
-    entirely is what means "judged" (see `_load_one`); an existing-but-empty file is malformed.
+    entirely is what means "judged" (see `load_one`); an existing-but-empty file is malformed.
     """
     if not source.strip():
         if allow_empty:
@@ -273,6 +274,12 @@ class _CompiledSubGoal:
     # The actor this sub-goal is about, if any.
     actor: str = ""
     compares: str = ""
+    # Whose result: the task, or `worker:<id>`, whose check is given only that worker's calls.
+    subject: str = "task"
+
+    @property
+    def worker(self) -> str:
+        return self.subject[len("worker:") :] if self.subject.startswith("worker:") else ""
 
 
 @dataclass(frozen=True)
@@ -307,6 +314,8 @@ class _CompiledScenario:
     actors: tuple[str, ...] = ()
     # Those of them that speak on the call: a call none of these reached is inconclusive.
     speaking_actors: tuple[str, ...] = ()
+    # Optional Browser/Desktop CUA surface_task declaration (None on voice/chat scenarios).
+    surface_task: SurfaceTask | None = None
 
 
 def _read_text(path: Path, *, label: str) -> str:
@@ -314,7 +323,7 @@ def _read_text(path: Path, *, label: str) -> str:
     but unreadable (permission denied, a directory instead of a file) or present but not valid
     UTF-8 is a typed `ScenarioDocumentInvalid`, never a raw `OSError`/`UnicodeDecodeError` escaping
     this module (R1-1) -- both are equally "this scenario folder is malformed", the same
-    conclusion `_load_one`'s other reads already reach for a bad `scenario.json`.
+    conclusion `load_one`'s other reads already reach for a bad `scenario.json`.
     """
     if not path.exists():
         return ""
@@ -382,7 +391,7 @@ def _presented(
         return {}
 
 
-def _deterministic_names(bundle_dir: Path) -> set[str]:
+def deterministic_names(bundle_dir: Path) -> set[str]:
     """Sub-goals the catalogue settles in code, so a missing check file is a defect and not a judge.
 
     Absence of `checks/<name>.py` is what marks a sub-goal judged, which is right when the catalogue
@@ -404,7 +413,7 @@ def _deterministic_names(bundle_dir: Path) -> set[str]:
         return set()
 
 
-def _declared_tool_names(bundle_dir: Path) -> set[str]:
+def declared_tool_names(bundle_dir: Path) -> set[str]:
     """Return the target tools declared by the authored contract.
 
     The solution format intentionally permits semantic steps that are not executable tools.  The
@@ -479,6 +488,7 @@ def _load_catalogue_claims(bundle_dir: Path) -> dict[str, dict[str, str]]:
             "contract": goal.contract(),
             "both": "yes" if goal.both else "",
             "actor": goal.actor,
+            "subject": goal.subject,
             "overlay": goal.overlay,
             "conversation_only": "yes" if goal.conversation_only() else "",
         }
@@ -509,7 +519,7 @@ def _needs_a_tool_action(
     return not (claimed or wanted in goal.name.strip().lower())
 
 
-def _load_one(
+def load_one(
     folder: Path,
     *,
     settled_in_code: set[str] | None = None,
@@ -637,6 +647,16 @@ def _load_one(
         # An event-started run that leaves the world untouched is graded as such, never errored for no evidence.
         requires_tool_evidence = False
 
+    raw_surface_task = body.get("surface_task")
+    surface_task: SurfaceTask | None = None
+    if raw_surface_task is not None:
+        try:
+            surface_task = SurfaceTask.model_validate(raw_surface_task)
+        except ValidationError as exc:
+            raise ScenarioDocumentInvalid(
+                f"{folder.name}: invalid surface_task: {exc}"
+            ) from exc
+
     return _CompiledScenario(
         scenario_key=scenario_key,
         scenario_id=scenario_id,
@@ -655,6 +675,7 @@ def _load_one(
             for one in body.get("actors") or []
             if str((one or {}).get("id") or "") in speaking
         ),
+        surface_task=surface_task,
     )
 
 
@@ -663,7 +684,7 @@ def _with_claims(
 ) -> _CompiledScenario:
     """Restore each sub-goal's real claim from the catalogue.
 
-    `_load_one` can only tell that a sub-goal is judged, never what it was meant to decide:
+    `load_one` can only tell that a sub-goal is judged, never what it was meant to decide:
     `folder.py` writes no file for one. Without this the platform judge gets a name and a
     placeholder, which is not something a verdict can be reached from.
 
@@ -690,6 +711,7 @@ def _with_claims(
             both=combined(goal),
             compares=claims[goal.name].get("contract", "") or goal.compares,
             actor=claims[goal.name].get("actor", "") or goal.actor,
+            subject=claims[goal.name].get("subject") or goal.subject,
         )
         if goal.name in claims
         else goal
@@ -719,8 +741,8 @@ def load_scenarios(
         raise ScenarioDocumentInvalid(
             f"{root}: cannot list scenario folders: {exc}"
         ) from exc
-    settled_in_code = _deterministic_names(bundle_dir)
-    declared_tools = _declared_tool_names(bundle_dir)
+    settled_in_code = deterministic_names(bundle_dir)
+    declared_tools = declared_tool_names(bundle_dir)
     claims = _load_catalogue_claims(bundle_dir)
     speaking = _speaking_actor_ids(bundle_dir)
     scenarios: list[_CompiledScenario] = []
@@ -729,7 +751,7 @@ def load_scenarios(
             continue
         scenarios.append(
             _with_claims(
-                _load_one(
+                load_one(
                     folder,
                     settled_in_code=settled_in_code,
                     declared_tools=declared_tools,
@@ -746,22 +768,40 @@ def load_scenarios(
 
 
 def authored_agent_document(
-    contract_text: str, *, subfolder: str | None, framework: Any
+    contract_text: str,
+    *,
+    subfolder: str | None,
+    framework: Any,
+    source: Path | None = None,
 ) -> dict[str, Any]:
     """The agent document stored for a saved contract, ``{"sdk_version", "agent"}``.
 
     Both a build and a reading with no build make it here, so the two can't differ. The caller
-    reads the contract, so what it checked is what is used.
+    reads the contract, so what it checked is what is used. With ``source``, the agent's files
+    the kit's Python can't parse are named in the document (``unparsed_note``), inside its hash.
     """
     contract = AgentContract.model_validate(json.loads(contract_text)).model_dump(mode="json")
     # The echo proves which folder was built, so it comes from the contract.
     built_from = str((contract.get("runtime") or {}).get("source_subfolder") or "")
     if built_from != (subfolder or ""):
         raise AgentBuildError("agent_invalid", "subfolder_mismatch")
+    note: dict[str, Any] = {}
+    if source is not None:
+        from .python_source import unparsed_note
+
+        note = unparsed_note(
+            source,
+            built_from or None,
+            [
+                entry["module"]
+                for entry in contract.get("tool_entrypoints") or []
+                if isinstance(entry, dict) and isinstance(entry.get("module"), str)
+            ],
+        )
     return {
         "sdk_version": _sdk_version,
         "agent": build_authored_agent(
-            contract, subfolder=built_from or None, framework=framework
+            contract, subfolder=built_from or None, framework=framework, source_note=note
         ),
     }
 
@@ -856,10 +896,12 @@ class BundleScenarioSource:
         if source_kind in (SourceKind.GITHUB, SourceKind.ARCHIVE):
             framework = await self._detect_framework()
             try:
+                folders = self._framework_folders
                 authored_agent = authored_agent_document(
                     (bundle_dir / "contract.json").read_text(encoding="utf-8"),
                     subfolder=job.source.subfolder,
                     framework=framework,
+                    source=folders.repo_root if folders is not None else None,
                 )
             except Exception as exc:
                 # A field path can name the customer's own keys, so only the mismatch is named.
