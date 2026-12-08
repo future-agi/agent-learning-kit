@@ -1526,3 +1526,32 @@ def test_unpacked_worlds_are_removed_after_every_run(sealed_retail_single, tmp_p
     else:
         assert gates.main(argv) == 0
     assert list(temp_root.glob("alk-gates-*")) == []
+
+
+@pytest.mark.parametrize("verdict", ["flaky", "check_broken"])
+def test_exemption_for_a_fatal_verdict_on_a_test_task_is_refused(sealed_retail_single, tmp_path, verdict):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    exemption = {BASE_TASK: {"verdict": verdict, "reason": "Known flaky upstream."}}
+    kwargs = {
+        "runs": 1,
+        "customer_factory": _customer_factory,
+        "judge": _pass_judge,
+        "joint_judge": _pass_joint_judge,
+        "exemptions": exemption,
+    }
+    with pytest.raises(gates.GateExemptionError, match="fatal verdict on test tasks"):
+        gates.gate_world(env_root, suite_root, ENV, roster={BASE_TASK: "test"}, **kwargs)
+    # The same entry on a train task is a valid exemption.
+    gates.gate_world(env_root, suite_root, ENV, roster={BASE_TASK: "train"}, **kwargs)
+
+
+def test_exemption_naming_an_unknown_world_exits_2(tmp_path, monkeypatch):
+    exemptions = tmp_path / "exemptions.json"
+    exemptions.write_text(
+        json.dumps({"schema_version": "futureagi.gate-exemptions.v1", "worlds": {"no-such-world": {}}}),
+        encoding="utf-8",
+    )
+    ok_task = gates.TaskGate(
+        task="ok-task", split="train", untouched=0.0, nop=0.0, reference=(True,), judged_on_reference=(0, 0), verdict="ok"
+    )
+    assert _run_main_with_report(tmp_path, monkeypatch, (ok_task,), exemptions_path=exemptions) == 2

@@ -55,6 +55,8 @@ EXEMPTABLE_VERDICTS = frozenset(
 # ``unavailable`` means nothing was measured, so it is never exemptable: an exemption naming it is refused at load
 # rather than accepted and then silently ignored.
 VALID_EXEMPTION_VERDICTS = EXEMPTABLE_VERDICTS
+# Fatal on a ``test`` task when a roster is used, so never exemptable there.
+TEST_FATAL_VERDICTS = frozenset({"flaky", "check_broken"})
 
 
 class GateInputError(ValueError):
@@ -153,7 +155,7 @@ class GateReport:
             if (
                 self.roster_used
                 and task.split == "test"
-                and task.verdict in {"flaky", "check_broken"}
+                and task.verdict in TEST_FATAL_VERDICTS
             ):
                 return True
         return False
@@ -533,6 +535,18 @@ def gate_world(
             raise GateExemptionError(
                 f"exemptions reference unknown tasks in {world!r}: {', '.join(unknown_tasks)}"
             )
+        if roster is not None:
+            # On a rostered test task these verdicts are fatal whatever the exemption says, so refuse the entry
+            # rather than accept it and ignore it.
+            never_applied = sorted(
+                task
+                for task, entry in exemptions.items()
+                if roster.get(task) == "test" and entry["verdict"] in TEST_FATAL_VERDICTS
+            )
+            if never_applied:
+                raise GateExemptionError(
+                    f"exemptions in {world!r} cannot cover a fatal verdict on test tasks: {', '.join(never_applied)}"
+                )
     catalogue = loaded.catalogue
     tasks_out: list[TaskGate] = []
     kinds: dict[str, dict[str, int]] = {}
@@ -710,6 +724,11 @@ def main(argv: list[str] | None = None) -> int:
         all_worlds = [str(e["name"]) for e in manifest.get("environments") or []]
     except (OSError, json.JSONDecodeError, AttributeError, KeyError, TypeError) as exc:
         print(f"Could not read pinned file {args.pinned}: {exc}", file=sys.stderr)
+        return 2
+
+    unknown_worlds = sorted(set(exemptions_by_world) - set(all_worlds))
+    if unknown_worlds:
+        print(f"exemptions reference worlds not in {args.pinned}: {', '.join(unknown_worlds)}", file=sys.stderr)
         return 2
 
     worlds = args.world or all_worlds
