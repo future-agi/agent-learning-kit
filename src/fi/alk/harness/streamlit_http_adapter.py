@@ -674,8 +674,19 @@ class CDPStreamlitDriver:
             if cdp.evaluate(_CHAT_INPUT_READY_JS):
                 break
             if time.monotonic() >= input_deadline:
+                try:
+                    page_snippet = str(
+                        cdp.evaluate(
+                            "((document.body && document.body.innerText) || '').trim().slice(0, 400)"
+                        )
+                        or ""
+                    ).strip()
+                except Exception:  # noqa: BLE001
+                    page_snippet = ""
+                detail = f" (page text: {page_snippet!r})" if page_snippet else ""
                 raise TimeoutError(
                     "streamlit chat input ([data-testid='stChatInputTextArea']) did not appear"
+                    + detail
                 )
             time.sleep(0.25)
 

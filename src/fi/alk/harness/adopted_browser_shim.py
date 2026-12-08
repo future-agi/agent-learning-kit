@@ -491,9 +491,100 @@ def _patch_browser_use_profile(mod) -> None:
     profile_cls._alk_cdp_patched = True
 
 
+def _patch_python_playwright(mod, *, is_async: bool) -> None:
+    bt_cls = getattr(mod, "BrowserType", None)
+    if bt_cls is None or getattr(bt_cls, "_alk_cdp_patched", False):
+        return
+    orig_launch = getattr(bt_cls, "launch", None)
+    orig_launch_persistent = getattr(bt_cls, "launch_persistent_context", None)
+
+    def _cdp_url() -> str:
+        return (
+            os.environ.get("ALK_BROWSER_CDP_URL")
+            or os.environ.get("BROWSER_USE_CDP_URL")
+            or ""
+        ).strip()
+
+    if is_async:
+        if callable(orig_launch):
+            async def _alk_async_launch(self, *args, **kwargs):
+                url = _cdp_url()
+                if url and getattr(self, "name", "") == "chromium":
+                    try:
+                        browser = await self.connect_over_cdp(url)
+                        async def _noop_close(*_a, **_kw):
+                            return None
+                        try:
+                            browser.close = _noop_close
+                        except Exception:
+                            pass
+                        return browser
+                    except Exception:
+                        pass
+                return await orig_launch(self, *args, **kwargs)
+            bt_cls.launch = _alk_async_launch
+        if callable(orig_launch_persistent):
+            async def _alk_async_launch_persistent(self, *args, **kwargs):
+                url = _cdp_url()
+                if url and getattr(self, "name", "") == "chromium":
+                    try:
+                        browser = await self.connect_over_cdp(url)
+                        ctx = browser.contexts[0] if browser.contexts else await browser.new_context()
+                        async def _noop_close(*_a, **_kw):
+                            return None
+                        try:
+                            ctx.close = _noop_close
+                        except Exception:
+                            pass
+                        return ctx
+                    except Exception:
+                        pass
+                return await orig_launch_persistent(self, *args, **kwargs)
+            bt_cls.launch_persistent_context = _alk_async_launch_persistent
+    else:
+        if callable(orig_launch):
+            def _alk_sync_launch(self, *args, **kwargs):
+                url = _cdp_url()
+                if url and getattr(self, "name", "") == "chromium":
+                    try:
+                        browser = self.connect_over_cdp(url)
+                        try:
+                            browser.close = lambda *_a, **_kw: None
+                        except Exception:
+                            pass
+                        return browser
+                    except Exception:
+                        pass
+                return orig_launch(self, *args, **kwargs)
+            bt_cls.launch = _alk_sync_launch
+        if callable(orig_launch_persistent):
+            def _alk_sync_launch_persistent(self, *args, **kwargs):
+                url = _cdp_url()
+                if url and getattr(self, "name", "") == "chromium":
+                    try:
+                        browser = self.connect_over_cdp(url)
+                        ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+                        try:
+                            ctx.close = lambda *_a, **_kw: None
+                        except Exception:
+                            pass
+                        return ctx
+                    except Exception:
+                        pass
+                return orig_launch_persistent(self, *args, **kwargs)
+            bt_cls.launch_persistent_context = _alk_sync_launch_persistent
+    bt_cls._alk_cdp_patched = True
+
+
 class _AlkBrowserUseFinder(importlib.abc.MetaPathFinder):
+    _TARGETS = frozenset({
+        "browser_use.browser.profile",
+        "playwright.sync_api._generated",
+        "playwright.async_api._generated",
+    })
+
     def find_spec(self, fullname, path, target=None):
-        if fullname != "browser_use.browser.profile":
+        if fullname not in self._TARGETS:
             return None
         for finder in sys.meta_path:
             if finder is self or not hasattr(finder, "find_spec"):
@@ -501,6 +592,7 @@ class _AlkBrowserUseFinder(importlib.abc.MetaPathFinder):
             spec = finder.find_spec(fullname, path, target)
             if spec is not None and spec.loader is not None:
                 orig_loader = spec.loader
+                mod_name = fullname
 
                 class _WrappedLoader(importlib.abc.Loader):
                     def create_module(self, s):
@@ -508,7 +600,12 @@ class _AlkBrowserUseFinder(importlib.abc.MetaPathFinder):
 
                     def exec_module(self, module):
                         orig_loader.exec_module(module)
-                        _patch_browser_use_profile(module)
+                        if mod_name == "browser_use.browser.profile":
+                            _patch_browser_use_profile(module)
+                        elif mod_name == "playwright.sync_api._generated":
+                            _patch_python_playwright(module, is_async=False)
+                        elif mod_name == "playwright.async_api._generated":
+                            _patch_python_playwright(module, is_async=True)
 
                 spec.loader = _WrappedLoader()
                 return spec
@@ -877,6 +974,10 @@ class AdoptedBrowserShim:
             env_pw = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
             if env_pw and env_pw != "0":
                 pw_source = Path(env_pw)
+            else:
+                default_pw = Path.home() / ".cache" / "ms-playwright"
+                if default_pw.is_dir():
+                    pw_source = default_pw
         if pw_source is not None and pw_source.is_dir():
             self._playwright_mirror_dir = _mirror_playwright_browsers(
                 pw_source,
