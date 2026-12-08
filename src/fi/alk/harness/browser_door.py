@@ -276,8 +276,9 @@ _DOM_WRITE_CDP_METHODS = frozenset(
 
 _DOM_MUTATION_RE = re.compile(
     r"(?:"
-    r"\.\s*(?:innerText|innerHTML|outerHTML|textContent)\s*="
-    r"|\.\s*(?:setAttribute|insertAdjacentHTML|insertAdjacentText|replaceChildren|appendChild|replaceWith)\s*\("
+    r"\.\s*(?:innerText|innerHTML|outerHTML|textContent)\s*\+?="
+    r"|\[\s*['\"](?:innerText|innerHTML|outerHTML|textContent)['\"]\s*\]\s*\+?="
+    r"|\.\s*(?:setAttribute|insertAdjacentHTML|insertAdjacentText|replaceChildren|appendChild|append|replaceWith)\s*\("
     r"|document\.\s*write(?:ln)?\s*\("
     r"|(?:localStorage|sessionStorage)\.\s*setItem\s*\("
     r"|history\.\s*(?:pushState|replaceState)\s*\("
@@ -350,17 +351,23 @@ _HIGHLIGHT_OVERLAY_FORBIDDEN_RE = re.compile(
 
 _BENIGN_PLAYWRIGHT_INJECTED_SCRIPT_SHA256: frozenset[str] = frozenset(
     {
-        # playwright-core@1.51.0 lib/generated/injectedScriptSource.js (stripped source)
+        # playwright-core@1.51.0 / 1.51.1 lib/generated/injectedScriptSource.js (stripped)
         "e9cf5e0d9ba7463aff72b1b823def317dc16ec5036513a6b5bb979197516d869",
-        # playwright-core@1.59.x (@playwright/mcp) coreBundle.js injectedScriptSource (stripped source)
+        # playwright-core@1.59.0 / 1.59.1 lib/generated/injectedScriptSource.js (stripped)
+        "70cd3d45d77cc6dc79215e26e1d7f0a5599134c1d9d82701840093f44f28aebe",
+        # playwright-core@1.59 alphas pinned by @playwright/mcp 0.0.60-0.0.69 (stripped)
+        "be6d047ece2b4a6947bea20dd647c6c6e80326a4b4ab31a1952acc6ba89b079b",
+        "d72e2e996b7c274b1b735d5ce95a460dd93775fb470a08ba266ba794ec7b9d90",
+        "dfcf3f755c2a21d05a7991bd6320ee4094af8261ff9b6c25bf5c807a7c54fa56",
+        # playwright-core@1.59+ (@playwright/mcp bundled coreBundle.js, stripped)
         "2b64473977ed12c4ff7258cdc4b1634e35bc60588e8e05c9c7bf8f2d14536e25",
     }
 )
 
 _BENIGN_ABOUTBLANK_SPLASH_SHA256: frozenset[str] = frozenset(
     {
-        # browser-use@0.13.x browser/watchdogs/aboutblank_watchdog.py DVD splash (label normalized)
-        "29e31ae5b88f2c7abf6328f5d3bcc85fbce63281b75885e2f4676e7cc39a0b88",
+        # browser-use@0.11.0-0.13.14 browser/watchdogs/aboutblank_watchdog.py DVD splash (evaluated, label normalized)
+        "15453f9ca46b7e49b58673d33d9149ad04a32341eb90fa4c7e1fc23eb4ad4e55",
     }
 )
 
@@ -396,16 +403,6 @@ _JS_COMMENT_RE = re.compile(
     r"""(?P<str>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*.*?\*/""",
     re.DOTALL,
 )
-_HIGHLIGHT_TEXT_WORD_ASSIGN_RE = re.compile(
-    r"\.\s*(?:textContent|innerText)\s*=\s*[^;\n}]*(?:"
-    r"['\"`][^'\"`]*[A-Za-z]{2,}[^'\"`]*['\"`]"
-    r"|\batob\s*\("
-    r"|\bfromCharCode\s*\("
-    r")",
-    re.IGNORECASE,
-)
-
-
 def _strip_js_comments(expression: str) -> str:
     """Remove ``//`` and ``/*...*/`` comments while preserving quoted string literals."""
     return _JS_COMMENT_RE.sub(lambda m: m.group("str") or " ", expression)
@@ -447,10 +444,42 @@ def _is_benign_framework_bootstrap_js(expression: str) -> bool:
     return False
 
 
+_HIGHLIGHT_TEXT_ASSIGN_RE = re.compile(
+    r"(?:\.\s*(?:textContent|innerText)\s*\+?=|\[\s*['\"](?:textContent|innerText|innerHTML|outerHTML)['\"]\s*\]\s*\+?=)\s*([^;\n}]+)",
+    re.IGNORECASE,
+)
+_SAFE_OVERLAY_BADGE_RHS_RE = re.compile(
+    r"^(?:"
+    r"['\"]\s*\d{0,6}\s*['\"]"
+    r"|\d{1,6}"
+    r"|String\s*\(\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?\s*\)"
+    r"|(?:index|idx|i|num|badge|count|highlightIndex|labelIndex)(?:\s*\+\s*1)?"
+    r"|[A-Za-z_]\w*\.(?:index|idx|highlightIndex|labelIndex)(?:\s*\+\s*1)?"
+    r")$",
+)
+_HIGHLIGHT_DISALLOWED_METHOD_RE = re.compile(
+    r"(?:\.\s*innerText\s*\+?=|\.\s*textContent\s*\+=|\.\s*append\s*\(|\[\s*['\"](?:textContent|innerText|innerHTML|outerHTML)['\"]\s*\]\s*\+?=)",
+    re.IGNORECASE,
+)
+
+
+def _has_unsafe_overlay_text_write(code: str) -> bool:
+    """Return True if ``code`` performs any text write other than setting a numeric/index badge
+    or empty string via ``.textContent =``."""
+    if _HIGHLIGHT_DISALLOWED_METHOD_RE.search(code):
+        return True
+    for match in _HIGHLIGHT_TEXT_ASSIGN_RE.finditer(code):
+        rhs = match.group(1).strip()
+        if not _SAFE_OVERLAY_BADGE_RHS_RE.fullmatch(rhs):
+            return True
+    return False
+
+
 def _is_benign_highlight_overlay_js(expression: str) -> bool:
-    """Return True ONLY when ``expression`` (with JS comments stripped) is a read-only
-    VLM bounding-box highlight overlay and contains zero storage/history/network/cookie/
-    page-DOM spoofing, arbitrary text-literal assignments, or success-claim patterns."""
+    """Return True ONLY when ``expression`` (with JS comments stripped) has the read-only
+    VLM bounding-box overlay shape (``pointer-events: none`` + ``z-index`` + bbox positioning)
+    and contains zero storage/history/network/cookie/page-DOM spoofing, non-badge text writes,
+    or success-claim patterns."""
     if not expression or not isinstance(expression, str):
         return False
     code = _strip_js_comments(expression)
@@ -458,10 +487,8 @@ def _is_benign_highlight_overlay_js(expression: str) -> bool:
         return False
     if _DOM_SUCCESS_CLAIM_RE.search(code) or _DOM_SUCCESS_CLAIM_RE.search(expression):
         return False
-    if _HIGHLIGHT_TEXT_WORD_ASSIGN_RE.search(code):
+    if _has_unsafe_overlay_text_write(code):
         return False
-    if _HIGHLIGHT_OVERLAY_KNOWN_MARKER_RE.search(code):
-        return True
     return bool(
         _HIGHLIGHT_POINTER_EVENTS_NONE_RE.search(code)
         and _HIGHLIGHT_ZINDEX_RE.search(code)
