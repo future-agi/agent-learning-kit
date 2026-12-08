@@ -87,6 +87,19 @@ def test_amended_rules_extracts_edited_and_added_rules_generically():
     assert resolve_contract_rule(contract, "nonexistent") is None
 
 
+def test_amended_rules_overlapping_text_picks_only_longest_matching_rule():
+    short_rule = "Always verify caller identity"
+    long_rule = "Always verify caller identity before issuing a refund"
+    contract = AgentContract(
+        agent="support",
+        hard_constraints=[short_rule, long_rule],
+        amendments=[
+            f"rule edited — {long_rule}: clarified refund verification",
+        ],
+    )
+    assert amended_rules(contract) == [long_rule]
+
+
 def test_authored_sub_goal_preserves_and_normalizes_covers_rules():
     sg, problems = authored_sub_goal(
         {

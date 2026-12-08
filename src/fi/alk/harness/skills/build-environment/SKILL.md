@@ -803,7 +803,7 @@ Never work around a contract you believe is wrong. Everything after you inherits
    tool, a deadline), which holds for every agent.
    - **Edited or added contract rules (`amendments` / `hard_constraints`)**: every edited or added
      rule MUST be covered by at least one sub-goal via `add_sub_goal(..., covers_rules=["rule-..."])`
-     (passing its `rule_id` or exact text). If a rule genuinely cannot be tested on this agent's
+     (passing its rule id (`rule-...`) or exact text). If a rule genuinely cannot be tested on this agent's
      channel or tools, record why with `mark_rule_untestable(rule="rule-...", reason="...")`.
 9. `write_env_file` and `run_env_command`, where this agent's code needs a store or a service
    stood up. Nothing to do when it keeps its state in its own process.
