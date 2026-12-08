@@ -1821,7 +1821,7 @@ async def validate_once(
                     )
                 world = await factory.create(against, rng=random.Random(job.seed or 0))
                 if generic and not external_provider:
-                    current_digest = world_state_digest(world)
+                    current_digest = _baseline_world_digest(world)
                     if baseline_state_digest is None:
                         baseline_state_digest = current_digest
                     elif current_digest != baseline_state_digest:
