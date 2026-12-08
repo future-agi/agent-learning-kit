@@ -3605,3 +3605,14 @@ def test_a_reset_in_the_submitted_files_is_not_the_harness_override(
     )
     with pytest.raises(ProvisionError, match="agent: env_file could not be checked"):
         _validate_compose_security(config, source=tmp_path)
+
+
+def test_a_path_that_climbs_out_once_its_dots_are_folded_is_refused(tmp_path):
+    source = tmp_path / "job"
+    (source / "a" / "b" / "c").mkdir(parents=True)
+    (source / "link").symlink_to(source / "a" / "b" / "c")
+    # Followed, this is a/taken inside the source; folded first, it is beside the source.
+    with pytest.raises(ProvisionError, match="agent: build.dockerfile"):
+        _validate_compose_security(
+            _svc(build={"context": ".", "dockerfile": "link/../../taken"}), str(source)
+        )
