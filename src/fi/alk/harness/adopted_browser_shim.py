@@ -739,7 +739,9 @@ def _render_node_playwright_hook() -> str:
           try {
             const browser = await origConnectOverCDP.call(this, cdpUrl);
             if (browser) {
-              wrapCloseNoop(browser);
+              // connectOverCDP browser.close() disconnects the Playwright client & shuts down
+              // the local driver process without closing ALK's managed Chromium (CdpProxy also
+              // blocks Browser.close). Keeping close intact prevents CLI agents from hanging on exit.
               return browser;
             }
           } catch (_) {
@@ -761,7 +763,8 @@ def _render_node_playwright_hook() -> str:
             try {
               const browser = await origConnectOverCDP.call(this, cdpUrl);
               if (browser) {
-                wrapCloseNoop(browser);
+                const origBrowserClose =
+                  typeof browser.close === 'function' ? browser.close.bind(browser) : null;
                 const contexts =
                   typeof browser.contexts === 'function' ? browser.contexts() : [];
                 let context =
@@ -770,7 +773,17 @@ def _render_node_playwright_hook() -> str:
                   context = await browser.newContext();
                 }
                 if (context) {
-                  wrapCloseNoop(context);
+                  // Persistent-context callers (e.g. Stagehand) only call context.close(), never
+                  // browser.close(). Disconnect the Playwright CDP client here so Node can exit cleanly
+                  // without killing ALK's remote Chromium (CdpProxy blocks Browser.close).
+                  const disconnectClose = async function alkManagedDisconnectClose() {
+                    if (origBrowserClose) {
+                      try {
+                        await origBrowserClose();
+                      } catch (_) {}
+                    }
+                  };
+                  defineMethod(context, 'close', disconnectClose);
                   return context;
                 }
               }

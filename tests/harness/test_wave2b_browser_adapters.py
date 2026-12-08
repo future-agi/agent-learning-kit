@@ -384,12 +384,14 @@ module.exports = { chromium, __state: state };
     assert out["ctxFallbackKind"] == "local-persistent"
     assert out["bNoEnvKind"] == "local-launch"
 
-    # Managed browser & context closes must have been safe no-ops
-    assert out["pwState"]["origBrowserCloses"] == 0
-    assert out["pwCoreState"]["origBrowserCloses"] == 0
+    # Persistent-context close must disconnect the Playwright CDP client (via browser.close())
+    # rather than closing the remote shared BrowserContext (origContextCloses == 0), so Node CLI
+    # agents exit cleanly instead of hanging on open Playwright driver sockets.
+    assert out["pwState"]["origBrowserCloses"] == 2
+    assert out["pwCoreState"]["origBrowserCloses"] == 2
     assert out["pwCoreState"]["origContextCloses"] == 0
     assert out["pwCoreState"]["newContextCalls"] == 1
-    assert out["pwTestState"]["origBrowserCloses"] == 0
+    assert out["pwTestState"]["origBrowserCloses"] == 1
 
 
 # ---------------------------------------------------------------------------
