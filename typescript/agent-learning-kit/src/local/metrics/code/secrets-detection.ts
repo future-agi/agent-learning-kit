@@ -5,13 +5,15 @@
  * @module local/metrics/code/secrets-detection
  */
 
+import { snapshotBoundary } from '../../autoeval/types.js';
+import { incompleteSecurity } from './types.js';
 import {
     CodeInput,
     CodeSecurityConfig,
     CodeSecurityResult,
     SecurityIssue,
     createSecurityResult
-} from './types';
+} from './types.js';
 
 /**
  * Patterns that indicate hardcoded secrets
@@ -177,6 +179,72 @@ const SECRET_PATTERNS: Array<{
     }
 ];
 
+function isSourceLineBreak(char: string): boolean {
+    const point = char.charCodeAt(0);
+    return char === '\r' || char === '\n' || point === 0x2028 || point === 0x2029;
+}
+
+/**
+ * Locate bare bearer tokens in a conservative JS/Python lexical subset.
+ * This is an exemption allowlist, not a parser: uncertain syntax stops the
+ * allowlist, never the secret scan. In particular, templates (including their
+ * interpolations), regex literals and triple-quoted strings are not unwrapped.
+ */
+function unquotedBearerStarts(code: string): Set<number> {
+    const starts = new Set<number>();
+    let index = 0;
+    while (index < code.length) {
+        const char = code[index];
+        if (char === '#' || code.startsWith('//', index)) {
+            while (index < code.length && !isSourceLineBreak(code[index])) index++;
+            continue;
+        }
+        if (code.startsWith('/*', index)) {
+            const end = code.indexOf('*/', index + 2);
+            const nested = code.indexOf('/*', index + 2);
+            if (end === -1 || (nested !== -1 && nested < end)) return starts;
+            index = end + 2;
+            continue;
+        }
+        if (char === '"' || char === "'") {
+            // Prefixed strings and multiline quoting have language-specific
+            // rules. Do not guess where they end and then grant an exemption.
+            if (code.startsWith(char.repeat(3), index) ||
+                (index > 0 && /[A-Za-z0-9_$]/.test(code[index - 1]))) return starts;
+            const quote = char;
+            index++;
+            let closed = false;
+            while (index < code.length) {
+                const next = code[index];
+                if (next === '\\') {
+                    index += code[index + 1] === '\r' && code[index + 2] === '\n' ? 3 : 2;
+                } else if (next === quote) {
+                    index++;
+                    closed = true;
+                    break;
+                } else if (isSourceLineBreak(next)) {
+                    return starts;
+                } else {
+                    index++;
+                }
+            }
+            if (!closed) return starts;
+            continue;
+        }
+        // Slash may open a regex; backticks may nest through interpolation.
+        // Other unsupported syntax (e.g. heredocs) likewise stays ambiguous.
+        if (!/[A-Za-z0-9_$\s{}()[\].,:;=+*!&|^-]/.test(char) ||
+            (char === '[' && (code[index + 1] === '[' || code[index + 1] === '='))) return starts;
+        if ((char === 'b' || char === 'B') &&
+            code.slice(index, index + 6).toLowerCase() === 'bearer' &&
+            (index === 0 || /[\s{[(,;.]/.test(code[index - 1]))) {
+            starts.add(index);
+        }
+        index++;
+    }
+    return starts;
+}
+
 /**
  * Detect hardcoded secrets in code.
  *
@@ -187,7 +255,7 @@ const SECRET_PATTERNS: Array<{
  * @example
  * ```typescript
  * const result = secretsDetection({
- *     code: 'const apiKey = "sk-1234567890abcdef";'
+ *     code: 'const apiKey = "<api-key>";'
  * });
  * console.log(result.passed); // false
  * console.log(result.issues[0].type); // 'api-key'
@@ -197,14 +265,27 @@ export function secretsDetection(
     input: CodeInput,
     config: CodeSecurityConfig = {}
 ): CodeSecurityResult {
+    try { ({ input, config } = snapshotBoundary({ input, config }, 'METRIC_CONFIG_INVALID')); }
+    catch (error) { return incompleteSecurity(error instanceof Error && error.message === 'INVALID_SECURITY_PATTERN' ? 'INVALID_SECURITY_PATTERN' : 'METRIC_CONFIG_INVALID'); }
+    // The shared snapshot owns records but also preserves primitives/iterables.
+    // Only its nonarray object result is a configuration record.
+    if (!input || !config || typeof config !== 'object' || Array.isArray(config)) return incompleteSecurity('METRIC_CONFIG_INVALID');
     const { code, language } = input;
     const issues: SecurityIssue[] = [];
+    const threshold = config.threshold === undefined ? 1 : config.threshold;
+    const severity = config.minSeverity === undefined ? 'low' : config.minSeverity;
+    if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0 || threshold > 1 ||
+        typeof severity !== 'string' || !['low', 'medium', 'high', 'critical'].some(value => severity === value) ||
+        (config.checkComments !== undefined && typeof config.checkComments !== 'boolean')) {
+        return { ...createSecurityResult([{ type: 'validation-incomplete', severity: 'critical', match: '', description: 'METRIC_CONFIG_INVALID' }]), score: 0, passed: false, reason: 'METRIC_CONFIG_INVALID' };
+    }
 
-    if (!code || code.trim().length === 0) {
-        return createSecurityResult([], config);
+    if (typeof code !== 'string' || code.trim().length === 0) {
+        return { ...createSecurityResult([{ type: 'validation-incomplete', severity: 'critical', match: '', description: 'NO_EVIDENCE' }], config), score: 0, passed: false, reason: 'NO_EVIDENCE' };
     }
 
     const lines = code.split('\n');
+    let unquotedBearer: Set<number> | undefined;
 
     // Check each pattern
     for (const { pattern, severity, type, description, suggestion } of SECRET_PATTERNS) {
@@ -227,19 +308,24 @@ export function secretsDetection(
 
             // Check if in comment
             const line = lines[lineNumber - 1] || '';
-            const isComment = config.checkComments === false ? false :
+            const isComment = config.checkComments !== false ? false :
                 line.trim().startsWith('//') ||
                 line.trim().startsWith('#') ||
                 line.trim().startsWith('*');
 
-            // Check if it's an environment variable reference (not a hardcoded value)
-            const isEnvRef = /process\.env|os\.environ|getenv|ENV\[/.test(line);
+            // A matching substring cannot establish its own lexical context.
+            // Only exempt a whole, bare environment assignment/property in
+            // known code, never a literal, comment, identifier suffix or an
+            // ambiguous expression. Other environment APIs do not match here.
+            const isEnvShape = type === 'bearer-token' &&
+                /^[A-Za-z]+\s*[:=]\s*process\.env\.[A-Za-z_$][A-Za-z0-9_$]*$/.test(match[0]) &&
+                /^(?:\$[A-Za-z0-9_$]*)?[ \t]*(?:$|[,;\r\n}\])])/.test(code.slice(matchIndex + match[0].length));
+            if (isEnvShape && unquotedBearer === undefined) unquotedBearer = unquotedBearerStarts(code);
+            const isEnvRef = isEnvShape && unquotedBearer?.has(matchIndex) === true;
 
             if (!isComment && !isEnvRef) {
                 // Mask the actual secret in the match
-                const maskedMatch = match[0].length > 20
-                    ? match[0].substring(0, 10) + '***' + match[0].substring(match[0].length - 5)
-                    : match[0].substring(0, 5) + '***';
+                const maskedMatch = '[REDACTED]';
 
                 issues.push({
                     type,
@@ -253,22 +339,35 @@ export function secretsDetection(
         }
     }
 
-    // Check custom patterns
-    if (config.customPatterns) {
-        for (const patternStr of config.customPatterns) {
+    // Snapshot caller iterables once; never validate a consumed iterator.
+    let patterns: string[];
+    try {
+        const value = config.customPatterns;
+        if (value !== undefined && (value === null || typeof value !== 'object' || typeof value[Symbol.iterator] !== 'function')) throw new Error();
+        patterns = value === undefined ? [] : Array.from(value);
+        if (patterns.some(pattern => typeof pattern !== 'string')) throw new Error();
+    } catch {
+        return { ...createSecurityResult([...issues, { type: 'validation-incomplete', severity: 'critical', match: '', description: 'INVALID_SECURITY_PATTERN' }], config), score: 0, passed: false, reason: 'INVALID_SECURITY_PATTERN' };
+    }
+    {
+        for (const patternStr of patterns) {
             try {
+                if (typeof patternStr !== 'string') throw new Error('INVALID_SECURITY_PATTERN');
                 const customPattern = new RegExp(patternStr, 'gi');
                 let match;
                 while ((match = customPattern.exec(code)) !== null) {
+                    if (match[0].length === 0) throw new Error('INVALID_SECURITY_PATTERN');
+                    const line = code.slice(code.lastIndexOf('\n', match.index - 1) + 1, match.index + match[0].length).trim();
+                    if (config.checkComments === false && /^(?:\/\/|#|\*|--|\{\/\*)/.test(line)) continue;
                     issues.push({
                         type: 'custom-secret',
                         severity: 'high',
-                        match: match[0].substring(0, 10) + '***',
+                        match: '[REDACTED]',
                         description: 'Custom secret pattern matched'
                     });
                 }
             } catch {
-                // Invalid regex, skip
+                return { ...createSecurityResult([...issues, { type: 'validation-incomplete', severity: 'critical', match: '', description: 'INVALID_SECURITY_PATTERN' }], config), score: 0, passed: false, reason: 'INVALID_SECURITY_PATTERN' };
             }
         }
     }

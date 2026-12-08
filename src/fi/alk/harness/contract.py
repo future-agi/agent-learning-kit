@@ -12,6 +12,7 @@ rather than a bad contract reaching disk.
 from __future__ import annotations
 
 import collections.abc
+import hashlib
 import json
 import logging
 import os
@@ -22,7 +23,15 @@ import typing
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from pydantic.json_schema import SkipJsonSchema
 
 from fi.simulate.agent.wrappers.http_events import (
@@ -37,9 +46,10 @@ from .observations import HttpObservation
 # How a person reaches an agent. This decides how it is later run — voice goes out as a live
 # call, everything else runs locally — so it is defined once and referenced, never retyped.
 MODALITIES = ("voice", "chat", "browser")
-# What an agent needs from the environment it runs in, beside how it is reached. One word today: a
-# browser agent is reached by chat and needs a browser. A list, so a later need adds a word.
-ENVIRONMENT_NEEDS = ("browser",)
+# What an agent needs from the environment it runs in, beside how it is reached:
+# a browser agent needs a browser, and a computer-use agent needs a full Linux desktop (which
+# also provides a browser). Both are reached as chat agents.
+ENVIRONMENT_NEEDS = ("browser", "desktop")
 
 
 class HowItRuns(NamedTuple):
@@ -96,8 +106,43 @@ def _runtime_template_names(value: Any) -> set[str]:
             else set()
         )
     if isinstance(value, str):
-        return set(re.findall(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}", value))
+        return set(re.findall(_RUNTIME_PLACEHOLDER, value))
     return set()
+
+
+# The renderer substitutes ``{{identifier}}`` only. Parsing keeps that rule, so a sealed contract
+# loads as it always did; authoring and save also refuse every other ``{{...}}`` (see
+# ``_unfillable_placeholders``).
+_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
+_RUNTIME_PLACEHOLDER = r"\{\{(" + _IDENTIFIER + r")\}\}"
+_ANY_PLACEHOLDER = r"\{\{([^{}]+)\}\}"
+
+
+def _unfillable_placeholders(interface: RuntimeInterface) -> set[str]:
+    """``{{...}}`` tokens the renderer can never fill, such as ``{{alk.user_message}}`` or
+    ``{{ thread_id }}``: parsing ignores them, so they would reach the agent literally."""
+    templates = [interface.path, interface.headers_template, interface.request_template]
+    for setup in interface.setup_requests:
+        templates += [setup.path, setup.headers_template, setup.body_template]
+    found = set(re.findall(_ANY_PLACEHOLDER, json.dumps(templates, default=str)))
+    return {token for token in found if not re.fullmatch(_IDENTIFIER, token)}
+
+
+def unfillable_placeholder_problem(runtime: Runtime | None) -> str | None:
+    """The problem to send back when a runtime's HTTP interface has a ``{{...}}`` the renderer
+    can never fill; authoring, save and repair refuse it."""
+    interface = runtime.interface if runtime else None
+    if interface is None or interface.kind != "http":
+        return None
+    unfillable = _unfillable_placeholders(interface)
+    if not unfillable:
+        return None
+    return (
+        "runtime_http_request_unknown_placeholders: "
+        + ", ".join(sorted(unfillable))
+        + ": the renderer fills only {{identifier}} inputs; use one it provides, such as "
+        "{{new_message_content}} or {{thread_id}}."
+    )
 
 
 # Voice only, and only two: either the agent placed the call or it answered one.
@@ -133,6 +178,22 @@ _ALIASES = {
     "one_liner": ("summary", "description"),
     "notes": ("observations", "remarks"),
 }
+
+
+class RecordRefusal(BaseModel):
+    """One refusal a tool makes because of what a record holds, read from the tool's code or the service behind it:
+    the tool answers HTTP `status` when the record of `table` whose `column` equals the call's `argument` has `field`
+    set to one of `values` (at least one). The world a scenario is proved on gives
+    the same answer, so a reference that expects such a record to go through is refused there as it is live."""
+
+    status: int
+    table: str
+    column: str
+    argument: str
+    field: str
+    values: list[Any] = Field(default_factory=list)
+    # What the tool says when it refuses, as its code words it.
+    message: str = ""
 
 
 class ToolSpec(BaseModel):
@@ -190,12 +251,18 @@ class ToolSpec(BaseModel):
     arg_values: dict[str, Any] = Field(default_factory=dict)
     # The unit or format a field is written in, where the name alone does not say: `timeout` -> "milliseconds".
     arg_units: dict[str, str] = Field(default_factory=dict)
+    arg_required: list[str] = Field(default_factory=list)
+    arg_bounds: dict[str, dict[str, int | float]] = Field(default_factory=dict)
     # What the tool hands back, by output field: its type and, where the name does not say it, its unit or format.
     returns: dict[str, str] = Field(default_factory=dict)
     # The world's tables the tool reads, and the ones it adds to, changes or deletes from, declared from its code.
     # Empty means not recorded.
     tables_read: list[str] = Field(default_factory=list)
     tables_changed: list[str] = Field(default_factory=list)
+    # True when the tool touches no table of the world and no service: it keeps the agent's own session memory or
+    # computes from its arguments. Declared from its code, false when unsure; a proof records such a tool's step it
+    # cannot run rather than assuming it.
+    world_free: bool = False
     description: str = ""
     # Tools that must have run before this one stops refusing, and only for state the agent builds
     # during the conversation. Empty means callable first thing. Marking a tool gated when it is not
@@ -204,8 +271,39 @@ class ToolSpec(BaseModel):
     # What a scenario writer cannot see from the signature: refusals by value or by something outside
     # the agent's control, what a call changes or clears, and arguments taken from an earlier output.
     refuses: str = ""
+    # The refusals in `refuses` that turn on a record's own field, each as structure the world answers by.
+    refusals: list[RecordRefusal] = Field(default_factory=list)
     effects: str = ""
     inputs_from: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("arg_bounds", mode="before")
+    @classmethod
+    def _numeric_bounds(cls, value: Any) -> dict[str, dict[str, int | float]]:
+        if not isinstance(value, dict):
+            return {}
+        bounds: dict[str, dict[str, int | float]] = {}
+        for argument, bound in value.items():
+            if not isinstance(bound, dict):
+                continue
+            kept = {
+                side: bound[side]
+                for side in ("min", "max")
+                if isinstance(bound.get(side), (int, float))
+                and not isinstance(bound.get(side), bool)
+            }
+            if kept:
+                bounds[str(argument)] = kept
+        return bounds
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        # A tool with none of these fields set writes the same bytes as before those fields existed, so no
+        # contract's fingerprint changes for it.
+        data = handler(self)
+        for field in ("arg_required", "arg_bounds", "world_free", "refusals"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
 
 
 class ToolEntry(BaseModel):
@@ -247,6 +345,28 @@ class ToolEntry(BaseModel):
 _CHANNEL_WORKER_ID = re.compile(r"[A-Za-z0-9_.-]+")
 
 
+def rule_id(rule: str) -> str:
+    """A rule's stable id: `rule-` and the first 12 hex digits of the SHA-256 of its saved text (UTF-8). The same words
+    keep the same id across saves and versions; a reworded rule is another rule, linked by `replaced_by`."""
+    return "rule-" + hashlib.sha256(str(rule).encode("utf-8")).hexdigest()[:12]
+
+
+class AmendmentRecord(BaseModel):
+    """One change an amendment made to the contract, beside its line in `amendments`, for a reader that must not
+    parse that line: what changed (`kind`: rule, tool, modality, worker), which one (`key`: a rule's `rule_id`, a
+    tool's or worker's name, a modality), and how (`action`: added, removed, changed). A removed rule rewritten as
+    another names the new rule's id in `replaced_by`; the rule that replaced it names the old id in `previous` (a
+    modality names the one it changed from there). A rule's words are in `text`, since a removed rule is no longer
+    among the rules."""
+
+    kind: str
+    key: str
+    action: str
+    previous: str = ""
+    replaced_by: str = ""
+    text: str = ""
+
+
 class DeclaredWorker(BaseModel):
     """An agent the app hands work to, as its source declares it.
 
@@ -276,11 +396,27 @@ class PromptSource(BaseModel):
     end_line: int
 
 
+class RuleSource(BaseModel):
+    """Where one of the agent's rules is written in its material: the rule as `hard_constraints` holds it, the file
+    (relative to the source root, or an attached file's path) and the line quoted exactly. A case citing that line
+    rests on the rule as much as one citing the rule."""
+
+    rule: str
+    file: str
+    quote: str = Field(max_length=500)
+
+
 class ModelSource(BaseModel):
-    """The model the agent talks to the person with, and the line its name is written on."""
+    """The model the agent talks to the person with, and the line its name is written on.
+
+    When the code reads the model from an environment variable, ``setting`` is that variable's
+    name in capitals and the statement the cited line starts reads it; ``name`` is then only the
+    default written for it there (empty when there is none), not the model the customer's run
+    uses."""
 
     provider: str = ""
     name: str = ""
+    setting: str = ""
     path: str = ""
     line: int = 0
 
@@ -289,6 +425,15 @@ class ModelSource(BaseModel):
     def _bare_name(cls, value: Any) -> Any:
         # A bare string is the name alone; the save then asks for path and line.
         return {"name": value} if isinstance(value, str) else value
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_setting(self, handler: Any) -> dict[str, Any]:
+        # A model read with no setting writes the same bytes as before the field existed, so its
+        # setup fingerprint is unchanged.
+        data = handler(self)
+        if not data.get("setting"):
+            data.pop("setting", None)
+        return data
 
 
 class DataStore(BaseModel):
@@ -850,6 +995,22 @@ def validate_runtime_resource_paths(config_files, directories):
             raise ValueError("runtime_resources_overlap")
 
 
+class RuntimeToolService(BaseModel):
+    """A separate HTTP server the source ships to answer the agent's tools, started beside a native runtime."""
+
+    command: list[str] = Field(
+        min_length=1,
+        max_length=64,
+        description="Source-declared argv that starts the tools server, run from workdir. Never invent a command.",
+    )
+    workdir: str = Field(default="", description="Repository-relative directory the command runs from.")
+    port: int = Field(ge=1, le=65535, description="The port the command listens on, as the source declares it.")
+    url_environment: str = Field(
+        pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
+        description="The environment variable the agent reads the tools server's base URL from.",
+    )
+
+
 class Runtime(BaseModel):
     """What it takes to run the agent's code."""
 
@@ -857,9 +1018,13 @@ class Runtime(BaseModel):
     # an otherwise unambiguous Node repository fail the generated-runtime admission path.
     language: str = Field(
         default="",
-        description="Source language. Native process supports Python or Bun with a "
-        "source-declared exact packageManager version and one root bun.lock or bun.lockb. "
-        "Bun requires a matching image toolchain and HTTP command.",
+        description="Source language. Native process supports Python, Bun or Node. Bun needs "
+        "a source-declared exact packageManager bun@x.y.z with one root bun.lock or bun.lockb "
+        "and that exact Bun version in the image. Node supports one npm package: runtime.workdir "
+        "holds package.json with an exact packageManager npm@x.y.z and package-lock.json; npm or "
+        "pnpm workspaces, pnpm and yarn are refused. Node installs without lifecycle scripts and "
+        "runs on the image's Node 22 whatever version the source asks for. Both need an HTTP "
+        "command whose first argument is bun or node.",
     )
     version: str = ""
     install: str = Field(
@@ -897,7 +1062,14 @@ class Runtime(BaseModel):
     )
     service: str = ""
     additional_services: list[str] = Field(default_factory=list, max_length=32)
-    required_environment: dict[str, list[str]] = Field(default_factory=dict)
+    required_environment: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Required environment names keyed by process name, never by environment name: "
+            '{"agent": ["OPENAI_API_KEY", "LIVEKIT_URL"]}. The native control process is agent; '
+            "under Compose a process is its service name. No values."
+        ),
+    )
     secret_files: dict[str, list[RuntimeSecretFile]] = Field(default_factory=dict)
     config_files: dict[str, RuntimeConfigFile] = Field(default_factory=dict)
     directories: list[str] = Field(default_factory=list)
@@ -918,6 +1090,11 @@ class Runtime(BaseModel):
     # prompt. Empty is valid for voice/browser agents and for contracts that are not backed by a
     # repository.
     interface: RuntimeInterface | None = None
+    tool_service: RuntimeToolService | None = Field(
+        default=None,
+        description="For native execution only: the separate HTTP server the source ships for the agent's tools, "
+        "when the agent's command does not start it. A Compose selection starts its own services instead.",
+    )
 
     # The folder of the repository this agent lives in. The harness records it when the
     # contract is saved, so it is kept out of the schema the model writes against and out of
@@ -941,6 +1118,9 @@ class Runtime(BaseModel):
         data = handler(self)
         if not data.get("source_subfolder"):
             data.pop("source_subfolder", None)
+        # A runtime with no tools server of its own writes the same bytes as before the field existed.
+        if data.get("tool_service") is None:
+            data.pop("tool_service", None)
         return data
 
     @model_validator(mode="after")
@@ -1027,7 +1207,10 @@ class Runtime(BaseModel):
             )
         if self.service and not self.compose_file:
             raise ValueError("runtime_selection_incomplete: service needs compose_file")
-        for path in (self.compose_file, self.dockerfile, *self.compose_overrides):
+        if self.tool_service is not None and (self.execution == "compose" or self.compose_file or self.service):
+            raise ValueError("runtime_tool_service_requires_native: a Compose selection starts its own services")
+        tool_workdir = (self.tool_service.workdir,) if self.tool_service is not None else ()
+        for path in (self.compose_file, self.dockerfile, *self.compose_overrides, *tool_workdir):
             if path and (path.startswith("/") or ".." in path.split("/")):
                 raise ValueError(
                     "runtime_selection_path_invalid: use a repository-relative path"
@@ -1176,18 +1359,53 @@ def _reached(one: Dependency) -> str:
     return "; ".join(said)
 
 
+def field_value(payload: Any, field: str) -> Any:
+    """A field's value in a payload under its own name or the first alias that has one, as
+    AgentContract reads it, or None."""
+    if not isinstance(payload, dict):
+        return None
+    for key in (field, *_ALIASES.get(field, ())):
+        value = payload.get(key)
+        if value:
+            return value
+    return None
+
+
 def prompt_quote(payload: Any) -> str:
     """The quote of the prompt as AgentContract reads it from a payload: under its own name or
     the first alias that has one, a list joined by lines. The save holds it before validating."""
-    if not isinstance(payload, dict):
+    value = field_value(payload, "system_prompt_excerpt")
+    if not value:
         return ""
-    for key in ("system_prompt_excerpt", *_ALIASES["system_prompt_excerpt"]):
-        value = payload.get(key)
-        if value:
-            if isinstance(value, list):
-                return "\n".join(str(item) for item in value)
-            return value if isinstance(value, str) else str(value)
-    return ""
+    if isinstance(value, list):
+        return "\n".join(str(item) for item in value)
+    return value if isinstance(value, str) else str(value)
+
+
+def has_text(value: Any) -> bool:
+    """Whether a value holds any text that is not blank: a blank string, or a list of them,
+    holds none."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple)):
+        return any(has_text(item) for item in value)
+    return bool(value)
+
+
+_FLAG = TypeAdapter(bool)
+
+
+def conversational_flag(payload: Any) -> bool:
+    """Whether a payload's agent is conversational, as AgentContract reads the flag: absent or
+    null is its default, true, and "false", "no", "0" or "off" read as false. A value it can't
+    read as either is taken as true here; the save refuses it."""
+    value = payload.get("conversational") if isinstance(payload, dict) else None
+    if value is None:
+        return True
+    try:
+        return _FLAG.validate_python(value)
+    except ValidationError:
+        return True
 
 
 class AgentContract(BaseModel):
@@ -1266,6 +1484,8 @@ class AgentContract(BaseModel):
     # None is unknown. Kept only when its name was found on the line cited in the source.
     model: ModelSource | None = None
     hard_constraints: list[str] = Field(default_factory=list)
+    # For a rule read from a file of the agent's material, where it is written. Kept for a rule's earlier wordings too.
+    rule_sources: list[RuleSource] = Field(default_factory=list)
     tools: list[ToolSpec] = Field(default_factory=list)
     # Empty for an agent that hands no work to other agents.
     workers: list[DeclaredWorker] = Field(default_factory=list)
@@ -1299,6 +1519,8 @@ class AgentContract(BaseModel):
     # the agent verifiably is, so when the harness widens it the difference is recorded rather
     # than blended in, and whoever reads it later can tell the two apart.
     amendments: list[str] = Field(default_factory=list)
+    # The same changes as records (`AmendmentRecord`), in order: what changed, which one, and how.
+    amendment_records: list[AmendmentRecord] = Field(default_factory=list)
     instrumentation: str = "none"
 
     @model_serializer(mode="wrap")
@@ -1314,10 +1536,18 @@ class AgentContract(BaseModel):
         # And for whether the prompt was copied, kept only when it was.
         if not data.get("system_prompt_copied"):
             data.pop("system_prompt_copied", None)
+        if not data.get("amendment_records"):
+            data.pop("amendment_records", None)
+        if not data.get("rule_sources"):
+            data.pop("rule_sources", None)
         # And for what the agent needs from its environment: only a browser agent has any.
         if not data.get("environment_needs"):
             data.pop("environment_needs", None)
         return data
+
+    def rule_source(self, rule: str) -> RuleSource | None:
+        """Where `rule` is written in the agent's material, when that was recorded."""
+        return next((one for one in reversed(self.rule_sources) if one.rule == rule), None)
 
     @model_validator(mode="after")
     def _resolvable_workers(self) -> AgentContract:
@@ -1366,9 +1596,25 @@ class AgentContract(BaseModel):
                     f"\n      {label}: {text}"
                     for label, text in (
                         ("refuses", tool.refuses),
+                        (
+                            "refused by its record",
+                            "; ".join(
+                                f"{one.status} when the {one.table} record whose {one.column} is {one.argument} has "
+                                f"{one.field} in {json.dumps(one.values)}"
+                                for one in tool.refusals
+                            ),
+                        ),
                         ("effects", tool.effects),
                         ("arguments from", ", ".join(f"{arg} <- {source}" for arg, source in tool.inputs_from.items())),
                         ("units", ", ".join(f"{arg} in {unit}" for arg, unit in sorted(tool.arg_units.items()))),
+                        ("required", ", ".join(tool.arg_required)),
+                        (
+                            "limits",
+                            ", ".join(
+                                f"{arg} " + " ".join(f"{side} {bound[side]}" for side in ("min", "max") if side in bound)
+                                for arg, bound in sorted(tool.arg_bounds.items())
+                            ),
+                        ),
                         ("returns", ", ".join(f"{field}: {kind}" for field, kind in tool.returns.items())),
                         ("reads tables (declared)", ", ".join(tool.tables_read)),
                         ("changes tables (declared)", ", ".join(tool.tables_changed)),
@@ -1462,6 +1708,13 @@ class AgentContract(BaseModel):
                 "REAL USE CASES (what this agent is actually for):\n  - "
                 + "\n  - ".join(self.real_use_cases)
             )
+        if self.amendments:
+            parts.append(
+                "CHANGED SINCE THE AGENT WAS READ (these win over THE AGENT'S OWN PROMPT: a use "
+                "case or rule removed here is not tested, and a rule reworded here is tested as "
+                "reworded, even where the prompt still says otherwise):\n  - "
+                + "\n  - ".join(self.amendments)
+            )
         if self.tool_entrypoints:
             parts.append(
                 "THE AGENT'S OWN TOOL CODE. Run these rather than writing replacements:\n  - "
@@ -1553,6 +1806,7 @@ FREE_TEXT = (
     "AgentContract.notes",
     "AgentContract.open_questions",
     "AgentContract.amendments",
+    "AmendmentRecord.text",
     "ToolSpec.description",
     "ToolSpec.refuses",
     "ToolSpec.effects",
@@ -1567,6 +1821,12 @@ FREE_TEXT = (
 # own right. A name without a dot is a whole technical model, every field of it kept.
 KEPT_AS_WRITTEN = (
     "AgentContract.agent",
+    "AgentContract.amendment_records",
+    "AmendmentRecord.kind",
+    "AmendmentRecord.key",
+    "AmendmentRecord.action",
+    "AmendmentRecord.previous",
+    "AmendmentRecord.replaced_by",
     "AgentContract.modality",
     "AgentContract.environment_needs",
     "AgentContract.call_direction",
@@ -1575,6 +1835,11 @@ KEPT_AS_WRITTEN = (
     "AgentContract.system_prompt_from",
     "AgentContract.unconfirmed_prompt_from",
     "AgentContract.system_prompt_copied",
+    # Where a rule is written: the rule, the file and its line as quoted, matched against the cases' citations.
+    "AgentContract.rule_sources",
+    "RuleSource.rule",
+    "RuleSource.file",
+    "RuleSource.quote",
     # The model name the code cites, with its file and line: read as written, like the prompt lines.
     "AgentContract.model",
     "AgentContract.tools",
@@ -1609,12 +1874,26 @@ KEPT_AS_WRITTEN = (
     "ToolSpec.arg_units",
     # The world answers with these as written.
     "ToolSpec.arg_values",
+    "ToolSpec.arg_required",
+    "ToolSpec.arg_bounds",
     "ToolSpec.requires",
     "ToolSpec.inputs_from",
     # Names of the world's tables, matched against the tables a proof run changed
     # (tool_certification) and against the world's schema.
     "ToolSpec.tables_read",
     "ToolSpec.tables_changed",
+    # A flag a proof reads to record, not assume, a step it cannot run (`prove.recordable_tools`).
+    "ToolSpec.world_free",
+    # The world answers a call by these as written: a status, a record's table, columns and values, and the message
+    # the tool's code gives.
+    "ToolSpec.refusals",
+    "RecordRefusal.status",
+    "RecordRefusal.table",
+    "RecordRefusal.column",
+    "RecordRefusal.argument",
+    "RecordRefusal.field",
+    "RecordRefusal.values",
+    "RecordRefusal.message",
     "ToolEntry.tool",
     "ToolEntry.mode",
     "ToolEntry.module",
@@ -1653,6 +1932,9 @@ KEPT_AS_WRITTEN = (
     "LocalHttpAuth",
     "RuntimeHttpFailureRule",
     "RuntimeHttpSetupRequest",
+    # The source's own tools server: an argv, a directory, a port and an environment variable's name, all
+    # started and read as written.
+    "RuntimeToolService",
     # The live SSE endpoint's rules (fi.simulate): a JSON path, a mode and the values a frame is
     # matched against, all compared with the frames as written.
     "HTTPStreamSpec",
@@ -1939,6 +2221,9 @@ def validate_contract(contract: AgentContract) -> list[str]:
     if "browser" in contract.environment_needs and contract.modality != "chat":
         # A browser agent is reached as a chat agent is.
         problems.append(f"environment_needs:browser-needs-chat:{contract.modality}")
+    if "desktop" in contract.environment_needs and contract.modality != "chat":
+        # A computer-use (desktop) agent is reached as a chat agent is.
+        problems.append(f"environment_needs:desktop-needs-chat:{contract.modality}")
     for dependency in contract.dependencies:
         if dependency.reached.dsn_env in {"LIVEKIT_URL", "LIVEKIT_INFERENCE_URL"}:
             problems.append(
@@ -1964,11 +2249,44 @@ def validate_contract(contract: AgentContract) -> list[str]:
             problems.append(
                 f"tool[{tool.name}]:types-for-unknown-args:{','.join(unknown)}"
             )
+        if tool.world_free and (tool.tables_read or tool.tables_changed):
+            problems.append(
+                f"tool[{tool.name}]:world-free-but-touches-tables:{','.join([*tool.tables_read, *tool.tables_changed])}"
+                " - a tool that reads or changes a table of the world is not world_free"
+            )
         unknown_units = sorted(set(tool.arg_units) - set(tool.args))
         if unknown_units:
             problems.append(
                 f"tool[{tool.name}]:units-for-unknown-args:{','.join(unknown_units)}"
             )
+        unknown_required = sorted(set(tool.arg_required) - set(tool.args))
+        if unknown_required:
+            problems.append(
+                f"tool[{tool.name}]:required-unknown-args:{','.join(unknown_required)}"
+            )
+        unknown_bounds = sorted(set(tool.arg_bounds) - set(tool.args))
+        if unknown_bounds:
+            problems.append(
+                f"tool[{tool.name}]:bounds-for-unknown-args:{','.join(unknown_bounds)}"
+            )
+        inverted = sorted(
+            arg
+            for arg, bound in tool.arg_bounds.items()
+            if "min" in bound and "max" in bound and bound["min"] > bound["max"]
+        )
+        if inverted:
+            problems.append(
+                f"tool[{tool.name}]:bounds-min-above-max:{','.join(inverted)}"
+            )
+        for refusal in tool.refusals:
+            if refusal.argument not in tool.args:
+                problems.append(f"tool[{tool.name}]:refusal-on-unknown-arg:{refusal.argument}")
+            if not (refusal.table.strip() and refusal.column.strip() and refusal.field.strip()):
+                problems.append(f"tool[{tool.name}]:refusal-needs-table-column-and-field")
+            if not refusal.values:
+                problems.append(f"tool[{tool.name}]:refusal-needs-the-values-that-refuse")
+            if not 400 <= refusal.status < 600:
+                problems.append(f"tool[{tool.name}]:refusal-status-not-an-http-error:{refusal.status}")
     # Conversational agents may expose no tools. Zero-argument tools are also legitimate;
     # cardinality alone is not evidence that authoring omitted something.
     if not contract.real_use_cases:
@@ -2028,6 +2346,8 @@ def validate_contract(contract: AgentContract) -> list[str]:
             f"duplicate-worker-address-env:{','.join(shared_address)}: two separate workers cannot read one address "
             "variable, or the world cannot tell them apart; record them as shared or give each its own variable."
         )
+    if placeholder_problem := unfillable_placeholder_problem(contract.runtime):
+        problems.append(placeholder_problem)
     worker_ids = [worker.id for worker in contract.workers if worker.id.strip()]
     repeated = sorted({one for one in worker_ids if worker_ids.count(one) > 1})
     if repeated:

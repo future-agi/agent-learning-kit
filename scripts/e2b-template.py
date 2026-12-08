@@ -42,6 +42,8 @@ from typing import Any
 E2B_SDK_VERSION = "2.37.1"
 DEFAULT_IMAGE_REPOSITORY = "futureagi/alk-hosted-runtime"
 DEFAULT_TEMPLATE_NAME = "alk-hosted-production"
+DEFAULT_DESKTOP_TEMPLATE_NAME = "alk-hosted-desktop"
+VALID_SURFACES = ("browser", "desktop")
 DEFAULT_CPU_COUNT = 4
 DEFAULT_MEMORY_MB = 8192
 DEFAULT_DISK_GB = 10
@@ -201,6 +203,35 @@ def _parse_image_digest(metadata_path: Path) -> str:
     return digest
 
 
+def dockerfile_for_surface(repo: Path, surface: str) -> Path:
+    """Resolve the authoritative Dockerfile for ``surface`` (``browser`` or ``desktop``)."""
+    if surface == "desktop":
+        return repo / "Dockerfile.hosted.desktop"
+    if surface == "browser":
+        return repo / "Dockerfile.hosted"
+    raise ValueError(f"unsupported surface {surface!r}; expected one of {VALID_SURFACES}")
+
+
+def _desktop_checks() -> list[tuple[str, str]]:
+    """Certification checks required for ``--surface desktop`` (Dockerfile.hosted.desktop)."""
+    return [
+        (
+            "desktop-runtime-marker",
+            "test -f /opt/alk/desktop-runtime",
+        ),
+        (
+            "desktop-x11-tools",
+            (
+                "command -v Xvfb >/dev/null && command -v openbox >/dev/null && "
+                "command -v xdotool >/dev/null && command -v xauth >/dev/null && "
+                "command -v scrot >/dev/null && command -v wmctrl >/dev/null && "
+                "command -v xclip >/dev/null && command -v ffmpeg >/dev/null && "
+                "command -v alk-chromium >/dev/null"
+            ),
+        ),
+    ]
+
+
 def build_and_push_image(
     *,
     repo: Path,
@@ -208,7 +239,16 @@ def build_and_push_image(
     image_tag: str,
     source_revision: str,
     no_cache: bool,
+    surface: str = "browser",
+    base_image: str | None = None,
 ) -> PublishedImage:
+    dockerfile = dockerfile_for_surface(repo, surface)
+    if not dockerfile.is_file():
+        raise SystemExit(f"missing {dockerfile}")
+    if surface == "desktop" and not base_image:
+        raise SystemExit(
+            "--base-image (immutable image@sha256) is required when building --surface desktop"
+        )
     tag = f"{repository}:{image_tag}"
     with tempfile.TemporaryDirectory(prefix="alk-e2b-image-") as temporary:
         metadata_path = Path(temporary) / "metadata.json"
@@ -219,17 +259,23 @@ def build_and_push_image(
             "--platform",
             "linux/amd64",
             "--file",
-            str(repo / "Dockerfile.hosted"),
+            str(dockerfile),
             "--build-arg",
             f"ALK_HOSTED_SOURCE_REVISION={source_revision}",
-            "--tag",
-            tag,
-            "--metadata-file",
-            str(metadata_path),
-            "--provenance=false",
-            "--sbom=false",
-            "--push",
         ]
+        if surface == "desktop" and base_image:
+            command.extend(["--build-arg", f"ALK_HOSTED_BASE_IMAGE={base_image}"])
+        command.extend(
+            [
+                "--tag",
+                tag,
+                "--metadata-file",
+                str(metadata_path),
+                "--provenance=false",
+                "--sbom=false",
+                "--push",
+            ]
+        )
         if no_cache:
             command.append("--no-cache")
         command.append(str(repo))
@@ -318,6 +364,21 @@ def _sandbox_command(
     return stdout
 
 
+# Exits 0 only when `passwd -S root` printed a status line and it reads locked. As a non-root user `passwd -S root`
+# writes nothing to stdout, so an empty input must fail rather than pass.
+ROOT_LOCK_AWK = '{seen = 1; bad = ($2 != "L" && $2 != "LK")} END {exit (!seen || bad)}'
+
+# Base checks that must run as a user other than svc-control: only root can read root's password status.
+BASE_CHECK_USERS = {"root-locked-and-no-su-setuid": "root"}
+
+# Every binary Dockerfile.hosted strips setuid from; the certification checks each one.
+SETUID_STRIPPED = ("/bin/su", "/usr/bin/newgrp", "/usr/bin/chsh", "/usr/bin/chfn", "/usr/bin/gpasswd")
+
+
+def _base_check_user(label: str) -> str:
+    return BASE_CHECK_USERS.get(label, "svc-control")
+
+
 def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> list[tuple[str, str]]:
     checks: list[tuple[str, str]] = [
         (
@@ -334,18 +395,39 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             ),
         ),
         (
+            # The harness's own source, the grader among it, is root-owned with no write bit: the tested agent shares
+            # this user under fixed_user and must not be able to rewrite it.
+            "harness-source-read-only",
+            (
+                "/opt/alk-venv/bin/python -c 'import sys; from fi.alk.harness.privilege import writable_harness_source as w; "
+                "found = w(); print(*found[:20], sep=chr(10)); sys.exit(1 if found else 0)'"
+            ),
+        ),
+        (
             "service-users",
             (
                 'test "$(id -u svc-control)" = 2000 && '
                 'test "$(id -u svc-agent)" = 2001 && '
                 'test "$(id -u svc-tools)" = 2002 && '
-                'test "$(id -u svc-data)" = 2003'
+                'test "$(id -u svc-data)" = 2003 && '
+                'test "$(id -u svc-door)" = 2004'
+            ),
+        ),
+        (
+            "subordinate-id-ranges",
+            '/opt/alk-venv/bin/python -c "from fi.alk.harness.world.handler_host import check_subordinate_ranges; check_subordinate_ranges()"',
+        ),
+        (
+            "root-locked-and-no-su-setuid",
+            (
+                f"passwd -S root | awk '{ROOT_LOCK_AWK}' && "
+                + " && ".join(f"test ! -u {path}" for path in SETUID_STRIPPED)
             ),
         ),
         (
             "alk-import",
             (
-                "python -c 'import fi.alk.harness.hosted_entrypoint, "
+                "/opt/alk-venv/bin/python -c 'import fi.alk.harness.hosted_entrypoint, "
                 "fi.alk.harness.bundle_author_v2'"
             ),
         ),
@@ -576,6 +658,7 @@ def certify_template(
     ttl_seconds: int,
     required_disk_gb: int,
     compose_profile: bool = False,
+    surface: str = "browser",
 ) -> CertificationResult:
     from e2b import Sandbox
 
@@ -634,8 +717,44 @@ def certify_template(
         checks.append("binary-uv")
 
         for label, command in _base_checks(catalog, compose_profile=compose_profile):
-            _sandbox_command(sandbox, command, label=label)
+            _sandbox_command(sandbox, command, label=label, user=_base_check_user(label))
             checks.append(label)
+        _sandbox_command(
+            sandbox,
+            (
+                "/opt/alk-venv/bin/python -c 'from fi.alk.harness.privilege import set_no_new_privs; "
+                "set_no_new_privs(); "
+                "s = open(\"/proc/self/status\").read(); "
+                "assert next(l.split(\":\", 1)[1].strip() for l in s.splitlines() "
+                "if l.startswith(\"NoNewPrivs:\")) == \"1\"'"
+            ),
+            label="svc-agent-no-new-privs",
+            user="svc-agent",
+        )
+        checks.append("svc-agent-no-new-privs")
+        _sandbox_command(
+            sandbox,
+            (
+                "/opt/alk-venv/bin/python -c 'from fi.alk.harness.world.handler_host import run_handler; "
+                "from fi.alk.harness.world.runtime import Db, GeneratedWorld; "
+                "w = GeneratedWorld(\":memory:\", kind=\"sqlite\"); "
+                "out = run_handler("
+                "\"def handle(a, d): "
+                "s = open(\\\"/proc/self/status\\\").read(); "
+                "return {\\\"uid\\\": __import__(\\\"os\\\").getuid(), "
+                "\\\"nnp\\\": next((l.split(\\\":\\\", 1)[1].strip() "
+                "for l in s.splitlines() if l.startswith(\\\"NoNewPrivs:\\\")), \\\"\\\")}\", "
+                "\"probe\", {}, Db(w.store), mode=\"namespace\"); "
+                "assert out == {\"uid\": 0, \"nnp\": \"1\"}, out'"
+            ),
+            label="svc-tools-handler-namespace",
+            user="svc-tools",
+        )
+        checks.append("svc-tools-handler-namespace")
+        if surface == "desktop":
+            for label, command in _desktop_checks():
+                _sandbox_command(sandbox, command, label=label)
+                checks.append(label)
 
         engine_checks = {
             "postgres": _postgres_check,
@@ -732,8 +851,19 @@ def _parser() -> argparse.ArgumentParser:
         help="Existing immutable template-name:build-id; skips E2B template build",
     )
     parser.add_argument(
+        "--surface",
+        choices=VALID_SURFACES,
+        default="browser",
+        help="Runtime surface image to build/certify: 'browser' (Dockerfile.hosted) or 'desktop' (Dockerfile.hosted.desktop)",
+    )
+    parser.add_argument(
+        "--base-image",
+        help="Immutable ALK_HOSTED_BASE_IMAGE (image@sha256) required when building --surface desktop",
+    )
+    parser.add_argument(
         "--template-name",
-        default=os.environ.get("E2B_TEMPLATE_NAME", DEFAULT_TEMPLATE_NAME),
+        default=None,
+        help="E2B template name (defaults to E2B_TEMPLATE_NAME / alk-hosted-production for browser, alk-hosted-desktop for desktop)",
     )
     parser.add_argument(
         "--template-alias", default=os.environ.get("E2B_TEMPLATE_ALIAS")
@@ -761,10 +891,17 @@ def _parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = _parser().parse_args()
     repo = Path(__file__).resolve().parent.parent
-    dockerfile = repo / "Dockerfile.hosted"
+    surface = args.surface
+    dockerfile = dockerfile_for_surface(repo, surface)
     catalog_path = repo / "hosted-snapshot" / "catalog.json"
     if not dockerfile.is_file():
         raise SystemExit(f"missing {dockerfile}")
+    default_template = (
+        os.environ.get("E2B_DESKTOP_TEMPLATE_NAME", DEFAULT_DESKTOP_TEMPLATE_NAME)
+        if surface == "desktop"
+        else os.environ.get("E2B_TEMPLATE_NAME", DEFAULT_TEMPLATE_NAME)
+    )
+    template_name_arg = args.template_name or default_template
     catalog = _load_catalog(catalog_path)
     if args.env_file:
         _load_selected_env(args.env_file.expanduser().resolve())
@@ -772,14 +909,17 @@ def main() -> int:
     dirty = _assert_clean_checkout(repo, allow_dirty=args.allow_dirty)
     # Set only when this run builds the image: a given image or template keeps its own.
     image_revision: str | None = None
-    image_tag = args.image_tag or source_revision
+    image_tag = args.image_tag or (
+        f"{source_revision}-desktop" if surface == "desktop" else source_revision
+    )
 
     print(f"ALK_SOURCE_REVISION={source_revision}")
+    print(f"SURFACE={surface}")
     print(f"DOCKERFILE={dockerfile}")
     print(f"CATALOG={catalog_path}")
     print(f"IMAGE_REPOSITORY={args.image_repository}")
     print(f"IMAGE_TAG={image_tag}")
-    print(f"E2B_TEMPLATE_NAME={args.template_name}")
+    print(f"E2B_TEMPLATE_NAME={template_name_arg}")
     print(f"E2B_CPU_COUNT={args.cpu_count}")
     print(f"E2B_MEMORY_MB={args.memory_mb}")
     print(f"REQUIRED_DISK_GB={args.required_disk_gb}")
@@ -812,6 +952,8 @@ def main() -> int:
             image_tag=image_tag,
             source_revision=image_revision,
             no_cache=args.no_cache,
+            surface=surface,
+            base_image=args.base_image,
         )
         image_reference = image.reference
         image_tag_value = image.tag
@@ -834,7 +976,7 @@ def main() -> int:
     else:
         build, template_reference = publish_e2b_template(
             image_reference=image_reference,
-            template_name=args.template_name,
+            template_name=template_name_arg,
             template_alias=args.template_alias,
             cpu_count=args.cpu_count,
             memory_mb=args.memory_mb,
@@ -854,9 +996,11 @@ def main() -> int:
         api_key=api_key,
         ttl_seconds=args.certification_ttl_seconds,
         required_disk_gb=args.required_disk_gb,
+        surface=surface,
     )
 
-    output = args.output or repo / "dist" / f"e2b-template-{source_revision}.json"
+    manifest_prefix = "e2b-template-desktop" if surface == "desktop" else "e2b-template"
+    output = args.output or repo / "dist" / f"{manifest_prefix}-{source_revision}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     release = {
         "schema_version": "futureagi.e2b-template-release.v1",

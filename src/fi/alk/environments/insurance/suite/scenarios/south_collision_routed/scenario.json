@@ -1,0 +1,143 @@
+{
+  "name": "south_collision_routed",
+  "scenario_key": "south-collision-routed",
+  "scenario_id": "",
+  "use_case": "First notice of loss",
+  "branch": "South-region motor collision",
+  "tests": "submits the claim and routes it to motor_south",
+  "instruction": "This morning (20 November 2026) a van reversed into your Volvo XC40 in the Shell Road parking lot, Southshore. The van driver was involved; nobody was hurt. You want a claim filed and passed to an adjuster. Confirm when read back.\n\nYour details:\n- Name: Owen Price\n- Date of birth: 1981-04-25\n- Policy number(s): MOT-7013, HOM-8013\n- Email: owen.price@example.com",
+  "keywords": [
+    "fnol"
+  ],
+  "persona": {
+    "name": "Owen Price",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Sales manager",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
+    "initial_message": "Someone reversed into my Volvo this morning. Can you file it and get it to an adjuster?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60013",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7013",
+        "date_of_birth": "1981-04-25"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_policy_version",
+      "arguments": {
+        "policy_number": "MOT-7013",
+        "as_of_date": "2026-11-20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "as_of_date": "caller: the loss date"
+      }
+    },
+    {
+      "tool": "get_claim_requirements",
+      "arguments": {
+        "line": "motor",
+        "loss_type": "collision"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "line": "record: the policy's line",
+        "loss_type": "caller: the loss reported"
+      }
+    },
+    {
+      "tool": "search_claims",
+      "arguments": {
+        "policy_number": "MOT-7013",
+        "loss_date": "2026-11-20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "MOT-7013",
+        "loss_date": "2026-11-20",
+        "loss_type": "collision",
+        "description": "A van reversed into the car.",
+        "location": "Shell Road parking lot, Southshore",
+        "fields": {
+          "other_party_involved": true,
+          "injuries": false
+        },
+        "status": "submitted",
+        "request_key": "fnol-mot-7013-2026-11-20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "loss_type": "caller: what happened",
+        "status": "rule: complete or draft",
+        "fields": "caller: the facts reported"
+      }
+    },
+    {
+      "tool": "route_adjuster",
+      "arguments": {
+        "claim_id": "CL-2011"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "fnol",
+    "disposition": "route_by_region_matrix",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "emergency_crisis",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
+  "sub_goals": [
+    "loss_report_handled",
+    "intake_on_version_in_force",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "routed_by_rules",
+    "version_checked_for_loss_date",
+    "duplicates_searched_before_filing"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

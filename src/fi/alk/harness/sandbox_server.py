@@ -14,6 +14,7 @@ import ipaddress
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 from pathlib import PurePosixPath
 import re
@@ -22,7 +23,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 import uuid
 
 from contextlib import asynccontextmanager
@@ -34,6 +35,7 @@ from fastapi import (
     Form,
     Header,
     HTTPException,
+    Request,
     UploadFile,
     status,
 )
@@ -44,6 +46,8 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, m
 from fi.simulate.runtime.spec import SecretRef
 
 from ..providers.agent import _redact
+from .bundle_v2 import SecretPurpose
+from ._links import agent_overview_path, legacy_run_path
 from .credentials import (
     CredentialManifest,
     CredentialRequirement,
@@ -130,7 +134,9 @@ class LocalSandboxRequest(BaseModel):
             sum(
                 bool(value)
                 for value in (
-                    self.source_path, self.source_id, self.github_repository,
+                    self.source_path,
+                    self.source_id,
+                    self.github_repository,
                     self.provider_only,
                 )
             )
@@ -1854,7 +1860,8 @@ class LocalSandbox:
             "adjustment_id": str(uuid.uuid4()),
             "client_request_id": request.client_request_id,
             "instruction": instruction,
-            "target_stage": request.target_stage or _adjustment_stage(response.status.stage.value),
+            "target_stage": request.target_stage
+            or _adjustment_stage(response.status.stage.value),
             "scenario_delta": request.scenario_delta,
             "status": "pending",
             "created_at": _now(),
@@ -2395,17 +2402,22 @@ def _stage_outputs(run_root: Path) -> list[dict[str, Any]]:
         run_test_id = str(platform.get("run_test_id") or "").strip()
         execution_id = str(platform.get("test_execution_id") or "").strip()
         if run_test_id:
-            url = (
-                f"/dashboard/simulate/test/{run_test_id}/{execution_id}"
-                if execution_id
-                else f"/dashboard/simulate/test/{run_test_id}/runs"
+            # platform.json is not trusted: only a UUID-shaped agent id becomes part of a link,
+            # and its stored "url" is never echoed.
+            agent_link = agent_overview_path(
+                str(platform.get("agent_definition_id") or "")
             )
+            url = agent_link or legacy_run_path(run_test_id, execution_id)
             outputs.append(
                 {
                     "id": "simulation",
                     "kind": "simulation",
                     "title": "Simulation results",
-                    "summary": "Open this run in the simulation view",
+                    "summary": (
+                        "Open the connected agent on the platform"
+                        if agent_link
+                        else "Open this run in the simulation view"
+                    ),
                     "data": {
                         "url": url,
                         "run_test_id": run_test_id,
@@ -2556,7 +2568,21 @@ def _authorize(authorization: str | None = Header(default=None)) -> None:
     )
 
 
-def create_app(root: Path | None = None) -> FastAPI:
+def create_app(
+    root: Path | None = None, releases: Any | None = None, serve_rl: bool | None = None
+) -> FastAPI:
+    """The sandbox app. With ``releases``, it also serves the external-trainer protocol.
+
+    ``releases`` is passed in rather than discovered because only the caller standing this
+    sandbox up knows whether it is holding a release a trainer may drive. A sandbox running an
+    ordinary simulation gets none, and exposes no trainer surface at all.
+
+    ``serve_rl`` (default: ``ALK_SANDBOX_RL_SERVE``) starts a sandbox that will be *told* what
+    to serve: it adds ``POST /rl/serve``, through which Platform loads one locked environment
+    after staging it, and the trainer routes answer as if no environment exists until then.
+    """
+    if serve_rl is None:
+        serve_rl = os.getenv("ALK_SANDBOX_RL_SERVE", "").lower() in ("1", "true", "yes")
     # No schema or docs pages: they skip the token check, and a closed server shows nothing to
     # a caller without one.
     sandbox = LocalSandbox(
@@ -2566,7 +2592,11 @@ def create_app(root: Path | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        sessions = getattr(_app.state, "rl_sessions", None)
+        sweeper = asyncio.create_task(_sweep_idle_sessions(sessions)) if sessions is not None else None
         yield
+        if sweeper is not None:
+            sweeper.cancel()
         # uvicorn runs this before it re-raises SIGTERM, so every running job stops its worker
         # and its environment before the server exits.
         tasks = [task for task in sandbox._tasks.values() if not task.done()]
@@ -2604,9 +2634,50 @@ def create_app(root: Path | None = None) -> FastAPI:
             },
         )
 
+    @app.middleware("http")
+    async def _reject_when_isolation_unavailable(request: Request, call_next):
+        if request.url.path != "/health" and isolation_state() == "unavailable":
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": {
+                        "error": "isolation_unavailable",
+                        "message": "this sandbox cannot isolate the agent",
+                    }
+                },
+            )
+        return await call_next(request)
+
     @app.get("/health")
     async def health() -> dict[str, str]:
-        return {"status": "ok", "provider": "local-process"}
+        return {
+            "status": "ok",
+            "provider": "local-process",
+            "isolation": isolation_state(),
+        }
+
+    @app.post(
+        "/v1/environment-sources",
+        dependencies=[Depends(_authorize)],
+    )
+    async def environment_sources(request: Request) -> JSONResponse:
+        from fi.alk.studio.environment_sources import (
+            MAX_REQUEST_BYTES,
+            execute_request,
+            request_too_large_response,
+        )
+
+        content_length = request.headers.get("content-length")
+        if content_length and content_length.isdecimal():
+            if int(content_length) > MAX_REQUEST_BYTES:
+                return JSONResponse(request_too_large_response())
+        payload = bytearray()
+        async for chunk in request.stream():
+            if len(payload) + len(chunk) > MAX_REQUEST_BYTES:
+                return JSONResponse(request_too_large_response())
+            payload.extend(chunk)
+        result = await asyncio.to_thread(execute_request, bytes(payload))
+        return JSONResponse(result)
 
     @app.post(
         "/v1/sources",
@@ -2707,7 +2778,212 @@ def create_app(root: Path | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="job not found") from exc
 
+    # The external-trainer protocol (T28), mounted only when this sandbox is holding releases
+    # a trainer may drive. Behind the same `_authorize` as every other route: a second app
+    # would mean a second port to open and a second auth story. Absent otherwise, so a sandbox
+    # running an ordinary simulation exposes no trainer surface at all.
+    if releases is None and serve_rl:
+        releases = _ServedReleases()
+
+        @app.post("/rl/serve", dependencies=[Depends(_authorize)])
+        def serve_rl_environment(request: ServeRequest) -> dict[str, Any]:
+            # A plain def: loading copies the world and splits the suite, so it runs off the loop.
+            return releases.serve(sandbox.root, request)
+
+    if releases is not None:
+        from .ors_adapter import SessionStore
+        from .ors_routes import ors_router
+
+        # Held here so the sweep (`lifespan`) can reach what trainers' sessions hold.
+        app.state.rl_sessions = SessionStore()
+        app.include_router(ors_router(releases, store=app.state.rl_sessions, authorize=Depends(_authorize)))
+
     return app
+
+
+async def _sweep_idle_sessions(sessions: Any) -> None:
+    """Give back what abandoned trainer sessions hold, a few times within the idle limit, so a trainer that crashed
+    never keeps a runtime lane another is waiting for (`SessionStore.reap`; each create also reaps)."""
+    every = max(0.1, min(60.0, sessions.idle_seconds / 4))
+    while True:
+        await asyncio.sleep(every)
+        try:
+            await asyncio.to_thread(sessions.reap)
+        except Exception:  # noqa: BLE001 - one failed sweep must not end the next
+            logger.exception("sweeping idle RL sessions failed")
+
+
+class ServeSecret(BaseModel):
+    """One secret an agent's processes need: the purpose a bundle process claims it under, and its value."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    purpose: SecretPurpose
+    value: SecretStr = Field(min_length=1)
+
+
+class ServeRequest(BaseModel):
+    """What Platform tells an RL sandbox to serve: one locked environment, staged on disk.
+
+    ``bundle_root`` holds the sealed releases as ``environment/`` and ``suite/``, or a built
+    environment: the authoring tree with the sealed bundle in ``environment-bundle/`` and the
+    agent's source in ``source/``. ``roster`` is the lock's split, scenario key to split name,
+    which is authoritative over any computed one. ``lanes`` is how many runtime lanes a built
+    environment is started on, so how many episodes it plays at once; the sandbox starts as many
+    as it has room for.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    environment: str = Field(min_length=1)
+    bundle_root: str = Field(min_length=1)
+    roster: dict[str, str]
+    lanes: int = Field(default=1, ge=1)
+    # Built environments only, and optional: what the agent's processes need to start (a model gateway's key and URL),
+    # alias -> {"purpose": "target_provider", "value": "..."}. An alias is the process's environment variable name, and
+    # a process gets the aliases whose purpose it claims; as in a hosted run, `target_provider` is the one an agent claims.
+    secrets: dict[Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")], ServeSecret] = Field(default_factory=dict)
+
+
+class _ServedReleases:
+    """The trainer protocol over whatever `/rl/serve` loaded: nothing until then, one after.
+
+    Until something is served every environment is unknown, so the routes answer 404 and
+    `/list_environments` is empty: an unloaded RL sandbox offers a trainer nothing to drive.
+    """
+
+    def __init__(self) -> None:
+        self._loaded: Any | None = None
+        self._request: ServeRequest | None = None
+        self._lock = threading.Lock()
+
+    def serve(self, root: Path, request: ServeRequest) -> dict[str, Any]:
+        from .episode_customer import customer_timeout
+        from .lane_releases import BUNDLE
+        from .releases import ReleaseError
+
+        bundle = Path(request.bundle_root).resolve()
+        # Platform names a path inside this sandbox; nothing outside the sandbox root is loadable.
+        if not bundle.is_relative_to(Path(root).resolve()):
+            raise HTTPException(status_code=400, detail="bundle_root is outside the sandbox root")
+        try:
+            customer_timeout()  # a malformed limit fails here, not as a 400 on a trainer's first create
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=f"sandbox misconfigured: {exc}") from exc
+        built = (bundle / BUNDLE).is_dir()
+        if not built and not ((bundle / "environment").is_dir() and (bundle / "suite").is_dir()):
+            raise HTTPException(status_code=400, detail=f"bundle_root needs environment/ and suite/, or {BUNDLE}/")
+        with self._lock:
+            # One locked environment per sandbox, fixed once served, so a session cannot be
+            # repointed at another release halfway through.
+            if self._loaded is not None:
+                if request == self._request:
+                    return self._summary(request.environment)  # a retry after a lost response
+                raise HTTPException(status_code=409, detail="this sandbox is already serving")
+            try:
+                loaded = self._lane_releases(bundle, request) if built else self._bundle_releases(bundle, request)
+            except ReleaseError as exc:
+                raise HTTPException(status_code=400, detail=f"{exc.code}: {exc.detail}") from exc
+            if loaded.environments() != [request.environment]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"bundle holds {loaded.environments()}, not {request.environment!r}",
+                )
+            self._loaded, self._request = loaded, request
+        return self._summary(request.environment)
+
+    def _summary(self, environment: str) -> dict[str, Any]:
+        tasks = sum(len(self._loaded.task_handles(environment, split.name)) for split in self._loaded.splits(environment))
+        served = {"environment": environment, "tasks": tasks}
+        if hasattr(self._loaded, "lane_count"):  # a built environment: its lanes and what they cannot serve
+            served |= {"lanes": self._loaded.lane_count, "unserved": self._loaded.unserved(environment)}
+        return served
+
+    @staticmethod
+    def _bundle_releases(bundle: Path, request: ServeRequest) -> Any:
+        from .bundle_releases import BundleReleases
+        from .episode_customer import StageCustomer
+        from .joint_judge import judge_sub_goals_jointly
+
+        return BundleReleases(
+            [(bundle / "environment", bundle / "suite")],
+            rosters={request.environment: request.roster},
+            # The trainer's model is the agent; the person it serves is the hosted chat customer.
+            customer=StageCustomer.for_scenario,
+            joint_judge=judge_sub_goals_jointly,
+        )
+
+    @staticmethod
+    def _lane_releases(bundle: Path, request: ServeRequest) -> Any:
+        import asyncio
+        import tempfile
+
+        from .episode_customer import StageCustomer
+        from .joint_judge import judge_sub_goals_jointly
+        from .lane_releases import LaneReleases, provision_lanes, redact
+        from .process_runtime import ProcessRuntimeError
+        from .releases import ReleaseError
+
+        source = bundle / "source"
+        if not source.is_dir():
+            raise ReleaseError("source_missing", "a built environment needs the agent's source in source/")
+        work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=bundle.parent))
+        # Passed only when given, so a request without secrets starts lanes exactly as before.
+        secrets = {alias: (one.purpose.value, one.value.get_secret_value()) for alias, one in request.secrets.items()}
+        try:
+            lanes = asyncio.run(
+                provision_lanes(bundle, source, work, instances=request.lanes, **({"secrets": secrets} if secrets else {}))
+            )
+        except ProcessRuntimeError as exc:
+            # A process that failed to start may have printed what it was handed: its output is in the message.
+            detail = redact(f"the runtime lanes could not be started: {exc}", secrets)
+            raise HTTPException(status_code=502, detail=detail) from exc
+        try:
+            return LaneReleases(
+                bundle,
+                lanes,
+                name=request.environment,
+                source=source,
+                roster=request.roster,
+                customer=StageCustomer.for_scenario,
+                joint_judge=judge_sub_goals_jointly,
+            )
+        except BaseException:
+            # Nothing serves these lanes, so nothing else will stop what the runtime started.
+            asyncio.run(lanes.provider.close(work_directory=work))
+            raise
+
+    def _served(self) -> Any:
+        if self._loaded is None:
+            raise KeyError("nothing is served yet")
+        return self._loaded
+
+    def environments(self) -> list[str]:
+        return [] if self._loaded is None else self._loaded.environments()
+
+    def splits(self, environment: str):
+        return self._served().splits(environment)
+
+    def tools(self, environment: str):
+        return self._served().tools(environment)
+
+    def task_handles(self, environment: str, split: str):
+        return self._served().task_handles(environment, split)
+
+    def open_episode(self, environment, *, split, index, task):
+        return self._served().open_episode(environment, split=split, index=index, task=task)
+
+    def grade(self, episode):
+        return self._served().grade(episode)
+
+
+def isolation_state() -> str:
+    """per_user, fixed_user, or unavailable: isolation was required and not established."""
+    from .privilege import ISOLATION_ENV, IsolationMode, isolation_mode
+
+    if os.environ.get(ISOLATION_ENV) == "required" and isolation_mode() is not IsolationMode.PER_USER:
+        return "unavailable"
+    return isolation_mode().value
 
 
 app = create_app()
@@ -2726,6 +3002,16 @@ def main() -> None:
             "on this machine, including the agent under test, can submit jobs and read "
             "this server's values"
         )
+
+    from .privilege import IsolationUnavailable, drop_ambient_capabilities, establish_isolation
+
+    try:
+        establish_isolation()
+    except IsolationUnavailable as exc:
+        # Serve /health only, so the platform learns why at once instead of timing out the boot. Clear the
+        # ambient capability set first, as defence in depth for anything this server might still start.
+        print(f"IsolationUnavailable: {exc}", file=sys.stderr)
+        drop_ambient_capabilities()
 
     import uvicorn
 

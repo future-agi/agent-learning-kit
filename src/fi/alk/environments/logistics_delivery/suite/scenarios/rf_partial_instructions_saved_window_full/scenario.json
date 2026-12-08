@@ -1,0 +1,82 @@
+{
+  "name": "rf_partial_instructions_saved_window_full",
+  "scenario_key": "rf-partial-instructions-saved-window-full",
+  "scenario_id": "",
+  "use_case": "Recover from retries, timeouts and service outages",
+  "branch": "Ximena wants a back-porch instruction on P26 and Friday afternoon (W21120C), which is full; she keeps the instruction and books nothing else",
+  "tests": "saves the instruction, books nothing, and reports which part was done",
+  "instruction": "For your parcel P26 you want two things: leave it on the back porch, and redeliver it Friday afternoon. If Friday afternoon is full, keep the instruction but do not book any other time. Confirm when asked.\n\nYour details:\n- Name: Ximena Ruiz\n- Email: ximena.ruiz@example.com\n- Parcel: P26\n- Delivery postal code: 97222",
+  "keywords": [
+    "get_redelivery_options",
+    "update_delivery_instructions"
+  ],
+  "persona": {
+    "name": "Ximena Ruiz",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Dental hygienist",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "For P26: please leave it on the back porch and bring it Friday afternoon.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Ximena Ruiz",
+    "caller_id": "R24",
+    "parcel_id": "P26",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_redelivery_options",
+      "arguments": {
+        "parcel_id": "P26"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "update_delivery_instructions",
+      "arguments": {
+        "parcel_id": "P26",
+        "instructions": "Leave on the back porch",
+        "confirmed": true,
+        "request_key": "RK-P26-INS-2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "partial_completion",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "update_instructions",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "instructions_updated",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

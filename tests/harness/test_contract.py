@@ -1,7 +1,12 @@
 import pytest
 from pydantic import ValidationError
 
-from fi.alk.harness.contract import AgentContract, RuntimeInterface, validate_contract
+from fi.alk.harness.contract import (
+    AgentContract,
+    RuntimeInterface,
+    _unfillable_placeholders,
+    validate_contract,
+)
 
 
 def test_response_path_schema_describes_supported_selector_in_authoring_and_repair(tmp_path):
@@ -22,6 +27,52 @@ def test_response_path_schema_describes_supported_selector_in_authoring_and_repa
     assert _select_response_value(payload, "output.-1.content.0.text") == "answer"
     with pytest.raises(ValueError, match="response_path segment not found"):
         _select_response_value(payload, "output[-1].content[0].text")
+
+
+@pytest.mark.parametrize("placeholder", ["{{alk.user_message}}", "{{ new_message_content }}"])
+def test_adk_request_template_rejects_a_placeholder_the_renderer_cannot_fill(placeholder):
+    # An ADK `POST /run` body whose text was `{{alk.user_message}}` validated and was sent to the
+    # agent literally on every turn, so the simulated customer never spoke.
+    from fi.simulate.agent.wrappers.http import _render_template
+
+    def adk(text):
+        return {
+            "kind": "http",
+            "port": 8000,
+            "path": "/run",
+            "protocol": "json_template",
+            "request_template": {
+                "app_name": "memory_agent",
+                "user_id": "{{thread_id}}",
+                "session_id": "{{thread_id}}",
+                "new_message": {"role": "user", "parts": [{"text": text}]},
+            },
+        }
+
+    # A sealed contract is parsed again on every call, so parsing still loads it; authoring and
+    # save refuse it, naming the token.
+    contract = AgentContract.model_validate(
+        {
+            "agent": "memory",
+            "real_use_cases": ["remember a preference"],
+            "runtime": {"interface": adk(placeholder)},
+        }
+    )
+    problems = [
+        p for p in validate_contract(contract) if "runtime_http_request_unknown_placeholders" in p
+    ]
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(
+        f"runtime_http_request_unknown_placeholders: {placeholder.strip('{}')}:"
+    ), problems
+
+    interface = RuntimeInterface.model_validate(adk("{{new_message_content}}"))
+    assert _unfillable_placeholders(interface) == set()
+    body = _render_template(
+        interface.request_template, {"thread_id": "t1", "new_message_content": "Where is my order?"}
+    )
+    assert body["new_message"]["parts"][0]["text"] == "Where is my order?"
+    assert body["user_id"] == body["session_id"] == "t1"
 
 
 def test_generic_http_contract_rejects_unbound_or_forward_template_variables():
@@ -398,3 +449,23 @@ def test_every_authoring_stage_reads_each_worker_s_limits_and_the_subject_its_ch
     assert "its own channel to the world" in brief
     # With no workers, nothing about them.
     assert "WORKERS" not in AgentContract.model_validate({"agent": "solo"}).brief()
+
+
+def test_a_use_case_and_rule_removed_after_the_reading_reach_every_stage_over_the_agent_s_prompt() -> None:
+    approved = AgentContract.model_validate(
+        {
+            "agent": "bookings",
+            "system_prompt_excerpt": "You book tables and cancel bookings. Never quote a deposit.",
+            "real_use_cases": ["Book a table"],
+            "amendments": [
+                "use case removed - Cancel a booking: removed in the design review",
+                "rule removed - Never quote a deposit: removed in the design review",
+            ],
+        }
+    )
+    brief = approved.brief()
+    changed = brief.split("CHANGED SINCE THE AGENT WAS READ", 1)
+    assert len(changed) == 2 and "THE AGENT'S OWN PROMPT" in changed[1]
+    assert "  - use case removed - Cancel a booking: removed in the design review" in changed[1]
+    assert "  - rule removed - Never quote a deposit: removed in the design review" in changed[1]
+    assert "CHANGED SINCE" not in AgentContract.model_validate({"agent": "solo"}).brief()

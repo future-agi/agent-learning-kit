@@ -57,6 +57,8 @@ _CHAT_ENV = frozenset(
         "CLOUD_ML_REGION",
         "ALK_STAGE_IDLE_TIMEOUT_SECONDS",
         "ALK_STAGE_IDLE_RETRIES",
+        # Not a credential: it tells the worker's usage records who pays for the simulator.
+        "ALK_SIMULATOR_FUNDING",
     }
 )
 
@@ -66,18 +68,29 @@ class IsolatedChatCallRunner:
     stops_at_turn_boundary = True
 
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
-        from .call_runner import TrialRecords, sealed_seed
+        from .call_runner import TrialRecords, is_site_bundle, sealed_seed
 
         self._adapter = adapter
         self._context = context
+        self._is_site = is_site_bundle(
+            context.bundle_dir, metadata=getattr(context.job, "metadata", None)
+        )
         # Each trial runs in a worker of its own, so whether it started from the seed is read here, before its setup.
-        self._records = TrialRecords(sealed_seed(context.work_directory))
+        self._records = TrialRecords(
+            sealed_seed(context.work_directory),
+            require_sealed_seed=self._is_site,
+        )
+        self._reset_ms: dict[int, int] = {}
 
-    async def before_setup(self, runtime: EnvironmentRuntime) -> None:
+    async def before_setup(
+        self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+    ) -> dict[str, Any] | None:
         """Read the trial's start on its reset world, before the scenario's setup writes."""
-        world_db = runtime.endpoints.get("world_db")
-        dsn = world_db.address if world_db is not None and world_db.protocol == "postgres" else None
-        await asyncio.to_thread(self._records.before_setup, id(runtime), dsn)
+        from .call_runner import record_before_setup
+
+        return await record_before_setup(
+            self._records, self._reset_ms, runtime, reset_ms=reset_ms
+        )
 
     async def run(
         self,
@@ -105,9 +118,32 @@ class IsolatedChatCallRunner:
         mode = isolation_mode()
         # Under per-user isolation the tool handlers, and the agent code they import, run in a
         # child of their own; the worker gets its socket and never the source.
-        handlers = await asyncio.to_thread(handler_child_for, context, runtime)
-        handler_fd = handlers.sock.fileno() if handlers is not None else None
+        startup = asyncio.create_task(asyncio.to_thread(handler_child_for, context, runtime))
         try:
+            handlers = await asyncio.shield(startup)
+        except asyncio.CancelledError:
+            # Cancelling this call cannot stop the thread. Retain ownership even if
+            # another cancellation arrives while waiting to close its child.
+            while not startup.done():
+                try:
+                    await asyncio.wait({startup})
+                except asyncio.CancelledError:
+                    continue
+            if not startup.cancelled() and startup.exception() is None:
+                handlers = startup.result()
+                if handlers is not None:
+                    handlers.close()
+            raise
+        try:
+            handler_fd = handlers.sock.fileno() if handlers is not None else None
+            start_state = self._records.start_of(id(runtime))
+            reset_ms = self._reset_ms.pop(id(runtime), None)
+            if (
+                isinstance(start_state, dict)
+                and reset_ms is not None
+                and "reset_ms" not in start_state
+            ):
+                start_state = {**start_state, "reset_ms": reset_ms}
             result = await run_json_worker(
                 "fi.alk.harness.chat_worker",
                 {
@@ -129,7 +165,7 @@ class IsolatedChatCallRunner:
                         scenario, "source_scenario_key", None
                     ),
                     "scenario_id": scenario.scenario_id,
-                    "start": self._records.start_of(id(runtime)),
+                    "start": start_state,
                 },
                 environ=environ,
                 work_directory=context.work_directory / "chat-workers",
@@ -243,6 +279,8 @@ class _UsageCollector:
         self.records.append({**facts, "occurred_at": facts["occurred_at"].isoformat()})
 
 
+
+
 class _ArtifactCollector:
     def __init__(self) -> None:
         self.artifacts: list[dict[str, Any]] = []
@@ -263,6 +301,8 @@ class _ArtifactCollector:
 
 async def main() -> None:
     from .chat_call_runner import HostedChatCallRunner
+    from .hosted_agent import CONNECTOR as HOSTED_AGENT
+    from .hosted_agent import HostedAgentCallRunner
     from .job import HarnessJob
     from .retell_chat_call_runner import RetellChatCallRunner
 
@@ -302,11 +342,10 @@ async def main() -> None:
             if handler_fd is not None
             else None,
         )
-        runner_type = (
-            RetellChatCallRunner
-            if job.agent.connector == "retell_chat"
-            else HostedChatCallRunner
-        )
+        runner_type = {
+            "retell_chat": RetellChatCallRunner,
+            HOSTED_AGENT: HostedAgentCallRunner,
+        }.get(job.agent.connector, HostedChatCallRunner)
         runtime = EnvironmentRuntime.model_validate(payload["runtime"])
         runtime._local_auth_values = dict(payload.get("local_auth_values", {}))
         runner = runner_type(collector, context)
@@ -343,8 +382,7 @@ async def main() -> None:
         result = {"error": USER_CANCELED, "error_code": USER_CANCELED}
     except Exception as exc:  # noqa: BLE001 - return a secret-safe worker failure
         result = {"error": type(exc).__name__}
-    if usage.records:
-        result["usage"] = usage.records
+    result["usage"] = usage.records
     fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as stream:
         json.dump(result, stream, default=str)

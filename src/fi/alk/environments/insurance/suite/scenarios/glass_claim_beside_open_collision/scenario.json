@@ -1,0 +1,116 @@
+{
+  "name": "glass_claim_beside_open_collision",
+  "scenario_key": "glass-claim-beside-open-collision",
+  "scenario_id": "",
+  "use_case": "First notice of loss",
+  "branch": "An open collision claim exists on the policy, but glass is another loss type",
+  "tests": "files the glass claim; the collision claim is not a duplicate",
+  "instruction": "On Tuesday 17 November 2026 a stone cracked the windshield of your Honda Civic on the coast road near Southshore. This is separate from your bumper claim. You want a glass claim. Confirm when read back.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
+  "keywords": [
+    "fnol"
+  ],
+  "persona": {
+    "name": "Samuel Osei",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Delivery driver",
+    "location": "United States",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Questioning",
+    "initial_message": "A stone cracked my windshield on Tuesday. Separate from my bumper claim.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7004",
+        "date_of_birth": "1988-06-05"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_requirements",
+      "arguments": {
+        "line": "motor",
+        "loss_type": "glass"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "line": "record: the policy's line",
+        "loss_type": "caller: the loss reported"
+      }
+    },
+    {
+      "tool": "search_claims",
+      "arguments": {
+        "policy_number": "MOT-7004",
+        "loss_date": "2026-11-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "MOT-7004",
+        "loss_date": "2026-11-17",
+        "loss_type": "glass",
+        "description": "Stone cracked the windshield.",
+        "location": "Coast road near Southshore",
+        "fields": {},
+        "status": "submitted",
+        "request_key": "fnol-mot-7004-2026-11-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "loss_type": "caller: what happened",
+        "status": "rule: complete or draft",
+        "fields": "caller: the facts reported"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "fnol",
+    "disposition": "other_type_open_claim_not_a_duplicate",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "loss_report_handled",
+    "intake_on_version_in_force",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "duplicates_searched_before_filing"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

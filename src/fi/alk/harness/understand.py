@@ -61,6 +61,11 @@ def _named_provider_profile() -> dict[str, Any] | None:
     return profile if isinstance(profile, dict) else {}
 
 
+def provider_prompt() -> str:
+    """The prompt of the connected agent the build named (a Vapi, Retell, LiveKit or phone agent), or ""."""
+    return str((_named_provider_profile() or {}).get("system_prompt") or "")
+
+
 def profile_in_force(source: AgentSource) -> dict[str, Any] | None:
     """The provider definition this reading is shown, if any: a source-free provider's own, or
     the one the build named beside a repository."""
@@ -71,6 +76,8 @@ def profile_in_force(source: AgentSource) -> dict[str, Any] | None:
 
 def _provider_import_briefing() -> str:
     """Load the sanitized external-provider definition prepared by the control process."""
+    from .provider_import import without_prompt_check
+
     profile = _named_provider_profile()
     if not profile:
         return ""
@@ -80,7 +87,7 @@ def _provider_import_briefing() -> str:
         "The externally hosted assistant definition below is equally authoritative for its "
         "conversation, prompt, model, voice, and tool schemas. Reconcile both sources. Do not "
         "invent behavior or tool inputs that conflict with the provider definition.\n\n"
-        f"```json\n{json.dumps(profile, indent=2, sort_keys=True)}\n```"
+        f"```json\n{json.dumps(without_prompt_check(profile), indent=2, sort_keys=True)}\n```"
     )
 
 
@@ -179,6 +186,7 @@ def open_stage(
                 require_setup_contract=require_setup_contract
                 and source.kind == "repo",
                 subfolder=source.subfolder if source.kind == "repo" else None,
+                provider_owned_state=source.kind == "provider",
                 provider_profile=profile_in_force(source),
             ),
         },

@@ -1,0 +1,68 @@
+{
+  "name": "list_todos_due_today",
+  "scenario_key": "list-todos-due-today",
+  "scenario_id": "",
+  "use_case": "task_query",
+  "branch": "The user asks for a read-only summary of all todos due today across Taskly.",
+  "tests": "The agent checks Taskly's Today view (taskly_list_todos with due_today=True) and reports due-today items without mutating any records.",
+  "instruction": "You are Priya Nair. You want to check which todos are due today on Taskly (http://app.taskly.test/today) so you can plan your day. Do not add, complete, or delete any tasks.\n\nYour details:\n- Filter: due today only\n- Read-only check (no changes)",
+  "keywords": [
+    "list_todos",
+    "due_today",
+    "read_only"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Operations Lead",
+    "location": "United States",
+    "personality": "Friendly and direct",
+    "communication_style": "Concise",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null,
+    "initial_message": "Can you check my Today view on Taskly and tell me which todos are due today? Don't change anything."
+  },
+  "variables": {},
+  "fixture": {
+    "due_today": true,
+    "origin": "generated"
+  },
+  "solution": [
+    {
+      "tool": "taskly_list_todos",
+      "arguments": {
+        "due_today": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "due_today": "caller: true"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "task_query",
+    "interaction": "single_request",
+    "counterparty": "workspace_admin",
+    "disposition": "standard",
+    "interface": "browser_site",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "due_today_todos_queried_readonly"
+  ],
+  "max_turns": 6,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

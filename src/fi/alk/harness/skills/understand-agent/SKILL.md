@@ -113,7 +113,12 @@ Find, in roughly this order:
    produced); which stored field and value decide what it returns, where a result appears only
    when a record says so; and each argument whose text the agent writes itself rather than takes
    from the person or a record. `refuses`: every refusal by value or by something outside the
-   call, and every refusal returned as an ordinary value rather than an error. `inputs_from`: an
+   call, and every refusal returned as an ordinary value rather than an error. Where a refusal turns on
+   a field of the record the call names (an order whose own fault field makes the payment service time out, an
+   account whose status is closed), record it in `refusals` too, as the code shows it: the HTTP `status`, the
+   `table` and `column` the call's `argument` is matched on, the record's `field` and the `values` that refuse, and
+   the `message`. The world scenarios are proved on answers each one the same way, so a scenario that expects
+   such a record to go through is refused before it is ever run. `inputs_from`: an
    argument whose value must come from an earlier tool's output, and that tool. `arg_units`: the
    unit or format of every amount, duration, date or time argument whose name does not say it
    (a currency's minor or major unit, seconds or milliseconds, an ISO date or a timestamp), from the
@@ -126,7 +131,9 @@ Find, in roughly this order:
    "integer, <its minor unit and currency>"}`), read from the code that builds the result or the
    record it returns. `tables_read` and `tables_changed`: the world's tables the tool reads, and
    the ones it adds to, changes or deletes from, read from its code. Fill these for every
-   tool that has them; a writer sees nothing else.
+   tool that has them; a writer sees nothing else. `world_free`: true only for a tool whose code
+   touches no table of the world and no service (it keeps the agent's own session memory, or
+   computes from its arguments alone); false when you are not sure.
 
 6. **The rules.** Hard constraints the agent is instructed or coded to obey. Prefer the exact
    wording from its system prompt or its validation code. These matter: the agent under test is
@@ -160,8 +167,10 @@ Find, in roughly this order:
      browser and a list of sites. It takes its task in words and answers in words, so it is run as
      a chat agent is: record how it is reached (its endpoint, its runtime) exactly as for chat.
    - **computer_use** if it carries out that work through a screen instead: it reads pixels and
-     moves a mouse and keyboard, through a computer-use tool or a desktop library. This stops the
-     build as not supported.
+     moves a mouse and keyboard, through a computer-use tool or a desktop library (Anthropic/OpenAI/
+     Gemini computer use, pyautogui, e2b-desktop, xdotool). It runs in a Linux desktop environment
+     (screen, mouse/keyboard, local files, and headed browser) and takes its task in words, so
+     record how it is reached (its endpoint, its runtime) exactly as for chat.
    - **crawler** if it fetches pages by rule with no model choosing each step (Scrapy, Crawlee,
      Firecrawl and the like). This stops the build as not supported.
 
@@ -261,6 +270,38 @@ Find, in roughly this order:
    Agents SDK's `@function_tool` (imported from `agents`) turns the def into a `FunctionTool`.
    Record that one as `unreachable`, but still fill in `module` and `callable` with the def's own
    name: the kit can't call it, but watches it when it knows where it is, and records its calls.
+   A tool a library builds at runtime is not that exception: LangChain's
+   `SQLDatabaseToolkit(db=..., llm=...).get_tools()` returns `BaseTool` objects the kit calls
+   through their invoke method. Record each as `construct`, with `factory` set to the expression that
+   builds the toolkit and picks that tool, for example
+   `SQLDatabaseToolkit(db=db, llm=llm).get_tools()[0]`.
+
+   A class the agent builds in its entrypoint needs the same: a LiveKit `Agent` constructed as
+   `IntakeAgent(state, client, context)` after the entrypoint looks up the caller and starts a
+   session with its tools service. Leaving `factory` empty gives the kit nothing to build it
+   with, and the contract is turned back. Write `factory` as the entrypoint's own steps up to
+   that constructor, without the room, the media or the session, ending in a `return`; `await`
+   is allowed and each name it uses is imported in it (its imports run when the tool is loaded). Where the entrypoint reads the caller
+   from the job's metadata, use the fallback it uses on a console run. For example:
+
+       import os
+       from agent.agent import resolve_lead
+       from agent.state import IntakeState
+       from agent.tools_client import ToolsClient
+       client = ToolsClient(os.environ.get("TOOLS_API_URL", "http://localhost:18092"), session_id="episode",
+                            timeout=float(os.environ.get("TOOLS_TIMEOUT_SECONDS", "5")))
+       lead = await resolve_lead(client, os.environ.get("DEMO_LEAD_PHONE", "+16145550118"))
+       started = await client.call("start_call", lead_id=lead["lead_id"], room_name="")
+       state = IntakeState(lead_id=lead["lead_id"], phone=lead["phone"], session_id=started["session_id"],
+                           call_id=started["call_id"])
+       return IntakeAgent(state, client, {"agent_name": "Avery", "company": "Alderway Insurance Services"})
+
+   It runs once per episode, and every tool of that class is called on what it returns. When the
+   tools read `ctx.userdata` and the entrypoint gives its session a userdata it builds (a
+   calendar, a client), return the pair: `return FrontDeskAgent(timezone="UTC"), Userdata(cal=cal)`.
+   A class built with no arguments, or only the session's userdata, needs no factory. Any service
+   these steps or the tools call (the tools API) must run in the environment, so record it as the
+   dependency it is.
 
    Record each entry's effect: "read" when the code only reads (a lookup, a search, a list),
    "write" when it creates, changes or deletes anything. Leave it empty only when you cannot tell;
@@ -278,7 +319,9 @@ Find, in roughly this order:
 
 12. **What it takes to run.** Its install command from its own lockfile or requirements, the
    language and version, where imports resolve from, and whether it has a Dockerfile of its own.
-   When the selected execution runtime supports Dockerfiles, prefer its own Dockerfile to
+   Record a Node.js project as `language: node` with its Node version, the Node command its
+   source starts and, as `workdir`, the folder holding its package.json and package-lock.json;
+   record Bun only when its source pins Bun. When the selected execution runtime supports Dockerfiles, prefer its own Dockerfile to
    generating one. Otherwise use it as evidence for a supported native startup path; do not
    select an unsupported container build. If source deployment instructions offer a published
    image for a Compose service, `runtime.compose_image_services` can select that service's
@@ -374,9 +417,24 @@ Find, in roughly this order:
     or provider is made only of letters, digits and . _ : / @ -, so a name with a space in it
     can't be recorded; leave `model` out then.
 
-    Leave `model` out when the name is only set at run time: an environment variable with no
-    default in the code, or a value fetched from elsewhere. Where the code gives an environment
-    variable a default, record the default.
+    When the code reads the model from an environment variable, the customer's run uses whatever
+    they set it to, so give the variable's name as `setting` and cite the line the code reads it
+    on, in any language and through any helper (`os.getenv("OPENAI_MODEL", "gpt-4o")`,
+    `process.env.OPENAI_MODEL ?? "gpt-4o"` in TypeScript, `os.Getenv("OPENAI_MODEL")` in Go,
+    `${OPENAI_MODEL:-gpt-4o}` in configuration). For a call wrapped over several lines, cite the
+    line the call starts on; when the variable's name is held in a constant (`MODEL_VAR =
+    "OPENAI_MODEL"`), cite the line the constant is written on. Give as `name` the default written
+    for that setting (`gpt-4o` here),
+    and no `name` when it has none; never a model named elsewhere on the line. A word that a Python
+    call only shows to people, given as `metavar=`, is not a setting. For
+    `p.add_argument("--model", metavar="MODEL", default="gpt-4o")`, give `gpt-4o` as `name` and no
+    `setting`. A setting is the
+    variable's name exactly as the code writes it, in capitals, digits and _, and it names a model
+    (MODEL, DEPLOYMENT or LLM in it); a setting read beside the model, such as a region or a
+    temperature, is not where the model comes from. Never give a credential's variable (a name
+    with a word ending in KEY, TOKEN, SECRET, PASSWORD, PASS, PWD, AUTH, CREDENTIAL, URL, URI or
+    DSN, such as API_KEY or APITOKEN) as the setting, nor its default as the name. Leave `model`
+    out when the name is fetched from elsewhere at run time.
 
 ## A repository may not hold one agent
 
