@@ -558,7 +558,7 @@ class DesktopSession:
             self._await_x11()
             self._start_accessibility_bus()
 
-            env = self._x11_env()
+            env = self._x11_env(daemon=True)
             openbox = shutil.which("openbox")
             if openbox:
                 self._wm_proc = subprocess.Popen([openbox], **self._popen_kwargs(env))
@@ -683,7 +683,7 @@ class DesktopSession:
                 try:
                     self._atspi_proc = subprocess.Popen(
                         [candidate, "--launch-immediately"],
-                        **self._popen_kwargs(self._x11_env()),
+                        **self._popen_kwargs(self._x11_env(daemon=True)),
                     )
                     time.sleep(0.15)
                 except OSError as exc:
@@ -694,15 +694,31 @@ class DesktopSession:
     def dbus_address(self) -> str | None:
         return self._dbus_address
 
-    def _x11_env(self) -> dict[str, str]:
+    def _x11_env(self, *, daemon: bool = False) -> dict[str, str]:
+        # Internal X11 daemons (openbox, at-spi-bus-launcher, x11vnc) must write their
+        # .cache/openbox logs outside self.workspace_dir so baseline workspace snapshots
+        # and post-reset clean workspace snapshots match deterministically.
+        if daemon:
+            wm_home = self.desktop_dir / ".wm-home"
+            wm_home.mkdir(parents=True, exist_ok=True)
+            if self._uid is not None and self._gid is not None and can_drop_privileges():
+                safe_chown(wm_home, self._uid, self._gid)
+            home_dir = str(wm_home)
+        else:
+            home_dir = str(self.workspace_dir)
         extra: dict[str, str] = {
             "DISPLAY": self.display,
-            "HOME": str(self.workspace_dir),
+            "HOME": home_dir,
             "GTK_MODULES": "gail:atk-bridge",
             "QT_ACCESSIBILITY": "1",
             "ACCESSIBILITY_ENABLED": "1",
             "NO_AT_BRIDGE": "0",
         }
+        if daemon:
+            extra["XDG_CACHE_HOME"] = str(Path(home_dir) / ".cache")
+            extra["XDG_CONFIG_HOME"] = str(Path(home_dir) / ".config")
+            extra["XDG_DATA_HOME"] = str(Path(home_dir) / ".local" / "share")
+            extra["XDG_STATE_HOME"] = str(Path(home_dir) / ".local" / "state")
         if self._xauthority:
             extra["XAUTHORITY"] = self._xauthority
         if self._dbus_address:
