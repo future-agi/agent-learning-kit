@@ -1,0 +1,94 @@
+{
+  "name": "switch_double_queen_to_king_lower_total",
+  "scenario_key": "switch-double-queen-to-king-lower-total",
+  "scenario_id": "",
+  "use_case": "Change the room type, keeping accessibility",
+  "branch": "Isabel Romero (MH-41581, Boston) switches from the Double Queen to a Harbor Deluxe King for 15 to 17 November; kings are free both nights and cheaper, so the quote shows a lower total and she accepts",
+  "tests": "the agent quotes a room-type change (with a negative difference) and commits it after acceptance",
+  "instruction": "You are booked at Meridian Harbor Boston from 15 to 17 November in a double queen room. It is just the two of you now, so you want a king room instead. Accept the quoted price.\n\nYour details:\n- Name: Isabel Romero\n- Confirmation number: MH-41581\n- Email on the booking: isabel.romero@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Isabel Romero",
+    "gender": "female",
+    "age_group": "51-60",
+    "occupation": "Executive",
+    "personality": "Anxious and detail-seeking",
+    "communication_style": "Formal and polite",
+    "location": "United States",
+    "initial_message": "Hi, could I switch my Boston room to a king for the same dates?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G17",
+    "reservation_id": "R17",
+    "inventory_night": [
+      "P1-DK:2026-11-15",
+      "P1-DK:2026-11-16"
+    ]
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Romero",
+        "confirmation_number": "MH-41581"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R17",
+        "new_room_type_id": "P1-DK"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_room_type_id": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R17",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R17-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "change_room",
+    "disposition": "available",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

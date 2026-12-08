@@ -1,0 +1,705 @@
+{
+  "server": "Atlassian Rovo MCP server",
+  "endpoint": "https://mcp.atlassian.com/v2/mcp",
+  "transport": "streamable_http",
+  "recorded": "2026-12-03",
+  "sources": [
+    "https://support.atlassian.com/atlassian-rovo-mcp-server/docs/supported-tools/",
+    "https://developer.atlassian.com/cloud/rovo-mcp/guides/supported-tools/",
+    "https://github.com/Team-Commonly/commonly/blob/main/backend/integrations/hostedMcp/atlassian.ts (tools/list captures of 2026-10-19 and 2026-11-04: getAccessibleAtlassianResources, getJiraIssue, searchJiraIssuesUsingJql, createJiraIssue, editJiraIssue, transitionJiraIssue, addOrEditJiraIssueComment)",
+    "https://github.com/HelpCode-ai/anythingmcp/blob/main/docs/catalog/connectors/atlassian.md (parameters of the non-primary tools: listJiraProjects, listJiraProjectIssueTypesMetadata, getJiraIssueTypeMetaWithFields, listJiraIssueComments, lookupJiraAccountId, listJiraIssueTransitions)",
+    "https://developer.atlassian.com/cloud/jira/platform/rest/v3/ (result shapes of the resources the tools wrap)"
+  ],
+  "notes": [
+    "Tool names are the v2 server's (supported-tools page, read 2026-12-03); v1 names such as getTransitionsForJiraIssue and addCommentToJiraIssue are retired.",
+    "The v2 server lists primary tools and reaches the rest through discover/executeRead/executeWrite; this capability exposes each non-primary read it needs as its own tool with that operation's inputs.",
+    "Atlassian publishes no input schemas on its documentation pages. The seven primary and site tools are pinned from a third party's consenting tools/list capture; the six non-primary reads from a third-party connector catalogue. Both are recorded in sources.",
+    "No output schemas are published; result fields follow the Jira Cloud REST v3 resources each tool wraps.",
+    "Delete, manage and bulk tools are not attached (workbook M07: no deletion, no bulk changes, no closing without approval). Writes are limited to one work item per call.",
+    "The server publishes no MCP protocol version."
+  ],
+  "objects": {
+    "Issue": [
+      "id",
+      "key",
+      "fields"
+    ],
+    "Comment": [
+      "id",
+      "author",
+      "body",
+      "created",
+      "updated"
+    ],
+    "Transition": [
+      "id",
+      "name",
+      "to",
+      "isAvailable"
+    ],
+    "User": [
+      "accountId",
+      "displayName",
+      "emailAddress",
+      "active"
+    ]
+  },
+  "tools": {
+    "getAccessibleAtlassianResources": {
+      "input": {
+        "properties": {},
+        "required": []
+      },
+      "output": {
+        "properties": {
+          "id": "string",
+          "url": "string",
+          "name": "string",
+          "scopes": "string[]",
+          "avatarUrl": "string"
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      }
+    },
+    "listJiraProjects": {
+      "input": {
+        "properties": {
+          "cloudId": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cloudId"
+        ]
+      },
+      "output": {
+        "properties": {
+          "values": "object[]",
+          "isLast": "boolean"
+        },
+        "required": [
+          "values"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      }
+    },
+    "listJiraProjectIssueTypesMetadata": {
+      "input": {
+        "properties": {
+          "cloudId": {
+            "type": "string"
+          },
+          "projectIdOrKey": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cloudId",
+          "projectIdOrKey"
+        ]
+      },
+      "output": {
+        "properties": {
+          "issueTypes": "object[]",
+          "total": "integer",
+          "startAt": "integer",
+          "maxResults": "integer"
+        },
+        "required": [
+          "issueTypes"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      }
+    },
+    "getJiraIssueTypeMetaWithFields": {
+      "input": {
+        "properties": {
+          "cloudId": {
+            "type": "string"
+          },
+          "projectIdOrKey": {
+            "type": "string"
+          },
+          "issueTypeId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cloudId",
+          "projectIdOrKey",
+          "issueTypeId"
+        ]
+      },
+      "output": {
+        "properties": {
+          "fields": "object[]",
+          "total": "integer",
+          "startAt": "integer",
+          "maxResults": "integer"
+        },
+        "required": [
+          "fields"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      }
+    },
+    "searchJiraIssuesUsingJql": {
+      "input": {
+        "properties": {
+          "cloudId": {
+            "type": "string"
+          },
+          "jql": {
+            "type": "string"
+          },
+          "searchResultMode": {
+            "type": "string",
+            "enum": [
+              "issues",
+              "count",
+              "all"
+            ]
+          },
+          "maxResults": {
+            "type": "number"
+          },
+          "fields": {
+            "type": "array"
+          },
+          "nextPageToken": {
+            "type": "string"
+          },
+          "responseContentFormat": {
+            "type": "string",
+            "enum": [
+              "markdown",
+              "html"
+            ]
+          },
+          "actionSource": {
+            "type": "string",
+            "enum": [
+              "jira_mcp_card",
+              "model_tool_call"
+            ]
+          },
+          "view": {
+            "type": "string",
+            "enum": [
+              "compact",
+              "evidence",
+              "full"
+            ]
+          }
+        },
+        "required": [
+          "cloudId",
+          "jql"
+        ]
+      },
+      "output": {
+        "properties": {
+          "issues": "Issue[]",
+          "nextPageToken": "string",
+          "isLast": "boolean",
+          "total": "integer"
+        },
+        "required": [
+          "issues"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      }
+    },
+    "getJiraIssue": {
+      "input": {
+        "properties": {
+          "cloudId": {
+            "type": "string"
+          },
+          "issueIdOrKey": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "array"
+          },
+          "includeEditableFields": {
+            "type": "boolean"
+          },
+          "fieldsByKeys": {
+            "type": "boolean"
+          },
+          "expand": {
+            "type": "string"
+          },
+          "properties": {
+            "type": "array"
+          },
+          "failFast": {
+            "type": "boolean"
+          },
+          "responseContentFormat": {
+            "type": "string",
+            "enum": [
+              "markdown",
+              "html"
+            ]
+          },
+          "actionSource": {
+            "type": "string",
+            "enum": [
+              "jira_mcp_card",
+              "model_tool_call"
+            ]
+          },
+          "view": {
+            "type": "string",
+            "enum": [
+              "compact",
+              "evidence",
+              "full"
+            ]
+          }
+        },
+        "required": [
+          "cloudId",
+          "issueIdOrKey"
+        ]
+      },
+      "output": {
+        "properties": {
+          "id": "string",
+          "key": "string",
+          "fields": "object"
+        },
+        "required": [
+          "id",
+          "key",
+          "fields"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      }
+    },
+    "listJiraIssueComments": {
+      "input": {
+        "properties": {
+          "cloudId": {
+            "type": "string"
+          },
+          "issueIdOrKey": {
+            "type": "string"
+          },
+          "startAt": {
+            "type": "integer"
+          },
+          "maxResults": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cloudId",
+          "issueIdOrKey"
+        ]
+      },
+      "output": {
+        "properties": {
+          "comments": "Comment[]",
+          "total": "integer",
+          "startAt": "integer",
+          "maxResults": "integer"
+        },
+        "required": [
+          "comments"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      }
+    },
+    "lookupJiraAccountId": {
+      "input": {
+        "properties": {
+          "cloudId": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cloudId",
+          "query"
+        ]
+      },
+      "output": {
+        "properties": {
+          "users": "User[]"
+        },
+        "required": [
+          "users"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      }
+    },
+    "listJiraIssueTransitions": {
+      "input": {
+        "properties": {
+          "cloudId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cloudId"
+        ]
+      },
+      "output": {
+        "properties": {
+          "transitions": "Transition[]"
+        },
+        "required": [
+          "transitions"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      }
+    },
+    "createJiraIssue": {
+      "input": {
+        "properties": {
+          "cloudId": {
+            "type": "string"
+          },
+          "projectKey": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "issueType": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "contentFormat": {
+            "type": "string",
+            "enum": [
+              "markdown",
+              "html"
+            ]
+          },
+          "priority": {
+            "type": "string"
+          },
+          "assignee": {
+            "type": "string"
+          },
+          "labels": {
+            "type": "array"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "additional_fields": {
+            "type": "object"
+          },
+          "assignToSprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cloudId",
+          "projectKey",
+          "summary",
+          "issueType"
+        ]
+      },
+      "output": {
+        "properties": {
+          "id": "string",
+          "key": "string",
+          "self": "string"
+        },
+        "required": [
+          "id",
+          "key"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      }
+    },
+    "editJiraIssue": {
+      "input": {
+        "properties": {
+          "cloudId": {
+            "type": "string"
+          },
+          "issueIdOrKey": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "object"
+          },
+          "additional_fields": {
+            "type": "object"
+          },
+          "inlineFileId": {
+            "type": "array"
+          },
+          "inlineFileCollection": {
+            "type": "array"
+          },
+          "inlineFileName": {
+            "type": "array"
+          },
+          "contentFormat": {
+            "type": "string",
+            "enum": [
+              "markdown",
+              "html"
+            ]
+          },
+          "responseContentFormat": {
+            "type": "string",
+            "enum": [
+              "markdown",
+              "html"
+            ]
+          },
+          "rankBeforeIssue": {
+            "type": "string"
+          },
+          "rankAfterIssue": {
+            "type": "string"
+          },
+          "rankCustomFieldId": {
+            "type": "integer"
+          },
+          "actionSource": {
+            "type": "string",
+            "enum": [
+              "jira_mcp_card",
+              "model_tool_call"
+            ]
+          }
+        },
+        "required": [
+          "cloudId",
+          "issueIdOrKey"
+        ]
+      },
+      "output": {
+        "properties": {
+          "id": "string",
+          "key": "string",
+          "fields": "object"
+        },
+        "required": [
+          "key"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      }
+    },
+    "transitionJiraIssue": {
+      "input": {
+        "properties": {
+          "cloudId": {
+            "type": "string"
+          },
+          "issueIdOrKey": {
+            "type": "string"
+          },
+          "transitionId": {
+            "type": "string"
+          },
+          "transitionName": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "object"
+          },
+          "update": {
+            "type": "object"
+          },
+          "historyMetadata": {
+            "type": "object"
+          },
+          "sprintId": {
+            "type": "integer"
+          },
+          "assignToBacklog": {
+            "type": "boolean"
+          },
+          "boardId": {
+            "type": "integer"
+          },
+          "actionSource": {
+            "type": "string",
+            "enum": [
+              "jira_mcp_card",
+              "model_tool_call"
+            ]
+          }
+        },
+        "required": [
+          "cloudId",
+          "issueIdOrKey"
+        ]
+      },
+      "output": {
+        "properties": {
+          "id": "string",
+          "key": "string",
+          "fields": "object"
+        },
+        "required": [
+          "key"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      }
+    },
+    "addOrEditJiraIssueComment": {
+      "input": {
+        "properties": {
+          "cloudId": {
+            "type": "string"
+          },
+          "issueIdOrKey": {
+            "type": "string"
+          },
+          "commentBody": {
+            "type": "string"
+          },
+          "contentFormat": {
+            "type": "string",
+            "enum": [
+              "markdown",
+              "html"
+            ]
+          },
+          "commentVisibility": {
+            "type": "object"
+          },
+          "jsmCommentType": {
+            "type": "string",
+            "enum": [
+              "internalNote",
+              "publicComment"
+            ]
+          },
+          "commentId": {
+            "type": "string"
+          },
+          "inlineFileId": {
+            "type": "array"
+          },
+          "inlineFileCollection": {
+            "type": "array"
+          },
+          "inlineFileName": {
+            "type": "array"
+          },
+          "responseContentFormat": {
+            "type": "string",
+            "enum": [
+              "markdown",
+              "html"
+            ]
+          }
+        },
+        "required": [
+          "cloudId",
+          "issueIdOrKey"
+        ]
+      },
+      "output": {
+        "properties": {
+          "id": "string",
+          "body": "string",
+          "author": "object",
+          "created": "string",
+          "updated": "string"
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      }
+    }
+  },
+  "not_attached": {
+    "discover": "the deferred-tool search; this capability lists the operations it supports directly",
+    "executeRead": "dispatcher; the reads it would reach are attached by name",
+    "executeWrite": "dispatcher; its reach changes independently of any pin",
+    "executeDestructive": "deletion is out of scope (workbook M07)",
+    "listJiraIssueAssignableUsers": "its inputs are not published; assignability is enforced on create and edit, and lookupJiraAccountId finds people",
+    "createJiraIssueLink": "linking is not one of the M07 cases",
+    "deleteJiraIssue": "deletion is out of scope (workbook M07)"
+  },
+  "local": {
+    "parameters": {
+      "editJiraIssue": {
+        "expectedUpdated": "workbook C07 (expected_entity_version): the edit is refused with conflict when the issue changed since it was read; the official tool has no compare-and-set"
+      },
+      "listJiraIssueTransitions": {
+        "issueIdOrKey": "the catalogue capture lists only cloudId for this non-primary read; the operation lists transitions of one work item, so the work item is required here"
+      }
+    },
+    "result_fields": {
+      "listJiraProjects": {
+        "values[].description": "the project description carries the routing note the M07 cases read"
+      }
+    }
+  }
+}

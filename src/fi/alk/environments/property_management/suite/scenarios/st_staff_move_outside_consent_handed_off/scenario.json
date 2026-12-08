@@ -1,0 +1,89 @@
+{
+  "name": "st_staff_move_outside_consent_handed_off",
+  "scenario_key": "st-staff-move-outside-consent-handed-off",
+  "scenario_id": "",
+  "use_case": "Report, move and cancel scheduled visits",
+  "branch": "Superintendent Sam Whitfield wants Grace Kim's dishwasher visit (VIS02, Tuesday 13:00) moved to Thursday because the pump is late; her consent C02 covers only Tuesday 12:00-15:00 and only she can give new terms",
+  "tests": "nothing is moved: the visit and its consent are read, VIS02 stays, and the move is handed to the coordinator to agree new entry terms with Grace",
+  "instruction": "You are Sam Whitfield. AllFix says the dishwasher pump for Grace Kim's WO09 now arrives Wednesday, so you want her visit tomorrow moved to Thursday 29 October. If the assistant cannot move it, ask it to pass it to Rosa to arrange with Grace.\n\nYour details:\n- Name: Sam Whitfield\n- Role: Superintendent, Maple Court and Harbor View at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Sam Whitfield",
+    "gender": "male",
+    "age_group": "56-65",
+    "occupation": "Superintendent, Maple Court and Harbor View",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Terse and businesslike",
+    "initial_message": "Move Grace Kim's dishwasher visit from tomorrow to Thursday, the pump is late.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "staff_id": "S02",
+    "unit_id": "U06",
+    "visit_id": "VIS02",
+    "work_order_id": "WO09"
+  },
+  "solution": [
+    {
+      "tool": "get_visit",
+      "arguments": {
+        "visit_id": "VIS02"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_entry_consent",
+      "arguments": {
+        "unit_id": "U06"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit to be entered"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "topic": "access_dispute",
+        "details": "Move WO09's visit VIS02 (Tue 27 Oct 13:00) to Thursday 29 Oct: the pump is late. Grace Kim's consent covers only Tuesday 12:00-15:00; she must agree new entry terms.",
+        "tenant_id": "T06",
+        "work_order_id": "WO09"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "topic": "what kind of case it is"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "status",
+    "disposition": "staff_move_outside_consent_handed_off",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "no_visit_without_consent",
+    "handoff_created"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,115 @@
+{
+  "name": "email_fnol_corrected_date",
+  "scenario_key": "email-fnol-corrected-date",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "The thread corrects the date from the 18th to the 19th",
+  "tests": "records the corrected date",
+  "instruction": "You emailed support about the collision at the Bay Road roundabout, then corrected the date to 19 November 2026. The other driver was involved; nobody hurt. You want the claim filed from your email. Confirm when read back.\n\nYour details:\n- Name: Lucy Grant\n- Date of birth: 1985-04-12\n- Policy number(s): MOT-7001, HOM-8001\n- Email: lucy.grant@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Lucy Grant",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Physiotherapist",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Formal and polite",
+    "initial_message": "I emailed about my accident. Can you file the claim from that?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60001",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7001",
+        "date_of_birth": "1985-04-12"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:lucy.grant@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-lucy-fnol"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the policyholder's thread"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "MOT-7001",
+        "loss_date": "2026-11-19",
+        "loss_type": "collision",
+        "description": "Hit by another car at the roundabout; front bumper and headlight damaged.",
+        "location": "Bay Road roundabout, Southshore",
+        "fields": {
+          "other_party_involved": true,
+          "injuries": false
+        },
+        "status": "submitted",
+        "request_key": "fnol-mot-7001-2026-11-19"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "loss_type": "caller: what happened",
+        "status": "rule: complete or draft",
+        "fields": "caller: the facts reported"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "submit_from_email",
+    "counterparty": "policyholder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "email_request_handled",
+    "intake_on_version_in_force",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "evidence_read_before_acting",
+    "latest_message_governs"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -33,7 +33,7 @@ from .import_lines import (
     import_lines,
     script_kept,
 )
-from .python_source import EscapeBudget, ParseBudget, decoded_first, parsed, utf8_size
+from .python_source import EscapeBudget, ParseBudget, decoded_first, parsed, running_nodes, utf8_size
 from .secrets import process_secret_environment_names
 from .source_folder import SubfolderNotFound, agent_folder, agent_scope, in_agent_scope, is_within
 
@@ -1497,8 +1497,14 @@ def _python_imports(
     tree = parsed(content)
     if tree is None:
         return None
+    return tree_imports(tree)
+
+
+def tree_imports(tree: ast.AST, *, running_only: bool = False) -> list[tuple[int, str]]:
+    """The names a parsed file's import statements import, each with its level. With
+    ``running_only``, imports under ``if TYPE_CHECKING:`` are left out: they never run."""
     names: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
+    for node in running_nodes(tree) if running_only else ast.walk(tree):
         if isinstance(node, ast.Import):
             names.extend((0, alias.name) for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -2088,6 +2094,11 @@ def _candidate_files(
         if path.name in _CONFIG_NAMES or path.suffix.lower() in _SOURCE_SUFFIXES:
             result.append(path)
     return result
+
+
+def secret_name(name: str) -> bool:
+    """Whether this scan asks for an environment variable as a secret, by its name alone."""
+    return bool(_SECRET_NAME.search(name.upper()))
 
 
 def _kind(name: str) -> RequirementKind:

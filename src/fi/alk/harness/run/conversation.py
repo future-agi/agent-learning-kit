@@ -223,6 +223,56 @@ def customer_prompt(
     )
 
 
+def customer_stage(
+    scenario: Scenario,
+    contract: AgentContract,
+    *,
+    world_root: Any = None,
+    model: str | None = None,
+) -> Stage:
+    """The simulated person's session, unopened. Shared by every driver that plays a customer, so
+    the hosted chat path and an external trainer's episode cannot build different people."""
+    from ..simulator import load_simulator_prompt
+
+    return Stage(
+        SessionSpec(
+            system_prompt=customer_prompt(
+                scenario,
+                contract,
+                load_simulator_prompt(world_root) if world_root else "",
+            ),
+            max_turns=1,
+            model=chosen_model(model),
+            # The customer has no tools at all, so the permission machinery has nothing to
+            # gate; leaving it off keeps this session exactly what it was before the seam.
+            gated=False,
+        ),
+        name="customer",
+    )
+
+
+async def customer_opens(customer: Any, instruction: str) -> tuple[str, bool]:
+    """The customer's first line, and whether it is one the person did not write.
+
+    The person opens, in its own words. The scenario's instruction is written *about* the caller
+    ("orders two burgers and asks for..."), so speaking it verbatim would hand the agent a stage
+    direction instead of a person.
+    """
+    said = _opening_line((await customer.say(OPENING)).text, instruction)
+    for again in (_RETRY, _GREET):
+        if said:
+            break
+        said = _opening_line((await customer.say(again)).text, instruction)
+    # Only when every ask came back unusable does the run open with a line the person did not
+    # write; they are told it with the agent's reply, so their session matches what was said.
+    return (said, False) if said else ("Hello.", True)
+
+
+def after_unwritten_opening(said: str, heard: str) -> str:
+    """What the person is told on the turn after a line they did not write was sent for them."""
+    return f"You opened with: {said}\nThe agent replied: {heard}"
+
+
 def _message(turn: Exchange) -> dict[str, Any]:
     if turn.actor:
         return {
@@ -657,23 +707,7 @@ async def converse(
     if starts_with is not None:
         return await _started_by_event(target, starts_with, on_exchange, actors)
     transcript = Transcript()
-    from ..simulator import load_simulator_prompt
-
-    customer = Stage(
-        SessionSpec(
-            system_prompt=customer_prompt(
-                scenario,
-                contract,
-                load_simulator_prompt(world_root) if world_root else "",
-            ),
-            max_turns=1,
-            model=chosen_model(model),
-            # The customer has no tools at all, so the permission machinery has nothing to
-            # gate; leaving it off keeps this session exactly what it was before the seam.
-            gated=False,
-        ),
-        name="customer",
-    )
+    customer = customer_stage(scenario, contract, world_root=world_root, model=model)
 
     def record(speaker: str, text: str, actor: dict[str, Any] | None = None) -> None:
         exchange = Exchange(speaker, text, time.time(), actor)
@@ -687,16 +721,7 @@ async def converse(
         # The customer opens, in its own words. The scenario's instruction is written *about*
         # the caller ("orders two burgers and asks for..."), so speaking it verbatim would hand
         # the agent a stage direction instead of a person.
-        said = _opening_line((await customer.say(OPENING)).text, scenario.instruction)
-        for again in (_RETRY, _GREET):
-            if said:
-                break
-            said = _opening_line((await customer.say(again)).text, scenario.instruction)
-        # Only when every ask came back unusable does the run open with a line the person did not
-        # write; they are told it with the agent's reply, so their session matches what was said.
-        opened_for_them = not said
-        if opened_for_them:
-            said = "Hello."
+        said, opened_for_them = await customer_opens(customer, scenario.instruction)
         record("customer", said)
         for _turn in range(max(1, scenario.max_turns)):
             try:
@@ -749,7 +774,7 @@ async def converse(
                 if transcript.ended:
                     break
             if opened_for_them:
-                heard = f"You opened with: {said}\nThe agent replied: {heard}"
+                heard = after_unwritten_opening(said, heard)
                 opened_for_them = False
             turn = await customer.say(heard)
             said = turn.text.strip()

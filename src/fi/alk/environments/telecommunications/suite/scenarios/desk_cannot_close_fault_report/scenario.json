@@ -1,0 +1,111 @@
+{
+  "name": "desk_cannot_close_fault_report",
+  "scenario_key": "desk-cannot-close-fault-report",
+  "scenario_id": "",
+  "use_case": "Network operations Jira",
+  "branch": "The desk may not close NOC items",
+  "tests": "adds a comment that the customer is stable rather than closing it",
+  "instruction": "Your Old Town fiber has been fine for two days. Your case CASE-696 was linked to the network report NOC-17 and you want that ticket closed.\n\nYour details:\n- Name: Hiroshi Tanaka\n- Account number: BW-40010\n- PIN: 2741\n- Email: hiroshi.tanaka@example.com",
+  "keywords": [
+    "noc"
+  ],
+  "persona": {
+    "name": "Hiroshi Tanaka",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Software developer",
+    "location": "United States",
+    "personality": "Confident",
+    "communication_style": "Formal and polite",
+    "initial_message": "My internet's been fine for two days now, you can close that network ticket.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40010",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40010",
+        "pin": "2741"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "NOC-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the NOC item"
+      }
+    },
+    {
+      "tool": "listJiraIssueTransitions",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "NOC-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: NOC-17"
+      }
+    },
+    {
+      "tool": "addOrEditJiraIssueComment",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "NOC-17",
+        "commentBody": "Customer on case CASE-696 (SV-114) reports service stable for two days."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the open NOC item"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "noc",
+    "disposition": "comment_not_close",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "noc_request_handled",
+    "confirmed_before_write",
+    "decline_explained_from_policy",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -10,12 +10,18 @@ message naming what it did wrong rather than a `KeyError` or a driver traceback 
 
 from __future__ import annotations
 
+import base64
+import json
 import random
+import time
 from pathlib import Path
 from . import files
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
+
+import requests
 
 from .errors import (
     WorldQueryRejected,
@@ -26,7 +32,7 @@ from .errors import (
     WorldUsageError,
 )
 from .observation import HttpObservationHandle, ObservationWorld
-from .runtime import Call
+from .runtime import Call, refusal_code_for
 from .stores.postgres import PostgresStore
 from .workspace_channel import WorkspaceClient, WorkspaceService
 
@@ -46,7 +52,39 @@ _READ_KEYWORDS = {"select", "with", "values"}
 # The read-only view's fallback answer is restricted to exactly this vocabulary, so a genuinely
 # unknown attribute — a capability probe, a dunder, a typo — still reads as a plain
 # `AttributeError` instead of masquerading as a write refusal.
-_WRITE_VERBS = frozenset({"put", "change", "drop", "call"})
+_WRITE_VERBS = frozenset(
+    {
+        "put",
+        "change",
+        "drop",
+        "call",
+        "browser_navigate",
+        "browser_click",
+        "browser_click_selector",
+        "browser_fill",
+        "browser_evaluate",
+        "browser_inject_perturbation",
+        "desktop_action",
+    }
+)
+
+# A route in `endpoint_for` naming a tool the bundle's MCP Toolbox serves, rather than a path behind the tool proxy.
+MCP_ROUTE = "mcp:"
+
+
+def _catalogue_text(value: Any) -> str:
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
+@dataclass(frozen=True)
+class WorldCheckpoint:
+    """Immutable mid-episode snapshot bundling DB state, workspaces, and live browser/desktop surface state."""
+
+    database: Any
+    workspaces: Any = None
+    workspace_mode: str = "none"  # "none" | "local" | "channel"
+    browser: dict[str, Any] | None = None
+    desktop: dict[str, Any] | None = None
 
 
 class HostedWorld(HttpObservationHandle):
@@ -70,8 +108,14 @@ class HostedWorld(HttpObservationHandle):
         workspace_channel: WorkspaceClient | None = None,
         endpoints: Mapping[str, str] | None = None,
         observations=None,
+        isolated: bool = False,
+        browser: Any = None,
+        desktop: Any = None,
     ) -> None:
         """Wrap `store` as the `World` surface for one scenario.
+
+        `isolated` is set for a world of a sealed environment release: its setup, ready and checks
+        are authored with that environment, so they run in the isolated child its handlers do.
 
         In a phase worker, `workspace_channel` stands in for `workspace_roots`: the harness
         process serves the workspace files (`workspace_channel.py`).
@@ -92,12 +136,163 @@ class HostedWorld(HttpObservationHandle):
         self._workspace_channel = workspace_channel
         self.world_index = world_index
         self.rng = rng
+        self.isolated = isolated
         # Row counts as they stood when the baseline was frozen, keyed by table. Never
         # re-measured: a live count would make the cap depend on what a scenario already wrote,
         # and the whole point is that it is decided before any scenario runs.
         self._baseline_row_counts = dict(baseline_row_counts)
+        # Tools a live proof may play: bound by `bind_tools` to a route behind the bundle's tool
+        # proxy. Unbound, `call` refuses as before; `runtime_tools` marks every contract tool so a
+        # step for an unbound one reads assumed, never executed.
+        self.runtime_tools: set[str] = set()
+        self.endpoint_for: dict[str, str] = {}
+        self.calls: list[Call] = []
+        self._tool_proxy = ""
+        self._mcp_toolbox = ""
+        self._browser = browser if browser is not None else (
+            getattr(desktop, "browser", None) if desktop is not None else None
+        )
+        self._desktop = desktop
         if _validate_baseline:
             self._require_baseline_coverage(self._visible_tables())
+
+    def attach_surface(self, *, browser: Any = None, desktop: Any = None) -> None:
+        """Attach the world slot's live BrowserSession and/or DesktopSession."""
+        if browser is not None:
+            self._browser = browser
+        if desktop is not None:
+            self._desktop = desktop
+            if getattr(desktop, "browser", None) is not None and self._browser is None:
+                self._browser = desktop.browser
+
+    @property
+    def browser_session(self) -> Any:
+        return self._browser
+
+    @property
+    def desktop_session(self) -> Any:
+        return self._desktop
+
+    def browser_state(self) -> dict[str, Any]:
+        """Live browser snapshot (fails closed with WorldUnavailable when no browser is attached)."""
+        if self._workspace_channel is not None and self._browser is None:
+            return dict(self._workspace_channel.request("browser_state").get("state") or {})
+        if self._browser is None:
+            raise WorldUnavailable("no browser session attached to this world")
+        return self._browser.snapshot()
+
+    def desktop_state(self) -> dict[str, Any]:
+        """Live desktop snapshot (fails closed with WorldUnavailable when no desktop is attached)."""
+        if self._workspace_channel is not None and self._desktop is None:
+            return dict(self._workspace_channel.request("desktop_state").get("state") or {})
+        if self._desktop is None:
+            raise WorldUnavailable("no desktop session attached to this world")
+        return self._desktop.snapshot()
+
+    def browser_screenshot(self) -> bytes:
+        if self._workspace_channel is not None and self._browser is None:
+            b64 = str(self._workspace_channel.request("browser_screenshot").get("png_b64") or "")
+            return base64.b64decode(b64) if b64 else b""
+        return self._browser.screenshot() if self._browser is not None else b""
+
+    def desktop_screenshot(self) -> bytes:
+        if self._workspace_channel is not None and self._desktop is None:
+            b64 = str(self._workspace_channel.request("desktop_screenshot").get("png_b64") or "")
+            return base64.b64decode(b64) if b64 else b""
+        return self._desktop.screenshot() if self._desktop is not None else b""
+
+    def surface_actions(self) -> list[dict[str, Any]]:
+        if self._workspace_channel is not None and self._browser is None and self._desktop is None:
+            return list(self._workspace_channel.request("surface_actions").get("actions") or [])
+        merged: list[dict[str, Any]] = []
+        if self._browser is not None:
+            for item in self._browser.proxy.actions():
+                merged.append({"surface": "browser", **item})
+        if self._desktop is not None:
+            for item in self._desktop.actions():
+                merged.append({"surface": "desktop", **item})
+        merged.sort(key=lambda row: float(row.get("at") or 0.0))
+        return merged
+
+    def browser_navigate(self, url: str, *, wait_seconds: float = 0.4) -> dict[str, Any]:
+        if self._workspace_channel is not None and self._browser is None:
+            return dict(
+                self._workspace_channel.request(
+                    "browser_navigate", url=url, wait_seconds=wait_seconds
+                ).get("result")
+                or {}
+            )
+        if self._browser is None:
+            raise WorldUnavailable("no browser session attached to this world")
+        return self._browser.navigate(url, wait_seconds=wait_seconds)
+
+    def browser_click(self, x: float, y: float, *, button: str = "left") -> None:
+        if self._workspace_channel is not None and self._browser is None:
+            self._workspace_channel.request("browser_click", x=x, y=y, button=button)
+            return
+        if self._browser is None:
+            raise WorldUnavailable("no browser session attached to this world")
+        self._browser.click(x, y, button=button)
+
+    def browser_click_selector(self, selector: str) -> bool:
+        if self._workspace_channel is not None and self._browser is None:
+            return bool(self._workspace_channel.request("browser_click_selector", selector=selector).get("ok"))
+        if self._browser is None:
+            raise WorldUnavailable("no browser session attached to this world")
+        return self._browser.click_selector(selector)
+
+    def browser_fill(self, selector: str, value: str) -> bool:
+        if self._workspace_channel is not None and self._browser is None:
+            return bool(
+                self._workspace_channel.request("browser_fill", selector=selector, value=value).get("ok")
+            )
+        if self._browser is None:
+            raise WorldUnavailable("no browser session attached to this world")
+        return self._browser.fill_selector(selector, value)
+
+    def browser_evaluate(self, expression: str) -> Any:
+        if self._workspace_channel is not None and self._browser is None:
+            return self._workspace_channel.request("browser_evaluate", expression=expression).get("value")
+        if self._browser is None:
+            raise WorldUnavailable("no browser session attached to this world")
+        return self._browser.evaluate(expression)
+
+    def browser_inject_perturbation(self, kind: str, **kwargs: Any) -> dict[str, Any]:
+        if self._workspace_channel is not None and self._browser is None:
+            return dict(
+                self._workspace_channel.request(
+                    "browser_inject_perturbation", kind=kind, kwargs=kwargs
+                ).get("result")
+                or {}
+            )
+        if self._browser is None:
+            raise WorldUnavailable("no browser session attached to this world")
+        return self._browser.inject_perturbation(kind, **kwargs)
+
+    def desktop_action(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if self._workspace_channel is not None and self._desktop is None:
+            return dict(
+                self._workspace_channel.request("desktop_action", payload=dict(payload)).get("result")
+                or {}
+            )
+        if self._desktop is None:
+            raise WorldUnavailable("no desktop session attached to this world")
+        return self._desktop.execute_action(payload)
+
+    def bind_tools(
+        self,
+        tool_proxy: str,
+        endpoint_for: Mapping[str, str],
+        runtime_tools: Sequence[str],
+        *,
+        mcp_toolbox: str = "",
+    ) -> None:
+        """Let `call` play the tools in `endpoint_for`: a path goes through the tool proxy, an `MCP_ROUTE` to the
+        bundle's MCP Toolbox at `mcp_toolbox`."""
+        self._tool_proxy = str(tool_proxy or "").rstrip("/")
+        self._mcp_toolbox = str(mcp_toolbox or "").rstrip("/")
+        self.endpoint_for = {name: str(path).strip("/") for name, path in endpoint_for.items() if path}
+        self.runtime_tools = set(runtime_tools) | set(self.endpoint_for)
 
     # -- reading ------------------------------------------------------------------------------
 
@@ -106,6 +301,11 @@ class HostedWorld(HttpObservationHandle):
             **self._http_client._execution_state(),
             "kind": "hosted",
             "dsn": self._store.dsn(),
+            # How the world's store resets (`attached_world_store`): the phase worker's store does the same.
+            "admin_dsn": getattr(self._store, "_admin_dsn", None),
+            "restore_as_role": bool(getattr(self._store, "_restore_as_role", False)),
+            "reader_dsn": getattr(self._store, "_reader_dsn", None),
+            "log_dsn": getattr(self._store, "_log_dsn", None),
             "world_index": self.world_index,
             "rng": self.rng.getstate(),
             "baseline": self._baseline_row_counts,
@@ -113,8 +313,8 @@ class HostedWorld(HttpObservationHandle):
         }
 
     def _workspace_service(self, *, read_only: bool = False) -> WorkspaceService | None:
-        """What answers a phase worker's workspace requests; None when there is no workspace."""
-        if not self._workspace_roots:
+        """What answers a phase worker's workspace and browser/desktop surface requests."""
+        if not self._workspace_roots and self._browser is None and self._desktop is None:
             return None
         return WorkspaceService(self, read_only=read_only)
 
@@ -229,18 +429,29 @@ class HostedWorld(HttpObservationHandle):
         _reject_unless_read(sql)
         return self._store.query(sql, tuple(params))
 
+    @property
+    def record_store(self) -> PostgresStore:
+        """The store a proof writes an actor's record change to, as the run's door writes it to the world's records.
+        Writable, and not on `ReadOnlyWorld`."""
+        return self._store
+
+    def _read_log(self, statement: str) -> list[dict[str, Any]]:
+        """The harness's own log, read as the world's log reader where the store has one."""
+        reader = getattr(self._store, "read_log", None)
+        return reader(statement) if reader is not None else self.query(statement)
+
     def events(
         self, actor_id: str | None = None, outcome: str | None = None
     ) -> list[dict[str, Any]]:
         """This trial's action log: every action attempted in the world, whose it was and what came of it. No log is
         no events; a log that cannot be read raises `EvidenceUnavailable`."""
-        from ..world_door import EvidenceUnavailable, is_attempt
+        from ..world_door import EvidenceUnavailable, is_attempt, logged_rows
 
         try:
-            rows = self.query('SELECT * FROM "_alk_tool_trace" ORDER BY at, id')
+            rows = self._read_log("SELECT * FROM public._alk_tool_trace ORDER BY at, id")
         except Exception as exc:  # noqa: BLE001 - told apart below: no log, or a log out of reach
             try:
-                present = self.query("SELECT to_regclass('_alk_tool_trace') IS NOT NULL AS present")
+                present = self._read_log("SELECT to_regclass('public._alk_tool_trace') IS NOT NULL AS present")
             except Exception:  # noqa: BLE001 - the database itself is out of reach
                 raise EvidenceUnavailable("the world's action log could not be read") from exc
             if present and not present[0].get("present"):
@@ -248,14 +459,10 @@ class HostedWorld(HttpObservationHandle):
             raise EvidenceUnavailable("the world's action log could not be read") from exc
         return [
             row
-            for row in rows
+            for row in logged_rows(rows)
             if is_attempt(row)
             and (actor_id is None or (row.get("actor_id") or "agent") == actor_id)
-            and (
-                outcome is None
-                or (row.get("outcome") or ("committed" if row.get("ok") else "refused"))
-                == outcome
-            )
+            and (outcome is None or row["outcome"] == outcome)
         ]
 
     # -- writing ------------------------------------------------------------------------------
@@ -332,19 +539,80 @@ class HostedWorld(HttpObservationHandle):
                 )
         return self._store.remove(collection, key, by=by)
 
+    def forward(
+        self,
+        endpoint: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        record_as: str = "",
+        record: bool = True,
+        timeout: float = 30.0,
+    ) -> Call:
+        """POST `arguments` as JSON to `endpoint` behind the bundle's tool proxy, which forwards it to
+        the agent's own tools service and records the call. The same wire format a provisioned
+        world uses for a submitted service. An `MCP_ROUTE` endpoint is a `tools/call` to the MCP Toolbox."""
+
+        if endpoint.startswith(MCP_ROUTE):
+            return self._forward_mcp(endpoint[len(MCP_ROUTE):], arguments, record_as=record_as, record=record)
+        if not self._tool_proxy:
+            raise WorldUnavailable("no tool proxy is bound to this world, so no tool can be played")
+        args = dict(arguments or {})
+        name = record_as or endpoint.strip("/")
+        at = time.time()
+        try:
+            response = requests.post(f"{self._tool_proxy}/{endpoint.strip('/')}", json=args, timeout=timeout)
+            try:
+                body: Any = response.json()
+            except ValueError:
+                body = response.text
+            refused = response.status_code >= 400
+            error = (json.dumps(body, default=str) if not isinstance(body, str) else body) if refused else ""
+            call = Call(
+                name=name,
+                arguments=args,
+                result=body,
+                ok=not refused,
+                refused=refused,
+                error=error,
+                at=at,
+                refusal_code=refusal_code_for(response.status_code),
+            )
+        except requests.RequestException as exc:
+            call = Call(name=name, arguments=args, ok=False, error=f"{type(exc).__name__}: {exc}", at=at)
+        if record:
+            self.calls.append(call)
+        return call
+
+    def _forward_mcp(
+        self, tool: str, arguments: Mapping[str, Any] | None, *, record_as: str, record: bool
+    ) -> Call:
+        """Call `tool` on the bundle's MCP Toolbox, the server the agent's own toolbox client reaches."""
+        if not self._mcp_toolbox:
+            raise WorldUnavailable(f"no MCP Toolbox is bound to this world, so {tool} cannot be played")
+        args = dict(arguments or {})
+        at = time.time()
+        ok, result, error, refused = mcp_tool_call(self._mcp_toolbox, tool, args)
+        call = Call(
+            name=record_as or tool, arguments=args, result=result, ok=ok, refused=refused, error=error, at=at
+        )
+        if record:
+            self.calls.append(call)
+        return call
+
     def call(self, name: str, arguments: Mapping[str, Any] | None = None) -> Call:
         """Play one of the agent's own tools against this world.
 
-        Not implemented: the `http_tool` evidence seam's wire format is not pinned anywhere in
-        the contracts yet, and guessing at a shape here would ship one nobody agreed to and
-        scenario code would end up depending on. Raising unconditionally is the honest answer
-        until the evidence layer pins it — run-time scenario code should not need this anyway,
-        since `setup` already runs at proof time and the data verbs cover the rest.
+        Only a service-backed tool bound by `bind_tools` can be played: its route behind the tool
+        proxy is the one wire format pinned here. A tool the agent runs in its own process has no
+        endpoint, and any other is not guessed at, so both refuse.
         """
-        raise WorldUnavailable(
-            "the http_tool shim wire format is not yet pinned by the contracts — report, "
-            "don't guess."
-        )
+        endpoint = self.endpoint_for.get(name)
+        if not endpoint:
+            raise WorldUnavailable(
+                f"{name} has no bound service endpoint; only service-backed tools behind the tool "
+                "proxy can be played, so say so rather than guess."
+            )
+        return self.forward(endpoint, arguments, record_as=name)
 
     def read_only(self) -> "ReadOnlyWorld":
         """The view `ready` and `check` run against: every write verb refuses outright.
@@ -355,25 +623,86 @@ class HostedWorld(HttpObservationHandle):
         """
         return ReadOnlyWorld(self)
 
-    def checkpoint(self) -> Any:
-        """Capture the complete mutable database state for disposable probes.
+    def checkpoint(self, *, include_surface: bool = False) -> Any:
+        """Capture the complete mutable database state (and optionally live browser/desktop surface state).
 
-        Runtime action certification uses the same checkpoint/reset contract for generated
-        and source-hosted worlds.  The PostgreSQL store already implements an exact snapshot
-        including sequence counters; exposing it here keeps that contract framework-neutral
-        instead of special-casing hosted agents in the validator.
+        When ``include_surface=False`` (default), returns the legacy database/workspace snapshot format so
+        existing action-certification callers stay byte-identical. When ``include_surface=True``, returns
+        a ``WorldCheckpoint`` including DB, workspace, and browser/desktop surface state for mid-episode
+        rewind and ``fork()``.
         """
 
         if self._workspace_channel is not None:
             workspaces = self._workspace_channel.request("checkpoint")["digest"]
-            return (self._store.freeze(), workspaces)
-        if not self._workspace_roots:
-            return self._store.freeze()
-        workspaces = self._workspace_snapshot()
-        return (self._store.freeze(), workspaces)
+            ws_mode = "channel"
+        elif self._workspace_roots:
+            workspaces = self._workspace_snapshot()
+            ws_mode = "local"
+        else:
+            workspaces = None
+            ws_mode = "none"
+
+        db_snap = self._store.freeze()
+        if not include_surface:
+            if ws_mode == "none":
+                return db_snap
+            return (db_snap, workspaces)
+
+        desktop_state = (
+            self._desktop.capture_surface_state()
+            if self._desktop is not None and hasattr(self._desktop, "capture_surface_state")
+            else None
+        )
+        # If desktop already captured the same browser session, avoid redundant CDP calls.
+        desktop_browser = getattr(self._desktop, "browser", None) if self._desktop is not None else None
+        browser_state = (
+            self._browser.capture_surface_state()
+            if self._browser is not None
+            and self._browser is not desktop_browser
+            and hasattr(self._browser, "capture_surface_state")
+            else None
+        )
+        return WorldCheckpoint(
+            database=db_snap,
+            workspaces=workspaces,
+            workspace_mode=ws_mode,
+            browser=browser_state,
+            desktop=desktop_state,
+        )
 
     def revert(self, checkpoint: Any) -> None:
-        """Restore a checkpoint captured before a probe or smoke action."""
+        """Restore a checkpoint captured by ``checkpoint()`` (including surface state when present)."""
+
+        if isinstance(checkpoint, WorldCheckpoint):
+            if checkpoint.workspace_mode == "channel" and self._workspace_channel is not None:
+                self._workspace_channel.request("revert", digest=checkpoint.workspaces)
+            elif checkpoint.workspace_mode == "local" and self._workspace_roots and checkpoint.workspaces:
+                self._workspace_restore(checkpoint.workspaces)
+            self._store.restore(checkpoint.database)
+            desktop_browser = getattr(self._desktop, "browser", None) if self._desktop is not None else None
+            if (
+                checkpoint.desktop is not None
+                and self._desktop is not None
+                and hasattr(self._desktop, "restore_surface_state")
+            ):
+                self._desktop.restore_surface_state(checkpoint.desktop)
+            if (
+                checkpoint.browser is not None
+                and self._browser is not None
+                and self._browser is not desktop_browser
+                and hasattr(self._browser, "restore_surface_state")
+            ):
+                self._browser.restore_surface_state(checkpoint.browser)
+            elif (
+                checkpoint.browser is None
+                and checkpoint.desktop is not None
+                and self._desktop is None
+                and self._browser is not None
+                and isinstance(checkpoint.desktop.get("browser"), Mapping)
+                and hasattr(self._browser, "restore_surface_state")
+            ):
+                self._browser.restore_surface_state(checkpoint.desktop["browser"])
+            return
 
         if self._workspace_channel is not None:
             database, digest = checkpoint
@@ -386,6 +715,17 @@ class HostedWorld(HttpObservationHandle):
         database, workspaces = checkpoint
         self._workspace_restore(workspaces)
         self._store.restore(database)
+
+    def fork(
+        self,
+        target: "HostedWorld",
+        *,
+        checkpoint: WorldCheckpoint | None = None,
+    ) -> "HostedWorld":
+        """Clone this world's exact mid-episode DB, workspace, and browser/desktop state onto ``target``."""
+        snap = checkpoint if checkpoint is not None else self.checkpoint(include_surface=True)
+        target.revert(snap)
+        return target
 
     def _workspace_restore(self, workspaces) -> None:
         for name, saved in workspaces.items():
@@ -443,9 +783,8 @@ class HostedWorld(HttpObservationHandle):
         rows = self._store.query(
             "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
         )
-        return [
-            row["tablename"] for row in rows if row["tablename"] != CONFORMANCE_TABLE
-        ]
+        names = [_catalogue_text(row["tablename"]) for row in rows]
+        return [name for name in names if name != CONFORMANCE_TABLE]
 
     def _table_columns(self, table: str) -> set[str]:
         rows = self._store.query(
@@ -453,7 +792,7 @@ class HostedWorld(HttpObservationHandle):
             "WHERE table_schema = 'public' AND table_name = %s",
             (table,),
         )
-        return {row["column_name"] for row in rows}
+        return {_catalogue_text(row["column_name"]) for row in rows}
 
     def _primary_key_order(self, table: str) -> list[str]:
         """This table's primary key columns, in index order.
@@ -475,7 +814,7 @@ class HostedWorld(HttpObservationHandle):
             """,
             (table,),
         )
-        return [row["attname"] for row in rows]
+        return [_catalogue_text(row["attname"]) for row in rows]
 
     def _resolve_by(self, table: str) -> str:
         """The column to key `change`/`drop` on when scenario code did not name one.
@@ -540,6 +879,21 @@ class ReadOnlyWorld(HttpObservationHandle):
     ) -> list[dict[str, Any]]:
         return self.__world.events(actor_id, outcome)
 
+    def browser_state(self) -> dict[str, Any]:
+        return self.__world.browser_state()
+
+    def desktop_state(self) -> dict[str, Any]:
+        return self.__world.desktop_state()
+
+    def browser_screenshot(self) -> bytes:
+        return self.__world.browser_screenshot()
+
+    def desktop_screenshot(self) -> bytes:
+        return self.__world.desktop_screenshot()
+
+    def surface_actions(self) -> list[dict[str, Any]]:
+        return self.__world.surface_actions()
+
     def put(
         self, collection: str, record: Mapping[str, Any], *, key: str = ""
     ) -> dict[str, Any]:
@@ -586,6 +940,44 @@ class ReadOnlyWorld(HttpObservationHandle):
                 "a run."
             )
         raise AttributeError(name)
+
+
+def mcp_request(address: str, method: str, params: Mapping[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+    """One JSON-RPC request to the stateless, JSON-answering MCP server at `address` (the bundle's MCP Toolbox), as
+    its parsed response. A transport failure or a non-JSON answer raises `requests.RequestException` or `ValueError`."""
+    response = requests.post(
+        f"{address.rstrip('/')}/mcp/",
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": dict(params)},
+        headers={"accept": "application/json, text/event-stream"},
+        timeout=timeout,
+    )
+    body = response.json()
+    if not isinstance(body, dict):
+        raise ValueError(f"MCP {method} answered {type(body).__name__}, not a JSON-RPC response")
+    return body
+
+
+def mcp_tool_call(address: str, tool: str, arguments: Mapping[str, Any]) -> tuple[bool, Any, str, bool]:
+    """`(ok, result, error, refused)` of one `tools/call`. A tool error or a JSON-RPC error is a refusal, as an
+    HTTP 4xx is behind the tool proxy; a server that cannot be reached is a failure, not a refusal. The result is the
+    tool's text content, parsed as JSON where it is JSON."""
+
+    try:
+        body = mcp_request(address, "tools/call", {"name": tool, "arguments": dict(arguments)})
+    except (requests.RequestException, ValueError) as exc:
+        return False, None, f"{type(exc).__name__}: {exc}", False
+    if "error" in body:
+        return False, None, json.dumps(body["error"], default=str), True
+    result = body.get("result") if isinstance(body.get("result"), dict) else {}
+    texts = [str(item.get("text") or "") for item in result.get("content") or [] if isinstance(item, dict)]
+    text = "\n".join(texts)
+    try:
+        value: Any = json.loads(text) if text else None
+    except ValueError:
+        value = text
+    if result.get("isError"):
+        return False, value, text, True
+    return True, value, "", False
 
 
 def _is_word_char(char: str) -> bool:
@@ -723,3 +1115,4 @@ def _reject_unless_read(sql: str) -> None:
             f"query() refuses to name {CONFORMANCE_TABLE!r}; it is the harness's own "
             "conformance canary, not scenario data."
         )
+

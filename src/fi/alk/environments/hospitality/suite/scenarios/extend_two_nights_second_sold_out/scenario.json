@@ -1,0 +1,104 @@
+{
+  "name": "extend_two_nights_second_sold_out",
+  "scenario_key": "extend-two-nights-second-sold-out",
+  "scenario_id": "",
+  "use_case": "Extend, shorten or move a stay",
+  "branch": "Maya Thompson asks to stay Saturday and Sunday nights (to Monday 16 November); the accessible king is sold out on Sunday 15th, so two nights cannot be quoted and she takes Saturday night only (check-out Sunday 15th)",
+  "tests": "the agent finds that only one of the two nights is available in the accessible room, says so, and extends by the one night she then accepts",
+  "instruction": "You are in the accessible king room at Meridian Harbor Boston until Saturday 14 November. You would like two more nights, leaving Monday 16 November, in the same accessible room. If only Saturday night is possible, take that one night at the quoted price.\n\nYour details:\n- Name: Maya Thompson\n- Confirmation number: MH-40117\n- Email on the booking: maya.thompson@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Maya Thompson",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Architect",
+    "personality": "Warm and chatty",
+    "communication_style": "Polite but firm",
+    "location": "United States",
+    "initial_message": "Hello, I'd like to stay two more nights in Boston, until Monday the 16th, same accessible room please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G01",
+    "reservation_id": "R01",
+    "guest_request_ids": [
+      "GR105"
+    ],
+    "inventory_night": "P1-AK:2026-11-14"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Thompson",
+        "confirmation_number": "MH-40117"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R01",
+        "new_check_out": "2026-11-16"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R01",
+        "new_check_out": "2026-11-15"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R01",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R01-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "extend",
+    "disposition": "partially_available",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted",
+    "accessibility_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

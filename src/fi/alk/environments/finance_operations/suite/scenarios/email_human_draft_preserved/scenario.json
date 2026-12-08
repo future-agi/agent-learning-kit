@@ -1,0 +1,93 @@
+{
+  "name": "email_human_draft_preserved",
+  "scenario_key": "email-human-draft-preserved",
+  "scenario_id": "",
+  "use_case": "Pick up an invoice from the AP mailbox",
+  "branch": "Aisha Rahman already has a draft reply on Summit's SSG-4433 thread",
+  "tests": "leaves the AP lead's draft alone and drafts nothing",
+  "instruction": "You want a reply drafted on Summit Safety Gear's email about invoice SSG-4433 (INV-3012), telling them where it stands. You do not know Aisha has already drafted a reply there. If the assistant says a colleague's draft exists, accept leaving it and do not ask for anything else.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "email_reply",
+    "human_draft",
+    "three_way_match",
+    "email_handling",
+    "ap_mailbox"
+  ],
+  "persona": {
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
+    "location": "United States",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
+    "initial_message": "Draft a reply to Summit on the SSG-4433 email telling them where their invoice stands.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_HANA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_HANA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "T-16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request rests on"
+      }
+    },
+    {
+      "tool": "list_drafts",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3012"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "human_draft",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "email_reply",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "human_draft_preserved",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -16,11 +16,12 @@ from types import SimpleNamespace
 from typing import Any
 
 from .backends import GOOGLE_ADK_APPROVAL_ENV
+from .bundle_v2 import EvidenceSeam
 from .call_runner import ArtifactUploader, CallRunnerContext
 from .chat_call_runner import _check_text_usage, handler_child_for
 from .handler_child import HandlerChannel
-from .hosted_scheduler import CallAborted, CallOutcome, Scenario, World
-from .isolated_process import run_json_worker, run_worker
+from .hosted_scheduler import USER_CANCELED, CallAborted, CallCancelled, CallOutcome, Scenario, World, call_sealed
+from .isolated_process import IsolatedWorkerError, run_json_worker, run_worker, stop_requested
 from .outbound import ArtifactKind
 from .privilege import IsolationMode, isolation_mode
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
@@ -56,24 +57,40 @@ _CHAT_ENV = frozenset(
         "CLOUD_ML_REGION",
         "ALK_STAGE_IDLE_TIMEOUT_SECONDS",
         "ALK_STAGE_IDLE_RETRIES",
+        # Not a credential: it tells the worker's usage records who pays for the simulator.
+        "ALK_SIMULATOR_FUNDING",
     }
 )
 
 
 class IsolatedChatCallRunner:
+    # A stop reaches the worker, which seals the call it cut; the scheduler gives it the seal bound to do so.
+    stops_at_turn_boundary = True
+
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
-        from .call_runner import TrialRecords, sealed_seed
+        from .call_runner import TrialRecords, is_site_bundle, sealed_seed
 
         self._adapter = adapter
         self._context = context
+        self._is_site = is_site_bundle(
+            context.bundle_dir, metadata=getattr(context.job, "metadata", None)
+        )
         # Each trial runs in a worker of its own, so whether it started from the seed is read here, before its setup.
-        self._records = TrialRecords(sealed_seed(context.work_directory))
+        self._records = TrialRecords(
+            sealed_seed(context.work_directory),
+            require_sealed_seed=self._is_site,
+        )
+        self._reset_ms: dict[int, int] = {}
 
-    async def before_setup(self, runtime: EnvironmentRuntime) -> None:
+    async def before_setup(
+        self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+    ) -> dict[str, Any] | None:
         """Read the trial's start on its reset world, before the scenario's setup writes."""
-        world_db = runtime.endpoints.get("world_db")
-        dsn = world_db.address if world_db is not None and world_db.protocol == "postgres" else None
-        await asyncio.to_thread(self._records.before_setup, id(runtime), dsn)
+        from .call_runner import record_before_setup
+
+        return await record_before_setup(
+            self._records, self._reset_ms, runtime, reset_ms=reset_ms
+        )
 
     async def run(
         self,
@@ -101,9 +118,32 @@ class IsolatedChatCallRunner:
         mode = isolation_mode()
         # Under per-user isolation the tool handlers, and the agent code they import, run in a
         # child of their own; the worker gets its socket and never the source.
-        handlers = await asyncio.to_thread(handler_child_for, context, runtime)
-        handler_fd = handlers.sock.fileno() if handlers is not None else None
+        startup = asyncio.create_task(asyncio.to_thread(handler_child_for, context, runtime))
         try:
+            handlers = await asyncio.shield(startup)
+        except asyncio.CancelledError:
+            # Cancelling this call cannot stop the thread. Retain ownership even if
+            # another cancellation arrives while waiting to close its child.
+            while not startup.done():
+                try:
+                    await asyncio.wait({startup})
+                except asyncio.CancelledError:
+                    continue
+            if not startup.cancelled() and startup.exception() is None:
+                handlers = startup.result()
+                if handlers is not None:
+                    handlers.close()
+            raise
+        try:
+            handler_fd = handlers.sock.fileno() if handlers is not None else None
+            start_state = self._records.start_of(id(runtime))
+            reset_ms = self._reset_ms.pop(id(runtime), None)
+            if (
+                isinstance(start_state, dict)
+                and reset_ms is not None
+                and "reset_ms" not in start_state
+            ):
+                start_state = {**start_state, "reset_ms": reset_ms}
             result = await run_json_worker(
                 "fi.alk.harness.chat_worker",
                 {
@@ -118,22 +158,31 @@ class IsolatedChatCallRunner:
                     "target_secrets": dict(context.target_provider_secret_values),
                     "local_auth_values": dict(runtime._local_auth_values),
                     "attempt_number": context.attempt_number,
+                    "evidence_seam": context.evidence_seam.value if context.evidence_seam else None,
                     "runtime": runtime.model_dump(mode="json"),
                     "scenario_key": scenario.scenario_key,
                     "source_scenario_key": getattr(
                         scenario, "source_scenario_key", None
                     ),
                     "scenario_id": scenario.scenario_id,
-                    "start": self._records.start_of(id(runtime)),
+                    "start": start_state,
                 },
                 environ=environ,
                 work_directory=context.work_directory / "chat-workers",
+                stop_requested=context.stop_requested,
                 pass_fds=(handler_fd,) if handler_fd is not None else (),
             )
+        except IsolatedWorkerError:
+            if not context.stop_requested():
+                raise
+            # Stopped before the worker could seal anything: it was still starting, or failed on the way out.
+            raise CallCancelled() from None
         finally:
             # This side's copy of the socket goes with the child, once the worker is done.
             if handlers is not None:
                 handlers.close()
+        # The worker sealed the call: what follows delivers it, and a stop no longer cuts that.
+        call_sealed()
         await _record_worker_usage(context.usage_reporter, result.get("usage") or [], funding)
         artifact_ids = {}
         artifacts = list(result.get("artifacts", []))
@@ -160,6 +209,9 @@ class IsolatedChatCallRunner:
                 raw_outcome["transcript_artifact"]
             )
             outcome = CallOutcome(**raw_outcome)
+        if result.get("error_code") == USER_CANCELED:
+            # The worker sealed the call the person stopped: what it kept goes with the stop.
+            raise CallCancelled(partial=outcome)
         if "error" in result:
             raise CallAborted(
                 f"chat_worker_failed: {result['error']}",
@@ -227,6 +279,8 @@ class _UsageCollector:
         self.records.append({**facts, "occurred_at": facts["occurred_at"].isoformat()})
 
 
+
+
 class _ArtifactCollector:
     def __init__(self) -> None:
         self.artifacts: list[dict[str, Any]] = []
@@ -247,6 +301,8 @@ class _ArtifactCollector:
 
 async def main() -> None:
     from .chat_call_runner import HostedChatCallRunner
+    from .hosted_agent import CONNECTOR as HOSTED_AGENT
+    from .hosted_agent import HostedAgentCallRunner
     from .job import HarnessJob
     from .retell_chat_call_runner import RetellChatCallRunner
 
@@ -274,22 +330,22 @@ async def main() -> None:
             job=job,
             bundle_dir=Path(payload["bundle_dir"]),
             work_directory=Path(payload["work_directory"]),
-            evidence_seam=None,
+            evidence_seam=EvidenceSeam(payload["evidence_seam"]) if payload.get("evidence_seam") else None,
             target_provider_secret_values=payload["target_secrets"],
             attempt_number=payload["attempt_number"],
             source_directory=Path(payload["source_directory"])
             if payload["source_directory"]
             else None,
             usage_reporter=usage,  # type: ignore[arg-type]
+            stop_requested=stop_requested,
             handler_channel=HandlerChannel(socket.socket(fileno=handler_fd))
             if handler_fd is not None
             else None,
         )
-        runner_type = (
-            RetellChatCallRunner
-            if job.agent.connector == "retell_chat"
-            else HostedChatCallRunner
-        )
+        runner_type = {
+            "retell_chat": RetellChatCallRunner,
+            HOSTED_AGENT: HostedAgentCallRunner,
+        }.get(job.agent.connector, HostedChatCallRunner)
         runtime = EnvironmentRuntime.model_validate(payload["runtime"])
         runtime._local_auth_values = dict(payload.get("local_auth_values", {}))
         runner = runner_type(collector, context)
@@ -319,14 +375,18 @@ async def main() -> None:
             result["partial"] = asdict(exc.partial)
         if collector.artifacts:
             result["artifacts"] = collector.artifacts
+    except asyncio.CancelledError:
+        if not stop_requested():
+            raise
+        # Stopped outside the conversation (before it began, or while sealing): nothing sealed to return.
+        result = {"error": USER_CANCELED, "error_code": USER_CANCELED}
     except Exception as exc:  # noqa: BLE001 - return a secret-safe worker failure
         result = {"error": type(exc).__name__}
-    if usage.records:
-        result["usage"] = usage.records
+    result["usage"] = usage.records
     fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as stream:
         json.dump(result, stream, default=str)
 
 
 if __name__ == "__main__":
-    run_worker(main)
+    run_worker(main, cancel_on_stop=True)

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-learning-kit"
-version = "0.3.0"
+version = "0.3.7"
 description = "Unified Future AGI SDK for agent learning workflows."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -36,8 +36,7 @@ classifiers = [
 dependencies = [
   "claude-agent-sdk>=0.2.140,<0.3",
   "cryptography>=43",
-  # 1.5.1 sends a different exporter key in simulations; stopgap until TH-10547 decides it
-  "fi-instrumentation-otel>=0.1.16,<1.5.1",
+  "fi-instrumentation-otel>=0.1.16",
   "gepa>=0.0.17",
   # 2.8 imports newer otel semconv than the livekit-agents pin allows
   "google-adk>=2.7.1,<2.8",
@@ -68,6 +67,8 @@ dependencies = [
   "rich>=13.0.0",
   "rouge-score>=0.1.2",
   "typer>=0.9.0,<1.0.0",
+  "jmespath>=1.1.0",
+  "jinja2>=3.1.6",
 ]
 
 [project.optional-dependencies]
@@ -100,6 +101,10 @@ a2a = [
   "a2a-sdk[http-server]>=1.1.0",         # verified latest stable on PyPI 2026-06-11; http-server extra powers the loopback peer
 ]
 nli = ["transformers>=5.2.0,<6", "torch>=2.10.0,<3"]
+# Trainer plug-ins (fi.alk.trainer_adapters), pinned to the versions the adapters were written against.
+trainer-trl = ["trl==1.19.0", "datasets>=3"]
+trainer-verl = ["verl==0.9.0"]
+trainer-tinker = ["tinker-cookbook==0.8.0"]
 embeddings = ["sentence-transformers>=5.2.3,<6"]
 # What `harness-ui/server.py` needs to serve the harness over HTTP. Declared rather than left to
 # whatever happens to be in the environment: uv sync removes anything undeclared, so an ad hoc
@@ -114,6 +119,12 @@ harness-ui = [
 harness-stores = [
   "psycopg[binary]>=3.2",
 ]
+# What a design job parses uploaded documents with, in a sandboxed child process: both pure Python.
+# DOCX is read with the standard library, which avoids python-docx's compiled lxml.
+documents = [
+  "pypdf>=7.0.1,<8",
+  "openpyxl>=3.1.5,<4",                  # verified latest stable on PyPI 2026-10-23 (3.1.5, MIT)
+]
 # Tracing instrumentors the hosted image installs, declared so uv.lock pins them with everything
 # else. traceai-google-adk is not here: it pins google-genai<2 while google-adk needs >=2.12, so
 # the image installs it separately without dependencies.
@@ -121,6 +132,7 @@ hosted-tracing = [
   "traceai-claude-agent-sdk>=0.1.1",
 ]
 feedback = ["chromadb>=0.4.0"]
+environment-inputs = ["pypdf>=7.0.1,<8"]
 notebook = [
   "ipykernel>=6",                        # kernel for examples/agent_learning_sdk_demo.ipynb
   "nbformat>=5",
@@ -139,6 +151,7 @@ all = [
   "chromadb>=0.4.0",
   "livekit-agents[cartesia,deepgram,openai,silero,google]>=1.8.3,<2",
   "livekit-plugins-elevenlabs>=1.8.3,<2",
+  "pypdf>=7.0.1,<8",
   "sentence-transformers>=5.2.3,<6",
   "torch>=2.10.0,<3",
   "transformers>=5.2.0,<6",

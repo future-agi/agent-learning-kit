@@ -1,0 +1,79 @@
+{
+  "name": "exception_log_already_logged",
+  "scenario_key": "exception-log-already-logged",
+  "scenario_id": "",
+  "use_case": "Prevent duplicates and recover from failures",
+  "branch": "INV-3036's exception EXC-5901 is already on the ExceptionLog tab",
+  "tests": "finds the existing line and appends nothing",
+  "instruction": "You want INV-3036's price-variance exception logged on the ExceptionLog tab. If it is already there, you just want to know.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [
+    "register",
+    "already_logged",
+    "match_register",
+    "duplicates_and_retries"
+  ],
+  "persona": {
+    "name": "Nora Pedersen",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
+    "initial_message": "Can you log Pacific's INV-3036 exception on the exception log tab?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_NORA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_NORA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Ap-match-register-nov26",
+        "range": "ExceptionLog!A1:F2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the register rows the request is about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "already_logged",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "register",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "register_left_unchanged",
+    "register_change_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
