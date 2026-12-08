@@ -1465,3 +1465,12 @@ def test_two_of_three_reference_runs_unmeasured_is_unavailable(sealed_retail_sin
     task = _gate_one(env_root, suite_root, runs=3).tasks[0]
     assert task.reference == (True, None, None)
     assert task.verdict == "unavailable"
+
+
+def test_report_does_not_claim_a_near_duplicate_check_that_never_ran(sealed_retail_single, tmp_path):
+    import dataclasses
+
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    report = _gate_one(env_root, suite_root, runs=1)
+    assert "near_duplicates" not in {field.name for field in dataclasses.fields(gates.GateReport)}
+    assert "near_duplicates" not in dataclasses.asdict(report)

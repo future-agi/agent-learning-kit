@@ -127,7 +127,6 @@ class GateReport:
     archive_sha256: str
     tasks: tuple[TaskGate, ...]
     kinds: dict[str, dict[str, int]]
-    near_duplicates: tuple[tuple[str, str, float], ...] = ()
     calls: int = 0
     roster_used: bool = False
     customer_timeout_runs: int = 0
@@ -607,7 +606,6 @@ def gate_world(
         archive_sha256=archive_sha256,
         tasks=tuple(tasks_out),
         kinds=kinds,
-        near_duplicates=(),
         calls=counter.calls,
         roster_used=roster is not None,
         customer_timeout_runs=customer_timeout_runs,
