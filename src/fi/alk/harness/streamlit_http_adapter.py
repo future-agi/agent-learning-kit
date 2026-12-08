@@ -395,6 +395,11 @@ def _chromium_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
         env["PATH"] = os.pathsep.join(kept_path)
     env["NO_PROXY"] = "127.0.0.1,localhost"
     env["no_proxy"] = "127.0.0.1,localhost"
+    # Keep Chromium's SingletonSocket / temp sockets well below Linux's 107-byte sun_path limit.
+    if os.path.isdir("/tmp"):
+        for tmp_key in ("TMPDIR", "TMP", "TEMP"):
+            if len(env.get(tmp_key, "")) > 50:
+                env[tmp_key] = "/tmp"
     return env
 
 
@@ -611,7 +616,8 @@ class CDPStreamlitDriver:
         self.close()
         chromium = self._explicit_chromium or resolve_real_chromium()
         cdp_port = _allocate_loopback_port()
-        user_data_dir = tempfile.mkdtemp(prefix="alk-streamlit-chrome-")
+        short_tmp = "/tmp" if os.path.isdir("/tmp") else None
+        user_data_dir = tempfile.mkdtemp(prefix="alk-st-", dir=short_tmp)
         self._user_data_dir = user_data_dir
         self._cdp_port = cdp_port
         self._proc = subprocess.Popen(  # noqa: S603 - resolved local Chromium binary
