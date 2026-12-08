@@ -2024,8 +2024,11 @@ async def validate_once(
                             "generated_runtime_plan_invalid: target_http is absent",
                         )
                     if getattr(representative, "requires_tool_evidence", False):
+                        probe_order = list(candidates[:2])
+                        if len(candidates) > 2 and candidates[-1] not in probe_order:
+                            probe_order.append(candidates[-1])
                         last_workflow_exc: Exception | None = None
-                        for candidate in candidates[:3]:
+                        for candidate in probe_order:
                             representative = candidate
                             await check_setup(representative, [])
                             try:
@@ -2055,8 +2058,12 @@ async def validate_once(
                                 }
                                 if not (
                                     diag_codes
-                                    & {"chat_ingress_timeout", "chat_target_failed"}
-                                ) or candidate is candidates[:3][-1]:
+                                    & {
+                                        "chat_ingress_timeout",
+                                        "chat_ingress_failed",
+                                        "chat_target_failed",
+                                    }
+                                ) or candidate is probe_order[-1]:
                                     raise
                                 logger.warning(
                                     "seal chat workflow probe failed on %s (%s); trying next representative scenario",
