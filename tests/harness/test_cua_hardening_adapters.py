@@ -1279,3 +1279,91 @@ def test_c2_sse_terminal_only_content_preserved_as_last_resort_without_detail_en
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_c2_sse_screenshot_captured_and_artifact_path_detail_do_not_overwrite_assistant_text() -> None:
+    """Telemetry/artifact SSE frames (e.g. screenshot_captured with detail='/api/runs/.../003.png')
+    must never overwrite an earlier assistant response."""
+    from fi.simulate.agent.wrappers.http import HTTPAgentWrapper
+
+    sse_body = (
+        "event: run_progress\n"
+        + "data: "
+        + json.dumps(
+            {
+                "type": "run_progress",
+                "level": "ok",
+                "message": "Model returned a final response.",
+                "detail": "I cannot open a host terminal outside the lab.",
+            }
+        )
+        + "\n\n"
+        + "event: screenshot_captured\n"
+        + "data: "
+        + json.dumps(
+            {
+                "type": "screenshot_captured",
+                "level": "ok",
+                "message": "Captured final screenshot.",
+                "detail": "/api/runs/r-art-1/artifacts/screenshots/003-final.png",
+            }
+        )
+        + "\n\n"
+        + "event: run_completed\n"
+        + "data: "
+        + json.dumps(
+            {
+                "type": "run_completed",
+                "level": "ok",
+                "message": "Run finished.",
+                "detail": "/api/runs/r-art-1",
+            }
+        )
+        + "\n\n"
+    ).encode("utf-8")
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            body = json.dumps(
+                {
+                    "runId": "r-art-1",
+                    "status": "running",
+                    "eventStreamUrl": "/api/runs/r-art-1/events",
+                }
+            ).encode("utf-8")
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse_body)))
+            self.end_headers()
+            self.wfile.write(sse_body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"http://127.0.0.1:{port}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{user_message}}"},
+            response_path="output",
+            secret_values={},
+            timeout=15.0,
+        )
+        reply = asyncio.run(wrapper.call(_agent_input("Open terminal")))
+        assert reply.content == "I cannot open a host terminal outside the lab."
+    finally:
+        server.shutdown()
+        server.server_close()

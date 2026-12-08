@@ -1259,13 +1259,24 @@ class HTTPAgentWrapper(AgentWrapper):
                         if isinstance(raw_level, str)
                         else ""
                     )
-                    if level not in {"pending", "debug", "trace"}:
+                    raw_type = data.get("type") or frame.event or ""
+                    event_type = (
+                        raw_type.strip().lower() if isinstance(raw_type, str) else ""
+                    )
+                    if level not in {"pending", "debug", "trace"} and event_type not in {
+                        "screenshot_captured",
+                        "artifact_created",
+                        "heartbeat",
+                        "ping",
+                    }:
                         extracted_any = _extract_async_text(
                             data,
                             response_path=self.response_path,
                             run_id=run_id,
                         )
-                        if extracted_any:
+                        if extracted_any and not (
+                            extracted_any.startswith("/") and " " not in extracted_any
+                        ):
                             latest_text = extracted_any
                         else:
                             delta = data.get("delta")
