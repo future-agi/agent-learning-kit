@@ -145,7 +145,11 @@ def _surface_brief_paragraph(contract: AgentContract) -> str:
         intro = (
             "\n\nThis agent acts in a desktop. Every scenario must carry a `surface_task` "
             "with ≥1 verifier, and `input_files` for each file `setup_code` writes "
-            "(`start_url` is optional on desktop-only contracts)."
+            "(`start_url` is optional on desktop-only contracts). "
+            "Prefer visible desktop/GUI workflows and files inside the seeded desktop workspace "
+            "(via `surface_task.input_files` and `setup_code` `world.write_file`) over invisible "
+            "headless shell-only tasks under `/tmp`, so the agent interacts visibly on screen and "
+            "workspace `file` verifiers can inspect real artifacts."
         )
     if not _service_tools(contract):
         check_rule = (

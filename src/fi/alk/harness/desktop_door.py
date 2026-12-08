@@ -420,6 +420,9 @@ class DesktopSession:
         storage_state_path: str | None = None,
         enable_vnc: bool = False,
         start_browser: bool = True,
+        first_page: str | None = None,
+        spki_pin: str | None = None,
+        egress_proxy: Any = None,
         uid: int | None = None,
         gid: int | None = None,
         token: str | None = None,
@@ -437,6 +440,9 @@ class DesktopSession:
         self.storage_state_path = storage_state_path
         self.enable_vnc = enable_vnc
         self.start_browser = start_browser
+        self.first_page = str(first_page or "").strip() or None
+        self._spki_pin = str(spki_pin or "").strip() or None
+        self._egress_proxy = egress_proxy
         self._uid = uid
         self._gid = gid
         self.token = token or secrets.token_urlsafe(24)
@@ -563,6 +569,16 @@ class DesktopSession:
             if openbox:
                 self._wm_proc = subprocess.Popen([openbox], **self._popen_kwargs(env))
                 time.sleep(0.25)
+            xsetroot = shutil.which("xsetroot")
+            if xsetroot:
+                try:
+                    subprocess.run(
+                        [xsetroot, "-solid", "#1e293b"],
+                        timeout=2.0,
+                        **self._run_as_agent_kwargs(env),
+                    )
+                except Exception:  # noqa: BLE001 - purely cosmetic desktop root wallpaper
+                    pass
 
             if self.enable_vnc:
                 x11vnc = shutil.which("x11vnc")
@@ -621,8 +637,19 @@ class DesktopSession:
                     workspace_dir=self.workspace_dir,
                     dbus_address=self._dbus_address,
                     enable_accessibility=True,
+                    egress_proxy=self._egress_proxy,
+                    spki_pin=self._spki_pin,
                 )
                 self.browser.start()
+                if self.first_page:
+                    try:
+                        self.browser.navigate(self.first_page)
+                    except Exception as exc:  # noqa: BLE001 - best-effort initial page load
+                        logger.warning(
+                            "desktop: initial navigation to %s failed: %s",
+                            self.first_page,
+                            exc,
+                        )
 
             self._start_daemon()
         except BaseException:
@@ -1518,6 +1545,15 @@ class DesktopSession:
                         child.unlink(missing_ok=True)
             if self.browser is not None:
                 self.browser.reset()
+                if self.first_page:
+                    try:
+                        self.browser.navigate(self.first_page)
+                    except Exception as exc:  # noqa: BLE001 - best-effort reset page load
+                        logger.warning(
+                            "desktop: reset navigation to %s failed: %s",
+                            self.first_page,
+                            exc,
+                        )
             with self._lock:
                 self._actions.clear()
 

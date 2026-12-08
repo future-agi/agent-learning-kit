@@ -604,6 +604,18 @@ def _world_desktop_environment(
             site_tls=site_tls,
         )
         world_dir = context.work_directory / "worlds" / f"w{world_index}"
+        needs_desktop_browser = bool(
+            routes
+            or live_sites
+            or cfg.local_world
+            or cfg.first_page
+            or context.needs_browser
+        )
+        desktop_first_page: str | None = None
+        if cfg.first_page:
+            desktop_first_page = canonical_site_url(cfg.first_page, host_aliases)
+        elif routes:
+            desktop_first_page = f"http://{next(iter(routes))}/"
         desktop = DesktopSession(
             world_dir,
             width=cfg.desktop.width,
@@ -612,7 +624,10 @@ def _world_desktop_environment(
             host_overrides=dict(cfg.host_overrides),
             storage_state_path=cfg.storage_state,
             enable_vnc=cfg.desktop.enable_vnc,
-            start_browser=True,
+            start_browser=needs_desktop_browser,
+            first_page=desktop_first_page,
+            spki_pin=site_tls.spki_pin,
+            egress_proxy=proxy,
             uid=uid,
             gid=gid,
             log=log,

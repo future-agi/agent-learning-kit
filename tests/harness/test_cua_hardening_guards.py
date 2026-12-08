@@ -1213,3 +1213,208 @@ def test_2a_highlight_overlay_variable_indirection_and_n3_dom_writes_all_caught(
         assert browser_door.is_benign_automation_js(expr) is False, name
         summary = browser_door._compact_cdp_params("Runtime.evaluate", {"expression": expr})
         assert summary.get("dom_write_suspect") is True, name
+
+
+def test_desktop_only_skips_blank_chrome_and_site_desktop_navigates_first_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Desktop-only worlds with no browser sites must NOT spawn an empty about:blank Chrome;
+    desktop worlds with simulated sites must spawn Chrome with spki_pin and first_page."""
+    from fi.alk.harness import browser_runtime, desktop_door
+    from fi.alk.harness.browser_environment import DesktopConfig, SurfaceConfig
+
+    created: list[dict[str, Any]] = []
+
+    class _FakeDesktop:
+        def __init__(self, work_dir: Path, **kwargs: Any) -> None:
+            created.append({"work_dir": work_dir, **kwargs})
+            self._owned_proxy = None
+
+        def start(self) -> None:
+            pass
+
+        def environment(self) -> dict[str, str]:
+            return {"DISPLAY": ":99"}
+
+        def close(self) -> None:
+            pass
+
+    class _FakeProxy:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.url = "http://127.0.0.1:41234"
+            self.site_tls = kwargs.get("site_tls")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(desktop_door, "DesktopSession", _FakeDesktop)
+    monkeypatch.setattr("fi.alk.harness.kit_browser.BrowserProxy", _FakeProxy)
+    monkeypatch.setattr("fi.alk.harness.adopted_browser_shim.shim_enabled_by_env", lambda: False)
+
+    # 1. Desktop-only world (no sites, no browser need) -> start_browser=False
+    cfg_desktop_only = SurfaceConfig(desktop=DesktopConfig(width=1280, height=800))
+    ctx_only = SimpleNamespace(
+        work_directory=tmp_path / "only",
+        bundle_dir=None,
+        simulated_sites=(),
+        site_keys={},
+        browser_allowed_sites=None,
+        site_host_aliases={},
+        site_tls={},
+        desktops={},
+        needs_browser=False,
+        user_resolver=lambda _name: None,
+        require_declared_user=False,
+    )
+    browser_runtime._world_desktop_environment(ctx_only, 0, {}, cfg_desktop_only)
+    assert len(created) == 1
+    assert created[0]["start_browser"] is False
+    assert created[0]["first_page"] is None
+    assert created[0]["spki_pin"]
+
+    # 2. Desktop + simulated site -> start_browser=True with canonical first_page
+    cfg_with_site = SurfaceConfig(
+        desktop=DesktopConfig(width=1280, height=800),
+        allowed_sites=("portal.test",),
+    )
+    ctx_site = SimpleNamespace(
+        work_directory=tmp_path / "with_site",
+        bundle_dir=None,
+        simulated_sites=(("portal.test", "site"),),
+        site_keys={0: "secret-key"},
+        browser_allowed_sites=None,
+        site_host_aliases={},
+        site_tls={},
+        desktops={},
+        needs_browser=True,
+        user_resolver=lambda _name: None,
+        require_declared_user=False,
+    )
+    endpoints = {"site": SimpleNamespace(protocol="http", address="http://127.0.0.1:18080")}
+    browser_runtime._world_desktop_environment(ctx_site, 0, endpoints, cfg_with_site)
+    assert len(created) == 2
+    assert created[1]["start_browser"] is True
+    assert created[1]["first_page"] == "http://portal.test/"
+    assert created[1]["spki_pin"]
+
+
+def test_cdp_proxy_drops_protected_harness_session_events() -> None:
+    """CdpProxy must never forward pipe events carrying the harness's protected_session_id
+    (e.g. Target.attachedToTarget or Page.frameNavigated) to agent WebSocket clients."""
+    import asyncio
+    import aiohttp
+
+    from fi.alk.harness.browser_door import CdpProxy
+
+    class _FakeTransport:
+        def __init__(self) -> None:
+            self.listeners: list[Any] = []
+            self.is_closed = False
+
+        def add_listener(self, fn: Any) -> None:
+            self.listeners.append(fn)
+
+        def remove_listener(self, fn: Any) -> None:
+            if fn in self.listeners:
+                self.listeners.remove(fn)
+
+        def emit(self, msg: dict[str, Any]) -> None:
+            for fn in list(self.listeners):
+                fn(msg)
+
+        def call(self, method: str, params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
+            return {"version": "test"}
+
+        def send_async_call(
+            self, method: str, params: dict[str, Any] | None = None, *, session_id: str | None = None, loop: Any = None
+        ) -> tuple[int, Any]:
+            fut = loop.create_future()
+            fut.set_result({"ok": True})
+            return 1, fut
+
+        def cancel_async_call(self, cid: int) -> None:
+            pass
+
+    transport = _FakeTransport()
+    proxy = CdpProxy(transport, protected_session_id=lambda: "HARNESS_SID_999")
+    proxy.start()
+    try:
+        async def _exercise() -> list[dict[str, Any]]:
+            received: list[dict[str, Any]] = []
+            async with aiohttp.ClientSession() as session:
+                async with session.ws_connect(proxy.authed_ws_url) as ws:
+                    # Wait briefly for listener registration
+                    await asyncio.sleep(0.05)
+                    # Emit harness session events (MUST be dropped) and an agent event (MUST pass)
+                    transport.emit(
+                        {
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "HARNESS_SID_999",
+                                "targetInfo": {"targetId": "t1", "type": "page"},
+                            },
+                        }
+                    )
+                    transport.emit(
+                        {
+                            "method": "Page.frameNavigated",
+                            "sessionId": "HARNESS_SID_999",
+                            "params": {"frame": {"url": "http://example.test/"}},
+                        }
+                    )
+                    transport.emit(
+                        {
+                            "method": "Page.frameNavigated",
+                            "sessionId": "AGENT_SID_123",
+                            "params": {"frame": {"url": "http://example.test/ok"}},
+                        }
+                    )
+                    msg = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                    received.append(msg)
+            return received
+
+        received = asyncio.run(_exercise())
+        assert len(received) == 1
+        assert received[0]["sessionId"] == "AGENT_SID_123"
+        assert "HARNESS_SID_999" not in proxy._session_owners
+    finally:
+        proxy.close()
+
+
+def test_evaluate_visual_rubric_uses_agentcc_v1_chat_completions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """evaluate_visual_rubric must append /v1/chat/completions for AgentCC gateway URLs
+    and never double-append /v1/v1."""
+    from fi.alk.harness.run.grade import evaluate_visual_rubric
+
+    seen_urls: list[str] = []
+
+    class _FakeResp:
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(
+                {"choices": [{"message": {"content": '{"passed": true, "reason": "ok"}'}}]}
+            ).encode("utf-8")
+
+    def _fake_urlopen(req: Any, timeout: float = 30.0) -> _FakeResp:
+        seen_urls.append(req.full_url)
+        return _FakeResp()
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example.test")
+    res = evaluate_visual_rubric(b"\x89PNG\r\n\x1a\n", "check button")
+    assert res["passed"] is True
+    assert res["measured"] is True
+    assert seen_urls[-1] == "https://gateway.example.test/v1/chat/completions"
+
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example.test/v1")
+    res2 = evaluate_visual_rubric(b"\x89PNG\r\n\x1a\n", "check button")
+    assert res2["passed"] is True
+    assert seen_urls[-1] == "https://gateway.example.test/v1/chat/completions"

@@ -2274,6 +2274,24 @@ class CdpProxy:
         def _on_pipe_event(msg: dict[str, Any]) -> None:
             if "id" in msg:
                 return
+            protected_sid = (
+                self._protected_session_id()
+                if callable(self._protected_session_id)
+                else None
+            )
+            if protected_sid:
+                protected_sid_str = str(protected_sid)
+                ev_params = msg.get("params")
+                param_sid = (
+                    str(ev_params.get("sessionId") or "")
+                    if isinstance(ev_params, Mapping)
+                    else ""
+                )
+                if (
+                    str(msg.get("sessionId") or "") == protected_sid_str
+                    or param_sid == protected_sid_str
+                ):
+                    return
             ev_method = msg.get("method")
             if ev_method == "Runtime.executionContextCreated":
                 ctx = (msg.get("params") or {}).get("context") or {}

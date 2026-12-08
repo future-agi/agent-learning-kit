@@ -3102,8 +3102,50 @@ def world_tools(
                 return _err(
                     "site_placeholder_empty: site/index.html still contains the empty "
                     f"{EMPTY_COLLECTIONS_PLACEHOLDER!r} and {EMPTY_ACTIONS_PLACEHOLDER!r} "
-                    "scaffold placeholders. Use write_site_file to build real domain-authentic "
-                    "interactive HTML/JS pages for the simulated site before calling save_site."
+                    "scaffold placeholders. Register domain /api/<name> handlers with "
+                    "write_site_handler or use write_site_file to build a rich, domain-authentic "
+                    "interactive HTML/CSS/JS web app before calling save_site."
+                )
+
+            site_dir = destination / "site"
+            all_html = "\n".join(
+                p.read_text(encoding="utf-8", errors="replace")
+                for p in sorted(site_dir.rglob("*.html"))
+                if p.is_file()
+            )
+            interactive_controls = len(
+                re.findall(
+                    r"<(?:form|button|input|select|textarea)\b",
+                    all_html,
+                    flags=re.IGNORECASE,
+                )
+            )
+            internal_nav_links = len(
+                re.findall(
+                    r"""<a\b[^>]*\bhref\s*=\s*['"]/[^'"#\s]+""",
+                    all_html,
+                    flags=re.IGNORECASE,
+                )
+            )
+            if EMPTY_ACTIONS_PLACEHOLDER in index_html and interactive_controls < 2:
+                site_saved = False
+                return _err(
+                    "site_not_interactive: site/index.html still contains the "
+                    f"{EMPTY_ACTIONS_PLACEHOLDER!r} placeholder and only {interactive_controls} "
+                    "interactive control(s). Either author /api/<name> handlers with "
+                    "write_site_handler and re-run scaffold_site, or use write_site_file to craft "
+                    "a realistic multi-section interactive web app (forms, buttons, inputs, links, "
+                    "seeded content) matching the agent's surface.sites key_flows before calling "
+                    "save_site."
+                )
+            if interactive_controls == 0 and internal_nav_links < 2:
+                site_saved = False
+                return _err(
+                    "site_not_interactive: simulated site HTML has zero interactive controls "
+                    "(<form>, <button>, <input>, <select>, <textarea>) and fewer than 2 internal "
+                    "page links. Use write_site_handler + scaffold_site or write_site_file to "
+                    "build a genuinely interactive, domain-authentic web app before calling "
+                    "save_site."
                 )
         site_saved = True
         return _ok(

@@ -328,11 +328,14 @@ def open_stage(
     if has_simulated_site:
         environment_note += (
             "\n\nThis browser agent targets a simulated site declared in contract.surface.sites. "
-            "Create the site's database tables with create_schema and seed realistic baseline "
+            "Create realistic domain database tables with create_schema and seed varied baseline "
             "records with seed, author one backend /api/<name> handler per site key_flow via "
             "write_site_handler (when contract.tools is empty or the site needs UI actions), "
-            "then call scaffold_site, edit pages with write_site_file if needed, and call "
-            "save_site before save_world."
+            "then call scaffold_site. Next, use write_site_file to make the simulated site look "
+            "and behave like a real, domain-authentic interactive web app (clear navigation, "
+            "realistic copy and seeded data, interactive forms/buttons/filters/sub-pages matching "
+            "key_flows, CSP-safe external styles.css and app.js with zero inline scripts/styles or "
+            "empty placeholders), and call save_site before save_world."
         )
     server, _world = world_tools(
         contract,

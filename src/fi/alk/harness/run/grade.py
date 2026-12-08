@@ -820,24 +820,28 @@ def evaluate_visual_rubric(
             "model": model or "custom",
         }
 
-    api_key = (
-        os.environ.get("AGENTCC_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
-    )
-    if not api_key:
-        return {
-            "passed": False,
-            "measured": False,
-            "reason": "visual VLM evaluator unavailable (no API key configured)",
-            "model": model or "",
-        }
+    from fi import agentcc
+
+    gw = agentcc.gateway()
+    if gw is not None:
+        api_key = gw.api_key
+        base_url = (
+            gw.base_url if gw.base_url.endswith("/v1") else gw.openai_base_url
+        ).rstrip("/")
+    else:
+        api_key = os.environ.get("OPENAI_API_KEY") or ""
+        if not api_key:
+            return {
+                "passed": False,
+                "measured": False,
+                "reason": "visual VLM evaluator unavailable (no API key configured)",
+                "model": model or "",
+            }
+        base_url = (
+            os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
+        ).rstrip("/")
     import base64
     import urllib.request
-
-    base_url = (
-        os.environ.get("AGENTCC_BASE_URL")
-        or os.environ.get("OPENAI_BASE_URL")
-        or "https://api.openai.com/v1"
-    ).rstrip("/")
     chosen = (
         model
         or os.environ.get("ALK_VISUAL_JUDGE_MODEL")

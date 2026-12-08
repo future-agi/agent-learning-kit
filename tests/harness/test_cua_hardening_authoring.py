@@ -1037,13 +1037,52 @@ def test_d3_save_site_refuses_empty_placeholder_scaffold_and_accepts_real_html(
     assert refused.get("is_error") is True
     assert "site_placeholder_empty" in str(refused)
 
-    written = asyncio.run(
+    # Static zero-control stub with only 1 link is refused as non-interactive
+    stub = asyncio.run(
         by_name["write_site_file"].handler(
             {
                 "path": "index.html",
                 "content": (
                     "<!DOCTYPE html><html><head><title>Demo</title></head>"
                     "<body><h1>Demo Portal</h1><a href='/about'>More information</a></body></html>"
+                ),
+            }
+        )
+    )
+    assert not stub.get("is_error"), stub
+    refused_static = asyncio.run(by_name["save_site"].handler({}))
+    assert refused_static.get("is_error") is True
+    assert "site_not_interactive" in str(refused_static)
+
+    # Read-only table stub with "No actions declared." is also refused
+    readonly_stub = asyncio.run(
+        by_name["write_site_file"].handler(
+            {
+                "path": "index.html",
+                "content": (
+                    "<!DOCTYPE html><html><head><title>Demo</title></head>"
+                    "<body><h1>Demo Portal</h1><table><tr><th>id</th></tr></table>"
+                    "<p class='muted'>No actions declared.</p></body></html>"
+                ),
+            }
+        )
+    )
+    assert not readonly_stub.get("is_error"), readonly_stub
+    refused_readonly = asyncio.run(by_name["save_site"].handler({}))
+    assert refused_readonly.get("is_error") is True
+    assert "site_not_interactive" in str(refused_readonly)
+
+    # Real interactive HTML with forms/inputs/buttons is accepted
+    written = asyncio.run(
+        by_name["write_site_file"].handler(
+            {
+                "path": "index.html",
+                "content": (
+                    "<!DOCTYPE html><html><head><title>Demo</title></head>"
+                    "<body><h1>Demo Portal</h1>"
+                    "<nav><a href='/'>Home</a><a href='/catalog'>Catalog</a></nav>"
+                    "<form><input name='q' type='text'><button type='submit'>Search</button></form>"
+                    "</body></html>"
                 ),
             }
         )
