@@ -760,8 +760,12 @@ class DesignTools:
             return _err(said)
         return _ok(f"{args.get('id')} dropped.")
 
+    @property
+    def validation_running(self) -> bool:
+        return self._seal_task is not None and not self._seal_task.done()
+
     async def _seal(self, out: Path | None) -> tuple[Any, Any]:
-        if self._seal_task is not None and not self._seal_task.done():
+        if self.validation_running:
             raise ReleaseError(
                 "design_validation_running",
                 "Validation is already running or stopping; wait for it to finish before trying again.",

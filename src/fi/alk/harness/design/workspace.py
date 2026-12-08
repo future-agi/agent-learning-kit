@@ -570,7 +570,7 @@ def seal_design(
             policy_profile=design.policy_profile,
             metadata=suite_metadata or None,
             postgres_dsn=postgres_dsn,
-            **({"on_progress": on_progress} if on_progress is not None else {}),
+            on_progress=on_progress,
         )
         if on_progress:
             on_progress("publishing", 0, 0)

@@ -12,7 +12,11 @@ from fi.alk.harness.backends import Call, ModelReply, SessionSpec, ToolReturned
 from fi.alk.harness.design import tools as tools_module
 from fi.alk.harness.design.session import _validation_stage
 from fi.alk.harness.design.tools import DesignTools
-from fi.alk.harness.hosted_chat_entrypoint import BuilderConversation
+from fi.alk.harness.hosted_chat_entrypoint import BuilderConversation, HostedChatRuntime
+from fi.alk.harness.hosted_conversation import (
+    ConversationLeaseEnded,
+    ConversationTransportError,
+)
 from fi.alk.harness.session import Stage, StageIdleTimeout
 
 
@@ -110,6 +114,48 @@ def test_a_long_seal_with_real_progress_finishes_once(tmp_path, monkeypatch, ope
         assert (tools.output / tools_module.RESULT).is_file()
 
 
+@pytest.mark.parametrize("after_validation", [False, True])
+def test_a_dead_provider_stream_retries_outside_active_validation(
+    tmp_path, monkeypatch, after_validation
+):
+    from fi.alk.harness import session as session_module
+
+    monkeypatch.setattr(session_module, "STAGE_IDLE_RETRIES", 1)
+    tools = _tools(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        tools_module,
+        "seal_design",
+        lambda *a, **kw: (
+            SimpleNamespace(name="env", digest="sha256:env"),
+            SimpleNamespace(name="suite", digest="sha256:suite", scenarios=[1]),
+        ),
+    )
+    calls = 0
+
+    async def provider(_args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.sleep(10)
+        return {"content": [{"type": "text", "text": "Recovered"}]}
+
+    chat, backend = _chat(tools, provider, 0.15)
+
+    async def run():
+        if after_validation:
+            result = await tools.check_design({})
+            assert not result.get("is_error")
+        try:
+            turn = await chat.say("Continue designing")
+            assert turn.events[-1].text == "Recovered"
+        finally:
+            await chat.close()
+
+    asyncio.run(run())
+    assert calls == 2
+    assert backend.starts == 2
+
+
 @pytest.mark.parametrize("operation", ["check_design", "finish_design"])
 def test_stalled_seal_times_out_once_and_keeps_files_until_worker_stops(
     tmp_path, monkeypatch, operation
@@ -183,7 +229,7 @@ def test_checkpoint_precedes_validation_and_progress_is_not_a_success_claim(tmp_
     assert not any(isinstance(e, dict) and e["state"] == "completed" for e in events)
 
 
-def test_checkpoint_failure_does_not_start_a_proof(tmp_path, monkeypatch):
+def test_unexpected_checkpoint_failure_does_not_start_a_proof(tmp_path, monkeypatch):
     tools = _tools(tmp_path, monkeypatch)
 
     async def checkpoint():
@@ -193,3 +239,47 @@ def test_checkpoint_failure_does_not_start_a_proof(tmp_path, monkeypatch):
     monkeypatch.setattr(tools_module, "seal_design", lambda *a, **kw: pytest.fail("proof started"))
     with pytest.raises(RuntimeError, match="checkpoint unavailable"):
         asyncio.run(tools.check_design({}))
+
+
+@pytest.mark.parametrize("operation", ["check_design", "finish_design"])
+@pytest.mark.parametrize("failure_at", ["checkpoint", "emit"])
+@pytest.mark.parametrize("lease_ended", [False, True])
+def test_validation_checkpoint_transport_failure_is_best_effort_but_lease_end_stops_work(
+    tmp_path, monkeypatch, capsys, operation, failure_at, lease_ended
+):
+    tools = _tools(tmp_path, monkeypatch)
+    error = ConversationLeaseEnded if lease_ended else ConversationTransportError
+    proofs = []
+
+    async def checkpoint(_workspace):
+        if failure_at == "checkpoint":
+            raise error("checkpoint unavailable")
+        return {"digest": "sha256:checkpoint", "size": 1}
+
+    async def emit(_kind, **_kwargs):
+        if failure_at == "emit":
+            raise error("checkpoint unavailable")
+
+    runtime = SimpleNamespace(
+        workspace=tmp_path,
+        client=SimpleNamespace(checkpoint=checkpoint, emit=emit),
+        _checkpoint_lock=asyncio.Lock(),
+    )
+    tools.before_validation = lambda: HostedChatRuntime._checkpoint_design_validation(runtime)
+
+    def seal(*args, **kwargs):
+        proofs.append(True)
+        return SimpleNamespace(name="env", digest="sha256:env"), SimpleNamespace(
+            name="suite", digest="sha256:suite", scenarios=[1]
+        )
+
+    monkeypatch.setattr(tools_module, "seal_design", seal)
+    if lease_ended:
+        with pytest.raises(ConversationLeaseEnded):
+            asyncio.run(getattr(tools, operation)({}))
+        assert proofs == []
+    else:
+        result = asyncio.run(getattr(tools, operation)({}))
+        assert not result.get("is_error")
+        assert proofs == [True]
+        assert "ConversationTransportError: checkpoint unavailable" in capsys.readouterr().err

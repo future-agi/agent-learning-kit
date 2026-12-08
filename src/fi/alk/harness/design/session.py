@@ -144,8 +144,8 @@ def open_for_designing(
 
 def _validation_stage(stage: Stage, tools: DesignTools) -> Stage:
     stage.tool_progress_at = lambda: tools.last_seal_progress
-    # A timed-out seal may still be unwinding its current scenario. Do not replay the turn.
-    stage._idle_retries = 0
+    # Preserve dead-provider retries unless a seal is still running or unwinding.
+    stage.idle_retry_allowed = lambda: not tools.validation_running
     return stage
 
 

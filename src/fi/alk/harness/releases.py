@@ -2042,8 +2042,7 @@ def seal_suite_release(
 
     splits = sealed_splits(root, name, loaded, parent[0] if parent else None)
     (root / PROOFS).unlink(missing_ok=True)
-    progress = {"on_progress": on_progress} if on_progress is not None else {}
-    proofs = _prove_all(root, environment_root, policy, profile, loaded, **progress)
+    proofs = _prove_all(root, environment_root, policy, profile, loaded, on_progress=on_progress)
     if not postgres_dsn and any(
         entry.get("postgres_only") for entry in proofs.values()
     ):
@@ -2053,7 +2052,9 @@ def seal_suite_release(
             "seal with a postgres DSN",
         )
     runtime = (
-        _prove_on_postgres(root, environment_root, profile, loaded, postgres_dsn, **progress)
+        _prove_on_postgres(
+            root, environment_root, profile, loaded, postgres_dsn, on_progress=on_progress
+        )
         if postgres_dsn
         else None
     )

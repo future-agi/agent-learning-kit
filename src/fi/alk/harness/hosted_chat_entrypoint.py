@@ -1129,9 +1129,15 @@ class HostedChatRuntime:
     async def _checkpoint_design_validation(self) -> None:
         # The approved world is stable here: validation has not started yet. Design
         # conversations normally keep only their journal, which cannot restore a copy.
-        async with self._checkpoint_lock:
-            checkpoint = await self.client.checkpoint(self.workspace)
-        await self.client.emit("checkpoint_committed", payload=checkpoint)
+        try:
+            async with self._checkpoint_lock:
+                checkpoint = await self.client.checkpoint(self.workspace)
+            await self.client.emit("checkpoint_committed", payload=checkpoint)
+        except ConversationLeaseEnded:
+            raise
+        except ConversationTransportError:
+            # Recovery is best effort. A storage outage must not prevent a local proof.
+            traceback.print_exc()
 
     async def _design_validation_update(self, progress: dict[str, Any]) -> None:
         try:
