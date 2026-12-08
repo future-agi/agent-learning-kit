@@ -707,15 +707,11 @@ def test_a_bind_of_the_docker_socket_or_a_parent_is_rejected(source, form):
 @pytest.mark.parametrize(
     "volume",
     [
-        {"type": "bind", "source": "/srv/data", "target": "/h"},
-        {"type": "bind", "source": "./data", "target": "/h"},
         {"type": "volume", "source": "data", "target": "/h"},
-        "/srv/data:/h",
-        "./data:/h",
         "data:/h",
     ],
 )
-def test_a_bind_elsewhere_is_not_a_docker_socket_mount(volume):
+def test_a_named_volume_is_not_a_docker_socket_mount(volume):
     _validate_compose_security({"services": {"agent": {"volumes": [volume]}}})
 
 
@@ -3357,10 +3353,8 @@ def test_a_link_to_a_real_unix_socket_is_rejected(tmp_path):
 @pytest.mark.parametrize(
     "volume",
     [
-        {"type": "bind", "source": "/srv/data", "target": "/h"},
         {"type": "bind", "source": "./data", "target": "/h"},
         {"type": "volume", "source": "data", "target": "/h"},
-        "/srv/data:/h",
         "./data:/h",
         "data:/h",
     ],
@@ -3467,11 +3461,10 @@ def test_a_file_that_cannot_be_parsed_but_names_env_file_is_refused(
         _validate_compose_security(config, source=tmp_path)
 
 
-def test_a_file_that_cannot_be_parsed_and_does_not_name_env_file_is_ignored(
-    tmp_path, monkeypatch
-):
+def test_a_compose_file_that_cannot_be_parsed_is_refused(tmp_path, monkeypatch):
     config = _env_config(tmp_path, monkeypatch, "services:\n  agent: [unclosed\n")
-    _validate_compose_security(config, source=tmp_path)
+    with pytest.raises(ProvisionError, match="Compose file is not readable YAML"):
+        _validate_compose_security(config, source=tmp_path)
 
 
 def test_no_env_file_in_the_files_and_none_in_the_render_is_accepted(
@@ -3616,3 +3609,219 @@ def test_a_path_that_climbs_out_once_its_dots_are_folded_is_refused(tmp_path):
         _validate_compose_security(
             _svc(build={"context": ".", "dockerfile": "link/../../taken"}), str(source)
         )
+
+
+# --- binds stay inside the job --------------------------------------------------------------
+
+
+def _job_folder(tmp_path):
+    source = tmp_path / "job"
+    (source / "data").mkdir(parents=True)
+    (tmp_path / "other-job").mkdir()
+    (source / "out").symlink_to(tmp_path / "other-job")
+    return source
+
+
+def _mount(path, form, read_only=True):
+    if form == "long":
+        return {"type": "bind", "source": path, "target": "/h", "read_only": read_only}
+    return f"{path}:/h:ro" if read_only else f"{path}:/h"
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/srv/data", "/var/lib/docker", "/dev", "/tmp", "../other-job", "./out", "~/canary"],
+)
+@pytest.mark.parametrize("form", ["long", "short"])
+def test_a_bind_outside_the_job_is_refused(tmp_path, path, form):
+    with pytest.raises(ProvisionError, match="agent: mount outside the project"):
+        _validate_compose_security(
+            _svc(volumes=[_mount(path, form)]), str(_job_folder(tmp_path))
+        )
+
+
+@pytest.mark.parametrize(
+    "volume",
+    [
+        "./data:/h",
+        "/dev/null:/h",
+        {"type": "bind", "source": "/dev/null", "target": "/h"},
+        "/var/lib/mysql",
+        {"type": "tmpfs", "target": "/h"},
+    ],
+)
+def test_the_jobs_own_folder_dev_null_and_unnamed_volumes_are_accepted(tmp_path, volume):
+    _validate_compose_security(_svc(volumes=[volume]), str(_job_folder(tmp_path)))
+
+
+def test_with_no_job_folder_only_dev_null_can_be_bound():
+    _validate_compose_security(_svc(volumes=["/dev/null:/h"]))
+    with pytest.raises(ProvisionError, match="agent: mount outside the project"):
+        _validate_compose_security(_svc(volumes=["./data:/h"]))
+
+
+# --- paths with a variable, and cache entries that cannot be read ----------------------------
+
+
+@pytest.mark.parametrize(
+    ("fields", "top", "violation"),
+    [
+        ({"volumes": ["./a$b:/h:ro"]}, {}, "mount outside the project"),
+        ({"build": {"context": "./a$b"}}, {}, "build.context"),
+        ({"build": {"context": ".", "dockerfile": "a$b"}}, {}, "build.dockerfile"),
+        (
+            {"build": {"context": ".", "additional_contexts": {"x": "./a$b"}}},
+            {},
+            "build.additional_contexts",
+        ),
+        ({"secrets": ["s"]}, {"secrets": {"s": {"file": "./a$b"}}}, "secrets"),
+        ({"configs": ["s"]}, {"configs": {"s": {"file": "./a$b"}}}, "configs"),
+        (
+            {"build": {"context": ".", "cache_from": ["type=local,src=./a$b"]}},
+            {},
+            "build.cache_from",
+        ),
+        (
+            {"build": {"context": ".", "cache_to": ["type=local,dest=./a$b"]}},
+            {},
+            "build.cache_to",
+        ),
+    ],
+)
+def test_a_path_with_a_variable_is_refused(tmp_path, fields, top, violation):
+    with pytest.raises(ProvisionError, match=f"agent: {violation}"):
+        _validate_compose_security({**_svc(**fields), **top}, str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "type=local,dest=./ok,pad=" + "a" * 140_000,
+        "type=local,dest=./ok\nmode=max",
+        "type=registry,ref=a\r\n",
+    ],
+    ids=["oversized", "line-break", "carriage-return"],
+)
+def test_a_cache_entry_that_cannot_be_read_as_one_record_is_refused(tmp_path, entry):
+    with pytest.raises(ProvisionError, match="agent: build.cache_to"):
+        _validate_compose_security(
+            _svc(build={"context": ".", "cache_to": [entry]}), str(tmp_path)
+        )
+
+
+# --- include entries and the project's .env --------------------------------------------------
+
+
+_PLAIN = "services:\n  db:\n    image: y\n"
+
+
+@pytest.mark.parametrize(
+    ("include", "violation"),
+    [
+        ("  - path: inner.yml\n    env_file: vars.env\n", "include with env_file"),
+        ("  - ../other-job/inner.yml\n", "include outside the project"),
+        ("  - path: inner.yml\n    project_directory: ..\n", "include outside the project"),
+        ("  - https://example.invalid/compose.yml\n", "include outside the project"),
+        ("  - linked/inner.yml\n", ".env outside the project"),
+    ],
+    ids=["env_file", "path", "project_directory", "remote", "its-dot-env"],
+)
+def test_an_include_that_reads_outside_the_job_is_refused(
+    tmp_path, monkeypatch, include, violation
+):
+    source = _job_folder(tmp_path)
+    (source / "linked").mkdir()
+    (source / "linked" / ".env").symlink_to(tmp_path / "other-job" / ".env")
+    config = _env_config(
+        source,
+        monkeypatch,
+        "include:\n" + include + "services:\n  agent:\n    image: x\n",
+        extra={"inner.yml": _PLAIN, "linked/inner.yml": _PLAIN},
+    )
+    with pytest.raises(ProvisionError, match=violation):
+        _validate_compose_security(config, source=source)
+
+
+def test_a_project_dot_env_that_leads_outside_the_job_is_refused(tmp_path, monkeypatch):
+    source = _job_folder(tmp_path)
+    (source / ".env").symlink_to(tmp_path / "other-job" / ".env")
+    config = _env_config(source, monkeypatch, "services:\n  agent:\n    image: x\n")
+    with pytest.raises(ProvisionError, match=".env outside the project"):
+        _validate_compose_security(config, source=source)
+
+
+def test_an_include_inside_the_job_and_a_two_document_file_are_accepted(
+    tmp_path, monkeypatch
+):
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        "include:\n  - sub/inner.yml\nservices:\n  agent:\n    image: x\n"
+        "---\nservices:\n  agent:\n    labels: {a: b}\n",
+        extra={"sub/inner.yml": _PLAIN},
+    )
+    _validate_compose_security(config, source=tmp_path)
+
+
+# --- a writable bind cannot hold what the project reads --------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("fields", "top"),
+    [
+        ({"volumes": ["./data/x:/x:ro"]}, {}),
+        ({"env_file": ["data/a.env"]}, {}),
+        ({"build": {"context": "./data/app"}}, {}),
+        ({"build": {"context": ".", "dockerfile": "data/Dockerfile"}}, {}),
+        ({"build": {"context": ".", "additional_contexts": {"x": "./data/x"}}}, {}),
+        ({"build": {"context": ".", "cache_from": ["type=local,src=data/c"]}}, {}),
+        ({"build": {"context": ".", "cache_to": ["type=local,dest=data/c"]}}, {}),
+        ({"secrets": ["s"]}, {"secrets": {"s": {"file": "./data/s"}}}),
+        ({"configs": ["s"]}, {"configs": {"s": {"file": "./data"}}}),
+    ],
+    ids=[
+        "bind",
+        "env_file",
+        "context",
+        "dockerfile",
+        "additional_context",
+        "cache_from",
+        "cache_to",
+        "secret",
+        "config",
+    ],
+)
+def test_a_writable_bind_over_another_path_of_the_project_is_refused(
+    tmp_path, fields, top
+):
+    def project(read_only):
+        writer = {"volumes": [_mount("./data", "long", read_only)]}
+        return {"services": {"writer": writer, "agent": fields}, **top}
+
+    with pytest.raises(ProvisionError, match="writer: writable mount"):
+        _validate_compose_security(project(False), str(tmp_path))
+    _validate_compose_security(project(True), str(tmp_path))
+
+
+@pytest.mark.parametrize("held", [".", "./sub", "./.env"])
+def test_a_writable_bind_over_the_projects_own_files_is_refused(
+    tmp_path, monkeypatch, held
+):
+    (tmp_path / "sub").mkdir()
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        "include:\n  - sub/inner.yml\nservices:\n  agent:\n    image: x\n",
+        extra={"sub/inner.yml": _PLAIN},
+    )
+    config["services"]["agent"]["volumes"] = [_mount(held, "long", False)]
+    with pytest.raises(ProvisionError, match="agent: writable mount"):
+        _validate_compose_security(config, source=tmp_path)
+
+
+def test_services_may_share_one_writable_folder(tmp_path):
+    shared = {"volumes": ["./data:/h"]}
+    _validate_compose_security(
+        {"services": {"agent": shared, "worker": shared}}, str(tmp_path)
+    )
+
