@@ -5012,10 +5012,11 @@ def scenario_tools(
         ),
     )
     async def save_scenarios(_args: dict[str, Any]) -> dict[str, Any]:
-        # Always written. Each of these already cleared all three gates on its way in, so this is
-        # persistence and not a second opinion: refusing here left proved work in memory only,
-        # which is how a suite that asked for fifty and reached twenty-eight saved nothing at all.
-        # What is off about the suite is said, not enforced.
+        # Advisory suite-quality checks (`not_ready`) warn rather than refuse so partial suites
+        # still persist. Hard correctness gates (`task_sub_goal_problems` and
+        # `rule_coverage_problems`) refuse here before sealing the suite on disk while keeping all
+        # proved scenarios in `kept` in memory, so the builder can fix the gap and call
+        # `save_scenarios` again without losing or re-proving prior work.
         task_problems = task_sub_goal_problems(kept, catalogue)
         if task_problems:
             return _err(

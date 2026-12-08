@@ -471,6 +471,15 @@ def test_save_scenarios_refuses_zero_task_sub_goals_and_accepts_worker_alongside
     assert not _is_err(asyncio.run(handlers["save_world"]({})))
 
     cat = load_catalogue(tmp_path)
+    s_valid = Scenario(
+        name="cancel_with_task",
+        instruction="Ask to cancel order 99.",
+        sub_goals=["order_cancelled_cleanly"],
+        solution=[Step(tool="cancel_order", arguments={"order_id": "99"})],
+        persona=_persona(),
+        use_case="Cancel an order",
+        branch="standard_path",
+    )
     s_only_worker = Scenario(
         name="cancel_worker_only",
         instruction="Ask to cancel order 100.",
@@ -480,21 +489,26 @@ def test_save_scenarios_refuses_zero_task_sub_goals_and_accepts_worker_alongside
         use_case="Cancel an order",
         branch="happy_path",
     )
-    write_scenarios([s_only_worker], tmp_path, cat)
-    server, _kept = scenario_tools(contract, tmp_path, tmp_path, wanted=1)
+    write_scenarios([s_valid, s_only_worker], tmp_path, cat)
+    server, kept = scenario_tools(contract, tmp_path, tmp_path, wanted=2)
     s_handlers = _handlers(server)
 
     refused = asyncio.run(s_handlers["save_scenarios"]({}))
     assert _is_err(refused)
     assert "0 'task' sub-goals" in _text(refused)
     assert "cancel_worker_only" in _text(refused)
+    # Proved work remains in memory across the refusal so nothing is lost.
+    assert [one.name for one in kept] == ["cancel_with_task", "cancel_worker_only"]
 
-    # Adding a `task` sub-goal alongside `worker:triage` succeeds.
-    s_with_task = s_only_worker.model_copy(
+    # Adding a `task` sub-goal alongside `worker:triage` in-memory succeeds and saves both.
+    kept[1] = s_only_worker.model_copy(
         update={"sub_goals": ["triage_checked_order", "order_cancelled_cleanly"]}
     )
-    write_scenarios([s_with_task], tmp_path, cat)
-    server2, _kept2 = scenario_tools(contract, tmp_path, tmp_path, wanted=1)
-    s_handlers2 = _handlers(server2)
-    saved = asyncio.run(s_handlers2["save_scenarios"]({}))
+    saved = asyncio.run(s_handlers["save_scenarios"]({}))
     assert not _is_err(saved), _text(saved)
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    assert [one.name for one in load_scenarios(tmp_path)] == [
+        "cancel_with_task",
+        "cancel_worker_only",
+    ]
