@@ -45,6 +45,9 @@ _STREAM_ANSWER_TYPES = frozenset(
     )
 )
 _STREAM_ANSWER_FIELDS = ("content", "text", "delta")
+# Message types whose ``content`` is what a speaker said. AutoGen's name the speaker in
+# ``source`` and carry no ``role``.
+_SPOKEN_KINDS = ("TextMessage", "MultiModalMessage", "StopMessage", "final_answer")
 _CHAT_ROLES = frozenset(("assistant", "user", "system", "tool", "developer", "model"))
 _REPLY_ITEM_KINDS = frozenset(
     _TEXT_KINDS
@@ -115,21 +118,34 @@ def _block_text(block: Any, depth: int = 0) -> str:
     return ""
 
 
+def _said_by_another(item: Any) -> bool:
+    """Said by the caller, the system or a tool, going by its ``role`` or its ``source``."""
+    role = _field(item, "role")
+    if isinstance(role, str) and role in _CHAT_ROLES:
+        if role not in ("assistant", "model"):
+            return True
+    return _field(item, "source") == "user"
+
+
+def _is_spoken_by_the_agent(item: Any) -> bool:
+    return _field(item, "type") in _SPOKEN_KINDS and not _said_by_another(item)
+
+
 def _is_message(item: Any) -> bool:
-    """An assistant message: an ``ai`` message, or a ``role: assistant`` one that is no typed block."""
+    """An assistant message: an ``ai`` or agent-spoken one, or a ``role: assistant`` untyped block."""
     kind = _field(item, "type")
-    if kind in ("ai", "AIMessageChunk"):
+    if kind in ("ai", "AIMessageChunk") or _is_spoken_by_the_agent(item):
         return True
     return _field(item, "role") == "assistant" and kind in (None, "message")
 
 
 def _is_agent_turn(item: Any) -> bool:
-    """A message the agent said: an assistant or model role, or an ``ai`` or assistant type."""
+    """A message the agent said, by its role, its type, or a spoken type and its speaker."""
     role, kind = _field(item, "role"), _field(item, "type")
-    return role in ("assistant", "model") or kind in (
-        "ai",
-        "AIMessageChunk",
-        "assistant",
+    return (
+        role in ("assistant", "model")
+        or kind in ("ai", "AIMessageChunk", "assistant")
+        or _is_spoken_by_the_agent(item)
     )
 
 
@@ -147,7 +163,7 @@ def _is_reply_item(value: Any) -> bool:
 def _is_history_item(item: Any) -> bool:
     """A chat message by its ``type`` or ``role``, whoever said it."""
     role, kind = _field(item, "role"), _field(item, "type")
-    return (isinstance(kind, str) and kind in _ENVELOPE_KINDS) or (
+    return (isinstance(kind, str) and kind in _ENVELOPE_KINDS + _SPOKEN_KINDS) or (
         isinstance(role, str) and role in _CHAT_ROLES
     )
 
@@ -193,14 +209,7 @@ def _stream_event_text(chunk: Any) -> Any:
         or kind in _ENVELOPE_KINDS
         or kind.endswith(("Message", "MessageChunk"))
     ):
-        role = _field(chunk, "role")
-        if (
-            isinstance(role, str)
-            and role in _CHAT_ROLES
-            and role not in ("assistant", "model")
-        ):
-            return ""
-        return None
+        return "" if _said_by_another(chunk) else None
     return _stream_answer_text(chunk)
 
 
@@ -246,7 +255,8 @@ def _text_of(content: Any, depth: int = 0) -> str:
     if kind in _TEXT_KINDS or kind == "refusal":
         return _block_text(content, depth)
     if isinstance(kind, str) and kind not in _ENVELOPE_KINDS:
-        return ""
+        if not _is_spoken_by_the_agent(content):
+            return ""
     if (
         isinstance(content, dict)
         and "content" not in content
@@ -288,6 +298,7 @@ CHAT_ROLES = _CHAT_ROLES
 ENVELOPE_KINDS = _ENVELOPE_KINDS
 REPLY_ITEM_KINDS = _REPLY_ITEM_KINDS
 MOST_DEPTH = _MOST_DEPTH
+SPOKEN_KINDS = _SPOKEN_KINDS
 
 
 # --- Reading a whole reply, for the generic wrapper. The hosted adapters do not copy this. ---
@@ -295,6 +306,7 @@ MOST_DEPTH = _MOST_DEPTH
 _WALKED_TEXT_FIELDS = (
     "type",
     "role",
+    "source",
     "content",
     "text",
     "thought",
@@ -427,7 +439,7 @@ def _is_single_reply(value: Any) -> bool:
             or _field(value, "thought") is True
             or _field(value, "reasoningContent") is not None
         )
-    if kind in ENVELOPE_KINDS:
+    if kind in ENVELOPE_KINDS or kind in SPOKEN_KINDS:
         return _has_field(value, "content")
     if kind in ("text", "output_text"):
         return isinstance(_field(value, "text"), (str, dict))
