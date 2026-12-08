@@ -1232,6 +1232,7 @@ def render_template(
     port_plan: PortPlan,
     configuration_addresses: dict[str, str],
     site_key: str | None = None,
+    passthrough_tokens: frozenset[str] = frozenset(),
 ) -> str:
     """§2b's closed placeholder vocabulary. `preflight_bundle` has already validated every token
     in `value` against this exact vocabulary before this ever runs, so a token this function
@@ -1241,6 +1242,8 @@ def render_template(
 
     def resolve(match: re.Match[str]) -> str:
         token = match.group(1)
+        if token in passthrough_tokens:
+            return match.group(0)
         if token == "JOB_ID":
             return job_id
         if token == "WORLD_INDEX":
@@ -1306,6 +1309,7 @@ def render_environment(
             if name != WORLD_DOOR_DATABASE_URL
         }
     effective_site_key = site_key if process.user is ProcessUser.SVC_TOOLS else None
+    _turn_placeholders = frozenset({"user_message", "new_message_content"})
     return {
         key: render_template(
             value,
@@ -1316,6 +1320,9 @@ def render_environment(
             port_plan=port_plan,
             configuration_addresses=configuration_addresses,
             site_key=effective_site_key,
+            passthrough_tokens=(
+                _turn_placeholders if key == "ALK_SUBPROCESS_COMMAND" else frozenset()
+            ),
         )
         for key, value in process.environment.items()
     }

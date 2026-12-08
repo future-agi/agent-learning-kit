@@ -471,6 +471,12 @@ def _verify_placeholder_vocabulary(manifest: EnvironmentBundleV2) -> None:
         for key, value in process.environment.items():
             for match in _PLACEHOLDER.finditer(value):
                 token = match.group(1)
+                if key == "ALK_SUBPROCESS_COMMAND" and token in {
+                    "user_message",
+                    "new_message_content",
+                }:
+                    # Expanded per turn by subprocess_http_adapter.py, not at bundle boot.
+                    continue
                 if token == _SITE_KEY:
                     # The per-world site key belongs only to svc-tools (site-server), never the agent.
                     if process.user is ProcessUser.SVC_TOOLS:
