@@ -200,6 +200,8 @@ class PublicObservation:
     sequence: int = 0
     closed: bool = False
     end_reason: EndReason | None = None
+    # The published tool the agent speaks to the participant through; None when there is no conversation.
+    speech_tool: str | None = None
 
 
 class ToolCatalogue(Protocol):
@@ -299,6 +301,7 @@ class Episode:
             sequence=self._sequence,
             closed=self._closed,
             end_reason=self._end_reason,
+            speech_tool=self.speech_tool if self.customer is not None else None,
         )
 
     def step(

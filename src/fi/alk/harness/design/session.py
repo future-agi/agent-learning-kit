@@ -9,7 +9,7 @@ the session again when `DesignTools.reopen` says the phase or the contract chang
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -70,6 +70,8 @@ def open_for_designing(
     ask: Callable[..., Any] | None = None,
     hosted_prompt: str = "",
     attempt_id: str | None = None,
+    before_validation: Callable[[], Awaitable[Any]] | None = None,
+    validation_update: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
 ) -> tuple[Stage, DesignTools]:
     """The design's session for its current phase. `view_proof` is the caller's, kept across
     reopenings and closed when the design ends."""
@@ -83,6 +85,8 @@ def open_for_designing(
         "output": output,
         "view_proof": view_proof,
         "attempt_id": attempt_id,
+        "before_validation": before_validation,
+        "validation_update": validation_update,
     }
     if design.stage == "suite":
         tools = DesignTools(workspace, restore(workspace), contract, **options)
@@ -105,7 +109,7 @@ def open_for_designing(
         )
         if evidence:
             stage.configure(replace(stage.spec, builtins=(ASK_TOOL,), workers={}))
-        return stage, tools
+        return _validation_stage(stage, tools), tools
     world_server, world = world_tools(
         contract, workspace, implementation=WORLD_IMPLEMENTATION
     )
@@ -135,7 +139,14 @@ def open_for_designing(
         model=chosen_model(),
         ask=ask,
     )
-    return Stage(spec, name=BUILDER), tools
+    return _validation_stage(Stage(spec, name=BUILDER), tools), tools
+
+
+def _validation_stage(stage: Stage, tools: DesignTools) -> Stage:
+    stage.tool_progress_at = lambda: tools.last_seal_progress
+    # Preserve dead-provider retries unless a seal is still running or unwinding.
+    stage.idle_retry_allowed = lambda: not tools.validation_running
+    return stage
 
 
 def unfinished(stage: str) -> str:

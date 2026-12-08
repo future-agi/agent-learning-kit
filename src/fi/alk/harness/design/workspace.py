@@ -18,6 +18,7 @@ import json
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -502,7 +503,11 @@ def output_problem(out: Path) -> str:
 
 
 def seal_design(
-    workspace: str | Path, out: str | Path, *, postgres_dsn: str
+    workspace: str | Path,
+    out: str | Path,
+    *,
+    postgres_dsn: str,
+    on_progress: Callable[[str, int, int], None] | None = None,
 ) -> tuple[EnvironmentReleaseV1, SuiteReleaseV1]:
     """Seal the design into `out/environment` and `out/suite`, or raise `ReleaseError` and leave
     `out` as it was. Every scenario is proved on PostgreSQL, which hosted runs require."""
@@ -565,7 +570,10 @@ def seal_design(
             policy_profile=design.policy_profile,
             metadata=suite_metadata or None,
             postgres_dsn=postgres_dsn,
+            on_progress=on_progress,
         )
+        if on_progress:
+            on_progress("publishing", 0, 0)
         out.mkdir(exist_ok=True)
         for sealed in (environment_root, suite_root):
             sealed.rename(out / sealed.name)
