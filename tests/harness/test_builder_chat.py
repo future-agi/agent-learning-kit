@@ -7075,7 +7075,10 @@ def test_suite_budget_cap_derives_from_authoring_max_duration_env(monkeypatch):
     assert suite_budget_seconds(5000) == 10600.0
 
     monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "1200")
-    assert suite_budget_cap_seconds() == 1800.0
+    assert suite_budget_cap_seconds() == 1000.0
+    assert suite_budget_seconds(0) == 1000.0
+    assert suite_budget_seconds(20) == 1000.0
+    assert suite_budget_seconds(5000) == 1000.0
 
 
 def test_nudge_report_update_and_end_of_turn_recheck_share_one_guard(tmp_path, monkeypatch):
@@ -7203,3 +7206,74 @@ def test_step_guard_grace_period_raises_abandoned_and_fails_build_cleanly(tmp_pa
     assert failure["code"] == "step_abandoned"
     assert failure["retryable"] is True
     assert "retry the build" in failure["message"].lower()
+
+
+def test_step_guard_healthy_in_flight_call_is_never_abandoned_on_late_reruns():
+    import threading
+
+    from fi.alk.harness.progress import (
+        StepGuard,
+        StepInFlightError,
+        run_blocking_with_progress,
+    )
+
+    guard = StepGuard("suite update check", grace_seconds=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow_healthy(tag: str) -> str:
+        calls.append(tag)
+        if tag == "first":
+            entered.set()
+            release.wait(timeout=5.0)
+        return f"ok:{tag}"
+
+    async def exercise():
+        task = asyncio.create_task(
+            run_blocking_with_progress(
+                slow_healthy,
+                "first",
+                max_duration_seconds=5.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        )
+        for _ in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+        assert guard.is_running()
+
+        # Two late reruns > grace_seconds apart: neither may start the abandonment clock.
+        with pytest.raises(StepInFlightError, match="still running") as exc_info_1:
+            await run_blocking_with_progress(
+                slow_healthy,
+                "second",
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        assert exc_info_1.value.abandoned is False
+
+        await asyncio.sleep(0.08)
+        with pytest.raises(StepInFlightError, match="still running") as exc_info_2:
+            await run_blocking_with_progress(
+                slow_healthy,
+                "third",
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        assert exc_info_2.value.abandoned is False
+
+        release.set()
+        assert await task == "ok:first"
+        assert not guard.is_running()
+        assert calls == ["first"]
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
