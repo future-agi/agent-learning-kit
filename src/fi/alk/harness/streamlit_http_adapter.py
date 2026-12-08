@@ -185,7 +185,16 @@ _READ_STREAMLIT_STATE_JS = """
     if (text) exceptions.push(text);
   }
 
-  return {running, messages, exceptions};
+  const alerts = [];
+  for (const alertEl of document.querySelectorAll('[data-testid="stAlert"], [role="alert"]')) {
+    if (!isVisible(alertEl)) continue;
+    const text = (alertEl.innerText || alertEl.textContent || '').trim();
+    if (text) alerts.push(text);
+  }
+
+  const pageText = ((document.body && document.body.innerText) || '').trim().slice(0, 800);
+
+  return {running, messages, exceptions, alerts, pageText};
 })()
 """
 
@@ -708,6 +717,11 @@ class CDPStreamlitDriver:
         initial_state = cdp.evaluate(_READ_STREAMLIT_STATE_JS) or {}
         before_messages = initial_state.get("messages") or []
         before_count = len(before_messages) if isinstance(before_messages, list) else 0
+        before_alerts = set(
+            str(item)
+            for item in (initial_state.get("alerts") or [])
+            if isinstance(item, str)
+        )
 
         if not cdp.evaluate(_FOCUS_CHAT_INPUT_JS):
             raise RuntimeError("failed to focus Streamlit chat input")
@@ -737,8 +751,11 @@ class CDPStreamlitDriver:
 
         last_text = ""
         stable_since: float | None = None
+        idle_after_user_since: float | None = None
         last_running = True
         last_count = before_count
+        last_alerts: list[str] = []
+        last_page_text = ""
         while True:
             state = cdp.evaluate(_READ_STREAMLIT_STATE_JS) or {}
             running = bool(state.get("running"))
@@ -746,6 +763,14 @@ class CDPStreamlitDriver:
             messages = messages if isinstance(messages, list) else []
             exceptions = state.get("exceptions")
             exceptions = exceptions if isinstance(exceptions, list) else []
+            alerts = [
+                str(item)
+                for item in (state.get("alerts") or [])
+                if isinstance(item, str) and item.strip()
+            ]
+            new_alerts = [item for item in alerts if item not in before_alerts]
+            last_alerts = new_alerts or alerts
+            last_page_text = str(state.get("pageText") or "").strip()
 
             last_running = running
             last_count = len(messages)
@@ -761,6 +786,26 @@ class CDPStreamlitDriver:
                 last_text = assistant_text
                 stable_since = now if assistant_text else None
 
+            if not running and not assistant_text and (new_alerts or last_count > before_count):
+                if idle_after_user_since is None:
+                    idle_after_user_since = now
+                elif new_alerts and (now - idle_after_user_since) >= max(settle_seconds, 2.0):
+                    raise RuntimeError(
+                        f"streamlit rendered alert: {new_alerts[-1][:1500]}"
+                    )
+                elif (now - idle_after_user_since) >= max(settle_seconds * 4.0, 10.0):
+                    detail = (
+                        f" alerts={last_alerts[-1][:400]!r}"
+                        if last_alerts
+                        else f" page_text={last_page_text[:400]!r}"
+                    )
+                    raise RuntimeError(
+                        "streamlit finished without an assistant reply "
+                        f"(messages={last_count}, before={before_count}):{detail}"
+                    )
+            else:
+                idle_after_user_since = None
+
             if (
                 not running
                 and assistant_text
@@ -772,9 +817,10 @@ class CDPStreamlitDriver:
             if now >= deadline:
                 if assistant_text and not running:
                     return assistant_text
+                detail = f", alert={last_alerts[-1][:300]!r}" if last_alerts else ""
                 raise TimeoutError(
                     f"streamlit response timed out after {timeout:.0f}s "
-                    f"(running={last_running}, messages={last_count}, before={before_count})"
+                    f"(running={last_running}, messages={last_count}, before={before_count}{detail})"
                 )
             time.sleep(0.3)
 

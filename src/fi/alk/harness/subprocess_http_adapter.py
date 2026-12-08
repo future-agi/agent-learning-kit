@@ -25,6 +25,9 @@ _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _ARGV_MESSAGE_PLACEHOLDER = re.compile(
     r"\{\{user_message\}\}|\{\{new_message_content\}\}|\{user_message\}|\$\{ALK_USER_MESSAGE\}|\$ALK_USER_MESSAGE(?![A-Za-z0-9_])"
 )
+_ARGV_ENV_PLACEHOLDER = re.compile(
+    r"\$\{([A-Z][A-Z0-9_]*)\}|\$([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])"
+)
 DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 110.0
 SURFACE_SUBPROCESS_TIMEOUT_SECONDS = 540.0
 TURN_TIMEOUT_HEADER = "X-ALK-Turn-Timeout"
@@ -119,15 +122,25 @@ def _format_streams(stdout: bytes | str | None, stderr: bytes | str | None) -> s
     )
 
 
-def _expand_command(command: list[str], utterance: str) -> tuple[list[str], bool]:
+def _expand_command(
+    command: list[str],
+    utterance: str,
+    environment: dict[str, str] | None = None,
+) -> tuple[list[str], bool]:
     substituted = False
     expanded: list[str] = []
+    env_map = environment if environment is not None else os.environ
     for token in command:
-        if _ARGV_MESSAGE_PLACEHOLDER.search(token):
+        value = token
+        if _ARGV_MESSAGE_PLACEHOLDER.search(value):
             substituted = True
-            expanded.append(_ARGV_MESSAGE_PLACEHOLDER.sub(lambda _match: utterance, token))
-        else:
-            expanded.append(token)
+            value = _ARGV_MESSAGE_PLACEHOLDER.sub(lambda _match: utterance, value)
+        if "$" in value:
+            value = _ARGV_ENV_PLACEHOLDER.sub(
+                lambda m: env_map.get(m.group(1) or m.group(2), m.group(0)),
+                value,
+            )
+        expanded.append(value)
     return expanded, substituted
 
 
@@ -154,7 +167,7 @@ def _invoke(
         environment["PATH"] = (
             f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
         )
-    argv, _ = _expand_command(COMMAND, utterance)
+    argv, _ = _expand_command(COMMAND, utterance, environment)
     stdin_mode = os.environ.get("ALK_SUBPROCESS_STDIN_MODE", "").strip().lower()
     stdin_data = (utterance + "\n") if stdin_mode == "plain" else (encoded + "\n")
     effective_timeout = (

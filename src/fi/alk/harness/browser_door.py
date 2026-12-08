@@ -1414,13 +1414,17 @@ class CdpProxy:
             raw_dl = str(params.get("downloadPath") or "").strip()
             if raw_dl:
                 raw_name = Path(raw_dl).name
+                raw_path = Path(raw_dl)
                 is_framework_handshake = (
                     (
                         raw_name.startswith("playwright-artifacts-")
                         or raw_name.startswith("browser-use-")
                     )
-                    and raw_dl.startswith(("/tmp/", "/var/tmp/", "/run/"))
-                    and ".." not in Path(raw_dl).parts
+                    and (
+                        raw_dl.startswith(("/tmp/", "/var/tmp/", "/run/"))
+                        or raw_path.parent.name in {"tmp", "temp"}
+                    )
+                    and ".." not in raw_path.parts
                     and "\x00" not in raw_dl
                 )
                 in_sandbox = self._path_in_allowed_dirs(raw_dl, include_workspace=False)
@@ -2287,7 +2291,7 @@ class CdpProxy:
                     if active_ctx and not params.get("browserContextId"):
                         params["browserContextId"] = active_ctx
                 if (
-                    method == "Browser.setDownloadBehavior"
+                    method in ("Browser.setDownloadBehavior", "Page.setDownloadBehavior")
                     and self._downloads_dir is not None
                 ):
                     if params.get("downloadPath"):

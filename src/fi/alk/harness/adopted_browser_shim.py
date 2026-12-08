@@ -441,6 +441,12 @@ def main() -> None:
     child_env = dict(os.environ)
     child_env["{ADOPTED_SHIM_ACTIVE_ENV}"] = "1"
     child_env["PATH"] = clean_path
+    # Chromium creates ProcessSingleton Unix domain sockets under $TMPDIR/org.chromium.Chromium.XXXXXX/SingletonSocket,
+    # which aborts with FATAL "Socket path too long" (>107-byte sun_path limit) when ALK's sandbox TMPDIR is deep.
+    if len(child_env.get("TMPDIR", "")) > 50 and os.path.isdir("/tmp"):
+        child_env["TMPDIR"] = "/tmp"
+        child_env["TMP"] = "/tmp"
+        child_env["TEMP"] = "/tmp"
     os.execve(real_bin, [real_bin, *rewritten], child_env)
 
 
@@ -969,21 +975,27 @@ class AdoptedBrowserShim:
                 link.unlink()
             link.symlink_to(script_path.name)
 
-        pw_source = self._playwright_source_dir
-        if pw_source is None:
+        pw_sources: list[Path] = []
+        if self._playwright_source_dir is not None:
+            pw_sources.append(self._playwright_source_dir)
+        else:
             env_pw = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
             if env_pw and env_pw != "0":
-                pw_source = Path(env_pw)
-            else:
-                default_pw = Path.home() / ".cache" / "ms-playwright"
-                if default_pw.is_dir():
-                    pw_source = default_pw
-        if pw_source is not None and pw_source.is_dir():
-            self._playwright_mirror_dir = _mirror_playwright_browsers(
-                pw_source,
-                self.root_dir / "pw-browsers",
-                script_path,
-            )
+                pw_sources.append(Path(env_pw))
+            for fallback_pw in (
+                Path.home() / ".cache" / "ms-playwright",
+                Path("/opt/ms-playwright"),
+            ):
+                if fallback_pw.is_dir() and fallback_pw not in pw_sources:
+                    pw_sources.append(fallback_pw)
+        mirror_dest = self.root_dir / "pw-browsers"
+        mirrored_dir: Path | None = None
+        for pw_source in pw_sources:
+            if pw_source.is_dir():
+                res = _mirror_playwright_browsers(pw_source, mirror_dest, script_path)
+                if res is not None:
+                    mirrored_dir = res
+        self._playwright_mirror_dir = mirrored_dir
 
         site_dir = self.root_dir / "sitecustomize"
         site_dir.mkdir(parents=True, exist_ok=True)
