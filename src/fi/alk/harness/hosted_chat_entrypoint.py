@@ -63,6 +63,7 @@ from .session import (
     TOOL,
     Event,
     Stage,
+    StageIdleTimeout,
     asking_a_person,
 )
 from .tools import schema
@@ -850,6 +851,9 @@ class BuilderConversation:
                 self.on_health("\n".join(health))
         try:
             said = await stage.say(message, on_event=on_event)
+        except StageIdleTimeout:
+            # A running turn timing out is not a missing stored provider session.
+            raise
         except Exception:
             if self._said:
                 raise
@@ -1112,6 +1116,8 @@ class HostedChatRuntime:
             output=self.workspace / OUTPUT,
             view_proof=self._view_proof,
             attempt_id=attempt_id,
+            before_validation=self._checkpoint_design_validation,
+            validation_update=self._design_validation_update,
             hosted_prompt=(
                 "\n\n## Hosted conversation behavior\n"
                 "Reply directly to the person in this conversation. Never describe work as done "
@@ -1119,6 +1125,32 @@ class HostedChatRuntime:
             ),
         )
         return stage
+
+    async def _checkpoint_design_validation(self) -> None:
+        # The approved world is stable here: validation has not started yet. Design
+        # conversations normally keep only their journal, which cannot restore a copy.
+        try:
+            async with self._checkpoint_lock:
+                checkpoint = await self.client.checkpoint(self.workspace)
+            await self.client.emit("checkpoint_committed", payload=checkpoint)
+        except ConversationLeaseEnded:
+            raise
+        except ConversationTransportError:
+            # Recovery is best effort. A storage outage must not prevent a local proof.
+            traceback.print_exc()
+
+    async def _design_validation_update(self, progress: dict[str, Any]) -> None:
+        try:
+            await self.client.emit(
+                "authoring_activity",
+                payload={"event_type": "design_validation_progress", "event": progress},
+            )
+        except ConversationLeaseEnded:
+            raise
+        except ConversationTransportError:
+            # A lost UI update must not invalidate a real proof. The next update
+            # carries the latest counts; the final tool result remains authoritative.
+            traceback.print_exc()
 
     def _design_postgres(self) -> str:
         if not self._design_dsn:
