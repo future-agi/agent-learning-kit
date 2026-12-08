@@ -9153,7 +9153,30 @@ def _read_egress_allowed_hosts(work_directory: Path) -> tuple[str, ...] | None:
             f"job.json {'metadata' if isinstance(raw, dict) else 'top level'} is not an object"
         )
     if "egress_allowed_hosts" not in metadata:
-        return None
+        security = raw.get("security") if isinstance(raw, dict) else None
+        raw_domains = (
+            security.get("allowed_egress_domains")
+            if isinstance(security, dict)
+            else None
+        )
+        if not raw_domains:
+            return None
+        try:
+            typed = HarnessJobMetadata.model_validate(
+                {"egress_allowed_hosts": raw_domains}
+            )
+        except ValidationError as exc:
+            reasons = "; ".join(
+                f"{'.'.join(map(str, one['loc']))}: {one['msg']}"
+                for one in exc.errors()
+            )
+            reason = f"job.json security.allowed_egress_domains is not a list of host names ({reasons})"
+            raise _egress_unknown(reason) from exc
+        return (
+            None
+            if not typed.egress_allowed_hosts
+            else tuple(typed.egress_allowed_hosts)
+        )
     try:
         typed = HarnessJobMetadata.model_validate(
             {"egress_allowed_hosts": metadata["egress_allowed_hosts"]}
@@ -9210,9 +9233,10 @@ def _egress_environment(
     by it, for a client that ignores `NO_PROXY`."""
     cfg = getattr(context, "surface_config", None)
     host_aliases = dict(getattr(context, "site_host_aliases", None) or {})
-    if not host_aliases:
+    work_dir = getattr(context, "work_directory", None)
+    if not host_aliases and work_dir is not None:
         host_aliases = read_site_host_aliases(
-            context.work_directory,
+            work_dir,
             bundle_dir=getattr(context, "bundle_dir", None),
         )
     needs_surface_proxy = bool(
@@ -9232,7 +9256,8 @@ def _egress_environment(
     )
     sim_routes = (
         simulated_site_routes(context, world_index, endpoints)
-        if context.simulated_sites and context.site_keys.get(world_index)
+        if getattr(context, "simulated_sites", None)
+        and getattr(context, "site_keys", {}).get(world_index)
         else {}
     )
     proxy = context.egress_proxies.get(world_index)
