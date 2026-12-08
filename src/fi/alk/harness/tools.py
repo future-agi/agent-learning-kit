@@ -301,6 +301,7 @@ def _checked_contract(
             reached,
             asked,
             held,
+            require_setup_contract=require_setup_contract,
             instrumentation=instrumentation,
             progress=progress,
         )
@@ -417,6 +418,7 @@ def _checked_against_source(
     asked: set[str] | None = None,
     held: dict[str, str] | None = None,
     *,
+    require_setup_contract: bool = False,
     instrumentation: str | None = None,
     progress: Callable[[str, list[str]], None] | None = None,
 ) -> AgentContract | dict[str, Any]:
@@ -658,7 +660,8 @@ def _checked_against_source(
                 "(-c, -e, -p, --eval, --print); name the source file it runs instead"
             )
         if (
-            not subfolder_failed
+            require_setup_contract
+            and not subfolder_failed
             and contract.modality == "chat"
             and runtime.interface is not None
             and runtime.interface.kind == "callable"

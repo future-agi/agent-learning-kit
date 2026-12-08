@@ -4547,7 +4547,7 @@ def test_validate_and_repair_propagates_repair_unsupported_chat_ingress_refusal(
     source = tmp_path / "source"
     source.mkdir()
     (source / "cli.py").write_text(
-        "import argparse\nparser = argparse.ArgumentParser()\nwhile True:\n    input('> ')\n",
+        "def main():\n    while True:\n        print(input('> '))\n",
         encoding="utf-8",
     )
     authoring = tmp_path / "authoring"
@@ -4616,7 +4616,7 @@ def test_validate_and_repair_rejects_unsupported_chat_ingress_refusal_outside_re
     source = tmp_path / "source"
     source.mkdir()
     (source / "cli.py").write_text(
-        "import argparse\nparser = argparse.ArgumentParser()\nwhile True:\n    input('> ')\n",
+        "def main():\n    while True:\n        print(input('> '))\n",
         encoding="utf-8",
     )
     authoring = tmp_path / "authoring"
@@ -4657,5 +4657,214 @@ def test_validate_and_repair_rejects_unsupported_chat_ingress_refusal_outside_re
                 authoring,
                 validate=validate,
                 readiness_only=False,
+            )
+        )
+
+
+def test_validate_once_does_not_refuse_eof_safe_loop_and_repairs_to_stdin_text(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import authoring_runtime_validation as module
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.contract import CommandInput, CommandInputMode, RuntimeInterface
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "repl_eof.py").write_text(
+        "def reply(user):\n"
+        "    return f'reply: {user}'\n"
+        "while True:\n"
+        "    try:\n"
+        "        user = input('You: ')\n"
+        "    except (EOFError, KeyboardInterrupt):\n"
+        "        break\n"
+        "    print(reply(user))\n",
+        encoding="utf-8",
+    )
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    contract = AgentContract(
+        agent="eof-safe-repl",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "repl_eof.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+    contract_path = authoring / "contract.json"
+    contract_path.write_text(contract.model_dump_json(), encoding="utf-8")
+
+    # Confirm validate_once does not preempt before provisioning; it reaches credential prep.
+    sentinel = RuntimeError("reached_provisioning_stage")
+    monkeypatch.setattr(
+        module, "_prepare_runtime_work", lambda *args, **kwargs: (_ for _ in ()).throw(sentinel)
+    )
+    with pytest.raises(RuntimeError, match="reached_provisioning_stage"):
+        asyncio.run(
+            module.validate_once(
+                SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=1),
+                source,
+                authoring,
+                local_runtime=True,
+                readiness_only=True,
+            )
+        )
+
+    # Confirm chat_ingress repair can switch the EOF-safe loop to stdin_text and pass.
+    seen_modes = []
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message="CLI failed under JSON stdin",
+    )
+
+    async def validate(*args):
+        current = AgentContract.model_validate_json(
+            contract_path.read_text(encoding="utf-8")
+        )
+        mode = (
+            current.runtime.interface.command_input.mode
+            if current.runtime.interface.command_input
+            else None
+        )
+        seen_modes.append(mode)
+        if mode is not CommandInputMode.STDIN_TEXT:
+            raise RuntimeValidationError(
+                "environment", "CLI failed under JSON stdin", diagnostics=(diagnostic,)
+            )
+        return 0
+
+    async def inspect(root, current, diagnostics, *, allow_ingress_repair=False, **kwargs):
+        assert allow_ingress_repair is True
+        return RuntimePlanPatch(
+            mode=runtime_repair.RuntimeRepairMode.CHAT_INGRESS,
+            base_contract_hash=_contract_hash(current),
+            runtime=current.runtime.model_copy(
+                update={
+                    "interface": RuntimeInterface(
+                        kind="command",
+                        protocol="fi.alk",
+                        command_input=CommandInput(mode=CommandInputMode.STDIN_TEXT),
+                    )
+                }
+            ),
+            evidence_paths=("repl_eof.py",),
+            diagnostic_codes=("chat_ingress_failed",),
+            summary="Switch EOFError-safe REPL loop to stdin_text.",
+        )
+
+    monkeypatch.setattr(runtime_repair, "request_runtime_plan_patch", inspect)
+    asyncio.run(
+        validate_and_repair(
+            SimpleNamespace(metadata={"generic_harness_v1": True}),
+            source,
+            authoring,
+            validate=validate,
+            readiness_only=True,
+        )
+    )
+
+    assert seen_modes == [None, CommandInputMode.STDIN_TEXT]
+    repaired = AgentContract.model_validate_json(contract_path.read_text(encoding="utf-8"))
+    assert repaired.runtime.interface.command_input == CommandInput(
+        mode=CommandInputMode.STDIN_TEXT
+    )
+
+
+def test_validate_once_does_not_refuse_configured_stdin_text_early(tmp_path, monkeypatch):
+    from fi.alk.harness import authoring_runtime_validation as module
+    from fi.alk.harness.contract import CommandInput, CommandInputMode, RuntimeInterface
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "repl.py").write_text(
+        "while True:\n    user = input('You: ')\n    print(user)\n",
+        encoding="utf-8",
+    )
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    contract = AgentContract(
+        agent="stdin-text-configured",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "repl.py"],
+            interface=RuntimeInterface(
+                kind="command",
+                protocol="fi.alk",
+                command_input=CommandInput(mode=CommandInputMode.STDIN_TEXT),
+            ),
+        ),
+    )
+    (authoring / "contract.json").write_text(contract.model_dump_json(), encoding="utf-8")
+
+    sentinel = RuntimeError("reached_provisioning_stage")
+    monkeypatch.setattr(
+        module, "_prepare_runtime_work", lambda *args, **kwargs: (_ for _ in ()).throw(sentinel)
+    )
+    with pytest.raises(RuntimeError, match="reached_provisioning_stage"):
+        asyncio.run(
+            module.validate_once(
+                SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=1),
+                source,
+                authoring,
+                local_runtime=True,
+                readiness_only=True,
+            )
+        )
+
+
+def test_validate_and_repair_rejects_refusal_for_flask_app(tmp_path, monkeypatch):
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.contract import RuntimeInterface
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text(
+        "from flask import Flask\napp = Flask(__name__)\n", encoding="utf-8"
+    )
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    contract = AgentContract(
+        agent="flask-agent",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "app.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+    (authoring / "contract.json").write_text(contract.model_dump_json(), encoding="utf-8")
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message="connection failed",
+    )
+
+    async def validate(*args):
+        raise RuntimeValidationError(
+            "environment", "connection failed", diagnostics=(diagnostic,)
+        )
+
+    async def inspect(root, current, diagnostics, *, allow_ingress_repair=False, **kwargs):
+        return runtime_repair.UnsupportedChatIngressRefusal(
+            evidence_paths=("app.py",), reason="False refusal on a Flask app."
+        )
+
+    monkeypatch.setattr(runtime_repair, "request_runtime_plan_patch", inspect)
+    with pytest.raises(ValueError, match="runtime_repair_repl_evidence_required"):
+        asyncio.run(
+            validate_and_repair(
+                SimpleNamespace(metadata={"generic_harness_v1": True}),
+                source,
+                authoring,
+                validate=validate,
+                readiness_only=True,
             )
         )

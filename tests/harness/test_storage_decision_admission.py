@@ -609,3 +609,34 @@ def test_callable_accepted_when_submitted_without_source_root(tmp_path):
 
     assert not result.get("is_error"), result["content"][0]["text"]
     assert (out / "contract.json").is_file()
+
+
+def test_callable_validation_applies_only_when_setup_contract_required(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("def lookup(x):\n    return x\n", encoding="utf-8")
+
+    non_setup = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"interface": {"kind": "callable", "protocol": "fi.alk"}},
+        ),
+        tmp_path / "out-non-setup",
+        source_root=source,
+        require_setup_contract=False,
+    )
+    assert not non_setup.get("is_error"), non_setup["content"][0]["text"]
+    assert (tmp_path / "out-non-setup" / "contract.json").is_file()
+
+    setup_required = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"interface": {"kind": "callable", "protocol": "fi.alk"}},
+        ),
+        tmp_path / "out-setup",
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert setup_required["is_error"]
+    assert "callable-entrypoint-missing" in setup_required["content"][0]["text"]
+    assert not (tmp_path / "out-setup" / "contract.json").exists()

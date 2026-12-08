@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
 from typing import Literal
@@ -34,6 +35,7 @@ from .contract import (
     write_contract,
 )
 from .diagnostics import HarnessDiagnostic
+from .runtime_selection import COMPOSE_FILE_NAMES
 from .session import DONE, RESULT, TOOL, Event, Stage
 from .source_folder import SubfolderNotFound, bind_runtime, contract_folder, recorded_root
 
@@ -104,26 +106,16 @@ _ALK_ENV_INPUT_VARS = frozenset(
 )
 _REPL_SKIPPED_DIRS = frozenset(
     {
-        ".git",
-        ".venv",
         "venv",
         "__pycache__",
         "node_modules",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
         "tests",
         "test",
         "build",
         "dist",
     }
 )
-_COMPOSE_FILENAMES = (
-    "compose.yaml",
-    "compose.yml",
-    "docker-compose.yaml",
-    "docker-compose.yml",
-)
+_EOF_EXCEPTION_NAMES = frozenset({"EOFError", "Exception", "BaseException"})
 
 
 class RuntimeRepairMode(str, Enum):
@@ -904,20 +896,13 @@ def _repair_progress(event: Event) -> None:
         name = event.tool.rsplit("__", 1)[-1]
         label = (
             name
-            if name
-            in {
-                "Read",
-                "Glob",
-                "Grep",
-                "submit_runtime_plan_patch",
-                "refuse_unsupported_chat_ingress",
-            }
+            if name in {"Read", "Glob", "Grep", "submit_runtime_plan_patch"}
             else "other"
         )
         print(f"runtime repair: {label}", flush=True)
     elif event.kind == RESULT and event.detail.get("is_error"):
         rejection = re.search(
-            r"(?:patch|refusal) rejected: [A-Za-z]+: ([a-z][a-z0-9_]+)", event.text
+            r"patch rejected: [A-Za-z]+: ([a-z][a-z0-9_]+)", event.text
         )
         print(
             f"runtime repair: rejected {rejection.group(1) if rejection else 'tool_error'}",
@@ -925,8 +910,6 @@ def _repair_progress(event: Event) -> None:
         )
     elif event.kind == RESULT and "runtime plan patch accepted" in event.text:
         print("runtime repair: patch accepted", flush=True)
-    elif event.kind == RESULT and "unsupported chat ingress refusal accepted" in event.text:
-        print("runtime repair: refusal accepted", flush=True)
     elif event.kind == DONE:
         outcome = event.detail.get("outcome")
         print(
@@ -2164,6 +2147,7 @@ def _is_interactive_repl_module(path: Path) -> bool:
         return False
 
     sys_names: set[str] = {"sys"}
+    sys_exit_funcs: set[str] = set()
     builtins_modules: set[str] = {"builtins"}
     getpass_modules: set[str] = set()
     getpass_funcs: set[str] = set()
@@ -2193,10 +2177,12 @@ def _is_interactive_repl_module(path: Path) -> bool:
         elif isinstance(node, ast.ImportFrom):
             module_name = node.module or ""
             top_level = module_name.split(".", 1)[0]
-            if module_name == "sys" and any(
-                alias.name in {"stdin", "argv"} for alias in node.names
-            ):
-                return False
+            if module_name == "sys":
+                if any(alias.name in {"stdin", "argv"} for alias in node.names):
+                    return False
+                for alias in node.names:
+                    if alias.name == "exit":
+                        sys_exit_funcs.add(alias.asname or "exit")
             if top_level in _NONINTERACTIVE_CLI_IMPORTS:
                 return False
             if module_name == "getpass":
@@ -2254,19 +2240,22 @@ def _is_interactive_repl_module(path: Path) -> bool:
         ):
             prompt_session_instances.add(node.target.id)
 
-    def is_prompt_call(call: ast.Call) -> bool:
+    def is_stdin_input_call(call: ast.Call) -> bool:
         callee = call.func
         if isinstance(callee, ast.Name):
-            return (
-                callee.id == "input"
-                or callee.id in getpass_funcs
-                or callee.id in prompt_toolkit_funcs
-            )
+            return callee.id == "input"
+        if isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+            return callee.value.id in builtins_modules and callee.attr == "input"
+        return False
+
+    def is_non_stdin_prompt_call(call: ast.Call) -> bool:
+        callee = call.func
+        if isinstance(callee, ast.Name):
+            return callee.id in getpass_funcs or callee.id in prompt_toolkit_funcs
         if isinstance(callee, ast.Attribute):
             if isinstance(callee.value, ast.Name):
                 return (
-                    (callee.value.id in builtins_modules and callee.attr == "input")
-                    or (callee.value.id in getpass_modules and callee.attr == "getpass")
+                    (callee.value.id in getpass_modules and callee.attr == "getpass")
                     or (callee.value.id in rich_prompt_names and callee.attr == "ask")
                     or (
                         callee.value.id in prompt_toolkit_modules
@@ -2281,57 +2270,295 @@ def _is_interactive_repl_module(path: Path) -> bool:
                 return is_prompt_session_constructor(callee.value)
         return False
 
-    def iter_scope_calls(scope_nodes: list[ast.AST]) -> list[ast.Call]:
-        calls: list[ast.Call] = []
-        stack = list(scope_nodes)
-        while stack:
-            current = stack.pop()
-            if isinstance(current, ast.Call):
-                calls.append(current)
-            for child in ast.iter_child_nodes(current):
-                if not isinstance(
-                    child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-                ):
-                    stack.append(child)
-        return calls
+    def matches_eof_exception(expr: ast.expr | None) -> bool:
+        if expr is None:
+            return True
+        if isinstance(expr, ast.Name):
+            return expr.id in _EOF_EXCEPTION_NAMES
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            return (
+                expr.value.id in builtins_modules
+                and expr.attr in _EOF_EXCEPTION_NAMES
+            )
+        if isinstance(expr, ast.Tuple):
+            return any(matches_eof_exception(element) for element in expr.elts)
+        return False
 
-    direct_prompt_functions: set[str] = set()
+    def is_clean_exit_arg(call: ast.Call) -> bool:
+        if call.keywords:
+            return False
+        if not call.args:
+            return True
+        if len(call.args) == 1 and isinstance(call.args[0], ast.Constant):
+            value = call.args[0].value
+            return value in (0, None) and not isinstance(value, bool)
+        return False
+
+    def is_sys_exit_call(call: ast.Call) -> bool:
+        callee = call.func
+        if isinstance(callee, ast.Name):
+            return callee.id in sys_exit_funcs
+        if isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+            return callee.value.id in sys_names and callee.attr == "exit"
+        return False
+
+    def is_clean_system_exit(expr: ast.expr | None) -> bool:
+        if isinstance(expr, ast.Name) and expr.id == "SystemExit":
+            return True
+        if (
+            isinstance(expr, ast.Attribute)
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in builtins_modules
+            and expr.attr == "SystemExit"
+        ):
+            return True
+        if isinstance(expr, ast.Call):
+            callee = expr.func
+            is_system_exit_cls = (
+                isinstance(callee, ast.Name) and callee.id == "SystemExit"
+            ) or (
+                isinstance(callee, ast.Attribute)
+                and isinstance(callee.value, ast.Name)
+                and callee.value.id in builtins_modules
+                and callee.attr == "SystemExit"
+            )
+            return is_system_exit_cls and is_clean_exit_arg(expr)
+        return False
+
+    def statements_exit_cleanly(
+        statements: list[ast.stmt], *, allow_break: bool, allow_return: bool
+    ) -> bool:
+        for statement in statements:
+            if isinstance(statement, ast.Break):
+                return allow_break
+            if isinstance(statement, ast.Return):
+                return allow_return
+            if isinstance(statement, ast.Continue):
+                return False
+            if isinstance(statement, ast.Raise):
+                return is_clean_system_exit(statement.exc)
+            if isinstance(statement, ast.Expr) and isinstance(
+                statement.value, ast.Call
+            ):
+                if is_sys_exit_call(statement.value):
+                    return is_clean_exit_arg(statement.value)
+            if isinstance(statement, ast.If):
+                if (
+                    statement.orelse
+                    and statements_exit_cleanly(
+                        statement.body,
+                        allow_break=allow_break,
+                        allow_return=allow_return,
+                    )
+                    and statements_exit_cleanly(
+                        statement.orelse,
+                        allow_break=allow_break,
+                        allow_return=allow_return,
+                    )
+                ):
+                    return True
+                if not statements_have_no_error_exit(
+                    statement.body
+                ) or not statements_have_no_error_exit(statement.orelse):
+                    return False
+        return False
+
+    def statements_have_no_error_exit(statements: list[ast.stmt]) -> bool:
+        for statement in statements:
+            if isinstance(statement, ast.Raise):
+                return is_clean_system_exit(statement.exc)
+            if isinstance(statement, ast.Expr) and isinstance(
+                statement.value, ast.Call
+            ):
+                if is_sys_exit_call(statement.value):
+                    return is_clean_exit_arg(statement.value)
+            if isinstance(statement, ast.Return):
+                return True
+            if isinstance(statement, ast.If):
+                if not statements_have_no_error_exit(statement.body):
+                    return False
+                if not statements_have_no_error_exit(statement.orelse):
+                    return False
+        return True
+
+    def eof_handler_for_try(try_node: ast.AST) -> ast.ExceptHandler | None:
+        for handler in try_node.handlers:
+            if matches_eof_exception(handler.type):
+                return handler
+        return None
+
+    def is_protected_by_eof_exit(
+        ancestors: list[tuple[str, ast.AST]],
+        *,
+        in_function: bool,
+        allow_loop_exit: bool,
+    ) -> bool:
+        for index in range(len(ancestors) - 1, -1, -1):
+            kind, ancestor = ancestors[index]
+            if kind != "try":
+                continue
+            handler = eof_handler_for_try(ancestor)
+            if handler is None:
+                continue
+            if not allow_loop_exit:
+                return statements_exit_cleanly(
+                    handler.body, allow_break=False, allow_return=False
+                )
+            loops_above_try = sum(
+                1 for outer_kind, _ in ancestors[:index] if outer_kind == "loop"
+            )
+            if loops_above_try == 0:
+                return statements_have_no_error_exit(handler.body)
+            return statements_exit_cleanly(
+                handler.body,
+                allow_break=(loops_above_try == 1),
+                allow_return=in_function,
+            )
+        return False
+
+    try_node_types: tuple[type[ast.AST], ...] = (
+        (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+    )
+
+    def walk_scope(
+        statements: list[ast.stmt],
+        on_call: Callable[[ast.Call, list[tuple[str, ast.AST]]], None],
+    ) -> None:
+        def visit(node: ast.AST, ancestors: list[tuple[str, ast.AST]]) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return
+            if isinstance(node, ast.Call):
+                on_call(node, ancestors)
+            if isinstance(node, ast.While):
+                loop_ancestors = [*ancestors, ("loop", node)]
+                visit(node.test, loop_ancestors)
+                for statement in node.body:
+                    visit(statement, loop_ancestors)
+                for statement in node.orelse:
+                    visit(statement, ancestors)
+                return
+            if isinstance(node, (ast.For, ast.AsyncFor)):
+                visit(node.iter, ancestors)
+                visit(node.target, ancestors)
+                loop_ancestors = [*ancestors, ("loop", node)]
+                for statement in node.body:
+                    visit(statement, loop_ancestors)
+                for statement in node.orelse:
+                    visit(statement, ancestors)
+                return
+            if isinstance(node, try_node_types):
+                try_ancestors = [*ancestors, ("try", node)]
+                for statement in node.body:
+                    visit(statement, try_ancestors)
+                for handler in node.handlers:
+                    for statement in handler.body:
+                        visit(statement, ancestors)
+                for statement in node.orelse:
+                    visit(statement, ancestors)
+                for statement in node.finalbody:
+                    visit(statement, ancestors)
+                return
+            for child in ast.iter_child_nodes(node):
+                visit(child, ancestors)
+
+        for statement in statements:
+            visit(statement, [])
+
+    direct_stdin_input_functions: set[str] = set()
+    direct_non_stdin_prompt_functions: set[str] = set()
     function_callees: dict[str, set[str]] = {}
+    unprotected_stdin_callees: dict[str, set[str]] = {}
 
     def collect_functions(container_nodes: list[ast.AST]) -> None:
         for node in container_nodes:
             if isinstance(node, ast.ClassDef):
                 continue
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                function_calls = iter_scope_calls(node.body)
-                if any(is_prompt_call(call) for call in function_calls):
-                    direct_prompt_functions.add(node.name)
-                function_callees.setdefault(node.name, set()).update(
-                    call.func.id
-                    for call in function_calls
-                    if isinstance(call.func, ast.Name)
+                callees: set[str] = set()
+                stdin_callees: set[str] = set()
+
+                def record_function_call(
+                    call: ast.Call, ancestors: list[tuple[str, ast.AST]]
+                ) -> None:
+                    eof_protected = is_protected_by_eof_exit(
+                        ancestors,
+                        in_function=True,
+                        allow_loop_exit=any(kind == "loop" for kind, _ in ancestors),
+                    )
+                    if is_non_stdin_prompt_call(call):
+                        direct_non_stdin_prompt_functions.add(node.name)
+                    elif is_stdin_input_call(call) and not eof_protected:
+                        direct_stdin_input_functions.add(node.name)
+                    if isinstance(call.func, ast.Name):
+                        callees.add(call.func.id)
+                        if not eof_protected:
+                            stdin_callees.add(call.func.id)
+
+                walk_scope(node.body, record_function_call)
+                function_callees.setdefault(node.name, set()).update(callees)
+                unprotected_stdin_callees.setdefault(node.name, set()).update(
+                    stdin_callees
                 )
             collect_functions(list(ast.iter_child_nodes(node)))
 
     collect_functions(list(tree.body))
 
-    prompting_functions = set(direct_prompt_functions)
-    changed = True
-    while changed:
-        changed = False
-        for function_name, callees in function_callees.items():
-            if function_name not in prompting_functions and callees & prompting_functions:
-                prompting_functions.add(function_name)
-                changed = True
+    def propagate_prompt_functions(
+        seed: set[str], call_graph: dict[str, set[str]]
+    ) -> set[str]:
+        propagated = set(seed)
+        changed = True
+        while changed:
+            changed = False
+            for function_name, callees in call_graph.items():
+                if function_name not in propagated and callees & propagated:
+                    propagated.add(function_name)
+                    changed = True
+        return propagated
 
+    non_stdin_prompt_functions = propagate_prompt_functions(
+        direct_non_stdin_prompt_functions, function_callees
+    )
+    stdin_input_functions = propagate_prompt_functions(
+        direct_stdin_input_functions, unprotected_stdin_callees
+    )
+
+    scopes: list[tuple[list[ast.stmt], bool]] = [(tree.body, False)]
     for node in nodes:
-        if not isinstance(node, (ast.While, ast.For, ast.AsyncFor)):
-            continue
-        for call in iter_scope_calls([node]):
-            if is_prompt_call(call):
-                return True
-            if isinstance(call.func, ast.Name) and call.func.id in prompting_functions:
-                return True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scopes.append((node.body, True))
+        elif isinstance(node, ast.ClassDef):
+            scopes.append((node.body, False))
+
+    found_unbreakable_prompt = False
+    for scope_statements, in_function in scopes:
+
+        def check_loop_call(
+            call: ast.Call, ancestors: list[tuple[str, ast.AST]]
+        ) -> None:
+            nonlocal found_unbreakable_prompt
+            if found_unbreakable_prompt or not any(
+                kind == "loop" for kind, _ in ancestors
+            ):
+                return
+            if is_non_stdin_prompt_call(call) or (
+                isinstance(call.func, ast.Name)
+                and call.func.id in non_stdin_prompt_functions
+            ):
+                found_unbreakable_prompt = True
+                return
+            if is_stdin_input_call(call) or (
+                isinstance(call.func, ast.Name)
+                and call.func.id in stdin_input_functions
+            ):
+                if not is_protected_by_eof_exit(
+                    ancestors, in_function=in_function, allow_loop_exit=True
+                ):
+                    found_unbreakable_prompt = True
+
+        walk_scope(scope_statements, check_loop_call)
+        if found_unbreakable_prompt:
+            return True
 
     return False
 
@@ -2354,7 +2581,7 @@ def _repo_has_alternative_chat_ingress(
             scope_folder, "package.json"
         ):
             return True
-        if any(has_contained_file(scope_folder, filename) for filename in _COMPOSE_FILENAMES):
+        if any(has_contained_file(scope_folder, filename) for filename in COMPOSE_FILE_NAMES):
             return True
     try:
         if _discover_callback_entrypoint(callable_folder) is not None:
@@ -2439,7 +2666,10 @@ def _repo_has_alternative_chat_ingress(
 
 
 def detect_unsupported_chat_ingress(
-    source_root: Path, contract: AgentContract
+    source_root: Path,
+    contract: AgentContract,
+    *,
+    skip_stdin_text: bool = True,
 ) -> UnsupportedChatIngressRefusal | None:
     """Detect when a chat command entrypoint is strictly an interactive console REPL."""
     runtime = contract.runtime
@@ -2451,10 +2681,13 @@ def detect_unsupported_chat_ingress(
         or not runtime.command
     ):
         return None
-    if runtime.interface.command_input is not None and runtime.interface.command_input.mode in {
-        CommandInputMode.ARGV,
-        CommandInputMode.TEMP_FILE,
-    }:
+    skipped_modes = {CommandInputMode.ARGV, CommandInputMode.TEMP_FILE}
+    if skip_stdin_text:
+        skipped_modes.add(CommandInputMode.STDIN_TEXT)
+    if (
+        runtime.interface.command_input is not None
+        and runtime.interface.command_input.mode in skipped_modes
+    ):
         return None
     root = source_root.resolve()
     agent_root, callable_folder = _chat_ingress_scope(root, runtime)
@@ -2492,12 +2725,6 @@ def validate_unsupported_chat_ingress_refusal(
     check_secret_list: bool = True,
 ) -> UnsupportedChatIngressRefusal:
     """Validate an evidence-backed unsupported chat ingress refusal fail-closed."""
-    from .bundle_author_v2 import (
-        BundleAuthorError,
-        _discover_callback_entrypoint,
-        _langgraph_entrypoint,
-    )
-
     if not allow_ingress_repair or allowed_diagnostic_codes != {"chat_ingress_failed"}:
         raise ValueError("runtime_repair_ingress_refusal_not_allowed")
     root = source_root.resolve()
@@ -2511,16 +2738,20 @@ def validate_unsupported_chat_ingress_refusal(
         raise ValueError("runtime_repair_subfolder_not_found")
     if any(not evidence_file.is_relative_to(agent_root) for evidence_file in evidence_files):
         raise ValueError("runtime_repair_evidence_escapes_subfolder")
-    try:
-        callback_entrypoint = _discover_callback_entrypoint(callable_folder)
-    except BundleAuthorError:
-        callback_entrypoint = None
-    try:
-        langgraph_entrypoint = _langgraph_entrypoint(callable_folder)
-    except BundleAuthorError:
-        langgraph_entrypoint = None
-    if callback_entrypoint is not None or langgraph_entrypoint is not None:
-        raise ValueError("runtime_repair_supported_callable_entrypoint_exists")
+    repl_files = [
+        evidence_file
+        for evidence_file in evidence_files
+        if _is_interactive_repl_module(evidence_file)
+    ]
+    if not repl_files:
+        raise ValueError("runtime_repair_repl_evidence_required")
+    if any(
+        _repo_has_alternative_chat_ingress(
+            root, agent_root, callable_folder, repl_file
+        )
+        for repl_file in repl_files
+    ):
+        raise ValueError("runtime_repair_supported_chat_ingress_exists")
     return refusal
 
 
@@ -2538,7 +2769,9 @@ async def request_runtime_plan_patch(
     allowed = {item.code for item in diagnostics}
     setup_investigation = allowed in ({"chat_ingress_failed"}, {"credential_missing"})
     if allow_ingress_repair and allowed == {"chat_ingress_failed"}:
-        detected_refusal = detect_unsupported_chat_ingress(source_root, contract)
+        detected_refusal = detect_unsupported_chat_ingress(
+            source_root, contract, skip_stdin_text=False
+        )
         if detected_refusal is not None:
             print("runtime repair: unsupported interactive chat ingress", flush=True)
             return detected_refusal
@@ -2579,10 +2812,8 @@ async def request_runtime_plan_patch(
             print("runtime repair: source-declared dependency candidate", flush=True)
             return candidate
     captured: list[RuntimePlanPatch] = []
-    captured_refusal: list[UnsupportedChatIngressRefusal] = []
     submission_schema = _RuntimeSubmission.model_json_schema()
-    can_repair_ingress = allow_ingress_repair and allowed == {"chat_ingress_failed"}
-    if not can_repair_ingress:
+    if not (allow_ingress_repair and allowed == {"chat_ingress_failed"}):
         submission_schema["properties"].pop("mode")
     missing_loader = any(
         dependency.engine
@@ -2603,8 +2834,6 @@ async def request_runtime_plan_patch(
     )
     async def submit(arguments: dict[str, object]) -> dict[str, object]:
         try:
-            if captured_refusal:
-                raise ValueError("runtime_repair_refusal_already_submitted")
             submission = _RuntimeSubmission.model_validate(arguments)
             patch = RuntimePlanPatch(
                 mode=submission.mode,
@@ -2642,41 +2871,6 @@ async def request_runtime_plan_patch(
             }
         captured[:] = [patch]
         return {"content": [{"type": "text", "text": "runtime plan patch accepted"}]}
-
-    @tool(
-        "refuse_unsupported_chat_ingress",
-        "Refuse fast when source evidence proves the repository is an interactive console REPL "
-        "or otherwise exposes no supported noninteractive HTTP, callable, LangGraph, or CLI chat ingress.",
-        UnsupportedChatIngressRefusal.model_json_schema(),
-    )
-    async def refuse_ingress(arguments: dict[str, object]) -> dict[str, object]:
-        try:
-            if captured:
-                raise ValueError("runtime_repair_patch_already_submitted")
-            refusal = UnsupportedChatIngressRefusal.model_validate(arguments)
-            validated = validate_unsupported_chat_ingress_refusal(
-                source_root,
-                contract,
-                refusal,
-                allowed_diagnostic_codes=allowed,
-                allow_ingress_repair=allow_ingress_repair,
-            )
-        except Exception as exc:
-            return {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": f"refusal rejected: {type(exc).__name__}: {exc}",
-                    }
-                ],
-                "is_error": True,
-            }
-        captured_refusal[:] = [validated]
-        return {
-            "content": [
-                {"type": "text", "text": "unsupported chat ingress refusal accepted"}
-            ]
-        }
 
     diagnostics_json = [
         item.model_dump(mode="json", exclude={"redacted_message"})
@@ -2765,10 +2959,7 @@ Do not introduce argv or request overrides for provider, model options, system i
 or agent/config selection. Translate the same canonical conversation without fabricated prompts.
 Source evidence does not statically prove semantic equivalence: rebuilding and the identical
 private conversation with real completed-tool evidence must still pass. Use runtime_plan for
-setup corrections; its existing restrictions remain unchanged. If source evidence proves the
-repository is an interactive console REPL (for example an input() loop) or otherwise has no
-supported noninteractive HTTP, callable, LangGraph, or CLI chat ingress, call
-refuse_unsupported_chat_ingress citing the source file(s) and stop."""
+setup corrections; its existing restrictions remain unchanged."""
     if allowed == {"chat_tool_evidence_unverified"}:
         system_prompt += """ A private tool-workflow conversation captured no completed tool
 execution. This does not prove the target used tools: it may have refused or failed its task.
@@ -2885,8 +3076,7 @@ The private conversation must capture actual completed tool evidence after recom
 
         return inspect
 
-    repair_tools = [submit, refuse_ingress] if can_repair_ingress else [submit]
-    submission_server = tool_server("runtime_repair", tools=repair_tools)
+    submission_server = tool_server("runtime_repair", tools=[submit])
     stage = Stage(
         SessionSpec(
             system_prompt=system_prompt
@@ -2908,7 +3098,7 @@ The private conversation must capture actual completed tool evidence after recom
     )
     async with stage:
         await stage.say(briefing, on_event=_repair_progress)
-    if not captured and not captured_refusal:
+    if not captured:
         decision = Stage(
             SessionSpec(
                 system_prompt=system_prompt
@@ -2931,8 +3121,6 @@ The private conversation must capture actual completed tool evidence after recom
                 + "Submit a validated runtime plan patch now if the evidence justifies one. Otherwise stop without submitting.",
                 on_event=_repair_progress,
             )
-    if captured_refusal:
-        return captured_refusal[0]
     if not captured and (setup_investigation or allowed == {"chat_tool_evidence_unverified"}):
         return None
     if not captured:

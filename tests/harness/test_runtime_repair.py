@@ -3997,6 +3997,11 @@ def test_detect_unsupported_chat_ingress_catches_interactive_repl(tmp_path, repl
             None,
             {"mode": "temp_file", "filename": "input.txt"},
         ),
+        (
+            None,
+            None,
+            {"mode": "stdin_text"},
+        ),
     ],
 )
 def test_detect_unsupported_chat_ingress_skips_repos_with_supported_ingress(
@@ -4012,7 +4017,7 @@ def test_detect_unsupported_chat_ingress_skips_repos_with_supported_ingress(
         (tmp_path / extra_file).write_text(extra_content, encoding="utf-8")
     command = (
         ["python", "cli.py", "{{input_file}}"]
-        if command_input is not None
+        if command_input is not None and command_input["mode"] == "temp_file"
         else ["python", "cli.py"]
     )
     contract = AgentContract(
@@ -4102,10 +4107,72 @@ def test_validate_unsupported_chat_ingress_refusal_enforces_evidence_and_fail_cl
             allow_ingress_repair=True,
         )
 
+    (tmp_path / "app.py").write_text(
+        "from flask import Flask\napp = Flask(__name__)\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="runtime_repair_repl_evidence_required"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            UnsupportedChatIngressRefusal(
+                evidence_paths=("app.py",), reason="Fixable Flask server."
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+    with pytest.raises(ValueError, match="runtime_repair_supported_chat_ingress_exists"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            refusal,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+    (tmp_path / "app.py").unlink()
+
+    (tmp_path / "argparse_cli.py").write_text(
+        "import argparse\nparser = argparse.ArgumentParser()\nwhile True:\n    input('> ')\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_repl_evidence_required"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            UnsupportedChatIngressRefusal(
+                evidence_paths=("argparse_cli.py",), reason="Fixable argparse CLI."
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+    (tmp_path / "argparse_cli.py").unlink()
+
+    (tmp_path / "repl_eof.py").write_text(
+        "def reply(text):\n    return text\n"
+        "while True:\n"
+        "    try:\n"
+        "        user = input('You: ')\n"
+        "    except (EOFError, KeyboardInterrupt):\n"
+        "        break\n"
+        "    print(reply(user))\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_repl_evidence_required"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            UnsupportedChatIngressRefusal(
+                evidence_paths=("repl_eof.py",),
+                reason="EOFError-safe loop works over stdin_text.",
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+    (tmp_path / "repl_eof.py").unlink()
+
     (tmp_path / "callback.py").write_text(
         "def agent_callback(messages):\n    return 'ok'\n", encoding="utf-8"
     )
-    with pytest.raises(ValueError, match="supported_callable_entrypoint_exists"):
+    with pytest.raises(ValueError, match="runtime_repair_supported_chat_ingress_exists"):
         validate_unsupported_chat_ingress_refusal(
             tmp_path,
             contract,
@@ -4162,7 +4229,7 @@ def test_request_runtime_plan_patch_short_circuits_interactive_repl_without_llm(
 
 
 @pytest.mark.parametrize("allow_ingress_repair", [False, True])
-def test_request_runtime_plan_patch_exposes_command_input_and_refusal_only_when_allowed(
+def test_request_runtime_plan_patch_exposes_command_input_without_llm_refusal_tool(
     tmp_path, monkeypatch, allow_ingress_repair
 ):
     import asyncio
@@ -4207,13 +4274,13 @@ def test_request_runtime_plan_patch_exposes_command_input_and_refusal_only_when_
     tool_names = [
         item.name for item in seen_specs[0].servers["runtime_repair"].tools
     ]
+    assert tool_names == ["submit_runtime_plan_patch"]
+    assert "refuse_unsupported_chat_ingress" not in seen_specs[0].system_prompt
     if allow_ingress_repair:
-        assert "refuse_unsupported_chat_ingress" in tool_names
         assert "command_input" in seen_specs[0].system_prompt
         assert "{{input_file}}" in seen_specs[0].system_prompt
-        assert "refuse_unsupported_chat_ingress" in seen_specs[0].system_prompt
     else:
-        assert "refuse_unsupported_chat_ingress" not in tool_names
+        assert "{{input_file}}" not in seen_specs[0].system_prompt
 
 
 def test_detect_unsupported_chat_ingress_respects_subfolder_isolation(tmp_path):
@@ -4246,33 +4313,40 @@ def test_detect_unsupported_chat_ingress_respects_subfolder_isolation(tmp_path):
     assert refusal.evidence_paths == ("agents/repl/cli.py",)
 
 
-def test_refuse_unsupported_chat_ingress_tool_returns_refusal_and_skips_decision_stage(
+def test_request_runtime_plan_patch_repairs_eof_safe_loop_to_stdin_text(
     tmp_path, monkeypatch
 ):
     import asyncio
     from fi.alk.harness import runtime_repair
+    from fi.alk.harness.contract import CommandInput, CommandInputMode
     from fi.alk.harness.diagnostics import HarnessDiagnostic
     from fi.alk.harness.job import HarnessStage
+    from fi.alk.harness.runtime_repair import RuntimeRepairMode
 
-    (tmp_path / "cli.py").write_text(
-        "import argparse\nparser = argparse.ArgumentParser()\nwhile True:\n    input('> ')\n",
+    (tmp_path / "repl_eof.py").write_text(
+        "def reply(user):\n"
+        "    return f'echo: {user}'\n"
+        "while True:\n"
+        "    try:\n"
+        "        user = input('You: ')\n"
+        "    except (EOFError, KeyboardInterrupt):\n"
+        "        break\n"
+        "    print(reply(user))\n",
         encoding="utf-8",
     )
-    (tmp_path / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
     contract = AgentContract(
-        agent="repl-with-flags",
+        agent="eof-safe-repl",
         modality="chat",
         runtime=Runtime(
             language="python",
             execution="native",
-            command=["python", "cli.py"],
+            command=["python", "repl_eof.py"],
             interface=RuntimeInterface(kind="command", protocol="fi.alk"),
         ),
     )
     stage_names = []
-    tool_responses = []
 
-    class RefusingStage:
+    class RepairingStage:
         def __init__(self, spec, *, name):
             self.spec = spec
             stage_names.append(name)
@@ -4288,27 +4362,33 @@ def test_refuse_unsupported_chat_ingress_tool_returns_refusal_and_skips_decision
                 tool_spec.name: tool_spec
                 for tool_spec in self.spec.servers["runtime_repair"].tools
             }
-            refuse_tool = tools_by_name["refuse_unsupported_chat_ingress"]
-            tool_responses.append(
-                await refuse_tool.handler(
-                    {"evidence_paths": [".env"], "reason": "kept out"}
-                )
+            assert list(tools_by_name) == ["submit_runtime_plan_patch"]
+            response = await tools_by_name["submit_runtime_plan_patch"].handler(
+                {
+                    "mode": RuntimeRepairMode.CHAT_INGRESS.value,
+                    "runtime": contract.runtime.model_copy(
+                        update={
+                            "interface": RuntimeInterface(
+                                kind="command",
+                                protocol="fi.alk",
+                                command_input=CommandInput(
+                                    mode=CommandInputMode.STDIN_TEXT
+                                ),
+                            )
+                        }
+                    ).model_dump(mode="json"),
+                    "evidence_paths": ["repl_eof.py"],
+                    "summary": "Switch EOFError-safe input() loop to stdin_text.",
+                }
             )
-            tool_responses.append(
-                await refuse_tool.handler(
-                    {
-                        "evidence_paths": ["cli.py"],
-                        "reason": "CLI only starts an interactive input() loop.",
-                    }
-                )
-            )
+            assert "is_error" not in response, response
 
-    monkeypatch.setattr(runtime_repair, "Stage", RefusingStage)
+    monkeypatch.setattr(runtime_repair, "Stage", RepairingStage)
     diagnostic = HarnessDiagnostic.create(
         stage=HarnessStage.CONNECTING_AGENT,
         component="chat_ingress",
         code="chat_ingress_failed",
-        message="EOFError on input()",
+        message="submitted command failed on JSON stdin",
     )
 
     result = asyncio.run(
@@ -4321,11 +4401,192 @@ def test_refuse_unsupported_chat_ingress_tool_returns_refusal_and_skips_decision
     )
 
     assert stage_names == ["repair-runtime-plan"]
-    assert tool_responses[0]["is_error"] is True
-    assert "evidence_kept_out" in tool_responses[0]["content"][0]["text"]
-    assert "is_error" not in tool_responses[1]
+    assert isinstance(result, RuntimePlanPatch)
+    assert result.mode is RuntimeRepairMode.CHAT_INGRESS
+    assert result.runtime.interface.command_input == CommandInput(
+        mode=CommandInputMode.STDIN_TEXT
+    )
+
+
+@pytest.mark.parametrize(
+    "eof_safe_source",
+    [
+        (
+            "def reply(user):\n"
+            "    return user\n"
+            "while True:\n"
+            "    try:\n"
+            "        user = input('You: ')\n"
+            "    except (EOFError, KeyboardInterrupt):\n"
+            "        break\n"
+            "    print(reply(user))\n"
+        ),
+        (
+            "import builtins\n"
+            "def main():\n"
+            "    while True:\n"
+            "        try:\n"
+            "            user = builtins.input('You: ')\n"
+            "        except EOFError:\n"
+            "            return\n"
+            "        print(user)\n"
+        ),
+        (
+            "import sys\n"
+            "while True:\n"
+            "    try:\n"
+            "        user = input('You: ')\n"
+            "    except Exception:\n"
+            "        sys.exit(0)\n"
+            "    print(user)\n"
+        ),
+        (
+            "while True:\n"
+            "    try:\n"
+            "        user = input('You: ')\n"
+            "    except BaseException:\n"
+            "        raise SystemExit(0)\n"
+            "    print(user)\n"
+        ),
+        (
+            "while True:\n"
+            "    try:\n"
+            "        user = input('You: ')\n"
+            "    except:\n"
+            "        break\n"
+            "    print(user)\n"
+        ),
+        (
+            "try:\n"
+            "    while True:\n"
+            "        user = input('You: ')\n"
+            "        print(user)\n"
+            "except (EOFError, KeyboardInterrupt):\n"
+            "    pass\n"
+        ),
+        (
+            "def ask():\n"
+            "    return input('You: ')\n"
+            "def main():\n"
+            "    while True:\n"
+            "        try:\n"
+            "            user = ask()\n"
+            "        except (EOFError, KeyboardInterrupt):\n"
+            "            break\n"
+            "        print(user)\n"
+        ),
+    ],
+)
+def test_detect_unsupported_chat_ingress_allows_eof_safe_input_loops(
+    tmp_path, eof_safe_source
+):
+    from fi.alk.harness.runtime_repair import detect_unsupported_chat_ingress
+
+    (tmp_path / "repl_eof.py").write_text(eof_safe_source, encoding="utf-8")
+    contract = AgentContract(
+        agent="eof-safe-repl",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "repl_eof.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+
+    assert detect_unsupported_chat_ingress(tmp_path, contract) is None
+    assert (
+        detect_unsupported_chat_ingress(tmp_path, contract, skip_stdin_text=False)
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "unsafe_repl_source",
+    [
+        "while True:\n    user = input('You: ')\n    print(user)\n",
+        "while True:\n    try:\n        user = input('You: ')\n    except EOFError:\n        continue\n    print(user)\n",
+        "while True:\n    try:\n        user = input('You: ')\n    except EOFError:\n        pass\n    print(user)\n",
+        "import sys\nwhile True:\n    try:\n        user = input('You: ')\n    except EOFError:\n        sys.exit(1)\n    print(user)\n",
+        "while True:\n    try:\n        user = input('You: ')\n    except EOFError:\n        raise\n    print(user)\n",
+        "while True:\n    try:\n        user = input('You: ')\n    except ValueError:\n        break\n    print(user)\n",
+        "from rich.prompt import Prompt\nwhile True:\n    try:\n        user = Prompt.ask('You')\n    except EOFError:\n        break\n    print(user)\n",
+        "while True:\n    try:\n        user = input('You: ')\n    except EOFError:\n        for _ in [1]:\n            break\n    print(user)\n",
+        "while True:\n    for _ in range(3):\n        try:\n            user = input('You: ')\n        except EOFError:\n            break\n        print(user)\n",
+    ],
+)
+def test_detect_unsupported_chat_ingress_still_refuses_non_eof_exiting_loops(
+    tmp_path, unsafe_repl_source
+):
+    from fi.alk.harness.runtime_repair import detect_unsupported_chat_ingress
+
+    (tmp_path / "repl.py").write_text(unsafe_repl_source, encoding="utf-8")
+    contract = AgentContract(
+        agent="unsafe-repl",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "repl.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+
+    refusal = detect_unsupported_chat_ingress(tmp_path, contract)
+    assert refusal is not None
+    assert refusal.evidence_paths == ("repl.py",)
+
+
+def test_request_runtime_plan_patch_short_circuits_unhandled_repl_after_stdin_text_failure(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.contract import CommandInput, CommandInputMode
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    (tmp_path / "repl.py").write_text(
+        "while True:\n    user = input('You: ')\n    print(user)\n",
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="unhandled-repl",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "repl.py"],
+            interface=RuntimeInterface(
+                kind="command",
+                protocol="fi.alk",
+                command_input=CommandInput(mode=CommandInputMode.STDIN_TEXT),
+            ),
+        ),
+    )
+
+    def forbidden_stage(*args, **kwargs):
+        raise AssertionError("LLM stage should not run after stdin_text fails on unhandled REPL")
+
+    monkeypatch.setattr(runtime_repair, "Stage", forbidden_stage)
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message="EOFError: EOF when reading a line",
+    )
+
+    result = asyncio.run(
+        runtime_repair.request_runtime_plan_patch(
+            tmp_path,
+            contract,
+            (diagnostic,),
+            allow_ingress_repair=True,
+        )
+    )
+
     assert isinstance(result, runtime_repair.UnsupportedChatIngressRefusal)
-    assert result.evidence_paths == ("cli.py",)
+    assert result.evidence_paths == ("repl.py",)
 
 
 @pytest.mark.parametrize(
@@ -4457,7 +4718,7 @@ def test_unsupported_chat_ingress_enforces_subfolder_evidence_and_nested_workdir
     )
 
     assert detect_unsupported_chat_ingress(tmp_path, contract) is None
-    with pytest.raises(ValueError, match="supported_callable_entrypoint_exists"):
+    with pytest.raises(ValueError, match="runtime_repair_supported_chat_ingress_exists"):
         validate_unsupported_chat_ingress_refusal(
             tmp_path,
             contract,
