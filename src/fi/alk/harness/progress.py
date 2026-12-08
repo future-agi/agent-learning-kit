@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, TypeVar
 
 T = TypeVar("T")
 ProgressReporter = Callable[[str], None]
+
+DEFAULT_SUITE_BUDGET_BASE_SECONDS = 300.0
+DEFAULT_SUITE_BUDGET_PER_ITEM_SECONDS = 30.0
+DEFAULT_SUITE_BUDGET_MIN_SECONDS = 1800.0
+DEFAULT_SUITE_BUDGET_MAX_SECONDS = 3400.0
 
 _PROGRESS_REPORTER: contextvars.ContextVar[ProgressReporter | None] = contextvars.ContextVar(
     "alk_progress_reporter", default=None
@@ -143,6 +149,98 @@ async def active_progress(
                 await active_bridge.drain()
 
 
+class StepInFlightError(RuntimeError):
+    """Raised when an abandoned worker thread for a mutating step is still alive."""
+
+
+class StepGuard:
+    """Tracks whether a blocking worker thread for a mutating step is still alive."""
+
+    def __init__(self, label: str = "step") -> None:
+        self._label = label
+        self._lock = threading.Lock()
+        self._active_done: threading.Event | None = None
+
+    @property
+    def label(self) -> str:
+        return self._label
+
+    def is_running(self) -> bool:
+        """Return True while a previous worker thread for this step is still running."""
+        with self._lock:
+            return self._active_done is not None and not self._active_done.is_set()
+
+    def try_acquire(self) -> threading.Event:
+        """Claim this step if idle, or raise StepInFlightError while the previous thread is alive."""
+        with self._lock:
+            if self._active_done is not None and not self._active_done.is_set():
+                raise StepInFlightError(
+                    f"Previous {self._label} is still stopping; wait a moment and try again."
+                )
+            done = threading.Event()
+            self._active_done = done
+            return done
+
+
+def suite_budget_seconds(
+    item_count: int,
+    *,
+    base_seconds: float = DEFAULT_SUITE_BUDGET_BASE_SECONDS,
+    per_item_seconds: float = DEFAULT_SUITE_BUDGET_PER_ITEM_SECONDS,
+    min_seconds: float = DEFAULT_SUITE_BUDGET_MIN_SECONDS,
+    max_seconds: float = DEFAULT_SUITE_BUDGET_MAX_SECONDS,
+) -> float:
+    """Scale a whole-suite timeout budget with scenario count, capped below stage/platform limits."""
+    count = max(0, int(item_count))
+    scaled = base_seconds + count * per_item_seconds
+    return min(max_seconds, max(min_seconds, scaled))
+
+
+def tool_error_result(message: str) -> dict[str, Any]:
+    """Build a standard MCP/ADK tool error payload."""
+    return {"content": [{"type": "text", "text": message}], "is_error": True}
+
+
+def format_timeout_error(
+    exc: TimeoutError | StepInFlightError,
+    *,
+    action: str,
+    hint: str = "",
+) -> dict[str, Any]:
+    """Convert a TimeoutError or StepInFlightError into an actionable tool error payload."""
+    if isinstance(exc, StepInFlightError):
+        return tool_error_result(str(exc))
+    detail = f"{action} timed out ({exc})."
+    if hint:
+        detail = f"{detail} {hint}"
+    return tool_error_result(detail)
+
+
+def with_tool_timeout(
+    action: str,
+    *,
+    hint: str = "",
+) -> Callable[
+    [Callable[..., Coroutine[Any, Any, dict[str, Any]]]],
+    Callable[..., Coroutine[Any, Any, dict[str, Any]]],
+]:
+    """Wrap an async tool handler so TimeoutError and StepInFlightError return tool errors."""
+
+    def decorator(
+        fn: Callable[..., Coroutine[Any, Any, dict[str, Any]]],
+    ) -> Callable[..., Coroutine[Any, Any, dict[str, Any]]]:
+        @functools.wraps(fn)
+        async def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            try:
+                return await fn(*args, **kwargs)
+            except (TimeoutError, StepInFlightError) as exc:
+                return format_timeout_error(exc, action=action, hint=hint)
+
+        return wrapper
+
+    return decorator
+
+
 async def run_blocking_with_progress(
     func: Callable[..., T],
     /,
@@ -153,43 +251,60 @@ async def run_blocking_with_progress(
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
     keepalive_message: str | None = None,
     keepalive_interval: float = 30.0,
+    guard: StepGuard | None = None,
     **kwargs: Any,
 ) -> T:
     """Run a blocking callable in a worker thread with context progress, keepalives, and a max budget."""
     if max_duration_seconds <= 0:
         raise ValueError(f"max_duration_seconds must be positive, got {max_duration_seconds}")
 
-    async with active_progress(
-        on_progress=on_progress,
-        bridge=bridge,
-        progress_factory=progress_factory,
-    ) as reporter:
-        expired = threading.Event()
+    done_event = guard.try_acquire() if guard is not None else None
+    started = threading.Event()
+    task: asyncio.Future[T] | None = None
+    try:
+        async with active_progress(
+            on_progress=on_progress,
+            bridge=bridge,
+            progress_factory=progress_factory,
+        ) as reporter:
+            expired = threading.Event()
 
-        def _scoped_reporter(message: str) -> None:
-            if not expired.is_set() and reporter is not None:
-                reporter(message)
+            def _scoped_reporter(message: str) -> None:
+                if not expired.is_set() and reporter is not None:
+                    reporter(message)
 
-        active_reporter = _scoped_reporter if reporter is not None else None
+            active_reporter = _scoped_reporter if reporter is not None else None
 
-        def _run() -> T:
-            with progress_scope(active_reporter):
-                return func(*args, **kwargs)
+            def _run() -> T:
+                started.set()
+                try:
+                    with progress_scope(active_reporter):
+                        return func(*args, **kwargs)
+                finally:
+                    if done_event is not None:
+                        done_event.set()
 
-        task = asyncio.create_task(asyncio.to_thread(_run))
-        deadline = time.monotonic() + max_duration_seconds
-        has_keepalive = bool(keepalive_message and active_reporter is not None and keepalive_interval > 0)
-        while not task.done():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                expired.set()
-                task.cancel()
-                label = keepalive_message or getattr(func, "__name__", "blocking call")
-                raise TimeoutError(
-                    f"{label} exceeded its {max_duration_seconds:.1f}s budget"
-                )
-            wait_for = min(keepalive_interval, remaining) if has_keepalive else remaining
-            await asyncio.wait({task}, timeout=wait_for)
-            if not task.done() and has_keepalive and time.monotonic() < deadline:
-                report_progress(keepalive_message, on_progress=active_reporter)
-        return await task
+            loop = asyncio.get_running_loop()
+            ctx = contextvars.copy_context()
+            task = loop.run_in_executor(None, ctx.run, functools.partial(_run))
+            deadline = time.monotonic() + max_duration_seconds
+            has_keepalive = bool(keepalive_message and active_reporter is not None and keepalive_interval > 0)
+            while not task.done():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    expired.set()
+                    if task.cancel() and not started.is_set() and done_event is not None:
+                        done_event.set()
+                    label = keepalive_message or getattr(func, "__name__", "blocking call")
+                    raise TimeoutError(
+                        f"{label} exceeded its {max_duration_seconds:.1f}s budget"
+                    )
+                wait_for = min(keepalive_interval, remaining) if has_keepalive else remaining
+                await asyncio.wait({task}, timeout=wait_for)
+                if not task.done() and has_keepalive and time.monotonic() < deadline:
+                    report_progress(keepalive_message, on_progress=active_reporter)
+            return await task
+    except BaseException:
+        if done_event is not None and task is None:
+            done_event.set()
+        raise

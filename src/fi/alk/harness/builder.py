@@ -42,7 +42,14 @@ from .scenarios import writer_worker
 from .session import Stage
 from .tools import schema
 from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
-from .progress import AsyncProgressBridge, active_progress, report_progress, run_blocking_with_progress
+from .progress import (
+    AsyncProgressBridge,
+    active_progress,
+    report_progress,
+    run_blocking_with_progress,
+    suite_budget_seconds,
+    with_tool_timeout,
+)
 
 if TYPE_CHECKING:
     from .reviewed_build import ReviewedBuild
@@ -248,6 +255,10 @@ def suite_server(
         "without changing them, and report each one's result.",
         schema({"names": {"type": "array", "items": {"type": "string"}}}, ["names"]),
     )
+    @with_tool_timeout(
+        "Proving scenarios",
+        hint="Prove fewer scenarios at a time or simplify the one that hangs.",
+    )
     async def prove_scenarios(args: dict[str, Any]) -> dict[str, Any]:
         wanted = [str(one).strip() for one in args.get("names") or [] if str(one).strip()]
         by_name = {one.name: one for one in kept}
@@ -343,17 +354,22 @@ def suite_server(
         "repair what it finds.",
         schema({"prove": bool}, []),
     )
+    @with_tool_timeout(
+        "Checking suite health",
+        hint="Prove fewer scenarios at a time or fix or drop the one that hangs.",
+    )
     async def check_health(args: dict[str, Any]) -> dict[str, Any]:
         current = contract_of(out)
         prove_all = bool(args.get("prove"))
+        snapshot = list(kept)
         problems = await run_blocking_with_progress(
             suite_health,
             current,
             out,
-            list(kept),
+            snapshot,
             prove_all=prove_all,
             sealed=sealed,
-            max_duration_seconds=1800.0 if prove_all else 300.0,
+            max_duration_seconds=suite_budget_seconds(len(snapshot)) if prove_all else 300.0,
             progress_factory=progress_factory,
             keepalive_message="checking suite health" if prove_all else None,
         )

@@ -56,8 +56,12 @@ from .hosted_conversation import (
 from .proofs import load_proofs, proof_counts, proof_key
 from .progress import (
     AsyncProgressBridge,
+    StepGuard,
+    StepInFlightError,
     progress_bridge_factory_scope,
     run_blocking_with_progress,
+    suite_budget_seconds,
+    with_tool_timeout,
 )
 from .session import (
     ARTIFACT,
@@ -961,6 +965,10 @@ class HostedChatRuntime:
         self._last_progress: Any = None
         self._last_finish_progress = 0.0
         self._idle_turns = 0
+        self._after_saved_guard = StepGuard("environment seal")
+        self._reseal_guard = StepGuard("scenario reseal")
+        self._composition_seal_guard = StepGuard("composition seal")
+        self._nudge_guard = StepGuard("suite update check")
         # Set when an adaptation job's session opens: the binding work and its gates.
         self.workbench: Any = None
         # Set when this conversation edits a composition's suite: its verified workspace.
@@ -1288,6 +1296,7 @@ class HostedChatRuntime:
                 max_duration_seconds=600.0,
                 bridge=self._make_progress_bridge(),
                 keepalive_message="sealing suite changes",
+                guard=self._composition_seal_guard,
             )
         except CompositionEditError as exc:
             return {"applied": False, "code": exc.code, "message": exc.message[:2000]}
@@ -1891,6 +1900,10 @@ class HostedChatRuntime:
             "scenarios it was asked for.",
             schema({"note": str}, []),
         )
+        @with_tool_timeout(
+            "Finishing build",
+            hint="Prove fewer scenarios with check_health, drop or fix the hanging one, or retry finish_build.",
+        )
         async def finish_build(args: dict[str, Any]) -> dict[str, Any]:
             from .builder import suite_health
             from .scenario_tools import load_scenarios
@@ -1916,7 +1929,7 @@ class HostedChatRuntime:
                     kept,
                     prove_all=True,
                     sealed=False,
-                    max_duration_seconds=1800.0,
+                    max_duration_seconds=suite_budget_seconds(len(kept)),
                     bridge=self._make_progress_bridge(event_type="finish_build_progress"),
                     keepalive_message="checking suite health",
                 )
@@ -1951,6 +1964,7 @@ class HostedChatRuntime:
                 max_duration_seconds=600.0,
                 bridge=self._make_progress_bridge(),
                 keepalive_message="sealing environment",
+                guard=self._after_saved_guard,
             )
             proofs = load_proofs(self.workspace)
             keys = [proof_key(one) for one in kept]
@@ -2243,6 +2257,7 @@ class HostedChatRuntime:
                         max_duration_seconds=600.0,
                         bridge=self._make_progress_bridge(),
                         keepalive_message="resealing scenarios",
+                        guard=self._reseal_guard,
                     )
                 else:
                     await run_blocking_with_progress(
@@ -2251,6 +2266,7 @@ class HostedChatRuntime:
                         max_duration_seconds=600.0,
                         bridge=self._make_progress_bridge(),
                         keepalive_message="resealing scenarios",
+                        guard=self._reseal_guard,
                     )
             except Exception as exc:  # noqa: BLE001 - reported to the model, never swallowed
                 traceback.print_exc()
@@ -2610,12 +2626,17 @@ class HostedChatRuntime:
             if exists[0] and not exists[1] and self._environment_refused():
                 # Written for the build, which stops on it; nothing more is built here.
                 return False
-            await run_blocking_with_progress(
-                self._after_saved,
-                max_duration_seconds=600.0,
-                bridge=self._make_progress_bridge(),
-                keepalive_message="sealing environment",
-            )
+            try:
+                await run_blocking_with_progress(
+                    self._after_saved,
+                    max_duration_seconds=600.0,
+                    bridge=self._make_progress_bridge(),
+                    keepalive_message="sealing environment",
+                    guard=self._after_saved_guard,
+                )
+            except (TimeoutError, StepInFlightError) as exc:
+                await self._fail_on_seal_timeout(exc)
+                return False
             if self._opened_with is not None and exists != self._opened_with:
                 await self.conversation.close()
                 said = "[What you saved opened the next part of the build: your tools now cover it. Carry on.]"
@@ -2638,6 +2659,30 @@ class HostedChatRuntime:
             }
         )
         return True
+
+    async def _fail_on_seal_timeout(self, exc: TimeoutError | StepInFlightError) -> None:
+        """Record a clear failure file and chat message when post-turn sealing times out."""
+        try:
+            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
+        except ValueError:
+            stage = HarnessStage.GENERATING_ENVIRONMENT
+        message = f"Sealing the environment timed out ({exc}). Retry the build."
+        write_failure_file(
+            HarnessFailure(
+                domain=FailureDomain.ARTIFACT,
+                stage=stage,
+                code="environment_seal_timeout",
+                message=message,
+                retryable=True,
+            ),
+            self.workspace,
+        )
+        await self.client.emit(
+            "assistant_message",
+            message_id=str(uuid.uuid4()),
+            stage=self.conversation.stage_name,
+            payload={"text": message, "error": "environment_seal_timeout"},
+        )
 
     async def _carry_on_designing(self) -> bool:
         """Keep a design at it until finish_design or stop_design: open it again when it saved
@@ -2693,6 +2738,30 @@ class HostedChatRuntime:
             }
         )
         return True
+
+    async def _fail_on_seal_timeout(self, exc: TimeoutError | StepInFlightError) -> None:
+        """Record a clear failure file and chat message when post-turn sealing times out."""
+        try:
+            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
+        except ValueError:
+            stage = HarnessStage.GENERATING_ENVIRONMENT
+        message = f"Sealing the environment timed out ({exc}). Retry the build."
+        write_failure_file(
+            HarnessFailure(
+                domain=FailureDomain.ARTIFACT,
+                stage=stage,
+                code="environment_seal_timeout",
+                message=message,
+                retryable=True,
+            ),
+            self.workspace,
+        )
+        await self.client.emit(
+            "assistant_message",
+            message_id=str(uuid.uuid4()),
+            stage=self.conversation.stage_name,
+            payload={"text": message, "error": "environment_seal_timeout"},
+        )
 
     async def _resume_question(self) -> str:
         """The question a design parked on, asked again under its own message id; what to tell
@@ -3009,14 +3078,16 @@ class HostedChatRuntime:
         notes = self._nudge_reported["notes"] + (
             " (changed after this report; checks re-run at the end of the turn)"
         )
+        suite_count = len(list((self.workspace / "scenarios").glob("*/scenario.json")))
         try:
             await run_blocking_with_progress(
                 report_update,
                 self.workspace,
                 nudge=self._nudge,
-                max_duration_seconds=1800.0,
+                max_duration_seconds=suite_budget_seconds(suite_count),
                 bridge=self._make_progress_bridge(),
                 keepalive_message="checking updated suite",
+                guard=self._nudge_guard,
                 **{**self._nudge_reported, "changed": True, "notes": notes},
             )
         except Exception:  # noqa: BLE001 - no result fails the rebuild as unreported

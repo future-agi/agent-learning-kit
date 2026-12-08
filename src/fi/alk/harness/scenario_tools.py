@@ -37,7 +37,14 @@ from .backends import MOST_WORKERS_AT_ONCE, tool, tool_server
 from .job import actors_on, current_actors_switch
 
 from .amend import add_rule, drop_rule, fix_tool, set_worker_tools, widen
-from .progress import AsyncProgressBridge, report_progress, run_blocking_with_progress
+from .progress import (
+    AsyncProgressBridge,
+    StepGuard,
+    report_progress,
+    run_blocking_with_progress,
+    suite_budget_seconds,
+    with_tool_timeout,
+)
 from .background_noise import place_for, places
 from .call_actor import (
     CallActorList,
@@ -3026,6 +3033,7 @@ def scenario_tools(
     deals: dict[str, dict[str, Any]] = {}
     # One submission is checked and kept at a time, so writers submitting side by side never both take the last place.
     admitting = asyncio.Lock()
+    accept_guard = StepGuard("scenario admission")
 
     def call_actor_share() -> float:
         """The share of scenarios that include an actor: drawn within the range the person asked for
@@ -3342,6 +3350,10 @@ def scenario_tools(
             ["name", "what"],
         ),
     )
+    @with_tool_timeout(
+        "Re-proving affected scenarios",
+        hint="The sub-goal was saved; run check_health(prove=true) or prove scenarios individually.",
+    )
     async def add_sub_goal(args: dict[str, Any]) -> dict[str, Any]:
         if args.get("name") in protected_goals:
             return _err("The existing suite uses this sub-goal. Reuse it or define a distinct new sub-goal.")
@@ -3376,7 +3388,7 @@ def scenario_tools(
             catalogue,
             restated,
             world_root,
-            max_duration_seconds=1800.0,
+            max_duration_seconds=suite_budget_seconds(len(restated)),
             progress_factory=progress_factory,
             keepalive_message="re-proving affected scenarios",
         )
@@ -3748,6 +3760,10 @@ def scenario_tools(
             scenario_required,
         ),
     )
+    @with_tool_timeout(
+        "Checking scenario",
+        hint="Wait a moment if a previous check is still stopping, or simplify the scenario and try again.",
+    )
     async def submit_scenario(args: dict[str, Any]) -> dict[str, Any]:
         def _refuse(said: str, as_given: dict[str, Any] | None = None, gate: str = "") -> dict[str, Any]:
             # A gate held over the whole suite counts its refusals per stage, so a rename never resets it.
@@ -4078,6 +4094,7 @@ def scenario_tools(
             used=used,
             attached=attached,
             service_tools=_service_tools(contract),
+            guard=accept_guard,
             read_tools=_read_tools(contract),
             case_key=reviewed is not None,
             max_duration_seconds=600.0,
@@ -5077,6 +5094,10 @@ def scenario_tools(
         "exactly like `submit_scenario`.",
         edit_schema,
     )
+    @with_tool_timeout(
+        "Updating scenario",
+        hint="Wait a moment if a previous check is still stopping, or simplify the scenario and try again.",
+    )
     async def edit_scenario(args: dict[str, Any]) -> dict[str, Any]:
         if not with_actors and (sent := actors_off_fields(args)):
             return _err(actors_off_refusal(sent).replace("Not kept.", "Not changed."))
@@ -5154,6 +5175,7 @@ def scenario_tools(
             max_duration_seconds=600.0,
             progress_factory=progress_factory,
             keepalive_message="renaming scenario",
+            guard=accept_guard,
         )
         if result.get("is_error"):
             said = str((result.get("content") or [{}])[0].get("text") or "")

@@ -32,7 +32,14 @@ from .catalogue import (
 from .contract import validate_contract
 from .outbound import _redact_validation_error
 from .proofs import load_proofs, record_proof, record_unprovable
-from .progress import AsyncProgressBridge, report_progress, run_blocking_with_progress
+from .progress import (
+    AsyncProgressBridge,
+    StepGuard,
+    report_progress,
+    run_blocking_with_progress,
+    suite_budget_seconds,
+    with_tool_timeout,
+)
 from .prove import (
     KEPT_THROUGH_REBUILD,
     NO_NEGATIVE_CONTROL,
@@ -1194,11 +1201,17 @@ def nudge_server(
         )
         return _err(said) if said.startswith("Not retired") else _ok(said)
 
+    report_guard = StepGuard("suite update check")
+
     @tool(
         "report_update",
         "End the update with this. Runs this stage's checks and records what changed; fix what "
         "it reports and call it again. `changed` is false when nothing needed to change.",
         schema({"changed": bool, "notes": str}, ["changed", "notes"]),
+    )
+    @with_tool_timeout(
+        "Checking updated suite",
+        hint="Fix or drop any scenario that hangs and call report_update again.",
     )
     async def report(args: dict[str, Any]) -> dict[str, Any]:
         done = {
@@ -1212,13 +1225,15 @@ def nudge_server(
             "restored": restored,
             "unrestorable": unrestorable,
         }
+        suite_count = len(kept) if kept is not None else len(before)
         result = await run_blocking_with_progress(
             report_update,
             workspace,
             nudge=nudge,
-            max_duration_seconds=1800.0,
+            max_duration_seconds=suite_budget_seconds(suite_count),
             progress_factory=progress_factory,
             keepalive_message="checking updated suite",
+            guard=report_guard,
             **done,
         )
         if kept is not None and result["restore_failed"]:

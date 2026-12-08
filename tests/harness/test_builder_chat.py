@@ -6757,3 +6757,294 @@ def test_journal_scenario_concurrent_writers_do_not_interleave(tmp_path, monkeyp
     recovered = {one.name for one in journalled(tmp_path)}
     assert recovered == {f"case-{idx}" for idx in range(total)}
 
+
+
+def test_run_blocking_with_progress_silences_abandoned_worker_progress():
+    import threading
+    import time
+
+    from fi.alk.harness.progress import report_progress, run_blocking_with_progress
+
+    entered = threading.Event()
+    timed_out = threading.Event()
+    release = threading.Event()
+    leaked_done = threading.Event()
+    reports: list[str] = []
+
+    def worker():
+        report_progress("before-timeout")
+        entered.set()
+        timed_out.wait(timeout=5.0)
+        report_progress("after-timeout-1")
+        time.sleep(0.02)
+        report_progress("after-timeout-2")
+        leaked_done.set()
+        release.wait(timeout=5.0)
+        return "done"
+
+    async def exercise():
+        with pytest.raises(TimeoutError):
+            await run_blocking_with_progress(
+                worker,
+                max_duration_seconds=0.05,
+                on_progress=reports.append,
+                keepalive_interval=0.0,
+            )
+        timed_out.set()
+        assert await asyncio.to_thread(leaked_done.wait, 2.0)
+
+    try:
+        asyncio.run(exercise())
+        assert "before-timeout" in reports
+        assert not any(msg.startswith("after-timeout") for msg in reports)
+    finally:
+        timed_out.set()
+        release.set()
+
+
+def test_post_turn_seal_timeout_writes_failure_file_and_chat_message(tmp_path, monkeypatch):
+    from fi.alk.harness import hosted_chat_entrypoint
+    from fi.alk.harness.failure_file import FAILURE_FILE
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, False))
+    monkeypatch.setattr(runtime, "_environment_refused", lambda: False)
+
+    async def fake_run_blocking(*args, **kwargs):
+        raise TimeoutError("sealing environment exceeded its 600.0s budget")
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", fake_run_blocking)
+
+    continued = asyncio.run(runtime._carry_on())
+    assert continued is False
+    failure_path = runtime.workspace / FAILURE_FILE
+    assert failure_path.is_file()
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    assert failure["code"] == "environment_seal_timeout"
+    chat_errors = [
+        ev for ev in client.events
+        if ev.get("kind") == "assistant_message"
+        and (ev.get("payload") or {}).get("error") == "environment_seal_timeout"
+    ]
+    assert len(chat_errors) == 1
+    assert "timed out" in chat_errors[0]["payload"]["text"].lower()
+
+
+def test_tool_timeouts_return_plain_error_instead_of_raising(tmp_path, monkeypatch):
+    from fi.alk.harness import hosted_chat_entrypoint, nudge, scenario_tools
+
+    async def always_timeout(*args, **kwargs):
+        raise TimeoutError("step exceeded its 10.0s budget")
+
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    stage = asyncio.run(runtime._open_builder())
+
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+    check_health = next(one for one in stage.spec.servers["suite"].tools if one.name == "check_health")
+    prove_scenarios = next(one for one in stage.spec.servers["suite"].tools if one.name == "prove_scenarios")
+    add_sg = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "add_sub_goal")
+    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+    edit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "edit_scenario")
+
+    runtime._nudge = {
+        "stage": nudge.SUITE,
+        "summary": "Check suite after agent update",
+        "from_version": "1",
+        "to_version": "2",
+    }
+    nudge_stage = asyncio.run(runtime._open_builder())
+    report = next(one for one in nudge_stage.spec.servers[nudge.NUDGE_SERVER].tools if one.name == "report_update")
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", always_timeout)
+    monkeypatch.setattr(builder, "run_blocking_with_progress", always_timeout)
+    monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", always_timeout)
+    monkeypatch.setattr(nudge, "run_blocking_with_progress", always_timeout)
+
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+    finish_res = asyncio.run(finish.handler({}))
+    assert finish_res.get("is_error") is True
+    assert "timed out" in finish_res["content"][0]["text"].lower()
+
+    health_res = asyncio.run(check_health.handler({"prove": True}))
+    assert health_res.get("is_error") is True
+    assert "timed out" in health_res["content"][0]["text"].lower()
+
+    prove_res = asyncio.run(prove_scenarios.handler({"names": ["case-0"]}))
+    assert prove_res.get("is_error") is True
+    assert "timed out" in prove_res["content"][0]["text"].lower()
+
+    sg_res = asyncio.run(
+        add_sg.handler(
+            {
+                "name": "item-added",
+                "what": "the item reached the cart",
+                "check": (
+                    "def check(world, calls):\n"
+                    "    rows = world.state()['cart']\n"
+                    "    return None if len(rows) >= 1 else 'empty cart'\n"
+                ),
+            }
+        )
+    )
+    assert sg_res.get("is_error") is True
+    assert "timed out" in sg_res["content"][0]["text"].lower()
+
+    kept = scenario_tools.load_scenarios(runtime.workspace)
+    sub_res = asyncio.run(submit.handler(kept[0].model_dump(mode="json")))
+    assert sub_res.get("is_error") is True
+    assert "timed out" in sub_res["content"][0]["text"].lower()
+
+    edit_res = asyncio.run(edit.handler({"scenario_key": kept[0].scenario_key, "name": "case-renamed"}))
+    assert edit_res.get("is_error") is True
+    assert "timed out" in edit_res["content"][0]["text"].lower()
+
+    rep_res = asyncio.run(report.handler({"changed": False, "notes": "none"}))
+    assert rep_res.get("is_error") is True
+    assert "timed out" in rep_res["content"][0]["text"].lower()
+
+
+def test_step_guard_blocks_concurrent_mutation_while_abandoned_thread_is_alive():
+    import threading
+
+    from fi.alk.harness.progress import StepGuard, StepInFlightError, run_blocking_with_progress
+
+    guard = StepGuard("scenario admission")
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow_writer(tag: str) -> str:
+        calls.append(tag)
+        if tag == "first":
+            entered.set()
+            release.wait(timeout=5.0)
+        return tag
+
+    async def exercise():
+        with pytest.raises(TimeoutError):
+            await run_blocking_with_progress(
+                slow_writer,
+                "first",
+                max_duration_seconds=0.05,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        assert entered.is_set()
+        assert guard.is_running()
+        with pytest.raises(StepInFlightError, match="still stopping"):
+            await run_blocking_with_progress(
+                slow_writer,
+                "second",
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        assert calls == ["first"]
+        release.set()
+        for _ in range(100):
+            if not guard.is_running():
+                break
+            await asyncio.sleep(0.01)
+        assert not guard.is_running()
+        res = await run_blocking_with_progress(
+            slow_writer,
+            "third",
+            max_duration_seconds=1.0,
+            keepalive_interval=0.0,
+            guard=guard,
+        )
+        assert res == "third"
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_submit_scenario_refuses_concurrent_submit_while_abandoned_writer_is_alive(tmp_path, monkeypatch):
+    import threading
+
+    from fi.alk.harness import progress, scenario_tools
+
+    entered = threading.Event()
+    release = threading.Event()
+    accept_calls: list[str] = []
+
+    def slow_accept(*args, **kwargs):
+        accept_calls.append(args[0]["name"])
+        if len(accept_calls) == 1:
+            entered.set()
+            release.wait(timeout=5.0)
+        return {"content": [{"type": "text", "text": "Kept"}], "is_error": False}
+
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    stage = asyncio.run(runtime._open_builder())
+    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+    kept = scenario_tools.load_scenarios(runtime.workspace)
+    base_payload = kept[0].model_dump(mode="json")
+    second_payload = kept[1].model_dump(mode="json")
+
+    monkeypatch.setattr(scenario_tools, "accept_scenario", slow_accept)
+    orig_run_blocking = progress.run_blocking_with_progress
+
+    async def short_timeout(*args, **kwargs):
+        kwargs["max_duration_seconds"] = 0.05
+        kwargs["keepalive_interval"] = 0.0
+        return await orig_run_blocking(*args, **kwargs)
+
+    monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", short_timeout)
+
+    async def exercise():
+        first = await submit.handler(dict(base_payload))
+        assert first.get("is_error") is True
+        assert "timed out" in first["content"][0]["text"].lower()
+        assert entered.is_set()
+
+        second = await submit.handler(dict(second_payload))
+        assert second.get("is_error") is True
+        assert "still stopping" in second["content"][0]["text"].lower()
+        assert accept_calls == [kept[0].name]
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_suite_budget_seconds_scales_with_scenario_count_and_caps_below_stage_limit():
+    from fi.alk.harness.progress import suite_budget_seconds
+
+    assert suite_budget_seconds(0) == 1800.0
+    assert suite_budget_seconds(20) == 1800.0
+    assert suite_budget_seconds(100) > 1800.0
+    assert suite_budget_seconds(100) == 3300.0
+    assert suite_budget_seconds(5000) == 3400.0
+    assert suite_budget_seconds(5000) < 3600.0
+
+
+def test_check_health_prove_scales_budget_past_1800_for_large_suite(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.contract import AgentContract
+
+    seen_budgets: list[float] = []
+
+    async def capture_budget(*args, **kwargs):
+        seen_budgets.append(kwargs["max_duration_seconds"])
+        return []
+
+    monkeypatch.setattr(builder, "run_blocking_with_progress", capture_budget)
+    contract = AgentContract(agent_name="demo", system_prompt_excerpt="demo")
+    large_kept = [SimpleNamespace(name=f"case-{i}", scenario_key=f"case-{i}") for i in range(100)]
+    b_server = builder.suite_server(
+        tmp_path,
+        large_kept,
+        contract=contract,
+        sealed=False,
+    )
+    check_health = next(one for one in b_server.tools if one.name == "check_health")
+    res = asyncio.run(check_health.handler({"prove": True}))
+    assert not res.get("is_error")
+    assert len(seen_budgets) == 1
+    assert seen_budgets[0] > 1800.0
+    assert seen_budgets[0] == 3300.0
