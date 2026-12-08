@@ -556,6 +556,29 @@ def _world_desktop_environment(
                 proxy.close()
             raise
     env = dict(desktop.environment())
+    adopted_shim = getattr(desktop, "_adopted_shim", None)
+    if adopted_shim is None:
+        from .adopted_browser_shim import AdoptedBrowserShim, shim_enabled_by_env
+        from .kit_browser import chromium_binary
+
+        owned_proxy = getattr(desktop, "_owned_proxy", None)
+        if shim_enabled_by_env() and owned_proxy is not None:
+            world_dir = context.work_directory / "worlds" / f"w{world_index}"
+            shim = AdoptedBrowserShim(
+                world_dir / ".adopted-shim",
+                real_binary=chromium_binary(),
+                proxy_url=owned_proxy.url,
+            )
+            try:
+                shim.prepare()
+                desktop._adopted_shim = shim  # type: ignore[attr-defined]
+                adopted_shim = shim
+            except OSError:
+                logger.warning(
+                    "desktop: failed to prepare AdoptedBrowserShim", exc_info=True
+                )
+    if adopted_shim is not None:
+        env.update(adopted_shim.environment())
     if cfg.first_page:
         env["BROWSER_FIRST_PAGE"] = cfg.first_page
     return env
