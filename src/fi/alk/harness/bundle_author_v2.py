@@ -1606,7 +1606,6 @@ def _plan_python(
                     *(["uv", "pip"] if version else [".venv/bin/python", "-m", "pip"]),
                     "install",
                     *(["--python", ".venv/bin/python"] if version else []),
-                    "--no-deps",
                     "-e",
                     ".",
                 ]
