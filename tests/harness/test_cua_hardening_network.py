@@ -1246,3 +1246,52 @@ def test_a4_alias_pointing_to_live_host_never_terminates_tls() -> None:
         assert proxy.should_terminate_tls("live.example.com", 443) is False
     finally:
         proxy.close()
+
+
+def test_a4_read_site_host_aliases_repairs_stale_test_alias_target_from_job_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When job.json retains a stale .test alias target (e.g. from an earlier scaffold_site
+    before re-scaffolding to moodle-plaksha.test), read_site_host_aliases must update it to
+    the actually served site.json host."""
+    monkeypatch.delenv("ALK_SITE_HOST_ALIASES", raising=False)
+    from fi.alk.harness import browser_runtime
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / "job.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "site_host_aliases": {
+                        "dle.plaksha.edu.in": "dle-plaksha.test",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    bundle_dir = tmp_path / "certified-bundle"
+    (bundle_dir / "generated" / "tool-server").mkdir(parents=True)
+    (bundle_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                "surface": {
+                    "sites": [
+                        {
+                            "name": "moodle_portal",
+                            "host": "dle.plaksha.edu.in",
+                            "mode": "simulated",
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bundle_dir / "generated" / "tool-server" / "site.json").write_text(
+        json.dumps({"host": "moodle-plaksha.test", "name": "Plaksha Moodle"}),
+        encoding="utf-8",
+    )
+    aliases = browser_runtime.read_site_host_aliases(work_dir, bundle_dir=bundle_dir)
+    assert aliases == {"dle.plaksha.edu.in": "moodle-plaksha.test"}

@@ -211,7 +211,12 @@ def read_site_host_aliases(
                         continue
                     bare_host = _extract_bare_site_host(site_entry.get("host"))
                     if bare_host and bare_host != site_host:
-                        aliases.setdefault(bare_host, site_host)
+                        existing_target = aliases.get(bare_host)
+                        if not existing_target or (
+                            existing_target.endswith(".test")
+                            and existing_target != site_host
+                        ):
+                            aliases[bare_host] = site_host
 
     return aliases
 

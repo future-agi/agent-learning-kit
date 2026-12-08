@@ -2956,7 +2956,7 @@ def world_tools(
                         if isinstance(meta, dict):
                             aliases = dict(meta.get("site_host_aliases") or {})
                             for src_host, dst_host in aliases_to_record.items():
-                                aliases.setdefault(src_host, dst_host)
+                                aliases[src_host] = dst_host
                             meta["site_host_aliases"] = aliases
                             job_file.write_text(
                                 json.dumps(raw_job, indent=2) + "\n",
