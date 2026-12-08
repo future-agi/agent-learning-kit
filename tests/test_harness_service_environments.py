@@ -3838,3 +3838,135 @@ def test_services_may_share_one_writable_folder(tmp_path):
     _validate_compose_security(
         {"services": {"agent": shared, "worker": shared}}, str(tmp_path)
     )
+
+
+# --- kernel links, local cache folders, and settings that reach past the job ------------------
+
+
+def test_a_path_through_the_kernels_own_links_is_refused(tmp_path, monkeypatch):
+    # ``/proc/self`` means whoever is reading, and the reader here is not the daemon.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "here").symlink_to("/proc/self/cwd")
+    with pytest.raises(ProvisionError, match="agent: env_file outside the project"):
+        _validate_compose_security(_svc(env_file=["here/a.env"]), str(tmp_path))
+
+
+@pytest.mark.parametrize("call", ["lstat", "readlink"])
+def test_a_path_that_may_not_be_read_is_refused_whoever_runs_the_test(
+    tmp_path, monkeypatch, call
+):
+    (tmp_path / "locked").symlink_to(tmp_path)
+    real = getattr(os, call)
+
+    def refuse(path, *args, **kwargs):
+        if str(path).endswith("locked"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, call, refuse)
+    with pytest.raises(ProvisionError, match="agent: env_file outside the project"):
+        _validate_compose_security(_svc(env_file=["locked"]), str(tmp_path))
+
+
+def test_a_bind_is_read_with_its_dots_folded_too(tmp_path):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "lnk").symlink_to(tmp_path / "a" / "b")
+    (tmp_path / "x").symlink_to("/run")
+    # Followed, this is a/x; folded first, it is the link to /run.
+    with pytest.raises(ProvisionError, match="agent: Docker socket mount"):
+        _validate_compose_security(_svc(volumes=["./lnk/../x:/h:ro"]), str(tmp_path))
+
+
+@pytest.mark.parametrize("key", ["cache_from", "cache_to"])
+def test_a_local_cache_folder_holding_a_link_is_refused(tmp_path, key):
+    (tmp_path / "cache" / "blobs").mkdir(parents=True)
+    path_key = "src" if key == "cache_from" else "dest"
+    build = {"context": ".", key: [f"type=local,{path_key}=cache"]}
+    _validate_compose_security(_svc(build=build), str(tmp_path))
+    (tmp_path / "cache" / "blobs" / "one").symlink_to("/srv/canary")
+    with pytest.raises(ProvisionError, match=f"agent: build.{key}"):
+        _validate_compose_security(_svc(build=build), str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("config", "violation"),
+    [
+        (
+            _net({"ipam": {"config": [{"subnet": "10.1.0.0/16"}]}}),
+            "network back: ipam",
+        ),
+        (_net({"enable_ipv6": True}), "network back: enable_ipv6"),
+        *[
+            (_svc(networks={"back": {key: value}}), "agent: fixed network address")
+            for key, value in (
+                ("ipv4_address", "10.1.0.5"),
+                ("ipv6_address", "fd00::5"),
+                ("link_local_ips", ["169.254.0.5"]),
+            )
+        ],
+        (_svc(annotations={"a": "b"}), "agent: field annotations is not allowed"),
+        (_svc(ulimits={"rtprio": 99}), "agent: ulimits"),
+        (_svc(ulimits={"memlock": {"soft": -1, "hard": -1}}), "agent: ulimits"),
+        (_svc(ulimits={"nofile": -1}), "agent: ulimits"),
+        (_svc(ulimits={"nofile": {"soft": 10, "hard": 10**9}}), "agent: ulimits"),
+        (_svc(build={"context": ".", "ulimits": {"rtprio": 1}}), "agent: ulimits"),
+        (_svc(pids_limit=-1), "agent: pids_limit"),
+        (_svc(deploy={"resources": {"limits": {"pids": -1}}}), "agent: pids_limit"),
+        (_svc(build={"context": ".", "tags": ["a:b"]}), "agent: build field tags"),
+        *[
+            (_svc(image=image, build="."), "agent: image name the harness runs")
+            for image in (
+                "docker:27-cli",
+                "redis:7-alpine",
+                "docker.io/library/postgres:16",
+                "minio/minio",
+            )
+        ],
+    ],
+)
+def test_a_setting_that_reaches_past_the_job_is_refused(tmp_path, config, violation):
+    with pytest.raises(ProvisionError, match=violation):
+        _validate_compose_security(config, str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        _net({"ipam": {}, "enable_ipv6": False}),
+        _svc(networks={"back": {"aliases": ["a"]}}),
+        _svc(ulimits={"nofile": {"soft": 1024, "hard": 65536}, "nproc": 4096}),
+        _svc(pids_limit=256),
+        _svc(image="redis:7-alpine"),
+        _svc(image="my-agent:latest", build="."),
+        _svc(develop={"watch": []}),
+    ],
+    ids=["ipam", "aliases", "ulimits", "pids", "pulled", "own-image", "develop"],
+)
+def test_the_ordinary_settings_stay_accepted(tmp_path, config):
+    _validate_compose_security(config, str(tmp_path))
+
+
+def test_every_teardown_is_by_project_name():
+    import ast
+    import inspect
+
+    calls = [
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(provisioning)))
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", "") == "_run"
+        and any(getattr(arg, "value", None) == "down" for arg in node.args)
+    ]
+    assert calls
+    for call in calls:
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+        assert getattr(keywords.get("teardown"), "value", False), call.lineno
+
+
+def test_service_names_that_look_like_booleans_keep_their_spelling(
+    tmp_path, monkeypatch
+):
+    config = _env_config(
+        tmp_path, monkeypatch, "services:\n  on:\n    env_file: /etc/hosts\n"
+    )
+    assert config["x-alk-env-file-declared"] == ["on"]
