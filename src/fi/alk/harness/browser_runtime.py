@@ -604,12 +604,11 @@ def _world_desktop_environment(
             site_tls=site_tls,
         )
         world_dir = context.work_directory / "worlds" / f"w{world_index}"
+        # Note: cfg.local_world defaults to True on every DesktopConfig (to allow loopback
+        # endpoints if an agent launches a browser itself), so it must NOT force-open an
+        # empty about:blank Chrome window on desktop-only worlds without browser sites.
         needs_desktop_browser = bool(
-            routes
-            or live_sites
-            or cfg.local_world
-            or cfg.first_page
-            or context.needs_browser
+            routes or live_sites or cfg.first_page or context.needs_browser
         )
         desktop_first_page: str | None = None
         if cfg.first_page:

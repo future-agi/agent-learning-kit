@@ -3108,44 +3108,58 @@ def world_tools(
                 )
 
             site_dir = destination / "site"
-            all_html = "\n".join(
-                p.read_text(encoding="utf-8", errors="replace")
-                for p in sorted(site_dir.rglob("*.html"))
-                if p.is_file()
-            )
+            index_clean = re.sub(r"<!--.*?-->", "", index_html, flags=re.DOTALL)
             interactive_controls = len(
                 re.findall(
-                    r"<(?:form|button|input|select|textarea)\b",
-                    all_html,
+                    r"<(?:form|button|select|textarea)\b|<input\b(?![^>]*\btype\s*=\s*['\"]?hidden\b)",
+                    index_clean,
                     flags=re.IGNORECASE,
                 )
             )
             internal_nav_links = len(
                 re.findall(
-                    r"""<a\b[^>]*\bhref\s*=\s*['"]/[^'"#\s]+""",
-                    all_html,
+                    r"""<a\b[^>]*\bhref\s*=\s*['"](?:/[^'"#\s]+|#/[^'"\s]+|[a-zA-Z0-9_./-]+\.html)""",
+                    index_clean,
                     flags=re.IGNORECASE,
                 )
             )
+            js_renders_ui = False
+            app_js_path = site_dir / "app.js"
+            if (
+                app_js_path.is_file()
+                and EMPTY_ACTIONS_PLACEHOLDER not in index_html
+                and re.search(r"<script\b[^>]*\bsrc\s*=", index_clean, flags=re.IGNORECASE)
+            ):
+                app_js = app_js_path.read_text(encoding="utf-8", errors="replace")
+                js_renders_ui = bool(
+                    re.search(
+                        r"""createElement\(\s*['"](?:form|button|input|select|textarea)['"]\s*\)""",
+                        app_js,
+                    )
+                )
             if EMPTY_ACTIONS_PLACEHOLDER in index_html and interactive_controls < 2:
                 site_saved = False
                 return _err(
                     "site_not_interactive: site/index.html still contains the "
                     f"{EMPTY_ACTIONS_PLACEHOLDER!r} placeholder and only {interactive_controls} "
-                    "interactive control(s). Either author /api/<name> handlers with "
+                    "visible interactive control(s). Either author /api/<name> handlers with "
                     "write_site_handler and re-run scaffold_site, or use write_site_file to craft "
                     "a realistic multi-section interactive web app (forms, buttons, inputs, links, "
                     "seeded content) matching the agent's surface.sites key_flows before calling "
                     "save_site."
                 )
-            if interactive_controls == 0 and internal_nav_links < 2:
+            if (
+                interactive_controls == 0
+                and internal_nav_links < 2
+                and not js_renders_ui
+            ):
                 site_saved = False
                 return _err(
-                    "site_not_interactive: simulated site HTML has zero interactive controls "
-                    "(<form>, <button>, <input>, <select>, <textarea>) and fewer than 2 internal "
-                    "page links. Use write_site_handler + scaffold_site or write_site_file to "
-                    "build a genuinely interactive, domain-authentic web app before calling "
-                    "save_site."
+                    "site_not_interactive: site/index.html has zero visible interactive controls "
+                    "(<form>, <button>, <input>, <select>, <textarea>), fewer than 2 internal "
+                    "page links, and no JS-rendered interactive controls in app.js. Use "
+                    "write_site_handler + scaffold_site or write_site_file to build a genuinely "
+                    "interactive, domain-authentic web app before calling save_site."
                 )
         site_saved = True
         return _ok(

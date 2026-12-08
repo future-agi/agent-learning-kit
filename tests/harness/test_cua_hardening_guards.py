@@ -1221,7 +1221,7 @@ def test_desktop_only_skips_blank_chrome_and_site_desktop_navigates_first_page(
     """Desktop-only worlds with no browser sites must NOT spawn an empty about:blank Chrome;
     desktop worlds with simulated sites must spawn Chrome with spki_pin and first_page."""
     from fi.alk.harness import browser_runtime, desktop_door
-    from fi.alk.harness.browser_environment import DesktopConfig, SurfaceConfig
+    from fi.alk.harness.browser_environment import DesktopConfig, SurfaceConfig, surface_config
 
     created: list[dict[str, Any]] = []
 
@@ -1251,8 +1251,9 @@ def test_desktop_only_skips_blank_chrome_and_site_desktop_navigates_first_page(
     monkeypatch.setattr("fi.alk.harness.kit_browser.BrowserProxy", _FakeProxy)
     monkeypatch.setattr("fi.alk.harness.adopted_browser_shim.shim_enabled_by_env", lambda: False)
 
-    # 1. Desktop-only world (no sites, no browser need) -> start_browser=False
-    cfg_desktop_only = SurfaceConfig(desktop=DesktopConfig(width=1280, height=800))
+    # 1. Desktop-only world parsed via surface_config (where local_world defaults True!) -> start_browser=False
+    cfg_desktop_only = surface_config({"desktop_environment": {"enabled": True}})
+    assert cfg_desktop_only.local_world is True
     ctx_only = SimpleNamespace(
         work_directory=tmp_path / "only",
         bundle_dir=None,
