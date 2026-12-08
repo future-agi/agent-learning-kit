@@ -140,6 +140,19 @@ def _clear_ambient_capabilities() -> None:
         )
 
 
+def drop_ambient_capabilities() -> bool:
+    """Best effort: clear the ambient capability set on a server that could not isolate and will serve only
+    ``/health``, so nothing it might still start inherits a capability. True when cleared; never raises."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        _clear_ambient_capabilities()
+    except (IsolationUnavailable, OSError, AttributeError) as exc:
+        logger.warning("could not clear the ambient capability set: %s", exc)
+        return False
+    return True
+
+
 def writable_harness_source(roots: list[Path] | None = None) -> list[str]:
     """Every file and folder of the harness's own source (each `fi` package root) that the current user can write.
     The tested agent shares the harness's user under `fixed_user`, so a writable one is a grader it could rewrite;
@@ -162,7 +175,6 @@ _PR_SET_NO_NEW_PRIVS = 38
 def _load_prctl():
     if not sys.platform.startswith("linux"):
         return None, None
-    import ctypes
     import ctypes.util
 
     lib_name = ctypes.util.find_library("c")

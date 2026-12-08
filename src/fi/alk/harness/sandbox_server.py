@@ -3003,13 +3003,15 @@ def main() -> None:
             "this server's values"
         )
 
-    from .privilege import IsolationUnavailable, establish_isolation
+    from .privilege import IsolationUnavailable, drop_ambient_capabilities, establish_isolation
 
     try:
         establish_isolation()
     except IsolationUnavailable as exc:
-        # Serve /health only, so the platform learns why at once instead of timing out the boot.
+        # Serve /health only, so the platform learns why at once instead of timing out the boot. Clear the
+        # ambient capability set first, as defence in depth for anything this server might still start.
         print(f"IsolationUnavailable: {exc}", file=sys.stderr)
+        drop_ambient_capabilities()
 
     import uvicorn
 

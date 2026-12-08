@@ -803,3 +803,35 @@ def test_desktop_and_browser_launchers_set_no_new_privs(monkeypatch):
     session._gid = 2001
     assert session._popen_kwargs({})["preexec_fn"] is privilege.set_no_new_privs
     assert session._run_as_agent_kwargs({})["preexec_fn"] is privilege.set_no_new_privs
+
+
+def test_a_sandbox_that_cannot_isolate_clears_ambient_capabilities_before_serving(monkeypatch):
+    import uvicorn
+
+    from fi.alk.harness import privilege, sandbox_server
+
+    order: list[str] = []
+
+    def unavailable():
+        raise IsolationUnavailable("process_isolation_unavailable: no capabilities")
+
+    monkeypatch.setattr(privilege, "establish_isolation", unavailable)
+    monkeypatch.setattr(privilege, "drop_ambient_capabilities", lambda: order.append("drop") or True)
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: order.append("serve"))
+    monkeypatch.setenv("ALK_SANDBOX_TOKEN", "t" * 32)
+    monkeypatch.setenv("ALK_SANDBOX_HOST", "127.0.0.1")
+
+    sandbox_server.main()
+
+    assert order == ["drop", "serve"]
+
+
+def test_dropping_ambient_capabilities_never_raises(monkeypatch):
+    from fi.alk.harness import privilege
+
+    def fails():
+        raise IsolationUnavailable("process_isolation_unavailable: errno 1")
+
+    monkeypatch.setattr(privilege, "_clear_ambient_capabilities", fails)
+    monkeypatch.setattr(privilege.sys, "platform", "linux")
+    assert privilege.drop_ambient_capabilities() is False
