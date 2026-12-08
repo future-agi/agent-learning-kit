@@ -3912,7 +3912,10 @@ def test_a_local_cache_folder_holding_a_link_is_refused(tmp_path, key):
         (_svc(build={"context": ".", "ulimits": {"rtprio": 1}}), "agent: ulimits"),
         (_svc(pids_limit=-1), "agent: pids_limit"),
         (_svc(deploy={"resources": {"limits": {"pids": -1}}}), "agent: pids_limit"),
-        (_svc(build={"context": ".", "tags": ["a:b"]}), "agent: build field tags"),
+        (
+            _svc(build={"context": ".", "tags": ["a:b", "redis:7-alpine"]}),
+            "agent: image name the harness runs",
+        ),
         *[
             (_svc(image=image, build="."), "agent: image name the harness runs")
             for image in (

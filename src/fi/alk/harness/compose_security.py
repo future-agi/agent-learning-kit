@@ -150,6 +150,9 @@ def _resolved(path: str) -> str | None:
             done = posixpath.dirname(done)
             continue
         step = posixpath.join(done, part)
+        # Links in there are read against whoever follows them, not against the daemon.
+        if any(step == top or step.startswith(top + "/") for top in _KERNEL_FOLDERS):
+            return None
         try:
             if not stat.S_ISLNK(os.lstat(step).st_mode):
                 done = step
@@ -270,7 +273,6 @@ _ALLOWED_SERVICE_FIELDS = frozenset(
         "dns_opt",
         "dns_search",
         "labels",
-        "annotations",
         "logging",
         "extra_hosts",
         "container_name",
@@ -408,11 +410,26 @@ def _cache_path(entry: Any, key: str) -> str | None:
     return fields.get(key, "")
 
 
+def _holds_a_link(folder: str) -> bool:
+    """True when anything below ``folder`` is a link, or cannot be listed."""
+    failed: list[OSError] = []
+    for top, folders, files in os.walk(folder, onerror=failed.append):
+        if any(os.path.islink(os.path.join(top, name)) for name in folders + files):
+            return True
+    return any(not isinstance(error, FileNotFoundError) for error in failed)
+
+
 def _cache_path_is_outside(entry: Any, key: str, roots: tuple[str, ...]) -> bool:
+    """A local cache must be a folder of the job with no link below it: the builder follows
+    what it finds there."""
     if _cache_fields(entry) is None:
         return True
     path = _cache_path(entry, key)
-    return path is not None and not _inside_source(path, roots)
+    if path is None:
+        return False
+    return not _inside_source(path, roots) or _holds_a_link(
+        posixpath.join(roots[0] if roots else "/.alk-no-source", path)
+    )
 
 
 def _names_own_file(
@@ -549,6 +566,90 @@ def _writable_mount_violations(
             ):
                 found.append(f"{name}: writable mount holds a path the project reads")
                 break
+    return found
+
+
+# The images the harness itself runs, by repository. A job's build may not take one of their
+# names, or the harness would later run the job's image as its own.
+_HARNESS_IMAGES = frozenset(
+    {
+        "clickhouse/clickhouse-server",
+        "docker",
+        "minio/minio",
+        "mongo",
+        "mysql",
+        "nats",
+        "postgres",
+        "qdrant/qdrant",
+        "rabbitmq",
+        "redis",
+    }
+)
+_MAX_ULIMIT = 1_048_576
+
+
+def _takes_a_harness_image_name(image: Any) -> bool:
+    name = str(image or "").split("@")[0].lower()
+    head, _, tail = name.rpartition("/")
+    name = f"{head}/{tail.split(':')[0]}" if head else tail.split(":")[0]
+    for prefix in ("docker.io/", "index.docker.io/", "library/"):
+        name = name.removeprefix(prefix)
+    return name in _HARNESS_IMAGES
+
+
+def _ulimits_are_modest(ulimits: Any) -> bool:
+    """Open files and processes, each a positive number up to a ceiling."""
+    if not ulimits:
+        return True
+    if not isinstance(ulimits, dict):
+        return False
+    for name, limit in ulimits.items():
+        values = list(limit.values()) if isinstance(limit, dict) else [limit]
+        if name not in ("nofile", "nproc") or not all(
+            _is_count(value, _MAX_ULIMIT) for value in values
+        ):
+            return False
+    return True
+
+
+def _is_count(value: Any, ceiling: int | None = None) -> bool:
+    """True for a whole number above zero (and up to ``ceiling``), as a number or its text."""
+    try:
+        number = int(str(value))
+    except ValueError:
+        return False
+    return number > 0 and (ceiling is None or number <= ceiling)
+
+
+def _resource_violations(name: str, service: dict[str, Any]) -> list[str]:
+    """Limits and addresses that would act on the whole host."""
+    found = []
+    build = service.get("build")
+    built = build.get("ulimits") if isinstance(build, dict) else None
+    if not _ulimits_are_modest(service.get("ulimits")) or not _ulimits_are_modest(
+        built
+    ):
+        found.append(f"{name}: ulimits")
+    deploy = service.get("deploy")
+    resources = (deploy.get("resources") if isinstance(deploy, dict) else None) or {}
+    limits = (resources.get("limits") if isinstance(resources, dict) else None) or {}
+    pids = [service.get("pids_limit")]
+    if isinstance(limits, dict):
+        pids.append(limits.get("pids"))
+    if any(value is not None and not _is_count(value) for value in pids):
+        found.append(f"{name}: pids_limit")
+    networks = service.get("networks")
+    for entry in networks.values() if isinstance(networks, dict) else ():
+        if isinstance(entry, dict) and any(
+            entry.get(key) for key in ("ipv4_address", "ipv6_address", "link_local_ips")
+        ):
+            found.append(f"{name}: fixed network address")
+            break
+    if build is not None:
+        tags = (build.get("tags") if isinstance(build, dict) else None) or []
+        names = [service.get("image"), *(tags if isinstance(tags, list) else [tags])]
+        if any(_takes_a_harness_image_name(image) for image in names):
+            found.append(f"{name}: image name the harness runs")
     return found
 
 
@@ -714,6 +815,7 @@ def _validate_compose_security(
         ):
             violations.append(f"{name}: security_opt")
         violations.extend(_deploy_violations(name, service.get("deploy")))
+        violations.extend(_resource_violations(name, service))
         # Any other logging driver makes the daemon dial out from the host's network namespace
         # (syslog, fluentd, gelf) or send with the daemon's own credentials (awslogs).
         logging = service.get("logging")
@@ -804,6 +906,10 @@ def _validate_compose_security(
         if spec.get("driver_opts"):
             violations.append(f"network {key}: driver_opts")
             network_rule_failed = True
+        # A chosen subnet or IPv6 changes the host's own routes; Docker picks them.
+        for field in ("ipam", "enable_ipv6"):
+            if spec.get(field):
+                violations.append(f"network {key}: {field}")
     if violations:
         # ``provision`` imports this module, so its error type is read here.
         from .provision import ProvisionError

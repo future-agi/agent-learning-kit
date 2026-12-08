@@ -716,6 +716,7 @@ def _start_managed_services(
                 "--remove-orphans",
                 check=False,
                 timeout=120,
+                teardown=True,
             )
 
 
@@ -852,6 +853,11 @@ def _construct_tagged(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> 
 
 
 _TagLoader.add_multi_constructor("!", _construct_tagged)
+# Compose reads ``on`` and ``yes`` as names, where YAML 1.1 would make them booleans.
+_TagLoader.yaml_implicit_resolvers = {
+    first: [item for item in resolvers if item[0] != "tag:yaml.org,2002:bool"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
 
 
 def _declared_env_file_services(
@@ -2544,6 +2550,7 @@ def provision(
             "--remove-orphans",
             check=False,
             timeout=120,
+            teardown=True,
         )
 
     project = "fagi-harness-" + secrets.token_hex(4)
@@ -2608,6 +2615,7 @@ def provision(
                 "--remove-orphans",
                 check=False,
                 timeout=120,
+                teardown=True,
             )
             # Reusing the same published port cannot recover a Docker/host forwarding failure.
             # Re-render both interpolated and fixed port mappings before the second boot.
@@ -2639,6 +2647,7 @@ def provision(
             "--remove-orphans",
             check=False,
             timeout=120,
+            teardown=True,
         )
         raise
 
@@ -2686,6 +2695,7 @@ def reset(destination: str | Path) -> ProvisionedEnvironment:
         "--remove-orphans",
         check=False,
         timeout=120,
+        teardown=True,
     )
     started = time.monotonic()
     # After ``down`` no job container is alive, so nothing can change the files between this
