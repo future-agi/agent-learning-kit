@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import ssl
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -1078,6 +1079,54 @@ def test_a_post_that_fails_without_a_status_is_still_coded(
     assert exc.value.code == code
     assert exc.value.status is None
     assert exc.value.retryable is retryable
+    assert http.closed
+
+
+class _Raising:
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    async def __aenter__(self):
+        raise self._error
+
+    async def __aexit__(self, *_args):
+        return None
+
+
+_HOST = SimpleNamespace(ssl=None, host="api.retellai.com", port=443)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        retell.aiohttp.ClientConnectorSSLError(
+            _HOST, ssl.SSLError(1, "WRONG_VERSION_NUMBER")
+        ),
+        retell.aiohttp.ClientConnectorCertificateError(
+            _HOST, ssl.CertificateError("certificate verify failed")
+        ),
+        retell.aiohttp.ServerFingerprintMismatch(b"a", b"b", "api.retellai.com", 443),
+    ],
+    ids=["tls", "certificate", "fingerprint"],
+)
+@pytest.mark.parametrize(
+    ("answered", "code"),
+    [
+        ([], "retell_webcall_create_failed"),
+        ([_Response(201, CALL)], "retell_webcall_session_failed"),
+    ],
+    ids=["create", "session"],
+)
+def test_a_tls_failure_is_not_retried(monkeypatch, answered, code, error) -> None:
+    http = _Http([*answered, _Raising(error)])
+    _install(monkeypatch, http, _PeerConnection())
+
+    with pytest.raises(RetellWebCallError) as exc:
+        asyncio.run(_connector().connect())
+
+    assert exc.value.code == code
+    assert exc.value.status is None
+    assert exc.value.retryable is False
     assert http.closed
 
 
