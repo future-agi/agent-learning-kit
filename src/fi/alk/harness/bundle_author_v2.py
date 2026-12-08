@@ -3961,7 +3961,7 @@ def resolve_environment_plan(
             # Only a tool service shipped as `tools-api` puts the world's door in front of the tools; for any other
             # name the native choice stands.
             if isinstance(topology, ComposeSelection) and (
-                runtime_model.required_environment
+                any(runtime_model.required_environment.values())
                 or "tools-api" in topology.services
                 or not calls_tool_service
             ):

@@ -77,6 +77,7 @@ from .instrumentation_evidence import (
     runs_javascript,
 )
 from .runtime_selection import (
+    COMPOSE_FILE_NAMES,
     COMPOSE_SERVICE_OUTSIDE_FOLDER,
     PathLookupsSpent,
     RuntimeSelectionError,
@@ -600,7 +601,7 @@ def _checked_against_source(
         runtime is not None
         and asked is not None
         and "required-environment" not in asked
-        and (unanswered := _settings_unanswered(runtime))
+        and (unanswered := _settings_unanswered(runtime, source_root, runtime.source_subfolder))
     ):
         # Asked once, as the prompt's lines and the model are: a second contract with no answer
         # is saved as it is, and the settings are then not known. Never a failed reading.
@@ -615,19 +616,28 @@ def _checked_against_source(
     return contract.model_copy(update={"instrumentation": instrumentation, "runtime": runtime})
 
 
-def _settings_unanswered(runtime: Runtime | dict) -> str | None:
+def _settings_unanswered(
+    runtime: Runtime | dict, source_root: Path | None, subfolder: str | None
+) -> str | None:
     """What to ask when ``runtime.required_environment`` gives no answer for the selected
     process, or None. An empty list for it is an answer: the process needs nothing. Takes the
     runtime as sent too, so the question can go with the first call's other nudges."""
     if isinstance(runtime, dict):
         service, compose_file = runtime.get("service"), runtime.get("compose_file")
+        execution = runtime.get("execution")
         answers = runtime.get("required_environment")
         if not isinstance(answers, dict):
             # Malformed, or not sent: the schema says so when it is malformed.
             answers = {} if answers is None else {"": answers}
     else:
         service, compose_file = runtime.service, runtime.compose_file
+        execution = runtime.execution
         answers = runtime.required_environment
+    # Left to choose, the build runs a Compose file it finds, and the process is then a service
+    # of it, as `select_runtime` looks for one.
+    if not compose_file and execution != "native" and source_root is not None:
+        folder = source_root / subfolder if subfolder else source_root
+        compose_file = any((folder / name).is_file() for name in COMPOSE_FILE_NAMES)
     process = (service if isinstance(service, str) else "") or ("" if compose_file else "agent")
     if (process and process in answers) or (not process and answers):
         return None
@@ -2507,7 +2517,11 @@ def contract_tools(
         if sent_runtime is None and subfolder:
             # A job that names the agent's folder gets a runtime from the save anyway.
             sent_runtime = {}
-        unanswered = _settings_unanswered(sent_runtime) if isinstance(sent_runtime, dict) else None
+        unanswered = (
+            _settings_unanswered(sent_runtime, source_root, subfolder)
+            if isinstance(sent_runtime, dict)
+            else None
+        )
         if unanswered and any(when and key not in asked_before for key, when, _ in thin):
             thin.append(("required-environment", True, unanswered))
         # All of them together, and each only once. Nudging in sequence would cost a turn per

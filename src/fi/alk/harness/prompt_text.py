@@ -59,6 +59,8 @@ class PlainStrings(NamedTuple):
 
     found: list[tuple[ast.expr, str]]
     by_line: dict[int, list[int]]
+    # By index in ``found``: how a string is quoted, read once for all the parts inside it.
+    quoted: dict[int, str | None]
 
 
 def plain_strings(tree: ast.Module) -> PlainStrings:
@@ -70,7 +72,7 @@ def plain_strings(tree: ast.Module) -> PlainStrings:
         # file's own.
         for line in range(node.lineno, (node.end_lineno or node.lineno) + 1):
             by_line.setdefault(line, []).append(index)
-    return PlainStrings(found, by_line)
+    return PlainStrings(found, by_line, {})
 
 
 def prompt_text(lines: list[str], start: int, end: int, strings: PlainStrings) -> str | None:
@@ -84,12 +86,21 @@ def prompt_text(lines: list[str], start: int, end: int, strings: PlainStrings) -
             return None
     if len(overlapping) != 1:
         return None
-    node, value = strings.found[overlapping.pop()]
+    index = overlapping.pop()
+    node, value = strings.found[index]
     if start <= node.lineno and node.end_lineno <= end:
         text = value if _only_around(lines, start, end, node) else None
-    elif node.lineno < start and end < node.end_lineno and _one_triple_quoted(lines, node):
-        # Inside the string, with none of its quote marks on the lines: they are text already.
+    elif node.lineno < start and end < node.end_lineno:
+        if index not in strings.quoted:
+            strings.quoted[index] = _one_triple_quoted(lines, node)
+        prefix = strings.quoted[index]
+        if prefix is None:
+            return None
+        # Inside the string, with none of its quote marks on the lines: they are text already,
+        # unless an escape would change them (a raw string has none).
         text = "\n".join(lines[start - 1 : end])
+        if "\\" in text and "r" not in prefix:
+            return None
     else:
         return None
     return None if text is None or _holds_a_control(text) else text
@@ -177,10 +188,11 @@ def _only_around(lines: list[str], start: int, end: int, node: ast.expr) -> bool
     return _AROUND.fullmatch(_COMMENT.sub("", rest)) is not None
 
 
-def _one_triple_quoted(lines: list[str], node: ast.expr) -> bool:
-    """Whether ``node`` is written as one triple-quoted literal, neither bytes nor an f-string."""
+def _one_triple_quoted(lines: list[str], node: ast.expr) -> str | None:
+    """The lower-cased prefix of ``node`` when it is written as one triple-quoted literal, neither
+    bytes nor an f-string; None otherwise."""
     if not isinstance(node, ast.Constant):
-        return False
+        return None
     first, last = node.lineno - 1, node.end_lineno - 1
     written = "\n".join(
         [
@@ -197,8 +209,10 @@ def _one_triple_quoted(lines: list[str], node: ast.expr) -> bool:
             not in (tokenize.NL, tokenize.NEWLINE, tokenize.ENDMARKER, tokenize.COMMENT)
         ]
     except (tokenize.TokenError, SyntaxError):
-        return False
+        return None
     if len(tokens) != 1 or tokens[0].type != tokenize.STRING:
-        return False
+        return None
     body = tokens[0].string.lstrip("rRuU")
-    return body.startswith(('"""', "'''"))
+    if not body.startswith(('"""', "'''")):
+        return None
+    return tokens[0].string[: len(tokens[0].string) - len(body)].lower()
