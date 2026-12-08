@@ -890,9 +890,7 @@ def _declared_env_file_services(environment: ProvisionedEnvironment) -> set[str]
             target = os.path.normpath(
                 os.path.join(os.path.dirname(path), str(extends["file"]))
             )
-        return has_env_file(
-            target, str(extends["service"]), trail | {(path, name)}
-        )
+        return has_env_file(target, str(extends["service"]), trail | {(path, name)})
 
     def walk(path: str) -> None:
         path = os.path.normpath(path)
@@ -3082,7 +3080,11 @@ def start_runtime(
             process_overrides=process_overrides,
             # The env_file paths were for the check only; the job runs the resolved render as it was.
             config_text=json.dumps(
-                {key: item for key, item in validated.items() if key not in _HARNESS_KEYS}
+                {
+                    key: item
+                    for key, item in validated.items()
+                    if key not in _HARNESS_KEYS
+                }
             ),
             extra_files=(str(agent_settings),) if agent_settings else (),
         )

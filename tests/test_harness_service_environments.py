@@ -820,7 +820,9 @@ _OWN_FILE = {"file": "secrets/db_password.txt"}
         ("configs", {"source": "pw", "target": "/etc/app.conf"}, {"content": "a=1"}),
     ],
 )
-def test_a_service_secret_or_config_of_the_jobs_own_is_accepted(tmp_path, key, entry, spec):
+def test_a_service_secret_or_config_of_the_jobs_own_is_accepted(
+    tmp_path, key, entry, spec
+):
     config = {**_svc(**{key: [entry]}), key: {"pw": spec}}
     _validate_compose_security(config, str(tmp_path))
 
@@ -3206,7 +3208,10 @@ def test_a_cache_from_entry_in_any_spelling_of_local_is_rejected(tmp_path, entry
 @pytest.mark.parametrize(
     "build",
     [
-        {"cache_from": ["type=registry,ref=example.com/c"], "cache_to": ["type=inline"]},
+        {
+            "cache_from": ["type=registry,ref=example.com/c"],
+            "cache_to": ["type=inline"],
+        },
         {"cache_to": ["TYPE=Registry,REF=example.com/c,mode=max"]},
         {"cache_to": ["type=gha"], "cache_from": ["type=gha"]},
         {"cache_to": ['"type=local","dest={tmp}/cache"']},
@@ -3436,9 +3441,7 @@ def test_a_render_that_drops_env_file_is_refused_through_an_include(
         _validate_compose_security(config, source=tmp_path)
 
 
-def test_a_render_that_drops_env_file_is_refused_through_extends(
-    tmp_path, monkeypatch
-):
+def test_a_render_that_drops_env_file_is_refused_through_extends(tmp_path, monkeypatch):
     config = _env_config(
         tmp_path,
         monkeypatch,
@@ -3526,10 +3529,12 @@ def test_devices_under_reservations_is_still_a_host_device():
 def test_a_link_this_user_cannot_follow_is_refused(tmp_path):
     """``/proc/1/root`` is a link only root may read, and the daemon runs as root."""
     (tmp_path / "up").symlink_to("/proc/1/root")
-    for fields in ({"volumes": ["./up/etc:/h:ro"]}, {"env_file": ["up/etc/environment"]}):
+    for fields in (
+        {"volumes": ["./up/etc:/h:ro"]},
+        {"env_file": ["up/etc/environment"]},
+    ):
         with pytest.raises(ProvisionError, match="forbidden host access"):
             _validate_compose_security(_svc(**fields), str(tmp_path))
-
 
 
 def test_a_path_that_cannot_be_resolved_is_refused(tmp_path, monkeypatch):
