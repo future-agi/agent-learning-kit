@@ -662,7 +662,8 @@ class LocalHttpAuth(BaseModel):
 
 COMMAND_INPUT_FILE_PLACEHOLDER = "{{input_file}}"
 COMMAND_MESSAGE_PLACEHOLDER = "{{new_message_content}}"
-_COMMAND_INPUT_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+COMMAND_INPUT_FILENAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+_COMMAND_INPUT_FILENAME = re.compile(COMMAND_INPUT_FILENAME_PATTERN)
 _COMMAND_TEMPLATE_PATTERN = re.compile(
     r"\{\{\s*(?:messages|new_message(?:_content)?|input_file)\s*\}\}"
 )

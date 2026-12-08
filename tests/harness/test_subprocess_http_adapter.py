@@ -153,6 +153,27 @@ def test_argv_mode_passes_message_as_literal_argv_without_shell_expansion(
         thread.join(timeout=5)
 
 
+def test_argv_mode_inserts_at_arg_index_one_preserving_sealed_executable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cli_script = tmp_path / "echo_arg.sh"
+    cli_script.write_text("#!/bin/sh\nprintf '%s\\n' \"$1\"\n", encoding="utf-8")
+    cli_script.chmod(0o755)
+    server, thread = _start_adapter(
+        monkeypatch,
+        command=[str(cli_script)],
+        input_spec={"mode": "argv", "arg_index": 1},
+    )
+    try:
+        status, body = _post_invoke(server, "--help")
+        assert status == 200
+        assert body["content"] == "--help"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_stdin_text_mode_pipes_raw_utterance(tmp_path: Path, monkeypatch) -> None:
     cli_script = tmp_path / "stdin_cli.py"
     cli_script.write_text(
