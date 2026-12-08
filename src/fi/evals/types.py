@@ -1,8 +1,10 @@
 import warnings
+from concurrent.futures import TimeoutError as FutureTimeout
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field
+from requests.exceptions import Timeout as RequestTimeout
 
 warnings.filterwarnings("ignore", message='Field name "schema" in .* shadows an attribute in parent "BaseModel"')
 
@@ -111,6 +113,12 @@ class EvalResultMetric(BaseModel):
     value: Union[str, int, float, List[Any]]
 
 
+def _exception_failure(exc: Exception) -> Literal["unfinished", "request_error"]:
+    if isinstance(exc, (TimeoutError, FutureTimeout, RequestTimeout)):
+        return "unfinished"
+    return "request_error"
+
+
 class EvalResult(BaseModel):
     """
     Represents the LLM evaluation result.
@@ -135,6 +143,17 @@ class EvalResult(BaseModel):
     skipped_step: Optional[str] = None
     refusal_code: Optional[str] = None
     status_code: Optional[int] = None  # HTTP status of a refused request
+    # Internal: why this row has no verdict. A completed verdict can have output=None.
+    poll_failure: Optional[Literal["unfinished", "failed", "invalid", "request_error"]] = Field(
+        default=None, exclude=True, repr=False
+    )
+
+    def __eq__(self, other: object) -> bool:
+        # BaseModel compares even excluded fields. Keep row equality based on
+        # the public fields, not the internal failure marker.
+        if isinstance(other, EvalResult) and self.poll_failure != other.poll_failure:
+            other = other.model_copy(update={"poll_failure": self.poll_failure})
+        return super().__eq__(other)
 
 
 class BatchRunResult(BaseModel):

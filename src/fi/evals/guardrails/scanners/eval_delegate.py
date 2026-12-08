@@ -489,6 +489,9 @@ class EvalDelegateScanner(BaseScanner):
                     eval_templates=[eval_name],
                     inputs=cloud_input,
                     timeout=self.timeout,
+                    # Blocking: a guardrail must answer within self.timeout, not the
+                    # default async poll's poll_timeout (600 s unless configured).
+                    is_async=False,
                 )
                 latency = (time.perf_counter() - start_time) * 1000
                 eval_results = result.eval_results or []

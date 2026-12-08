@@ -132,6 +132,8 @@ class BaseMetric(Generic[BaseMetricInputType], ABC):
                 reason=reason,
                 runtime=runtime_ms,
                 output_type="score",  # Default, can be customized if needed
+                # An item that failed validation has no verdict, only the 0.0 placeholder.
+                poll_failure="invalid" if isinstance(prepared_item, Exception) else None,
             )
             eval_results.append(eval_result)
 

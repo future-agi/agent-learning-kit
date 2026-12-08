@@ -16,6 +16,29 @@ import {
 } from './core/index.js';
 import { mapInputsToBackend } from './core/cloudRegistry.js';
 import { snapshotBoundary } from './local/autoeval/types.js';
+import { performance } from 'node:perf_hooks';
+import { randomUUID } from 'node:crypto';
+
+// With isAsync omitted, every evaluate() call (one row or many) is one async
+// submission followed by per-row polling under a single overall deadline,
+// configurable with pollTimeout (seconds) on the client or per call.
+const DEFAULT_POLL_TIMEOUT_SECONDS = 600;
+const ASYNC_POLL_INITIAL_DELAY_MS = 2_000;
+const ASYNC_POLL_MAX_DELAY_MS = 10_000;
+// A poll (sleep or GET) starts only while at least this much of the deadline remains.
+const ASYNC_POLL_MIN_WINDOW_MS = 2_000;
+const ASYNC_POLL_STATUSES = ['pending', 'PENDING', 'processing', 'PROCESSING', 'running', 'completed', 'COMPLETED', 'failed', 'FAILED'];
+
+// The backend counts rows from the first input after mapping and coercion.
+function inputRowCount(inputs: Record<string, unknown>): number {
+    const [first] = Object.values(inputs);
+    return Array.isArray(first) ? first.length : 1;
+}
+
+// A poll deadline is a finite number of seconds greater than zero.
+function validPollTimeout(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
 
 
 function coerceToApiInput(value: unknown): unknown {
@@ -255,13 +278,37 @@ export class EvalInfoResponseHandler extends ResponseHandler<Record<string, any>
     }
 }
 
+class FinalPollRequestError extends Error {}
+
+// Only unknown-id and auth responses are terminal. In particular, a newly
+// submitted id can give a 404 until the replica sees it.
+class EvalPollResponseHandler extends ResponseHandler<any, any> {
+    public static _parseSuccess(response: AxiosResponse): any {
+        const body = responseData(response, 'EVALUATION_RESULT_INVALID');
+        // Axios can return undecoded text instead of throwing on truncated JSON.
+        // There is no status to classify until a response can be read.
+        if (typeof body === 'string') throw new Error('EVALUATION_REQUEST_FAILED');
+        return body;
+    }
+
+    public static _handleError(response: AxiosResponse): never {
+        if ([400, 401, 403].includes(response?.status)) throw new FinalPollRequestError();
+        throw new Error('EVALUATION_REQUEST_FAILED');
+    }
+}
+
 /**
  * Client for evaluating LLM test cases
  * Aligned with Python SDK API
  */
 export class Evaluator extends APIKeyAuth {
     private readonly maxWorkers: number;
+    // Default overall poll deadline (seconds) for evaluate() with isAsync omitted.
+    private readonly pollTimeout: number;
     private evalInfoCache = new Map<string, Record<string, any>>();
+    // Monotonic clock (ms) and sleep for async batch polling; replaceable in tests.
+    private _pollNow: () => number = () => performance.now();
+    private _pollSleep: (ms: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms));
 
     // Catch only the transport await: validation/mapping errors outside this
     // boundary retain their contracts. Never attach the original error/cause.
@@ -297,12 +344,14 @@ export class Evaluator extends APIKeyAuth {
             if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value) || value < 0 ||
                 (key !== 'timeout' && !Number.isSafeInteger(value)) || (key === 'maxWorkers' && value === 0))) throw new Error('EVALUATION_CONFIG_INVALID');
         }
+        if (options.pollTimeout !== undefined && !validPollTimeout(options.pollTimeout)) throw new Error('EVALUATION_CONFIG_INVALID');
         const fiApiKey = process.env.FI_API_KEY || options.fiApiKey;
         const fiSecretKey = process.env.FI_SECRET_KEY || options.fiSecretKey;
         const fiBaseUrl = process.env.FI_BASE_URL || options.fiBaseUrl;
 
         super({ ...options, fiApiKey, fiSecretKey, fiBaseUrl });
         this.maxWorkers = options.maxWorkers || 8;
+        this.pollTimeout = options.pollTimeout ?? DEFAULT_POLL_TIMEOUT_SECONDS;
 
         // Platform credentials
         this.langfuseSecretKey = options.langfuseSecretKey || process.env.LANGFUSE_SECRET_KEY;
@@ -319,6 +368,7 @@ export class Evaluator extends APIKeyAuth {
         if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) throw new Error('REQUIRED_INPUT_MISSING');
         if (!options || typeof options !== 'object' || Array.isArray(options)) throw new Error('EVALUATION_CONFIG_INVALID');
         if (options.timeout !== undefined && (typeof options.timeout !== 'number' || !Number.isFinite(options.timeout) || options.timeout < 0)) throw new Error('EVALUATION_CONFIG_INVALID');
+        if (options.pollTimeout !== undefined && !validPollTimeout(options.pollTimeout)) throw new Error('EVALUATION_CONFIG_INVALID');
         for (const key of ['traceEval', 'isAsync', 'errorLocalizer'] as const) if (options[key] !== undefined && typeof options[key] !== 'boolean') throw new Error('EVALUATION_CONFIG_INVALID');
         for (const key of ['modelName', 'customEvalName', 'platform'] as const) if (options[key] !== undefined && typeof options[key] !== 'string') throw new Error('EVALUATION_CONFIG_INVALID');
         const {
@@ -327,9 +377,10 @@ export class Evaluator extends APIKeyAuth {
             customEvalName,
             traceEval: initialTraceEval = false,
             platform,
-            isAsync = false,
+            isAsync,
             errorLocalizer = false,
-            evalConfig
+            evalConfig,
+            pollTimeout = this.pollTimeout ?? DEFAULT_POLL_TIMEOUT_SECONDS,
         } = options;
 
         if (typeof evalTemplates !== 'string' && evalTemplates !== null && typeof evalTemplates === 'object' &&
@@ -440,7 +491,7 @@ export class Evaluator extends APIKeyAuth {
             span_id: spanId,
             custom_eval_name: customEvalName,
             trace_eval: traceEval,
-            is_async: isAsync,
+            is_async: isAsync ?? false,
             error_localizer: errorLocalizer,
         };
 
@@ -450,13 +501,26 @@ export class Evaluator extends APIKeyAuth {
 
         const timeoutMs = timeout !== undefined ? timeout * 1000 : this.defaultTimeout * 1000;
 
+        // One fresh key per call (each template of a multi-template call is its
+        // own call), whatever isAsync is. Sent on the submitting POST only,
+        // never on the GET polls.
+        const headers = { 'Idempotency-Key': randomUUID() };
+
+        // Omitted isAsync: submit asynchronously and poll, for any row count.
+        if (isAsync === undefined) {
+            return this._evaluateAsyncBatch(evalName, { ...finalApiPayload, is_async: true }, timeoutMs, warnings, headers, pollTimeout);
+        }
+
         try {
+            // Exactly one submission: the transport must not resend this POST.
             const response = await this.request(
                 {
                     method: HttpMethod.POST,
                     url: `${this.baseUrl}/${Routes.evaluatev2}`,
                     json: finalApiPayload,
                     timeout: timeoutMs,
+                    retry_attempts: 1,
+                    headers,
                 },
                 EvalResponseHandler
             ) as BatchRunResult;
@@ -467,6 +531,193 @@ export class Evaluator extends APIKeyAuth {
                 status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE', warnings,
             };
         }
+    }
+
+    // One async submission (a single row or a batch), then a status poll per
+    // returned row id under one overall deadline of pollTimeout seconds.
+    // Never raises and never resubmits: every outcome maps onto a result row.
+    private async _evaluateAsyncBatch(
+        evalName: string,
+        payload: Record<string, any>,
+        timeoutMs: number,
+        warnings: NonNullable<BatchRunResult['warnings']>,
+        headers: Record<string, string>,
+        pollTimeout: number,
+    ): Promise<BatchRunResult> {
+        const notSubmitted = (reason: string): BatchRunResult => ({
+            eval_results: [{ name: evalName, output: null, failure: true, reason, runtime: 0 }],
+            status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE', warnings,
+        });
+        let body: any;
+        try {
+            // Exactly one submission: the transport must not resend this POST.
+            const raw = await this.request({
+                method: HttpMethod.POST,
+                url: `${this.baseUrl}/${Routes.evaluatev2}`,
+                json: payload,
+                timeout: timeoutMs,
+                retry_attempts: 1,
+                headers,
+            });
+            body = responseData(raw, 'EVALUATION_RESULT_INVALID');
+        } catch {
+            return notSubmitted('EVALUATION_REQUEST_FAILED');
+        }
+        if (!body || typeof body !== 'object' || (body.status !== undefined && body.status !== true)) {
+            return notSubmitted('EVALUATION_REQUEST_FAILED');
+        }
+        const groups = body.result;
+        const evaluations = Array.isArray(groups) && groups.length === 1 && groups[0] && typeof groups[0] === 'object'
+            ? groups[0].evaluations : undefined;
+        const inputRows = inputRowCount(payload.inputs);
+        // An empty batch polls whatever the backend acknowledged (one slot per
+        // acknowledged entry, in order) rather than dropping it. With nothing
+        // acknowledged either, report an explicit failure, never an empty success.
+        const rowCount = inputRows > 0 ? inputRows : Array.isArray(evaluations) ? evaluations.length : 0;
+        if (rowCount === 0) return notSubmitted('EVALUATION_RESULT_INVALID');
+
+        // The submitted batch determines the slots, not the number of ids returned.
+        type RowState = 'pending' | 'completed' | 'failed' | 'incomplete';
+        const ids: (string | undefined)[] = [];
+        const names: string[] = [];
+        const rows: (EvalResult | null)[] = [];
+        const states: RowState[] = [];
+        for (let i = 0; i < rowCount; i++) {
+            const evaluation = Array.isArray(evaluations) ? evaluations[i] : undefined;
+            const usable = evaluation && typeof evaluation === 'object' && !Array.isArray(evaluation);
+            const id = usable && typeof evaluation.eval_id === 'string' && evaluation.eval_id.trim() ? evaluation.eval_id as string : undefined;
+            const name = usable && typeof evaluation.name === 'string' ? evaluation.name as string : evalName;
+            ids.push(id);
+            names.push(name);
+            rows.push(id === undefined ? { name, output: null, failure: true, reason: 'EVALUATION_RESULT_INVALID', runtime: 0 } : null);
+            states.push(id === undefined ? 'incomplete' : 'pending');
+        }
+
+        // One monotonic deadline for the whole call; every sleep and every
+        // GET is bounded by the time left, and none starts once less than
+        // the minimum poll window remains.
+        const deadline = this._pollNow() + pollTimeout * 1000;
+        const timeLeft = () => deadline - this._pollNow();
+        let delay = ASYNC_POLL_INITIAL_DELAY_MS;
+        while (states.includes('pending')) {
+            const remaining = timeLeft();
+            if (remaining < ASYNC_POLL_MIN_WINDOW_MS) break;
+            await this._pollSleep(Math.min(delay, remaining));
+            delay = Math.min(delay * 2, ASYNC_POLL_MAX_DELAY_MS);
+            for (let i = 0; i < ids.length; i++) {
+                if (states[i] !== 'pending') continue;
+                const left = timeLeft();
+                if (left < ASYNC_POLL_MIN_WINDOW_MS) break;
+                const bound = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(left, timeoutMs) : left;
+                const outcome = await this._pollAsyncRow(ids[i]!, names[i], Math.max(1, Math.floor(bound)));
+                if (outcome) {
+                    rows[i] = outcome.row;
+                    states[i] = outcome.state;
+                }
+            }
+        }
+        for (let i = 0; i < ids.length; i++) {
+            if (states[i] !== 'pending') continue;
+            // Not finished by the deadline: keep the id so the caller can fetch it
+            // later. The POST is never sent again.
+            rows[i] = {
+                name: names[i], output: null, failure: true, runtime: 0, eval_id: ids[i],
+                reason: `EVALUATION_INCOMPLETE: timed out after ${pollTimeout} seconds; ` +
+                    `fetch eval_id ${ids[i]} later with Evaluator.getExecution()`,
+            };
+            states[i] = 'incomplete';
+        }
+
+        const incomplete = states.includes('incomplete');
+        const failed = states.includes('failed');
+        return {
+            eval_results: rows, warnings,
+            status: incomplete ? 'incomplete' : failed ? 'failed' : 'completed',
+            reasonCode: incomplete ? 'EVALUATION_INCOMPLETE' : failed ? 'EVALUATION_FAILED' : 'EVALUATION_COMPLETED',
+        };
+    }
+
+    // Returns undefined while the row is still pending or after a retryable
+    // poll error; otherwise the row's terminal result.
+    private async _pollAsyncRow(
+        evalId: string,
+        name: string,
+        timeoutMs: number,
+    ): Promise<{ row: EvalResult; state: 'completed' | 'failed' | 'incomplete' } | undefined> {
+        const terminal = (reason: string) => ({
+            row: { name, output: null, failure: true, reason, runtime: 0, eval_id: evalId } as EvalResult,
+            state: 'incomplete' as const,
+        });
+        let raw: any;
+        try {
+            raw = await this.request({
+                method: HttpMethod.GET,
+                url: `${this.baseUrl}/${Routes.get_eval_result}`,
+                params: { eval_id: evalId },
+                timeout: timeoutMs,
+                retry_attempts: 1,
+            }, EvalPollResponseHandler);
+        } catch (error) {
+            let permanent = false;
+            try {
+                permanent = error instanceof FinalPollRequestError || error instanceof InvalidAuthError;
+            } catch { /* A hostile rejected value is not a diagnostic channel. */ }
+            return permanent ? terminal('EVALUATION_REQUEST_FAILED') : undefined;
+        }
+        let body: any;
+        try { body = responseData(raw, 'EVALUATION_RESULT_INVALID'); }
+        catch { return terminal('EVALUATION_RESULT_INVALID'); }
+        // Envelope: { status, result: { eval_status, result: <row> } }
+        const payload = body && typeof body === 'object' ? body.result : undefined;
+        if (!body || typeof body !== 'object' || (body.status !== undefined && body.status !== true) ||
+            !payload || typeof payload !== 'object' || Array.isArray(payload)) return terminal('EVALUATION_RESULT_INVALID');
+        const token = payload.eval_status;
+        if (typeof token !== 'string' || !ASYNC_POLL_STATUSES.includes(token)) return terminal('EVALUATION_RESULT_INVALID');
+        const status = normalizeStatus(token);
+        if (status === 'pending' || status === 'processing') return undefined;
+
+        const parentState = terminalState({ ...payload, eval_status: status });
+        if (parentState === 'incomplete' && status !== 'failed') return terminal('EVALUATION_RESULT_INVALID');
+        const failedVerdict = status === 'failed' || parentState === 'failed';
+        const inner = payload.result;
+        const hasRecord = inner !== null && typeof inner === 'object' && !Array.isArray(inner);
+        const withFailureDetails = (row: EvalResult): EvalResult => {
+            const source = hasRecord ? inner : payload;
+            const message = [source.error_message, source.reason, inner].find(v => typeof v === 'string' && v);
+            // Keep failure text available to the caller without copying it to
+            // the fixed reason code or into logs when the row is serialized.
+            if (message) Object.defineProperty(row, 'error_message', { value: message });
+            const denial = source.denial;
+            if (denial && typeof denial === 'object' && !Array.isArray(denial)) {
+                row.status_code = typeof denial.code === 'string' && denial.code.toLowerCase() === 'rate_limited' ? 429 : 402;
+            }
+            return row;
+        };
+        if (hasRecord && parentState !== 'incomplete') {
+            // Map the record with the blocking parser itself (EvalResponseHandler,
+            // then completedBatch, as evaluate() does for a blocking response),
+            // so every field and default matches a blocking call for that record.
+            let batch: BatchRunResult | undefined;
+            try {
+                batch = completedBatch(EvalResponseHandler._parseSuccess({ data: { status: true, result: [{ evaluations: [
+                    failedVerdict ? { ...inner, eval_status: 'failed' } : inner,
+                ] }] } } as unknown as AxiosResponse));
+            } catch { batch = undefined; }
+            const parsed = batch?.eval_results[0];
+            if (batch && parsed && (batch.status === 'completed' || batch.status === 'failed')) {
+                // The polled id fills a missing eval_id: the caller needs it.
+                const row: EvalResult = { ...parsed, eval_id: parsed.eval_id || evalId };
+                // An execution failure has no verdict, even if its record contains a value.
+                if (status === 'failed') row.output = null;
+                return { row: failedVerdict ? withFailureDetails(row) : row, state: batch.status };
+            }
+        }
+        // A failed row without a usable output (for example a credit or rate
+        // denial) is reported as failed; it carries no verdict.
+        if (!failedVerdict) return terminal('EVALUATION_RESULT_INVALID');
+        const failure = terminal('EVALUATION_FAILED');
+        withFailureDetails(failure.row);
+        return failure;
     }
 
     private async _get_eval_info(evalName: string): Promise<Record<string, any>> {
