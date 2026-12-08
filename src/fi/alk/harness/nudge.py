@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,7 @@ from .catalogue import (
 from .contract import validate_contract
 from .outbound import _redact_validation_error
 from .proofs import load_proofs, record_proof, record_unprovable
+from .progress import AsyncProgressBridge, report_progress, run_blocking_with_progress
 from .prove import (
     KEPT_THROUGH_REBUILD,
     NO_NEGATIVE_CONTROL,
@@ -437,7 +438,9 @@ def suite_gate(
     ]
     problems: list[dict] = []
     not_checked: list[str] = []
-    for scenario in scenarios:
+    total = len(scenarios)
+    for index, scenario in enumerate(scenarios, start=1):
+        report_progress(f"checking {index} of {total}")
         key = scenario.scenario_key
         # prove() skips names the catalogue lacks, so it would hold on what is left.
         said = scenario_problems(scenario, catalogue.names(), tools)
@@ -1137,6 +1140,7 @@ def nudge_server(
     kept: list[Scenario] | None = None,
     reported: dict[str, Any] | None = None,
     world: dict[str, Any] | None = None,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> ToolServer:
     """``retire_sub_goal`` and ``report_update`` for one nudge turn.
 
@@ -1208,7 +1212,14 @@ def nudge_server(
             "restored": restored,
             "unrestorable": unrestorable,
         }
-        result = report_update(workspace, nudge=nudge, **done)
+        result = await run_blocking_with_progress(
+            report_update,
+            workspace,
+            nudge=nudge,
+            progress_factory=progress_factory,
+            keepalive_message="checking updated suite",
+            **done,
+        )
         if kept is not None and result["restore_failed"]:
             # Saving the session's list again must not bring a failed restore back.
             out = {one["key"] for one in result["restore_failed"]}

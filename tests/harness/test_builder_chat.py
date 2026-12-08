@@ -6229,7 +6229,7 @@ def test_submit_scenario_does_not_block_event_loop(tmp_path, monkeypatch):
     monkeypatch.setattr(scenario_tools, "accept_scenario", slow_accept)
 
     payload = {
-        "name": "new-case",
+        "name": "case-0",
         "kind": "happy_path",
         "persona": {"name": "Sam Patel", "goal": "Add a Big Mac", "tone": "calm"},
         "opening": "Hi, can I get a Big Mac?",
@@ -6396,3 +6396,252 @@ def test_suite_health_ignores_failing_progress_callback(tmp_path, monkeypatch):
         on_progress=broken_progress,
     )
     assert problems == []
+
+
+def test_check_health_prove_emits_progress_events_and_updates_tool_progress_at(tmp_path, monkeypatch):
+    import time
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=3)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    assert stage.tool_progress_at() == 0.0
+    check = next(one for one in stage.spec.servers["suite"].tools if one.name == "check_health")
+
+    emitted_during_prove: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        time.sleep(0.05)
+        emitted_during_prove.append(
+            sum(1 for ev in client.events if ev.get("kind") == "authoring_activity")
+        )
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(prove_mod, "prove", slow_prove)
+
+    said, ticks = _run_with_heartbeat(lambda: check.handler({"prove": True}))
+    assert "Healthy" in said["content"][0]["text"]
+    assert ticks >= 3
+    assert stage.tool_progress_at() > 0.0
+    assert emitted_during_prove[0] >= 1
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    expected = ["proving 1 of 3", "proving 2 of 3", "proving 3 of 3"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_suite_health_prove_uses_context_progress_reporter_without_explicit_arg(tmp_path, monkeypatch):
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.progress import progress_scope
+    from fi.alk.harness.proofs import Proof
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    workspace = _suite(tmp_path, "case-0", "case-1")
+    contract = builder.contract_of(workspace)
+    kept = load_scenarios(workspace)
+    monkeypatch.setattr(
+        prove_mod,
+        "prove",
+        lambda *args, **kwargs: Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+    )
+
+    seen: list[str] = []
+    with progress_scope(seen.append):
+        problems = builder.suite_health(contract, workspace, kept, prove_all=True, sealed=False)
+
+    assert problems == []
+    assert seen == ["proving 1 of 2", "proving 2 of 2"]
+
+
+def test_prove_scenarios_emits_progress_events_and_updates_tool_progress_at(tmp_path, monkeypatch):
+    import time
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+
+    def slow_prove(*args, **kwargs):
+        time.sleep(0.08)
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(prove_mod, "prove", slow_prove)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    prove_tool = next(one for one in stage.spec.servers["suite"].tools if one.name == "prove_scenarios")
+
+    said, ticks = _run_with_heartbeat(lambda: prove_tool.handler({"names": ["case-0", "case-1"]}))
+    assert "case-0: holds" in said["content"][0]["text"]
+    assert "case-1: holds" in said["content"][0]["text"]
+    assert ticks >= 2
+    assert stage.tool_progress_at() > 0.0
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    expected = ["proving 1 of 2", "proving 2 of 2"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_add_sub_goal_reproves_with_progress_and_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    add_sub_goal = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "add_sub_goal")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.08)
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(scenario_tools, "prove", slow_prove)
+
+    said, ticks = _run_with_heartbeat(
+        lambda: add_sub_goal.handler(
+            {
+                "name": "item-added",
+                "what": "the item reached the cart",
+                "check": (
+                    "def check(world, calls):\n"
+                    "    rows = world.state()['cart']\n"
+                    "    return None if len(rows) >= 1 else 'empty cart'\n"
+                ),
+            }
+        )
+    )
+    assert not said.get("is_error")
+    assert seen_tids and all(tid != main_tid for tid in seen_tids)
+    assert ticks >= 2
+    assert stage.tool_progress_at() > 0.0
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    expected = ["re-proving 1 of 2", "re-proving 2 of 2"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_report_update_emits_progress_and_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from fi.alk.harness import nudge
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    runtime._nudge = {
+        "stage": nudge.SUITE,
+        "summary": "Check suite after agent update",
+        "from_version": "1",
+        "to_version": "2",
+    }
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    report = next(one for one in stage.spec.servers[nudge.NUDGE_SERVER].tools if one.name == "report_update")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.05)
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(nudge, "prove", slow_prove)
+
+    said, ticks = _run_with_heartbeat(
+        lambda: report.handler({"changed": False, "notes": "Checked all scenarios"})
+    )
+    assert not said.get("is_error")
+    assert seen_tids and all(tid != main_tid for tid in seen_tids)
+    assert ticks >= 2
+    assert stage.tool_progress_at() > 0.0
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    expected = ["checking 1 of 2", "checking 2 of 2"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_submit_scenario_emits_keepalive_progress_for_slow_single_call(tmp_path, monkeypatch):
+    import time
+
+    from fi.alk.harness import progress, scenario_tools
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+
+    orig_run_blocking = progress.run_blocking_with_progress
+
+    async def fast_keepalive(*args, **kwargs):
+        kwargs["keepalive_interval"] = 0.02
+        return await orig_run_blocking(*args, **kwargs)
+
+    monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", fast_keepalive)
+
+    def slow_accept(*args, **kwargs):
+        time.sleep(0.08)
+        return {"content": [{"type": "text", "text": "Kept."}]}
+
+    monkeypatch.setattr(scenario_tools, "accept_scenario", slow_accept)
+
+    payload = {
+        "name": "case-0",
+        "kind": "happy_path",
+        "persona": {"name": "Sam Patel", "goal": "Add a Big Mac", "tone": "calm"},
+        "opening": "Hi, can I get a Big Mac?",
+        "setup": [],
+        "ready_check": "return True",
+        "solution": [],
+        "check": "return True",
+        "sub_goals": [],
+        "negative_controls": [],
+    }
+    said, ticks = _run_with_heartbeat(lambda: submit.handler(payload))
+    assert "Kept." in said["content"][0]["text"]
+    assert ticks >= 2
+    assert stage.tool_progress_at() > 0.0
+
+    keepalive_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    assert keepalive_events
+    assert all(ev["text"] == "proving scenario" and ev["message"] == "proving scenario" for ev in keepalive_events)
+

@@ -42,6 +42,7 @@ from .scenarios import writer_worker
 from .session import Stage
 from .tools import schema
 from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
+from .progress import AsyncProgressBridge, active_progress, report_progress, run_blocking_with_progress
 
 if TYPE_CHECKING:
     from .reviewed_build import ReviewedBuild
@@ -202,6 +203,7 @@ def suite_server(
     sealed: bool = True,
     postgres_proof: Callable[[Any, Any], str] | None = None,
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> ToolServer:
     """Whole-suite operations the single-scenario tools would take one call per scenario to do. ``tab_status`` reads
     the Scenarios tab's own states where the platform can be asked: its counts, and the rows of the scenarios
@@ -251,38 +253,55 @@ def suite_server(
         by_name = {one.name: one for one in kept}
         catalogue = load_catalogue(out)
         lines = []
-        for name in wanted:
-            scenario = by_name.get(name)
-            if scenario is None:
-                lines.append(f"{name}: not in the suite")
-                continue
-            proof = await asyncio.to_thread(
-                prove, scenario, catalogue, out, postgres_only=attached_tools(out), as_written=True
-            )
-            await asyncio.to_thread(
-                record_proof, out, proof_key(scenario), proof, solution_steps=len(scenario.solution)
-            )
-            if proof.postgres_only and proof.holds:
-                said = (
-                    await asyncio.to_thread(postgres_proof, scenario, catalogue)
-                    if postgres_proof is not None
-                    else "no PostgreSQL proof in this session"
+        total = len(wanted)
+        async with active_progress(progress_factory=progress_factory) as reporter:
+            for index, name in enumerate(wanted, start=1):
+                scenario = by_name.get(name)
+                if scenario is None:
+                    lines.append(f"{name}: not in the suite")
+                    continue
+                message = f"proving {index} of {total}"
+                report_progress(message, on_progress=reporter)
+                proof = await run_blocking_with_progress(
+                    prove,
+                    scenario,
+                    catalogue,
+                    out,
+                    postgres_only=attached_tools(out),
+                    as_written=True,
+                    on_progress=reporter,
+                    keepalive_message=message,
                 )
+                await asyncio.to_thread(
+                    record_proof, out, proof_key(scenario), proof, solution_steps=len(scenario.solution)
+                )
+                if proof.postgres_only and proof.holds:
+                    said = (
+                        await run_blocking_with_progress(
+                            postgres_proof,
+                            scenario,
+                            catalogue,
+                            on_progress=reporter,
+                            keepalive_message=f"{message} on PostgreSQL",
+                        )
+                        if postgres_proof is not None
+                        else "no PostgreSQL proof in this session"
+                    )
+                    lines.append(
+                        f"{name}: {'holds on PostgreSQL' if not said else 'does not hold on PostgreSQL. ' + said}"
+                    )
+                    continue
+                gates = ", ".join(f"{gate} {'yes' if held else 'no'}" for gate, held in proof.gates().items())
                 lines.append(
-                    f"{name}: {'holds on PostgreSQL' if not said else 'does not hold on PostgreSQL. ' + said}"
+                    f"{name}: {'holds' if proof.holds else 'does not hold'} ({gates})"
+                    + ("" if proof.holds else f". {proof.why()}")
+                    + (
+                        " Judged-only: nothing observable to check."
+                        + ("" if proof.controls_failed else f" {proof.why()}")
+                        if proof.judged_only
+                        else ""
+                    )
                 )
-                continue
-            gates = ", ".join(f"{gate} {'yes' if held else 'no'}" for gate, held in proof.gates().items())
-            lines.append(
-                f"{name}: {'holds' if proof.holds else 'does not hold'} ({gates})"
-                + ("" if proof.holds else f". {proof.why()}")
-                + (
-                    " Judged-only: nothing observable to check."
-                    + ("" if proof.controls_failed else f" {proof.why()}")
-                    if proof.judged_only
-                    else ""
-                )
-            )
         return _ok("\n".join(lines) or "name at least one scenario")
 
     @tool(
@@ -324,8 +343,16 @@ def suite_server(
     )
     async def check_health(args: dict[str, Any]) -> dict[str, Any]:
         current = contract_of(out)
-        problems = await asyncio.to_thread(
-            suite_health, current, out, list(kept), prove_all=bool(args.get("prove")), sealed=sealed
+        prove_all = bool(args.get("prove"))
+        problems = await run_blocking_with_progress(
+            suite_health,
+            current,
+            out,
+            list(kept),
+            prove_all=prove_all,
+            sealed=sealed,
+            progress_factory=progress_factory,
+            keepalive_message="checking suite health" if prove_all else None,
         )
         return _ok("Healthy: nothing broken found." if not problems else "\n".join(problems))
 
@@ -661,11 +688,7 @@ def suite_health(
 
         total = len(kept)
         for index, scenario in enumerate(kept, start=1):
-            if on_progress is not None:
-                try:
-                    on_progress(f"proving {index} of {total}")
-                except Exception:  # noqa: BLE001 - progress reporting must never break health checks
-                    pass
+            report_progress(f"proving {index} of {total}", on_progress=on_progress)
             proof = prove(scenario, catalogue, out, postgres_only=attached)
             if not proof.holds:
                 problems.append(f"{scenario.name}: proof no longer holds. {proof.why()}"[:600])
@@ -883,6 +906,7 @@ def open_for_composition(
     ask: Callable[..., Any] | None = None,
     hosted_prompt: str = "",
     postgres_proof: Callable[[Any, Any], str] | None = None,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> Stage:
     """The same harness on a composition: a prebuilt environment it does not own, bound to the
     person's agent. Only the suite changes, so the tools that change the world or the contract
@@ -904,6 +928,7 @@ def open_for_composition(
         files_note=composition.files_note(),
         without=FIXED_ENVIRONMENT_TOOLS,
         postgres_proof=postgres_proof,
+        progress_factory=progress_factory,
     )
 
 
@@ -927,6 +952,7 @@ def open_builder(
     reviewed: ReviewedBuild | None = None,
     removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> Stage:
     """The one session that owns an environment once it has a world: every tool, every skill.
     ``sealed`` is False while the environment is still being built and has no sealed bundle yet.
@@ -946,6 +972,7 @@ def open_builder(
         postgres_proof=postgres_proof,
         reviewed=reviewed,
         removed_lookup=removed_lookup,
+        progress_factory=progress_factory,
     )
     servers: dict[str, ToolServer] = {
         SCENARIO_SERVER: server,
@@ -958,6 +985,7 @@ def open_builder(
             sealed=sealed,
             postgres_proof=postgres_proof,
             tab_status=tab_status,
+            progress_factory=progress_factory,
         ),
     }
     if platform is not None:

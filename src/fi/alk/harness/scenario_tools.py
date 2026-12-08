@@ -36,6 +36,7 @@ from .backends import MOST_WORKERS_AT_ONCE, tool, tool_server
 from .job import actors_on, current_actors_switch
 
 from .amend import add_rule, drop_rule, fix_tool, set_worker_tools, widen
+from .progress import AsyncProgressBridge, report_progress, run_blocking_with_progress
 from .background_noise import place_for, places
 from .call_actor import (
     CallActorList,
@@ -229,9 +230,10 @@ def _no_longer_hold(
     wanted = set(names)
     failed: list[tuple[str, str]] = []
     suite = load_scenarios(destination)
-    for scenario in suite:
-        if scenario.name not in wanted:
-            continue
+    matching = [scenario for scenario in suite if scenario.name in wanted]
+    total = len(matching)
+    for index, scenario in enumerate(matching, start=1):
+        report_progress(f"re-proving {index} of {total}")
         try:
             proof = prove(
                 scenario,
@@ -2287,6 +2289,8 @@ async def _attached_unproved(
     attached: frozenset[str],
     catalogue: Catalogue,
     postgres_proof: Callable[[Scenario, Catalogue], str] | None,
+    *,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> str:
     """Why a scenario whose solution calls an attached tool does not hold on PostgreSQL, "" when
     it does or calls none. Off the event loop: it starts servers and queries a database."""
@@ -2308,7 +2312,13 @@ async def _attached_unproved(
         scenario = Scenario.model_validate(payload)
     except Exception:  # noqa: BLE001 - the validator reports a malformed scenario
         return ""
-    said = await asyncio.to_thread(postgres_proof, scenario, catalogue)
+    said = await run_blocking_with_progress(
+        postgres_proof,
+        scenario,
+        catalogue,
+        progress_factory=progress_factory,
+        keepalive_message="proving scenario on PostgreSQL",
+    )
     return (
         f"Not kept. On PostgreSQL, where {', '.join(calling)} run: {said}" if said else ""
     )
@@ -2944,6 +2954,7 @@ def scenario_tools(
     catalogue: Catalogue | None = None,
     reviewed: ReviewedBuild | None = None,
     removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> tuple[Any, list[Scenario]]:
     """A server for writing scenarios against one built environment.
 
@@ -3350,7 +3361,15 @@ def scenario_tools(
         # Bring scenarios already on disk that name this sub-goal into step with it.
         restated = refresh_check(destination, sub_goal)
         # A rewritten check can break scenarios proved against the old one.
-        broken = await asyncio.to_thread(_no_longer_hold, destination, catalogue, restated, world_root)
+        broken = await run_blocking_with_progress(
+            _no_longer_hold,
+            destination,
+            catalogue,
+            restated,
+            world_root,
+            progress_factory=progress_factory,
+            keepalive_message="re-proving affected scenarios",
+        )
         reword = "; ".join(
             one
             for one in (
@@ -4002,9 +4021,11 @@ def scenario_tools(
                     "for in output tokens. Submitting again under "
                     "an existing name is the only submission left to you, for fixing one of yours."
                 )
-        if said := await _attached_unproved(args, attached, catalogue, postgres_proof):
+        if said := await _attached_unproved(
+            args, attached, catalogue, postgres_proof, progress_factory=progress_factory
+        ):
             return _refuse(said)
-        result = await asyncio.to_thread(
+        result = await run_blocking_with_progress(
             accept_scenario,
             args,
             world_root=world_root,
@@ -4035,6 +4056,8 @@ def scenario_tools(
             service_tools=_service_tools(contract),
             read_tools=_read_tools(contract),
             case_key=reviewed is not None,
+            progress_factory=progress_factory,
+            keepalive_message="proving scenario",
         )
         if not result.get("is_error"):
             exploration["since_submit"] = 0
@@ -5094,7 +5117,7 @@ def scenario_tools(
             return await renamed(held, name)
 
     async def renamed(held: Scenario, name: str) -> dict[str, Any]:
-        result = await asyncio.to_thread(
+        result = await run_blocking_with_progress(
             accept_scenario,
             {**held.model_dump(), "name": name},
             world_root=world_root,
@@ -5103,6 +5126,8 @@ def scenario_tools(
             persist=can_save,
             used=used,
             renaming=True,
+            progress_factory=progress_factory,
+            keepalive_message="renaming scenario",
         )
         if result.get("is_error"):
             said = str((result.get("content") or [{}])[0].get("text") or "")

@@ -13,8 +13,7 @@ import time
 import traceback
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from concurrent.futures import Future
+from collections.abc import Awaitable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
@@ -55,6 +54,11 @@ from .hosted_conversation import (
     load_conversation_capabilities,
 )
 from .proofs import load_proofs, proof_counts, proof_key
+from .progress import (
+    AsyncProgressBridge,
+    progress_bridge_factory_scope,
+    run_blocking_with_progress,
+)
 from .session import (
     ARTIFACT,
     DONE,
@@ -1158,38 +1162,37 @@ class HostedChatRuntime:
             # carries the latest counts; the final tool result remains authoritative.
             traceback.print_exc()
 
-    async def _emit_finish_progress(self, message: str) -> None:
-        """Emit a finish_build progress update to the hosted conversation event stream."""
+    async def _emit_progress(
+        self, message: str, *, event_type: str = "tool_progress"
+    ) -> None:
+        """Emit a tool progress update to the hosted conversation event stream."""
+        conversation = getattr(self, "conversation", None)
+        stage_name = getattr(conversation, "stage_name", None) or "builder"
         try:
             await self.client.emit(
                 "authoring_activity",
-                stage="builder",
+                stage=stage_name,
                 payload={
-                    "event_type": "finish_build_progress",
+                    "event_type": event_type,
                     "event": {"text": message, "message": message},
                 },
             )
         except ConversationLeaseEnded:
             pass
-        except Exception:  # noqa: BLE001 - progress updates must not fail finish_build
+        except Exception:  # noqa: BLE001 - progress updates must not fail tool calls
             traceback.print_exc()
 
-    def _finish_progress_reporter(
-        self, loop: asyncio.AbstractEventLoop
-    ) -> tuple[Callable[[str], None], list[Future[Any]]]:
-        """Return a thread-safe progress callback and the pending emit futures it schedules."""
-        pending: list[Future[Any]] = []
+    def _record_tool_progress(self, timestamp: float) -> None:
+        self._last_finish_progress = timestamp
 
-        def report(message: str) -> None:
-            self._last_finish_progress = time.monotonic()
-            try:
-                pending.append(
-                    asyncio.run_coroutine_threadsafe(self._emit_finish_progress(message), loop)
-                )
-            except Exception:  # noqa: BLE001 - a closed loop or emit error must not fail proving
-                pass
-
-        return report, pending
+    def _make_progress_bridge(
+        self, *, event_type: str = "tool_progress"
+    ) -> AsyncProgressBridge:
+        """Return a thread-safe progress bridge bound to the current event loop."""
+        return AsyncProgressBridge(
+            lambda message: self._emit_progress(message, event_type=event_type),
+            on_timestamp=self._record_tool_progress,
+        )
 
     def _design_postgres(self) -> str:
         if not self._design_dsn:
@@ -1256,6 +1259,7 @@ class HostedChatRuntime:
             ask=self._ask,
             hosted_prompt=self._hosted_prompt(),
             postgres_proof=self._view_proof.scenario if self._view_proof.needed() else None,
+            progress_factory=self._make_progress_bridge,
         )
 
     async def _seal_composition(self) -> dict[str, Any] | None:
@@ -1279,7 +1283,11 @@ class HostedChatRuntime:
                 return seal_change(plan, postgres_dsn=dsn)
 
         try:
-            sealed = await asyncio.to_thread(seal)
+            sealed = await run_blocking_with_progress(
+                seal,
+                bridge=self._make_progress_bridge(),
+                keepalive_message="sealing suite changes",
+            )
         except CompositionEditError as exc:
             return {"applied": False, "code": exc.code, "message": exc.message[:2000]}
         except Exception as exc:  # noqa: BLE001 - reported to the model, never swallowed
@@ -1333,6 +1341,7 @@ class HostedChatRuntime:
             reviewed=self.reviewed,
             removed_lookup=self._removed_with_key,
             tab_status=self._tab_status,
+            progress_factory=self._make_progress_bridge,
         )
         if self._nudge is not None:
             self._nudge_tools(stage, catalogue)
@@ -1391,6 +1400,7 @@ class HostedChatRuntime:
             kept=stage.kept,
             reported=self._nudge_reported,
             world=world,
+            progress_factory=self._make_progress_bridge,
         )
         stage.configure(
             nudge.filtered_spec(replace(stage.spec, servers=servers), allowed)
@@ -1898,25 +1908,16 @@ class HostedChatRuntime:
             elif not kept:
                 missing = ["no scenarios are saved"]
             else:
-                on_progress, pending_progress = self._finish_progress_reporter(
-                    asyncio.get_running_loop()
+                missing = await run_blocking_with_progress(
+                    suite_health,
+                    contract,
+                    self.workspace,
+                    kept,
+                    prove_all=True,
+                    sealed=False,
+                    bridge=self._make_progress_bridge(event_type="finish_build_progress"),
+                    keepalive_message="checking suite health",
                 )
-                try:
-                    missing = await asyncio.to_thread(
-                        suite_health,
-                        contract,
-                        self.workspace,
-                        kept,
-                        prove_all=True,
-                        sealed=False,
-                        on_progress=on_progress,
-                    )
-                finally:
-                    if pending_progress:
-                        await asyncio.gather(
-                            *(asyncio.wrap_future(future) for future in list(pending_progress)),
-                            return_exceptions=True,
-                        )
             if not missing and len(kept) < asked:
                 missing = [
                     f"{len(kept)} of the {asked} scenarios the build asked for are saved; "
@@ -1929,13 +1930,24 @@ class HostedChatRuntime:
                 ]
             if not missing and self.reviewed is not None:
                 try:
-                    await asyncio.to_thread(self.reviewed.check_complete, kept, self.workspace)
+                    await run_blocking_with_progress(
+                        self.reviewed.check_complete,
+                        kept,
+                        self.workspace,
+                        bridge=self._make_progress_bridge(),
+                        keepalive_message="checking reviewed sources",
+                    )
                 except ReleaseError as exc:
                     missing = [str(exc)]
             if missing:
                 return text("Not finished:\n- " + "\n- ".join(missing[:60]), error=True)
             # The bundle is sealed from the world as it is now, after every change made during the build.
-            await asyncio.to_thread(self._after_saved, world_changed=True)
+            await run_blocking_with_progress(
+                self._after_saved,
+                world_changed=True,
+                bridge=self._make_progress_bridge(),
+                keepalive_message="sealing environment",
+            )
             proofs = load_proofs(self.workspace)
             keys = [proof_key(one) for one in kept]
             counts = proof_counts(proofs, keys)
@@ -2214,9 +2226,20 @@ class HostedChatRuntime:
                     print(f"scenario seal problems not read: {type(exc).__name__}", file=sys.stderr, flush=True)
                     problems = {}
                 if problems:
-                    await asyncio.to_thread(bundle_author_v2.reseal_scenarios, self.workspace, skip=set(problems))
+                    await run_blocking_with_progress(
+                        bundle_author_v2.reseal_scenarios,
+                        self.workspace,
+                        skip=set(problems),
+                        bridge=self._make_progress_bridge(),
+                        keepalive_message="resealing scenarios",
+                    )
                 else:
-                    await asyncio.to_thread(bundle_author_v2.reseal_scenarios, self.workspace)
+                    await run_blocking_with_progress(
+                        bundle_author_v2.reseal_scenarios,
+                        self.workspace,
+                        bridge=self._make_progress_bridge(),
+                        keepalive_message="resealing scenarios",
+                    )
             except Exception as exc:  # noqa: BLE001 - reported to the model, never swallowed
                 traceback.print_exc()
                 return {
@@ -2960,7 +2983,7 @@ class HostedChatRuntime:
         except (OSError, ValueError):
             return ""
 
-    def _report_again_if_written(self) -> None:
+    async def _report_again_if_written(self) -> None:
         """A write after the last report_update runs the gate again over what lands."""
         if self._nudge is None or not self._nudge_dirty or not self._nudge_reported:
             return
@@ -2970,9 +2993,12 @@ class HostedChatRuntime:
             " (changed after this report; checks re-run at the end of the turn)"
         )
         try:
-            report_update(
+            await run_blocking_with_progress(
+                report_update,
                 self.workspace,
                 nudge=self._nudge,
+                bridge=self._make_progress_bridge(),
+                keepalive_message="checking updated suite",
                 **{**self._nudge_reported, "changed": True, "notes": notes},
             )
         except Exception:  # noqa: BLE001 - no result fails the rebuild as unreported
@@ -3158,10 +3184,11 @@ class HostedChatRuntime:
                     receive,
                 )
             )
-            interrupted_by = await self._turn_until_interrupted(
-                turn,
-                command_sequence=sequence,
-            )
+            with progress_bridge_factory_scope(self._make_progress_bridge):
+                interrupted_by = await self._turn_until_interrupted(
+                    turn,
+                    command_sequence=sequence,
+                )
         except Exception as exc:  # noqa: BLE001 - turn boundary reports provider/tool failures.
             traceback.print_exc()
             await queue.put(None)
@@ -3252,7 +3279,7 @@ class HostedChatRuntime:
         self._last_health = ""
         if open_review := self._review_line():
             final_text = f"{final_text}\n\n{open_review}".strip()
-        self._report_again_if_written()
+        await self._report_again_if_written()
         overview = await self._overview()
         if not isinstance(overview.get("lifecycle_counts"), dict):
             # One source of counts: the tab's when the platform sends them, else the finished build's.
