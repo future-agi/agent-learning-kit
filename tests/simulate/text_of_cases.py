@@ -307,3 +307,29 @@ CASES += [
         "Your order shipped. Anything else?",
     ),
 ]
+
+TASK = "Refund my order."
+
+
+def _said(source, content=ANSWER, kind="TextMessage", **extra):
+    """An AutoGen chat message: it names its speaker in ``source`` and has no ``role``."""
+    return {"type": kind, "source": source, "content": content, **extra}
+
+
+CASES += [
+    ("source-message", _said("reviewer"), ANSWER),
+    ("source-message-object", NS(**_said("reviewer")), ANSWER),
+    ("multimodal-message", _said("reviewer", [ANSWER], "MultiModalMessage"), ANSWER),
+    ("stop-message", _said("reviewer", kind="StopMessage"), ANSWER),
+    ("callers-source-message", _said("user", TASK), ""),
+    ("tool-role-message", _said("reviewer", "leak", role="tool"), ""),
+    ("source-history", {"messages": [_said("user", TASK), _said("reviewer")]}, ANSWER),
+    ("source-history-of-the-callers-words", {"messages": [_said("user", TASK)]}, ""),
+    ("source-message-list", [_said("user", TASK), _said("reviewer")], ANSWER),
+    ("source-list-of-the-callers-words", [_said("user", TASK)], ""),
+    (
+        "final-answer-message",
+        {"type": "final_answer", "role": "assistant", "content": ANSWER},
+        ANSWER,
+    ),
+]

@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import re
+from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
@@ -15,7 +16,7 @@ from uuid import UUID
 
 import pytest
 from pydantic import BaseModel
-from text_of_cases import ANSWER, CASES, THINKING, _blocks
+from text_of_cases import ANSWER, CASES, TASK, THINKING, _blocks
 
 import fi.simulate.agent.content as content_module
 from fi.simulate.agent.generic import wrap_agent
@@ -80,6 +81,9 @@ GUARDED = (
     "_REPLY_ITEM_KINDS",
     "_STREAM_ANSWER_TYPES",
     "_STREAM_ANSWER_FIELDS",
+    "_SPOKEN_KINDS",
+    "_said_by_another",
+    "_is_spoken_by_the_agent",
     "_MISSING",
     "_MOST_DEPTH",
     "_field",
@@ -1819,3 +1823,69 @@ def test_the_report_says_which_turn_was_unreadable(reply, marked):
     )
     turn = next(m for m in report.results[0].messages if m["role"] == "assistant")
     assert ("reply_unreadable" in turn) is marked
+
+
+@dataclass
+class _Said:
+    source: str
+    content: object
+    type: str = "TextMessage"
+
+
+@dataclass
+class _RoleSaid(_Said):
+    role: str = "assistant"
+
+
+@dataclass
+class _TaskResult:
+    messages: list
+    stop_reason: str = "completed"
+
+
+_CALL = [{"id": "c1", "name": "lookup", "arguments": "{}"}]
+_ASKED = _Said("user", TASK)
+_CALLED = _Said("planner", _CALL, "ToolCallRequestEvent")
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [
+        (_TaskResult([_ASKED, _CALLED, _Said("reviewer", ANSWER)]), ANSWER),
+        (_TaskResult([_ASKED]), ""),
+        (_TaskResult([_ASKED, _CALLED]), ""),
+        (
+            _TaskResult(
+                [
+                    _RoleSaid("planner", "earlier"),
+                    _RoleSaid("planner", _CALL, "ToolCallRequestEvent"),
+                ]
+            ),
+            "",
+        ),
+        (_TaskResult([_RoleSaid("critic", ANSWER, "final_answer")]), ANSWER),
+        ([_ASKED, _Said("reviewer", ANSWER)], ANSWER),
+        ({"output": _Said("reviewer", ANSWER)}, ANSWER),
+        ({"output": _ASKED}, ""),
+    ],
+    ids=[
+        "history",
+        "only-the-task",
+        "ends-in-a-call",
+        "ends-in-a-call-with-a-role",
+        "final-answer",
+        "list",
+        "under-a-reply-key",
+        "task-under-a-reply-key",
+    ],
+)
+def test_a_reply_of_messages_that_name_their_source(reply, expected):
+    assert _generic_reply(reply) == expected
+
+
+def test_a_stream_never_gives_the_callers_own_message_back():
+    chunks = [
+        {"type": "TextMessage", "source": "user", "content": TASK},
+        {"type": "TextMessage", "source": "reviewer", "content": ANSWER},
+    ]
+    assert _generic_stream(chunks).content == ANSWER
