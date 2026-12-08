@@ -259,6 +259,9 @@ class RetellWebCallConnector(ProviderConnector):
                 payload = await response.json()
         except _TIMEOUT_ERRORS as exc:
             raise RetellWebCallError("retell_webcall_create_timeout") from exc
+        except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch) as exc:
+            # Permanent. A certificate error is also a ValueError: keep this first.
+            raise RetellWebCallError("retell_webcall_create_failed") from exc
         except (aiohttp.ContentTypeError, ValueError) as exc:
             # A 201 whose body isn't JSON.
             raise RetellWebCallError("retell_webcall_response_invalid") from exc
@@ -323,6 +326,8 @@ class RetellWebCallConnector(ProviderConnector):
                 answer = await response.json()
         except _TIMEOUT_ERRORS as exc:
             raise RetellWebCallError("retell_webcall_session_timeout") from exc
+        except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch) as exc:
+            raise RetellWebCallError("retell_webcall_session_failed") from exc
         except (aiohttp.ContentTypeError, ValueError) as exc:
             raise RetellWebCallError("retell_webcall_session_response_invalid") from exc
         except aiohttp.ClientConnectionError as exc:
