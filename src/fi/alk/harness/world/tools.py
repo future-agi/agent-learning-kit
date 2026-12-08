@@ -57,6 +57,7 @@ from ..catalogue import (
     save_catalogue,
     compares_to_a_value,
     judged_wording_advisory,
+    normalize_covers_rules,
     sub_goal_covers_rule,
     weak_check_advisory,
     without_delivery_overlay,
@@ -91,6 +92,7 @@ from ..scenario import Step
 from .runtime import Call, GeneratedWorld
 from .snapshot import (
     MANIFEST,
+    clear_covered_untestable_rules,
     load_untestable_rules,
     read_manifest,
     restore,
@@ -2196,20 +2198,9 @@ def world_tools(
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")
         if sub_goal.covers_rules:
-            normalized_rules: list[str] = []
-            for ref in sub_goal.covers_rules:
-                matched = resolve_contract_rule(contract, ref)
-                if matched is None:
-                    available = "\n  - ".join(
-                        f"{rule_id(r)}: {r}" for r in contract.hard_constraints
-                    )
-                    return _err(
-                        f"Not added: covers_rules references unknown rule {ref!r}."
-                        + (f"\nContract rules:\n  - {available}" if available else "")
-                    )
-                rid = rule_id(matched)
-                if rid not in normalized_rules:
-                    normalized_rules.append(rid)
+            normalized_rules, rules_err = normalize_covers_rules(contract, sub_goal.covers_rules)
+            if rules_err:
+                return _err(rules_err)
             sub_goal.covers_rules = normalized_rules
         if native_runtime and sub_goal.deterministic():
             from ..prove import native_source_problem
@@ -2239,13 +2230,9 @@ def world_tools(
         catalogue.sub_goals.append(sub_goal)
         save_catalogue(catalogue, destination)
         if sub_goal.covers_rules:
-            removed_untestable = False
             for rid in sub_goal.covers_rules:
-                if rid in untestable_rules:
-                    untestable_rules.pop(rid, None)
-                    removed_untestable = True
-            if removed_untestable:
-                save_untestable_rules(destination, list(untestable_rules.values()))
+                untestable_rules.pop(rid, None)
+            clear_covered_untestable_rules(destination, sub_goal.covers_rules)
         # Said on acceptance rather than as a refusal: a truthiness check is weak, not unusable,
         # and a gate the authoring loop cannot satisfy fails the run instead of improving it.
         advisory = "; ".join(
@@ -2686,14 +2673,19 @@ def world_tools(
         if world_checks and (refusal := json_refusal()):
             return refusal
         active_rule_ids = {rule_id(r) for r in contract.hard_constraints}
+        covered_rule_ids = {
+            rule_id(r)
+            for r in contract.hard_constraints
+            if any(sub_goal_covers_rule(sg, r) for sg in catalogue.sub_goals)
+        }
         active_untestable = [
             entry
             for entry in untestable_rules.values()
             if (entry.get("rule_id") in active_rule_ids or entry.get("rule") in contract.hard_constraints)
+            and entry.get("rule_id") not in covered_rule_ids
             and str(entry.get("reason") or "").strip()
         ]
-        if active_untestable:
-            save_untestable_rules(destination, active_untestable)
+        save_untestable_rules(destination, active_untestable)
         path = save(
             world,
             destination,

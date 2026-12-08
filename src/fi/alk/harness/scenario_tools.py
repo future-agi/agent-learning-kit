@@ -19,6 +19,7 @@ import os
 import re
 import logging
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
 
@@ -57,6 +58,7 @@ from .catalogue import (
     load_catalogue,
     save_catalogue,
     judged_wording_advisory,
+    normalize_covers_rules,
     sub_goal_covers_rule,
     without_delivery_overlay,
 )
@@ -148,7 +150,12 @@ from .scenario import (
 from .simulator import load_simulator_prompt
 from .tools import brief, schema
 from .world_door import ToolCall, call_effect, fault_action, route_action
-from .world.snapshot import load_untestable_rules, read_manifest, restore
+from .world.snapshot import (
+    clear_covered_untestable_rules,
+    load_untestable_rules,
+    read_manifest,
+    restore,
+)
 
 if TYPE_CHECKING:
     from .reviewed_build import ReviewedBuild
@@ -3422,6 +3429,11 @@ def scenario_tools(
             )
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")
+        if sub_goal.covers_rules:
+            normalized_rules, rules_err = normalize_covers_rules(contract, sub_goal.covers_rules)
+            if rules_err:
+                return _err(rules_err)
+            sub_goal.covers_rules = normalized_rules
         if native_runtime(world_root) and sub_goal.deterministic():
             if problem := native_source_problem(sub_goal.check, "check"):
                 problems.append(problem)
@@ -3433,6 +3445,10 @@ def scenario_tools(
         ]
         catalogue.sub_goals.append(sub_goal)
         save_catalogue(catalogue, destination)
+        if sub_goal.covers_rules:
+            clear_covered_untestable_rules(world_root, sub_goal.covers_rules)
+            if destination != world_root:
+                clear_covered_untestable_rules(destination, sub_goal.covers_rules)
         # Bring scenarios already on disk that name this sub-goal into step with it.
         restated = refresh_check(destination, sub_goal)
         # A rewritten check can break scenarios proved against the old one.

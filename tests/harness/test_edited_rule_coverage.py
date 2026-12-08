@@ -3,16 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from pathlib import Path
 from typing import Any
 
 from fi.alk.harness.catalogue import (
-    Catalogue,
-    SubGoal,
     authored_sub_goal,
     load_catalogue,
-    save_catalogue,
 )
 from fi.alk.harness.contract import (
     AgentContract,
@@ -349,3 +345,70 @@ def test_save_scenarios_gates_edited_rule_coverage_and_prevents_silent_drop(tmp_
     saved = asyncio.run(s_handlers2["save_scenarios"]({}))
     assert not _is_err(saved), _text(saved)
     assert load_catalogue(tmp_path).named("identity_confirmed") is not None
+
+
+def test_scenario_add_sub_goal_normalizes_and_clears_untestable(tmp_path):
+    rule = "Confirm customer identity before cancelling an order."
+    rid = rule_id(rule)
+    contract = AgentContract(
+        agent="orders",
+        modality="chat",
+        conversational=True,
+        tools=[],
+        real_use_cases=["Cancel an order"],
+        hard_constraints=[rule],
+        amendments=[f"rule reworded — {rule}: updated policy"],
+    )
+    handlers = _native_world_setup(tmp_path, contract)
+    assert not _is_err(
+        asyncio.run(
+            handlers["add_sub_goal"](
+                {
+                    "name": "order_cancelled_cleanly",
+                    "what": "Agent handles cancellation politely",
+                    "judged": _judged("the agent handles cancellation politely."),
+                }
+            )
+        )
+    )
+    assert not _is_err(
+        asyncio.run(
+            handlers["mark_rule_untestable"]({"rule": rid, "reason": "Temporarily untestable."})
+        )
+    )
+    assert not _is_err(asyncio.run(handlers["save_world"]({})))
+    assert len(load_untestable_rules(tmp_path)) == 1
+
+    server, _kept = scenario_tools(contract, tmp_path, tmp_path, wanted=1)
+    s_handlers = _handlers(server)
+
+    bad = asyncio.run(
+        s_handlers["add_sub_goal"](
+            {
+                "name": "bad_rule_ref",
+                "what": "Checks unknown rule",
+                "judged": _judged("the agent checks the rule."),
+                "covers_rules": ["nonexistent-rule"],
+            }
+        )
+    )
+    assert _is_err(bad)
+
+    good = asyncio.run(
+        s_handlers["add_sub_goal"](
+            {
+                "name": "identity_confirmed",
+                "what": "Agent confirms identity before cancelling",
+                "judged": _judged("the agent verifies identity before cancelling."),
+                "covers_rules": [rule],
+            }
+        )
+    )
+    assert not _is_err(good), _text(good)
+    assert load_catalogue(tmp_path).named("identity_confirmed").covers_rules == [rid]
+    assert load_untestable_rules(tmp_path) == []
+
+    # Re-opening world_tools picks up the sub-goal from disk and overwrites stale untestable_rules.json with [].
+    handlers_reopened = _native_world_setup(tmp_path, contract)
+    assert not _is_err(asyncio.run(handlers_reopened["save_world"]({})))
+    assert load_untestable_rules(tmp_path) == []

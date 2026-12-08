@@ -595,6 +595,28 @@ def sub_goal_covers_rule(sub_goal: SubGoal, rule: str) -> bool:
     )
 
 
+def normalize_covers_rules(contract: Any, refs: Sequence[str]) -> tuple[list[str], str | None]:
+    """Validate and normalize `covers_rules` references against `contract.hard_constraints`."""
+    from .contract import resolve_contract_rule, rule_id
+
+    normalized: list[str] = []
+    for ref in refs:
+        matched = resolve_contract_rule(contract, ref)
+        if matched is None:
+            available = "\n  - ".join(
+                f"{rule_id(r)}: {r}" for r in getattr(contract, "hard_constraints", None) or []
+            )
+            return (
+                [],
+                f"Not added: covers_rules references unknown rule {ref!r}."
+                + (f"\nContract rules:\n  - {available}" if available else ""),
+            )
+        rid = rule_id(matched)
+        if rid not in normalized:
+            normalized.append(rid)
+    return normalized, None
+
+
 def judged_wording_advisory(sub_goal: SubGoal) -> str:
     """What to say about a judged sub-goal that claims accuracy or needs audio no caller can make."""
     if sub_goal.check.strip():

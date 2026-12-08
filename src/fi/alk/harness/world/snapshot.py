@@ -78,6 +78,22 @@ def save_untestable_rules(root: str | Path, entries: Sequence[Mapping[str, str]]
     return target
 
 
+def clear_covered_untestable_rules(root: str | Path, covered_rule_ids: Sequence[str]) -> list[dict[str, str]]:
+    """Remove any `covered_rule_ids` from `untestable_rules.json` when a sub-goal now covers them."""
+    covered = {str(rid).strip() for rid in covered_rule_ids if str(rid).strip()}
+    if not covered:
+        return load_untestable_rules(root)
+    existing = load_untestable_rules(root)
+    remaining = [
+        entry
+        for entry in existing
+        if entry.get("rule_id") not in covered and entry.get("rule") not in covered
+    ]
+    if len(remaining) != len(existing):
+        save_untestable_rules(root, remaining)
+    return remaining
+
+
 def _provenance_from_job(source_root: Path) -> dict[str, str]:
     """Source provenance read from the job record beside a checkout that has no `.git`."""
     for candidate in (source_root.parent / "job.json", source_root / "job.json"):
