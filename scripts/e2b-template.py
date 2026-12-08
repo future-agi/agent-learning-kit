@@ -371,6 +371,9 @@ ROOT_LOCK_AWK = '{seen = 1; bad = ($2 != "L" && $2 != "LK")} END {exit (!seen ||
 # Base checks that must run as a user other than svc-control: only root can read root's password status.
 BASE_CHECK_USERS = {"root-locked-and-no-su-setuid": "root"}
 
+# Every binary Dockerfile.hosted strips setuid from; the certification checks each one.
+SETUID_STRIPPED = ("/bin/su", "/usr/bin/newgrp", "/usr/bin/chsh", "/usr/bin/chfn", "/usr/bin/gpasswd")
+
 
 def _base_check_user(label: str) -> str:
     return BASE_CHECK_USERS.get(label, "svc-control")
@@ -418,7 +421,7 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             "root-locked-and-no-su-setuid",
             (
                 f"passwd -S root | awk '{ROOT_LOCK_AWK}' && "
-                "test ! -u /bin/su && test ! -u /usr/bin/newgrp && test ! -u /usr/bin/chsh"
+                + " && ".join(f"test ! -u {path}" for path in SETUID_STRIPPED)
             ),
         ),
         (

@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -325,3 +326,25 @@ def test_the_root_lock_probe_runs_as_root_and_the_rest_as_svc_control(script):
     users = {label: script._base_check_user(label) for label, _ in script._base_checks(catalog)}
     assert users.pop("root-locked-and-no-su-setuid") == "root"
     assert set(users.values()) == {"svc-control"}
+
+
+def _dockerfile_setuid_strip() -> str:
+    text = (ROOT / "Dockerfile.hosted").read_text()
+    start = text.index("RUN passwd -l root")
+    return text[start : text.index("\n\n", start)]
+
+
+def test_the_template_checks_every_binary_the_image_strips_setuid_from(script):
+    block = _dockerfile_setuid_strip()
+    stripped = re.search(r"for f in ([^;]+);", block).group(1).split()
+    assert tuple(stripped) == script.SETUID_STRIPPED
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    probe = dict(script._base_checks(catalog))["root-locked-and-no-su-setuid"]
+    for path in stripped:
+        assert f"test ! -u {path}" in probe
+
+
+def test_the_image_fails_its_build_when_a_setuid_strip_fails():
+    block = _dockerfile_setuid_strip()
+    assert "|| true" not in block
+    assert "2>/dev/null" not in block
