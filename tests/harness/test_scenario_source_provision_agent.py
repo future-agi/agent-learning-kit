@@ -497,7 +497,9 @@ def test_a_reading_names_an_unparsed_prompt_file_outside_the_agents_folder(
     contract = {
         "agent": "booker",
         "system_prompt_excerpt": 'PROMPT = "You book visits."',
-        "system_prompt_from": [{"path": "prompts/persona.py", "start_line": 2, "end_line": 2}],
+        "system_prompt_from": [
+            {"path": "prompts/persona.py", "start_line": 2, "end_line": 2}
+        ],
         "runtime": {"language": "python", "workdir": "one", "source_subfolder": "one"},
     }
 

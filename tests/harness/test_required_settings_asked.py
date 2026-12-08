@@ -57,7 +57,10 @@ def saved_environment(destination: Path) -> dict:
 
 @pytest.mark.parametrize(
     "runtime",
-    [pytest.param({}, id="left-out"), pytest.param({"required_environment": {}}, id="empty")],
+    [
+        pytest.param({}, id="left-out"),
+        pytest.param({"required_environment": {}}, id="empty"),
+    ],
 )
 def test_no_answer_is_sent_back_once_then_saved_as_not_known(tmp_path, source, runtime):
     destination = tmp_path / "out"
@@ -109,12 +112,16 @@ def test_a_compose_service_is_asked_for_by_its_name(tmp_path, source):
     destination = tmp_path / "out"
     submit = submitter(destination, source)
 
-    asked = submit(payload(**runtime, required_environment={"agent": ["OPENAI_API_KEY"]}))
+    asked = submit(
+        payload(**runtime, required_environment={"agent": ["OPENAI_API_KEY"]})
+    )
 
     assert ASKED in text_of(asked)
     assert 'under "api"' in text_of(asked)
     # Asked once, so it isn't asked again; an answer for the service saves either way.
-    second = submit(payload(**runtime, required_environment={"api": ["OPENAI_API_KEY"]}))
+    second = submit(
+        payload(**runtime, required_environment={"api": ["OPENAI_API_KEY"]})
+    )
     assert ASKED not in text_of(second)
 
 
@@ -233,7 +240,9 @@ def test_beside_a_compose_file_left_to_the_build_the_service_name_answers(
     assert 'under "agent"' not in text_of(asked)
 
     fresh = submitter(tmp_path / "again", source)
-    result = fresh(payload(**execution, required_environment={"web": ["OPENAI_API_KEY"]}))
+    result = fresh(
+        payload(**execution, required_environment={"web": ["OPENAI_API_KEY"]})
+    )
     assert not result.get("is_error"), result
 
 

@@ -46,7 +46,9 @@ def _reference(tmp_path: Path) -> tuple[Path, int, int]:
     """The Pydantic AI reference agent, and the lines its ``instructions=(`` call spans."""
     shutil.copy(PYDANTIC_AI, tmp_path / "agent.py")
     lines = PYDANTIC_AI.read_text(encoding="utf-8").split("\n")
-    opens = next(index for index, line in enumerate(lines, 1) if "instructions=(" in line)
+    opens = next(
+        index for index, line in enumerate(lines, 1) if "instructions=(" in line
+    )
     return tmp_path, opens, opens + 3
 
 
@@ -112,22 +114,55 @@ def test_through_the_save_the_reference_agents_prompt_is_its_sentence(tmp_path) 
     ("source", "start", "end", "text"),
     [
         pytest.param('PROMPT = "Be brief."\n', 1, 1, "Be brief.", id="one-literal"),
-        pytest.param('PROMPT: str = "Be brief."\n', 1, 1, "Be brief.", id="annotated-name"),
-        pytest.param('PROMPT = "Line one.\\nLine two."\n', 1, 1, "Line one.\nLine two.",
-                     id="escapes-resolved"),
-        pytest.param('PROMPT = (\n    "Be "\n    "brief."\n)\n', 1, 4, "Be brief.",
-                     id="side-by-side"),
-        pytest.param('PROMPT = "Be " + "brief."\n', 1, 1, "Be brief.", id="joined-with-plus"),
-        pytest.param('PROMPT = f"Be {{brief}}."\n', 1, 1, "Be {brief}.", id="f-string-no-gaps"),
-        pytest.param('agent = Agent(\n    instructions="Be brief.",  # the persona\n)\n', 2, 2,
-                     "Be brief.", id="an-argument"),
-        pytest.param('PROMPT = """\nBe brief.\nBe kind.\n"""\n', 1, 4, "\nBe brief.\nBe kind.\n",
-                     id="triple-quoted-whole"),
-        pytest.param('PROMPT = """\nBe brief.\nBe kind.\n"""\n', 2, 3, "Be brief.\nBe kind.",
-                     id="inside-a-triple-quoted-string"),
+        pytest.param(
+            'PROMPT: str = "Be brief."\n', 1, 1, "Be brief.", id="annotated-name"
+        ),
+        pytest.param(
+            'PROMPT = "Line one.\\nLine two."\n',
+            1,
+            1,
+            "Line one.\nLine two.",
+            id="escapes-resolved",
+        ),
+        pytest.param(
+            'PROMPT = (\n    "Be "\n    "brief."\n)\n',
+            1,
+            4,
+            "Be brief.",
+            id="side-by-side",
+        ),
+        pytest.param(
+            'PROMPT = "Be " + "brief."\n', 1, 1, "Be brief.", id="joined-with-plus"
+        ),
+        pytest.param(
+            'PROMPT = f"Be {{brief}}."\n', 1, 1, "Be {brief}.", id="f-string-no-gaps"
+        ),
+        pytest.param(
+            'agent = Agent(\n    instructions="Be brief.",  # the persona\n)\n',
+            2,
+            2,
+            "Be brief.",
+            id="an-argument",
+        ),
+        pytest.param(
+            'PROMPT = """\nBe brief.\nBe kind.\n"""\n',
+            1,
+            4,
+            "\nBe brief.\nBe kind.\n",
+            id="triple-quoted-whole",
+        ),
+        pytest.param(
+            'PROMPT = """\nBe brief.\nBe kind.\n"""\n',
+            2,
+            3,
+            "Be brief.\nBe kind.",
+            id="inside-a-triple-quoted-string",
+        ),
     ],
 )
-def test_one_plain_string_is_saved_as_its_text(tmp_path, source, start, end, text) -> None:
+def test_one_plain_string_is_saved_as_its_text(
+    tmp_path, source, start, end, text
+) -> None:
     assert copied(tmp_path, source, start, end)[1] == [text]
 
 
@@ -141,20 +176,34 @@ def test_one_plain_string_is_saved_as_its_text(tmp_path, source, start, end, tex
         pytest.param('PROMPT = "Hi " + who()\n', 1, 1, id="plus-a-call"),
         pytest.param('PROMPT = dedent("Be brief.")\n', 1, 1, id="a-call-around-it"),
         pytest.param('PROMPT = "Be brief.".strip()\n', 1, 1, id="a-method-on-it"),
-        pytest.param('PROMPT = BASE\n', 1, 1, id="a-name-defined-elsewhere"),
+        pytest.param("PROMPT = BASE\n", 1, 1, id="a-name-defined-elsewhere"),
         pytest.param('A = "Be brief."\nB = "Be kind."\n', 1, 2, id="two-strings"),
         pytest.param('PROMPT = b"Be brief."\n', 1, 1, id="bytes"),
-        pytest.param('PROMPT = 42\n', 1, 1, id="not-a-string"),
-        pytest.param('PROMPT = """\nBe brief.\n"""\n', 2, 3, id="a-quote-mark-on-the-lines"),
-        pytest.param('agent = Agent(instructions="Be brief.")\n', 1, 1, id="the-call-on-the-line"),
-        pytest.param('PROMPT = "Be brief."\nprint(PROMPT)\n', 1, 2, id="more-code-on-the-lines"),
+        pytest.param("PROMPT = 42\n", 1, 1, id="not-a-string"),
+        pytest.param(
+            'PROMPT = """\nBe brief.\n"""\n', 2, 3, id="a-quote-mark-on-the-lines"
+        ),
+        pytest.param(
+            'agent = Agent(instructions="Be brief.")\n', 1, 1, id="the-call-on-the-line"
+        ),
+        pytest.param(
+            'PROMPT = "Be brief."\nprint(PROMPT)\n', 1, 2, id="more-code-on-the-lines"
+        ),
         pytest.param('import os\nDB = "x"\n', 1, 2, id="a-statement-before-it"),
-        pytest.param('PROMPT = "Be brief."\ndef broken(:\n', 1, 1, id="a-file-that-doesnt-parse"),
-        pytest.param('X = 1\rPROMPT = "Be brief."\n', 1, 1, id="a-lone-carriage-return"),
+        pytest.param(
+            'PROMPT = "Be brief."\ndef broken(:\n', 1, 1, id="a-file-that-doesnt-parse"
+        ),
+        pytest.param(
+            'X = 1\rPROMPT = "Be brief."\n', 1, 1, id="a-lone-carriage-return"
+        ),
         # Python counts the lone carriage return as a line end and the copy does not: read from
         # the parse, line 2 would be the other string.
-        pytest.param('# note\rPROMPT = "Wrong."\nPROMPT = "Right."\n', 2, 2,
-                     id="a-lone-carriage-return-shifts-the-lines"),
+        pytest.param(
+            '# note\rPROMPT = "Wrong."\nPROMPT = "Right."\n',
+            2,
+            2,
+            id="a-lone-carriage-return-shifts-the-lines",
+        ),
     ],
 )
 def test_anything_else_stays_as_written(tmp_path, source, start, end) -> None:
@@ -224,7 +273,9 @@ def _submit(
                 "real_use_cases": ["a return"],
                 "tools": [{"name": "look_up_order", "args": ["order_id"]}],
                 "system_prompt_excerpt": quote,
-                "system_prompt_from": [{"path": "agent.py", "start_line": start, "end_line": end}],
+                "system_prompt_from": [
+                    {"path": "agent.py", "start_line": start, "end_line": end}
+                ],
             }
         )
     )
@@ -245,7 +296,10 @@ def test_a_long_chain_elsewhere_in_the_file_is_read_past(tmp_path, term) -> None
     result = _submit(tmp_path, destination, 2, 2, "Answer briefly and never guess")
 
     assert not result.get("is_error"), result
-    assert _saved_prompt(destination) == "Answer briefly and never guess an order's status."
+    assert (
+        _saved_prompt(destination)
+        == "Answer briefly and never guess an order's status."
+    )
 
 
 @pytest.mark.parametrize("failing", ["python_tree", "plain_strings", "prompt_text"])
@@ -264,7 +318,12 @@ def test_a_file_the_text_cant_be_read_from_keeps_the_lines_as_written(
 
     # Checked in this process, where the stand-in that fails is.
     result = _submit(
-        tmp_path, destination, 1, 1, "Answer briefly and never guess", save_checks="thread"
+        tmp_path,
+        destination,
+        1,
+        1,
+        "Answer briefly and never guess",
+        save_checks="thread",
     )
 
     assert not result.get("is_error"), result
@@ -273,9 +332,28 @@ def test_a_file_the_text_cant_be_read_from_keeps_the_lines_as_written(
 
 @pytest.mark.parametrize(
     "escape",
-    ["\\x00", "\\x1b", "\\x7f", "\\x85", "\\u202e", "\\u2066", "\\u200f", "\\ud800", "\\r"],
-    ids=["nul", "escape", "delete", "c1-next-line", "right-to-left-override", "isolate",
-         "right-to-left-mark", "lone-surrogate", "carriage-return"],
+    [
+        "\\x00",
+        "\\x1b",
+        "\\x7f",
+        "\\x85",
+        "\\u202e",
+        "\\u2066",
+        "\\u200f",
+        "\\ud800",
+        "\\r",
+    ],
+    ids=[
+        "nul",
+        "escape",
+        "delete",
+        "c1-next-line",
+        "right-to-left-override",
+        "isolate",
+        "right-to-left-mark",
+        "lone-surrogate",
+        "carriage-return",
+    ],
 )
 def test_a_control_character_keeps_the_lines_as_written(tmp_path, escape) -> None:
     source = f'PROMPT = "Be brief.{escape}Be kind."\n'
@@ -302,11 +380,24 @@ def test_a_control_character_keeps_the_lines_as_written(tmp_path, escape) -> Non
         "\\u206a",
         "\\ufff9",
     ],
-    ids=["tag-letter", "tag-block-first", "tag-block-last", "zero-width-space", "word-joiner",
-         "invisible-separator", "byte-order-mark", "line-separator", "paragraph-separator",
-         "mongolian-vowel-separator", "deprecated-format-control", "interlinear-annotation"],
+    ids=[
+        "tag-letter",
+        "tag-block-first",
+        "tag-block-last",
+        "zero-width-space",
+        "word-joiner",
+        "invisible-separator",
+        "byte-order-mark",
+        "line-separator",
+        "paragraph-separator",
+        "mongolian-vowel-separator",
+        "deprecated-format-control",
+        "interlinear-annotation",
+    ],
 )
-def test_a_character_that_shows_as_nothing_keeps_the_lines_as_written(tmp_path, escape) -> None:
+def test_a_character_that_shows_as_nothing_keeps_the_lines_as_written(
+    tmp_path, escape
+) -> None:
     source = f'PROMPT = "Be brief.{escape}Be kind."\n'
 
     excerpt, as_text = copied(tmp_path, source, 1, 1)
@@ -320,20 +411,34 @@ def test_a_character_that_shows_as_nothing_keeps_the_lines_as_written(tmp_path, 
     [
         ('"Be brief. Be kind."', "Be brief. Be kind."),
         # An emoji sequence joined with a zero-width joiner, and one with a variation selector.
-        ('"Hi \\U0001f469\\u200d\\U0001f4bb and \\u2764\\ufe0f"',
-         "Hi \U0001f469\u200d\U0001f4bb and \u2764\ufe0f"),
+        (
+            '"Hi \\U0001f469\\u200d\\U0001f4bb and \\u2764\\ufe0f"',
+            "Hi \U0001f469\u200d\U0001f4bb and \u2764\ufe0f",
+        ),
         # Hindi with a joiner and a non-joiner after a virama.
-        ('"\\u0915\\u094d\\u200d\\u0937 \\u0915\\u094d\\u200c\\u0937"',
-         "\u0915\u094d\u200d\u0937 \u0915\u094d\u200c\u0937"),
+        (
+            '"\\u0915\\u094d\\u200d\\u0937 \\u0915\\u094d\\u200c\\u0937"',
+            "\u0915\u094d\u200d\u0937 \u0915\u094d\u200c\u0937",
+        ),
         # Persian, where a non-joiner is part of ordinary spelling.
-        ('"\\u0645\\u06cc\\u200c\\u062e\\u0648\\u0627\\u0647\\u0645"',
-         "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"),
-        ('"\u0645\u0631\u062d\u0628\u0627 \u4f60\u597d \u3053\u3093\u306b\u3061\u306f"',
-         "\u0645\u0631\u062d\u0628\u0627 \u4f60\u597d \u3053\u3093\u306b\u3061\u306f"),
+        (
+            '"\\u0645\\u06cc\\u200c\\u062e\\u0648\\u0627\\u0647\\u0645"',
+            "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
+        ),
+        (
+            '"\u0645\u0631\u062d\u0628\u0627 \u4f60\u597d \u3053\u3093\u306b\u3061\u306f"',
+            "\u0645\u0631\u062d\u0628\u0627 \u4f60\u597d \u3053\u3093\u306b\u3061\u306f",
+        ),
         ('"co\\u00adoperate"', "co\u00adoperate"),
     ],
-    ids=["ordinary", "emoji-joined", "hindi-joiners", "persian-non-joiner",
-         "arabic-chinese-japanese", "soft-hyphen"],
+    ids=[
+        "ordinary",
+        "emoji-joined",
+        "hindi-joiners",
+        "persian-non-joiner",
+        "arabic-chinese-japanese",
+        "soft-hyphen",
+    ],
 )
 def test_text_that_needs_its_joiners_is_still_text(tmp_path, written, text) -> None:
     assert copied(tmp_path, f"PROMPT = {written}\n", 1, 1)[1] == [text]
@@ -345,7 +450,9 @@ def test_a_tab_and_a_line_break_are_text(tmp_path) -> None:
     assert copied(tmp_path, source, 1, 1)[1] == ["Be brief.\tBe kind.\nBe quick."]
 
 
-def test_a_file_is_walked_once_for_all_the_parts_it_holds(tmp_path, monkeypatch) -> None:
+def test_a_file_is_walked_once_for_all_the_parts_it_holds(
+    tmp_path, monkeypatch
+) -> None:
     from fi.alk.harness import prompt_text
 
     walks: list[object] = []
@@ -354,13 +461,15 @@ def test_a_file_is_walked_once_for_all_the_parts_it_holds(tmp_path, monkeypatch)
         prompt_text, "_plain_strings", lambda tree: walks.append(tree) or real(tree)
     )
     (tmp_path / "persona.py").write_text(
-        "".join(f'P{number} = "Part {number}."\n' for number in range(50)), encoding="utf-8"
+        "".join(f'P{number} = "Part {number}."\n' for number in range(50)),
+        encoding="utf-8",
     )
     contract = AgentContract(
         agent="a",
         system_prompt_excerpt="quoted",
         system_prompt_from=[
-            PromptSource(path="persona.py", start_line=line, end_line=line) for line in range(1, 51)
+            PromptSource(path="persona.py", start_line=line, end_line=line)
+            for line in range(1, 51)
         ],
     )
     as_text: list[str] = []
@@ -380,7 +489,9 @@ def test_a_file_is_walked_once_for_all_the_parts_it_holds(tmp_path, monkeypatch)
     ],
     ids=["quote", "tab", "backslash", "continuation"],
 )
-def test_lines_inside_a_string_stay_as_written_when_an_escape_changes_them(tmp_path, line) -> None:
+def test_lines_inside_a_string_stay_as_written_when_an_escape_changes_them(
+    tmp_path, line
+) -> None:
     source = f'PROMPT = """\n{line}\nLast.\n"""\n'
 
     excerpt, as_text = copied(tmp_path, source, 2, 3)
@@ -401,7 +512,9 @@ def test_lines_inside_strings_joined_over_lines_stay_as_written(tmp_path) -> Non
     assert copied(tmp_path, source, 3, 3)[1] == []
 
 
-def test_a_long_string_is_tokenized_once_for_all_the_parts_inside_it(tmp_path, monkeypatch) -> None:
+def test_a_long_string_is_tokenized_once_for_all_the_parts_inside_it(
+    tmp_path, monkeypatch
+) -> None:
     from fi.alk.harness import prompt_text
 
     reads: list[object] = []
@@ -417,7 +530,8 @@ def test_a_long_string_is_tokenized_once_for_all_the_parts_inside_it(tmp_path, m
         agent="a",
         system_prompt_excerpt="quoted",
         system_prompt_from=[
-            PromptSource(path="persona.py", start_line=line, end_line=line) for line in range(2, 52)
+            PromptSource(path="persona.py", start_line=line, end_line=line)
+            for line in range(2, 52)
         ],
     )
     as_text: list[str] = []
@@ -427,7 +541,9 @@ def test_a_long_string_is_tokenized_once_for_all_the_parts_inside_it(tmp_path, m
     assert len(reads) == 1
 
 
-def test_lines_that_never_held_the_quote_do_not_replace_it_with_their_text(tmp_path) -> None:
+def test_lines_that_never_held_the_quote_do_not_replace_it_with_their_text(
+    tmp_path,
+) -> None:
     (tmp_path / "agent.py").write_text(
         'PROMPT = "Answer in one short sentence, politely."\n', encoding="utf-8"
     )

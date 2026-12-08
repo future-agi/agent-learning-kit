@@ -1582,7 +1582,9 @@ def test_an_honest_quote_in_another_form_fits(tmp_path, root, written, quote):
     )
 
     assert not result.get("is_error"), result
-    assert saved(destination)["system_prompt_excerpt"] == written.split(" = ", 1)[1][1:-1]
+    assert (
+        saved(destination)["system_prompt_excerpt"] == written.split(" = ", 1)[1][1:-1]
+    )
 
 
 def test_lines_sent_without_the_refused_quote_are_still_checked(tmp_path, root):
@@ -1706,7 +1708,9 @@ def test_a_prompt_with_string_prefixes_holds_the_quote(tmp_path, root, written):
     # A plain string with any prefix but bytes is saved as its text; bytes beside text doesn't
     # parse, so it stays as written.
     as_text = "You are pair, a helpful assistant who books tables."
-    assert saved(destination)["system_prompt_excerpt"] == (written if "rb'" in written else as_text)
+    assert saved(destination)["system_prompt_excerpt"] == (
+        written if "rb'" in written else as_text
+    )
 
 
 @pytest.mark.parametrize(
@@ -2289,7 +2293,9 @@ _LONG_OPENING = (
         ),
     ],
 )
-def test_code_between_string_pieces_is_passed_over(request, tmp_path, root, written, quote):
+def test_code_between_string_pieces_is_passed_over(
+    request, tmp_path, root, written, quote
+):
     (root / "prompt.py").write_text(written + "\n", encoding="utf-8")
     count = len(written.splitlines())
     destination = tmp_path / "out"
@@ -2310,7 +2316,8 @@ def test_code_between_string_pieces_is_passed_over(request, tmp_path, root, writ
         "comment-between-pieces": _LONG_OPENING + "Be warm and brief.",
         "raw-piece-late": _LONG_OPENING + "Never share \\d+ ids. Be warm and brief.",
         "markup-left-out": _LONG_OPENING + "<rules>Be warm and brief.</rules>",
-        "a-placeholder-left-out": _LONG_OPENING + "{{ guest_name }}, be warm and brief.",
+        "a-placeholder-left-out": _LONG_OPENING
+        + "{{ guest_name }}, be warm and brief.",
     }
     kept = plain.get(request.node.callspec.id, written)
     assert saved(destination)["system_prompt_excerpt"] == kept

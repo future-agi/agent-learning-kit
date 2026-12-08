@@ -601,7 +601,11 @@ def _checked_against_source(
         runtime is not None
         and asked is not None
         and "required-environment" not in asked
-        and (unanswered := _settings_unanswered(runtime, source_root, runtime.source_subfolder))
+        and (
+            unanswered := _settings_unanswered(
+                runtime, source_root, runtime.source_subfolder
+            )
+        )
     ):
         # Asked once, as the prompt's lines and the model are: a second contract with no answer
         # is saved as it is, and the settings are then not known. Never a failed reading.
@@ -638,7 +642,9 @@ def _settings_unanswered(
     if not compose_file and execution != "native" and source_root is not None:
         folder = source_root / subfolder if subfolder else source_root
         compose_file = any((folder / name).is_file() for name in COMPOSE_FILE_NAMES)
-    process = (service if isinstance(service, str) else "") or ("" if compose_file else "agent")
+    process = (service if isinstance(service, str) else "") or (
+        "" if compose_file else "agent"
+    )
     if (process and process in answers) or (not process and answers):
         return None
     under = f'under "{process}"' if process else "under the selected service's name"
@@ -2522,7 +2528,9 @@ def contract_tools(
             if isinstance(sent_runtime, dict)
             else None
         )
-        if unanswered and any(when and key not in asked_before for key, when, _ in thin):
+        if unanswered and any(
+            when and key not in asked_before for key, when, _ in thin
+        ):
             thin.append(("required-environment", True, unanswered))
         # All of them together, and each only once. Nudging in sequence would cost a turn per
         # nudge and read as though the requirements were being invented one at a time.

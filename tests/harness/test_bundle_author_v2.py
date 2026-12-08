@@ -2290,8 +2290,12 @@ def test_an_app_authored_as_compose_is_observed_for_its_hand_offs_behind_the_too
     assert any("framework instrumentors" in " ".join(command) for command in agent.build_commands)
 
 
-@pytest.mark.parametrize("answer", [{}, {"agent": []}], ids=["no-answer", "needs-nothing"])
-def test_a_native_contract_with_no_tools_api_in_its_compose_stays_native(tmp_path: Path, answer: dict) -> None:
+@pytest.mark.parametrize(
+    "answer", [{}, {"agent": []}], ids=["no-answer", "needs-nothing"]
+)
+def test_a_native_contract_with_no_tools_api_in_its_compose_stays_native(
+    tmp_path: Path, answer: dict
+) -> None:
     import shutil
 
     source = tmp_path / "returns"
@@ -11123,7 +11127,11 @@ def _native_agent_beside_compose(root: Path, service: str) -> dict[str, object]:
     if service == "agent":
         compose += "  cache:\n    image: redis:7\n"
     (root / "docker-compose.yml").write_text(compose)
-    return {"language": "python", "execution": "native", "command": ["python", "agent.py"]}
+    return {
+        "language": "python",
+        "execution": "native",
+        "command": ["python", "agent.py"],
+    }
 
 
 @pytest.mark.parametrize("service", ["web", "agent"])
@@ -11134,9 +11142,11 @@ def test_a_native_agent_that_needs_nothing_stays_native_beside_a_compose_file(
 
     def processes(answer: dict[str, list[str]]) -> list[str]:
         plan = resolve_environment_plan(
-            tmp_path, _job(connector="auto"),
+            tmp_path,
+            _job(connector="auto"),
             contract_runtime={**runtime, "required_environment": answer},
-            contract_interface_kind="command", contract_modality="chat",
+            contract_interface_kind="command",
+            contract_modality="chat",
         )
         return sorted(process.name for process in plan.processes)
 
@@ -11147,9 +11157,15 @@ def test_a_native_agent_that_needs_nothing_stays_native_beside_a_compose_file(
 @pytest.mark.parametrize(
     "runtime",
     [
-        pytest.param({"execution": "auto", "compose_file": "docker-compose.yml"}, id="no-service"),
         pytest.param(
-            {"execution": "compose", "compose_file": "docker-compose.yml", "service": "web"},
+            {"execution": "auto", "compose_file": "docker-compose.yml"}, id="no-service"
+        ),
+        pytest.param(
+            {
+                "execution": "compose",
+                "compose_file": "docker-compose.yml",
+                "service": "web",
+            },
             id="another-process",
         ),
     ],
@@ -11160,9 +11176,15 @@ def test_an_empty_answer_for_a_process_compose_does_not_run_is_no_unknown_scope(
     _native_agent_beside_compose(tmp_path, "web")
 
     plan = resolve_environment_plan(
-        tmp_path, _job(connector="auto"),
-        contract_runtime={"language": "python", **runtime, "required_environment": {"agent": []}},
-        contract_interface_kind="command", contract_modality="chat",
+        tmp_path,
+        _job(connector="auto"),
+        contract_runtime={
+            "language": "python",
+            **runtime,
+            "required_environment": {"agent": []},
+        },
+        contract_interface_kind="command",
+        contract_modality="chat",
     )
 
     assert sorted(process.name for process in plan.processes) == ["web", "world-db"]
@@ -11173,15 +11195,21 @@ def test_a_name_for_a_process_compose_does_not_run_is_still_an_unknown_scope(
 ) -> None:
     _native_agent_beside_compose(tmp_path, "web")
     runtime = {
-        "language": "python", "execution": "compose", "compose_file": "docker-compose.yml",
-        "service": "web", "required_environment": {"agent": ["OPENAI_API_KEY"]},
+        "language": "python",
+        "execution": "compose",
+        "compose_file": "docker-compose.yml",
+        "service": "web",
+        "required_environment": {"agent": ["OPENAI_API_KEY"]},
     }
 
     unknown = "runtime_required_environment_scope_unknown: agent"
     with pytest.raises(BundleAuthorError, match=unknown):
         resolve_environment_plan(
-            tmp_path, _job(connector="auto"), contract_runtime=runtime,
-            contract_interface_kind="command", contract_modality="chat",
+            tmp_path,
+            _job(connector="auto"),
+            contract_runtime=runtime,
+            contract_interface_kind="command",
+            contract_modality="chat",
         )
 
 
@@ -11191,7 +11219,10 @@ def test_a_name_for_a_process_compose_does_not_run_is_still_an_unknown_scope(
     ids=["no-answer", "needs-nothing", "needs-a-name"],
 )
 def test_the_generated_runtime_and_provision_refuse_only_a_listed_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: dict[str, list[str]], refused: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: dict[str, list[str]],
+    refused: bool,
 ) -> None:
     from types import SimpleNamespace
 
@@ -11202,7 +11233,9 @@ def test_the_generated_runtime_and_provision_refuse_only_a_listed_name(
 
     (tmp_path / "agent.py").write_text("print('ready')\n")
     (tmp_path / "requirements.txt").write_text("\n")
-    runtime = Runtime.model_validate({"language": "python", "required_environment": answer})
+    runtime = Runtime.model_validate(
+        {"language": "python", "required_environment": answer}
+    )
 
     class PastTheGuard(Exception):
         pass
@@ -11213,7 +11246,9 @@ def test_the_generated_runtime_and_provision_refuse_only_a_listed_name(
     # Nothing is built or started: the step after the guard ends the call.
     monkeypatch.setattr(provision_module, "inspect_packaging", stop)
     if refused:
-        with pytest.raises(GeneratedRuntimeError, match="runtime_selection_unsupported"):
+        with pytest.raises(
+            GeneratedRuntimeError, match="runtime_selection_unsupported"
+        ):
             detect_generated_runtime(tmp_path, runtime)
         with pytest.raises(ProvisionError, match="runtime_selection_unsupported"):
             provision_module.provision(

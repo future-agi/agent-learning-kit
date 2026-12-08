@@ -297,7 +297,9 @@ def test_a_prompt_in_a_file_that_does_not_parse_is_kept_as_written(tmp_path) -> 
     from fi.alk.harness.contract import AgentContract, PromptSource
     from fi.alk.harness.tools import _copy_prompt
 
-    (tmp_path / "persona.py").write_text(_T_STRING + 'PROMPT = "Be brief."\n', encoding="utf-8")
+    (tmp_path / "persona.py").write_text(
+        _T_STRING + 'PROMPT = "Be brief."\n', encoding="utf-8"
+    )
     contract = AgentContract(
         agent="a",
         system_prompt_excerpt="Be brief.",
@@ -348,7 +350,9 @@ def test_a_prompt_file_outside_the_agents_folder_is_listed(tmp_path) -> None:
     # A prompt file that isn't Python isn't parsed.
     (tmp_path / "prompts" / "rules.md").write_text("t'{x}'\n", encoding="utf-8")
 
-    note = unparsed_note(tmp_path, "one", prompt_files=["prompts/persona.py", "prompts/rules.md"])
+    note = unparsed_note(
+        tmp_path, "one", prompt_files=["prompts/persona.py", "prompts/rules.md"]
+    )
 
     assert [one["path"] for one in note["unparsed"]] == ["prompts/persona.py"]
 

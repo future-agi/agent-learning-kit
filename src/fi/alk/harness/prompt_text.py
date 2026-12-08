@@ -75,7 +75,9 @@ def plain_strings(tree: ast.Module) -> PlainStrings:
     return PlainStrings(found, by_line, {})
 
 
-def prompt_text(lines: list[str], start: int, end: int, strings: PlainStrings) -> str | None:
+def prompt_text(
+    lines: list[str], start: int, end: int, strings: PlainStrings
+) -> str | None:
     """The text on lines ``start``-``end`` (counted from 1) when they hold one string made only
     of plain literals, or lie wholly inside one plain multi-line string; None to keep them as
     written."""
