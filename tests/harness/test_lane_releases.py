@@ -55,14 +55,15 @@ class _Judge:
 class _Customer:
     """A scripted person: opens with a line, answers the first thing the agent says and leaves."""
 
-    def __init__(self) -> None:
+    def __init__(self, reply: str = "Thanks, bye. [DONE]") -> None:
         self.closed = 0
+        self._reply = reply
 
     def opening(self):
         return "Hi, I want to cancel an order."
 
     def reply(self, agent_text):
-        return "Thanks, bye. [DONE]"
+        return self._reply
 
     def close(self):
         self.closed += 1
@@ -375,7 +376,11 @@ def test_a_deleted_episode_gives_its_lane_back_and_every_error_path_does_too(rel
 @pytest.mark.parametrize("breakage", ["set_up", "handler_child_at", "tool_world", "open_customer"])
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
 def test_every_way_an_episode_can_fail_to_open_gives_its_lane_back(built, lane_set, monkeypatch, breakage):
-    made = _releases(built, lane_set, customer=lambda scenario, contract, *, world_root: _Customer())
+    made = _releases(
+        built,
+        lane_set,
+        customer=lambda scenario, contract, *, world_root: _Customer(reply="Continuing..."),
+    )
     try:
         with monkeypatch.context() as broken:
 
@@ -1049,7 +1054,11 @@ def test_a_customer_opens_the_conversation_and_the_speech_tool_is_published(buil
 def test_lane_releases_wires_step_limit_and_turn_limit(built, lane_set):
     from fi.alk.harness.episode_driver import default_step_limit
 
-    made = _releases(built, lane_set, customer=lambda scenario, contract, *, world_root: _Customer())
+    made = _releases(
+        built,
+        lane_set,
+        customer=lambda scenario, contract, *, world_root: _Customer(reply="Continuing..."),
+    )
     try:
         ep = made.open_episode(ENV, split=None, index=None, task=CANCEL)
         scenario = made._releases[ENV].scenarios[CANCEL]
@@ -1063,7 +1072,11 @@ def test_lane_releases_wires_step_limit_and_turn_limit(built, lane_set):
 def test_lane_releases_two_turn_scenario_ends_at_turn_limit(built, lane_set):
     from fi.alk.harness.episode_driver import EndReason
 
-    made = _releases(built, lane_set, customer=lambda scenario, contract, *, world_root: _Customer())
+    made = _releases(
+        built,
+        lane_set,
+        customer=lambda scenario, contract, *, world_root: _Customer(reply="Continuing..."),
+    )
     try:
         built_env = made._releases[ENV]
         scenario = built_env.scenarios[CANCEL]

@@ -386,7 +386,7 @@ def tools_response(
     fmt = (fmt or "ors").strip().lower()
     if fmt not in TOOL_FORMATS:
         raise UnknownToolFormat(fmt)
-    listing = _ors_tools_response(tools)
+    listing = ors_tools_response(tools)
     if fmt == "ors":
         return listing
     terminal = listing["terminal_tool"]
@@ -446,7 +446,7 @@ def _with_speech(
     return shaped
 
 
-def _ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
+def ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
     """`ListToolsOutput`: the published tools and the terminal tool.
 
     Each tool is exactly `{name, description, input_schema}`, because the reference client

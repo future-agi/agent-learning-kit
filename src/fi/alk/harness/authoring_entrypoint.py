@@ -523,11 +523,19 @@ def _certify_only(args: argparse.Namespace) -> int:
         _prove_scenarios(output, getattr(args, "deadline_at", None), agent_document=getattr(args, "agent_document", None))
     try:
         _write_rl_serve_data(output, certify_endpoints)
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        rl_serve_path.unlink(missing_ok=True)
+        _discard_certify_report(report_path)
+        raise RuntimeValidationError(
+            "environment",
+            f"Certify-only could not write {RL_SERVE_FILE}: {_one_line(exc)}",
+        ) from exc
+    try:
         # Written before sealing: the platform's fill gate keys on the sealed certificate.
         report_path.write_text(
             json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-    except Exception as exc:
+    except OSError as exc:
         rl_serve_path.unlink(missing_ok=True)
         _discard_certify_report(report_path)
         raise RuntimeValidationError(

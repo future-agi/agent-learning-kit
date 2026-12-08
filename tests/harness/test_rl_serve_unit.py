@@ -15,7 +15,7 @@ from fi.alk.harness.lane_releases import (
     classify_unserved,
     published_tools_spec,
 )
-from fi.alk.harness.ors_adapter import _ors_tools_response
+from fi.alk.harness.ors_adapter import ors_tools_response
 from fi.alk.harness.process_runtime import RuntimeEndpoint, RuntimeState
 from fi.alk.harness.tool_certification import TOOLS_SERVICE
 from fi.alk.harness.world_door import Outcome
@@ -62,7 +62,7 @@ def test_classify_unserved_matches_lane_load(tmp_path: Path, endpoints: dict[str
         assert classify_unserved(built.authoring, endpoints) == dict(releases.unserved("orders"))
         spec = published_tools_spec(built.authoring, endpoints)
         assert spec["speech_tool"] == "say"
-        assert spec["tools"] == _ors_tools_response(releases.tools("orders"))["tools"]
+        assert spec["tools"] == ors_tools_response(releases.tools("orders"))["tools"]
     finally:
         releases.close()
 
@@ -283,3 +283,34 @@ def test_rl_serve_written_on_certify_and_build(tmp_path: Path, monkeypatch) -> N
     written = json.loads((authoring / authoring_entrypoint.RL_SERVE_FILE).read_text(encoding="utf-8"))
     assert written["unserved"] == classify_unserved(built.authoring, endpoints)
     assert written["published_tools"] == published_tools_spec(built.authoring, endpoints)
+
+
+@pytest.mark.parametrize("exc_type", [RuntimeError, TypeError])
+def test_certify_only_propagates_classifier_bugs_instead_of_misattributing(
+    tmp_path: Path, monkeypatch, exc_type: type[Exception]
+) -> None:
+    import test_certify_only as certify_helpers
+
+    source, authoring, job_path = certify_helpers._assembled(tmp_path, {"one": ["works"]})
+    built = lane_fixture.build(tmp_path / "built_fixture")
+    _seed_rl_serve_prerequisites(authoring, built.authoring)
+    certify_helpers._forbid_models(monkeypatch)
+    bundle = tmp_path / "bundle"
+
+    def _boom(*args, **kwargs):
+        raise exc_type("classifier bug")
+
+    base_validate = certify_helpers._certifying_validate([])
+
+    async def _validate_with_endpoints(job, src, out, *, reuse_invariants_only=False, endpoints_out=None):
+        return await base_validate(job, src, out)
+
+    monkeypatch.setattr(lane_releases, "classify_unserved", _boom)
+    monkeypatch.setattr(
+        authoring_entrypoint.authoring_runtime_validation,
+        "validate_once",
+        _validate_with_endpoints,
+    )
+
+    with pytest.raises(exc_type, match="classifier bug"):
+        certify_helpers._hosted(tmp_path, monkeypatch, certify_helpers._argv(source, authoring, job_path, bundle))

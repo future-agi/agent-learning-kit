@@ -86,7 +86,7 @@ from .handler_child import HandlerChannel, HandlerChild
 from .hosted_entrypoint import ProcessWorldFactory
 from .judge import judge_sub_goal
 from .live_proof import fresh_world, set_up
-from .ors_adapter import OrsError, _ors_tools_response
+from .ors_adapter import OrsError, ors_tools_response
 from .process_runtime import (
     AgentProcess,
     EnvironmentRuntime,
@@ -847,6 +847,6 @@ def published_tools_spec(root: Path, endpoints: Mapping[str, RuntimeEndpoint]) -
     contract, drivable = _load_contract_and_drivable(root, endpoints)
     catalogue = _LaneCatalogue(contract, drivable, speaks=False)
     return {
-        "tools": _ors_tools_response(catalogue.published())["tools"],
+        "tools": ors_tools_response(catalogue.published())["tools"],
         "speech_tool": speech_tool_name(contract.tool_names()),
     }
