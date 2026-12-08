@@ -4,7 +4,7 @@ The graph remains submitted source code. This adapter only translates the harnes
 request into LangGraph's standard messages state; it never edits or substitutes the graph.
 For a compiled graph declaring a dataclass or Pydantic context, an empty context lets LangGraph
 initialize the source's defaults on each invocation. A context explicitly bound by the source is kept.
-Required context values without defaults are not invented.
+If the schema cannot be constructed without inputs, keep the graph's missing-context behavior.
 
 Every request runs on one event loop, on a daemon thread that lives as long as the process,
 so a model client built when the graph's module is imported keeps a live loop across turns.
@@ -107,30 +107,35 @@ def _is_set(checkpointer: Any) -> bool:
     return checkpointer is not None and checkpointer is not False
 
 
-def _context_kwargs(graph: Any) -> dict[str, Any]:
-    """Initialize declared context through LangGraph, preserving source-bound context."""
+def _default_context_available(graph: Any) -> bool:
+    """Check source defaults once at load, preserving bound or missing context."""
     from dataclasses import is_dataclass
 
     compiled = _compiled_graph(graph)
     schema = getattr(compiled, "context_schema", None)
     if schema is None:
-        return {}
+        return False
     from langchain_core.runnables.base import RunnableBindingBase
     from pydantic import BaseModel
 
     if not (is_dataclass(schema) or (isinstance(schema, type) and issubclass(schema, BaseModel))):
-        return {}
+        return False
 
     while isinstance(graph, RunnableBindingBase):
         if "context" in graph.kwargs:
-            return {}
+            return False
         graph = graph.bound
-    # LangGraph coerces this fresh mapping to its context schema (dataclass/Pydantic
-    # defaults included). Passing None skips that coercion and leaves runtime.context None.
-    return {"context": {}}
+    try:
+        schema()
+    except Exception:
+        # Required inputs or source validation can prevent construction. These graphs
+        # previously received no context; let their nodes decide how to handle that.
+        return False
+    return True
 
 
 GRAPH = _load_graph()
+_DEFAULT_CONTEXT_AVAILABLE = _default_context_available(GRAPH)
 
 
 def _response_text(state: Any) -> str:
@@ -220,7 +225,8 @@ async def _run_graph(
     # graph's own TimeoutError on every Python version, and SystemExit can't stop the loop.
     deadline = asyncio.get_running_loop().call_later(timeout, expire)
     try:
-        kwargs = _context_kwargs(GRAPH)
+        # A fresh mapping lets LangGraph construct fresh defaults for each turn.
+        kwargs = {"context": {}} if _DEFAULT_CONTEXT_AVAILABLE else {}
         if config is None:
             return await GRAPH.ainvoke({"messages": messages}, **kwargs)
         return await GRAPH.ainvoke({"messages": messages}, config=config, **kwargs)

@@ -135,12 +135,39 @@ def test_source_bound_context_is_preserved(load):
     assert _turn(adapter) == "bound-model:1"
 
 
-def test_required_context_values_are_not_invented(load):
+@pytest.mark.parametrize("schema_kind", ["dataclass", "pydantic"])
+def test_required_context_values_are_not_invented(load, schema_kind):
     pytest.importorskip("langgraph")
-    adapter = load(CONTEXT_GRAPH.replace('model: str = "source-default-model"', 'model: str'))
+    source = CONTEXT_GRAPH.replace('model: str = "source-default-model"', 'model: str')
+    source = source.replace('    runtime.context.calls.append("call")', '''    if runtime.context is None:
+        return {"messages": [{"role": "assistant", "content": "anon"}]}
+    runtime.context.calls.append("call")''')
+    if schema_kind == "pydantic":
+        source = source.replace(
+            '@dataclass\nclass Context:',
+            'from pydantic import BaseModel\nclass Context(BaseModel):',
+        ).replace('calls: list = field(default_factory=list)', 'calls: list = []')
+    adapter = load(source)
 
-    with pytest.raises(TypeError, match="required positional argument.*model"):
-        _turn(adapter)
+    assert _turn(adapter) == "anon"
+    assert _turn(adapter) == "anon"
+
+
+def test_context_constructor_failure_preserves_missing_context_and_is_checked_once(load):
+    pytest.importorskip("langgraph")
+    source = CONTEXT_GRAPH.replace('@dataclass', 'attempts = []\n\n@dataclass')
+    source = source.replace('async def call_model', '''    def __post_init__(self):
+        attempts.append("construct")
+        raise ValueError("source requires configuration")
+
+async def call_model''')
+    source = source.replace('    runtime.context.calls.append("call")', '''    assert runtime.context is None
+    return {"messages": [{"role": "assistant", "content": str(len(attempts))}]}
+    runtime.context.calls.append("call")''')
+    adapter = load(source)
+
+    assert _turn(adapter) == "1"
+    assert _turn(adapter) == "1"
 
 
 def test_pydantic_context_defaults_reach_real_langgraph(load):
