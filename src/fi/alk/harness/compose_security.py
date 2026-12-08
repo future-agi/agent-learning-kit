@@ -73,7 +73,9 @@ def _docker_socket_paths() -> frozenset[str]:
 
 def _run_folders() -> frozenset[str]:
     """``/run`` and ``/var/run`` as spelled and as resolved on this host (they are one place)."""
-    return frozenset({"/run", "/var/run", os.path.realpath("/run"), os.path.realpath("/var/run")})
+    return frozenset(
+        {"/run", "/var/run", os.path.realpath("/run"), os.path.realpath("/var/run")}
+    )
 
 
 def _is_unix_socket(path: str) -> bool:
@@ -160,7 +162,8 @@ def _mounts_docker_socket(volume: Any, root: str | None = None) -> bool:
     if source is None:
         return False
     return any(
-        _is_daemon_socket_path(_clean(path)) for path in (source, os.path.realpath(source))
+        _is_daemon_socket_path(_clean(path))
+        for path in (source, os.path.realpath(source))
     )
 
 
@@ -171,31 +174,111 @@ def _mounts_docker_socket(volume: Any, root: str | None = None) -> bool:
 # outright and are not.
 _ALLOWED_SERVICE_FIELDS = frozenset(
     {
-        "image", "platform", "build", "command", "entrypoint", "environment", "env_file",
-        "working_dir", "user", "group_add", "depends_on", "healthcheck", "volumes", "ports",
-        "expose", "restart", "init", "stop_grace_period", "stop_signal", "read_only", "tmpfs",
-        "shm_size", "ulimits", "mem_limit", "mem_reservation", "memswap_limit",
-        "mem_swappiness", "cpus", "cpu_shares", "cpu_quota", "cpu_period", "cpuset",
-        "pids_limit", "networks", "hostname", "domainname", "mac_address", "dns", "dns_opt",
-        "dns_search", "labels", "annotations", "logging", "extra_hosts", "container_name",
-        "deploy", "cap_drop", "profiles", "links", "scale", "pull_policy", "tty",
-        "stdin_open", "post_start", "pre_stop", "attach", "develop", "network_mode", "pid", "ipc",
-        "uts", "userns_mode", "cgroup", "volumes_from", "security_opt", "secrets", "configs",
-        "blkio_config", "cpu_count", "cpu_percent", "cpu_rt_runtime", "cpu_rt_period",
+        "image",
+        "platform",
+        "build",
+        "command",
+        "entrypoint",
+        "environment",
+        "env_file",
+        "working_dir",
+        "user",
+        "group_add",
+        "depends_on",
+        "healthcheck",
+        "volumes",
+        "ports",
+        "expose",
+        "restart",
+        "init",
+        "stop_grace_period",
+        "stop_signal",
+        "read_only",
+        "tmpfs",
+        "shm_size",
+        "ulimits",
+        "mem_limit",
+        "mem_reservation",
+        "memswap_limit",
+        "mem_swappiness",
+        "cpus",
+        "cpu_shares",
+        "cpu_quota",
+        "cpu_period",
+        "cpuset",
+        "pids_limit",
+        "networks",
+        "hostname",
+        "domainname",
+        "mac_address",
+        "dns",
+        "dns_opt",
+        "dns_search",
+        "labels",
+        "annotations",
+        "logging",
+        "extra_hosts",
+        "container_name",
+        "deploy",
+        "cap_drop",
+        "profiles",
+        "links",
+        "scale",
+        "pull_policy",
+        "tty",
+        "stdin_open",
+        "post_start",
+        "pre_stop",
+        "attach",
+        "develop",
+        "network_mode",
+        "pid",
+        "ipc",
+        "uts",
+        "userns_mode",
+        "cgroup",
+        "volumes_from",
+        "security_opt",
+        "secrets",
+        "configs",
+        "blkio_config",
+        "cpu_count",
+        "cpu_percent",
+        "cpu_rt_runtime",
+        "cpu_rt_period",
     }
-)  # fmt: skip
+)
 
 
 # Compose's ``build`` fields. A name not here is refused; the ones that read the host or the
 # network are value-checked in ``_build_violations``.
 _ALLOWED_BUILD_FIELDS = frozenset(
     {
-        "context", "dockerfile", "dockerfile_inline", "target", "args", "network", "labels",
-        "platforms", "tags", "pull", "no_cache", "shm_size", "ulimits", "extra_hosts",
-        "additional_contexts", "cache_from", "cache_to", "secrets", "ssh", "privileged",
-        "entitlements", "provenance", "sbom",
+        "context",
+        "dockerfile",
+        "dockerfile_inline",
+        "target",
+        "args",
+        "network",
+        "labels",
+        "platforms",
+        "tags",
+        "pull",
+        "no_cache",
+        "shm_size",
+        "ulimits",
+        "extra_hosts",
+        "additional_contexts",
+        "cache_from",
+        "cache_to",
+        "secrets",
+        "ssh",
+        "privileged",
+        "entitlements",
+        "provenance",
+        "sbom",
     }
-)  # fmt: skip
+)
 
 
 def _inside_source(path: Any, roots: tuple[str, ...], base: str | None = None) -> bool:
@@ -303,10 +386,17 @@ _HARDENING_SECURITY_OPTIONS = frozenset(
 )
 _ALLOWED_DEPLOY_FIELDS = frozenset(
     {
-        "mode", "replicas", "labels", "update_config", "rollback_config", "restart_policy",
-        "placement", "endpoint_mode", "resources",
+        "mode",
+        "replicas",
+        "labels",
+        "update_config",
+        "rollback_config",
+        "restart_policy",
+        "placement",
+        "endpoint_mode",
+        "resources",
     }
-)  # fmt: skip
+)
 _LOCAL_LOGGING_DRIVERS = frozenset({"", "json-file", "local", "none"})
 
 
@@ -336,7 +426,8 @@ def _deploy_violations(name: str, deploy: Any) -> list[str]:
         found.extend(
             f"{name}: deploy.resources.{key} field {field} is not allowed"
             for field in sorted(str(item) for item in section)
-            if field not in allowed[key] | ({"devices"} if key == "reservations" else set())
+            if field
+            not in allowed[key] | ({"devices"} if key == "reservations" else set())
             and not field.startswith("x-")
         )
     return found

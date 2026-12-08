@@ -861,7 +861,7 @@ def _declared_env_file_services(environment: ProvisionedEnvironment) -> set[str]
                 documents[path] = None
                 return None
             try:
-                document = yaml.load(text, Loader=_TagLoader)  # noqa: S506
+                document = yaml.load(text, Loader=_TagLoader)
             except yaml.YAMLError:
                 document = None
                 if "env_file" in text:
