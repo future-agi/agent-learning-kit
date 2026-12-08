@@ -871,12 +871,14 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         from .agent_reading import READ_AGENT
         from .reading_entry import run_reading_mode
 
-        # The reading's start line is how its start-up is timed, and nothing else in this process
-        # sets up logging, so its INFO lines would otherwise be dropped.
-        reading_log = logging.getLogger("fi.alk.harness.reading_entry")
-        reading_log.setLevel(logging.INFO)
-        if not logging.getLogger().handlers:
-            reading_log.addHandler(logging.StreamHandler())
+        # The reading's start and progress lines are how live progress and start-up are observed,
+        # and nothing else in this process sets up logging, so its INFO lines would otherwise be
+        # dropped.
+        for logger_name in ("fi.alk.harness.reading_entry", "fi.alk.harness.agent_reading"):
+            reading_log = logging.getLogger(logger_name)
+            reading_log.setLevel(logging.INFO)
+            if not logging.getLogger().handlers and not reading_log.handlers:
+                reading_log.addHandler(logging.StreamHandler())
         return run_reading_mode(
             replace(
                 READ_AGENT,

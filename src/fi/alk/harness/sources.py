@@ -38,6 +38,85 @@ class AgentSource(Protocol):
         """What to tell the model about where this agent's truth lives."""
 
 
+_IGNORED_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "node_modules",
+        "__pycache__",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".mastra",
+        ".cache",
+        ".parcel-cache",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".eggs",
+        ".vercel",
+        "coverage",
+    }
+)
+_LOCKFILES = frozenset(
+    {
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "uv.lock",
+        "poetry.lock",
+        "Pipfile.lock",
+        "Cargo.lock",
+        "composer.lock",
+        "Gemfile.lock",
+    }
+)
+_BINARY_SUFFIXES = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".svg",
+        ".bmp",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".eot",
+        ".otf",
+        ".mp3",
+        ".mp4",
+        ".wav",
+        ".ogg",
+        ".webm",
+        ".mov",
+        ".pdf",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".7z",
+        ".jar",
+        ".whl",
+        ".pyc",
+        ".pyo",
+        ".so",
+        ".dylib",
+        ".dll",
+        ".exe",
+        ".wasm",
+    }
+)
+_SMALL_REPO_FILE_LIMIT = 30
+
+
 @dataclass
 class RepoSource:
     """An agent that exists as source code on disk."""
@@ -58,16 +137,10 @@ class RepoSource:
     def servers(self) -> dict[str, Any]:
         return {}
 
-    def briefing(self) -> str:
+    def _indexed_files(self) -> tuple[list[str], list[str], bool]:
         from .backends.files import secret_text
         from .source_folder import SubfolderNotFound, agent_folder
 
-        ignored = {
-            ".git",
-            ".venv",
-            "node_modules",
-            "__pycache__",
-        }
         base = listed = self.root
         missing = False
         if self.subfolder:
@@ -77,19 +150,49 @@ class RepoSource:
             except SubfolderNotFound:
                 missing = True
         indexed: list[str] = []
+        lockfiles: list[str] = []
         for path in [] if missing else sorted(listed.rglob("*")):
             try:
                 relative = path.relative_to(base)
             except ValueError:
                 continue
-            if any(part in ignored for part in relative.parts) or not path.is_file():
+            if any(part in _IGNORED_DIRS for part in relative.parts) or not path.is_file():
                 continue
-            if secret_text(relative.as_posix()):
+            posix = relative.as_posix()
+            if secret_text(posix):
                 # A listed file is not named to the model, in the list or anywhere else.
                 continue
-            indexed.append(relative.as_posix())
+            if path.name in _LOCKFILES:
+                lockfiles.append(posix)
+                continue
+            if path.suffix.lower() in _BINARY_SUFFIXES:
+                continue
+            indexed.append(posix)
             if len(indexed) >= 240:
                 break
+        return indexed, lockfiles, missing
+
+    def _file_list_briefing(self, indexed: list[str], lockfiles: list[str]) -> str:
+        size_hint = (
+            " (small repository: batch related files with parallel Read calls and finish directly "
+            "without spawning agent_reader sub-agents)"
+            if 0 < len(indexed) <= _SMALL_REPO_FILE_LIMIT
+            else ""
+        )
+        lines = [
+            f"Start from this pre-indexed source/config file list ({len(indexed)} files){size_hint} "
+            "and read only relevant files:",
+            *(f"- {name}" for name in indexed),
+        ]
+        if lockfiles:
+            lines.append(
+                "Lockfiles present (do not Read — only note the package manager): "
+                + ", ".join(lockfiles)
+            )
+        return "\n".join(lines)
+
+    def briefing(self) -> str:
+        indexed, lockfiles, missing = self._indexed_files()
         return (
             f"This agent is a repository at {self.root}. Its truth is the source code: the tool "
             "registrations, the function signatures, the validation logic, and whatever holds "
@@ -97,8 +200,7 @@ class RepoSource:
             "code describes behaviour, and where they disagree the code wins. Never glob the "
             "entire repository: dependency caches such as .venv and node_modules are irrelevant. "
             f"{self._folder_note(missing)}"
-            "Start from this pre-indexed source/config file list and read only relevant files:\n"
-            + "\n".join(f"- {name}" for name in indexed)
+            f"{self._file_list_briefing(indexed, lockfiles)}"
         )
 
     def _folder_note(self, missing: bool) -> str:
@@ -128,10 +230,13 @@ class GitHubSource(RepoSource):
     kind: str = "github"
 
     def briefing(self) -> str:
+        indexed, lockfiles, missing = self._indexed_files()
         return (
             f"This agent was cloned from {self.url or 'GitHub'} into {self.root}. Its truth is "
             "the cloned source code: the tool registrations, function signatures, validation "
-            "logic, and whatever holds its data. Read it with Read, Glob and Grep."
+            "logic, and whatever holds its data. Read it with Read, Glob and Grep. "
+            f"{self._folder_note(missing)}"
+            f"{self._file_list_briefing(indexed, lockfiles)}"
         )
 
 

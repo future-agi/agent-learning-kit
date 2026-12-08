@@ -123,7 +123,11 @@ def refuse_a_model_we_cannot_afford(model: str) -> None:
 
 def behind_gateway(model: str) -> bool:
     """Whether this model is reached through Agent Command Center rather than the CLI's own route."""
-    return agentcc.gateway() is not None and "claude" not in (model or "").lower()
+    has_gateway = agentcc.gateway() is not None or bool(
+        os.environ.get("ALK_CLAUDE_GATEWAY_URL", "").strip()
+        and os.environ.get("ALK_CLAUDE_GATEWAY_API_KEY", "").strip()
+    )
+    return has_gateway and "claude" not in (model or "").lower()
 
 
 def gateway_wire_model(model: str) -> str:
@@ -145,6 +149,27 @@ _OTHER_CLAUDE_ROUTES = (
     "CLAUDE_CODE_USE_GATEWAY",
     "ANTHROPIC_UNIX_SOCKET",
 )
+
+
+def _gateway_common_env(wire: str) -> dict[str, str]:
+    """Shared gateway flags that keep prompts cache-stable and non-Claude windows declared."""
+    env = {
+        **dict.fromkeys(_OTHER_CLAUDE_ROUTES, ""),
+        "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+        "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING": "1",
+        "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+        # Non-Claude models otherwise receive per-turn `<total_tokens>N tokens left</total_tokens>`
+        # mid-conversation system notes, mutating Gemini's systemInstruction prefix every turn and
+        # defeating implicit prompt caching.
+        "CLAUDE_CODE_TOTAL_TOKENS_REMINDER": "off",
+    }
+    if "claude" not in wire.lower():
+        # The SDK cannot look up a non-Claude context window, so it is declared.
+        env["CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT"] = "1"
+        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = os.environ.get(
+            "ALK_HARNESS_MAX_CONTEXT_TOKENS", "1000000"
+        )
+    return env
 
 
 def provider_env(model: str | None = None) -> dict[str, str]:
@@ -171,18 +196,7 @@ def provider_env(model: str | None = None) -> dict[str, str]:
             "ANTHROPIC_BASE_URL": gateway.base_url,
             # ClaudeAgentOptions.env is merged over the parent's, so a parent's Vertex flag must be undone.
             "CLAUDE_CODE_USE_VERTEX": "0",
-            **dict.fromkeys(_OTHER_CLAUDE_ROUTES, ""),
-            # The SDK cannot look up a non-Claude context window, so it is declared.
-            **(
-                {}
-                if "claude" in wire.lower()
-                else {
-                    "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT": "1",
-                    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": os.environ.get(
-                        "ALK_HARNESS_MAX_CONTEXT_TOKENS", "1000000"
-                    ),
-                }
-            ),
+            **_gateway_common_env(wire),
             "ANTHROPIC_MODEL": wire,
             "ANTHROPIC_DEFAULT_SONNET_MODEL": wire,
             "ANTHROPIC_DEFAULT_OPUS_MODEL": wire,
@@ -190,14 +204,6 @@ def provider_env(model: str | None = None) -> dict[str, str]:
             "ANTHROPIC_SMALL_FAST_MODEL": wire,
             "CLAUDE_CODE_SUBAGENT_MODEL": wire,
         }
-    env = {
-        "ANTHROPIC_MODEL": chosen,
-        "ANTHROPIC_DEFAULT_SONNET_MODEL": chosen,
-        "ANTHROPIC_DEFAULT_OPUS_MODEL": chosen,
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL": chosen,
-        "ANTHROPIC_SMALL_FAST_MODEL": chosen,
-        "CLAUDE_CODE_SUBAGENT_MODEL": chosen,
-    }
     gateway_url = os.environ.get("ALK_CLAUDE_GATEWAY_URL", "").strip()
     gateway_key = os.environ.get("ALK_CLAUDE_GATEWAY_API_KEY", "").strip()
     if bool(gateway_url) != bool(gateway_key):
@@ -206,19 +212,29 @@ def provider_env(model: str | None = None) -> dict[str, str]:
             "must be configured together"
         )
     if gateway_url:
-        env.update(
-            {
-                "CLAUDE_CODE_USE_VERTEX": "",
-                **dict.fromkeys(_OTHER_CLAUDE_ROUTES, ""),
-                "ANTHROPIC_API_KEY": "",
-                "ANTHROPIC_BASE_URL": gateway_url.rstrip("/"),
-                "ANTHROPIC_AUTH_TOKEN": gateway_key,
-                "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
-                "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING": "1",
-                "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
-            }
-        )
-        return env
+        wire = gateway_wire_model(chosen)
+        return {
+            "ANTHROPIC_MODEL": wire,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": wire,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": wire,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": wire,
+            "ANTHROPIC_SMALL_FAST_MODEL": wire,
+            "CLAUDE_CODE_SUBAGENT_MODEL": wire,
+            "CLAUDE_CODE_USE_VERTEX": "",
+            "ANTHROPIC_API_KEY": "",
+            "ANTHROPIC_BASE_URL": gateway_url.rstrip("/"),
+            "ANTHROPIC_AUTH_TOKEN": gateway_key,
+            **_gateway_common_env(wire),
+        }
+
+    env = {
+        "ANTHROPIC_MODEL": chosen,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": chosen,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": chosen,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": chosen,
+        "ANTHROPIC_SMALL_FAST_MODEL": chosen,
+        "CLAUDE_CODE_SUBAGENT_MODEL": chosen,
+    }
 
     env["CLAUDE_CODE_USE_VERTEX"] = "1"
     env.update(dict.fromkeys(_OTHER_CLAUDE_ROUTES, ""))
