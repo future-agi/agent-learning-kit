@@ -835,3 +835,291 @@ def test_dropping_ambient_capabilities_never_raises(monkeypatch):
     monkeypatch.setattr(privilege, "_clear_ambient_capabilities", fails)
     monkeypatch.setattr(privilege.sys, "platform", "linux")
     assert privilege.drop_ambient_capabilities() is False
+
+
+_REQUIRES_ISOLATION_CONTAINER = pytest.mark.skipif(
+    os.geteuid() != 0 or not _user_exists("svc-agent") or not _user_exists("svc-control"),
+    reason="requires root and svc-control/svc-agent users (hosted isolation container)",
+)
+
+
+def _run_as_svc_agent(script: str, *args: str) -> dict[str, object]:
+    import json
+    import subprocess
+
+    agent = pwd.getpwnam("svc-agent")
+    kwargs = pr._as_declared_user({"user": agent.pw_uid, "group": agent.pw_gid})
+    done = subprocess.run(
+        [sys.executable, "-c", script, *args],
+        capture_output=True,
+        text=True,
+        **kwargs,
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.strip())
+
+
+def _chown_tree(root: Path, uid: int, gid: int) -> None:
+    os.chown(root, uid, gid)
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames:
+            os.chown(os.path.join(dirpath, name), uid, gid)
+        for name in filenames:
+            os.chown(os.path.join(dirpath, name), uid, gid)
+
+
+@_REQUIRES_ISOLATION_CONTAINER
+def test_agent_user_cannot_read_svc_control_environ(per_user):
+    import subprocess
+
+    control = pwd.getpwnam("svc-control")
+    control_proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys, time; sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(30)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        user=control.pw_uid,
+        group=control.pw_gid,
+        env={"PATH": os.environ.get("PATH", "/usr/bin"), "ALK_CONTROL_SECRET": "control-only-secret"},
+    )
+    try:
+        assert control_proc.stdout is not None
+        assert control_proc.stdout.readline() == "ready\n"
+        probe = (
+            "import json, os, sys\n"
+            "pid = int(sys.argv[1])\n"
+            "out = {}\n"
+            "try:\n"
+            "    open(f'/proc/{pid}/environ').read()\n"
+            "    out['environ'] = 'read'\n"
+            "except PermissionError:\n"
+            "    out['environ'] = 'PermissionError'\n"
+            "try:\n"
+            "    os.kill(pid, 0)\n"
+            "    out['kill'] = 'allowed'\n"
+            "except PermissionError:\n"
+            "    out['kill'] = 'PermissionError'\n"
+            "status = open('/proc/self/status').read()\n"
+            "out['no_new_privs'] = next((l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('NoNewPrivs:')), '')\n"
+            "out['cap_eff'] = next((l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('CapEff:')), '')\n"
+            "print(json.dumps(out))\n"
+        )
+        results = _run_as_svc_agent(probe, str(control_proc.pid))
+        assert results["environ"] == "PermissionError"
+        assert results["kill"] == "PermissionError"
+        assert results["no_new_privs"] == "1"
+        assert results["cap_eff"] == "0000000000000000"
+    finally:
+        control_proc.terminate()
+        control_proc.wait(timeout=5)
+
+
+@_REQUIRES_ISOLATION_CONTAINER
+def test_real_staging_layout_ownership_and_permissions(per_user):
+    import uuid
+    from fi.alk.harness import releases
+    from fi.alk.harness.actors import ACTOR_RULES_FILE, ACTORS_FILE
+
+    work_root = Path("/work")
+    assert work_root.is_dir()
+    control = pwd.getpwnam("svc-control")
+    work_stat = work_root.stat()
+    assert work_stat.st_uid == control.pw_uid
+    assert (work_stat.st_mode & 0o777) == 0o755
+
+    run_dir = work_root / f"iso-staging-{uuid.uuid4().hex[:8]}"
+    try:
+        source_dir = run_dir / "source"
+        source_dir.mkdir(parents=True)
+        agent_py = source_dir / "agent.py"
+        agent_py.write_text("print('agent')\n", encoding="utf-8")
+
+        bundle_dir = run_dir / "environment-bundle"
+        checks_dir = bundle_dir / "suite" / "scenarios" / "s1" / "checks"
+        verifier_dir = bundle_dir / "verifier"
+        checks_dir.mkdir(parents=True)
+        verifier_dir.mkdir(parents=True)
+        check_file = checks_dir / "c.py"
+        check_file.write_text("def check(): return 1.0\n", encoding="utf-8")
+        verifier_file = verifier_dir / "v.py"
+        verifier_file.write_text("SECRET = 'grader'\n", encoding="utf-8")
+        actors = bundle_dir / ACTORS_FILE
+        actors.write_text('{"actors": []}\n', encoding="utf-8")
+        actor_rules = bundle_dir / ACTOR_RULES_FILE
+        actor_rules.write_text('{"rules": []}\n', encoding="utf-8")
+
+        os.chmod(run_dir, 0o755)
+        os.chmod(source_dir, 0o755)
+        os.chmod(agent_py, 0o644)
+        os.chmod(bundle_dir, 0o755)
+        hosted_entrypoint.close_actor_files(bundle_dir, chown=lambda p, u, g: os.chown(p, control.pw_uid, control.pw_gid))
+        releases._restrict_tree_permissions(bundle_dir / "suite")
+        releases._restrict_tree_permissions(verifier_dir)
+        _chown_tree(run_dir, control.pw_uid, control.pw_gid)
+
+        probe = (
+            "import json, pathlib, sys\n"
+            "work_root, agent_py, checks_dir, *blocked = sys.argv[1:]\n"
+            "out = {'agent_py': pathlib.Path(agent_py).read_text(encoding='utf-8').strip()}\n"
+            "for target in [str(pathlib.Path(work_root) / 'probe.txt'), str(pathlib.Path(checks_dir) / 'tamper.py')]:\n"
+            "    try:\n"
+            "        pathlib.Path(target).write_text('x', encoding='utf-8')\n"
+            "        out[target] = 'wrote'\n"
+            "    except PermissionError:\n"
+            "        out[target] = 'PermissionError'\n"
+            "for path in blocked:\n"
+            "    try:\n"
+            "        pathlib.Path(path).read_text(encoding='utf-8')\n"
+            "        out[path] = 'read'\n"
+            "    except PermissionError:\n"
+            "        out[path] = 'PermissionError'\n"
+            "print(json.dumps(out))\n"
+        )
+        blocked_paths = [str(actors), str(actor_rules), str(check_file), str(verifier_file)]
+        results = _run_as_svc_agent(probe, str(work_root), str(agent_py), str(checks_dir), *blocked_paths)
+        assert results["agent_py"] == "print('agent')"
+        assert results[str(work_root / "probe.txt")] == "PermissionError"
+        assert results[str(checks_dir / "tamper.py")] == "PermissionError"
+        for path in blocked_paths:
+            assert results[path] == "PermissionError"
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+
+@_REQUIRES_ISOLATION_CONTAINER
+def test_rl_serve_loop_under_per_user_isolation(monkeypatch, per_user):
+    import json
+    import socket
+    import subprocess
+    import time
+    import urllib.request
+    import uuid
+    from fi.alk.environments import designed, retail
+    from fi.alk.harness import releases
+    from fi.alk.harness.suite_splits import split_suite
+
+    control = pwd.getpwnam("svc-control")
+    run_dir = Path("/work") / f"iso-rl-{uuid.uuid4().hex[:8]}"
+    server = None
+    try:
+        staged = run_dir / "staged"
+        here = Path(retail.__file__).parent
+        with monkeypatch.context() as m:
+            m.delenv("ALK_HANDLER_ISOLATION", raising=False)
+            designed.build_environment(here, staged / "environment")
+            designed.build_suite(here, staged / "suite", staged / "environment")
+        roster = dict(split_suite(staged / "suite"))
+        os.chmod(run_dir, 0o755)
+        os.chmod(staged, 0o755)
+        releases._restrict_tree_permissions(staged / "suite")
+        _chown_tree(run_dir, control.pw_uid, control.pw_gid)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        token = f"iso-rl-token-{uuid.uuid4().hex}"
+        src_root = str(Path(__file__).resolve().parents[2] / "src")
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin"),
+            "HOME": control.pw_dir,
+            "PYTHONPATH": src_root,
+            "ALK_SANDBOX_HOST": "127.0.0.1",
+            "ALK_SANDBOX_PORT": str(port),
+            "ALK_SANDBOX_TOKEN": token,
+            "ALK_SANDBOX_ROOT": str(run_dir),
+            "ALK_SANDBOX_RL_SERVE": "1",
+            privilege.ISOLATION_ENV: "required",
+        }
+        cmd = [
+            "setpriv",
+            f"--reuid={control.pw_uid}",
+            f"--regid={control.pw_gid}",
+            "--clear-groups",
+            "--inh-caps=+chown,+dac_override,+fowner,+kill,+setgid,+setuid",
+            "--ambient-caps=+chown,+dac_override,+fowner,+kill,+setgid,+setuid",
+            sys.executable,
+            "-m",
+            "fi.alk.harness.sandbox_server",
+        ]
+        server = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        base_url = f"http://127.0.0.1:{port}"
+        auth_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+        health = None
+        for _ in range(50):
+            if server.poll() is not None:
+                out, err = server.communicate(timeout=2)
+                pytest.fail(f"sandbox_server exited early ({server.returncode}):\n{out}\n{err}")
+            try:
+                with urllib.request.urlopen(f"{base_url}/health", timeout=1) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                break
+            except Exception:
+                time.sleep(0.1)
+        assert health is not None, "sandbox_server /health did not become ready"
+        assert health["isolation"] == "per_user", health
+
+        serve_req = urllib.request.Request(
+            f"{base_url}/rl/serve",
+            data=json.dumps({"environment": "retail", "bundle_root": str(staged), "roster": roster}).encode("utf-8"),
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(serve_req, timeout=10) as resp:
+            served = json.loads(resp.read().decode("utf-8"))
+        assert resp.status == 200
+        assert served["environment"] == "retail"
+        assert served["tasks"] > 0
+
+        list_req = urllib.request.Request(f"{base_url}/list_environments", headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(list_req, timeout=5) as resp:
+            envs = json.loads(resp.read().decode("utf-8"))
+        assert "retail" in envs
+
+        sess_req = urllib.request.Request(
+            f"{base_url}/create_session",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(sess_req, timeout=5) as resp:
+            sess_body = resp.read().decode("utf-8")
+        assert resp.status == 200
+        assert "data:" in sess_body
+
+        probe = (
+            "import json, os, sys\n"
+            "pid, suite_dir = int(sys.argv[1]), sys.argv[2]\n"
+            "out = {}\n"
+            "try:\n"
+            "    open(f'/proc/{pid}/environ').read()\n"
+            "    out['environ'] = 'read'\n"
+            "except PermissionError:\n"
+            "    out['environ'] = 'PermissionError'\n"
+            "try:\n"
+            "    os.kill(pid, 0)\n"
+            "    out['kill'] = 'allowed'\n"
+            "except PermissionError:\n"
+            "    out['kill'] = 'PermissionError'\n"
+            "try:\n"
+            "    os.listdir(suite_dir)\n"
+            "    out['suite'] = 'read'\n"
+            "except PermissionError:\n"
+            "    out['suite'] = 'PermissionError'\n"
+            "status = open('/proc/self/status').read()\n"
+            "out['no_new_privs'] = next((l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('NoNewPrivs:')), '')\n"
+            "out['cap_eff'] = next((l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('CapEff:')), '')\n"
+            "print(json.dumps(out))\n"
+        )
+        results = _run_as_svc_agent(probe, str(server.pid), str(staged / "suite"))
+        assert results["environ"] == "PermissionError"
+        assert results["kill"] == "PermissionError"
+        assert results["suite"] == "PermissionError"
+        assert results["no_new_privs"] == "1"
+        assert results["cap_eff"] == "0000000000000000"
+    finally:
+        if server is not None and server.poll() is None:
+            server.terminate()
+            server.wait(timeout=5)
+        shutil.rmtree(run_dir, ignore_errors=True)
