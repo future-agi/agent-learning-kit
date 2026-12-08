@@ -364,6 +364,18 @@ def _sandbox_command(
     return stdout
 
 
+# Exits 0 only when `passwd -S root` printed a status line and it reads locked. As a non-root user `passwd -S root`
+# writes nothing to stdout, so an empty input must fail rather than pass.
+ROOT_LOCK_AWK = '{seen = 1; bad = ($2 != "L" && $2 != "LK")} END {exit (!seen || bad)}'
+
+# Base checks that must run as a user other than svc-control: only root can read root's password status.
+BASE_CHECK_USERS = {"root-locked-and-no-su-setuid": "root"}
+
+
+def _base_check_user(label: str) -> str:
+    return BASE_CHECK_USERS.get(label, "svc-control")
+
+
 def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> list[tuple[str, str]]:
     checks: list[tuple[str, str]] = [
         (
@@ -405,7 +417,7 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
         (
             "root-locked-and-no-su-setuid",
             (
-                "passwd -S root | awk '{exit ($2 != \"L\" && $2 != \"LK\")}' && "
+                f"passwd -S root | awk '{ROOT_LOCK_AWK}' && "
                 "test ! -u /bin/su && test ! -u /usr/bin/newgrp && test ! -u /usr/bin/chsh"
             ),
         ),
@@ -702,7 +714,7 @@ def certify_template(
         checks.append("binary-uv")
 
         for label, command in _base_checks(catalog, compose_profile=compose_profile):
-            _sandbox_command(sandbox, command, label=label)
+            _sandbox_command(sandbox, command, label=label, user=_base_check_user(label))
             checks.append(label)
         _sandbox_command(
             sandbox,

@@ -293,3 +293,35 @@ def test_the_browser_check_fails_a_browser_it_should_not_certify(
 ):
     result = _run_browser_check(script, tmp_path, **case)
     assert result.returncode != 0
+
+
+def _root_lock_probe(script) -> str:
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    command = dict(script._base_checks(catalog))["root-locked-and-no-su-setuid"]
+    # The root-lock half only; the setuid half reads this machine's own files.
+    return command.split(" && test ", 1)[0]
+
+
+@pytest.mark.parametrize(
+    ("status", "passes"),
+    [
+        ("root L 2024-01-01 0 99999 7 -1\n", True),
+        ("root LK 2024-01-01 0 99999 7 -1\n", True),
+        ("root P 2024-01-01 0 99999 7 -1\n", False),  # a usable password
+        ("root NP 2024-01-01 0 99999 7 -1\n", False),  # no password at all
+        ("", False),  # what a non-root user sees: passwd prints only to stderr
+    ],
+)
+def test_the_root_lock_probe_passes_only_a_locked_root(script, status, passes):
+    probe = _root_lock_probe(script)
+    assert probe.startswith("passwd -S root | ")
+    shell = probe.replace("passwd -S root", "printf '%s' \"$STATUS\"", 1)
+    result = subprocess.run(["sh", "-c", shell], env={**os.environ, "STATUS": status}, check=False)
+    assert (result.returncode == 0) is passes
+
+
+def test_the_root_lock_probe_runs_as_root_and_the_rest_as_svc_control(script):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    users = {label: script._base_check_user(label) for label, _ in script._base_checks(catalog)}
+    assert users.pop("root-locked-and-no-su-setuid") == "root"
+    assert set(users.values()) == {"svc-control"}
