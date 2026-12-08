@@ -3350,7 +3350,7 @@ def scenario_tools(
         # Bring scenarios already on disk that name this sub-goal into step with it.
         restated = refresh_check(destination, sub_goal)
         # A rewritten check can break scenarios proved against the old one.
-        broken = _no_longer_hold(destination, catalogue, restated, world_root)
+        broken = await asyncio.to_thread(_no_longer_hold, destination, catalogue, restated, world_root)
         reword = "; ".join(
             one
             for one in (
@@ -4004,7 +4004,8 @@ def scenario_tools(
                 )
         if said := await _attached_unproved(args, attached, catalogue, postgres_proof):
             return _refuse(said)
-        result = accept_scenario(
+        result = await asyncio.to_thread(
+            accept_scenario,
             args,
             world_root=world_root,
             catalogue=catalogue,
@@ -5090,10 +5091,11 @@ def scenario_tools(
             problem = _off_its_deal(str(args.get("deal") or "").strip(), held, held.coverage or {})
             if problem:
                 return _err(f"Not changed. {problem}")
-            return renamed(held, name)
+            return await renamed(held, name)
 
-    def renamed(held: Scenario, name: str) -> dict[str, Any]:
-        result = accept_scenario(
+    async def renamed(held: Scenario, name: str) -> dict[str, Any]:
+        result = await asyncio.to_thread(
+            accept_scenario,
             {**held.model_dump(), "name": name},
             world_root=world_root,
             catalogue=catalogue,

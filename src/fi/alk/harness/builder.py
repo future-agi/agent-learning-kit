@@ -256,8 +256,12 @@ def suite_server(
             if scenario is None:
                 lines.append(f"{name}: not in the suite")
                 continue
-            proof = prove(scenario, catalogue, out, postgres_only=attached_tools(out), as_written=True)
-            record_proof(out, proof_key(scenario), proof, solution_steps=len(scenario.solution))
+            proof = await asyncio.to_thread(
+                prove, scenario, catalogue, out, postgres_only=attached_tools(out), as_written=True
+            )
+            await asyncio.to_thread(
+                record_proof, out, proof_key(scenario), proof, solution_steps=len(scenario.solution)
+            )
             if proof.postgres_only and proof.holds:
                 said = (
                     await asyncio.to_thread(postgres_proof, scenario, catalogue)
@@ -320,7 +324,9 @@ def suite_server(
     )
     async def check_health(args: dict[str, Any]) -> dict[str, Any]:
         current = contract_of(out)
-        problems = suite_health(current, out, kept, prove_all=bool(args.get("prove")), sealed=sealed)
+        problems = await asyncio.to_thread(
+            suite_health, current, out, kept, prove_all=bool(args.get("prove")), sealed=sealed
+        )
         return _ok("Healthy: nothing broken found." if not problems else "\n".join(problems))
 
     @tool(

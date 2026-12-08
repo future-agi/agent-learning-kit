@@ -1854,7 +1854,9 @@ class HostedChatRuntime:
                 ["no contract is saved"] if not has_contract
                 else ["no world is saved"] if not has_world
                 else ["no scenarios are saved"] if not kept
-                else suite_health(contract, self.workspace, kept, prove_all=True, sealed=False)
+                else await asyncio.to_thread(
+                    suite_health, contract, self.workspace, kept, prove_all=True, sealed=False
+                )
             )
             if not missing and len(kept) < asked:
                 missing = [
@@ -1868,7 +1870,7 @@ class HostedChatRuntime:
                 ]
             if not missing and self.reviewed is not None:
                 try:
-                    self.reviewed.check_complete(kept, self.workspace)
+                    await asyncio.to_thread(self.reviewed.check_complete, kept, self.workspace)
                 except ReleaseError as exc:
                     missing = [str(exc)]
             if missing:

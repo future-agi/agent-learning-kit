@@ -6063,3 +6063,184 @@ def test_a_saved_world_never_overwrites_the_sealed_v2_bundle_with_a_session_expo
     runtime._after_saved(world_changed=True)
 
     assert bool(calls) is exported
+
+
+def _run_with_heartbeat(coro_factory):
+    """Run an async tool call alongside a periodic heartbeat task and return (result, tick_count)."""
+
+    async def runner():
+        ticks = 0
+        done = asyncio.Event()
+
+        async def heartbeat():
+            nonlocal ticks
+            while not done.is_set():
+                await asyncio.sleep(0.02)
+                ticks += 1
+
+        task = asyncio.create_task(heartbeat())
+        try:
+            result = await coro_factory()
+        finally:
+            done.set()
+            await task
+        return result, ticks
+
+    return asyncio.run(runner())
+
+
+def test_finish_build_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import Proof, record_proof
+
+    class LiveBuildClient(BuilderClient):
+        def __init__(self):
+            super().__init__()
+            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+
+        async def overview(self):
+            return {}
+
+    monkeypatch.setenv("ALK_HARNESS", "claude")
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    builder:\n      enabled: true\n",
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "authoring"
+    workspace.mkdir()
+    runtime = HostedChatRuntime(
+        client=LiveBuildClient(),  # type: ignore[arg-type]
+        policy=load_chat_policy(policy),
+        workspace=workspace,
+        source=tmp_path,
+        job={"metadata": {"agent_name": "demo"}, "scenario_count": 1},
+    )
+    stage = asyncio.run(runtime._open_builder())
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+    kept = [SimpleNamespace(name="case-0", scenario_key="case-0")]
+    record_proof(
+        workspace,
+        "case-0",
+        Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+        solution_steps=1,
+    )
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+    monkeypatch.setattr(runtime, "_after_saved", lambda **kwargs: None)
+    monkeypatch.setattr(scenario_tools, "load_scenarios", lambda path: kept)
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_suite_health(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.15)
+        return []
+
+    monkeypatch.setattr(builder, "suite_health", slow_suite_health)
+
+    said, ticks = _run_with_heartbeat(lambda: finish.handler({}))
+    assert not said.get("is_error")
+    assert seen_tids and seen_tids[0] != main_tid
+    assert ticks >= 3
+
+
+def test_check_health_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    root = _suite(tmp_path, "adds-a-big-mac")
+    server = builder.suite_server(root, load_scenarios(root))
+    check = next(one for one in server.tools if one.name == "check_health")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_suite_health(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.15)
+        return []
+
+    monkeypatch.setattr(builder, "suite_health", slow_suite_health)
+
+    said, ticks = _run_with_heartbeat(lambda: check.handler({"prove": True}))
+    assert "Healthy" in said["content"][0]["text"]
+    assert seen_tids and seen_tids[0] != main_tid
+    assert ticks >= 3
+
+
+def test_prove_scenarios_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    root = _suite(tmp_path, "adds-a-big-mac")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.15)
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(prove_mod, "prove", slow_prove)
+    server = builder.suite_server(root, load_scenarios(root))
+    prove_tool = next(one for one in server.tools if one.name == "prove_scenarios")
+
+    said, ticks = _run_with_heartbeat(lambda: prove_tool.handler({"names": ["adds-a-big-mac"]}))
+    assert "adds-a-big-mac: holds" in said["content"][0]["text"]
+    assert seen_tids and seen_tids[0] != main_tid
+    assert ticks >= 3
+
+
+def test_submit_scenario_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness import scenario_tools
+
+    root = _suite(tmp_path, "adds-a-big-mac")
+    contract = builder.contract_of(root)
+    assert contract is not None
+    server, _kept = scenario_tools.scenario_tools(contract, root, root, wanted=5)
+    submit = next(one for one in server.tools if one.name == "submit_scenario")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_accept(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.15)
+        return {"content": [{"type": "text", "text": "Kept."}]}
+
+    monkeypatch.setattr(scenario_tools, "accept_scenario", slow_accept)
+
+    payload = {
+        "name": "new-case",
+        "kind": "happy_path",
+        "persona": {"name": "Sam Patel", "goal": "Add a Big Mac", "tone": "calm"},
+        "opening": "Hi, can I get a Big Mac?",
+        "setup": [],
+        "ready_check": "return True",
+        "solution": [],
+        "check": "return True",
+        "sub_goals": [],
+        "negative_controls": [],
+    }
+    said, ticks = _run_with_heartbeat(lambda: submit.handler(payload))
+    assert "Kept." in said["content"][0]["text"]
+    assert seen_tids and seen_tids[0] != main_tid
+    assert ticks >= 3
