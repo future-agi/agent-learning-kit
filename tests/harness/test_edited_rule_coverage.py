@@ -425,3 +425,76 @@ def test_scenario_add_sub_goal_normalizes_and_clears_untestable(tmp_path):
     handlers_reopened = _native_world_setup(tmp_path, contract)
     assert not _is_err(asyncio.run(handlers_reopened["save_world"]({})))
     assert load_untestable_rules(tmp_path) == []
+
+
+def test_save_scenarios_refuses_zero_task_sub_goals_and_accepts_worker_alongside_task(tmp_path):
+    from fi.alk.harness.contract import DeclaredWorker
+
+    rule = "Confirm customer identity before cancelling an order."
+    rid = rule_id(rule)
+    contract = AgentContract(
+        agent="orders",
+        modality="chat",
+        conversational=True,
+        tools=[],
+        workers=[DeclaredWorker(id="triage", name="Triage worker")],
+        real_use_cases=["Cancel an order"],
+        hard_constraints=[rule],
+        amendments=[f"rule reworded — {rule}: updated policy"],
+    )
+    handlers = _native_world_setup(tmp_path, contract)
+    assert not _is_err(
+        asyncio.run(
+            handlers["add_sub_goal"](
+                {
+                    "name": "triage_checked_order",
+                    "what": "Triage worker checks order",
+                    "subject": "worker:triage",
+                    "judged": _judged("triage checks the order."),
+                    "covers_rules": [rid],
+                }
+            )
+        )
+    )
+    assert not _is_err(
+        asyncio.run(
+            handlers["add_sub_goal"](
+                {
+                    "name": "order_cancelled_cleanly",
+                    "what": "Agent handles cancellation politely",
+                    "subject": "task",
+                    "judged": _judged("the agent handles cancellation politely."),
+                }
+            )
+        )
+    )
+    assert not _is_err(asyncio.run(handlers["save_world"]({})))
+
+    cat = load_catalogue(tmp_path)
+    s_only_worker = Scenario(
+        name="cancel_worker_only",
+        instruction="Ask to cancel order 100.",
+        sub_goals=["triage_checked_order"],
+        solution=[Step(tool="cancel_order", arguments={"order_id": "100"})],
+        persona=_persona(),
+        use_case="Cancel an order",
+        branch="happy_path",
+    )
+    write_scenarios([s_only_worker], tmp_path, cat)
+    server, _kept = scenario_tools(contract, tmp_path, tmp_path, wanted=1)
+    s_handlers = _handlers(server)
+
+    refused = asyncio.run(s_handlers["save_scenarios"]({}))
+    assert _is_err(refused)
+    assert "0 'task' sub-goals" in _text(refused)
+    assert "cancel_worker_only" in _text(refused)
+
+    # Adding a `task` sub-goal alongside `worker:triage` succeeds.
+    s_with_task = s_only_worker.model_copy(
+        update={"sub_goals": ["triage_checked_order", "order_cancelled_cleanly"]}
+    )
+    write_scenarios([s_with_task], tmp_path, cat)
+    server2, _kept2 = scenario_tools(contract, tmp_path, tmp_path, wanted=1)
+    s_handlers2 = _handlers(server2)
+    saved = asyncio.run(s_handlers2["save_scenarios"]({}))
+    assert not _is_err(saved), _text(saved)

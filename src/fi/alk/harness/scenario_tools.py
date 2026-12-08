@@ -2896,6 +2896,21 @@ def rule_coverage_problems(
     return problems
 
 
+def task_sub_goal_problems(kept: list[Scenario], catalogue: Catalogue) -> list[str]:
+    """Return problems for any kept scenario that has 0 ``task`` sub-goals."""
+    task_names = {
+        sg.name for sg in catalogue.sub_goals if (getattr(sg, "subject", "task") or "task") == "task"
+    }
+    problems: list[str] = []
+    for one in kept:
+        if not any(name in task_names for name in one.sub_goals):
+            problems.append(
+                f"scenario {one.name!r} has 0 'task' sub-goals (sub_goals={list(one.sub_goals)}). "
+                "Add at least one sub-goal with subject='task' (keep a task sub-goal beside worker ones)."
+            )
+    return problems
+
+
 def not_ready(
     kept: list[Scenario],
     wanted: int,
@@ -2943,6 +2958,7 @@ def not_ready(
             "no sub-goal is used by more than one scenario, so nothing rolls up across the "
             "suite. Reuse the catalogue where the same thing is being checked."
         )
+    problems.extend(task_sub_goal_problems(kept, catalogue))
     problems.extend(rule_coverage_problems(kept, catalogue, contract, untestable_rules))
     return problems
 
@@ -5000,6 +5016,13 @@ def scenario_tools(
         # persistence and not a second opinion: refusing here left proved work in memory only,
         # which is how a suite that asked for fifty and reached twenty-eight saved nothing at all.
         # What is off about the suite is said, not enforced.
+        task_problems = task_sub_goal_problems(kept, catalogue)
+        if task_problems:
+            return _err(
+                "Not saved. Every scenario must have at least one 'task' sub-goal (subject='task'):\n  - "
+                + "\n  - ".join(task_problems)
+                + "\nAdd a 'task' sub-goal (keep a task sub-goal beside worker ones), then call save_scenarios again."
+            )
         untestable = load_untestable_rules(world_root)
         rule_problems = rule_coverage_problems(kept, catalogue, contract, untestable)
         if rule_problems:
