@@ -4,6 +4,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Hosted authoring tools (`finish_build`, `check_health`, `prove_scenarios`, `submit_scenario`, `edit_scenario`,
+  `add_sub_goal`, `report_update`, composition/environment sealing) now run blocking proof and health checks in worker
+  threads via `fi.alk.harness.progress.run_blocking_with_progress` with bounded per-call budgets and periodic
+  keepalives so long builds (>600 s) stay responsive and refresh the stage idle timer without hiding hung steps.
+  Concurrent `proofs.json` and `written.jsonl` writes across parallel slice writers are now serialized with locks.
 - New async trainer SDK (`fi.alk.trainer_async`) and trainer adapters for TRL 1.19, veRL 0.9 and the Tinker cookbook
   0.8 (`fi.alk.trainer_adapters`, extras `trainer-trl`, `trainer-verl`, `trainer-tinker`). An ungraded or lost
   episode never moves an update. Each adapter caps its live sessions per process. The organisation's 20 live sessions

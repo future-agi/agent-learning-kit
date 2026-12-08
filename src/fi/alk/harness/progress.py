@@ -66,7 +66,10 @@ def progress_bridge_factory_scope(
 
 
 class AsyncProgressBridge:
-    """Thread-safe bridge from synchronous progress callbacks to an async event emitter."""
+    """Thread-safe bridge from synchronous progress callbacks to an async event emitter.
+
+    Must be constructed inside a running event loop unless an explicit ``loop`` is provided.
+    """
 
     def __init__(
         self,
@@ -77,7 +80,14 @@ class AsyncProgressBridge:
     ) -> None:
         self._emit = emit
         self._on_timestamp = on_timestamp
-        self._loop = loop or asyncio.get_running_loop()
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    "AsyncProgressBridge requires a running event loop or an explicit loop argument"
+                ) from exc
+        self._loop = loop
         self._pending: list[Future[Any]] = []
         self._lock = threading.Lock()
 
@@ -137,6 +147,7 @@ async def run_blocking_with_progress(
     func: Callable[..., T],
     /,
     *args: Any,
+    max_duration_seconds: float,
     on_progress: ProgressReporter | None = None,
     bridge: AsyncProgressBridge | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
@@ -144,21 +155,41 @@ async def run_blocking_with_progress(
     keepalive_interval: float = 30.0,
     **kwargs: Any,
 ) -> T:
-    """Run a blocking callable in a worker thread with context progress and periodic keepalives."""
+    """Run a blocking callable in a worker thread with context progress, keepalives, and a max budget."""
+    if max_duration_seconds <= 0:
+        raise ValueError(f"max_duration_seconds must be positive, got {max_duration_seconds}")
+
     async with active_progress(
         on_progress=on_progress,
         bridge=bridge,
         progress_factory=progress_factory,
     ) as reporter:
+        expired = threading.Event()
+
+        def _scoped_reporter(message: str) -> None:
+            if not expired.is_set() and reporter is not None:
+                reporter(message)
+
+        active_reporter = _scoped_reporter if reporter is not None else None
 
         def _run() -> T:
-            with progress_scope(reporter):
+            with progress_scope(active_reporter):
                 return func(*args, **kwargs)
 
         task = asyncio.create_task(asyncio.to_thread(_run))
-        if keepalive_message and reporter is not None and keepalive_interval > 0:
-            while not task.done():
-                await asyncio.wait({task}, timeout=keepalive_interval)
-                if not task.done():
-                    report_progress(keepalive_message, on_progress=reporter)
+        deadline = time.monotonic() + max_duration_seconds
+        has_keepalive = bool(keepalive_message and active_reporter is not None and keepalive_interval > 0)
+        while not task.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                expired.set()
+                task.cancel()
+                label = keepalive_message or getattr(func, "__name__", "blocking call")
+                raise TimeoutError(
+                    f"{label} exceeded its {max_duration_seconds:.1f}s budget"
+                )
+            wait_for = min(keepalive_interval, remaining) if has_keepalive else remaining
+            await asyncio.wait({task}, timeout=wait_for)
+            if not task.done() and has_keepalive and time.monotonic() < deadline:
+                report_progress(keepalive_message, on_progress=active_reporter)
         return await task

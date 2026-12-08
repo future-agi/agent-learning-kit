@@ -269,6 +269,7 @@ def suite_server(
                     out,
                     postgres_only=attached_tools(out),
                     as_written=True,
+                    max_duration_seconds=600.0,
                     on_progress=reporter,
                     keepalive_message=message,
                 )
@@ -281,6 +282,7 @@ def suite_server(
                             postgres_proof,
                             scenario,
                             catalogue,
+                            max_duration_seconds=600.0,
                             on_progress=reporter,
                             keepalive_message=f"{message} on PostgreSQL",
                         )
@@ -351,6 +353,7 @@ def suite_server(
             list(kept),
             prove_all=prove_all,
             sealed=sealed,
+            max_duration_seconds=1800.0 if prove_all else 300.0,
             progress_factory=progress_factory,
             keepalive_message="checking suite health" if prove_all else None,
         )

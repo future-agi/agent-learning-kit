@@ -1216,6 +1216,7 @@ def nudge_server(
             report_update,
             workspace,
             nudge=nudge,
+            max_duration_seconds=1800.0,
             progress_factory=progress_factory,
             keepalive_message="checking updated suite",
             **done,

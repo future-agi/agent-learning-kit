@@ -6645,3 +6645,115 @@ def test_submit_scenario_emits_keepalive_progress_for_slow_single_call(tmp_path,
     assert keepalive_events
     assert all(ev["text"] == "proving scenario" and ev["message"] == "proving scenario" for ev in keepalive_events)
 
+
+def test_run_blocking_with_progress_stops_keepalives_and_raises_on_budget():
+    import threading
+
+    from fi.alk.harness.progress import run_blocking_with_progress
+
+    release = threading.Event()
+    reports: list[str] = []
+
+    def never_returns():
+        release.wait(timeout=5.0)
+        return "done"
+
+    async def exercise():
+        with pytest.raises(TimeoutError, match="proving scenario exceeded its 0.1s budget"):
+            await run_blocking_with_progress(
+                never_returns,
+                max_duration_seconds=0.1,
+                on_progress=reports.append,
+                keepalive_message="proving scenario",
+                keepalive_interval=0.03,
+            )
+        count_at_timeout = len(reports)
+        await asyncio.sleep(0.08)
+        assert len(reports) == count_at_timeout
+
+    try:
+        asyncio.run(exercise())
+        assert 1 <= len(reports) <= 4
+    finally:
+        release.set()
+
+
+def test_async_progress_bridge_requires_running_loop_unless_explicit():
+    from fi.alk.harness.progress import AsyncProgressBridge
+
+    async def emit(_message: str) -> None:
+        return None
+
+    with pytest.raises(
+        RuntimeError,
+        match="AsyncProgressBridge requires a running event loop or an explicit loop argument",
+    ):
+        AsyncProgressBridge(emit)
+
+    loop = asyncio.new_event_loop()
+    try:
+        bridge = AsyncProgressBridge(emit, loop=loop)
+        assert bridge._loop is loop
+    finally:
+        loop.close()
+
+
+def test_journal_scenario_concurrent_writers_do_not_interleave(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.harness.scenario_tools import JOURNAL, journal_scenario, journalled
+
+    real_lock = scenario_tools._JOURNAL_LOCK
+    lock_entries = 0
+    counter_lock = threading.Lock()
+
+    class _CountingLock:
+        def __enter__(self):
+            nonlocal lock_entries
+            real_lock.acquire()
+            with counter_lock:
+                lock_entries += 1
+
+        def __exit__(self, *exc):
+            real_lock.release()
+
+    monkeypatch.setattr(scenario_tools, "_JOURNAL_LOCK", _CountingLock())
+
+    def _make_scenario(idx: int) -> Scenario:
+        return Scenario.model_validate(
+            {
+                "name": f"case-{idx}",
+                "kind": "happy_path",
+                "persona": {"name": f"User {idx}", "goal": f"Goal {idx} " + ("x" * 16000), "tone": "calm"},
+                "opening": f"Hello from scenario {idx}",
+                "setup": [],
+                "ready_check": "return True",
+                "solution": [],
+                "check": "return True",
+                "sub_goals": [],
+                "negative_controls": [],
+            }
+        )
+
+    total = 40
+
+    def _write_one(idx: int) -> None:
+        old = _make_scenario(idx + 1000) if idx % 5 == 0 else None
+        journal_scenario(_make_scenario(idx), tmp_path, replaces=old)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_write_one, range(total)))
+
+    assert lock_entries == total
+    raw_lines = (tmp_path / JOURNAL).read_text(encoding="utf-8").splitlines()
+    expected_lines = total + sum(1 for idx in range(total) if idx % 5 == 0)
+    assert len(raw_lines) == expected_lines
+    parsed = [json.loads(line) for line in raw_lines]
+    assert len(parsed) == expected_lines
+
+    recovered = {one.name for one in journalled(tmp_path)}
+    assert recovered == {f"case-{idx}" for idx in range(total)}
+

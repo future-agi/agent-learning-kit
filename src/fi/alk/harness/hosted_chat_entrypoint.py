@@ -1285,6 +1285,7 @@ class HostedChatRuntime:
         try:
             sealed = await run_blocking_with_progress(
                 seal,
+                max_duration_seconds=600.0,
                 bridge=self._make_progress_bridge(),
                 keepalive_message="sealing suite changes",
             )
@@ -1915,6 +1916,7 @@ class HostedChatRuntime:
                     kept,
                     prove_all=True,
                     sealed=False,
+                    max_duration_seconds=1800.0,
                     bridge=self._make_progress_bridge(event_type="finish_build_progress"),
                     keepalive_message="checking suite health",
                 )
@@ -1934,6 +1936,7 @@ class HostedChatRuntime:
                         self.reviewed.check_complete,
                         kept,
                         self.workspace,
+                        max_duration_seconds=300.0,
                         bridge=self._make_progress_bridge(),
                         keepalive_message="checking reviewed sources",
                     )
@@ -1945,6 +1948,7 @@ class HostedChatRuntime:
             await run_blocking_with_progress(
                 self._after_saved,
                 world_changed=True,
+                max_duration_seconds=600.0,
                 bridge=self._make_progress_bridge(),
                 keepalive_message="sealing environment",
             )
@@ -2221,7 +2225,13 @@ class HostedChatRuntime:
                 # A pre-run session written from an actor record that has since changed is written again before sealing.
                 await refresh_stale(self.workspace)
                 try:
-                    problems = await asyncio.to_thread(bundle_author_v2.scenario_seal_problems, self.workspace)
+                    problems = await run_blocking_with_progress(
+                        bundle_author_v2.scenario_seal_problems,
+                        self.workspace,
+                        max_duration_seconds=300.0,
+                        bridge=self._make_progress_bridge(),
+                        keepalive_message="checking scenarios",
+                    )
                 except Exception as exc:  # noqa: BLE001 - an unreadable tree is the reseal's to report
                     print(f"scenario seal problems not read: {type(exc).__name__}", file=sys.stderr, flush=True)
                     problems = {}
@@ -2230,6 +2240,7 @@ class HostedChatRuntime:
                         bundle_author_v2.reseal_scenarios,
                         self.workspace,
                         skip=set(problems),
+                        max_duration_seconds=600.0,
                         bridge=self._make_progress_bridge(),
                         keepalive_message="resealing scenarios",
                     )
@@ -2237,6 +2248,7 @@ class HostedChatRuntime:
                     await run_blocking_with_progress(
                         bundle_author_v2.reseal_scenarios,
                         self.workspace,
+                        max_duration_seconds=600.0,
                         bridge=self._make_progress_bridge(),
                         keepalive_message="resealing scenarios",
                     )
@@ -2598,7 +2610,12 @@ class HostedChatRuntime:
             if exists[0] and not exists[1] and self._environment_refused():
                 # Written for the build, which stops on it; nothing more is built here.
                 return False
-            await asyncio.to_thread(self._after_saved)
+            await run_blocking_with_progress(
+                self._after_saved,
+                max_duration_seconds=600.0,
+                bridge=self._make_progress_bridge(),
+                keepalive_message="sealing environment",
+            )
             if self._opened_with is not None and exists != self._opened_with:
                 await self.conversation.close()
                 said = "[What you saved opened the next part of the build: your tools now cover it. Carry on.]"
@@ -2997,6 +3014,7 @@ class HostedChatRuntime:
                 report_update,
                 self.workspace,
                 nudge=self._nudge,
+                max_duration_seconds=1800.0,
                 bridge=self._make_progress_bridge(),
                 keepalive_message="checking updated suite",
                 **{**self._nudge_reported, "changed": True, "notes": notes},

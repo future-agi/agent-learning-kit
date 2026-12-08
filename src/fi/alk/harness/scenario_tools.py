@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import threading
 import logging
 from collections import Counter
 from pathlib import Path
@@ -919,6 +920,8 @@ def load_scenarios(destination: Path) -> list[Scenario]:
 
 
 JOURNAL = "written.jsonl"
+# Serializes journal appends across parallel slice writer threads so lines never interleave.
+_JOURNAL_LOCK = threading.Lock()
 
 
 def journal_scenario(
@@ -935,13 +938,18 @@ def journal_scenario(
     try:
         path = Path(destination) / JOURNAL
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as journal:
-            # A rename drops the old name first, so recovering the journal never brings it back.
-            # It names the entry it replaces, so a sibling's scenario of that name is untouched.
-            if replaces is not None:
-                dropped = {"dropped": replaces.name, "was": replaces.model_dump()}
-                journal.write(json.dumps(dropped, ensure_ascii=False) + "\n")
-            journal.write(json.dumps(scenario.model_dump(), ensure_ascii=False) + "\n")
+        lines = []
+        # A rename drops the old name first, so recovering the journal never brings it back.
+        # It names the entry it replaces, so a sibling's scenario of that name is untouched.
+        if replaces is not None:
+            dropped = {"dropped": replaces.name, "was": replaces.model_dump()}
+            lines.append(json.dumps(dropped, ensure_ascii=False) + "\n")
+        lines.append(json.dumps(scenario.model_dump(), ensure_ascii=False) + "\n")
+        payload = "".join(lines)
+        with _JOURNAL_LOCK:
+            with path.open("a", encoding="utf-8") as journal:
+                journal.write(payload)
+                journal.flush()
     except Exception as broke:  # noqa: BLE001 - a scenario is never lost over bookkeeping
         logger.warning("could not journal %s: %s", scenario.name, broke)
 
@@ -2316,6 +2324,7 @@ async def _attached_unproved(
         postgres_proof,
         scenario,
         catalogue,
+        max_duration_seconds=600.0,
         progress_factory=progress_factory,
         keepalive_message="proving scenario on PostgreSQL",
     )
@@ -3367,6 +3376,7 @@ def scenario_tools(
             catalogue,
             restated,
             world_root,
+            max_duration_seconds=1800.0,
             progress_factory=progress_factory,
             keepalive_message="re-proving affected scenarios",
         )
@@ -3779,7 +3789,13 @@ def scenario_tools(
 
         if scenario_problem:
             # The source binding may ask the judge's model; other writers keep running meanwhile.
-            problem = await asyncio.to_thread(scenario_problem, args)
+            problem = await run_blocking_with_progress(
+                scenario_problem,
+                args,
+                max_duration_seconds=120.0,
+                progress_factory=progress_factory,
+                keepalive_message="checking scenario binding",
+            )
             if problem:
                 return _refuse(problem)
         # A taken name is refused before anything costly runs (a pre-run conversation, the proof).
@@ -3801,7 +3817,15 @@ def scenario_tools(
         async with admitting:
             if reviewed is not None:
                 try:
-                    args = await asyncio.to_thread(reviewed.bind, args, kept, world_root)
+                    args = await run_blocking_with_progress(
+                        reviewed.bind,
+                        args,
+                        kept,
+                        world_root,
+                        max_duration_seconds=120.0,
+                        progress_factory=progress_factory,
+                        keepalive_message="binding reviewed source",
+                    )
                 except ReleaseError as exc:
                     return _refuse(str(exc))
             return await admit(args, _refuse)
@@ -4056,6 +4080,7 @@ def scenario_tools(
             service_tools=_service_tools(contract),
             read_tools=_read_tools(contract),
             case_key=reviewed is not None,
+            max_duration_seconds=600.0,
             progress_factory=progress_factory,
             keepalive_message="proving scenario",
         )
@@ -5126,6 +5151,7 @@ def scenario_tools(
             persist=can_save,
             used=used,
             renaming=True,
+            max_duration_seconds=600.0,
             progress_factory=progress_factory,
             keepalive_message="renaming scenario",
         )
