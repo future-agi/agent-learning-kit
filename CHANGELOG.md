@@ -703,6 +703,11 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   id, `list_drafts` applies `to:`/`cc:`/`bcc:`/`subject:` and refuses other
   operators, and the Slack timeout criteria accept the channel read-back route
   (`tests/harness/test_mcp_capability_handlers.py`).
+- Agent discovery no longer takes a `pyproject.toml` that holds only tool settings (such as `[tool.pyright]`,
+  `[tool.ruff]` or a `[tool.uv.workspace]` root with no `[project]`) as a project. A subfolder agent with no project
+  file of its own now stays in its folder instead of claiming the repository root and the environment variables
+  of unrelated projects. A `pyproject.toml` with `[project]`, `[build-system]` or a packaging backend's `[tool.*]`
+  table still counts, as does one that is empty, unreadable or too large to inspect.
 
 ## v1.0.0-rc.1 — 2026-06-10
 

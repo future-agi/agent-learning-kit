@@ -2936,11 +2936,11 @@ def test_a_tool_only_root_pyproject_does_not_pull_a_subfolder_agent_to_the_root(
             ),
             "other-agent/requirements.txt": "anthropic\n",
             "other-agent/agent.py": "from anthropic import Anthropic\nAnthropic()\n",
-            "managed/archil/on_work.py": (
+            "managed/storage/on_work.py": (
                 "import os\n"
-                "os.environ['ARCHIL_DISK']\n"
-                "os.environ.get('EDGAR_FROM')\n"
-                "os.getenv('SEC_USER_AGENT')\n"
+                "os.environ['STORAGE_DISK']\n"
+                "os.environ.get('FILINGS_FROM')\n"
+                "os.getenv('FILINGS_USER_AGENT')\n"
             ),
         },
     )
