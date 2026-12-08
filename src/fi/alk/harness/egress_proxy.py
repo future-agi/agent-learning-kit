@@ -626,12 +626,13 @@ class EgressProxy:
         return self._site_tls
 
     def should_terminate_tls(self, host: str, port: int) -> bool:
-        """Terminate HTTPS CONNECT on port 443 ONLY for hosts in ``routes ∪ host_aliases``."""
+        """Terminate HTTPS CONNECT on port 443 ONLY when ``host`` resolves to a simulated route.
+
+        Aliases pointing at live external hosts return False so live sites retain end-to-end TLS.
+        """
         if self._site_tls is None or port != 443:
             return False
-        norm = host.strip().strip("[]").lower().rstrip(".")
-        with self._routes_lock:
-            return norm in self._routes or norm in self.host_aliases
+        return self._route_for(host) is not None
 
     def on_tls_connect(self, host: str) -> None:
         """Hook called when a CONNECT tunnel is terminated for TLS (overridden by ``BrowserProxy``)."""

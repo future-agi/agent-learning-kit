@@ -10,13 +10,18 @@ rewriting).
 Security invariants:
 - The CA private key lives exclusively in proxy memory: never written to disk, never exported in
   environment variables, and never included in ``environment()``.
-- Chromium trusts only this ephemeral CA via ``--ignore-certificate-errors-spki-list=<spki_pin>``
-  (never blanket ``--ignore-certificate-errors``).
-- TLS termination applies ONLY to hosts in ``routes ∪ host_aliases`` on port 443; all live
-  external hosts retain end-to-end TLS.
+- Chromium bypasses certificate errors for chains presenting this per-world CA SPKI via
+  ``--ignore-certificate-errors-spki-list=<spki_pin>`` (never blanket
+  ``--ignore-certificate-errors``).
+- TLS termination applies ONLY to hosts resolving to a simulated route on port 443; all live
+  external hosts (including aliases pointing to live hosts) retain end-to-end TLS.
 
 # shortcut: non-browser HTTPS clients in the agent (e.g. curl, requests, node fetch) do not
 # receive this ephemeral CA trust root and still fail TLS verification against simulated hosts.
+# shortcut: CPython's ssl.SSLContext.load_cert_chain requires filesystem paths, so the ephemeral
+# leaf cert/key (never the CA private key) are briefly written to 0600 temp files and unlinked
+# immediately in a finally block.
+# shortcut: each terminated CONNECT tunnel serves one HTTP/1.1 request and closes cleanly.
 """
 
 from __future__ import annotations

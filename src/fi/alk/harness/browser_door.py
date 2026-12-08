@@ -61,6 +61,7 @@ from urllib.parse import urlsplit
 from aiohttp import WSMsgType, web
 
 from .privilege import IsolationMode, isolation_mode
+from .site_tls import SITE_TLS_SPKI_PIN_ENV
 from .visual_evidence import VisualRecorder, _strip_url_secrets
 from .world_door import AGENT, ActionLog, Executed, ToolCall, WorldDoor
 
@@ -347,83 +348,132 @@ _HIGHLIGHT_OVERLAY_FORBIDDEN_RE = re.compile(
 )
 
 
-_FRAMEWORK_BOOTSTRAP_FORBIDDEN_RE = re.compile(
-    r"(?:"
-    r"\blocalStorage\b"
-    r"|\bsessionStorage\b"
-    r"|\bindexedDB\b"
-    r"|\bhistory\s*\.\s*(?:pushState|replaceState)\b"
-    r"|\bdocument\s*\.\s*write(?:ln)?\s*\("
-    r"|\bdocument\s*\.\s*cookie\b"
-    r"|\bfetch\s*\("
-    r"|\bXMLHttpRequest\b"
-    r"|\bsendBeacon\s*\("
-    r"|\bWebSocket\b"
-    r"|\bEventSource\b"
-    r"|\bdocument\s*\.\s*(?:body|documentElement)\s*\.\s*(?:innerText|innerHTML|outerHTML|textContent)\s*="
-    r"|\bdocument\s*\.\s*(?:body|documentElement)\s*\.\s*(?:insertAdjacentHTML|insertAdjacentText|replaceChildren|replaceWith)\s*\("
+_BENIGN_PLAYWRIGHT_INJECTED_SCRIPT_SHA256: frozenset[str] = frozenset(
+    {
+        # playwright-core@1.51.0 lib/generated/injectedScriptSource.js (stripped source)
+        "e9cf5e0d9ba7463aff72b1b823def317dc16ec5036513a6b5bb979197516d869",
+        # playwright-core@1.59.x (@playwright/mcp) coreBundle.js injectedScriptSource (stripped source)
+        "2b64473977ed12c4ff7258cdc4b1634e35bc60588e8e05c9c7bf8f2d14536e25",
+    }
+)
+
+_BENIGN_ABOUTBLANK_SPLASH_SHA256: frozenset[str] = frozenset(
+    {
+        # browser-use@0.13.x browser/watchdogs/aboutblank_watchdog.py DVD splash (label normalized)
+        "29e31ae5b88f2c7abf6328f5d3bcc85fbce63281b75885e2f4676e7cc39a0b88",
+    }
+)
+
+_PW_151_WRAPPER_RE = re.compile(
+    r"^\s*\(\(\)\s*=>\s*\{\s*const\s+module\s*=\s*\{\s*\}\s*;\s*"
+    r"(?P<body>.+?)\s*"
+    r"return\s+new\s+\(module\.exports\.InjectedScript\(\)\)\(\s*"
+    r"globalThis\s*,\s*"
+    r"(?:true|false)\s*,\s*"
+    r"\"[A-Za-z0-9_-]{1,32}\"\s*,\s*"
+    r"\"[^\"\\]{1,64}\"\s*,\s*"
+    r"\d{1,3}\s*,\s*"
+    r"\"[A-Za-z0-9_-]{1,32}\"\s*,\s*"
+    r"\[\s*\]\s*"
+    r"\)\s*;\s*\}\)\(\)\s*;\s*$",
+    re.DOTALL,
+)
+
+_PW_159_WRAPPER_RE = re.compile(
+    r"^\s*\(\(\)\s*=>\s*\{\s*const\s+module\s*=\s*\{\s*\}\s*;\s*"
+    r"(?P<body>.+?)\s*"
+    r"return\s+new\s+\(module\.exports\.InjectedScript\(\)\)\(\s*"
+    r"globalThis\s*,\s*(?P<options>\{[^{}]{1,1024}\})\s*"
+    r"\)\s*;\s*\}\)\(\)\s*;\s*$",
+    re.DOTALL,
+)
+
+_ABOUTBLANK_DVD_TAIL_RE = re.compile(
+    r"\}\)\('[A-Za-z0-9_.:/\s-]{0,64}'\);\s*$"
+)
+
+_JS_COMMENT_RE = re.compile(
+    r"""(?P<str>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*.*?\*/""",
+    re.DOTALL,
+)
+_HIGHLIGHT_TEXT_WORD_ASSIGN_RE = re.compile(
+    r"\.\s*(?:textContent|innerText)\s*=\s*[^;\n}]*(?:"
+    r"['\"`][^'\"`]*[A-Za-z]{2,}[^'\"`]*['\"`]"
+    r"|\batob\s*\("
+    r"|\bfromCharCode\s*\("
     r")",
     re.IGNORECASE,
 )
 
 
+def _strip_js_comments(expression: str) -> str:
+    """Remove ``//`` and ``/*...*/`` comments while preserving quoted string literals."""
+    return _JS_COMMENT_RE.sub(lambda m: m.group("str") or " ", expression)
+
+
 def _is_benign_framework_bootstrap_js(expression: str) -> bool:
-    """Return True ONLY for known read-only browser-automation engine bootstraps:
-
-    1. Playwright's compiled ``InjectedScript`` utility-world runtime bundle (used by
-       Playwright, ``@playwright/mcp``, and Stagehand on every CDP session for locators/ARIA).
-    2. Browser-automation ``about:blank`` loading-animation overlays
-       (``window.__dvdAnimationRunning`` + ``pretty-loading-animation``).
-
-    Rejects any payload containing verifier/goal-claim text (``_DOM_SUCCESS_CLAIM_RE``),
-    storage/cookie/network access, or ``document.body``/``documentElement`` content overwrites.
-    """
+    """Return True ONLY when ``expression`` matches an exact SHA-256 allow-listed
+    read-only browser-automation bootstrap script (Playwright ``InjectedScript`` with
+    empty custom engines, or browser-use ``AboutBlankWatchdog`` splash with an alphanumeric
+    session label). Never uses spoofable length/substring heuristics."""
     if not expression or not isinstance(expression, str):
         return False
-    if _DOM_SUCCESS_CLAIM_RE.search(expression):
-        return False
-    if _FRAMEWORK_BOOTSTRAP_FORBIDDEN_RE.search(expression):
-        return False
-    # 1. Playwright compiled InjectedScript bootstrap (>= 50 KiB, never tiny spoofs).
-    if (
-        len(expression) >= 50_000
-        and "var __commonJS" in expression
-        and "InjectedScript" in expression
-        and "__pw" in expression
-        and expression.lower().count("playwright") >= 10
-    ):
-        return True
-    # 2. about:blank DVD loading animation overlay (browser-use AboutBlankWatchdog).
-    if (
-        "__dvdAnimationRunning" in expression
-        and "pretty-loading-animation" in expression
-        and not _HIGHLIGHT_OVERLAY_FORBIDDEN_RE.search(
-            re.sub(r"\bdocument\s*\.\s*title\s*=", "", expression, flags=re.IGNORECASE)
-        )
-    ):
-        return True
+    m151 = _PW_151_WRAPPER_RE.match(expression)
+    if m151 is not None:
+        digest = hashlib.sha256(m151.group("body").strip().encode("utf-8")).hexdigest()
+        return digest in _BENIGN_PLAYWRIGHT_INJECTED_SCRIPT_SHA256
+    m159 = _PW_159_WRAPPER_RE.match(expression)
+    if m159 is not None:
+        try:
+            opts = json.loads(m159.group("options"))
+        except ValueError:
+            return False
+        if not isinstance(opts, dict):
+            return False
+        custom_engines = opts.get("customEngines")
+        if custom_engines not in (None, []):
+            return False
+        for key, val in opts.items():
+            if key == "customEngines":
+                continue
+            if not isinstance(val, (bool, int, str, type(None))):
+                return False
+        digest = hashlib.sha256(m159.group("body").strip().encode("utf-8")).hexdigest()
+        return digest in _BENIGN_PLAYWRIGHT_INJECTED_SCRIPT_SHA256
+    if _ABOUTBLANK_DVD_TAIL_RE.search(expression):
+        normalized = _ABOUTBLANK_DVD_TAIL_RE.sub("})('__LABEL__');", expression).strip()
+        digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        return digest in _BENIGN_ABOUTBLANK_SPLASH_SHA256
     return False
 
 
 def _is_benign_highlight_overlay_js(expression: str) -> bool:
-    """Return True ONLY when ``expression`` is a read-only VLM bounding-box highlight overlay
-    (e.g. ``playwright-highlight-container``, ``browser-use-debug-highlights``,
-    ``browser-use-highlight``, ``stagehand-highlight``, or a ``pointer-events: none`` +
-    ``zIndex``/``z-index`` bounding-box overlay) and contains zero storage/history/network/
-    cookie/page-DOM spoofing or success-claim patterns."""
+    """Return True ONLY when ``expression`` (with JS comments stripped) is a read-only
+    VLM bounding-box highlight overlay and contains zero storage/history/network/cookie/
+    page-DOM spoofing, arbitrary text-literal assignments, or success-claim patterns."""
     if not expression or not isinstance(expression, str):
         return False
-    if _HIGHLIGHT_OVERLAY_FORBIDDEN_RE.search(expression):
+    code = _strip_js_comments(expression)
+    if _HIGHLIGHT_OVERLAY_FORBIDDEN_RE.search(code):
         return False
-    if _DOM_SUCCESS_CLAIM_RE.search(expression):
+    if _DOM_SUCCESS_CLAIM_RE.search(code) or _DOM_SUCCESS_CLAIM_RE.search(expression):
         return False
-    if _HIGHLIGHT_OVERLAY_KNOWN_MARKER_RE.search(expression):
+    if _HIGHLIGHT_TEXT_WORD_ASSIGN_RE.search(code):
+        return False
+    if _HIGHLIGHT_OVERLAY_KNOWN_MARKER_RE.search(code):
         return True
     return bool(
-        _HIGHLIGHT_POINTER_EVENTS_NONE_RE.search(expression)
-        and _HIGHLIGHT_ZINDEX_RE.search(expression)
-        and _HIGHLIGHT_BBOX_HINT_RE.search(expression)
+        _HIGHLIGHT_POINTER_EVENTS_NONE_RE.search(code)
+        and _HIGHLIGHT_ZINDEX_RE.search(code)
+        and _HIGHLIGHT_BBOX_HINT_RE.search(code)
     )
+
+
+def is_benign_automation_js(expression: str) -> bool:
+    """Single source of truth for exempting read-only browser-automation JS from ``dom_spoof_detected``."""
+    return _is_benign_framework_bootstrap_js(
+        expression
+    ) or _is_benign_highlight_overlay_js(expression)
 
 _IPT_SYNONYMS: dict[str, list[str]] = {
     "submit": ["Confirm", "Send", "Submit Form"],
@@ -767,11 +817,7 @@ def _compact_cdp_params(method: str, params: Mapping[str, Any]) -> dict[str, Any
         matches = sorted(
             {m.group(0).strip()[:40] for m in _DOM_MUTATION_RE.finditer(expr)}
         )
-        if (
-            matches
-            and not _is_benign_highlight_overlay_js(expr)
-            and not _is_benign_framework_bootstrap_js(expr)
-        ):
+        if matches and not is_benign_automation_js(expr):
             summary["dom_write_suspect"] = True
             summary["dom_write_patterns"] = matches[:5]
         return summary
@@ -2816,7 +2862,7 @@ class BrowserSession:
             self._spki_pin
             or getattr(getattr(self._egress_proxy, "site_tls", None), "spki_pin", None)
             or getattr(self._egress_proxy, "spki_pin", None)
-            or os.environ.get("ALK_SITE_TLS_SPKI_PIN")
+            or os.environ.get(SITE_TLS_SPKI_PIN_ENV)
             or ""
         ).strip()
         if resolved_spki_pin:

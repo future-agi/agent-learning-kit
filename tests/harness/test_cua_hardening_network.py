@@ -1227,3 +1227,22 @@ def test_a4_read_site_host_aliases_finds_certified_bundle_generated_site_json(
 
     aliases = browser_runtime.read_site_host_aliases(None, bundle_dir=bundle_dir)
     assert aliases == {"dle.plaksha.edu.in": "moodle-plaksha.test"}
+
+
+def test_a4_alias_pointing_to_live_host_never_terminates_tls() -> None:
+    """P1-1 regression: TLS termination must apply ONLY when the host resolves to a simulated
+    route; an alias pointing to a live external host must retain end-to-end TLS."""
+    tls = SiteTls.create()
+    proxy = EgressProxy(
+        ("live.example.com",),
+        None,
+        host_aliases={"alias.example.org": "live.example.com"},
+        site_tls=tls,
+    )
+    try:
+        assert proxy.allows("alias.example.org") is True
+        assert proxy._route_for("alias.example.org") is None
+        assert proxy.should_terminate_tls("alias.example.org", 443) is False
+        assert proxy.should_terminate_tls("live.example.com", 443) is False
+    finally:
+        proxy.close()

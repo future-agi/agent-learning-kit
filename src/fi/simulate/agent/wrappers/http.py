@@ -1121,6 +1121,9 @@ class HTTPAgentWrapper(AgentWrapper):
                             final_text = extracted
                         break
 
+            if not final_text and self._last_terminal_message_text:
+                final_text = self._last_terminal_message_text
+
             if not final_text and terminal_state == "completed":
                 final_text = (
                     f"Run {run_id} completed." if run_id else "Run completed."
@@ -1194,6 +1197,7 @@ class HTTPAgentWrapper(AgentWrapper):
         delta_parts: list[str] = []
         final_text = ""
         latest_text = ""
+        self._last_terminal_message_text = ""
         terminal_state: str | None = None
         terminal_payload: Mapping[str, Any] | None = None
         events_received = 0
@@ -1240,7 +1244,15 @@ class HTTPAgentWrapper(AgentWrapper):
                 )
                 if extracted_final:
                     final_text = extracted_final
-                elif state != "completed":
+                elif state == "completed":
+                    terminal_msg = _extract_async_text(
+                        data,
+                        response_path=self.response_path,
+                        run_id=run_id,
+                    )
+                    if terminal_msg:
+                        self._last_terminal_message_text = terminal_msg
+                else:
                     raw_level = data.get("level")
                     level = (
                         raw_level.strip().lower()

@@ -3088,17 +3088,22 @@ def world_tools(
             return _err(f"{exc.code}: {exc}")
         index_html_path = destination / "site" / "index.html"
         if index_html_path.is_file():
+            from ..cua_site_builder import (
+                EMPTY_ACTIONS_PLACEHOLDER,
+                EMPTY_COLLECTIONS_PLACEHOLDER,
+            )
+
             index_html = index_html_path.read_text(encoding="utf-8", errors="replace")
             if (
-                "No collections declared." in index_html
-                and "No actions declared." in index_html
+                EMPTY_COLLECTIONS_PLACEHOLDER in index_html
+                and EMPTY_ACTIONS_PLACEHOLDER in index_html
             ):
                 site_saved = False
                 return _err(
                     "site_placeholder_empty: site/index.html still contains the empty "
-                    "'No collections declared.' and 'No actions declared.' scaffold placeholders. "
-                    "Use write_site_file to build real domain-authentic interactive HTML/JS pages "
-                    "for the simulated site before calling save_site."
+                    f"{EMPTY_COLLECTIONS_PLACEHOLDER!r} and {EMPTY_ACTIONS_PLACEHOLDER!r} "
+                    "scaffold placeholders. Use write_site_file to build real domain-authentic "
+                    "interactive HTML/JS pages for the simulated site before calling save_site."
                 )
         site_saved = True
         return _ok(

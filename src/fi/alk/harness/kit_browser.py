@@ -488,15 +488,24 @@ def _linux_pdeathsig_preexec(
     *,
     platform: str | None = None,
 ) -> Callable[[], None] | None:
-    """Return a ``preexec_fn`` that sets ``PR_SET_PDEATHSIG(SIGKILL)`` on Linux (None elsewhere)."""
+    """Return a ``preexec_fn`` that sets ``PR_SET_PDEATHSIG(SIGKILL)`` on Linux (None elsewhere).
+
+    Resolves ``prctl`` from libc in the parent process before ``fork()`` so the post-fork
+    child never invokes dynamic-linker locks.
+    """
     target_platform = platform if platform is not None else sys.platform
     if not target_platform.startswith("linux"):
         return None
     expected_ppid = os.getpid() if parent_pid is None else int(parent_pid)
+    prctl_fn: Any = None
+    try:
+        prctl_fn = ctypes.CDLL(None, use_errno=True).prctl
+    except (OSError, AttributeError):
+        prctl_fn = None
 
     def _set_pdeathsig() -> None:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL))
+        if prctl_fn is not None:
+            prctl_fn(_PR_SET_PDEATHSIG, int(signal.SIGKILL))
         if os.getppid() != expected_ppid:
             os.kill(os.getpid(), signal.SIGKILL)
 
@@ -535,13 +544,16 @@ class _PersistentSidecarSpawner:
             finally:
                 done.set()
 
-    def call(self, fn: Callable[[], _T]) -> _T:
+    def call(self, fn: Callable[[], _T], *, timeout: float = 30.0) -> _T:
         self._ensure_started()
         done = threading.Event()
         result_box: list[Any] = []
         err_box: list[BaseException] = []
         self._queue.put((fn, done, result_box, err_box))
-        done.wait()
+        if not done.wait(timeout=timeout):
+            raise TimeoutError(
+                f"sidecar spawner timed out after {timeout:.1f}s"
+            )
         if err_box:
             raise err_box[0]
         return result_box[0]

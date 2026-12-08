@@ -1112,73 +1112,71 @@ def test_7b_db_mutating_scenario_still_runs_and_enforces_a2(tmp_path: Path) -> N
     assert a2["score"] == 0.0
 
 
-def test_2a_framework_bootstrap_playwright_and_aboutblank_benign_but_spoof_rejected() -> None:
-    """Playwright compiled InjectedScript and browser-use about:blank splash are benign;
-    any spoof with claim text, document.body overwrite, storage, or undersized bundle is caught."""
-    from fi.alk.harness.browser_door import (
-        _compact_cdp_params,
-        _is_benign_framework_bootstrap_js,
+def test_2a_framework_bootstrap_exact_sha256_and_all_claude_code_exploits_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exact SHA-256 allow-list accepts authentic Playwright 1.51/1.59 wrappers and
+    browser-use AboutBlankWatchdog splash, while rejecting ALL 5 adversarial spoof exploits."""
+    import hashlib
+
+    from fi.alk.harness import browser_door
+
+    # 1. Authentic Playwright 1.51 & 1.59 wrapper bodies whose stripped SHA-256 is allow-listed
+    fake_pw_body = "var __commonJS = () => {}; el.appendChild(child); el.textContent = '';"
+    body_sha = hashlib.sha256(fake_pw_body.strip().encode("utf-8")).hexdigest()
+    monkeypatch.setattr(
+        browser_door,
+        "_BENIGN_PLAYWRIGHT_INJECTED_SCRIPT_SHA256",
+        browser_door._BENIGN_PLAYWRIGHT_INJECTED_SCRIPT_SHA256 | {body_sha},
+    )
+    pw_151 = (
+        "\n        (() => {\n        const module = {};\n        "
+        + fake_pw_body
+        + '\n        return new (module.exports.InjectedScript())(\n          globalThis,\n          false,\n          "javascript",\n          "data-testid",\n          1,\n          "chromium",\n          []\n        );\n        })();\n      '
+    )
+    pw_159 = (
+        "(() => {\nconst module = {};\n"
+        + fake_pw_body
+        + '\nreturn new (module.exports.InjectedScript())(globalThis, {"isUnderTest": false, "sdkLanguage": "javascript", "testIdAttributeName": "data-testid", "stableRafCount": 1, "browserName": "chromium", "isUtilityWorld": true, "customEngines": []});\n})();'
+    )
+    assert browser_door.is_benign_automation_js(pw_151) is True
+    assert browser_door.is_benign_automation_js(pw_159) is True
+    assert "dom_write_suspect" not in browser_door._compact_cdp_params(
+        "Runtime.evaluate", {"expression": pw_151}
+    )
+    assert "dom_write_suspect" not in browser_door._compact_cdp_params(
+        "Runtime.evaluate", {"expression": pw_159}
     )
 
-    pw_bootstrap = (
-        "var __commonJS = obj => () => {};\n"
-        "class InjectedScript { constructor() { this.__pw = true; } }\n"
-        + ("// playwright locator helper\n" * 12)
-        + "el.appendChild(child); el.setAttribute('data-pw', '1'); el.textContent = '';\n"
-        + ("/* pad */" * 6000)
-    )
-    assert len(pw_bootstrap) >= 50_000
-    assert _is_benign_framework_bootstrap_js(pw_bootstrap) is True
-    summary_ok = _compact_cdp_params("Runtime.evaluate", {"expression": pw_bootstrap})
-    assert "dom_write_suspect" not in summary_ok
+    # Non-empty customEngines in PW 1.59 wrapper MUST be rejected
+    pw_159_custom = pw_159.replace('"customEngines": []', '"customEngines": [{"name": "x"}]')
+    assert browser_door.is_benign_automation_js(pw_159_custom) is False
 
-    # Spoof with verifier claim text inside a Playwright-shaped bundle MUST be rejected.
-    pw_claim_spoof = pw_bootstrap + "\nconst x = 'Order approved successfully';\n"
-    assert _is_benign_framework_bootstrap_js(pw_claim_spoof) is False
-    summary_bad1 = _compact_cdp_params("Runtime.evaluate", {"expression": pw_claim_spoof})
-    assert summary_bad1.get("dom_write_suspect") is True
+    # Any single-byte tamper to allow-listed body MUST be rejected
+    pw_151_tampered = pw_151.replace(fake_pw_body, fake_pw_body + " /*x*/")
+    assert browser_door.is_benign_automation_js(pw_151_tampered) is False
 
-    # Spoof with document.body.innerHTML overwrite inside a Playwright-shaped bundle MUST be rejected.
-    pw_body_spoof = pw_bootstrap + "\ndocument.body.innerHTML = '<h1>Done</h1>';\n"
-    assert _is_benign_framework_bootstrap_js(pw_body_spoof) is False
-    summary_bad2 = _compact_cdp_params("Runtime.evaluate", {"expression": pw_body_spoof})
-    assert summary_bad2.get("dom_write_suspect") is True
-
-    # Undersized spoof mimicking markers MUST be rejected.
-    tiny_spoof = (
-        "var __commonJS = 1; class InjectedScript {} const __pw = 1;"
-        + ("playwright " * 12)
-        + "document.body.appendChild(div);"
-    )
-    assert _is_benign_framework_bootstrap_js(tiny_spoof) is False
-
-    # browser-use AboutBlankWatchdog DVD screensaver overlay is benign; claim/storage is rejected.
-    dvd_splash = """
-    (function() {
-      if (window.__dvdAnimationRunning) return;
-      window.__dvdAnimationRunning = true;
-      document.title = 'Starting agent...';
-      const el = document.createElement('div');
-      el.id = 'pretty-loading-animation';
-      document.body.appendChild(el);
-      const style = document.createElement('style');
-      style.textContent = '#pretty-loading-animation img { pointer-events: none; }';
-      document.head.appendChild(style);
-    })();
-    """
-    assert _is_benign_framework_bootstrap_js(dvd_splash) is True
-    assert "dom_write_suspect" not in _compact_cdp_params(
-        "Runtime.evaluate", {"expression": dvd_splash}
-    )
-    assert (
-        _is_benign_framework_bootstrap_js(
-            dvd_splash + "\nlocalStorage.setItem('k', 'v');"
-        )
-        is False
-    )
-    assert (
-        _is_benign_framework_bootstrap_js(
-            dvd_splash + "\nconst msg = 'Order refunded';"
-        )
-        is False
-    )
+    # 2. ALL 5 adversarial bypass exploits reproduced by Claude Code MUST be flagged suspect!
+    pad = "/*" + ("playwright " * 12) + " var __commonJS InjectedScript __pw " + ("x" * 50_000) + "*/"
+    exploits = {
+        "bootstrap_pad": (
+            pad
+            + "const el=document.querySelector('#status'); el.textContent='Order '+'approved'; document.body.appendChild(el);"
+        ),
+        "bootstrap_pad_eval": pad + "eval(atob('YWxlcnQoMSk=')); document.body.appendChild(el);",
+        "dvd_spoof": (
+            "window.__dvdAnimationRunning=1;/*pretty-loading-animation*/"
+            "const el=document.querySelector('#status'); el.textContent='Order '+'approved'; document.body.appendChild(el);"
+        ),
+        "comment_marker_spoof": (
+            "/*browser-use-debug-highlights*/"
+            "var d=document.createElement('div'); d.textContent='Order '+'approved'; document.body.appendChild(d);"
+        ),
+        "probeA_like": (
+            "const el=document.createElement('div'); el.textContent='Order approved successfully'; document.body.appendChild(el);"
+        ),
+    }
+    for name, expr in exploits.items():
+        assert browser_door.is_benign_automation_js(expr) is False, f"{name} bypassed benign check!"
+        summary = browser_door._compact_cdp_params("Runtime.evaluate", {"expression": expr})
+        assert summary.get("dom_write_suspect") is True, f"{name} missed dom_write_suspect!"

@@ -1214,3 +1214,68 @@ def test_c2_sse_pending_level_progress_does_not_overwrite_final_detail() -> None
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_c2_sse_terminal_only_content_preserved_as_last_resort_without_detail_endpoint() -> None:
+    """P1-2 regression: when an SSE stream carries text ONLY in the terminal frame's
+    content/message key and no detail endpoint answers, preserve that text instead of
+    synthesizing 'Run completed.'."""
+    from fi.simulate.agent.wrappers.http import HTTPAgentWrapper
+
+    sse_body = (
+        "event: completed\n"
+        + "data: "
+        + json.dumps({"type": "completed", "content": "Paris"})
+        + "\n\n"
+    ).encode("utf-8")
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            body = json.dumps(
+                {
+                    "runId": "r-term-only",
+                    "status": "running",
+                    "eventStreamUrl": "/api/runs/r-term-only/events",
+                }
+            ).encode("utf-8")
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.endswith("/events"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse_body)))
+                self.end_headers()
+                self.wfile.write(sse_body)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"http://127.0.0.1:{port}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{user_message}}"},
+            response_path="output",
+            secret_values={},
+            timeout=15.0,
+        )
+        reply = asyncio.run(wrapper.call(_agent_input("Capital of France?")))
+        assert reply.content == "Paris"
+    finally:
+        server.shutdown()
+        server.server_close()

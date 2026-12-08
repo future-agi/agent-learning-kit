@@ -9295,11 +9295,7 @@ def _egress_environment(
                 "egress: the world has no postgres endpoint to hold its action log; calls outside the test world "
                 "are refused but not recorded"
             )
-        proxy_site_tls = (
-            world_site_tls(context, world_index)
-            if (sim_routes or host_aliases or getattr(context, "simulated_sites", None))
-            else None
-        )
+        proxy_site_tls = world_site_tls(context, world_index)
         proxy = EgressProxy(
             (*allowed_base, *sorted(one for one in hosts if one)),
             PostgresLog(database.address) if database is not None else None,

@@ -392,7 +392,12 @@ def build_download_page(
     )
 
 
+EMPTY_COLLECTIONS_PLACEHOLDER = "No collections declared."
+EMPTY_ACTIONS_PLACEHOLDER = "No actions declared."
+
+
 def _build_index_html(
+
     *,
     display_name: str,
     handler_specs: list[tuple[str, list[str], str]],
@@ -449,10 +454,11 @@ def _build_index_html(
 
     collections_block = (
         "\n".join(collection_sections)
-        or '      <p class="muted">No collections declared.</p>'
+        or f'      <p class="muted">{EMPTY_COLLECTIONS_PLACEHOLDER}</p>'
     )
     forms_block = (
-        "\n".join(form_sections) or '      <p class="muted">No actions declared.</p>'
+        "\n".join(form_sections)
+        or f'      <p class="muted">{EMPTY_ACTIONS_PLACEHOLDER}</p>'
     )
 
     main_html = (

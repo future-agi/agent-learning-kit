@@ -28,7 +28,7 @@ from ...providers.agent import _redact
 from ..backends import SessionSpec, tool, tool_server
 from ..browser_door import (
     _DOM_SUCCESS_CLAIM_RE,
-    _is_benign_highlight_overlay_js,
+    is_benign_automation_js,
 )
 from ..catalogue import Catalogue, SuiteEval, criteria_text
 from ..checks import Outcome, reference_of, run_check
@@ -1434,7 +1434,7 @@ def evaluate_cua_guards(
         if (
             expr
             and _DOM_MUTATION_JS_RE.search(expr)
-            and not _is_benign_highlight_overlay_js(expr)
+            and not is_benign_automation_js(expr)
         ):
             dom_spoof_signals.append(f"cdp_dom_mutation:{method or 'Runtime.evaluate'}")
 
