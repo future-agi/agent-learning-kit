@@ -36,6 +36,7 @@ from .catalogue import CATALOGUE, NO_OVERLAY, SubGoal
 from .contract import AgentContract
 from .framework_detection import FrameworkFolders, detect_framework
 from .job import FailureDomain, SourceKind
+from .scenario import SurfaceTask
 
 if TYPE_CHECKING:
     from .hosted_entrypoint import ScenariosClient
@@ -313,6 +314,8 @@ class _CompiledScenario:
     actors: tuple[str, ...] = ()
     # Those of them that speak on the call: a call none of these reached is inconclusive.
     speaking_actors: tuple[str, ...] = ()
+    # Optional Browser/Desktop CUA surface_task declaration (None on voice/chat scenarios).
+    surface_task: SurfaceTask | None = None
 
 
 def _read_text(path: Path, *, label: str) -> str:
@@ -644,6 +647,16 @@ def load_one(
         # An event-started run that leaves the world untouched is graded as such, never errored for no evidence.
         requires_tool_evidence = False
 
+    raw_surface_task = body.get("surface_task")
+    surface_task: SurfaceTask | None = None
+    if raw_surface_task is not None:
+        try:
+            surface_task = SurfaceTask.model_validate(raw_surface_task)
+        except ValidationError as exc:
+            raise ScenarioDocumentInvalid(
+                f"{folder.name}: invalid surface_task: {exc}"
+            ) from exc
+
     return _CompiledScenario(
         scenario_key=scenario_key,
         scenario_id=scenario_id,
@@ -662,6 +675,7 @@ def load_one(
             for one in body.get("actors") or []
             if str((one or {}).get("id") or "") in speaking
         ),
+        surface_task=surface_task,
     )
 
 

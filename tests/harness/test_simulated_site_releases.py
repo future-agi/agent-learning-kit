@@ -193,7 +193,7 @@ def test_zero_tool_declared_agent_adapts_canonically_to_site_release_only(tmp_pa
     assert wb.binding is not None
     assert wb.binding.agent_tools == []
     assert wb.alignment["unscorable"] == []
-    assert wb.approval_data()["scorable"] == wb.approval_data()["total"] == 6
+    assert wb.approval_data()["scorable"] == wb.approval_data()["total"] == 14
 
     # On a non-site release, a zero-tool declared agent stays CONVERSATION_ONLY and cannot seal CANONICAL.
     non_site_env = tmp_path / "non_site_env"

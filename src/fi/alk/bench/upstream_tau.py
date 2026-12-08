@@ -68,7 +68,7 @@ ALLOWED_PINNED_ARCHIVE_HOSTS: frozenset[str] = frozenset(
 
 RepoKind = Literal["tau_bench", "tau2_bench"]
 TauBenchDomain = Literal["retail", "airline"]
-Tau2Domain = Literal["telecom", "retail", "airline"]
+Tau2Domain = Literal["telecom", "retail", "airline", "banking_knowledge"]
 TaskSplit = Literal["train", "validation", "test", "full_extra"]
 
 _IMPORT_LOCK = threading.RLock()
@@ -126,6 +126,7 @@ _TAU2_BENCHMARK_DOMAINS: dict[str, Tau2Domain] = {
     "tau2-bench-telecom": "telecom",
     "tau2-bench-retail": "retail",
     "tau2-bench-airline": "airline",
+    "tau2-bench-banking-knowledge": "banking_knowledge",
 }
 _TAU_BENCH_DOMAINS: dict[str, TauBenchDomain] = {
     "tau-bench-retail": "retail",
@@ -173,6 +174,22 @@ _TAU2_DOMAIN_SRC_FILES: dict[str, tuple[str, ...]] = {
         "tau2/domains/airline/tools.py",
         "tau2/domains/airline/environment.py",
     ),
+    "banking_knowledge": (
+        "tau2/domains/banking_knowledge/__init__.py",
+        "tau2/domains/banking_knowledge/utils.py",
+        "tau2/domains/banking_knowledge/data_model.py",
+        "tau2/domains/banking_knowledge/db_query.py",
+        "tau2/domains/banking_knowledge/tools.py",
+        "tau2/domains/banking_knowledge/retrieval_mixins.py",
+        "tau2/domains/banking_knowledge/retrieval_toolkits.py",
+        "tau2/domains/banking_knowledge/retrieval.py",
+        "tau2/domains/banking_knowledge/environment.py",
+        "tau2/knowledge/registry.py",
+        "tau2/knowledge/pipeline.py",
+        "tau2/knowledge/retrievers/__init__.py",
+        "tau2/knowledge/retrievers/base.py",
+        "tau2/knowledge/retrievers/grep_retriever.py",
+    ),
 }
 
 _TAU2_DOMAIN_WORLD_DATA_FILES: dict[str, tuple[str, ...]] = {
@@ -192,6 +209,14 @@ _TAU2_DOMAIN_WORLD_DATA_FILES: dict[str, tuple[str, ...]] = {
     "airline": (
         "data/tau2/domains/airline/db.json",
         "data/tau2/domains/airline/policy.md",
+    ),
+    "banking_knowledge": ("data/tau2/domains/banking_knowledge/db.json",),
+}
+
+_TAU2_DOMAIN_WORLD_DATA_DIRS: dict[str, tuple[str, ...]] = {
+    "banking_knowledge": (
+        "data/tau2/domains/banking_knowledge/prompts",
+        "data/tau2/domains/banking_knowledge/documents",
     ),
 }
 
@@ -639,7 +664,40 @@ def _compute_tree_sha256(
     return hasher.hexdigest()
 
 
-def _compute_directory_source_digest(root_dir: Path, repo_kind: RepoKind) -> str:
+def derive_banking_read_log_allowlist(
+    gold_actions: Sequence[Mapping[str, Any]] | None,
+) -> set[str] | None:
+    """Extract discoverable agent tool names from gold ``call_discoverable_agent_tool`` actions.
+
+    Matches upstream ``tau2/runner/build.py:_derive_read_log_allowlist`` so
+    ``banking_knowledge`` logs required read-only discoverable tool calls
+    identically to upstream without penalizing extra exploratory reads.
+    """
+    if not gold_actions:
+        return None
+    allowlist: set[str] = set()
+    for action in gold_actions:
+        if not isinstance(action, Mapping):
+            continue
+        if str(action.get("name") or "") != "call_discoverable_agent_tool":
+            continue
+        args = action.get("arguments")
+        if not isinstance(args, Mapping):
+            args = action.get("kwargs")
+        if not isinstance(args, Mapping):
+            continue
+        tool_name = args.get("agent_tool_name") or args.get("tool_name")
+        if isinstance(tool_name, str) and tool_name.strip():
+            allowlist.add(tool_name.strip())
+    return allowlist or None
+
+
+def _compute_directory_source_digest(
+    root_dir: Path,
+    repo_kind: RepoKind,
+    *,
+    domain: str | None = None,
+) -> str:
     """Compute canonical ``sha256:<64hex>`` digest over the upstream benchmark files."""
     hasher = hashlib.sha256()
     if repo_kind == "tau_bench":
@@ -652,6 +710,8 @@ def _compute_directory_source_digest(root_dir: Path, repo_kind: RepoKind) -> str
             root_dir / "src" / "tau2" / "data_model",
             root_dir / "src" / "tau2" / "utils",
         ]
+        if domain == "banking_knowledge":
+            roots.append(root_dir / "src" / "tau2" / "knowledge")
 
     collected: list[Path] = []
     for base in roots:
@@ -908,6 +968,11 @@ def resolve_upstream_tau_source(
     repo_kind = _repo_kind_for_benchmark(benchmark_id)
     if repo_kind is None:
         return None
+    resolved_domain: str | None = (
+        _TAU2_BENCHMARK_DOMAINS.get(benchmark_id)
+        if repo_kind == "tau2_bench"
+        else _TAU_BENCH_DOMAINS.get(benchmark_id)
+    )
 
     def _build_local_checkout_source(root: Path) -> ResolvedUpstreamSource:
         dirty_files = _detect_git_dirty_files(root, repo_kind)
@@ -922,7 +987,9 @@ def resolve_upstream_tau_source(
             root_dir=root,
             source_mode=SOURCE_MODE_UPSTREAM_CHECKOUT,
             upstream_revision=_detect_git_revision(root),
-            source_digest=_compute_directory_source_digest(root, repo_kind),
+            source_digest=_compute_directory_source_digest(
+                root, repo_kind, domain=resolved_domain
+            ),
             repo_kind=repo_kind,
             is_dirty=bool(dirty_files),
             dirty_files=dirty_files,
@@ -1479,6 +1546,8 @@ def _load_tau_bench_rules(rules_file: Path) -> tuple[str, ...]:
 def _coerce_resolved_source(
     source_or_path: ResolvedUpstreamSource | str | Path,
     repo_kind: RepoKind,
+    *,
+    domain: str | None = None,
 ) -> ResolvedUpstreamSource:
     if isinstance(source_or_path, ResolvedUpstreamSource):
         if source_or_path.repo_kind != repo_kind:
@@ -1492,7 +1561,7 @@ def _coerce_resolved_source(
         root_dir=root,
         source_mode=SOURCE_MODE_UPSTREAM_CHECKOUT,
         upstream_revision=_detect_git_revision(root),
-        source_digest=_compute_directory_source_digest(root, repo_kind),
+        source_digest=_compute_directory_source_digest(root, repo_kind, domain=domain),
         repo_kind=repo_kind,
     )
 
@@ -2130,6 +2199,45 @@ def _build_tau2_simulation_eval_stub() -> types.ModuleType:
     return mod
 
 
+def _build_tau2_knowledge_grep_pkg(src_root: Path) -> types.ModuleType:
+    """Minimal pure-Python ``tau2.knowledge`` package registering ONLY ``grep`` (zero numpy/bm25/openai)."""
+    pkg = types.ModuleType("tau2.knowledge")
+    pkg.__path__ = [str(src_root / "tau2" / "knowledge")]  # type: ignore[attr-defined]
+    pkg.__package__ = "tau2.knowledge"
+
+    registered = False
+
+    def _ensure_registered() -> None:
+        nonlocal registered
+        if registered:
+            return
+        importlib.import_module("tau2.knowledge.retrievers.grep_retriever")
+        registered = True
+
+    pkg._ensure_registered = _ensure_registered  # type: ignore[attr-defined]
+    return pkg
+
+
+def _build_tau2_embeddings_cache_shim() -> types.ModuleType:
+    """Pure-Python ``tau2.knowledge.embeddings_cache`` doc-cache shim (zero numpy dependency)."""
+    mod = types.ModuleType("tau2.knowledge.embeddings_cache")
+    docs_holder: list[list[dict[str, Any]] | None] = [None]
+
+    def get_cached_docs() -> list[dict[str, Any]] | None:
+        return docs_holder[0]
+
+    def set_cached_docs(docs: list[dict[str, Any]]) -> None:
+        docs_holder[0] = docs
+
+    def clear_cached_docs() -> None:
+        docs_holder[0] = None
+
+    mod.get_cached_docs = get_cached_docs  # type: ignore[attr-defined]
+    mod.set_cached_docs = set_cached_docs  # type: ignore[attr-defined]
+    mod.clear_cached_docs = clear_cached_docs  # type: ignore[attr-defined]
+    return mod
+
+
 def _load_tau2_runtime_handles(
     src_root: Path,
     data_root: Path,
@@ -2190,6 +2298,10 @@ def _load_tau2_runtime_handles(
             ]
             if include_evaluators:
                 pkg_list.append(("tau2.evaluator", "tau2/evaluator"))
+            if domain == "banking_knowledge":
+                pkg_list.append(
+                    ("tau2.knowledge.retrievers", "tau2/knowledge/retrievers")
+                )
 
             for pkg_name, pkg_rel in pkg_list:
                 pkg_dir = src_root / pkg_rel
@@ -2198,25 +2310,55 @@ def _load_tau2_runtime_handles(
                 pkg.__package__ = pkg_name
                 sys.modules[pkg_name] = pkg
 
+            if domain == "banking_knowledge":
+                # Pure-Python grep_only knowledge package + doc cache (zero numpy/openai/bm25)
+                sys.modules["tau2.knowledge"] = _build_tau2_knowledge_grep_pkg(src_root)
+                sys.modules["tau2.knowledge.embeddings_cache"] = (
+                    _build_tau2_embeddings_cache_shim()
+                )
+
             env_module = importlib.import_module(f"tau2.domains.{domain}.environment")
             tasks_module = importlib.import_module("tau2.data_model.tasks")
             msg_module = importlib.import_module("tau2.data_model.message")
 
             get_environment = getattr(env_module, "get_environment")
-            proto_env = get_environment()
+            if domain == "banking_knowledge":
+                proto_env = get_environment(retrieval_variant="grep_only")
+                bk_tools_cls = type(proto_env.tools)
+                bk_user_tools_cls = type(proto_env.user_tools)
+                bk_env_cls = type(proto_env)
+                bk_grep_pipeline = proto_env.tools._grep_pipeline
+                bk_policy = str(proto_env.get_policy())
 
-            def _env_factory(**kwargs: Any) -> Any:
-                solo_mode = bool(kwargs.get("solo_mode", False))
-                if domain == "telecom":
+                def _env_factory(**kwargs: Any) -> Any:
+                    fresh_db = copy.deepcopy(proto_env.tools.db)
+                    fresh_tools = bk_tools_cls(fresh_db, bk_grep_pipeline)
+                    if hasattr(fresh_tools, "set_read_log_allowlist"):
+                        fresh_tools.set_read_log_allowlist(
+                            kwargs.get("read_log_allowlist")
+                        )
+                    fresh_user_tools = bk_user_tools_cls(fresh_db)
+                    return bk_env_cls(
+                        domain_name="banking_knowledge",
+                        policy=bk_policy,
+                        tools=fresh_tools,
+                        user_tools=fresh_user_tools,
+                    )
+            else:
+                proto_env = get_environment()
+
+                def _env_factory(**kwargs: Any) -> Any:
+                    solo_mode = bool(kwargs.get("solo_mode", False))
+                    if domain == "telecom":
+                        return get_environment(
+                            db=copy.deepcopy(proto_env.tools.db),
+                            user_db=copy.deepcopy(proto_env.user_tools.db),
+                            solo_mode=solo_mode,
+                        )
                     return get_environment(
                         db=copy.deepcopy(proto_env.tools.db),
-                        user_db=copy.deepcopy(proto_env.user_tools.db),
                         solo_mode=solo_mode,
                     )
-                return get_environment(
-                    db=copy.deepcopy(proto_env.tools.db),
-                    solo_mode=solo_mode,
-                )
 
             result: dict[str, Any] = {
                 "proto_env": proto_env,
@@ -2293,7 +2435,7 @@ def load_upstream_tau2_evaluators(
     domain: Tau2Domain = "telecom",
 ) -> dict[str, Any]:
     """Load real upstream ``tau2`` evaluator classes (``EnvironmentEvaluator``, ``ActionEvaluator``, ``CommunicateEvaluator``)."""
-    source = _coerce_resolved_source(source_or_path, "tau2_bench")
+    source = _coerce_resolved_source(source_or_path, "tau2_bench", domain=domain)
     return _load_tau2_runtime_handles(
         source.root_dir / "src",
         source.root_dir / "data",
@@ -2378,6 +2520,18 @@ def _collect_tau2_bundle_files(root_dir: Path, domain: Tau2Domain) -> dict[str, 
         p = root_dir / rel
         if p.is_file():
             files[rel] = p.read_bytes()
+
+    for rel_dir in _TAU2_DOMAIN_WORLD_DATA_DIRS.get(domain, ()):
+        dir_path = root_dir / rel_dir
+        if not dir_path.is_dir():
+            raise BenchError(f"missing required tau2 world data directory: {dir_path}")
+        for child in sorted(dir_path.rglob("*")):
+            if child.is_symlink() or not child.is_file():
+                continue
+            if "__pycache__" in child.parts or child.suffix.lower() in {".pyc", ".pyo"}:
+                continue
+            rel_posix = child.relative_to(root_dir).as_posix()
+            files[rel_posix] = child.read_bytes()
     return files
 
 
@@ -2385,12 +2539,13 @@ def load_upstream_tau2_domain(
     source_or_path: ResolvedUpstreamSource | str | Path,
     domain: Tau2Domain = "telecom",
 ) -> LoadedTau2Domain:
-    """Load real upstream ``tau2-bench`` domain (telecom/retail/airline) without ``litellm``."""
-    if domain not in ("telecom", "retail", "airline"):
+    """Load real upstream ``tau2-bench`` domain (telecom/retail/airline/banking_knowledge) without ``litellm``."""
+    if domain not in ("telecom", "retail", "airline", "banking_knowledge"):
         raise BenchError(
-            f"unsupported tau2-bench domain {domain!r}; expected 'telecom', 'retail', or 'airline'"
+            f"unsupported tau2-bench domain {domain!r}; expected 'telecom', 'retail', "
+            "'airline', or 'banking_knowledge'"
         )
-    source = _coerce_resolved_source(source_or_path, "tau2_bench")
+    source = _coerce_resolved_source(source_or_path, "tau2_bench", domain=domain)
     cache_key = ("tau2_bench", domain, str(source.root_dir), source.source_digest)
     with _DOMAIN_CACHE_LOCK:
         cached = _DOMAIN_BUNDLE_CACHE.get(cache_key)
@@ -2534,9 +2689,17 @@ def load_upstream_tau2_domain(
     task_aliases = {
         f"{domain}-{i + 1}": tid for i, tid in enumerate(effective_base_ids)
     }
+    if "_" in domain:
+        hyphen_domain = domain.replace("_", "-")
+        for i, tid in enumerate(effective_base_ids):
+            task_aliases[f"{hyphen_domain}-{i + 1}"] = tid
 
     bundle_files = _collect_tau2_bundle_files(source.root_dir, domain)
-    benchmark_id = "tau2-bench" if domain == "telecom" else f"tau2-bench-{domain}"
+    benchmark_id = (
+        "tau2-bench"
+        if domain == "telecom"
+        else f"tau2-bench-{domain.replace('_', '-')}"
+    )
 
     bundle = LoadedTau2Domain(
         benchmark_id=benchmark_id,
@@ -2593,6 +2756,7 @@ __all__ = [
     "compute_tau2_db_hash",
     "compute_tau_bench_expected_db_hash",
     "compute_upstream_tau_bench_db_hash",
+    "derive_banking_read_log_allowlist",
     "load_tau2_env_factory_from_bundle",
     "load_tau_bench_tools_from_dir",
     "load_tau_bench_upstream_env_class",

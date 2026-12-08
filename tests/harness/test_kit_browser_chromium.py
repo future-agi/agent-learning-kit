@@ -82,8 +82,6 @@ def browser(site, tmp_path_factory):
         log=log,
         directory=root / "w0",
         state_path=root / "w0.json",
-        launch=_launch,
-        stop=_stop,
         connect=connect,
     )
     kit.start()
@@ -161,7 +159,7 @@ async def _drive(cdp_url: str, steps):
 
 
 def _run(kit, steps):
-    return asyncio.run(_drive(kit.relay.url, steps))
+    return asyncio.run(_drive(kit.cdp_url, steps))
 
 
 def test_the_browser_opens_its_site_and_refuses_another_which_is_logged_as_the_agent_s(
@@ -236,8 +234,6 @@ def test_a_browser_no_client_holds_asks_for_nothing_on_its_own(short_dir) -> Non
         log=log,
         directory=short_dir / "w0",
         state_path=short_dir / "w0.json",
-        launch=_launch,
-        stop=_stop,
         connect=lambda host, port: (_ for _ in ()).throw(
             OSError(f"no route to {host}")
         ),
@@ -264,16 +260,14 @@ def test_a_browser_under_a_work_folder_longer_than_a_socket_s_path_starts(
         log=MemoryLog(),
         directory=directory,
         state_path=tmp_path / "w0.json",
-        launch=_launch,
-        stop=_stop,
         connect=lambda host, port: (_ for _ in ()).throw(
             OSError(f"no route to {host}")
         ),
     )
     try:
         kit.start()
-        assert kit._handle.poll() is None
-        with request.urlopen(f"{kit.relay.url}/json/version", timeout=10) as answer:
+        assert kit.browser_session is not None and kit.browser_session.is_alive()
+        with request.urlopen(f"{kit.cdp_url}/json/version", timeout=10) as answer:
             assert "Browser" in json.loads(answer.read())
     finally:
         kit.close()
@@ -299,33 +293,26 @@ def test_each_start_is_a_browser_that_remembers_nothing_at_the_same_address(
         return found["result"]["result"]["value"]
 
     assert _run(kit, set_cookie) == "seen=1"
-    address = kit.relay.url
+    address = kit.cdp_url
     kit.start()
-    assert kit.relay.url == address
-    assert not kit.relay.attached()
+    assert kit.cdp_url == address
+    assert not kit._tracker.attached()
     assert _run(kit, read_cookie) == ""
-    assert kit.relay.attached()
+    assert kit._tracker.attached()
 
 
 def test_the_browser_starts_through_the_kit_s_own_process_runner(short_dir) -> None:
-    from fi.alk.harness import process_runtime as pr
-
-    def launch(argv, cwd, env, log_path):
-        return pr.default_process_runner(argv, cwd=cwd, env=env, log_path=log_path)
-
     kit = KitBrowser(
         binary=BINARY,
         sites=["shop.test"],
         log=MemoryLog(),
         directory=short_dir / "w0",
         state_path=short_dir / "w0.json",
-        launch=launch,
-        stop=lambda handle: pr._terminate_and_wait(handle),
     )
     try:
         kit.start()
-        port = kit.relay.port
-        with request.urlopen(f"{kit.relay.url}/json/version", timeout=5) as answer:
+        port = kit.cdp_proxy.port
+        with request.urlopen(f"{kit.cdp_url}/json/version", timeout=5) as answer:
             version = json.loads(answer.read())
     finally:
         kit.close()
@@ -485,8 +472,6 @@ def test_real_chromium_opens_taskly_simulated_site_commits_writes_and_blocks_dir
         log=log,
         directory=short_dir / "taskly-browser",
         state_path=short_dir / "taskly-browser.json",
-        launch=_launch,
-        stop=_stop,
     )
     kit.start()
     try:

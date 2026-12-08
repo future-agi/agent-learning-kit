@@ -773,6 +773,20 @@ def test_spawn_source_process_keeps_what_an_endpoint_s_own_variable_adds(
     assert captured["CACHE_URL"] == "redis://localhost:16379/2"
 
 
+@pytest.mark.parametrize("name, template", [("PORT", "{{PORT_svc}}"), ("HOST", "{{HOST_svc}}")])
+def test_spawn_source_process_keeps_its_allocated_port_over_a_saved_value(
+    tmp_path: Path, name: str, template: str
+) -> None:
+    # A saved agent environment (PORT=8080 from a pasted .env) used to replace the allocated port, so
+    # the process bound 8080 while its readiness probe dialed the allocated one.
+    process = _source_process(secret_purposes=["target_provider"], environment={name: template})
+
+    captured = _spawned_environment(process, tmp_path, {name: "8080"})
+
+    expected = str(_solo_port_plan("svc").port_for("svc", 0)) if name == "PORT" else "localhost"
+    assert captured[name] == expected
+
+
 @pytest.mark.parametrize("value", ["", "plain", "{{WORLD_INDEX}}", "{{WORLD_DIR}}"])
 def test_spawn_source_process_lets_a_saved_value_replace_one_no_endpoint_makes(
     tmp_path: Path, value: str

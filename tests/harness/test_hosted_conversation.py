@@ -1353,3 +1353,50 @@ def test_lost_ack_replays_identical_event_before_the_next_emit(monkeypatch):
     assert sent[0] == sent[1]
     assert [event["sequence"] for event in sent] == [1, 1, 2]
     assert client.command_watermark == 3
+
+
+def test_tool_event_preview_escapes_binary_without_changing_the_tool_result():
+    from fi.alk.harness.hosted_conversation import _canonical_digest
+
+    class Transport:
+        def request(self, _method, _url, *, headers, json_body=None, timeout):
+            self.body = json_body
+            return type(
+                "Response",
+                (),
+                {
+                    "status_code": 200,
+                    "body": {"acked_through_sequence": 1},
+                },
+            )()
+
+    payload = {"output": ["before\x00after", {"text": "bad\ud800", "count": 2}]}
+    transport = Transport()
+    client = ConversationClient(_capabilities(), transport=transport)
+    asyncio.run(client.emit("tool_completed", payload=payload))
+    event = transport.body["events"][0]
+    assert event["payload"] == {
+        "output": ["before\\u0000after", {"text": "bad\\ud800", "count": 2}],
+    }
+    assert payload["output"][0] == "before\x00after"
+    assert event["digest"] == _canonical_digest(
+        {k: v for k, v in event.items() if k != "digest"}
+    )
+
+
+def test_adaptation_recovery_uses_question_transport_without_approval(tmp_path):
+    policy_path = tmp_path / 'policy.yaml'
+    policy_path.write_text('schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    reception:\n      enabled: true\n  lifecycle:\n    request_user_input: true\n    interrupt_response: true\n')
+    client = QuestionClient('Try repairing this mapping', 'typed')
+    runtime = HostedChatRuntime(
+        client=client, policy=load_chat_policy(policy_path), workspace=tmp_path,
+        source=tmp_path, job={'metadata': {'agent_name': 'demo'}, 'scenario_count': 1},
+    )
+    data = {'kind': 'adaptation_recovery', 'failed': [{'scenario_key': 'lock-only', 'reason': 'combined tool requires a dispute'}]}
+    def no_approval():
+        raise AssertionError('An unproved binding has no approval data.')
+    runtime.workbench = SimpleNamespace(recovery=data, approval_data=no_approval)
+    answer = asyncio.run(runtime._approve('The adaptation needs your input.', ['Try repairing this mapping', 'Cancel adaptation']))
+    assert answer == 'Try repairing this mapping'
+    assert client.events[0]['payload']['data'] == data
+    assert not client.events[0]['payload']['prompt'].startswith('Use this binding')

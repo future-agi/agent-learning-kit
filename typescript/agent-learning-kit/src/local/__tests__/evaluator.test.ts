@@ -104,21 +104,22 @@ describe('LocalEvaluator', () => {
             }).toThrow(/^METRIC_NOT_LOCAL$/);
         });
 
-        it('should preserve invalid-regex zero-score diagnostics without an exception row', () => {
+        it('should report an invalid-regex diagnostic as an error, not a zero score', () => {
             const result = evaluator.evaluate(
                 'regex',
                 [{ response: 'test' }],
                 { pattern: '[invalid' } // Invalid regex
             );
 
-            expect(result.errors).toEqual([]);
+            expect(result.errors).toEqual([{ metric: 'regex', error: 'METRIC_CONFIG_INVALID' }]);
             expect(result.results.eval_results).toEqual([{
                 name: 'regex',
-                output: 0,
+                output: null,
                 reason: 'METRIC_CONFIG_INVALID',
                 runtime: 0,
-                output_type: 'score'
+                failure: true
             }]);
+            expect(result.results.status).toBe('incomplete');
         });
 
         it('should extract response from different input keys', () => {

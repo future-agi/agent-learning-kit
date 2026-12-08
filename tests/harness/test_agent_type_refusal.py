@@ -54,15 +54,15 @@ from fi.alk.harness.sources import GitHubSource, RepoSource
 from fi.alk.harness.tools import CONTRACT_SERVER, contract_tools
 from fi.alk.harness.understand import load, open_stage
 
-# A kind that is still refused. A browser reading is kept, and runs in an environment.
-_REFUSED = "computer_use"
+# A kind that is still refused. Browser and computer_use readings are kept and run in environments.
+_REFUSED = "crawler"
 _FOUND_MESSAGE = (
-    "This agent's main job is operating a computer through its screen (found: playwright). "
-    "Computer-use and crawler agents are not supported yet."
+    "This agent's main job is crawling sites by rule (found: playwright). "
+    "Crawler agents are not supported yet."
 )
 _READ_MESSAGE = (
-    "This agent's main job was read as operating a computer through its screen. Computer-use "
-    "and crawler agents are not supported yet."
+    "This agent's main job was read as crawling sites by rule. "
+    "Crawler agents are not supported yet."
 )
 _FINISHED = ".futureagi-build-finished.json"
 _STOP = "Don't submit again or do more work; tell the person."
@@ -1889,9 +1889,9 @@ def test_an_oversized_python_file_is_left_out(tmp_path):
         ("browser", [], False, "second_look"),
         ("browser", [], True, "keep"),
         ("computer_use", ["playwright"], False, "second_look"),
-        ("computer_use", ["playwright"], True, "refuse"),
+        ("computer_use", ["playwright"], True, "keep"),
         ("computer_use", [], False, "second_look"),
-        ("computer_use", [], True, "refuse"),
+        ("computer_use", [], True, "keep"),
         ("crawler", ["scrapy"], False, "second_look"),
         ("crawler", ["scrapy"], True, "refuse"),
         ("crawler", [], True, "refuse"),
@@ -1920,17 +1920,17 @@ def test_decide_rows(claimed, found, looked_again, expected):
         ("COMPUTER_USE", "computer_use"),
         (" Crawler ", "crawler"),
         (["chat", "crawler"], "crawler"),
-        # A mixed answer: the refused kind wins.
+        # A mixed answer: the refused kind wins, then computer_use (superset of browser).
         (["browser", "computer_use"], "computer_use"),
         (["crawler", "browser"], "crawler"),
-        (["browser", "cua", "crawler"], "computer_use"),
+        (["browser", "cua", "crawler"], "crawler"),
     ],
 )
 def test_decide_normalises_every_form_of_each_kind(claimed, kind):
     assert reading_kind(modality_text(claimed)) == kind
     assert decide(claimed, ["playwright"], looked_again=False) == "second_look"
     assert decide(claimed, [], looked_again=False) == "second_look"
-    expected = "keep" if kind == "browser" else "refuse"
+    expected = "keep" if kind in ("browser", "computer_use") else "refuse"
     assert decide(claimed, ["playwright"], looked_again=True) == expected
 
 
@@ -2819,16 +2819,10 @@ def test_writer_failure_leaves_the_handler(tmp_path, browser_repo, monkeypatch):
 @pytest.mark.parametrize(
     "files, kind, tools",
     [
-        ({"agent.py": "import pyautogui\n"}, "computer_use", ["pyautogui"]),
-        (
-            {"agent.py": 'TOOLS = [{"computer_use": {"environment": "browser"}}]\n'},
-            "computer_use",
-            ["computer-use tool"],
-        ),
         ({"spider.py": "import scrapy\n"}, "crawler", ["scrapy"]),
         ({"crawl.py": "from crawl4ai import AsyncWebCrawler\n"}, "crawler", ["crawl4ai"]),
     ],
-    ids=["pyautogui", "computer-use-tool", "scrapy", "crawl4ai"],
+    ids=["scrapy", "crawl4ai"],
 )
 def test_a_refused_kind_over_its_own_code_is_refused_naming_both(tmp_path, files, kind, tools):
     output = tmp_path / "out"
@@ -3545,6 +3539,71 @@ def _runtime(workspace: Path, *, state=None, control_only=True) -> HostedChatRun
 
     runtime._handle = handle
     return runtime
+
+
+@pytest.mark.parametrize(
+    ("said", "builder_session", "finished", "fails"),
+    [
+        ("conversation lease has expired", True, False, True),
+        # Replaced by a newer start, which owns the build.
+        ("conversation bearer is invalid", True, False, False),
+        ("conversation lease has expired", False, False, False),
+        ("conversation lease has expired", True, True, False),
+    ],
+)
+def test_a_build_whose_lease_expired_fails_instead_of_waiting_out_its_deadline(
+    tmp_path, said, builder_session, finished, fails
+):
+    import json
+
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.hosted_conversation import ConversationLeaseEnded
+
+    runtime = _runtime(tmp_path, state="running")
+    runtime.client.turn_context["capabilities"]["builder_session"] = builder_session
+    runtime.conversation = SimpleNamespace(stage_name="generating_scenarios", stage=None)
+    if finished:
+        (tmp_path / ".futureagi-build-finished.json").write_text("{}")
+
+    runtime._leave_build_with_lost_lease(
+        ConversationLeaseEnded(f"conversation endpoint returned HTTP 401: {said}", status=401)
+    )
+
+    written = tmp_path / FAILURE_FILE
+    assert written.is_file() == fails
+    if fails:
+        failure = json.loads(written.read_text())
+        assert (failure["code"], failure["stage"], failure["domain"]) == (
+            "conversation_lease_lost",
+            "generating_scenarios",
+            "platform_sync",
+        )
+        assert runtime._build_is_over()
+
+
+def test_the_conversation_loop_leaves_the_failure_when_the_lease_expires(tmp_path):
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.hosted_conversation import ConversationLeaseEnded
+
+    runtime = _runtime(tmp_path, state="running")
+    runtime.client.turn_context["capabilities"]["builder_session"] = True
+
+    async def expired():
+        raise ConversationLeaseEnded(
+            "conversation endpoint returned HTTP 401: conversation lease has expired", status=401
+        )
+
+    async def nothing(*_args, **_kwargs):
+        return None
+
+    runtime.client.commands = expired
+    runtime._restore_provider_sessions = runtime._restore_coordinator_state = nothing
+    runtime._pump_authoring_activity = nothing
+    runtime.conversation = SimpleNamespace(stage_name="understand", stage=None, close=nothing)
+
+    with pytest.raises(ConversationLeaseEnded):
+        asyncio.run(runtime.run())
+    assert (tmp_path / FAILURE_FILE).is_file()
 
 
 @pytest.mark.parametrize("state", ["failed", "canceled"])
