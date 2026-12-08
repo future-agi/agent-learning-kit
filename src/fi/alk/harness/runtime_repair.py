@@ -837,9 +837,39 @@ def _validate_ingress_command(root, runtime, evidence_files):
                  Path(*parts) / "__init__.py")
         return any((base / path).resolve() in evidence for base in import_roots for path in paths)
 
+    def uvicorn_target(args):
+        idx = 0
+        while idx < len(args):
+            token = args[idx]
+            if token.startswith("-"):
+                flag, has_eq, _ = token.partition("=")
+                if not has_eq and flag not in {"--factory", "--reload", "--proxy-headers", "--no-proxy-headers", "--access-log", "--no-access-log"}:
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            return token if ":" in token else None
+        return None
+
     if launcher.startswith("python"):
         valid = len(command) >= 3 and command[1] == "-m" and module(command[2])
+        valid = valid or (
+            len(command) >= 5
+            and command[1:4] == ["-m", "streamlit", "run"]
+            and script(command[4])
+        )
+        valid = valid or (
+            len(command) >= 4
+            and command[1:3] == ["-m", "uvicorn"]
+            and bool(target := uvicorn_target(command[3:]))
+            and module(target)
+        )
         valid = valid or (len(command) >= 2 and not command[1].startswith("-") and script(command[1]))
+    elif launcher == "streamlit":
+        valid = len(command) >= 3 and command[1] == "run" and script(command[2])
+    elif launcher == "uvicorn":
+        target = uvicorn_target(command[1:])
+        valid = bool(target and module(target))
     elif launcher in {"node", "bun"}:
         index = 2 if command[1:2] == ["run"] else 1
         valid = len(command) > index and script(command[index])
@@ -937,7 +967,7 @@ def _validate_ingress_repair(root, contract, runtime, evidence_files):
             or _request_behavior(before.request_template) != _request_behavior(after.request_template)):
         raise ValueError("runtime_repair_ingress_behavior_changed")
     if after.protocol == "json_template":
-        conversation_names = {"messages", "new_message", "new_message_content"}
+        conversation_names = {"messages", "new_message", "new_message_content", "user_message"}
 
         def canonical_values(value):
             if isinstance(value, dict):
@@ -1496,7 +1526,7 @@ def validate_runtime_plan_patch(
                 if not isinstance(request, dict):
                     raise ValueError("runtime_repair_tool_observation_conversation_required")
                 if not _runtime_template_names(request) & {
-                    "messages", "new_message", "new_message_content",
+                    "messages", "new_message", "new_message_content", "user_message",
                 }:
                     raise ValueError("runtime_repair_tool_observation_conversation_required")
             if _request_behavior(before.request_template) != _request_behavior(
@@ -2039,6 +2069,18 @@ approve credential-like material, rewrite it, or disable scanning. Every retaine
 the packaged context must build and answer a real chat before the plan is accepted.
 Simple * and ** patterns may exclude repeated test-only files when the diagnostic proves exact
 paths would be impractical. Patterns cannot exclude a required command or dependency manifest.
+Entrypoint capabilities supported natively by ALK:
+- interface.kind="command" supports the {{user_message}} placeholder inside runtime.command argv
+  tokens (e.g. ["agent_s", "--provider", "openai", "--task", "{{user_message}}"]). Prefer
+  kind="command" over kind="callable" whenever the repository provides a CLI script
+  (console_scripts or argparse entrypoint) rather than an importable zero-arg chat function.
+- Streamlit chat apps (e.g. streamlit.py using st.chat_input / st.chat_message) are supported
+  natively via runtime.command=["streamlit", "run", "<script>.py"] with interface.kind="command"
+  (ALK automatically wraps Streamlit into /health and /invoke).
+- ASGI apps exposed on class attributes (e.g. module:PlaygroundServer or module:PlaygroundServer.app)
+  or factory callables work natively with uvicorn <module:Class.app> --host 0.0.0.0 --port $PORT.
+- For HTTP json_template endpoints expecting a single string field (e.g. {"prompt": "..."}), use
+  "{{new_message_content}}" in request_template (never "{{messages}}", which renders a list).
 Call the tool once the smallest complete correction is known, then stop."""
     if allowed == {"generated_runtime_plan_invalid"}:
         from .compose_integration import runtime_capability_briefing

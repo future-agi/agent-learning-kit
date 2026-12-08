@@ -151,6 +151,7 @@ _RUNTIME_TEMPLATE_INPUTS = frozenset(
         "messages",
         "new_message",
         "new_message_content",
+        "user_message",
         "tools",
         "metadata",
     }

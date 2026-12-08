@@ -21,6 +21,9 @@ from typing import Any
 
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ARGV_MESSAGE_PLACEHOLDER = re.compile(
+    r"\{\{user_message\}\}|\{\{new_message_content\}\}|\{user_message\}|\$\{ALK_USER_MESSAGE\}|\$ALK_USER_MESSAGE(?![A-Za-z0-9_])"
+)
 DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 110.0
 SURFACE_SUBPROCESS_TIMEOUT_SECONDS = 600.0
 
@@ -76,6 +79,43 @@ def _failure_output(output: str, *, limit: int) -> str:
     return "".join(reversed(tail))
 
 
+def _decode_stream(value: bytes | str | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _format_streams(stdout: bytes | str | None, stderr: bytes | str | None) -> str:
+    streams = [
+        (name, output)
+        for name, output in (
+            ("stdout", _decode_stream(stdout)),
+            ("stderr", _decode_stream(stderr)),
+        )
+        if output
+    ]
+    if not streams:
+        return "no stdout or stderr"
+    return "\n".join(
+        f"{name}: {_failure_output(output, limit=2000 // len(streams))}"
+        for name, output in streams
+    )
+
+
+def _expand_command(command: list[str], utterance: str) -> tuple[list[str], bool]:
+    substituted = False
+    expanded: list[str] = []
+    for token in command:
+        if _ARGV_MESSAGE_PLACEHOLDER.search(token):
+            substituted = True
+            expanded.append(_ARGV_MESSAGE_PLACEHOLDER.sub(lambda _match: utterance, token))
+        else:
+            expanded.append(token)
+    return expanded, substituted
+
+
 def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
     messages = payload.get("messages")
     messages = messages if isinstance(messages, list) else []
@@ -97,32 +137,27 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
         environment["PATH"] = (
             f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
         )
+    argv, _ = _expand_command(COMMAND, utterance)
+    stdin_mode = os.environ.get("ALK_SUBPROCESS_STDIN_MODE", "").strip().lower()
+    stdin_data = (utterance + "\n") if stdin_mode == "plain" else (encoded + "\n")
     timeout = _subprocess_timeout_seconds()
-    completed = subprocess.run(  # noqa: S603 - argv is sealed in the bundle manifest
-        COMMAND,
-        input=encoded + "\n",
-        text=True,
-        capture_output=True,
-        env=environment,
-        timeout=timeout,
-        check=False,
-    )
-    if completed.returncode:
-        streams = [
-            (name, output)
-            for name, output in (
-                ("stdout", completed.stdout),
-                ("stderr", completed.stderr),
-            )
-            if output
-        ]
-        detail = (
-            "\n".join(
-                f"{name}: {_failure_output(output, limit=2000 // len(streams))}"
-                for name, output in streams
-            )
-            or "no stdout or stderr"
+    try:
+        completed = subprocess.run(  # noqa: S603 - argv is sealed in the bundle manifest
+            argv,
+            input=stdin_data,
+            text=True,
+            capture_output=True,
+            env=environment,
+            timeout=timeout,
+            check=False,
         )
+    except subprocess.TimeoutExpired as exc:
+        detail = _format_streams(exc.stdout, exc.stderr)
+        raise RuntimeError(
+            f"submitted command timed out after {timeout:.0f}s: {detail}"
+        ) from exc
+    if completed.returncode:
+        detail = _format_streams(completed.stdout, completed.stderr)
         raise RuntimeError(f"submitted command exited {completed.returncode}: {detail}")
     return {"content": _response_text(completed.stdout, completed.stderr)}
 

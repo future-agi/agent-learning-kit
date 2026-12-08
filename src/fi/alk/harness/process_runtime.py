@@ -108,7 +108,11 @@ from .world_door import (
     SEED_SENTINEL_QUERY,
     PostgresLog,
 )
-from .adopted_browser_shim import ADOPTED_PYTHONPATH_ENV, ADOPTED_SHIM_DIR_ENV
+from .adopted_browser_shim import (
+    ADOPTED_NODE_HOOK_ENV,
+    ADOPTED_PYTHONPATH_ENV,
+    ADOPTED_SHIM_DIR_ENV,
+)
 from .browser_runtime import (
     browser_metadata,
     browser_started,
@@ -3827,6 +3831,19 @@ def spawn_source_process(
         existing_py = env.get("PYTHONPATH", "").strip()
         py_parts = [p for p in existing_py.split(os.pathsep) if p and p != shim_pypath]
         env["PYTHONPATH"] = os.pathsep.join([shim_pypath, *py_parts])
+    shim_node_hook = env.get(ADOPTED_NODE_HOOK_ENV, "").strip()
+    if shim_node_hook:
+        hook_opt = _node_require_option(Path(shim_node_hook))
+        existing_node_opts = env.get("NODE_OPTIONS", "").strip()
+        if (
+            hook_opt not in existing_node_opts
+            and f"--require {shim_node_hook}" not in existing_node_opts
+            and f"--require={shim_node_hook}" not in existing_node_opts
+            and f'--require "{shim_node_hook}"' not in existing_node_opts
+        ):
+            env["NODE_OPTIONS"] = (
+                f"{existing_node_opts} {hook_opt}" if existing_node_opts else hook_opt
+            )
     if mark_hook_due:
         # Node loads the hook before the process's own code, in this process and in every Node
         # process it starts; another runtime ignores the name. The process's own options follow.

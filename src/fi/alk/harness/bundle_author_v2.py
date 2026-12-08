@@ -2658,6 +2658,188 @@ def _mcp_adapter_source() -> str:
     return Path(__file__).with_name("mcp_stdio_adapter.py").read_text(encoding="utf-8")
 
 
+def _asgi_adapter_source() -> str:
+    """Return the ASGI class/factory launcher embedded in a Bundle V2 process."""
+
+    return Path(__file__).with_name("asgi_http_adapter.py").read_text(encoding="utf-8")
+
+
+def _streamlit_adapter_source() -> str:
+    """Return the Streamlit-to-HTTP bridge embedded in a Bundle V2 process."""
+
+    return (
+        Path(__file__)
+        .with_name("streamlit_http_adapter.py")
+        .read_text(encoding="utf-8")
+    )
+
+
+_UVICORN_VALUE_OPTIONS = frozenset(
+    {
+        "--host",
+        "--port",
+        "--uds",
+        "--fd",
+        "--loop",
+        "--http",
+        "--ws",
+        "--ws-max-size",
+        "--ws-max-queue",
+        "--ws-ping-interval",
+        "--ws-ping-timeout",
+        "--ws-per-message-deflate",
+        "--lifespan",
+        "--interface",
+        "--reload-dir",
+        "--reload-include",
+        "--reload-exclude",
+        "--reload-delay",
+        "--workers",
+        "--env-file",
+        "--log-config",
+        "--log-level",
+        "--root-path",
+        "--limit-concurrency",
+        "--backlog",
+        "--limit-max-requests",
+        "--timeout-keep-alive",
+        "--timeout-graceful-shutdown",
+        "--ssl-keyfile",
+        "--ssl-certfile",
+        "--ssl-keyfile-password",
+        "--ssl-version",
+        "--ssl-cert-reqs",
+        "--ssl-ca-certs",
+        "--ssl-ciphers",
+        "--header",
+        "--app-dir",
+        "--forwarded-allow-ips",
+    }
+)
+_ASGI_TARGET_PATTERN = re.compile(r"^[A-Za-z_][\w.]*:[A-Za-z_][\w.]*$")
+
+
+def _unwrap_runner_prefix(command: Sequence[str]) -> list[str]:
+    tokens = [str(item) for item in command]
+    if not tokens:
+        return []
+    head = Path(tokens[0]).name
+    if head == "uv" and len(tokens) >= 2 and tokens[1] == "run":
+        idx = 2
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            flag = tokens[idx].partition("=")[0]
+            if (
+                "=" not in tokens[idx]
+                and flag
+                in {
+                    "--python",
+                    "-p",
+                    "--project",
+                    "--directory",
+                    "--with",
+                    "--extra",
+                    "--group",
+                    "--package",
+                    "--env-file",
+                }
+            ):
+                idx += 2
+            else:
+                idx += 1
+        return tokens[idx:]
+    if head == "poetry" and len(tokens) >= 2 and tokens[1] == "run":
+        return tokens[2:]
+    return tokens
+
+
+def _is_streamlit_command(command: Sequence[str]) -> bool:
+    """Return whether ``command`` launches ``streamlit run <script>``."""
+
+    tokens = _unwrap_runner_prefix(command)
+    if len(tokens) < 2:
+        return False
+    launcher = Path(tokens[0]).name
+    if launcher == "streamlit" and tokens[1] == "run":
+        return True
+    if _INTERPRETER.fullmatch(launcher):
+        idx = 1
+        while idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx] != "-m":
+            idx += 1
+        if (
+            idx + 2 < len(tokens)
+            and tokens[idx] == "-m"
+            and tokens[idx + 1] == "streamlit"
+            and tokens[idx + 2] == "run"
+        ):
+            return True
+    return False
+
+
+def _extract_asgi_adapter_target(
+    command: Sequence[str],
+) -> tuple[str, list[str]] | None:
+    """Return ``(target, uvicorn_args)`` when ``command`` runs ``uvicorn`` on a class,
+    dotted attribute (``module:Class.app``), or ``--factory`` target; otherwise ``None``."""
+
+    tokens = _unwrap_runner_prefix(command)
+    if not tokens:
+        return None
+    launcher = Path(tokens[0]).name
+    rest: list[str] | None = None
+    if launcher == "uvicorn":
+        rest = tokens[1:]
+    elif _INTERPRETER.fullmatch(launcher):
+        idx = 1
+        while idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx] != "-m":
+            idx += 1
+        if idx + 1 < len(tokens) and tokens[idx] == "-m" and tokens[idx + 1] == "uvicorn":
+            rest = tokens[idx + 2 :]
+    if not rest:
+        return None
+
+    target: str | None = None
+    target_idx = -1
+    idx = 0
+    while idx < len(rest):
+        token = rest[idx]
+        if token.startswith("-"):
+            flag, has_eq, _ = token.partition("=")
+            if not has_eq and flag in _UVICORN_VALUE_OPTIONS:
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if _ASGI_TARGET_PATTERN.fullmatch(token):
+            target = token
+            target_idx = idx
+        break
+    if target is None:
+        return None
+
+    extra_args = [arg for pos, arg in enumerate(rest) if pos != target_idx]
+    _, _, attr = target.partition(":")
+    needs_adapter = (
+        "." in attr
+        or (bool(attr) and attr[0].isupper())
+        or "--factory" in extra_args
+    )
+    if not needs_adapter:
+        return None
+
+    # Strip fixed --port flags so the embedded ASGI adapter binds ALK's dynamic $PORT.
+    cleaned_args: list[str] = []
+    idx = 0
+    while idx < len(extra_args):
+        token = extra_args[idx]
+        flag, has_eq, _ = token.partition("=")
+        if flag == "--port":
+            idx += 1 if has_eq else 2
+            continue
+        cleaned_args.append(token)
+        idx += 1
+    return target, cleaned_args
+
+
 def _discovered_python_component(
     root: Path, search: Path | None = None
 ) -> tuple[Path, str]:
@@ -3587,10 +3769,23 @@ def _adapter_refusal(
     the folder the adapter runs in (`folder` below the build root, `tree`)."""
     if code in (_callback_adapter_source(), _langgraph_adapter_source()):
         return ""
+    if code == _asgi_adapter_source():
+        target = (environment or {}).get("ALK_ASGI_TARGET", "")
+        try:
+            extra_args = json.loads((environment or {}).get("ALK_ASGI_ARGS", "[]"))
+        except ValueError:
+            extra_args = []
+        if not isinstance(extra_args, list):
+            extra_args = []
+        if tree is None or not target:
+            return ""
+        return _app_module_refusal([target, *map(str, extra_args)], bound, tree)
     if code == _mcp_adapter_source():
         env_key = "ALK_MCP_COMMAND"
     elif code == _subprocess_adapter_source():
         env_key = "ALK_SUBPROCESS_COMMAND"
+    elif code == _streamlit_adapter_source():
+        env_key = "ALK_STREAMLIT_COMMAND"
     else:
         return "it runs python -c code, which compose can't read"
     try:
@@ -4950,9 +5145,25 @@ def resolve_environment_plan(
             and not is_graph
             and (contract_is_callback or discovered_callback is not None)
         )
+        contract_interface_protocol = str(interface.get("protocol") or "").strip().lower()
+        is_streamlit_adapter = bool(
+            not is_livekit
+            and not is_callback
+            and contract_modality == "chat"
+            and runtime_command
+            and _is_streamlit_command(runtime_command)
+            and (
+                contract_interface_kind == "command"
+                or (
+                    contract_interface_kind == "http"
+                    and contract_interface_protocol == "fi.alk"
+                )
+            )
+        )
         is_command_adapter = bool(
             not is_livekit
             and not is_callback
+            and not is_streamlit_adapter
             and contract_modality == "chat"
             and runtime_command
             and contract_interface_kind == "command"
@@ -4967,13 +5178,21 @@ def resolve_environment_plan(
         is_http_runtime = bool(
             not is_livekit
             and not is_callback
+            and not is_streamlit_adapter
             and contract_modality == "chat"
             and runtime_command
             and contract_interface_kind == "http"
         )
+        asgi_adapter_spec = (
+            _extract_asgi_adapter_target(runtime_command)
+            if is_http_runtime and not js_runtime and runtime_command
+            else None
+        )
+        is_asgi_adapter = asgi_adapter_spec is not None
         is_declared_runtime = (
             is_command_adapter
             or is_mcp_adapter
+            or is_streamlit_adapter
             or is_http_runtime
             or bool(runtime_model.execution == "native" and runtime_command)
         )
@@ -5067,7 +5286,9 @@ def resolve_environment_plan(
                     "ALK_CALLBACK_ENTRYPOINT": callback_entrypoint,
                 }
             )
-        if js_runtime and not (is_http_runtime or is_command_adapter or is_mcp_adapter):
+        if js_runtime and not (
+            is_http_runtime or is_command_adapter or is_mcp_adapter or is_streamlit_adapter
+        ):
             raise BundleAuthorError(f"runtime_{js_runtime}_http_interface_required")
         process = _plan_source_process(
             root,
@@ -5083,7 +5304,12 @@ def resolve_environment_plan(
             ),
             entry=(
                 None
-                if is_callback or is_command_adapter or is_mcp_adapter or is_graph
+                if is_callback
+                or is_command_adapter
+                or is_mcp_adapter
+                or is_streamlit_adapter
+                or is_asgi_adapter
+                or is_graph
                 else entry
             ),
             control=True,
@@ -5101,6 +5327,8 @@ def resolve_environment_plan(
                 if is_callback
                 or (is_command_adapter and not js_runtime)
                 or (is_mcp_adapter and not js_runtime)
+                or (is_streamlit_adapter and not js_runtime)
+                or is_asgi_adapter
                 or is_graph
                 # A framework server runs as the sandbox needs it (`langgraph dev` without its file watcher).
                 else server_command(runtime_command)
@@ -5180,6 +5408,46 @@ def resolve_environment_plan(
                     "started_check": StartedCheck(port=True, timeout_seconds=180),
                 }
             )
+        if is_streamlit_adapter:
+            streamlit_command = (
+                process.run_command
+                if js_runtime
+                else _submitted_command(process, runtime_command)
+            )
+            python_command = ["python3"] if js_runtime else process.run_command
+            streamlit_env = {
+                **process.environment,
+                "PORT": "{{PORT_agent}}",
+                "ALK_STREAMLIT_COMMAND": json.dumps(streamlit_command),
+            }
+            if (
+                environment_needs
+                and "ALK_STREAMLIT_TIMEOUT_SECONDS" not in streamlit_env
+            ):
+                streamlit_env["ALK_STREAMLIT_TIMEOUT_SECONDS"] = "600"
+            process = process.model_copy(
+                update={
+                    "run_command": python_command + ["-c", _streamlit_adapter_source()],
+                    "environment": streamlit_env,
+                    "started_check": StartedCheck(port=True, timeout_seconds=180),
+                }
+            )
+        if is_asgi_adapter and asgi_adapter_spec is not None:
+            asgi_target, asgi_args = asgi_adapter_spec
+            python_command = process.run_command
+            asgi_env = {
+                **process.environment,
+                "PORT": f"{{{{PORT_{control_name}}}}}",
+                "ALK_ASGI_TARGET": asgi_target,
+                "ALK_ASGI_ARGS": json.dumps(asgi_args),
+            }
+            process = process.model_copy(
+                update={
+                    "run_command": python_command + ["-c", _asgi_adapter_source()],
+                    "environment": asgi_env,
+                    "started_check": StartedCheck(port=True, timeout_seconds=180),
+                }
+            )
         if (
             process.started_check is not None
             and server_start_seconds(runtime_command, 0) > 0
@@ -5195,7 +5463,7 @@ def resolve_environment_plan(
                     )
                 }
             )
-        if is_http_runtime and serves_port_option(runtime_command):
+        if is_http_runtime and not is_asgi_adapter and serves_port_option(runtime_command):
             # A framework server's ``--port`` seam is wired to the world's allocated port so a multi-world chat run
             # does not collapse to serial execution or collide on 8080.
             process = _consumable_source_process(
@@ -5209,6 +5477,8 @@ def resolve_environment_plan(
                 or is_callback
                 or is_command_adapter
                 or is_mcp_adapter
+                or is_streamlit_adapter
+                or is_asgi_adapter
                 or _reads_port_from_environment(component)
             )
         ):
@@ -5328,7 +5598,10 @@ def resolve_environment_plan(
                     capability="target_http",
                     path=(
                         "/health"
-                        if is_command_adapter or is_callback or is_mcp_adapter
+                        if is_command_adapter
+                        or is_callback
+                        or is_mcp_adapter
+                        or is_streamlit_adapter
                         else interface_health_path
                     ),
                     timeout_seconds=server_start_seconds(runtime_command, 180),
@@ -5810,6 +6083,13 @@ def _package_process_sources(
                 and "ALK_SUBPROCESS_COMMAND" in process.environment
             ):
                 command = json.loads(process.environment["ALK_SUBPROCESS_COMMAND"])
+            elif (
+                command[:2] == ["python3", "-c"]
+                and len(command) == 3
+                and command[2] == _streamlit_adapter_source()
+                and "ALK_STREAMLIT_COMMAND" in process.environment
+            ):
+                command = json.loads(process.environment["ALK_STREAMLIT_COMMAND"])
             if (
                 tuple(command[: len(_SOURCE_PROCESS_WRAPPER)])
                 == _SOURCE_PROCESS_WRAPPER
@@ -5830,9 +6110,20 @@ def _package_process_sources(
                 root_required.append("package-lock.json")
             required = _node_startup_files(declared_component, command)
         else:
-            required = list(
-                selected_runtime.command if selected_runtime else process.run_command
-            )
+            if selected_runtime:
+                required = list(selected_runtime.command)
+            elif "ALK_STREAMLIT_COMMAND" in process.environment:
+                required = list(json.loads(process.environment["ALK_STREAMLIT_COMMAND"]))
+            elif "ALK_SUBPROCESS_COMMAND" in process.environment:
+                required = list(json.loads(process.environment["ALK_SUBPROCESS_COMMAND"]))
+            elif "ALK_MCP_COMMAND" in process.environment:
+                required = list(json.loads(process.environment["ALK_MCP_COMMAND"]))
+            else:
+                required = list(process.run_command)
+            if "ALK_STREAMLIT_COMMAND" in process.environment:
+                for token in json.loads(process.environment["ALK_STREAMLIT_COMMAND"]):
+                    if token not in required:
+                        required.append(token)
             if selected_runtime is not None:
                 required.extend(selected_runtime.requirements_files)
         prefix = declared_component.relative_to(component)
@@ -6342,13 +6633,27 @@ def author_bundle_v2(
                 # both would bind the same port.
                 runtime = native_runtime
                 contract_interface_kind = "http"
+            elif _is_streamlit_command(runtime.get("command") or []):
+                runtime = {
+                    **runtime,
+                    "interface": {
+                        "kind": "command",
+                        "protocol": "fi.alk",
+                        "path": "",
+                        "health_path": "",
+                        "include_tools": False,
+                    },
+                }
+                contract_interface_kind = "command"
             else:
                 raise BundleAuthorError(
                     "generated_runtime_entrypoint_ambiguous: runtime.command requires an "
                     "explicit chat interface. Inspect the source and declare its native "
-                    "chat transport, or kind=command only if the command accepts a chat "
-                    "request and exits with the response. A terminal REPL cannot serve a "
-                    "hosted chat; use the framework's web or API server command instead."
+                    "chat transport, or kind=command if the command accepts a chat request "
+                    "(via stdin, ALK_USER_MESSAGE, or a {{user_message}} argv placeholder) "
+                    "or launches a Streamlit chat app (`streamlit run <script>.py`). A "
+                    "terminal REPL cannot serve a hosted chat; use the framework's web or "
+                    "API server command instead."
                 )
             contract_body = {**contract_body, "runtime": runtime}
         if (
@@ -6359,10 +6664,11 @@ def author_bundle_v2(
         ):
             raise BundleAuthorError(
                 "generated_runtime_entrypoint_ambiguous: callable interface requires a "
-                "source-exported module-level agent_callback; runtime.command alone does "
-                "not establish a one-shot chat interface. Inspect the source and declare "
-                "its native chat transport, or kind=command only if the command accepts "
-                "a chat request and exits with the response."
+                "source-exported module-level agent_callback (or interface.entrypoint); "
+                "runtime.command alone does not establish a one-shot chat interface. "
+                "Inspect the source and declare its native chat transport, or kind=command "
+                "if the command accepts a chat request (stdin / {{user_message}} argv "
+                "placeholder) or launches `streamlit run <script>.py`."
             )
     from .compose_integration import enabled as compose_enabled, compile_bundle
 

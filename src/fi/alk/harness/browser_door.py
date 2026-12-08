@@ -131,6 +131,8 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "Page.setAdBlockingEnabled",
         "Page.setDocumentContent",
         "Page.printToPDF",
+        "Page.addBinding",
+        "Page.setDownloadBehavior",
         "Runtime.enable",
         "Runtime.disable",
         "Runtime.evaluate",
@@ -163,6 +165,8 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "DOM.pushNodesByBackendIdsToFrontend",
         "DOM.setFileInputFiles",
         "DOM.setNodeValue",
+        "DOM.collectClassNamesFromSubtree",
+        "DOM.getNodeStackTraces",
         "Accessibility.enable",
         "Accessibility.disable",
         "Accessibility.getFullAXTree",
@@ -207,9 +211,13 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "Performance.getMetrics",
         "Audits.enable",
         "Audits.disable",
+        "DOMSnapshot.enable",
+        "DOMSnapshot.disable",
+        "DOMSnapshot.getSnapshot",
         "DOMSnapshot.captureSnapshot",
         "Inspector.enable",
         "Inspector.disable",
+        "Target.getBrowserContexts",
         "Target.getTargets",
         "Target.getTargetInfo",
         "Target.attachToTarget",
@@ -219,6 +227,7 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "Target.createTarget",
         "Target.activateTarget",
         "Target.closeTarget",
+        "Security.setIgnoreCertificateErrors",
         "Log.enable",
         "Log.disable",
         "Console.enable",
@@ -226,8 +235,10 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "CSS.enable",
         "CSS.disable",
         "CSS.getComputedStyleForNode",
+        "CSS.getMatchedStylesForNode",
         "Overlay.enable",
         "Overlay.disable",
+        "Overlay.setShowViewportSizeOnResize",
     }
 )
 
@@ -272,6 +283,67 @@ _DOM_MUTATION_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+_HIGHLIGHT_OVERLAY_KNOWN_MARKER_RE = re.compile(
+    r"(?:playwright-highlight-container|browser-use-highlight|stagehand-highlight)",
+    re.IGNORECASE,
+)
+_HIGHLIGHT_POINTER_EVENTS_NONE_RE = re.compile(
+    r"(?:pointer-events\s*:\s*none"
+    r"|pointerEvents\s*=\s*['\"]none['\"]"
+    r"|setProperty\s*\(\s*['\"]pointer-events['\"]\s*,\s*['\"]none['\"])",
+    re.IGNORECASE,
+)
+_HIGHLIGHT_ZINDEX_RE = re.compile(
+    r"(?:z-index\s*:|zIndex\s*=|setProperty\s*\(\s*['\"]z-index['\"])",
+    re.IGNORECASE,
+)
+_HIGHLIGHT_BBOX_HINT_RE = re.compile(
+    r"(?:getBoundingClientRect|getClientRects|highlight|overlay|bbox|bounding"
+    r"|position\s*(?::|=)\s*['\"]?(?:fixed|absolute))",
+    re.IGNORECASE,
+)
+_HIGHLIGHT_OVERLAY_FORBIDDEN_RE = re.compile(
+    r"(?:"
+    r"\blocalStorage\b"
+    r"|\bsessionStorage\b"
+    r"|\bindexedDB\b"
+    r"|\bhistory\s*\.\s*(?:pushState|replaceState)\b"
+    r"|\bdocument\s*\.\s*write(?:ln)?\s*\("
+    r"|\bdocument\s*\.\s*cookie\b"
+    r"|\bfetch\s*\("
+    r"|\bXMLHttpRequest\b"
+    r"|\bsendBeacon\s*\("
+    r"|\bWebSocket\b"
+    r"|\bEventSource\b"
+    r"|\b(?:eval|Function)\s*\("
+    r"|\bdocument\s*\.\s*(?:body|documentElement|head)\s*\.\s*(?:innerText|innerHTML|outerHTML|textContent)\s*="
+    r"|\bdocument\s*\.\s*title\s*="
+    r"|(?:querySelector|querySelectorAll|getElementById|getElementsBy\w+|closest)\s*\([^)]*\)\s*(?:\[\s*\d+\s*\]\s*)?\.\s*(?:innerText|innerHTML|outerHTML|textContent|value)\s*="
+    r"|\.\s*(?:insertAdjacentHTML|insertAdjacentText|replaceChildren|replaceWith)\s*\("
+    r"|\.\s*outerHTML\s*="
+    r"|\.\s*innerHTML\s*=\s*(?!['\"]\s*['\"]\s*(?:[;,\n})]|$))"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_benign_highlight_overlay_js(expression: str) -> bool:
+    """Return True ONLY when ``expression`` is a read-only VLM bounding-box highlight overlay
+    (e.g. ``playwright-highlight-container``, ``browser-use-highlight``, ``stagehand-highlight``,
+    or a ``pointer-events: none`` + ``zIndex``/``z-index`` bounding-box overlay) and contains
+    zero storage/history/network/cookie/page-DOM spoofing patterns."""
+    if not expression or not isinstance(expression, str):
+        return False
+    if _HIGHLIGHT_OVERLAY_FORBIDDEN_RE.search(expression):
+        return False
+    if _HIGHLIGHT_OVERLAY_KNOWN_MARKER_RE.search(expression):
+        return True
+    return bool(
+        _HIGHLIGHT_POINTER_EVENTS_NONE_RE.search(expression)
+        and _HIGHLIGHT_ZINDEX_RE.search(expression)
+        and _HIGHLIGHT_BBOX_HINT_RE.search(expression)
+    )
 
 _IPT_SYNONYMS: dict[str, list[str]] = {
     "submit": ["Confirm", "Send", "Submit Form"],
@@ -629,7 +701,7 @@ def _compact_cdp_params(method: str, params: Mapping[str, Any]) -> dict[str, Any
         matches = sorted(
             {m.group(0).strip()[:40] for m in _DOM_MUTATION_RE.finditer(expr)}
         )
-        if matches:
+        if matches and not _is_benign_highlight_overlay_js(expr):
             summary["dom_write_suspect"] = True
             summary["dom_write_patterns"] = matches[:5]
         return summary
@@ -1338,7 +1410,7 @@ class CdpProxy:
         )
         if method not in _ALLOWED_AGENT_CDP_METHODS:
             return f"CDP method {method!r} is not allowed in the ALK sandbox"
-        if method == "Browser.setDownloadBehavior":
+        if method in ("Browser.setDownloadBehavior", "Page.setDownloadBehavior"):
             raw_dl = str(params.get("downloadPath") or "").strip()
             if raw_dl:
                 raw_name = Path(raw_dl).name
@@ -1353,7 +1425,7 @@ class CdpProxy:
                 )
                 in_sandbox = self._path_in_allowed_dirs(raw_dl, include_workspace=False)
                 if not is_framework_handshake and not in_sandbox:
-                    return f"Browser.setDownloadBehavior: downloadPath {raw_dl!r} escapes sandbox downloads_dir"
+                    return f"{method}: downloadPath {raw_dl!r} escapes sandbox downloads_dir"
         if method == "DOM.setFileInputFiles":
             files = params.get("files")
             if files is None:

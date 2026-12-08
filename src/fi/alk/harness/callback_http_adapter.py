@@ -42,59 +42,80 @@ _THREAD_PARAMS = ("thread_id", "session_id", "conversation_id")
 _PAYLOAD_PARAMS = ("payload", "request", "state", "data")
 
 
+def _instantiate_class(cls: type, target: str) -> Any:
+    try:
+        return cls()
+    except TypeError as exc:
+        raise RuntimeError(
+            f"callback entrypoint {target!r} requires constructor arguments for "
+            f"{cls.__name__}.__init__ ({exc}); cannot auto-instantiate without arguments. "
+            "If the repository provides a CLI entrypoint, use interface.kind='command' "
+            "with runtime.command instead of kind='callable'"
+        ) from exc
+
+
 def _load_callback() -> Any:
     target = os.environ["ALK_CALLBACK_ENTRYPOINT"]
     module_name, separator, attribute = target.partition(":")
     if not separator or not module_name or not attribute:
         raise RuntimeError(f"invalid ALK_CALLBACK_ENTRYPOINT: {target!r}")
-    obj: Any = importlib.import_module(module_name)
-    parts = [part for part in attribute.split(".") if part]
-    if not parts:
-        raise RuntimeError(f"invalid ALK_CALLBACK_ENTRYPOINT: {target!r}")
-    parent: Any = None
-    for part in parts:
-        parent = obj
-        obj = getattr(obj, part)
-    # Support pkg.mod:Class.method (unbound instance method) by instantiating Class().
-    if inspect.isclass(parent) and inspect.isfunction(obj):
-        params = list(inspect.signature(obj).parameters.values())
-        if params and params[0].name == "self":
-            instance = parent()
-            obj = getattr(instance, parts[-1])
-    elif inspect.isclass(obj):
-        if any(
-            "__call__" in cls.__dict__ for cls in obj.__mro__ if cls not in (type, object)
-        ):
-            obj = obj()
-        else:
-            instance = obj()
-            bound = None
-            for method_name in (
-                "run",
-                "arun",
-                "ainvoke",
-                "invoke",
-                "chat",
-                "respond",
-                "execute",
-                "process",
-                "handle",
+    try:
+        obj: Any = importlib.import_module(module_name)
+        parts = [part for part in attribute.split(".") if part]
+        if not parts:
+            raise RuntimeError(f"invalid ALK_CALLBACK_ENTRYPOINT: {target!r}")
+        parent: Any = None
+        for part in parts:
+            parent = obj
+            obj = getattr(obj, part)
+        # Support pkg.mod:Class.method (unbound instance method) by instantiating Class().
+        if inspect.isclass(parent) and inspect.isfunction(obj):
+            params = list(inspect.signature(obj).parameters.values())
+            if params and params[0].name == "self":
+                instance = _instantiate_class(parent, target)
+                obj = getattr(instance, parts[-1])
+        elif inspect.isclass(obj):
+            if any(
+                "__call__" in cls.__dict__
+                for cls in obj.__mro__
+                if cls not in (type, object)
             ):
-                candidate = getattr(instance, method_name, None)
-                if callable(candidate):
-                    bound = candidate
-                    break
-            if bound is None:
-                methods = sorted(
-                    m
-                    for m in dir(instance)
-                    if not m.startswith("_") and callable(getattr(instance, m, None))
-                )[:12]
-                raise RuntimeError(
-                    f"callback entrypoint {target!r} is a class with no runnable method; "
-                    f"specify module:Class.method (public methods: {', '.join(methods) or 'none'})"
-                )
-            obj = bound
+                obj = _instantiate_class(obj, target)
+            else:
+                instance = _instantiate_class(obj, target)
+                bound = None
+                for method_name in (
+                    "run",
+                    "arun",
+                    "ainvoke",
+                    "invoke",
+                    "chat",
+                    "respond",
+                    "execute",
+                    "process",
+                    "handle",
+                ):
+                    candidate = getattr(instance, method_name, None)
+                    if callable(candidate):
+                        bound = candidate
+                        break
+                if bound is None:
+                    methods = sorted(
+                        m
+                        for m in dir(instance)
+                        if not m.startswith("_") and callable(getattr(instance, m, None))
+                    )[:12]
+                    raise RuntimeError(
+                        f"callback entrypoint {target!r} is a class with no runnable method; "
+                        f"specify module:Class.method (public methods: {', '.join(methods) or 'none'})"
+                    )
+                obj = bound
+    except SystemExit as exc:
+        raise RuntimeError(
+            f"callback entrypoint {target!r} invoked sys.exit({exc.code!r}) "
+            "(likely an argparse CLI); use interface.kind='command' with the CLI "
+            "command instead of kind='callable'"
+        ) from None
     if not callable(obj):
         raise RuntimeError(f"callback entrypoint is not callable: {target!r}")
     return obj
@@ -395,6 +416,19 @@ class Handler(BaseHTTPRequestHandler):
                 raise TypeError("request body must be a JSON object")
             self._respond(200, _invoke(payload))
             status = 200
+        except SystemExit as exc:
+            error_type = "SystemExit"
+            self._respond(
+                500,
+                {
+                    "error": (
+                        f"SystemExit: callback entrypoint invoked sys.exit({exc.code!r}) "
+                        "(likely an argparse CLI); use interface.kind='command' with the "
+                        "CLI command instead of kind='callable'"
+                    ),
+                    "content": "",
+                },
+            )
         except Exception as exc:  # noqa: BLE001 - target errors cross the HTTP seam
             error_type = type(exc).__name__
             self._respond(

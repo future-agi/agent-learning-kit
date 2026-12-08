@@ -35,8 +35,10 @@ import logging
 import os
 import select
 import shutil
+import signal
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -68,6 +70,12 @@ from .world_door import ActionLog
 logger = logging.getLogger(__name__)
 
 BROWSER_CDP_URL_ENV = "ALK_BROWSER_CDP_URL"
+PLAYWRIGHT_MCP_URL_ENV = "ALK_PLAYWRIGHT_MCP_URL"
+PLAYWRIGHT_MCP_BIN_ENV = "ALK_PLAYWRIGHT_MCP_BIN"
+PLAYWRIGHT_MCP_ENABLED_ENV = "ALK_ENABLE_PLAYWRIGHT_MCP"
+PLAYWRIGHT_MCP_PORT_ENV = "ALK_PLAYWRIGHT_MCP_PORT"
+_DEFAULT_PLAYWRIGHT_MCP_PORT = 8931
+_PLAYWRIGHT_MCP_START_SECONDS = 4.0
 BROWSER_NOT_USED = "browser_not_used"
 BROWSER_NOT_STARTED = "browser_not_started"
 # Where Chromium's own account, messaging and update services are pointed instead of Google's: a
@@ -121,6 +129,149 @@ def chromium_binary() -> str | None:
     if configured:
         return configured
     return shutil.which("alk-chromium")
+
+
+def _playwright_mcp_enabled_by_env(env: Mapping[str, str] | None = None) -> bool:
+    raw = (
+        str(
+            (env if env is not None else os.environ).get(
+                PLAYWRIGHT_MCP_ENABLED_ENV, "1"
+            )
+        )
+        .strip()
+        .lower()
+    )
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _find_node_binary() -> str | None:
+    found = shutil.which("node")
+    if found:
+        return found
+    for candidate in ("/usr/local/bin/node", "/usr/bin/node", "/opt/homebrew/bin/node"):
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _resolve_playwright_mcp_command() -> list[str] | None:
+    """Locate an already-installed local ``@playwright/mcp`` CLI without invoking ``npx``."""
+    configured = os.environ.get(PLAYWRIGHT_MCP_BIN_ENV, "").strip()
+    if configured:
+        cand = Path(configured)
+        if cand.is_file():
+            if os.access(cand, os.X_OK):
+                return [str(cand)]
+            if cand.suffix in {".js", ".mjs", ".cjs"}:
+                node_bin = _find_node_binary()
+                if node_bin:
+                    return [node_bin, str(cand)]
+        found = shutil.which(configured)
+        if found:
+            return [found]
+
+    for binary_name in ("playwright-mcp", "mcp-server-playwright"):
+        found = shutil.which(binary_name)
+        if found:
+            return [found]
+
+    home = Path.home()
+    bin_candidates: list[Path] = [
+        Path("/usr/local/bin/playwright-mcp"),
+        Path("/usr/local/bin/mcp-server-playwright"),
+        Path("/usr/bin/playwright-mcp"),
+        Path("/usr/bin/mcp-server-playwright"),
+        Path("/opt/homebrew/bin/playwright-mcp"),
+        home / ".npm-global" / "bin" / "playwright-mcp",
+        home / ".npm-global" / "bin" / "mcp-server-playwright",
+        home / ".local" / "bin" / "playwright-mcp",
+    ]
+    nvm_dir = Path(os.environ.get("NVM_DIR", "") or (home / ".nvm"))
+    nvm_versions = nvm_dir / "versions" / "node"
+    if nvm_versions.is_dir():
+        try:
+            for version_dir in sorted(nvm_versions.iterdir(), reverse=True):
+                bin_candidates.append(version_dir / "bin" / "playwright-mcp")
+                bin_candidates.append(version_dir / "bin" / "mcp-server-playwright")
+        except OSError:
+            pass
+    for path in bin_candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return [str(path)]
+
+    js_candidates: list[Path] = [
+        Path("/usr/lib/node_modules/@playwright/mcp/cli.js"),
+        Path("/usr/local/lib/node_modules/@playwright/mcp/cli.js"),
+        Path("/opt/homebrew/lib/node_modules/@playwright/mcp/cli.js"),
+        home
+        / ".npm-global"
+        / "lib"
+        / "node_modules"
+        / "@playwright"
+        / "mcp"
+        / "cli.js",
+    ]
+    node_bin = _find_node_binary()
+    if node_bin:
+        for script_path in js_candidates:
+            if script_path.is_file():
+                return [node_bin, str(script_path)]
+    return None
+
+
+def _pick_playwright_mcp_port() -> int:
+    raw = os.environ.get(
+        PLAYWRIGHT_MCP_PORT_ENV, str(_DEFAULT_PLAYWRIGHT_MCP_PORT)
+    ).strip()
+    preferred: int | None = None
+    try:
+        parsed = int(raw)
+        if 1 <= parsed <= 65535:
+            preferred = parsed
+    except ValueError:
+        preferred = None
+    if preferred is not None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(("127.0.0.1", preferred))
+                return preferred
+            except OSError:
+                pass
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def _terminate_sidecar_process(proc: subprocess.Popen[Any] | None) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+    except OSError:
+        pass
 
 
 def chromium_arguments(binary: str, *, profile: Path, proxy_url: str) -> list[str]:
@@ -764,6 +915,8 @@ class KitBrowser:
         self._recorder: Any = None
         self._adopted_shim: AdoptedBrowserShim | None = None
         self._adopted_observer: AdoptedBrowserObserver | None = None
+        self._playwright_mcp_proc: subprocess.Popen[Any] | None = None
+        self._playwright_mcp_url: str | None = None
 
     @property
     def browser_session(self) -> Any:
@@ -776,6 +929,10 @@ class KitBrowser:
     @property
     def adopted_observer(self) -> AdoptedBrowserObserver | None:
         return self._adopted_observer
+
+    @property
+    def playwright_mcp_url(self) -> str | None:
+        return self._playwright_mcp_url
 
     @property
     def cdp_url(self) -> str:
@@ -817,6 +974,84 @@ class KitBrowser:
         self._adopted_shim = shim
         self._adopted_observer = observer
 
+    def _start_playwright_mcp_sidecar(self) -> None:
+        if self._session is None or not _playwright_mcp_enabled_by_env():
+            return
+        cmd = _resolve_playwright_mcp_command()
+        if not cmd:
+            return
+        port = _pick_playwright_mcp_port()
+        argv = [
+            *cmd,
+            "--port",
+            str(port),
+            "--host",
+            "127.0.0.1",
+            "--cdp-endpoint",
+            self.cdp_url,
+        ]
+        sidecar_home = self.directory / "playwright-mcp-home"
+        try:
+            sidecar_home.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        sidecar_tmp = self._temporary if self._temporary is not None else sidecar_home
+        sidecar_env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": str(sidecar_home),
+            "TMPDIR": str(sidecar_tmp),
+            "NO_PROXY": "127.0.0.1,localhost",
+            "no_proxy": "127.0.0.1,localhost",
+        }
+        log_path = self.directory / "playwright-mcp.log"
+        proc: subprocess.Popen[Any] | None = None
+        try:
+            with open(log_path, "wb") as log_fh:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    env=sidecar_env,
+                    start_new_session=True,
+                )
+        except OSError as exc:
+            logger.warning(
+                "browser: playwright-mcp sidecar could not be started (%s): %s",
+                argv[0],
+                exc,
+            )
+            return
+
+        deadline = time.monotonic() + _PLAYWRIGHT_MCP_START_SECONDS
+        bound = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    bound = True
+                    break
+            except OSError:
+                time.sleep(0.05)
+
+        if bound and proc.poll() is None:
+            self._playwright_mcp_proc = proc
+            self._playwright_mcp_url = f"http://127.0.0.1:{port}/mcp"
+            return
+
+        logger.warning(
+            "browser: playwright-mcp sidecar did not bind 127.0.0.1:%s (exit=%s); continuing without it",
+            port,
+            proc.poll(),
+        )
+        _terminate_sidecar_process(proc)
+
+    def _stop_playwright_mcp_sidecar(self) -> None:
+        proc, self._playwright_mcp_proc = self._playwright_mcp_proc, None
+        self._playwright_mcp_url = None
+        _terminate_sidecar_process(proc)
+
     def environment(self) -> dict[str, str]:
         cdp_url = self.cdp_proxy.authed_http_url
         env = {
@@ -828,6 +1063,8 @@ class KitBrowser:
             env["ALK_BROWSER_DOWNLOADS"] = str(self._session.downloads_dir)
         if self._first_page:
             env["BROWSER_FIRST_PAGE"] = self._first_page
+        if self._playwright_mcp_url:
+            env[PLAYWRIGHT_MCP_URL_ENV] = self._playwright_mcp_url
         if self._adopted_shim is not None:
             env.update(self._adopted_shim.environment())
         return env
@@ -927,6 +1164,7 @@ class KitBrowser:
             session.set_recorder(self._recorder)
         self._tracker.mark_started()
         self._prepare_adopted_shim()
+        self._start_playwright_mcp_sidecar()
 
     def _retain_failure_log(self, log_path: Path) -> None:
         if self._retain_log is not None:
@@ -945,6 +1183,7 @@ class KitBrowser:
 
     def stop(self) -> None:
         """Stop the browser. From here no refusal is the agent's until the next browser has started."""
+        self._stop_playwright_mcp_sidecar()
         self._tracker.mark_stopped()
         self.cdp_proxy.release()
         observer, self._adopted_observer = self._adopted_observer, None
