@@ -1474,3 +1474,55 @@ def test_report_does_not_claim_a_near_duplicate_check_that_never_ran(sealed_reta
     report = _gate_one(env_root, suite_root, runs=1)
     assert "near_duplicates" not in {field.name for field in dataclasses.fields(gates.GateReport)}
     assert "near_duplicates" not in dataclasses.asdict(report)
+
+
+def _pinned_single_world(tmp_path, monkeypatch, archive: bytes) -> Path:
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.ready-environments.v1",
+                "download_url": "file://local/",
+                "environments": [
+                    {
+                        "name": ENV,
+                        "archive": ready.archive_name(ENV),
+                        "size": len(archive),
+                        "sha256": hashlib.sha256(archive).hexdigest(),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gates, "_download_archive", lambda url: archive)
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    monkeypatch.setattr(gates.StageCustomer, "for_scenario", staticmethod(_customer_factory))
+    monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
+    monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
+    return pinned
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_unpacked_worlds_are_removed_after_every_run(sealed_retail_single, tmp_path, monkeypatch, crash):
+    import tempfile
+
+    _copy_world(sealed_retail_single, tmp_path / "w")
+    pinned = _pinned_single_world(tmp_path, monkeypatch, ready.pack(tmp_path / "w"))
+    temp_root = tmp_path / "temp-root"
+    temp_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
+    if crash:
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("summary write failed")
+
+        monkeypatch.setattr(gates, "_format_summary", _boom)
+    argv = ["--pinned", str(pinned), "--jobs", "1", "--runs", "1", "--out", str(tmp_path / "out"), "--yes"]
+    if crash:
+        with pytest.raises(RuntimeError):
+            gates.main(argv)
+    else:
+        assert gates.main(argv) == 0
+    assert list(temp_root.glob("alk-gates-*")) == []

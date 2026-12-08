@@ -744,67 +744,69 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     args.out.mkdir(parents=True, exist_ok=True)
-    scratch = Path(tempfile.mkdtemp(prefix="alk-gates-"))
-    jobs = [
-        (args.pinned, w, scratch, args.runs, rosters[w], exemptions_by_world.get(w))
-        for w in worlds
-    ]
+    # Unpacked world archives live here only for this run; removed on every exit path.
+    with tempfile.TemporaryDirectory(prefix="alk-gates-", ignore_cleanup_errors=True) as scratch_dir:
+        scratch = Path(scratch_dir)
+        jobs = [
+            (args.pinned, w, scratch, args.runs, rosters[w], exemptions_by_world.get(w))
+            for w in worlds
+        ]
 
-    reports: list[GateReport] = []
-    unavailable_worlds: list[tuple[str, str]] = []
-    exemption_errors: list[str] = []
+        reports: list[GateReport] = []
+        unavailable_worlds: list[tuple[str, str]] = []
+        exemption_errors: list[str] = []
 
-    def _record(item: GateReport | tuple[str, str] | tuple[str, str, str]) -> None:
-        if isinstance(item, tuple) and len(item) == 3 and item[0] == "exemption_error":
-            exemption_errors.append(item[2])
-        elif isinstance(item, tuple):
-            unavailable_worlds.append((item[0], item[1]))
-        else:
-            reports.append(item)
-            target = args.out / f"{item.world}.json"
-            fd, tmp_name = tempfile.mkstemp(dir=args.out, prefix=f".{item.world}.", suffix=".tmp")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(json.dumps(asdict(item), indent=2))
-                Path(tmp_name).replace(target)
-            except BaseException:
-                Path(tmp_name).unlink(missing_ok=True)
-                raise
-
-    if args.jobs > 1 and len(jobs) > 1:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as pool:
-            future_to_world = {pool.submit(_run_world_job, job): job[1] for job in jobs}
-            for fut in concurrent.futures.as_completed(future_to_world):
-                wname = future_to_world[fut]
+        def _record(item: GateReport | tuple[str, str] | tuple[str, str, str]) -> None:
+            if isinstance(item, tuple) and len(item) == 3 and item[0] == "exemption_error":
+                exemption_errors.append(item[2])
+            elif isinstance(item, tuple):
+                unavailable_worlds.append((item[0], item[1]))
+            else:
+                reports.append(item)
+                target = args.out / f"{item.world}.json"
+                fd, tmp_name = tempfile.mkstemp(dir=args.out, prefix=f".{item.world}.", suffix=".tmp")
                 try:
-                    _record(fut.result())
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(json.dumps(asdict(item), indent=2))
+                    Path(tmp_name).replace(target)
+                except BaseException:
+                    Path(tmp_name).unlink(missing_ok=True)
+                    raise
+
+        if args.jobs > 1 and len(jobs) > 1:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as pool:
+                future_to_world = {pool.submit(_run_world_job, job): job[1] for job in jobs}
+                for fut in concurrent.futures.as_completed(future_to_world):
+                    wname = future_to_world[fut]
+                    try:
+                        _record(fut.result())
+                    except Exception as exc:
+                        _record((wname, str(exc)))
+        else:
+            for job in jobs:
+                try:
+                    _record(_run_world_job(job))
                 except Exception as exc:
-                    _record((wname, str(exc)))
-    else:
-        for job in jobs:
-            try:
-                _record(_run_world_job(job))
-            except Exception as exc:
-                _record((job[1], str(exc)))
+                    _record((job[1], str(exc)))
 
-    if exemption_errors:
-        for err in exemption_errors:
-            print(err, file=sys.stderr)
-        return 2
+        if exemption_errors:
+            for err in exemption_errors:
+                print(err, file=sys.stderr)
+            return 2
 
-    if not reports:
+        if not reports:
+            summary = _format_summary(reports, unavailable_worlds, roster_used=args.roster is not None)
+            (args.out / "summary.md").write_text(summary, encoding="utf-8")
+            print("No world loaded.", file=sys.stderr)
+            return 2
+
         summary = _format_summary(reports, unavailable_worlds, roster_used=args.roster is not None)
         (args.out / "summary.md").write_text(summary, encoding="utf-8")
-        print("No world loaded.", file=sys.stderr)
-        return 2
-
-    summary = _format_summary(reports, unavailable_worlds, roster_used=args.roster is not None)
-    (args.out / "summary.md").write_text(summary, encoding="utf-8")
-    if any(r.fatal() for r in reports):
-        return 1
-    if unavailable_worlds or any(r.unverified() for r in reports):
-        return 3
-    return 0
+        if any(r.fatal() for r in reports):
+            return 1
+        if unavailable_worlds or any(r.unverified() for r in reports):
+            return 3
+        return 0
 
 
 if __name__ == "__main__":
