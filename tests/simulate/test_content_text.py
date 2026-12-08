@@ -5,11 +5,16 @@ import asyncio
 import json
 import logging
 import re
+from datetime import date, datetime, time
+from decimal import Decimal
+from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 from types import SimpleNamespace as NS
+from uuid import UUID
 
 import pytest
+from pydantic import BaseModel
 from text_of_cases import ANSWER, CASES, THINKING, _blocks
 
 import fi.simulate.agent.content as content_module
@@ -1711,3 +1716,98 @@ def test_a_stream_chunk_of_a_message_kind_that_is_not_the_agents_gives_nothing(
     ]
     result = _generic_stream(chunks, is_async=is_async)
     assert result.content == "Your order shipped today."
+
+
+# --- Structured replies, CrewAI, and what the report says about an unreadable turn. ---
+
+
+class _State(Enum):
+    OPEN = 1
+
+
+class _Shipment(BaseModel):
+    order_id: str
+    shipped_on: date
+
+
+class _CrewOutput(BaseModel):
+    raw: str
+    token_usage: dict = {}
+
+    def __str__(self):
+        return self.raw
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [
+        (
+            {"result": {"order_id": "A1", "shipped_at": datetime(2026, 11, 18, 9, 30)}},
+            '{"order_id": "A1", "shipped_at": "2026-11-18 09:30:00"}',
+        ),
+        (
+            {"data": {"order_id": "A1", "total": Decimal("12.50")}},
+            '{"order_id": "A1", "total": "12.50"}',
+        ),
+        (
+            NS(output=_Shipment(order_id="A1", shipped_on=date(2026, 11, 18))),
+            '{"order_id": "A1", "shipped_on": "2026-11-18"}',
+        ),
+        (
+            {"result": {"id": UUID(int=1), "state": _State.OPEN, "at": time(9, 30)}},
+            '{"id": "00000000-0000-0000-0000-000000000001", "state": "_State.OPEN", "at": "09:30:00"}',
+        ),
+        ({"result": Decimal("12.50")}, "12.50"),
+        ({"result": {"type": "order", "id": 1}}, '{"type": "order", "id": 1}'),
+        (
+            {"result": {"type": "order", "message": {"role": "assistant", "content": "x"}}},
+            "",
+        ),
+    ],
+    ids=[
+        "datetime",
+        "decimal",
+        "pydantic-date",
+        "uuid-enum-time",
+        "a-bare-decimal",
+        "record-with-its-own-type",
+        "record-with-its-own-type-and-a-message",
+    ],
+)
+def test_a_structured_reply_is_read_as_the_record_it_is(reply, expected):
+    assert _generic_reply(reply) == expected
+
+
+def test_a_crewai_reply_is_its_raw_answer():
+    reply = _CrewOutput(raw="Your order shipped today.", token_usage={"total_tokens": 10})
+    assert _generic_reply(reply) == "Your order shipped today."
+
+
+def test_the_unreadable_record_is_capped():
+    reply = {"role": "user", "a" * 200: 1, **{f"k{i:03}": i for i in range(100)}}
+    keys = _generic_response(reply).metadata["reply_unreadable"]["keys"]
+    assert len(keys) == 50
+    assert keys[0] == "a" * 64
+
+
+@pytest.mark.parametrize(
+    "reply, marked",
+    [({"result": {"type": "user", "id": 1}}, True), ({"result": "done"}, False)],
+    ids=["unreadable", "readable"],
+)
+def test_the_report_says_which_turn_was_unreadable(reply, marked):
+    scenario = Scenario(
+        name="unreadable",
+        dataset=[Persona(persona={"name": "Morgan"}, situation="status", outcome="done")],
+    )
+    report = asyncio.run(
+        ChatEnvironment().run(
+            scenario=scenario,
+            agent_callback=wrap_agent(lambda agent_input: reply),
+            max_turns=1,
+            min_turns=1,
+        )
+    )
+    turn = next(m for m in report.results[0].messages if m["role"] == "assistant")
+    assert ("reply_unreadable" in turn) is marked
+

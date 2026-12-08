@@ -143,6 +143,27 @@ CASES = [
         ANSWER,
     ),
     ("state-empty-messages", {"messages": []}, "{'messages': []}"),
+    (
+        "state-ending-on-a-tool-message",
+        {
+            "messages": [
+                {"role": "assistant", "content": "Let me check."},
+                {"role": "tool", "content": "status=shipped"},
+            ]
+        },
+        "Let me check.",
+    ),
+    (
+        "state-ending-on-the-callers-message",
+        {
+            "messages": [
+                NS(type="ai", content="Let me check."),
+                NS(type="human", content="where is my order"),
+            ]
+        },
+        "Let me check.",
+    ),
+    ("state-with-no-agent-turn", {"messages": [{"role": "user", "content": "hi"}]}, ""),
     ("number-falls-back-to-str", 42, "42"),
     ("plain-dict-falls-back-to-str", {"a": 1}, "{'a': 1}"),
 ]
