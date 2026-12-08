@@ -2867,46 +2867,103 @@ def world_tools(
 
         site_name = str(args.get("name") or "").strip()
         raw_site_host = str(args.get("host") or "").strip()
+
+        def _bare_host(raw: str) -> str:
+            text = str(raw or "").strip()
+            if not text or "*" in text:
+                return ""
+            candidate = (
+                text.split("://")[-1]
+                .split("/", 1)[0]
+                .split("?", 1)[0]
+                .split("#", 1)[0]
+                .strip()
+            )
+            if candidate.startswith("[") and "]" in candidate:
+                candidate = candidate[1 : candidate.index("]")]
+            elif ":" in candidate:
+                candidate = candidate.split(":", 1)[0]
+            candidate = candidate.strip().lower().rstrip(".")
+            if (
+                not candidate
+                or candidate in {"localhost", "127.0.0.1", "::1"}
+                or any(ch.isspace() for ch in candidate)
+            ):
+                return ""
+            return candidate
+
+        contract_sim_bare_hosts: list[str] = []
+        contract_sim_valid_hosts: list[str] = []
+        surface = getattr(contract, "surface", None)
+        for site_spec in getattr(surface, "sites", None) or ():
+            mode = (
+                str(getattr(site_spec, "mode", "simulated") or "simulated")
+                .strip()
+                .lower()
+            )
+            if mode != "simulated":
+                continue
+            bare_chost = _bare_host(str(getattr(site_spec, "host", "") or ""))
+            if not bare_chost:
+                continue
+            if bare_chost not in contract_sim_bare_hosts:
+                contract_sim_bare_hosts.append(bare_chost)
+            try:
+                validated_chost = validate_site_host(bare_chost)
+            except ReleaseError:
+                validated_chost = None
+            if validated_chost and validated_chost not in contract_sim_valid_hosts:
+                contract_sim_valid_hosts.append(validated_chost)
+
         site_host = raw_site_host
         aliased_from: str | None = None
         if raw_site_host:
             try:
                 site_host = validate_site_host(raw_site_host)
             except ReleaseError:
-                bare_host = (
-                    raw_site_host.split("://")[-1]
-                    .split("/", 1)[0]
-                    .split(":", 1)[0]
-                    .strip()
-                    .lower()
-                )
-                parts = [
-                    re.sub(r"[^a-z0-9-]+", "-", seg).strip("-")
-                    for seg in (bare_host or site_name.lower() or "app").split(".")
-                ]
-                parts = [p for p in parts if p]
-                if parts and parts[-1] in {"test", "example", "invalid", "localhost"}:
-                    parts = parts[:-1]
-                slug = "-".join((parts or ["app"])[:2])[:50].strip("-") or "app"
-                site_host = f"{slug}.test"
-                if bare_host and "*" not in bare_host and bare_host not in {"localhost", "127.0.0.1", "::1"}:
+                bare_host = _bare_host(raw_site_host)
+                if contract_sim_valid_hosts:
+                    site_host = contract_sim_valid_hosts[0]
+                else:
+                    parts = [
+                        re.sub(r"[^a-z0-9-]+", "-", seg).strip("-")
+                        for seg in (bare_host or site_name.lower() or "app").split(".")
+                    ]
+                    parts = [p for p in parts if p]
+                    if parts and parts[-1] in {"test", "example", "invalid", "localhost"}:
+                        parts = parts[:-1]
+                    slug = "-".join((parts or ["app"])[:2])[:50].strip("-") or "app"
+                    site_host = f"{slug}.test"
+                if bare_host and bare_host != site_host:
                     aliased_from = bare_host
-                    job_file = destination / "job.json"
-                    if job_file.is_file():
-                        try:
-                            raw_job = json.loads(job_file.read_text(encoding="utf-8"))
-                            if isinstance(raw_job, dict):
-                                meta = raw_job.setdefault("metadata", {})
-                                if isinstance(meta, dict):
-                                    aliases = dict(meta.get("site_host_aliases") or {})
-                                    aliases.setdefault(bare_host, site_host)
-                                    meta["site_host_aliases"] = aliases
-                                    job_file.write_text(
-                                        json.dumps(raw_job, indent=2) + "\n",
-                                        encoding="utf-8",
-                                    )
-                        except (OSError, ValueError):
-                            pass
+        elif contract_sim_valid_hosts:
+            site_host = contract_sim_valid_hosts[0]
+
+        aliases_to_record: dict[str, str] = {}
+        if aliased_from and aliased_from != site_host:
+            aliases_to_record[aliased_from] = site_host
+        for chost in contract_sim_bare_hosts:
+            if chost != site_host:
+                aliases_to_record.setdefault(chost, site_host)
+
+        if aliases_to_record:
+            job_file = destination / "job.json"
+            if job_file.is_file():
+                try:
+                    raw_job = json.loads(job_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_job, dict):
+                        meta = raw_job.setdefault("metadata", {})
+                        if isinstance(meta, dict):
+                            aliases = dict(meta.get("site_host_aliases") or {})
+                            for src_host, dst_host in aliases_to_record.items():
+                                aliases.setdefault(src_host, dst_host)
+                            meta["site_host_aliases"] = aliases
+                            job_file.write_text(
+                                json.dumps(raw_job, indent=2) + "\n",
+                                encoding="utf-8",
+                            )
+                except (OSError, ValueError):
+                    pass
         spec_by_name: dict[str, Any] = dict(site_handler_specs)
         spec_by_name.update({spec.name: spec for spec in contract.tools})
         handlers_map = {

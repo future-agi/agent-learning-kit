@@ -6748,6 +6748,22 @@ def surface_world_context(contract: AgentContract | None, world_root: Path) -> s
 
     sections: list[str] = []
     root = Path(world_root)
+    site_manifest = root / "site.json"
+    if site_manifest.is_file():
+        try:
+            site_meta = json.loads(site_manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            site_meta = None
+        if isinstance(site_meta, dict):
+            primary_host = str(site_meta.get("host") or "").strip()
+            primary_name = str(site_meta.get("name") or "").strip()
+            if primary_host:
+                label = f"{primary_name} — " if primary_name else ""
+                sections.append(
+                    "PRIMARY SIMULATED SITE URL (from `site.json` — ALWAYS target this exact served "
+                    "host in `instruction`, `surface_task.start_url`, and URL verifiers):\n"
+                    f"  {label}http://{primary_host}/"
+                )
     contract_tool_names = set(contract.tool_names())
     site_handlers = _load_site_handler_specs(root)
     extra_handlers = {

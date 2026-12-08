@@ -368,6 +368,8 @@ class VisualRecorder:
         surface: str | None = None,
         viewport: dict[str, int] | None = None,
         scenario_key: str | None = None,
+        task: str | None = None,
+        persona: Any = None,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.frames_dir = self.output_dir / "frames"
@@ -377,6 +379,16 @@ class VisualRecorder:
         self._surface = surface
         self._viewport = dict(viewport) if isinstance(viewport, dict) else None
         self._scenario_key = scenario_key
+        self._task = str(task).strip() if isinstance(task, str) and task.strip() else None
+        self._persona: Any = None
+        if persona is not None:
+            raw_persona = (
+                persona.model_dump() if hasattr(persona, "model_dump") else persona
+            )
+            if isinstance(raw_persona, Mapping) and raw_persona:
+                self._persona = dict(raw_persona)
+            elif isinstance(raw_persona, str) and raw_persona.strip():
+                self._persona = raw_persona.strip()
         self._lock = threading.Lock()
         self._entries: list[TimelineEntry] = []
         self._saved_hashes: dict[str, str] = {}
@@ -518,6 +530,8 @@ class VisualRecorder:
         payload: dict[str, Any] = {
             "schema_version": "alk.visual-timeline.v1",
             **({"scenario_key": self._scenario_key} if self._scenario_key else {}),
+            **({"task": self._task} if self._task else {}),
+            **({"persona": self._persona} if self._persona is not None else {}),
             **({"surface": self._surface} if self._surface else {}),
             **({"viewport": self._viewport} if self._viewport else {}),
             "step_count": len(self._entries),

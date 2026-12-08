@@ -71,6 +71,39 @@ def read_simulated_sites(
     return tuple(sites.items())
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _extract_bare_site_host(raw: Any) -> str:
+    """Return a normalized bare host (no scheme/path/port/wildcards/loopback), or ``""``."""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text or "*" in text:
+        return ""
+    candidate = (
+        text.split("://")[-1]
+        .split("/", 1)[0]
+        .split("?", 1)[0]
+        .split("#", 1)[0]
+        .strip()
+    )
+    if candidate.startswith("[") and "]" in candidate:
+        candidate = candidate[1 : candidate.index("]")]
+    elif ":" in candidate:
+        candidate = candidate.split(":", 1)[0]
+    candidate = candidate.strip().lower().rstrip(".")
+    if (
+        not candidate
+        or candidate in _LOOPBACK_HOSTS
+        or "/" in candidate
+        or ":" in candidate
+        or any(ch.isspace() for ch in candidate)
+    ):
+        return ""
+    return candidate
+
+
 def read_site_host_aliases(
     work_directory: Path | None,
     *,
@@ -79,8 +112,9 @@ def read_site_host_aliases(
 ) -> dict[str, str]:
     """Read optional ``{external_host: simulated_site_host}`` aliases from env, contract, bundle, and job metadata.
 
-    Precedence (lowest to highest): ``ALK_SITE_HOST_ALIASES`` env var -> ``contract.json``
-    ``surface.host_aliases`` -> ``bundle.metadata`` -> ``job.json`` ``metadata``.
+    Precedence (lowest to highest): auto-aliases from ``contract.json`` ``surface.sites`` -> ``site.json``
+    -> ``ALK_SITE_HOST_ALIASES`` env var -> ``contract.json`` ``surface.host_aliases``
+    -> ``bundle.metadata`` -> ``job.json`` ``metadata``.
     """
     from .egress_proxy import parse_host_aliases
     from .process_runtime import read_job_json
@@ -98,6 +132,7 @@ def read_site_host_aliases(
         except ValueError as exc:
             raise _browser_unknown(str(exc)) from exc
 
+    contract_raw: Any = None
     if bundle_dir is not None:
         contract_path = Path(bundle_dir) / "contract.json"
         if contract_path.is_file():
@@ -130,6 +165,42 @@ def read_site_host_aliases(
         ):
             meta = raw_job["metadata"]
             _merge(meta.get("site_host_aliases") or meta.get("host_aliases"))
+
+    # Auto-alias simulated hosts declared in contract.json -> site.json's served host
+    # when the two diverge (e.g. contract declares app.test while site.json serves example-com.test).
+    # Uses setdefault so explicit env/contract/bundle/job overrides always win.
+    if bundle_dir is not None and isinstance(contract_raw, Mapping):
+        site_path = Path(bundle_dir) / "site.json"
+        if site_path.is_file():
+            try:
+                site_raw = json.loads(site_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                site_raw = None
+            site_host = (
+                _extract_bare_site_host(site_raw.get("host"))
+                if isinstance(site_raw, Mapping)
+                else ""
+            )
+            surface_raw = contract_raw.get("surface")
+            raw_sites = (
+                surface_raw.get("sites")
+                if isinstance(surface_raw, Mapping)
+                else None
+            )
+            if site_host and isinstance(raw_sites, list):
+                for site_entry in raw_sites:
+                    if not isinstance(site_entry, Mapping):
+                        continue
+                    mode = (
+                        str(site_entry.get("mode") or "simulated")
+                        .strip()
+                        .lower()
+                    )
+                    if mode != "simulated":
+                        continue
+                    bare_host = _extract_bare_site_host(site_entry.get("host"))
+                    if bare_host and bare_host != site_host:
+                        aliases.setdefault(bare_host, site_host)
 
     return aliases
 

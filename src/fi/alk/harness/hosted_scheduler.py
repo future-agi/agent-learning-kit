@@ -3302,6 +3302,54 @@ class HostedScheduler:
                         if surface_desktop is not None
                         else surface_browser
                     )
+                    presented = getattr(scenario, "presented", None)
+                    presented_fields = getattr(scenario, "presented_fields", None)
+                    scenario_task: str | None = None
+                    for candidate in (
+                        presented.get("situation")
+                        if isinstance(presented, Mapping)
+                        else None,
+                        presented_fields.get("instruction")
+                        if isinstance(presented_fields, Mapping)
+                        else None,
+                        getattr(scenario, "instruction", None),
+                        getattr(scenario, "situation", None),
+                        getattr(scenario, "goal", None),
+                        getattr(scenario, "task", None),
+                    ):
+                        if isinstance(candidate, str) and candidate.strip():
+                            scenario_task = candidate.strip()
+                            break
+
+                    scenario_persona: Any = None
+                    for candidate in (
+                        presented.get("persona")
+                        if isinstance(presented, Mapping)
+                        else None,
+                        presented_fields.get("persona")
+                        if isinstance(presented_fields, Mapping)
+                        else None,
+                        getattr(scenario, "persona", None),
+                    ):
+                        if candidate:
+                            if hasattr(candidate, "model_dump"):
+                                candidate = candidate.model_dump()
+                            if isinstance(candidate, Mapping) and candidate:
+                                scenario_persona = dict(candidate)
+                                break
+                            if isinstance(candidate, str) and candidate.strip():
+                                scenario_persona = candidate.strip()
+                                break
+                    if scenario_persona is None and isinstance(presented, Mapping):
+                        minimal_persona = {
+                            key: presented[key]
+                            for key in ("name", "role")
+                            if isinstance(presented.get(key), str)
+                            and presented[key].strip()
+                        }
+                        if minimal_persona:
+                            scenario_persona = minimal_persona
+
                     visual_recorder = VisualRecorder(
                         visual_dir,
                         surface=surface_kind,
@@ -3310,6 +3358,8 @@ class HostedScheduler:
                             "height": int(getattr(active_surface, "height", 800)),
                         },
                         scenario_key=scenario.scenario_key,
+                        task=scenario_task,
+                        persona=scenario_persona,
                     )
                     context.visual_recorder = visual_recorder
                     if surface_desktop is not None:
