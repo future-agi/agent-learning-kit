@@ -2534,6 +2534,37 @@ def test_a_row_put_in_wrong_can_be_taken_out_again(tmp_path):
     assert "UPDATE or DELETE" in refused
 
 
+def test_world_preview_handles_blobs_and_lists_only_user_tables(tmp_path, monkeypatch):
+    import importlib
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from fi.alk.harness import sessions
+
+    with closing(sqlite3.connect(tmp_path / "world.sqlite")) as db, db:
+        db.execute("CREATE TABLE sqlitesales (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+        db.execute("INSERT INTO sqlitesales DEFAULT VALUES")
+        db.execute('CREATE TABLE "file""store" (image BLOB, caption TEXT)')
+        db.execute('INSERT INTO "file""store" VALUES (?, ?)', (b"\xff\xd8", "photo"))
+
+    # Importing the local UI sets its source path and its sessions directory.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    monkeypatch.setattr(sessions, "SESSIONS", tmp_path)
+    server = importlib.import_module("harness-ui.server")
+    monkeypatch.setattr(server, "current", SimpleNamespace(path=tmp_path))
+    response = TestClient(server.app).get("/api/world")
+    assert response.status_code == 200
+    tables = {table["name"]: table for table in response.json()["tables"]}
+    assert set(tables) == {"sqlitesales", 'file"store'}
+    assert tables["sqlitesales"]["rows"] == [{"id": 1}]
+    assert tables['file"store']["rows"] == [
+        {"image": "<blob 2 bytes>", "caption": "photo"}
+    ]
+
+
 def test_sqlite_world_seed_encodes_structured_values_as_json():
     """World authoring may seed JSON-shaped fields into SQLite TEXT columns."""
     from fi.alk.harness.world.stores.sqlite import SqliteStore
@@ -3877,6 +3908,81 @@ def test_semantic_worker_trace_preserves_agent_facing_arguments(tmp_path):
     assert calls[0].worker_label == "Request processor"
     assert calls[0].task_id == "task-8"
     assert calls[0].task_label == "Process request"
+
+
+def test_spoken_grading_keeps_only_matching_world_refusals(tmp_path, monkeypatch):
+    import asyncio
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from fi.alk.harness import catalogue
+    from fi.alk.harness.run import call, evidence, live, simulation, tools
+    from fi.alk.harness.world.handler_child import answered
+    from fi.alk.harness.world.runtime import Call
+
+    args = {"order_id": "X9"}
+    goal = catalogue.SubGoal(
+        name="looked_up",
+        check=(
+            "def check(world, calls):\n"
+            "    return None if answered(calls, 'lookup_order') else 'not answered'"
+        ),
+    )
+    goals = catalogue.Catalogue(sub_goals=[goal], suite_evals=[])
+    scenario = Scenario(name="unknown-order", sub_goals=[goal.name])
+    world = SimpleNamespace(calls=[], observe=lambda: SimpleNamespace(state={}))
+    webhook = SimpleNamespace(stop=lambda: None)
+    monkeypatch.setattr(tools, "configure_source_voice", lambda *_: None)
+    monkeypatch.setattr(tools, "missing_prerequisites", lambda *_: [])
+    wired = (world, "", webhook, None, "", {})
+    monkeypatch.setattr(live, "wire", lambda *a, **kw: wired)
+    monkeypatch.setattr(evidence, "newest_report", lambda *a, **kw: {})
+    monkeypatch.setattr(catalogue, "load_catalogue", lambda _: goals)
+
+    def place(*_, **__):
+        # The same lookup first crashed, then was refused by rule. A different order
+        # also crashed locally and never reached the world.
+        for code in ("", "world_rule"):
+            world.calls.append(
+                Call(
+                    "lookup_order",
+                    args,
+                    ok=False,
+                    refused=bool(code),
+                    refusal_code=code,
+                )
+            )
+        outcomes = [(args, "crash"), ({"order_id": "Y1"}, "crash"), (args, "not found")]
+        trace = [
+            {
+                "name": "lookup_order",
+                "arguments": given,
+                "output": text,
+                "is_error": True,
+            }
+            for given, text in outcomes
+        ]
+        (tmp_path / "agent-tool-calls.jsonl").write_text(
+            "\n".join(map(json.dumps, trace)), encoding="utf-8"
+        )
+        return 0
+
+    monkeypatch.setattr(call, "place_the_call", place)
+    with patch.dict(os.environ):
+        result = asyncio.run(
+            simulation._spoken_to(
+                scenario,
+                AgentContract(modality="voice"),
+                world,
+                tmp_path,
+                tmp_path,
+                roles={"judge": "unused"},
+            )
+        )
+    assert [(c.name, c.passed) for c in result.checkpoints] == [(goal.name, True)]
+    assert [c.refusal_code for c in world.calls] == ["", "", "world_rule"]
+    assert [c.result for c in answered(world.calls, "lookup_order")] == ["not found"]
 
 
 def test_transcript_actions_identify_the_worker_and_task() -> None:
