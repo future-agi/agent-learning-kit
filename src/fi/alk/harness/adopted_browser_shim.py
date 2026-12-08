@@ -323,7 +323,7 @@ def _caller_cdp_mode(args: list[str]) -> tuple[int | None, bool]:
             raw_val = val if has_eq else (args[i + 1] if i + 1 < n else "")
             try:
                 p = int(raw_val)
-                if 1 <= p <= 65535:
+                if 0 <= p <= 65535:
                     caller_port = p
             except ValueError:
                 pass
@@ -431,7 +431,7 @@ def main() -> None:
             "pid": os.getpid(),
             "binary": real_bin,
             "cdp_port": effective_cdp_port,
-            "cdp_url": f"http://127.0.0.1:{{effective_cdp_port}}" if effective_cdp_port is not None else "",
+            "cdp_url": f"http://127.0.0.1:{{effective_cdp_port}}" if effective_cdp_port else "",
             "proxy_url": proxy_url,
             "launched_at": time.time(),
             "argv": rewritten,

@@ -1600,6 +1600,31 @@ def _plan_python(
                 "requirements.txt",
             ],
         ]
+        if (root / "setup.py").is_file():
+            commands.append(
+                [
+                    *(["uv", "pip"] if version else [".venv/bin/python", "-m", "pip"]),
+                    "install",
+                    *(["--python", ".venv/bin/python"] if version else []),
+                    "--no-deps",
+                    "-e",
+                    ".",
+                ]
+            )
+        run = [".venv/bin/python", *([entry] if entry is not None else [])]
+    elif (root / "setup.py").is_file():
+        commands = [
+            ["uv", "venv", "--python", python, ".venv"]
+            if version
+            else [python, "-m", "venv", ".venv"],
+            [
+                *(["uv", "pip"] if version else [".venv/bin/python", "-m", "pip"]),
+                "install",
+                *(["--python", ".venv/bin/python"] if version else []),
+                "-e",
+                ".",
+            ],
+        ]
         run = [".venv/bin/python", *([entry] if entry is not None else [])]
     else:
         commands = [["uv", "venv", "--python", python, ".venv"]] if version else []
