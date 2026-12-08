@@ -43,10 +43,28 @@ OTHER_TESTS = ("*.test.*", "*.spec.*", "*_test.go")
 TREES = []
 # pytest options whose next word is a value, not a target.
 PYTEST_OPTIONS_WITH_VALUE = {
-    "-k", "-m", "-c", "-p", "-o", "-n", "-W", "-r", "--confcutdir", "--rootdir", "--junitxml",
-    "--basetemp", "--durations-path", "--splits", "--group", "--splitting-algorithm",
-    "--cov", "--cov-report", "--maxfail", "--tb", "--color",
-}  # fmt: skip
+    "-k",
+    "-m",
+    "-c",
+    "-p",
+    "-o",
+    "-n",
+    "-W",
+    "-r",
+    "--confcutdir",
+    "--rootdir",
+    "--junitxml",
+    "--basetemp",
+    "--durations-path",
+    "--splits",
+    "--group",
+    "--splitting-algorithm",
+    "--cov",
+    "--cov-report",
+    "--maxfail",
+    "--tb",
+    "--color",
+}
 # pytest's own list when the ini names none.
 DEFAULT_NORECURSE = "*.egg .* _darcs build CVS dist node_modules venv {arch}"
 
