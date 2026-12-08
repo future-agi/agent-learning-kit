@@ -285,7 +285,7 @@ def test_rl_serve_written_on_certify_and_build(tmp_path: Path, monkeypatch) -> N
     assert written["published_tools"] == published_tools_spec(built.authoring, endpoints)
 
 
-@pytest.mark.parametrize("exc_type", [RuntimeError, TypeError])
+@pytest.mark.parametrize("exc_type", [RuntimeError, TypeError, KeyError])
 def test_certify_only_propagates_classifier_bugs_instead_of_misattributing(
     tmp_path: Path, monkeypatch, exc_type: type[Exception]
 ) -> None:

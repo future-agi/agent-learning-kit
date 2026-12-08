@@ -55,18 +55,24 @@ class _Judge:
 class _Customer:
     """A scripted person: opens with a line, answers the first thing the agent says and leaves."""
 
-    def __init__(self, reply: str = "Thanks, bye. [DONE]") -> None:
+    def __init__(self) -> None:
         self.closed = 0
-        self._reply = reply
 
     def opening(self):
         return "Hi, I want to cancel an order."
 
     def reply(self, agent_text):
-        return self._reply
+        return "Thanks, bye. [DONE]"
 
     def close(self):
         self.closed += 1
+
+
+class _NonEndingCustomer(_Customer):
+    """A scripted person who keeps the conversation open instead of ending on turn 1."""
+
+    def reply(self, agent_text):
+        return "Continuing..."
 
 
 @pytest.fixture(scope="module")
@@ -376,11 +382,7 @@ def test_a_deleted_episode_gives_its_lane_back_and_every_error_path_does_too(rel
 @pytest.mark.parametrize("breakage", ["set_up", "handler_child_at", "tool_world", "open_customer"])
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
 def test_every_way_an_episode_can_fail_to_open_gives_its_lane_back(built, lane_set, monkeypatch, breakage):
-    made = _releases(
-        built,
-        lane_set,
-        customer=lambda scenario, contract, *, world_root: _Customer(reply="Continuing..."),
-    )
+    made = _releases(built, lane_set, customer=lambda scenario, contract, *, world_root: _Customer())
     try:
         with monkeypatch.context() as broken:
 
@@ -1057,7 +1059,7 @@ def test_lane_releases_wires_step_limit_and_turn_limit(built, lane_set):
     made = _releases(
         built,
         lane_set,
-        customer=lambda scenario, contract, *, world_root: _Customer(reply="Continuing..."),
+        customer=lambda scenario, contract, *, world_root: _Customer(),
     )
     try:
         ep = made.open_episode(ENV, split=None, index=None, task=CANCEL)
@@ -1075,7 +1077,7 @@ def test_lane_releases_two_turn_scenario_ends_at_turn_limit(built, lane_set):
     made = _releases(
         built,
         lane_set,
-        customer=lambda scenario, contract, *, world_root: _Customer(reply="Continuing..."),
+        customer=lambda scenario, contract, *, world_root: _NonEndingCustomer(),
     )
     try:
         built_env = made._releases[ENV]

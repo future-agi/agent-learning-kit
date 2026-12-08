@@ -523,7 +523,7 @@ def _certify_only(args: argparse.Namespace) -> int:
         _prove_scenarios(output, getattr(args, "deadline_at", None), agent_document=getattr(args, "agent_document", None))
     try:
         _write_rl_serve_data(output, certify_endpoints)
-    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         rl_serve_path.unlink(missing_ok=True)
         _discard_certify_report(report_path)
         raise RuntimeValidationError(
