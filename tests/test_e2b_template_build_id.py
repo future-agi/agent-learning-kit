@@ -344,7 +344,22 @@ def test_the_template_checks_every_binary_the_image_strips_setuid_from(script):
         assert f"test ! -u {path}" in probe
 
 
-def test_the_image_fails_its_build_when_a_setuid_strip_fails():
-    block = _dockerfile_setuid_strip()
-    assert "|| true" not in block
-    assert "2>/dev/null" not in block
+def test_the_image_fails_its_build_when_a_setuid_strip_fails(tmp_path):
+    block = _dockerfile_setuid_strip().replace("\\\n", " ")
+    loop = block[block.index("for f in ") :]
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.write_text("")
+    second.write_text("")
+    file_list = re.search(r"for f in ([^;]+);", loop).group(1)
+    loop = loop.replace(file_list, f"{first} {second}", 1)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_chmod = fake_bin / "chmod"
+    fake_chmod.write_text(f'#!/bin/sh\n[ "$2" = "{first}" ] && exit 1\nexit 0\n')
+    fake_chmod.chmod(0o755)
+
+    env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+    result = subprocess.run(["sh", "-c", loop], env=env, check=False)
+    assert result.returncode != 0
