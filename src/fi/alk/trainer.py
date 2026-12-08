@@ -143,10 +143,15 @@ _DROP_CODES = (
     )
     | _TRANSIENT_5XX_CODES
 )
-# These end the run: the trainer's key, its access, its admissions or its run are no longer valid, so carrying on
-# would only fail again.
+# These end the run: the trainer's key, its access, its admissions or its run are no longer valid, or the platform
+# cannot isolate the agent from the hidden checks, so carrying on would only fail again.
 _FATAL_CODES = frozenset(
-    {"session_cancelled", "test_split_refused", "rl_admissions_closed"}
+    {
+        "session_cancelled",
+        "test_split_refused",
+        "rl_admissions_closed",
+        "sandbox_isolation_unavailable",
+    }
 )
 _FATAL_HTTP_STATUSES = frozenset({400, 401, 403, 404})
 
@@ -1055,6 +1060,12 @@ class Episode:
         named = f"{code}: {said}" if code else said
         retryable = bool(fields.get("retryable", False))
         if status == 410:
+            if code == "sandbox_isolation_unavailable":
+                raise TrainerError(
+                    f"the platform could not start an isolated sandbox, so this run stops: {said}",
+                    code=code,
+                    status=status,
+                )
             raise TrainerError(
                 f"this episode was already closed ({named})",
                 code=code,

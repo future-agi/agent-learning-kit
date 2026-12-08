@@ -293,6 +293,22 @@ def test_trl_refused_key_and_cancelled_run_reach_the_trainer() -> None:
         env.get_reward()
 
 
+def test_trl_an_isolation_outage_stops_the_run_instead_of_dropping_every_sample() -> None:
+    from fi.alk.trainer import TrainerError
+
+    service = Service()
+    env = _trl_env(service)
+    env.reset(task="h1")
+    service.refuse_call = (
+        410,
+        {"error": "sandbox_isolation_unavailable", "message": "rebuild the E2B template"},
+    )
+    assert env.refund(order_id="ORD-1") == "error: the episode ended"
+    with pytest.raises(TrainerError) as stopped:
+        env.get_reward()
+    assert stopped.value.code == "sandbox_isolation_unavailable"
+
+
 # --- stand-ins for verl 0.9.0 and tinker-cookbook 0.8.0 ---------------------------------------------------------
 
 
