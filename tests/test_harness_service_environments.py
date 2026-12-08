@@ -726,8 +726,6 @@ def test_a_bind_elsewhere_is_not_a_docker_socket_mount(volume):
     [
         "cap_add",
         "use_api_socket",
-        "secrets",
-        "configs",
         "sysctls",
         "runtime",
         "isolation",
@@ -810,6 +808,56 @@ def test_service_fields_on_the_allowlist_are_accepted():
 
 def _svc(**fields):
     return {"services": {"agent": fields, "db": {}}}
+
+
+_OWN_FILE = {"file": "secrets/db_password.txt"}
+
+
+@pytest.mark.parametrize(
+    ("key", "entry", "spec"),
+    [
+        ("secrets", "pw", _OWN_FILE),
+        ("secrets", {"source": "pw", "target": "db_password"}, _OWN_FILE),
+        ("configs", "pw", _OWN_FILE),
+        ("configs", {"source": "pw", "target": "/etc/app.conf"}, {"content": "a=1"}),
+    ],
+)
+def test_a_service_secret_or_config_of_the_jobs_own_is_accepted(tmp_path, key, entry, spec):
+    config = {**_svc(**{key: [entry]}), key: {"pw": spec}}
+    _validate_compose_security(config, str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("key", "spec"),
+    [
+        *[
+            (key, spec)
+            for key in ("secrets", "configs")
+            for spec in (
+                None,
+                {"file": "/etc/shadow"},
+                {"file": "../outside"},
+                {"environment": "CANARY_7f3a"},
+                {"external": True},
+                {"external": True, "file": "inside"},
+            )
+        ],
+        ("secrets", {"content": "CANARY-7f3a"}),
+    ],
+)
+def test_a_service_secret_or_config_from_elsewhere_is_rejected(tmp_path, key, spec):
+    declared = {} if spec is None else {"CANARY-7f3a": spec}
+    config = {**_svc(**{key: ["CANARY-7f3a"]}), key: declared}
+    with pytest.raises(ProvisionError, match=f"agent: {key}") as error:
+        _validate_compose_security(config, str(tmp_path))
+    assert "CANARY" not in str(error.value)
+
+
+@pytest.mark.parametrize("key", ["secrets", "configs"])
+def test_service_secrets_or_configs_that_are_not_a_list_are_rejected(tmp_path, key):
+    config = {**_svc(**{key: "pw"}), key: {"pw": _OWN_FILE}}
+    with pytest.raises(ProvisionError, match=f"agent: {key}"):
+        _validate_compose_security(config, str(tmp_path))
 
 
 def _net(spec, name="job"):
@@ -3025,7 +3073,7 @@ def test_a_local_logging_driver_is_accepted(logging):
 
 @pytest.mark.parametrize(
     "security_opt",
-    [["no-new-privileges:true"], ["no-new-privileges=true"], []],
+    [["no-new-privileges:true"], ["no-new-privileges=true"], ["no-new-privileges"], []],
 )
 def test_the_no_new_privileges_hardening_flag_is_accepted(security_opt):
     _validate_compose_security(_svc(security_opt=security_opt))
@@ -3039,7 +3087,6 @@ def test_the_no_new_privileges_hardening_flag_is_accepted(security_opt):
         ["label=disable"],
         ["no-new-privileges:true", "seccomp=unconfined"],
         ["no-new-privileges:false"],
-        ["no-new-privileges"],
         ["CANARY-7f3a"],
         "no-new-privileges:true",
     ],
