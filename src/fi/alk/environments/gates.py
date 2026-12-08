@@ -6,7 +6,7 @@ Gate rule (fail-closed):
   and ``verdict`` fields, AND at least one task in the world must be ``ok``.
 - A check that measured nothing never passes: an untouched or nop grade that raised or
   carried no reward makes the task ``unavailable``; ``ok`` needs all N reference runs
-  measured and held (N-1 measured and held is ``flaky``; fewer is ``unavailable``).
+  measured and held; any unmeasured run makes the task ``unavailable``.
 - ``unavailable`` tasks are retried twice with exponential backoff before recording the
   final task verdict.
 - Exit codes:
@@ -294,8 +294,10 @@ def _task_verdict(
     """One task's verdict. An anti-gaming check or reference run that measured nothing is never read as a pass.
 
     On a task that could otherwise reach ``ok``, ``untouched`` / ``nop`` of ``None`` mean the grade raised or
-    carried no reward, so the task is ``unavailable`` (retried, then exit 3). ``ok`` needs every one of ``runs`` reference runs decided and held; with exactly one run
-    unmeasured and the rest held the task is ``flaky``; with more than one unmeasured it is ``unavailable``.
+    carried no reward, so the task is ``unavailable`` (retried, then exit 3). ``ok`` needs every one of ``runs``
+    reference runs decided and held; any unmeasured run with the rest held is ``unavailable``, never ``flaky``,
+    because ``flaky`` on a rostered test task is fatal and is not retried. ``flaky`` is only for decided runs
+    that disagree.
     """
     expected_runs = len(ref_results) if runs is None else runs
     if untouched == 1.0:
@@ -324,8 +326,6 @@ def _task_verdict(
     missing = expected_runs - len(decided)
     if not all(decided):
         return "flaky", f"{held}/{len(decided)}"
-    if missing == 1 and expected_runs > 1:
-        return "flaky", f"{held}/{expected_runs}, 1 run unmeasured"
     if missing > 0:
         reason = f"{len(decided)}/{expected_runs} reference runs measured"
         return "unavailable", f"{reason}: {unavailable_detail}" if unavailable_detail else reason

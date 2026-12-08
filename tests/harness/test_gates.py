@@ -1298,9 +1298,11 @@ def _verdict(**overrides):
         ({"untouched": None}, "unavailable"),
         ({"nop": None}, "unavailable"),
         ({"untouched": None, "nop": None}, "unavailable"),
-        ({"ref_results": (True, True, None)}, "flaky"),
+        ({"ref_results": (True, True, None)}, "unavailable"),
+        ({"ref_results": (True, True, True, True, None), "runs": 5}, "unavailable"),
+        ({"ref_results": (True, False, None)}, "flaky"),
         ({"ref_results": (True, None, None)}, "unavailable"),
-        ({"ref_results": (True, None), "runs": 2}, "flaky"),
+        ({"ref_results": (True, None), "runs": 2}, "unavailable"),
         ({"ref_results": (True,), "runs": 1}, "ok"),
         ({"ref_results": (None,), "runs": 1}, "unavailable"),
         ({"untouched": 1.0, "nop": None}, "vacuous_untouched"),
@@ -1315,7 +1317,7 @@ def test_unmeasured_checks_never_ok(overrides, expected):
 def test_unmeasured_detail_names_the_missing_check():
     assert _verdict(nop=None, unavailable_detail="503")[1] == "nop not measured: 503"
     assert _verdict(ref_results=(True, None, None))[1] == "1/3 reference runs measured"
-    assert _verdict(ref_results=(True, True, None))[1] == "2/3, 1 run unmeasured"
+    assert _verdict(ref_results=(True, True, None))[1] == "2/3 reference runs measured"
 
 
 def _gate_one(env_root, suite_root, *, runs):
@@ -1390,12 +1392,71 @@ def _ref_runs_failing(monkeypatch, failing: set[int]):
     monkeypatch.setattr(BundleReleases, "grade_parts", _grade_parts)
 
 
-def test_one_of_three_reference_runs_unmeasured_is_flaky(sealed_retail_single, tmp_path, monkeypatch):
+def test_one_unmeasured_reference_run_is_unavailable_not_flaky(sealed_retail_single, tmp_path, monkeypatch):
     env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
-    _ref_runs_failing(monkeypatch, {2})
-    task = _gate_one(env_root, suite_root, runs=3).tasks[0]
+    _ref_runs_failing(monkeypatch, {2, 5, 8})  # run 2 of every attempt
+    report = gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=3,
+        roster={BASE_TASK: "test"},
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+        sleep=lambda seconds: None,
+    )
+    task = report.tasks[0]
     assert task.reference == (True, None, True)
-    assert task.verdict == "flaky"
+    assert task.verdict == "unavailable"
+    assert report.fatal() is False
+    assert report.unverified() is True
+
+
+def test_one_unmeasured_reference_run_recovers_on_retry(sealed_retail_single, tmp_path, monkeypatch):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _ref_runs_failing(monkeypatch, {2})  # only the first attempt loses a run
+    task = _gate_one(env_root, suite_root, runs=3).tasks[0]
+    assert task.reference == (True, True, True)
+    assert task.verdict == "ok"
+
+
+def test_rostered_test_task_with_one_unmeasured_run_exits_3_not_1(sealed_retail_single, tmp_path, monkeypatch):
+    _copy_world(sealed_retail_single, tmp_path / "w")
+    archive = ready.pack(tmp_path / "w")
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(
+        json.dumps(
+            {
+                "schema_version": "futureagi.ready-environments.v1",
+                "download_url": "file://local/",
+                "environments": [
+                    {
+                        "name": ENV,
+                        "archive": ready.archive_name(ENV),
+                        "size": len(archive),
+                        "sha256": hashlib.sha256(archive).hexdigest(),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    roster_dir = tmp_path / "rosters"
+    roster_dir.mkdir()
+    (roster_dir / f"{ENV}.json").write_text(json.dumps({BASE_TASK: "test"}), encoding="utf-8")
+    _ref_runs_failing(monkeypatch, {5, 10, 15})  # the last of five runs, on every attempt: one judge 429
+    monkeypatch.setattr(gates.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(gates, "_download_archive", lambda url: archive)
+    monkeypatch.setenv("AGENTCC_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    monkeypatch.setattr(gates.StageCustomer, "for_scenario", staticmethod(_customer_factory))
+    monkeypatch.setattr(gates, "judge_sub_goal", _pass_judge)
+    monkeypatch.setattr(gates, "judge_sub_goals_jointly", _pass_joint_judge)
+
+    argv = ["--pinned", str(pinned), "--roster", str(roster_dir), "--jobs", "1", "--runs", "5"]
+    code = gates.main([*argv, "--out", str(tmp_path / "out"), "--yes"])
+    assert code == 3
 
 
 def test_two_of_three_reference_runs_unmeasured_is_unavailable(sealed_retail_single, tmp_path, monkeypatch):
