@@ -2291,13 +2291,10 @@ async def _validate_and_repair(
         if readiness_only:
 
             async def validate(job, source, authoring):
-                return await validate_once(
-                    job,
-                    source,
-                    authoring,
-                    readiness_only=True,
-                    endpoints_out=endpoints_out,
-                )
+                kwargs: dict[str, Any] = {"readiness_only": True}
+                if endpoints_out is not None:
+                    kwargs["endpoints_out"] = endpoints_out
+                return await validate_once(job, source, authoring, **kwargs)
         elif endpoints_out is not None:
 
             async def validate(job, source, authoring):

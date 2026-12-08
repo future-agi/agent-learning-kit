@@ -148,11 +148,47 @@ def test_lane_releases_two_turn_scenario_ends_at_turn_limit(tmp_path: Path, monk
         releases.close()
 
 
+def _seed_rl_serve_prerequisites(authoring: Path, built_authoring: Path) -> None:
+    for rel in (
+        Path("environment-bundle") / "contract.json",
+        Path("generic-harness") / "tool-certification.json",
+    ):
+        dest = authoring / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text((built_authoring / rel).read_text(encoding="utf-8"), encoding="utf-8")
+
+
+def test_write_rl_serve_data_skips_and_unlinks_when_prerequisites_missing(tmp_path: Path) -> None:
+    built = lane_fixture.build(tmp_path / "built_fixture")
+    endpoints = {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")}
+
+    # Case 1: both contract.json and tool-certification.json missing -> unlinks stale rl-serve.json.
+    authoring_missing_both = tmp_path / "missing_both"
+    authoring_missing_both.mkdir()
+    stale = authoring_missing_both / authoring_entrypoint.RL_SERVE_FILE
+    stale.write_text('{"stale": true}\n', encoding="utf-8")
+    authoring_entrypoint._write_rl_serve_data(authoring_missing_both, endpoints)
+    assert not stale.exists()
+
+    # Case 2: contract.json present but tool-certification.json missing -> unlinks stale rl-serve.json.
+    authoring_missing_cert = tmp_path / "missing_cert"
+    (authoring_missing_cert / "environment-bundle").mkdir(parents=True)
+    (authoring_missing_cert / "environment-bundle" / "contract.json").write_text(
+        (built.authoring / "environment-bundle" / "contract.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    stale_cert = authoring_missing_cert / authoring_entrypoint.RL_SERVE_FILE
+    stale_cert.write_text('{"stale": true}\n', encoding="utf-8")
+    authoring_entrypoint._write_rl_serve_data(authoring_missing_cert, endpoints)
+    assert not stale_cert.exists()
+
+
 def test_rl_serve_written_on_certify_without_prove(tmp_path: Path, monkeypatch) -> None:
     import test_certify_only as certify_helpers
 
     source, authoring, job_path = certify_helpers._assembled(tmp_path, {"one": ["works"]})
     built = lane_fixture.build(tmp_path / "built_fixture")
+    _seed_rl_serve_prerequisites(authoring, built.authoring)
     certify_helpers._forbid_models(monkeypatch)
     bundle = tmp_path / "bundle"
     stale_rl_serve = authoring / authoring_entrypoint.RL_SERVE_FILE
@@ -201,6 +237,7 @@ def test_rl_serve_written_on_certify_and_build(tmp_path: Path, monkeypatch) -> N
 
     source, authoring, job_path = certify_helpers._assembled(tmp_path, {"one": ["works"]})
     built = lane_fixture.build(tmp_path / "built_fixture")
+    _seed_rl_serve_prerequisites(authoring, built.authoring)
     endpoints = {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")}
 
     monkeypatch.setattr(

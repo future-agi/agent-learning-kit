@@ -77,15 +77,30 @@ CERTIFY_REPORT = "certify-report.json"
 RL_SERVE_FILE = "rl-serve.json"
 
 
+def _rl_serve_inputs_ready(output: Path) -> bool:
+    """Return True when both contract.json and tool-certification.json exist under output."""
+    from .certification import GenericHarnessArtifactStore
+    from .lane_releases import BUNDLE, CERTIFICATIONS
+
+    return (output / BUNDLE / "contract.json").is_file() and (
+        output / CERTIFICATIONS / GenericHarnessArtifactStore.TOOL_CERTIFICATION
+    ).is_file()
+
+
 def _write_rl_serve_data(output: Path, endpoints: Mapping[str, Any]) -> None:
     """Write pre-session unserved and tool metadata for Platform to seal at build/certify time."""
     from .lane_releases import classify_unserved, published_tools_spec
+
+    rl_serve_path = output / RL_SERVE_FILE
+    if not _rl_serve_inputs_ready(output):
+        rl_serve_path.unlink(missing_ok=True)
+        return
 
     payload = {
         "unserved": classify_unserved(output, endpoints),
         "published_tools": published_tools_spec(output, endpoints),
     }
-    (output / RL_SERVE_FILE).write_text(
+    rl_serve_path.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
