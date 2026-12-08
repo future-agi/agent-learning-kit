@@ -3538,20 +3538,6 @@ def test_a_link_this_user_cannot_follow_is_refused(tmp_path):
             _validate_compose_security(_svc(**fields), str(tmp_path))
 
 
-def test_a_path_that_cannot_be_resolved_is_refused(tmp_path, monkeypatch):
-    resolve = os.path.realpath
-
-    def locked(path, **kwargs):
-        if "locked" in str(path):
-            raise PermissionError(13, "Permission denied", str(path))
-        return resolve(path, **kwargs)
-
-    monkeypatch.setattr(os.path, "realpath", locked)
-    for fields in ({"volumes": ["./locked:/h:ro"]}, {"env_file": ["locked/.env"]}):
-        with pytest.raises(ProvisionError, match="forbidden host access"):
-            _validate_compose_security(_svc(**fields), str(tmp_path))
-
-
 @pytest.mark.skipif(os.geteuid() == 0, reason="root searches every folder")
 def test_a_link_behind_a_folder_this_user_cannot_search_is_refused(tmp_path):
     vault = tmp_path / "vault"
@@ -3587,17 +3573,13 @@ def test_a_path_that_climbs_out_through_a_link_is_refused(tmp_path, build):
     (tmp_path / "outside" / "deep").mkdir(parents=True)
     (source / "sub" / "link").symlink_to(tmp_path / "outside" / "deep")
     with pytest.raises(ProvisionError, match=f"agent: build.{next(iter(build))}"):
-        _validate_compose_security(
-            _svc(build={"context": ".", **build}), str(source)
-        )
+        _validate_compose_security(_svc(build={"context": ".", **build}), str(source))
 
 
 @pytest.mark.parametrize("key", ["secrets", "cache_from", "cache_to"])
 def test_a_build_list_that_is_a_number_is_refused(tmp_path, key):
     with pytest.raises(ProvisionError, match=f"agent: build.{key}"):
-        _validate_compose_security(
-            _svc(build={"context": ".", key: 5}), str(tmp_path)
-        )
+        _validate_compose_security(_svc(build={"context": ".", key: 5}), str(tmp_path))
 
 
 def test_the_override_that_resets_env_file_leaves_nothing_to_check(
@@ -3623,4 +3605,3 @@ def test_a_reset_in_the_submitted_files_is_not_the_harness_override(
     )
     with pytest.raises(ProvisionError, match="agent: env_file could not be checked"):
         _validate_compose_security(config, source=tmp_path)
-

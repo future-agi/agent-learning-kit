@@ -125,18 +125,57 @@ def _clean(path: str) -> str:
 
 
 def _resolved(path: str) -> str | None:
-    """The real path, or None where this user cannot follow a link on the way (``/proc/1/root``).
-    The daemon can, with its own rights, so every caller refuses what it cannot resolve."""
-    try:
-        return os.path.realpath(path)
-    except OSError:
+    """The real path of ``path``, or None where it cannot be followed.
+
+    A part that does not exist stands as written. Every other failure (a link or a folder this
+    user may not read, a loop) gives None: the daemon follows the path with its own rights.
+    ``os.path.realpath`` swallows those failures and leaves the link unfollowed.
+    """
+    done, links = "/", 0
+    parts = posixpath.join(os.getcwd(), path).split("/")[::-1]
+    while parts:
+        part = parts.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            done = posixpath.dirname(done)
+            continue
+        step = posixpath.join(done, part)
+        try:
+            if not stat.S_ISLNK(os.lstat(step).st_mode):
+                done = step
+                continue
+            target = os.readlink(step)
+        except FileNotFoundError:
+            done = step
+            continue
+        except (OSError, ValueError):
+            return None
+        links += 1
+        if links > _MAX_LINKS:
+            return None
+        if target.startswith("/"):
+            done = "/"
+        parts.extend(target.split("/")[::-1])
+    return done
+
+
+def _readings(path: str) -> tuple[str, str] | None:
+    """Where ``path`` leads as the system follows it, and with each ``..`` folded first, as some
+    tools read it; None when either cannot be followed."""
+    followed = _resolved(path)
+    folded = _resolved(posixpath.normpath(path))
+    if followed is None or folded is None:
         return None
+    return followed, folded
 
 
 # Folders the kernel fills with views of other processes and of the host: ``/proc/1/root`` is the
 # host's root as seen by the daemon, so a bind of anything below it can name a socket or a folder
 # that is refused elsewhere.
 _KERNEL_FOLDERS = ("/proc", "/sys")
+# As many links as Linux follows in one path.
+_MAX_LINKS = 40
 
 
 def _mounts_kernel_folder(volume: Any, root: str | None = None) -> bool:
@@ -145,10 +184,10 @@ def _mounts_kernel_folder(volume: Any, root: str | None = None) -> bool:
     source = _bind_source(volume, root)
     if source is None:
         return False
-    real = _resolved(source)
-    return real is None or any(
+    readings = _readings(source)
+    return readings is None or any(
         path == folder or path.startswith(folder + "/")
-        for path in (_clean(source), _clean(real))
+        for path in (_clean(source), *map(_clean, readings))
         for folder in _KERNEL_FOLDERS
     )
 
@@ -168,9 +207,9 @@ def _mounts_docker_socket(volume: Any, root: str | None = None) -> bool:
     source = _bind_source(volume, root)
     if source is None:
         return False
-    real = _resolved(source)
-    return real is None or any(
-        _is_daemon_socket_path(_clean(path)) for path in (source, real)
+    readings = _readings(source)
+    return readings is None or any(
+        _is_daemon_socket_path(_clean(path)) for path in (source, *readings)
     )
 
 
@@ -296,13 +335,12 @@ def _inside_source(path: Any, roots: tuple[str, ...], base: str | None = None) -
     if not text or "://" in text or text.startswith("git@"):
         return False
     anchor = roots[0] if roots else "/.alk-no-source"
-    candidate = _resolved(posixpath.normpath(posixpath.join(anchor, base or "", text)))
-    if candidate is None:
-        return False
-    for top in map(os.path.realpath, roots or (anchor,)):
-        if candidate == top or candidate.startswith(top.rstrip("/") + "/"):
-            return True
-    return False
+    readings = _readings(posixpath.join(anchor, base or "", text))
+    tops = [os.path.realpath(top) for top in roots or (anchor,)]
+    return readings is not None and all(
+        any(path == top or path.startswith(top.rstrip("/") + "/") for top in tops)
+        for path in readings
+    )
 
 
 def _cache_path_is_outside(entry: Any, key: str, roots: tuple[str, ...]) -> bool:
@@ -374,16 +412,18 @@ def _build_violations(
         found.append(f"{name}: build.ssh")
     # A secret from the harness's environment or from a host file outside the source would be
     # readable from a RUN step.
-    if not all(
-        _names_own_file(entry, config.get("secrets"), roots)
-        for entry in build.get("secrets") or []
+    secrets = build.get("secrets") or []
+    if not isinstance(secrets, list) or not all(
+        _names_own_file(entry, config.get("secrets"), roots) for entry in secrets
     ):
         found.append(f"{name}: build.secrets")
     for key, path_key in (("cache_from", "src"), ("cache_to", "dest")):
         entries = build.get(key) or []
         if isinstance(entries, (str, dict)):
             entries = [entries]
-        if any(_cache_path_is_outside(entry, path_key, roots) for entry in entries):
+        if not isinstance(entries, list) or any(
+            _cache_path_is_outside(entry, path_key, roots) for entry in entries
+        ):
             found.append(f"{name}: build.{key}")
     return found
 

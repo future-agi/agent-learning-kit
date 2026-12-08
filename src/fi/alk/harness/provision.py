@@ -830,11 +830,16 @@ class _TagLoader(yaml.SafeLoader):
     """Reads ``!reset`` and ``!override`` (and any other Compose tag) as the value they wrap."""
 
 
-def _construct_tagged(loader: yaml.SafeLoader, _suffix: str, node: yaml.Node) -> Any:
+class _Reset(list):
+    """An empty ``!reset`` list: Compose drops what the files before it said."""
+
+
+def _construct_tagged(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> Any:
     if isinstance(node, yaml.MappingNode):
         return loader.construct_mapping(node, deep=True)
     if isinstance(node, yaml.SequenceNode):
-        return loader.construct_sequence(node, deep=True)
+        value = loader.construct_sequence(node, deep=True)
+        return _Reset() if suffix == "reset" and not value else value
     return loader.construct_scalar(node)
 
 
@@ -923,6 +928,22 @@ def _declared_env_file_services(environment: ProvisionedEnvironment) -> set[str]
     for name in (environment.compose_file, environment.compose_override_file):
         if name:
             walk(os.path.join(environment.source, name))
+    # The harness's own override drops a dotenv the upload does not carry, so Compose reads none
+    # for that service. Only this file's reset counts, not one in a submitted file.
+    if environment.compose_override_file:
+        override = load(
+            os.path.normpath(
+                os.path.join(environment.source, environment.compose_override_file)
+            )
+        )
+        services = (override or {}).get("services")
+        if isinstance(services, dict):
+            found -= {
+                str(name)
+                for name, service in services.items()
+                if isinstance(service, dict)
+                and isinstance(service.get("env_file"), _Reset)
+            }
     return found
 
 
