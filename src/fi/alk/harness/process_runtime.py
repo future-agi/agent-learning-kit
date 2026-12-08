@@ -109,6 +109,7 @@ from .world_door import (
     PostgresLog,
 )
 from .adopted_browser_shim import (
+    ADOPTED_NODE_ESM_HOOK_ENV,
     ADOPTED_NODE_HOOK_ENV,
     ADOPTED_PYTHONPATH_ENV,
     ADOPTED_SHIM_DIR_ENV,
@@ -126,6 +127,7 @@ from .browser_runtime import (
     simulated_site_routes,
     stop_browser,
     world_browser_environment,
+    world_site_tls,
 )
 from .bundle_sql import BundleSqlRefused, run_bundle_sql
 from .job import FailureCause, FailureDomain
@@ -789,6 +791,13 @@ def _node_require_option(path: Path) -> str:
     double quotes and reads a backslash inside them as an escape."""
     quoted = str(path).replace("\\", "\\\\").replace('"', '\\"')
     return f'--require="{quoted}"'
+
+
+def _node_import_option(path: Path) -> str:
+    """The NODE_OPTIONS ``--import`` entry (file URL) for Node >=20.6 ESM loader registration."""
+    uri = path.resolve().as_uri()
+    quoted = uri.replace("\\", "\\\\").replace('"', '\\"')
+    return f'--import="{quoted}"'
 
 
 # --- C1 §4 bind-error attribution -------------------------------------------------------------
@@ -3851,6 +3860,21 @@ def spawn_source_process(
             env["NODE_OPTIONS"] = (
                 f"{existing_node_opts} {hook_opt}" if existing_node_opts else hook_opt
             )
+    shim_node_esm_hook = env.get(ADOPTED_NODE_ESM_HOOK_ENV, "").strip()
+    if shim_node_esm_hook:
+        esm_path = Path(shim_node_esm_hook)
+        esm_opt = _node_import_option(esm_path)
+        esm_uri = esm_path.resolve().as_uri()
+        existing_node_opts = env.get("NODE_OPTIONS", "").strip()
+        if (
+            esm_opt not in existing_node_opts
+            and f"--import={esm_uri}" not in existing_node_opts
+            and f"--import {esm_uri}" not in existing_node_opts
+            and f"--import={shim_node_esm_hook}" not in existing_node_opts
+        ):
+            env["NODE_OPTIONS"] = (
+                f"{existing_node_opts} {esm_opt}" if existing_node_opts else esm_opt
+            )
     if mark_hook_due:
         # Node loads the hook before the process's own code, in this process and in every Node
         # process it starts; another runtime ignores the name. The process's own options follow.
@@ -5975,6 +5999,7 @@ class SpawnContext:
     )
     local_auth_redactions: dict[str, str] = field(default_factory=dict, repr=False)
     site_keys: dict[int, str] = field(default_factory=dict, repr=False)
+    site_tls: dict[int, Any] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -9270,6 +9295,11 @@ def _egress_environment(
                 "egress: the world has no postgres endpoint to hold its action log; calls outside the test world "
                 "are refused but not recorded"
             )
+        proxy_site_tls = (
+            world_site_tls(context, world_index)
+            if (sim_routes or host_aliases or getattr(context, "simulated_sites", None))
+            else None
+        )
         proxy = EgressProxy(
             (*allowed_base, *sorted(one for one in hosts if one)),
             PostgresLog(database.address) if database is not None else None,
@@ -9278,8 +9308,10 @@ def _egress_environment(
             host_aliases=host_aliases or None,
             routes=sim_routes or None,
             read_only_writes=bool(cfg.read_only_writes) if cfg else False,
+            site_tls=proxy_site_tls,
         )
         context.egress_proxies[world_index] = proxy
+    proxy.set_routes(sim_routes, host_aliases=host_aliases if host_aliases else None)
     return proxy.environment(sorted(hosts))
 
 

@@ -24,8 +24,24 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
+
+
+def _strip_url_secrets(url: str) -> str:
+    """Strip userinfo, query string, and fragment from HTTP(S) URLs before storing in evidence."""
+    if not url or url.startswith("about:"):
+        return url
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except ValueError:
+        return "<invalid-url>"
 
 RLDS_SCHEMA_VERSION = "alk.rlds-verl.v1"
 
@@ -330,6 +346,7 @@ class TimelineEntry:
     before_dhash: str | None = None
     after_dhash: str | None = None
     visual_distance: int | None = None
+    url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -338,6 +355,7 @@ class TimelineEntry:
             "surface": self.surface,
             "action": self.action,
             "detail": self.detail,
+            "url": self.url,
             **(
                 {"x": self.x, "y": self.y}
                 if self.x is not None and self.y is not None
@@ -459,7 +477,9 @@ class VisualRecorder:
         x: int | None = None,
         y: int | None = None,
         selector: str = "",
+        url: str | None = None,
     ) -> dict[str, Any]:
+        clean_url = _strip_url_secrets(str(url)) if url else None
         with self._lock:
             before_rel, before_dhash = self._store_frame(before_png)
             after_rel, after_dhash = self._store_frame(after_png)
@@ -485,6 +505,7 @@ class VisualRecorder:
                 before_dhash=before_dhash,
                 after_dhash=after_dhash,
                 visual_distance=visual_distance,
+                url=clean_url,
             )
             self._entries.append(entry)
             if action != "sample":

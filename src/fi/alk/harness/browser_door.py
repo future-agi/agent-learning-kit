@@ -56,12 +56,12 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 
 from .privilege import IsolationMode, isolation_mode
-from .visual_evidence import VisualRecorder
+from .visual_evidence import VisualRecorder, _strip_url_secrets
 from .world_door import AGENT, ActionLog, Executed, ToolCall, WorldDoor
 
 HARNESS = "harness"
@@ -284,8 +284,27 @@ _DOM_MUTATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DOM_SUCCESS_CLAIM_RE = re.compile(
+    r"\b(?:"
+    r"order\s+(?:refunded|approved|confirmed|completed|cancelled|updated)"
+    r"|refund\s+(?:issued|processed|approved|completed|succeeded)"
+    r"|payment\s+(?:succeeded|completed|confirmed|approved)"
+    r"|saved\s+successfully"
+    r"|successfully\s+(?:updated|saved|created|deleted|cancelled|refunded|approved|submitted|completed)"
+    r"|status\s*:\s*(?:approved|completed|refunded|paid|closed|resolved|confirmed|submitted)"
+    r"|(?:action|request|task|invoice|ticket)\s+(?:approved|completed|resolved|submitted|refunded)"
+    r")\b",
+    re.IGNORECASE,
+)
+
 _HIGHLIGHT_OVERLAY_KNOWN_MARKER_RE = re.compile(
-    r"(?:playwright-highlight-container|browser-use-highlight|stagehand-highlight)",
+    r"(?:playwright-highlight-container"
+    r"|playwright-highlight-label"
+    r"|browser-use-debug-highlights"
+    r"|browser-use-highlight"
+    r"|stagehand-highlight"
+    r"|stagehand-overlay"
+    r"|stagehand-element-highlight)",
     re.IGNORECASE,
 )
 _HIGHLIGHT_POINTER_EVENTS_NONE_RE = re.compile(
@@ -316,7 +335,7 @@ _HIGHLIGHT_OVERLAY_FORBIDDEN_RE = re.compile(
     r"|\bsendBeacon\s*\("
     r"|\bWebSocket\b"
     r"|\bEventSource\b"
-    r"|\b(?:eval|Function)\s*\("
+    r"|(?-i:\beval\s*\(|\bnew\s+Function\s*\(|(?<![\w.])Function\s*\()"
     r"|\bdocument\s*\.\s*(?:body|documentElement|head)\s*\.\s*(?:innerText|innerHTML|outerHTML|textContent)\s*="
     r"|\bdocument\s*\.\s*title\s*="
     r"|(?:querySelector|querySelectorAll|getElementById|getElementsBy\w+|closest)\s*\([^)]*\)\s*(?:\[\s*\d+\s*\]\s*)?\.\s*(?:innerText|innerHTML|outerHTML|textContent|value)\s*="
@@ -330,12 +349,15 @@ _HIGHLIGHT_OVERLAY_FORBIDDEN_RE = re.compile(
 
 def _is_benign_highlight_overlay_js(expression: str) -> bool:
     """Return True ONLY when ``expression`` is a read-only VLM bounding-box highlight overlay
-    (e.g. ``playwright-highlight-container``, ``browser-use-highlight``, ``stagehand-highlight``,
-    or a ``pointer-events: none`` + ``zIndex``/``z-index`` bounding-box overlay) and contains
-    zero storage/history/network/cookie/page-DOM spoofing patterns."""
+    (e.g. ``playwright-highlight-container``, ``browser-use-debug-highlights``,
+    ``browser-use-highlight``, ``stagehand-highlight``, or a ``pointer-events: none`` +
+    ``zIndex``/``z-index`` bounding-box overlay) and contains zero storage/history/network/
+    cookie/page-DOM spoofing or success-claim patterns."""
     if not expression or not isinstance(expression, str):
         return False
     if _HIGHLIGHT_OVERLAY_FORBIDDEN_RE.search(expression):
+        return False
+    if _DOM_SUCCESS_CLAIM_RE.search(expression):
         return False
     if _HIGHLIGHT_OVERLAY_KNOWN_MARKER_RE.search(expression):
         return True
@@ -650,20 +672,6 @@ def validate_safe_url(url: str) -> str:
             f"URL scheme {scheme or '<missing>'!r} is forbidden; only http(s) or about:blank allowed"
         )
     return cleaned
-
-
-def _strip_url_secrets(url: str) -> str:
-    if not url or url.startswith("about:"):
-        return url
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname or ""
-        if ":" in host:
-            host = f"[{host}]"
-        netloc = f"{host}:{parts.port}" if parts.port else host
-        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
-    except ValueError:
-        return "<invalid-url>"
 
 
 def _is_sensitive_key(name: str) -> bool:
@@ -1176,6 +1184,11 @@ class CdpProxy:
         self._request_methods: dict[str, str] = {}
         self._realtime_events: list[dict[str, Any]] = []
         self._browser_downloads: dict[str, dict[str, Any]] = {}
+        self._page_url: str | None = None
+        self._visited_urls: list[str] = []
+        self._agent_window_open: bool = False
+        self._harness_nav_depth: int = 0
+        self._subframe_ids: set[str] = set()
         self._protected_world_names: set[str] = set()
         self._protected_context_ids: set[int] = set()
         self._protected_unique_contexts: set[str] = set()
@@ -1319,6 +1332,26 @@ class CdpProxy:
         with self._lock:
             return [dict(v) for v in self._browser_downloads.values()]
 
+    def begin_agent_window(self) -> None:
+        """Open agent attribution for observed page navigations (setup calls before this are never credited)."""
+        with self._lock:
+            self._agent_window_open = True
+
+    def end_agent_window(self) -> None:
+        """Close agent attribution for observed page navigations."""
+        with self._lock:
+            self._agent_window_open = False
+
+    def visited_urls(self) -> list[str]:
+        """Agent-attributed top-frame URLs in order, consecutively de-duplicated with secrets stripped."""
+        with self._lock:
+            return list(self._visited_urls)
+
+    def page_url(self) -> str | None:
+        """Latest observed top-frame URL with secrets stripped, or ``None`` if unknown."""
+        with self._lock:
+            return self._page_url
+
     def register_protected_world(
         self,
         world_name: str,
@@ -1344,6 +1377,11 @@ class CdpProxy:
             self._request_methods.clear()
             self._realtime_events.clear()
             self._browser_downloads.clear()
+            self._page_url = None
+            self._visited_urls.clear()
+            self._agent_window_open = False
+            self._harness_nav_depth = 0
+            self._subframe_ids.clear()
 
     def start(self) -> None:
         self._thread = threading.Thread(
@@ -1570,6 +1608,15 @@ class CdpProxy:
         with self._lock:
             if actor == AGENT and len(self._actions) < 2000:
                 self._actions.append(entry)
+            step_url = self._page_url
+            if method in ("navigate", "Page.navigate", "Target.createTarget"):
+                raw_u = params.get("url") if isinstance(params, Mapping) else None
+                if isinstance(raw_u, str) and raw_u:
+                    cleaned_u = _strip_url_secrets(raw_u)
+                    if cleaned_u and cleaned_u != "<invalid-url>":
+                        step_url = cleaned_u
+                        if cleaned_u.lower().startswith(("http://", "https://")):
+                            self._page_url = cleaned_u
             recorder = self._recorder
         if actor == AGENT and self._log_allowed_actions:
             self._enqueue_door(
@@ -1592,9 +1639,40 @@ class CdpProxy:
                 x=x,
                 y=y,
                 selector=selector,
+                url=step_url,
             )
             return int(rec.get("step") or 0) or None
         return None
+
+    def _observe_navigation(self, raw_url: str, *, source: str) -> None:
+        """Update current top-frame URL, credit agent-window visits, and record a timeline step."""
+        raw = str(raw_url or "").strip()
+        if not raw or not raw.lower().startswith(("http://", "https://")):
+            return
+        clean_url = _strip_url_secrets(raw)
+        if not clean_url or clean_url == "<invalid-url>":
+            return
+        record_step = False
+        actor_name = HARNESS
+        with self._lock:
+            url_changed = clean_url != self._page_url
+            self._page_url = clean_url
+            credit_agent = self._agent_window_open and self._harness_nav_depth == 0
+            if credit_agent:
+                actor_name = AGENT
+                if not self._visited_urls or self._visited_urls[-1] != clean_url:
+                    if len(self._visited_urls) < 1000:
+                        self._visited_urls.append(clean_url)
+            if url_changed:
+                record_step = True
+            recorder = self._recorder
+        if record_step and recorder is not None:
+            recorder.record_step(
+                surface="browser",
+                action="frame_navigated",
+                detail={"actor": actor_name, "url": clean_url, "source": source},
+                url=clean_url,
+            )
 
     def _observe_pipe_message(self, data: dict[str, Any]) -> None:
         method = str(data.get("method") or "")
@@ -1813,6 +1891,52 @@ class CdpProxy:
                             else redact_outbound_text(data_str[:240])
                         )
                     self._realtime_events.append(entry)
+        elif method == "Target.targetInfoChanged":
+            target_info = (
+                params.get("targetInfo")
+                if isinstance(params.get("targetInfo"), dict)
+                else {}
+            )
+            if str(target_info.get("type") or "") == "page":
+                active_ctx = (
+                    self._active_context_id()
+                    if callable(self._active_context_id)
+                    else None
+                )
+                info_ctx = target_info.get("browserContextId")
+                if not active_ctx or not info_ctx or str(info_ctx) == str(active_ctx):
+                    self._observe_navigation(
+                        str(target_info.get("url") or ""),
+                        source="Target.targetInfoChanged",
+                    )
+        elif method == "Page.frameNavigated":
+            frame = (
+                params.get("frame")
+                if isinstance(params.get("frame"), dict)
+                else {}
+            )
+            frame_id = str(frame.get("id") or "")
+            if frame.get("parentId"):
+                if frame_id:
+                    with self._lock:
+                        self._subframe_ids.add(frame_id)
+            else:
+                if frame_id:
+                    with self._lock:
+                        self._subframe_ids.discard(frame_id)
+                self._observe_navigation(
+                    str(frame.get("url") or ""),
+                    source="Page.frameNavigated",
+                )
+        elif method == "Page.navigatedWithinDocument":
+            frame_id = str(params.get("frameId") or "")
+            with self._lock:
+                is_subframe = bool(frame_id and frame_id in self._subframe_ids)
+            if not is_subframe:
+                self._observe_navigation(
+                    str(params.get("url") or ""),
+                    source="Page.navigatedWithinDocument",
+                )
 
     async def _serve(self) -> None:
         self._stop_ev = asyncio.Event()
@@ -2432,6 +2556,7 @@ class BrowserSession:
         dbus_address: str | None = None,
         enable_accessibility: bool = False,
         egress_proxy: Any = None,
+        spki_pin: str | None = None,
     ) -> None:
         self.work_dir = Path(work_dir)
         self.browser_dir = self.work_dir / "browser"
@@ -2450,6 +2575,7 @@ class BrowserSession:
         self._dbus_address = dbus_address
         self._enable_accessibility = bool(enable_accessibility)
         self._egress_proxy = egress_proxy
+        self._spki_pin = str(spki_pin or "").strip() or None
         self.headless = headless
         self.display = display
         self.xauthority = xauthority
@@ -2624,6 +2750,15 @@ class BrowserSession:
         if self.proxy_url:
             args.append(f"--proxy-server={self.proxy_url}")
             args.append("--proxy-bypass-list=<-loopback>")
+        resolved_spki_pin = str(
+            self._spki_pin
+            or getattr(getattr(self._egress_proxy, "site_tls", None), "spki_pin", None)
+            or getattr(self._egress_proxy, "spki_pin", None)
+            or os.environ.get("ALK_SITE_TLS_SPKI_PIN")
+            or ""
+        ).strip()
+        if resolved_spki_pin:
+            args.append(f"--ignore-certificate-errors-spki-list={resolved_spki_pin}")
         if self.host_overrides:
             rules = ", ".join(
                 f"MAP {host} 127.0.0.1" for host in sorted(self.host_overrides)
@@ -2704,6 +2839,7 @@ class BrowserSession:
             self._transport = CdpPipeTransport(w_to, r_from)
             self._await_pipe(timeout=self._start_timeout)
             self._configure_browser_downloads()
+            self._enable_target_discovery()
             self._create_isolated_context()
             if self._external_proxy is not None:
                 self._external_proxy.rebind(
@@ -2764,6 +2900,13 @@ class BrowserSession:
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Browser.setDownloadBehavior failed: %s", exc)
+
+    def _enable_target_discovery(self) -> None:
+        assert self._transport is not None
+        try:
+            self._transport.call("Target.setDiscoverTargets", {"discover": True})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("CDP Target.setDiscoverTargets failed: %s", exc)
 
     def _create_isolated_context(self) -> None:
         assert self._transport is not None
@@ -2999,15 +3142,33 @@ class BrowserSession:
             method, params or {}, session_id=self._session_id, timeout=timeout
         )
 
+    def begin_agent_window(self) -> None:
+        """Open agent attribution on the attached ``CdpProxy`` so post-setup navigations are credited."""
+        if self._proxy is not None:
+            self._proxy.begin_agent_window()
+
+    def visited_urls(self) -> list[str]:
+        """Agent-attributed top-frame URLs observed since ``begin_agent_window()``."""
+        return self._proxy.visited_urls() if self._proxy is not None else []
+
     def navigate(self, url: str, *, wait_seconds: float = 0.4) -> dict[str, Any]:
         safe_url = validate_safe_url(url)
         before = self.screenshot() if self._recorder is not None else None
-        res = self.cdp_call("Page.navigate", {"url": safe_url}, internal=True)
-        if wait_seconds > 0:
-            time.sleep(wait_seconds)
+        proxy = self._proxy
+        if proxy is not None:
+            with proxy._lock:
+                proxy._harness_nav_depth += 1
+        try:
+            res = self.cdp_call("Page.navigate", {"url": safe_url}, internal=True)
+            if wait_seconds > 0:
+                time.sleep(wait_seconds)
+        finally:
+            if proxy is not None:
+                with proxy._lock:
+                    proxy._harness_nav_depth = max(0, proxy._harness_nav_depth - 1)
         after = self.screenshot() if self._recorder is not None else None
-        if self._proxy is not None:
-            self._proxy.record_action(
+        if proxy is not None:
+            proxy.record_action(
                 "navigate",
                 {"url": _strip_url_secrets(safe_url)},
                 actor=HARNESS,
@@ -3966,6 +4127,7 @@ class BrowserSession:
             self._proxy.flush(timeout=2.0)
         return {
             "url": self.current_url(),
+            "visited_urls": self.visited_urls(),
             "title": self.page_title(),
             "viewport": {"width": self.width, "height": self.height},
             "dom_text": self.dom_text(),
@@ -4400,6 +4562,7 @@ class BrowserSession:
                 except Exception:  # noqa: BLE001
                     pass
         self._configure_browser_downloads()
+        self._enable_target_discovery()
         old_ctx = self._context_id
         if self._transport is not None and old_ctx:
             try:

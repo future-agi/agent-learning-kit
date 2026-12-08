@@ -11,15 +11,19 @@ import os
 import re
 import select
 import socket
+import ssl
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from .world_door import AGENT, ActionLog, Executed, ToolCall, WorldDoor
+
+if TYPE_CHECKING:
+    from .site_tls import SiteTls
 
 REFUSAL_CODE = "egress_blocked"
 WRITE_BLOCKED_CODE = "write_blocked"
@@ -366,10 +370,14 @@ class EgressProxy:
         routes: Mapping[str, tuple[int, str]] | None = None,
         read_only_writes: bool = False,
         resolve: Callable[[str], list[str]] = resolve_addresses,
+        site_tls: SiteTls | None = None,
     ) -> None:
         from .browser_environment import parse_loopback_target
 
         self._resolve = resolve
+        self._site_tls: SiteTls | None = site_tls
+        if not hasattr(self, "_routes_lock"):
+            self._routes_lock = threading.RLock()
 
         self.host_overrides: dict[str, tuple[str, int]] = {}
         for raw_host, raw_target in (host_overrides or {}).items():
@@ -567,26 +575,66 @@ class EgressProxy:
             validated[host] = (port, site_key)
         return validated
 
+    def set_routes(
+        self,
+        routes: Mapping[str, tuple[int, str]] | None,
+        *,
+        host_aliases: Mapping[str, str] | str | None = None,
+    ) -> None:
+        """Atomically validate and replace simulated-site routes (and optional host aliases)."""
+        validated_routes = self._validate_egress_routes(routes)
+        validated_aliases = (
+            parse_host_aliases(host_aliases, include_env=False)
+            if host_aliases is not None
+            else None
+        )
+        with self._routes_lock:
+            self._routes = validated_routes
+            if validated_aliases is not None:
+                self.host_aliases = validated_aliases
+
     def set_host_aliases(self, host_aliases: Mapping[str, str] | str | None) -> None:
         """Atomically validate and replace host -> simulated-site alias mappings."""
-        self.host_aliases = parse_host_aliases(host_aliases, include_env=False)
+        validated = parse_host_aliases(host_aliases, include_env=False)
+        with self._routes_lock:
+            self.host_aliases = validated
 
     def resolve_alias(self, host: str) -> str:
         """Return the aliased target host for ``host``, or normalized ``host`` if unaliased."""
         norm = host.strip().strip("[]").lower().rstrip(".")
-        return self.host_aliases.get(norm, norm)
+        with self._routes_lock:
+            return self.host_aliases.get(norm, norm)
 
     def is_aliased(self, host: str) -> bool:
-        return host.strip().strip("[]").lower().rstrip(".") in self.host_aliases
+        norm = host.strip().strip("[]").lower().rstrip(".")
+        with self._routes_lock:
+            return norm in self.host_aliases
 
     def _route_for(self, host: str) -> tuple[int, str] | None:
         norm = host.strip().strip("[]").lower().rstrip(".")
-        direct = self._routes.get(norm)
-        if direct is not None:
-            return direct
-        aliased = self.host_aliases.get(norm)
-        if aliased is not None:
-            return self._routes.get(aliased)
+        with self._routes_lock:
+            direct = self._routes.get(norm)
+            if direct is not None:
+                return direct
+            aliased = self.host_aliases.get(norm)
+            if aliased is not None:
+                return self._routes.get(aliased)
+        return None
+
+    @property
+    def site_tls(self) -> SiteTls | None:
+        return self._site_tls
+
+    def should_terminate_tls(self, host: str, port: int) -> bool:
+        """Terminate HTTPS CONNECT on port 443 ONLY for hosts in ``routes ∪ host_aliases``."""
+        if self._site_tls is None or port != 443:
+            return False
+        norm = host.strip().strip("[]").lower().rstrip(".")
+        with self._routes_lock:
+            return norm in self._routes or norm in self.host_aliases
+
+    def on_tls_connect(self, host: str) -> None:
+        """Hook called when a CONNECT tunnel is terminated for TLS (overridden by ``BrowserProxy``)."""
         return None
 
     def is_overridden(self, host: str) -> bool:
@@ -814,6 +862,9 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 proxy.refuse(host, "CONNECT")
                 self._refuse(host)
                 return
+            if proxy.should_terminate_tls(host, port):
+                self._terminate_tls_connect(host, port)
+                return
             if not proxy.allows_connect(host):
                 self._refuse(host, f"{host} is reached over http only")
                 return
@@ -922,11 +973,104 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 return None
             return finalized, extra_headers
 
+        def _terminate_tls_connect(self, host: str, port: int) -> None:
+            """Terminate TLS for a simulated or aliased host on port 443 and forward the inner
+            HTTP request through ``_forward`` (preserving ``X-ALK-Site-Key`` injection and
+            ``Host`` rewriting)."""
+            site_tls = proxy.site_tls
+            if site_tls is None:
+                self._refuse(host, f"{host} is reached over http only")
+                return
+            proxy.on_tls_connect(host)
+            _, _, override_label = proxy.resolve_override(host, port)
+            proxy.record_request(
+                method="CONNECT",
+                host=host,
+                status=200,
+                overridden_to=override_label or "tls_terminated",
+            )
+            self.send_response(200, "Connection established")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                tls_ctx = site_tls.context_for(host)
+                tls_sock = tls_ctx.wrap_socket(self.connection, server_side=True)
+                tls_sock.settimeout(self.timeout)
+            except (OSError, ssl.SSLError, ValueError):
+                return
+
+            orig_conn = self.connection
+            orig_rfile = self.rfile
+            orig_wfile = self.wfile
+            tls_rfile = None
+            tls_wfile = None
+            try:
+                tls_rfile = tls_sock.makefile("rb", 0)
+                tls_wfile = tls_sock.makefile("wb", 0)
+                self.connection = tls_sock
+                self.rfile = tls_rfile
+                self.wfile = tls_wfile
+                self.raw_requestline = self.rfile.readline(65537)
+                if len(self.raw_requestline) > 65536:
+                    self.send_error(414, "Request-URI Too Long")
+                    return
+                if not self.raw_requestline or not self.parse_request():
+                    return
+                if self.command.upper() == "CONNECT":
+                    self.send_error(400, "Nested CONNECT is not supported")
+                    return
+                norm_connect_host = host.strip().strip("[]").lower().rstrip(".")
+                if self.path.startswith(("http://", "https://")):
+                    inner_target = urlsplit(self.path)
+                    inner_host = (
+                        (inner_target.hostname or "").strip().strip("[]").lower().rstrip(".")
+                    )
+                    if inner_host != norm_connect_host:
+                        self.send_error(
+                            421,
+                            "Inner request host does not match CONNECT host",
+                        )
+                        return
+                    origin_path = inner_target.path or "/"
+                    if inner_target.query:
+                        origin_path += "?" + inner_target.query
+                elif self.path.startswith("/"):
+                    origin_path = self.path
+                else:
+                    self.send_error(400, "Invalid inner HTTPS request target")
+                    return
+                host_authority = f"[{host}]" if ":" in host else host
+                self.path = f"http://{host_authority}{origin_path}"
+                self._forward()
+            except (OSError, ssl.SSLError):
+                return
+            finally:
+                for stream in (tls_wfile, tls_rfile):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                try:
+                    tls_sock.close()
+                except OSError:
+                    pass
+                self.connection = orig_conn
+                self.rfile = orig_rfile
+                self.wfile = orig_wfile
+                self.close_connection = True
+
         def _pipe(self, upstream: socket.socket) -> None:
             sockets = [self.connection, upstream]
             try:
                 while True:
-                    ready, _, _ = select.select(sockets, [], [], self.tunnel)
+                    if (
+                        isinstance(self.connection, ssl.SSLSocket)
+                        and self.connection.pending() > 0
+                    ):
+                        ready = [self.connection]
+                    else:
+                        ready, _, _ = select.select(sockets, [], [], self.tunnel)
                     if not ready:
                         return
                     for one in ready:
@@ -936,7 +1080,7 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                         (
                             upstream if one is self.connection else self.connection
                         ).sendall(data)
-            except OSError:
+            except (OSError, ssl.SSLError):
                 return
             finally:
                 upstream.close()

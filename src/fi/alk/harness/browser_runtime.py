@@ -12,12 +12,13 @@ import logging
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import ValidationError
 
 from .bundle_v2 import ProcessUser
 from .job import FailureDomain
+from .site_tls import SiteTls
 from .world_door import PostgresLog
 
 if TYPE_CHECKING:
@@ -203,6 +204,60 @@ def read_site_host_aliases(
                         aliases.setdefault(bare_host, site_host)
 
     return aliases
+
+
+def canonical_site_url(url: str, aliases: Mapping[str, str] | None) -> str:
+    """Rewrite ``url``'s host through ``aliases`` (mapping contract host -> served ``site.json`` host),
+    preserving scheme, userinfo, port, path, query, and fragment."""
+    if not url or not aliases:
+        return url
+    parsed = urlsplit(url)
+    hostname = parsed.hostname
+    if not parsed.scheme or not hostname:
+        return url
+    norm_host = hostname.strip().lower().rstrip(".")
+    normalized_aliases = {
+        str(k).strip().strip("[]").lower().rstrip("."): str(v)
+        .strip()
+        .strip("[]")
+        .lower()
+        .rstrip(".")
+        for k, v in aliases.items()
+        if str(k).strip() and str(v).strip()
+    }
+    target = normalized_aliases.get(norm_host)
+    if not target or target == norm_host:
+        return url
+    userinfo = ""
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo += f":{parsed.password}"
+        userinfo += "@"
+    try:
+        port = parsed.port
+    except ValueError:
+        return url
+    host_part = f"[{target}]" if ":" in target else target
+    port_part = f":{port}" if port is not None else ""
+    new_netloc = f"{userinfo}{host_part}{port_part}"
+    return urlunsplit(
+        (parsed.scheme, new_netloc, parsed.path, parsed.query, parsed.fragment)
+    )
+
+
+def world_site_tls(context: SpawnContext, world_index: int) -> SiteTls:
+    """Return (creating once per world) the ephemeral in-memory ``SiteTls`` shared by a world's
+    egress proxy, browser proxy, and desktop proxy."""
+    store = getattr(context, "site_tls", None)
+    if isinstance(store, dict):
+        existing = store.get(world_index)
+        if isinstance(existing, SiteTls):
+            return existing
+        created = SiteTls.create()
+        store[world_index] = created
+        return created
+    return SiteTls.create()
 
 
 def read_surface_config(
@@ -489,13 +544,20 @@ def _world_desktop_environment(
     from .kit_browser import BrowserProxy
     from .process_runtime import _resolve_process_user
 
+    routes = simulated_site_routes(context, world_index, endpoints)
+    host_aliases = dict(getattr(context, "site_host_aliases", None) or {})
+    if not host_aliases:
+        host_aliases = read_site_host_aliases(
+            context.work_directory,
+            bundle_dir=getattr(context, "bundle_dir", None),
+        )
+    site_tls = world_site_tls(context, world_index)
     desktop = context.desktops.get(world_index)
     if desktop is None:
         database = next(
             (one for one in endpoints.values() if one.protocol == "postgres"), None
         )
         log = PostgresLog(database.address) if database is not None else None
-        routes = simulated_site_routes(context, world_index, endpoints)
         local_ports = _local_world_http_ports(endpoints) if cfg.local_world else ()
         sim_hosts = {
             host.strip().lower().rstrip(".") for host, _ in context.simulated_sites
@@ -504,21 +566,6 @@ def _world_desktop_environment(
             site
             for site in (context.browser_allowed_sites or cfg.allowed_sites or ())
             if site.strip().lower().rstrip(".") not in sim_hosts
-        )
-        host_aliases = dict(getattr(context, "site_host_aliases", None) or {})
-        if not host_aliases:
-            host_aliases = read_site_host_aliases(
-                context.work_directory,
-                bundle_dir=getattr(context, "bundle_dir", None),
-            )
-        proxy = BrowserProxy(
-            live_sites,
-            log,
-            routes=routes,
-            host_overrides=dict(cfg.host_overrides),
-            host_aliases=host_aliases or None,
-            read_only_writes=bool(cfg.read_only_writes),
-            allow_local_world_ports=local_ports,
         )
         user = _resolve_process_user(
             ProcessUser.SVC_AGENT,
@@ -530,6 +577,17 @@ def _world_desktop_environment(
         )
         uid = user.pw_uid if user is not None else None
         gid = user.pw_gid if user is not None else None
+        proxy = BrowserProxy(
+            live_sites,
+            log,
+            routes=routes,
+            host_overrides=dict(cfg.host_overrides),
+            host_aliases=host_aliases or None,
+            read_only_writes=bool(cfg.read_only_writes),
+            allow_local_world_ports=local_ports,
+            agent_uid=uid,
+            site_tls=site_tls,
+        )
         world_dir = context.work_directory / "worlds" / f"w{world_index}"
         desktop = DesktopSession(
             world_dir,
@@ -555,6 +613,17 @@ def _world_desktop_environment(
             finally:
                 proxy.close()
             raise
+    else:
+        owned_proxy = getattr(desktop, "_owned_proxy", None)
+        if owned_proxy is not None:
+            set_routes = getattr(owned_proxy, "set_routes", None)
+            if callable(set_routes):
+                try:
+                    set_routes(routes)
+                except ValueError as exc:
+                    raise _browser_unknown(
+                        f"the environment's desktop browser routes are invalid: {exc}"
+                    ) from exc
     env = dict(desktop.environment())
     adopted_shim = getattr(desktop, "_adopted_shim", None)
     if adopted_shim is None:
@@ -564,10 +633,14 @@ def _world_desktop_environment(
         owned_proxy = getattr(desktop, "_owned_proxy", None)
         if shim_enabled_by_env() and owned_proxy is not None:
             world_dir = context.work_directory / "worlds" / f"w{world_index}"
+            proxy_tls = getattr(owned_proxy, "site_tls", None)
             shim = AdoptedBrowserShim(
                 world_dir / ".adopted-shim",
                 real_binary=chromium_binary(),
                 proxy_url=owned_proxy.url,
+                spki_pin=(
+                    proxy_tls.spki_pin if proxy_tls is not None else site_tls.spki_pin
+                ),
             )
             try:
                 shim.prepare()
@@ -580,7 +653,7 @@ def _world_desktop_environment(
     if adopted_shim is not None:
         env.update(adopted_shim.environment())
     if cfg.first_page:
-        env["BROWSER_FIRST_PAGE"] = cfg.first_page
+        env["BROWSER_FIRST_PAGE"] = canonical_site_url(cfg.first_page, host_aliases)
     return env
 
 
@@ -675,11 +748,16 @@ def kit_browser_factory(
             width=cfg.viewport_width if cfg is not None else 1280,
             height=cfg.viewport_height if cfg is not None else 800,
             storage_state_path=cfg.storage_state if cfg is not None else None,
-            first_page=cfg.first_page if cfg is not None else None,
+            first_page=(
+                canonical_site_url(cfg.first_page, host_aliases)
+                if cfg is not None and cfg.first_page
+                else None
+            ),
             uid=uid,
             gid=gid,
             prepare=prepare,
             retain_log=context.retain_process_log,
+            site_tls=world_site_tls(context, world_index),
         )
 
     return make

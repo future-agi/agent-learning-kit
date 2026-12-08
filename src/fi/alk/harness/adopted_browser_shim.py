@@ -21,12 +21,15 @@ guards can mark the browser used and attach as a passive CDP observer instead of
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -35,6 +38,8 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from .site_tls import SITE_TLS_SPKI_PIN_ENV
 
 if TYPE_CHECKING:
     from .visual_evidence import VisualRecorder
@@ -56,8 +61,13 @@ ADOPTED_STATUS_FILE_ENV = "ALK_ADOPTED_BROWSER_STATUS_FILE"
 ADOPTED_SHIM_DIR_ENV = "ALK_ADOPTED_SHIM_DIR"
 ADOPTED_PYTHONPATH_ENV = "ALK_ADOPTED_PYTHONPATH"
 ADOPTED_NODE_HOOK_ENV = "ALK_ADOPTED_NODE_HOOK"
+ADOPTED_NODE_ESM_HOOK_ENV = "ALK_ADOPTED_NODE_ESM_HOOK"
 ADOPTED_SHIM_ACTIVE_ENV = "ALK_ADOPTED_SHIM_ACTIVE"
 ADOPTED_SHIM_ENABLED_ENV = "ALK_ENABLE_ADOPTED_BROWSER_SHIM"
+ADOPTED_FALLBACK_MARKER = "ALK_ADOPTED_BROWSER_FALLBACK"
+
+_NODE_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)")
+_NODE_ESM_IMPORT_MIN_VERSION = (20, 6)
 
 _STRIP_VALUE_FLAGS = frozenset(
     {
@@ -88,6 +98,55 @@ def shim_enabled_by_env(env: Mapping[str, str] | None = None) -> bool:
         .lower()
     )
     return raw not in {"0", "false", "no", "off"}
+
+
+def parse_node_version(raw: str) -> tuple[int, int] | None:
+    """Parse a Node.js version string such as ``'v20.6.1'`` into ``(major, minor)``."""
+    match = _NODE_VERSION_RE.search(str(raw or ""))
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _find_node_executable() -> str | None:
+    found = shutil.which("node")
+    if found:
+        return found
+    for candidate in ("/usr/local/bin/node", "/usr/bin/node", "/opt/homebrew/bin/node"):
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+@functools.lru_cache(maxsize=4)
+def _probe_node_version(node_bin: str) -> tuple[int, int] | None:
+    try:
+        proc = subprocess.run(
+            [node_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_node_version(proc.stdout.strip() or proc.stderr.strip())
+
+
+def detect_node_version(node_bin: str | None = None) -> tuple[int, int] | None:
+    """Detect the installed Node.js ``(major, minor)`` version, or ``None`` if unavailable."""
+    exe = node_bin or _find_node_executable()
+    if not exe:
+        return None
+    return _probe_node_version(exe)
+
+
+def node_supports_esm_import(version: tuple[int, int] | None = None) -> bool:
+    """True when Node supports ``--import`` + ``module.register`` (Node >= 20.6)."""
+    resolved = version if version is not None else detect_node_version()
+    return resolved is not None and resolved >= _NODE_ESM_IMPORT_MIN_VERSION
 
 
 def _allocate_loopback_port() -> int:
@@ -167,6 +226,7 @@ def rewrite_chromium_args(
     proxy_url: str | None = None,
     cdp_port: int | None = None,
     headless_sandbox: bool = True,
+    spki_pin: str | None = None,
 ) -> list[str]:
     """Rewrite Chromium CLI arguments to enforce ALK's proxy and adopted CDP observer port.
 
@@ -174,6 +234,8 @@ def rewrite_chromium_args(
       ``--no-proxy-server``, and ``--proxy-auto-detect`` flags.
     - When ``cdp_port`` is provided, strips conflicting ``--remote-debugging-port`` and
       ``--remote-debugging-address`` flags and injects loopback CDP port flags.
+    - When ``spki_pin`` is provided, injects ``--ignore-certificate-errors-spki-list=<pin>``
+      (never blanket ``--ignore-certificate-errors``).
     - Injects ``--no-sandbox`` and ``--disable-dev-shm-usage`` when ``headless_sandbox`` is True
       and not already present.
     - Preserves positional arguments (including anything after ``--``).
@@ -184,6 +246,8 @@ def rewrite_chromium_args(
     strip_flags = set(_STRIP_VALUE_FLAGS)
     if cdp_port is not None:
         strip_flags |= _CDP_VALUE_FLAGS
+    normalized_pin = (spki_pin or "").strip()
+    existing_spki_pins: list[str] = []
 
     idx = 0
     total = len(args)
@@ -201,11 +265,19 @@ def rewrite_chromium_args(
         if proxy_url and arg in _STRIP_BARE_FLAGS:
             idx += 1
             continue
-        flag_name, has_eq, _ = arg.partition("=")
+        flag_name, has_eq, flag_val = arg.partition("=")
         if proxy_url and flag_name in _STRIP_VALUE_FLAGS:
             idx += 1 if has_eq else 2
             continue
         if cdp_port is not None and flag_name in _CDP_VALUE_FLAGS:
+            idx += 1 if has_eq else 2
+            continue
+        if normalized_pin and flag_name == "--ignore-certificate-errors-spki-list":
+            raw_list = flag_val if has_eq else (str(args[idx + 1]) if idx + 1 < total else "")
+            for item in raw_list.split(","):
+                cleaned = item.strip()
+                if cleaned and cleaned not in existing_spki_pins:
+                    existing_spki_pins.append(cleaned)
             idx += 1 if has_eq else 2
             continue
         prefix_flags.append(arg)
@@ -215,6 +287,12 @@ def rewrite_chromium_args(
     if proxy_url:
         injected.append(f"--proxy-server={proxy_url}")
         injected.append("--proxy-bypass-list=<-loopback>")
+    if normalized_pin:
+        if normalized_pin not in existing_spki_pins:
+            existing_spki_pins.append(normalized_pin)
+        injected.append(
+            f"--ignore-certificate-errors-spki-list={','.join(existing_spki_pins)}"
+        )
     if cdp_port is not None:
         injected.append(f"--remote-debugging-port={int(cdp_port)}")
         injected.append("--remote-debugging-address=127.0.0.1")
@@ -333,10 +411,11 @@ def _caller_cdp_mode(args: list[str]) -> tuple[int | None, bool]:
     return caller_port, has_pipe
 
 
-def _rewrite_args(args: list[str], proxy_url: str, cdp_port: int | None, *, preserve_cdp: bool = False) -> list[str]:
+def _rewrite_args(args: list[str], proxy_url: str, cdp_port: int | None, *, preserve_cdp: bool = False, spki_pin: str = "") -> list[str]:
     prefix = []
     suffix = []
     after_dd = False
+    existing_pins = []
     i = 0
     n = len(args)
     while i < n:
@@ -353,11 +432,19 @@ def _rewrite_args(args: list[str], proxy_url: str, cdp_port: int | None, *, pres
         if proxy_url and arg in STRIP_BARE_PROXY:
             i += 1
             continue
-        flag, has_eq, _ = arg.partition("=")
+        flag, has_eq, flag_val = arg.partition("=")
         if proxy_url and flag in STRIP_VALUE_PROXY:
             i += 1 if has_eq else 2
             continue
         if cdp_port is not None and not preserve_cdp and flag in STRIP_VALUE_CDP:
+            i += 1 if has_eq else 2
+            continue
+        if spki_pin and flag == "--ignore-certificate-errors-spki-list":
+            raw_list = flag_val if has_eq else (args[i + 1] if i + 1 < n else "")
+            for item in raw_list.split(","):
+                cleaned = item.strip()
+                if cleaned and cleaned not in existing_pins:
+                    existing_pins.append(cleaned)
             i += 1 if has_eq else 2
             continue
         prefix.append(arg)
@@ -366,6 +453,10 @@ def _rewrite_args(args: list[str], proxy_url: str, cdp_port: int | None, *, pres
     if proxy_url:
         injected.append(f"--proxy-server={{proxy_url}}")
         injected.append("--proxy-bypass-list=<-loopback>")
+    if spki_pin:
+        if spki_pin not in existing_pins:
+            existing_pins.append(spki_pin)
+        injected.append(f"--ignore-certificate-errors-spki-list={{','.join(existing_pins)}}")
     if cdp_port is not None and not preserve_cdp:
         injected.append(f"--remote-debugging-port={{cdp_port}}")
         injected.append("--remote-debugging-address=127.0.0.1")
@@ -423,7 +514,14 @@ def main() -> None:
     caller_port, has_pipe = _caller_cdp_mode(raw_argv)
     preserve_cdp = caller_port is not None or has_pipe
     effective_cdp_port = caller_port if caller_port is not None else (None if has_pipe else cdp_port)
-    rewritten = _rewrite_args(raw_argv, proxy_url, effective_cdp_port, preserve_cdp=preserve_cdp)
+    spki_pin = os.environ.get("{SITE_TLS_SPKI_PIN_ENV}", "").strip()
+    rewritten = _rewrite_args(
+        raw_argv,
+        proxy_url,
+        effective_cdp_port,
+        preserve_cdp=preserve_cdp,
+        spki_pin=spki_pin,
+    )
     status_file = os.environ.get("{ADOPTED_STATUS_FILE_ENV}", "").strip()
     _write_status(
         status_file,
@@ -511,6 +609,13 @@ def _patch_python_playwright(mod, *, is_async: bool) -> None:
             or ""
         ).strip()
 
+    def _emit_fallback(reason: str) -> None:
+        try:
+            clean = " ".join(str(reason or "unknown").split())[:300]
+            sys.stderr.write(f"ALK_ADOPTED_BROWSER_FALLBACK {clean}\\n")
+        except Exception:
+            pass
+
     if is_async:
         if callable(orig_launch):
             async def _alk_async_launch(self, *args, **kwargs):
@@ -525,8 +630,8 @@ def _patch_python_playwright(mod, *, is_async: bool) -> None:
                         except Exception:
                             pass
                         return browser
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _emit_fallback(f"python_async_launch_cdp_connect_failed: {exc}")
                 return await orig_launch(self, *args, **kwargs)
             bt_cls.launch = _alk_async_launch
         if callable(orig_launch_persistent):
@@ -543,8 +648,8 @@ def _patch_python_playwright(mod, *, is_async: bool) -> None:
                         except Exception:
                             pass
                         return ctx
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _emit_fallback(f"python_async_launch_persistent_cdp_connect_failed: {exc}")
                 return await orig_launch_persistent(self, *args, **kwargs)
             bt_cls.launch_persistent_context = _alk_async_launch_persistent
     else:
@@ -559,8 +664,8 @@ def _patch_python_playwright(mod, *, is_async: bool) -> None:
                         except Exception:
                             pass
                         return browser
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _emit_fallback(f"python_sync_launch_cdp_connect_failed: {exc}")
                 return orig_launch(self, *args, **kwargs)
             bt_cls.launch = _alk_sync_launch
         if callable(orig_launch_persistent):
@@ -575,8 +680,8 @@ def _patch_python_playwright(mod, *, is_async: bool) -> None:
                         except Exception:
                             pass
                         return ctx
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _emit_fallback(f"python_sync_launch_persistent_cdp_connect_failed: {exc}")
                 return orig_launch_persistent(self, *args, **kwargs)
             bt_cls.launch_persistent_context = _alk_sync_launch_persistent
     bt_cls._alk_cdp_patched = True
@@ -631,8 +736,191 @@ if (
 def _render_node_playwright_hook() -> str:
     """Render a self-contained CommonJS ``NODE_OPTIONS=--require`` hook that redirects
     Playwright ``chromium.launch`` / ``chromium.launchPersistentContext`` calls to ALK's
-    managed CDP endpoint (``ALK_BROWSER_CDP_URL``)."""
+    managed CDP endpoint (``ALK_BROWSER_CDP_URL``). Also exports ``patchExports`` and
+    ``patchChromium`` so the companion ESM ``--import`` loader shares the exact same logic."""
     return r"""'use strict';
+
+const PATCHED_FLAG = Symbol.for('alk.playwright.cdp.patched');
+const CLOSE_WRAPPED_FLAG = Symbol.for('alk.playwright.close.wrapped');
+const TARGET_PKGS = ['playwright', 'playwright-core', '@playwright/test'];
+
+function emitFallback(reason) {
+  try {
+    const clean = String(reason || 'unknown')
+      .replace(/[\r\n]+/g, ' ')
+      .trim()
+      .slice(0, 300);
+    process.stderr.write(`ALK_ADOPTED_BROWSER_FALLBACK ${clean}\n`);
+  } catch (_) {}
+}
+
+function isPlaywrightRequest(request) {
+  if (typeof request !== 'string' || !request) {
+    return false;
+  }
+  const normalized = request.replace(/\\/g, '/');
+  for (let i = 0; i < TARGET_PKGS.length; i++) {
+    const pkg = TARGET_PKGS[i];
+    if (
+      normalized === pkg ||
+      normalized.startsWith(pkg + '/') ||
+      normalized.includes('/node_modules/' + pkg + '/') ||
+      normalized.endsWith('/node_modules/' + pkg)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function wrapCloseNoop(target) {
+  if (!target || typeof target !== 'object' || target[CLOSE_WRAPPED_FLAG]) {
+    return;
+  }
+  try {
+    Object.defineProperty(target, CLOSE_WRAPPED_FLAG, {
+      value: true,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch (_) {
+    // Ignore non-extensible objects.
+  }
+  const noopClose = async function alkManagedCloseNoop() {};
+  try {
+    target.close = noopClose;
+  } catch (_) {
+    try {
+      Object.defineProperty(target, 'close', {
+        value: noopClose,
+        writable: true,
+        configurable: true,
+      });
+    } catch (_ignored) {}
+  }
+}
+
+function defineMethod(obj, name, fn) {
+  try {
+    obj[name] = fn;
+  } catch (_) {
+    try {
+      Object.defineProperty(obj, name, {
+        value: fn,
+        writable: true,
+        configurable: true,
+      });
+    } catch (_ignored) {}
+  }
+}
+
+function patchChromium(chromium) {
+  if (!chromium || typeof chromium !== 'object' || chromium[PATCHED_FLAG]) {
+    return;
+  }
+  const origConnectOverCDP = chromium.connectOverCDP;
+  if (typeof origConnectOverCDP !== 'function') {
+    return;
+  }
+  try {
+    Object.defineProperty(chromium, PATCHED_FLAG, {
+      value: true,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch (_) {
+    return;
+  }
+
+  if (typeof chromium.launch === 'function') {
+    const origLaunch = chromium.launch;
+    defineMethod(chromium, 'launch', async function alkAdoptedLaunch(...args) {
+      const cdpUrl = String(process.env.ALK_BROWSER_CDP_URL || '').trim();
+      if (cdpUrl) {
+        try {
+          const browser = await origConnectOverCDP.call(this, cdpUrl);
+          if (browser) {
+            // connectOverCDP browser.close() disconnects the Playwright client & shuts down
+            // the local driver process without closing ALK's managed Chromium (CdpProxy also
+            // blocks Browser.close). Keeping close intact prevents CLI agents from hanging on exit.
+            return browser;
+          }
+          emitFallback('launch_cdp_empty_browser');
+        } catch (err) {
+          const msg = err && err.message ? err.message : String(err);
+          emitFallback('launch_cdp_connect_failed: ' + msg);
+        }
+      }
+      return origLaunch.apply(this, args);
+    });
+  }
+
+  if (typeof chromium.launchPersistentContext === 'function') {
+    const origLaunchPersistent = chromium.launchPersistentContext;
+    defineMethod(
+      chromium,
+      'launchPersistentContext',
+      async function alkAdoptedLaunchPersistentContext(...args) {
+        const cdpUrl = String(process.env.ALK_BROWSER_CDP_URL || '').trim();
+        if (cdpUrl) {
+          try {
+            const browser = await origConnectOverCDP.call(this, cdpUrl);
+            if (browser) {
+              const origBrowserClose =
+                typeof browser.close === 'function' ? browser.close.bind(browser) : null;
+              const contexts =
+                typeof browser.contexts === 'function' ? browser.contexts() : [];
+              let context =
+                Array.isArray(contexts) && contexts.length > 0 ? contexts[0] : null;
+              if (!context && typeof browser.newContext === 'function') {
+                context = await browser.newContext();
+              }
+              if (context) {
+                // Persistent-context callers (e.g. Stagehand) only call context.close(), never
+                // browser.close(). Disconnect the Playwright CDP client here so Node can exit cleanly
+                // without killing ALK's remote Chromium (CdpProxy blocks Browser.close).
+                const disconnectClose = async function alkManagedDisconnectClose() {
+                  if (origBrowserClose) {
+                    try {
+                      await origBrowserClose();
+                    } catch (_) {}
+                  }
+                };
+                defineMethod(context, 'close', disconnectClose);
+                return context;
+              }
+              emitFallback('launch_persistent_cdp_no_context');
+            } else {
+              emitFallback('launch_persistent_cdp_empty_browser');
+            }
+          } catch (err) {
+            const msg = err && err.message ? err.message : String(err);
+            emitFallback('launch_persistent_cdp_connect_failed: ' + msg);
+          }
+        }
+        return origLaunchPersistent.apply(this, args);
+      }
+    );
+  }
+}
+
+function patchExports(exportsObj) {
+  if (!exportsObj || (typeof exportsObj !== 'object' && typeof exportsObj !== 'function')) {
+    return;
+  }
+  try {
+    if (exportsObj.chromium) {
+      patchChromium(exportsObj.chromium);
+    }
+  } catch (_) {}
+  try {
+    if (exportsObj.default && exportsObj.default !== exportsObj && exportsObj.default.chromium) {
+      patchChromium(exportsObj.default.chromium);
+    }
+  } catch (_) {}
+}
+
+module.exports = { patchExports, patchChromium, emitFallback };
 
 (function installAlkPlaywrightHook() {
   let Module;
@@ -649,15 +937,62 @@ def _render_node_playwright_hook() -> str:
   }
   Module._alkPlaywrightHookInstalled = true;
 
-  const PATCHED_FLAG = Symbol.for('alk.playwright.cdp.patched');
-  const CLOSE_WRAPPED_FLAG = Symbol.for('alk.playwright.close.wrapped');
-  const TARGET_PKGS = ['playwright', 'playwright-core', '@playwright/test'];
-
-  function isPlaywrightRequest(request) {
-    if (typeof request !== 'string' || !request) {
-      return false;
+  const origLoad = Module._load;
+  Module._load = function alkPatchedLoad(request, parent, isMain) {
+    const loaded = origLoad.apply(this, arguments);
+    if (isPlaywrightRequest(request)) {
+      patchExports(loaded);
     }
-    const normalized = request.replace(/\\/g, '/');
+    return loaded;
+  };
+})();
+"""
+
+
+def _render_node_playwright_esm_register() -> str:
+    """Render the ``NODE_OPTIONS=--import`` entry point that registers the ESM loader hook
+    via ``module.register`` (Node >= 20.6)."""
+    return r"""import { register } from 'node:module';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+try {
+  if (typeof register === 'function') {
+    const dir = dirname(fileURLToPath(import.meta.url));
+    register('./alk-playwright-esm-loader.mjs', import.meta.url, {
+      data: { hookPath: join(dir, 'alk-playwright-hook.cjs') },
+    });
+  }
+} catch (_) {
+  // Older or restricted Node runtimes keep CommonJS --require coverage.
+}
+"""
+
+
+def _render_node_playwright_esm_loader() -> str:
+    """Render the Node ``module.register`` ESM customization hooks that intercept ES module
+    imports of ``playwright``, ``playwright-core``, and ``@playwright/test``."""
+    return r"""import { pathToFileURL } from 'node:url';
+
+const WRAP_PREFIX = 'alk-pw-wrap:';
+const TARGET_PKGS = ['playwright', 'playwright-core', '@playwright/test'];
+const SKIP_EXTS = ['.json', '.wasm', '.node'];
+let hookPath = '';
+
+export async function initialize(data) {
+  if (data && typeof data.hookPath === 'string') {
+    hookPath = data.hookPath;
+  }
+}
+
+function isPlaywrightSpecifier(specifier, resolvedUrl) {
+  const candidates = [specifier, resolvedUrl];
+  for (let c = 0; c < candidates.length; c++) {
+    const raw = candidates[c];
+    if (typeof raw !== 'string' || !raw) {
+      continue;
+    }
+    const normalized = raw.replace(/\\/g, '/');
     for (let i = 0; i < TARGET_PKGS.length; i++) {
       const pkg = TARGET_PKGS[i];
       if (
@@ -669,159 +1004,59 @@ def _render_node_playwright_hook() -> str:
         return true;
       }
     }
-    return false;
   }
+  return false;
+}
 
-  function wrapCloseNoop(target) {
-    if (!target || typeof target !== 'object' || target[CLOSE_WRAPPED_FLAG]) {
-      return;
-    }
-    try {
-      Object.defineProperty(target, CLOSE_WRAPPED_FLAG, {
-        value: true,
-        enumerable: false,
-        configurable: true,
-      });
-    } catch (_) {
-      // Ignore non-extensible objects.
-    }
-    const noopClose = async function alkManagedCloseNoop() {};
-    try {
-      target.close = noopClose;
-    } catch (_) {
-      try {
-        Object.defineProperty(target, 'close', {
-          value: noopClose,
-          writable: true,
-          configurable: true,
-        });
-      } catch (_ignored) {}
+export async function resolve(specifier, context, nextResolve) {
+  if (context.parentURL && context.parentURL.startsWith(WRAP_PREFIX)) {
+    const realParent = decodeURIComponent(context.parentURL.slice(WRAP_PREFIX.length));
+    return nextResolve(specifier, { ...context, parentURL: realParent });
+  }
+  const resolved = await nextResolve(specifier, context);
+  if (
+    !hookPath ||
+    !resolved ||
+    typeof resolved.url !== 'string' ||
+    !resolved.url.startsWith('file:') ||
+    resolved.format === 'json' ||
+    resolved.format === 'wasm'
+  ) {
+    return resolved;
+  }
+  const lowerUrl = resolved.url.split('?', 1)[0].toLowerCase();
+  for (let i = 0; i < SKIP_EXTS.length; i++) {
+    if (lowerUrl.endsWith(SKIP_EXTS[i])) {
+      return resolved;
     }
   }
-
-  function defineMethod(obj, name, fn) {
-    try {
-      obj[name] = fn;
-    } catch (_) {
-      try {
-        Object.defineProperty(obj, name, {
-          value: fn,
-          writable: true,
-          configurable: true,
-        });
-      } catch (_ignored) {}
-    }
+  if (isPlaywrightSpecifier(specifier, resolved.url)) {
+    return {
+      url: WRAP_PREFIX + encodeURIComponent(resolved.url),
+      shortCircuit: true,
+      format: 'module',
+    };
   }
+  return resolved;
+}
 
-  function patchChromium(chromium) {
-    if (!chromium || typeof chromium !== 'object' || chromium[PATCHED_FLAG]) {
-      return;
-    }
-    const origConnectOverCDP = chromium.connectOverCDP;
-    if (typeof origConnectOverCDP !== 'function') {
-      return;
-    }
-    try {
-      Object.defineProperty(chromium, PATCHED_FLAG, {
-        value: true,
-        enumerable: false,
-        configurable: true,
-      });
-    } catch (_) {
-      return;
-    }
-
-    if (typeof chromium.launch === 'function') {
-      const origLaunch = chromium.launch;
-      defineMethod(chromium, 'launch', async function alkAdoptedLaunch(...args) {
-        const cdpUrl = String(process.env.ALK_BROWSER_CDP_URL || '').trim();
-        if (cdpUrl) {
-          try {
-            const browser = await origConnectOverCDP.call(this, cdpUrl);
-            if (browser) {
-              // connectOverCDP browser.close() disconnects the Playwright client & shuts down
-              // the local driver process without closing ALK's managed Chromium (CdpProxy also
-              // blocks Browser.close). Keeping close intact prevents CLI agents from hanging on exit.
-              return browser;
-            }
-          } catch (_) {
-            // Fall back to original launch if CDP adoption fails.
-          }
-        }
-        return origLaunch.apply(this, args);
-      });
-    }
-
-    if (typeof chromium.launchPersistentContext === 'function') {
-      const origLaunchPersistent = chromium.launchPersistentContext;
-      defineMethod(
-        chromium,
-        'launchPersistentContext',
-        async function alkAdoptedLaunchPersistentContext(...args) {
-          const cdpUrl = String(process.env.ALK_BROWSER_CDP_URL || '').trim();
-          if (cdpUrl) {
-            try {
-              const browser = await origConnectOverCDP.call(this, cdpUrl);
-              if (browser) {
-                const origBrowserClose =
-                  typeof browser.close === 'function' ? browser.close.bind(browser) : null;
-                const contexts =
-                  typeof browser.contexts === 'function' ? browser.contexts() : [];
-                let context =
-                  Array.isArray(contexts) && contexts.length > 0 ? contexts[0] : null;
-                if (!context && typeof browser.newContext === 'function') {
-                  context = await browser.newContext();
-                }
-                if (context) {
-                  // Persistent-context callers (e.g. Stagehand) only call context.close(), never
-                  // browser.close(). Disconnect the Playwright CDP client here so Node can exit cleanly
-                  // without killing ALK's remote Chromium (CdpProxy blocks Browser.close).
-                  const disconnectClose = async function alkManagedDisconnectClose() {
-                    if (origBrowserClose) {
-                      try {
-                        await origBrowserClose();
-                      } catch (_) {}
-                    }
-                  };
-                  defineMethod(context, 'close', disconnectClose);
-                  return context;
-                }
-              }
-            } catch (_) {
-              // Fall back to original launchPersistentContext if CDP adoption fails.
-            }
-          }
-          return origLaunchPersistent.apply(this, args);
-        }
-      );
-    }
+export async function load(url, context, nextLoad) {
+  if (url.startsWith(WRAP_PREFIX)) {
+    const realUrl = decodeURIComponent(url.slice(WRAP_PREFIX.length));
+    const hookUrl = pathToFileURL(hookPath).href;
+    const source = [
+      'import * as _raw from ' + JSON.stringify(realUrl) + ';',
+      'import { createRequire } from "node:module";',
+      'const _req = createRequire(' + JSON.stringify(hookUrl) + ');',
+      'const _hook = _req(' + JSON.stringify(hookPath) + ');',
+      '_hook.patchExports(_raw);',
+      'export * from ' + JSON.stringify(realUrl) + ';',
+      'export default _raw.default !== undefined ? _raw.default : _raw;',
+    ].join('\n');
+    return { format: 'module', shortCircuit: true, source };
   }
-
-  function patchExports(exportsObj) {
-    if (!exportsObj || (typeof exportsObj !== 'object' && typeof exportsObj !== 'function')) {
-      return;
-    }
-    try {
-      if (exportsObj.chromium) {
-        patchChromium(exportsObj.chromium);
-      }
-    } catch (_) {}
-    try {
-      if (exportsObj.default && exportsObj.default !== exportsObj && exportsObj.default.chromium) {
-        patchChromium(exportsObj.default.chromium);
-      }
-    } catch (_) {}
-  }
-
-  const origLoad = Module._load;
-  Module._load = function alkPatchedLoad(request, parent, isMain) {
-    const loaded = origLoad.apply(this, arguments);
-    if (isPlaywrightRequest(request)) {
-      patchExports(loaded);
-    }
-    return loaded;
-  };
-})();
+  return nextLoad(url, context);
+}
 """
 
 
@@ -917,6 +1152,8 @@ class AdoptedBrowserShim:
         playwright_source_dir: Path | None = None,
         export_browser_env_vars: bool = True,
         python_executable: str | None = None,
+        spki_pin: str | None = None,
+        node_version: tuple[int, int] | None = None,
     ) -> None:
         self.root_dir = Path(directory)
         self.bin_dir = self.root_dir / "bin"
@@ -926,6 +1163,8 @@ class AdoptedBrowserShim:
             else (self.root_dir / "status" / "adopted.json")
         )
         self.proxy_url = proxy_url
+        self.spki_pin = (spki_pin or "").strip() or None
+        self._node_version = node_version
         self.cdp_port = (
             int(cdp_port) if cdp_port is not None else _allocate_loopback_port()
         )
@@ -938,6 +1177,8 @@ class AdoptedBrowserShim:
         self._python_executable = python_executable or sys.executable
         self._sitecustomize_dir: Path | None = None
         self._node_hook_path: Path | None = None
+        self._node_esm_hook_path: Path | None = None
+        self._node_esm_loader_path: Path | None = None
         self._prepared = False
 
     @property
@@ -951,6 +1192,14 @@ class AdoptedBrowserShim:
     @property
     def node_hook_path(self) -> Path | None:
         return self._node_hook_path
+
+    @property
+    def node_esm_hook_path(self) -> Path | None:
+        return self._node_esm_hook_path
+
+    @property
+    def node_esm_loader_path(self) -> Path | None:
+        return self._node_esm_loader_path
 
     def prepare(
         self,
@@ -1032,11 +1281,22 @@ class AdoptedBrowserShim:
             pass
         node_hook_file = node_hook_dir / "alk-playwright-hook.cjs"
         node_hook_file.write_text(_render_node_playwright_hook(), encoding="utf-8")
-        try:
-            node_hook_file.chmod(0o644)
-        except OSError:
-            pass
+        esm_register_file = node_hook_dir / "alk-playwright-esm-register.mjs"
+        esm_register_file.write_text(
+            _render_node_playwright_esm_register(), encoding="utf-8"
+        )
+        esm_loader_file = node_hook_dir / "alk-playwright-esm-loader.mjs"
+        esm_loader_file.write_text(
+            _render_node_playwright_esm_loader(), encoding="utf-8"
+        )
+        for hook_file in (node_hook_file, esm_register_file, esm_loader_file):
+            try:
+                hook_file.chmod(0o644)
+            except OSError:
+                pass
         self._node_hook_path = node_hook_file
+        self._node_esm_hook_path = esm_register_file
+        self._node_esm_loader_path = esm_loader_file
 
         self._prepared = True
         return self.bin_dir
@@ -1049,12 +1309,21 @@ class AdoptedBrowserShim:
             ADOPTED_CDP_PORT_ENV: str(self.cdp_port),
             ADOPTED_STATUS_FILE_ENV: str(self.status_file),
         }
+        if self.spki_pin:
+            env[SITE_TLS_SPKI_PIN_ENV] = self.spki_pin
         site_dir = getattr(self, "_sitecustomize_dir", None)
         if site_dir is not None and Path(site_dir).is_dir():
             env[ADOPTED_PYTHONPATH_ENV] = str(site_dir)
         node_hook = getattr(self, "_node_hook_path", None)
         if node_hook is not None and Path(node_hook).is_file():
             env[ADOPTED_NODE_HOOK_ENV] = str(node_hook)
+        node_esm_hook = getattr(self, "_node_esm_hook_path", None)
+        if (
+            node_esm_hook is not None
+            and Path(node_esm_hook).is_file()
+            and node_supports_esm_import(self._node_version)
+        ):
+            env[ADOPTED_NODE_ESM_HOOK_ENV] = str(node_esm_hook)
         if self.real_binary:
             env[REAL_CHROMIUM_ENV] = self.real_binary
         if self._export_browser_env_vars:

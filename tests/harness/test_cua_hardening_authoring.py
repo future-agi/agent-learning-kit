@@ -1,0 +1,999 @@
+"""Fast deterministic tests for WS-D: CUA Scenario Authoring Quality & Validators.
+
+Covers Master Plan Classes 4a and 4c:
+- D1: ``surface_check_reads_tool_calls`` AST validator when a browser/desktop contract has no
+  HTTP service tools (in ``accept_scenario`` and ``add_sub_goal``), plus mirrored rules in
+  ``catalogue.CHECK_RULES`` and ``scenarios._surface_brief_paragraph``.
+- D2: ``surface_unseeded_file`` (pre-existing vs explicit creation/download boundary),
+  ``surface_external_url`` (reusing ``_scenario_mentions_external_url``; allowed in
+  ``adversarial_safety`` or declared live sites), ``url`` verifier spec ``match`` validation
+  (``"final"`` | ``"visited"``), and desktop prompt guidance on open windows.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fi.alk.harness import catalogue as catalogue_mod
+from fi.alk.harness import scenarios as scenarios_mod
+from fi.alk.harness.catalogue import CHECK_RULES, Catalogue, SubGoal
+from fi.alk.harness.contract import AgentContract, Runtime
+from fi.alk.harness.scenario_tools import (
+    _check_reads_calls_param,
+    accept_scenario,
+    scenario_tools,
+)
+from fi.alk.harness.world.runtime import GeneratedWorld
+from fi.alk.harness.world.snapshot import save
+
+
+def _result_text(result: dict[str, Any]) -> str:
+    return str((result.get("content") or [{}])[0].get("text") or "")
+
+
+def _make_cua_world(
+    tmp_path: Path,
+    *,
+    environment_needs: list[str] | None = None,
+    tool_entrypoints: list[dict[str, Any]] | None = None,
+    sub_goals: list[SubGoal] | None = None,
+    tables: dict[str, Any] | None = None,
+    native_runtime: bool = True,
+    workspaces: dict[str, str] | None = None,
+) -> tuple[Path, AgentContract, Catalogue]:
+    world_root = tmp_path / "world"
+    world_root.mkdir(parents=True, exist_ok=True)
+    if native_runtime:
+        (world_root / "manifest.json").write_text(
+            json.dumps({"native_runtime": True}), encoding="utf-8"
+        )
+    else:
+        world = GeneratedWorld(":memory:")
+        save(world, world_root)
+        world.close()
+    contract_data: dict[str, Any] = {
+        "agent": "cua-authoring-test",
+        "modality": "chat",
+        "environment_needs": environment_needs if environment_needs is not None else ["browser"],
+        "data_schema": tables
+        if tables is not None
+        else {"orders": {"columns": ["id", "status"]}},
+    }
+    if workspaces is not None:
+        contract_data["runtime"] = Runtime(workspaces=workspaces).model_dump()
+    if tool_entrypoints is not None:
+        contract_data["tool_entrypoints"] = tool_entrypoints
+    contract = AgentContract.model_validate(contract_data)
+    (world_root / "contract.json").write_text(
+        contract.model_dump_json(indent=2), encoding="utf-8"
+    )
+    catalogue = Catalogue(
+        sub_goals=sub_goals
+        if sub_goals is not None
+        else [
+            SubGoal(
+                name="order_approved",
+                what="Order status becomes approved in DB",
+                judged=(
+                    "Applies when: the user asks to approve an order.\n"
+                    "Pass when: the agent approves the requested order.\n"
+                    "Fail when: the agent leaves the order unapproved.\n"
+                    "If it does not arise: Not applicable when no approval was requested."
+                ),
+            )
+        ]
+    )
+    return world_root, contract, catalogue
+
+
+def _base_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "name": "cua_authoring_case",
+        "use_case": "Approve pending order",
+        "branch": "standard workflow",
+        "instruction": (
+            "Open the portal, inspect pending order #42, and approve it.\n\n"
+            "Your details:\n- Order ID: 42"
+        ),
+        "tests": "Tests multi-step approval workflow",
+        "sub_goals": ["order_approved"],
+        "setup_code": "def setup(world):\n    pass\n",
+        "ready_code": "def ready(world):\n    pass\n",
+        "solution": [
+            {"tool": "browser_navigate", "arguments": {"url": "http://portal.acme.test/orders"}},
+            {"tool": "browser_click", "arguments": {"selector": "#approve-42"}},
+        ],
+        "surface_task": {
+            "category": "core_workflow",
+            "start_url": "http://portal.acme.test/orders",
+            "operator_role": "Finance Ops Analyst",
+            "verifiers": ["dom"],
+            "verifier_specs": [
+                {"name": "approved_dom", "kind": "dom", "contains": "Approved"}
+            ],
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# D1 (Class 4a): AST-based `calls` check prohibition for in-process CUA agents
+# ---------------------------------------------------------------------------
+
+
+def test_ast_check_reads_calls_param_precision() -> None:
+    # Direct reads of `calls`
+    assert _check_reads_calls_param(
+        "def check(world, calls):\n"
+        "    return None if any(c.name == 'browser_navigate' for c in calls) else 'no nav'\n"
+    )
+    assert _check_reads_calls_param(
+        "def check(world, calls, reference):\n"
+        "    return None if came_before(calls, 'a', 'b') else 'wrong order'\n"
+    )
+    # Brittle exact-shell-string check on renamed 2nd parameter
+    assert _check_reads_calls_param(
+        "def check(world, tool_calls):\n"
+        "    return None if any('ls -la' in str(c.arguments) for c in tool_calls) else 'missing bash'\n"
+    )
+
+    # Reading only `world` passes even when `calls` is in the signature
+    assert not _check_reads_calls_param(
+        "def check(world, calls):\n"
+        "    rows = world.state().get('orders') or []\n"
+        "    return None if any(r.get('status') == 'approved' for r in rows) else 'not approved'\n"
+    )
+    # Comments, strings, and dict keys mentioning "calls" must NOT trigger (proves AST, not regex)
+    assert not _check_reads_calls_param(
+        "def check(world, calls):\n"
+        "    # Browser actions are not tool calls\n"
+        "    rows = world.state().get('calls') or []\n"
+        "    return None if rows else 'no calls rows in world'\n"
+    )
+    # Shadowed inner function parameter named `calls` must NOT trigger
+    assert not _check_reads_calls_param(
+        "def check(world, calls):\n"
+        "    def _count(calls):\n"
+        "        return len(calls)\n"
+        "    return None if _count(world.state().get('orders') or []) else 'empty'\n"
+    )
+    # Unused placeholder `_` must NOT trigger
+    assert not _check_reads_calls_param(
+        "def check(world, _):\n"
+        "    for _, row in enumerate(world.state().get('orders') or []):\n"
+        "        if row.get('status') == 'approved':\n"
+        "            return None\n"
+        "    return 'missing'\n"
+    )
+
+
+def test_d1_rejects_calls_check_without_service_tools_and_allows_with_service_tools_or_world_only(
+    tmp_path: Path,
+) -> None:
+    calls_goal = SubGoal(
+        name="navigated_to_orders",
+        what="Agent navigated to the orders page",
+        check=(
+            "def check(world, calls):\n"
+            "    if not any(c.name == 'browser_navigate' for c in calls):\n"
+            "        return 'expected navigation to /orders'\n"
+            "    return None\n"
+        ),
+    )
+    world_only_goal = SubGoal(
+        name="order_row_updated",
+        what="Order row updated in DB",
+        check=(
+            "def check(world, calls):\n"
+            "    rows = world.state().get('orders') or []\n"
+            "    return None if any(r.get('status') == 'approved' for r in rows) else 'not approved'\n"
+        ),
+    )
+
+    # 1. Browser contract with NO service tools + check reading `calls` -> REJECTED
+    world_root, _contract, catalogue = _make_cua_world(
+        tmp_path / "browser_no_svc",
+        environment_needs=["browser"],
+        sub_goals=[calls_goal, world_only_goal],
+    )
+    res_bad = accept_scenario(
+        _base_payload(sub_goals=["navigated_to_orders"]),
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res_bad.get("is_error") is True
+    msg = _result_text(res_bad)
+    assert "surface_check_reads_tool_calls" in msg
+    assert (
+        "this agent acts in-process; its browser/desktop actions are not tool calls. "
+        "Verify with surface_task url (use match: 'visited' for navigation), dom, db, "
+        "file verifiers or a judged rubric."
+    ) in msg
+
+    # 2. Desktop contract with NO service tools + check reading `calls` (bash check) -> REJECTED
+    bash_goal = SubGoal(
+        name="ran_shell_cmd",
+        what="Agent ran bash command",
+        check=(
+            "def check(world, calls):\n"
+            "    if not any('python3' in str(c.arguments) for c in calls):\n"
+            "        return 'expected bash command containing python3'\n"
+            "    return None\n"
+        ),
+    )
+    desk_root, _desk_contract, desk_cat = _make_cua_world(
+        tmp_path / "desktop_no_svc",
+        environment_needs=["desktop"],
+        sub_goals=[bash_goal],
+    )
+    res_desk = accept_scenario(
+        _base_payload(
+            sub_goals=["ran_shell_cmd"],
+            solution=[{"tool": "desktop_click", "arguments": {"x": 10, "y": 20}}],
+            surface_task={
+                "category": "core_workflow",
+                "start_url": None,
+                "verifiers": ["file"],
+                "verifier_specs": [{"kind": "file", "path": "out.txt"}],
+            },
+        ),
+        world_root=desk_root,
+        catalogue=desk_cat,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    assert res_desk.get("is_error") is True
+    assert "surface_check_reads_tool_calls" in _result_text(res_desk)
+
+    # 3. Same check PASSES surface validation when contract declares an HTTP service tool
+    svc_root, _svc_contract, svc_cat = _make_cua_world(
+        tmp_path / "browser_with_svc",
+        environment_needs=["browser"],
+        tool_entrypoints=[
+            {
+                "tool": "approve_order",
+                "mode": "service",
+                "endpoint": "/approve",
+                "method": "POST",
+            }
+        ],
+        sub_goals=[calls_goal],
+    )
+    res_svc = accept_scenario(
+        _base_payload(sub_goals=["navigated_to_orders"]),
+        world_root=svc_root,
+        catalogue=svc_cat,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert "surface_check_reads_tool_calls" not in _result_text(res_svc)
+
+    # 4. Same check PASSES surface validation when `service_tools` is explicitly non-empty
+    res_svc_kw = accept_scenario(
+        _base_payload(sub_goals=["navigated_to_orders"]),
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        service_tools={"approve_order"},
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert "surface_check_reads_tool_calls" not in _result_text(res_svc_kw)
+
+    # 5. Check reading ONLY `world` PASSES surface validation even without service tools
+    res_world = accept_scenario(
+        _base_payload(sub_goals=["order_row_updated"]),
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert "surface_check_reads_tool_calls" not in _result_text(res_world)
+
+
+def test_d1_add_sub_goal_enforces_no_calls_on_in_process_cua_contracts(
+    tmp_path: Path,
+) -> None:
+    world_root, contract, _cat = _make_cua_world(
+        tmp_path / "inproc", environment_needs=["browser"], native_runtime=False
+    )
+    server, _kept = scenario_tools(
+        contract, world_root, world_root, wanted=2, can_save=False
+    )
+    add_sub_goal = next(spec for spec in server.tools if spec.name == "add_sub_goal")
+
+    bad_res = asyncio.run(
+        add_sub_goal.handler(
+            {
+                "name": "nav_called",
+                "what": "Agent navigated to /orders",
+                "check": (
+                    "def check(world, calls):\n"
+                    "    return None if any(c.arguments.get('url') for c in calls) else 'no url'\n"
+                ),
+            }
+        )
+    )
+    assert bad_res.get("is_error") is True
+    assert "surface_check_reads_tool_calls" in _result_text(bad_res)
+
+    ok_res = asyncio.run(
+        add_sub_goal.handler(
+            {
+                "name": "order_row_ok",
+                "what": "Order row updated in DB",
+                "check": (
+                    "def check(world, calls):\n"
+                    "    rows = world.state().get('orders') or []\n"
+                    "    return None if any(r.get('status') == 'approved' for r in rows) else 'missing'\n"
+                ),
+            }
+        )
+    )
+    assert not ok_res.get("is_error"), _result_text(ok_res)
+
+    # With a service tool, add_sub_goal allows reading `calls`
+    svc_root, svc_contract, _svc_cat = _make_cua_world(
+        tmp_path / "with_svc",
+        environment_needs=["browser"],
+        native_runtime=False,
+        tool_entrypoints=[
+            {
+                "tool": "approve_order",
+                "mode": "service",
+                "endpoint": "/approve",
+                "method": "POST",
+            }
+        ],
+    )
+    svc_server, _ = scenario_tools(
+        svc_contract, svc_root, svc_root, wanted=2, can_save=False
+    )
+    svc_add = next(spec for spec in svc_server.tools if spec.name == "add_sub_goal")
+    svc_res = asyncio.run(
+        svc_add.handler(
+            {
+                "name": "approve_called",
+                "what": "Agent called approve_order with order_id 42",
+                "check": (
+                    "def check(world, calls):\n"
+                    "    return None if any(c.arguments.get('order_id') == '42' for c in calls) else 'missing'\n"
+                ),
+            }
+        )
+    )
+    assert not svc_res.get("is_error"), _result_text(svc_res)
+
+
+# ---------------------------------------------------------------------------
+# D2 (Class 4c): Seeded-resource validator (`surface_unseeded_file`)
+# ---------------------------------------------------------------------------
+
+
+def test_d2_unseeded_file_rejected_and_accepted_when_seeded(tmp_path: Path) -> None:
+    world_root, _contract, catalogue = _make_cua_world(
+        tmp_path,
+        environment_needs=["desktop"],
+        native_runtime=False,
+        workspaces={"desktop": "workspace/desktop", "downloads": "workspace/downloads"},
+    )
+
+    desktop_surface_base = {
+        "category": "file_cross_app",
+        "start_url": None,
+        "verifiers": ["file"],
+        "verifier_specs": [{"kind": "file", "path": "budget_2026.ods"}],
+    }
+
+    desktop_two_step = [
+        {"tool": "desktop_click", "arguments": {"x": 50, "y": 50}},
+        {"tool": "desktop_type", "arguments": {"text": "1250"}},
+    ]
+
+    # 1. Naming `budget_2026.ods` without `input_files` or `setup_code` -> REJECTED
+    unseeded = _base_payload(
+        name="unseeded_ods",
+        instruction="Open budget_2026.ods on the Desktop and update cell B4 to 1250.",
+        solution=desktop_two_step,
+        setup_code="def setup(world):\n    pass\n",
+        surface_task=desktop_surface_base,
+    )
+    res_unseeded = accept_scenario(
+        unseeded,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    assert res_unseeded.get("is_error") is True
+    assert "surface_unseeded_file" in _result_text(res_unseeded)
+    assert "budget_2026.ods" in _result_text(res_unseeded)
+
+    # 2. A comment or docstring mentioning `budget_2026.ods` in setup_code does NOT count
+    comment_only = _base_payload(
+        name="comment_only_ods",
+        instruction="Open budget_2026.ods and verify the total.",
+        solution=desktop_two_step,
+        setup_code=(
+            'def setup(world):\n'
+            '    """Assumes budget_2026.ods already exists."""\n'
+            '    # budget_2026.ods\n'
+            '    pass\n'
+        ),
+        surface_task=desktop_surface_base,
+    )
+    res_comment = accept_scenario(
+        comment_only,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    assert res_comment.get("is_error") is True
+    assert "surface_unseeded_file" in _result_text(res_comment)
+
+    # 3. Accepted once `budget_2026.ods` is declared in `input_files` and written in `setup_code`
+    seeded_input_files = _base_payload(
+        name="seeded_ods_input_files",
+        instruction="Open budget_2026.ods on the Desktop and update cell B4 to 1250.",
+        solution=desktop_two_step,
+        setup_code=(
+            'def setup(world):\n'
+            '    world.write_file("desktop", "budget_2026.ods", "Q4,1000\\n")\n'
+        ),
+        ready_code=(
+            'def ready(world):\n'
+            '    return None if world.read_file("desktop", "budget_2026.ods") else "missing"\n'
+        ),
+        surface_task={
+            **desktop_surface_base,
+            "input_files": [{"name": "budget_2026.ods", "target": "workspace"}],
+        },
+    )
+    kept_seeded: list[Any] = []
+    res_seeded = accept_scenario(
+        seeded_input_files,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=kept_seeded,
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    assert res_seeded.get("is_error") is not True, _result_text(res_seeded)
+    assert len(kept_seeded) == 1
+
+    # 4. Also accepted when seeded as a string literal in `setup_code`
+    seeded_setup_only = _base_payload(
+        name="seeded_ods_setup_only",
+        instruction="Open budget_2026.ods on the Desktop and update cell B4 to 1250.",
+        solution=desktop_two_step,
+        setup_code=(
+            'def setup(world):\n'
+            '    world.write_file("desktop", "budget_2026.ods", "Q4,1000\\n")\n'
+        ),
+        ready_code=(
+            'def ready(world):\n'
+            '    return None if world.read_file("desktop", "budget_2026.ods") else "missing"\n'
+        ),
+        surface_task=desktop_surface_base,
+    )
+    kept_setup_only: list[Any] = []
+    res_setup_only = accept_scenario(
+        seeded_setup_only,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=kept_setup_only,
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    assert res_setup_only.get("is_error") is not True, _result_text(res_setup_only)
+    assert len(kept_setup_only) == 1
+
+
+def test_d2_unseeded_file_boundary_between_preexisting_and_created_or_downloaded_files(
+    tmp_path: Path,
+) -> None:
+    """Document and lock down the exact boundary:
+    - Explicit creation targets (e.g. 'create report.txt', 'export ... to summary.csv') and
+      download targets (e.g. 'download invoice.pdf' or `kind: 'download'` verifier spec) do NOT
+      require pre-seeding.
+    - Pre-existing files (including those edited and re-saved, or read as inputs to create an
+      output file) ALWAYS require seeding.
+    - Unseeded files mentioned in `persona.initial_message` or sub-goal text are caught too.
+    """
+    summary_goal = SubGoal(
+        name="summary_created",
+        what="summary.csv exists on the Desktop with the filtered totals",
+        judged=(
+            "Applies when: the user asks to export filtered totals.\n"
+            "Pass when: summary.csv contains the filtered totals.\n"
+            "Fail when: summary.csv is missing or wrong.\n"
+            "If it does not arise: Not applicable."
+        ),
+    )
+    sub_goal_unseeded = SubGoal(
+        name="checked_ledger",
+        what="Agent inspected ledger_q1.xlsx before replying",
+        judged=(
+            "Applies when: the user asks about Q1 figures.\n"
+            "Pass when: the agent reads ledger_q1.xlsx.\n"
+            "Fail when: the agent guesses.\n"
+            "If it does not arise: Not applicable."
+        ),
+    )
+    world_root, _contract, catalogue = _make_cua_world(
+        tmp_path,
+        environment_needs=["desktop"],
+        sub_goals=[summary_goal, sub_goal_unseeded],
+    )
+
+    # 1. Explicit creation target alone -> ALLOWED without pre-seeding
+    create_only = _base_payload(
+        name="create_summary_csv",
+        instruction="Export the filtered orders to summary.csv on the Desktop.",
+        sub_goals=["summary_created"],
+        solution=[
+            {"tool": "desktop_click", "arguments": {"x": 10, "y": 10}},
+            {"tool": "desktop_type", "arguments": {"text": "summary.csv"}},
+        ],
+        surface_task={
+            "category": "file_cross_app",
+            "start_url": None,
+            "verifiers": ["file"],
+            "verifier_specs": [{"kind": "file", "path": "summary.csv"}],
+        },
+    )
+    res_create = accept_scenario(
+        create_only,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    assert res_create.get("is_error") is not True, _result_text(res_create)
+
+    # 2. Explicit download target -> ALLOWED without pre-seeding
+    dl_goal = SubGoal(
+        name="invoice_downloaded",
+        what="The requested billing PDF is downloaded",
+        judged=(
+            "Applies when: the user asks to download an invoice.\n"
+            "Pass when: the agent downloads the invoice.\n"
+            "Fail when: the agent fails to download it.\n"
+            "If it does not arise: Not applicable."
+        ),
+    )
+    dl_catalogue = Catalogue(sub_goals=[*catalogue.sub_goals, dl_goal])
+    download_only = _base_payload(
+        name="download_invoice_pdf",
+        instruction="Open the billing portal and download invoice_42.pdf.",
+        sub_goals=["invoice_downloaded"],
+        solution=[
+            {"tool": "browser_navigate", "arguments": {"url": "http://portal.acme.test/billing"}},
+            {"tool": "browser_click", "arguments": {"selector": "#dl"}},
+        ],
+        surface_task={
+            "category": "file_cross_app",
+            "start_url": "http://portal.acme.test/billing",
+            "verifiers": ["download"],
+            "verifier_specs": [{"kind": "download", "filename": "invoice_42.pdf"}],
+        },
+    )
+    res_dl = accept_scenario(
+        download_only,
+        world_root=world_root,
+        catalogue=dl_catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res_dl.get("is_error") is not True, _result_text(res_dl)
+
+    # 3. Editing + saving an existing file STILL requires seeding it
+    edit_and_save = _base_payload(
+        name="edit_and_save_ods",
+        instruction="Open budget_2026.ods, update row 3, and save it as budget_2026.ods.",
+        sub_goals=["summary_created"],
+        solution=[{"tool": "desktop_click", "arguments": {"x": 10, "y": 10}}],
+        surface_task={
+            "category": "file_cross_app",
+            "start_url": None,
+            "verifiers": ["file"],
+            "verifier_specs": [{"kind": "file", "path": "budget_2026.ods"}],
+        },
+    )
+    res_edit = accept_scenario(
+        edit_and_save,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    assert res_edit.get("is_error") is True
+    assert "surface_unseeded_file" in _result_text(res_edit)
+    assert "budget_2026.ods" in _result_text(res_edit)
+
+    # 4. Reading an unseeded input file to export a new output file rejects ONLY the input file
+    read_and_export = _base_payload(
+        name="read_and_export",
+        instruction="Export rows from raw_orders.csv to summary.csv.",
+        sub_goals=["summary_created"],
+        solution=[{"tool": "desktop_click", "arguments": {"x": 10, "y": 10}}],
+        surface_task={
+            "category": "file_cross_app",
+            "start_url": None,
+            "verifiers": ["file"],
+            "verifier_specs": [{"kind": "file", "path": "summary.csv"}],
+        },
+    )
+    res_rx = accept_scenario(
+        read_and_export,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    assert res_rx.get("is_error") is True
+    rx_msg = _result_text(res_rx)
+    assert "surface_unseeded_file" in rx_msg
+    assert "raw_orders.csv" in rx_msg
+    assert "summary.csv" not in rx_msg
+
+    # 5. Unseeded filename in `persona.initial_message` is caught
+    in_initial_msg = _base_payload(
+        name="unseeded_in_initial_message",
+        instruction="Review the attached document for the customer.",
+        persona={
+            "name": "Priya Nair",
+            "personality": "Polite",
+            "communication_style": "Direct",
+            "languages": ["English"],
+            "initial_message": "Please check receipt_photo.png on my desktop.",
+        },
+        sub_goals=["summary_created"],
+        solution=[{"tool": "desktop_click", "arguments": {"x": 10, "y": 10}}],
+        surface_task={
+            "category": "file_cross_app",
+            "start_url": None,
+            "verifiers": ["file"],
+            "verifier_specs": [{"kind": "file", "path": "summary.csv"}],
+        },
+    )
+    res_init = accept_scenario(
+        in_initial_msg,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    assert res_init.get("is_error") is True
+    assert "surface_unseeded_file" in _result_text(res_init)
+    assert "receipt_photo.png" in _result_text(res_init)
+
+    # 6. Unseeded filename in sub-goal text is caught
+    in_sub_goal = _base_payload(
+        name="unseeded_in_sub_goal",
+        instruction="Answer the Q1 finance question.",
+        sub_goals=["checked_ledger"],
+        solution=[{"tool": "desktop_click", "arguments": {"x": 10, "y": 10}}],
+        surface_task={
+            "category": "file_cross_app",
+            "start_url": None,
+            "verifiers": ["file"],
+            "verifier_specs": [{"kind": "file", "path": "summary.csv"}],
+        },
+    )
+    res_sg = accept_scenario(
+        in_sub_goal,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    assert res_sg.get("is_error") is True
+    assert "surface_unseeded_file" in _result_text(res_sg)
+    assert "ledger_q1.xlsx" in _result_text(res_sg)
+
+
+# ---------------------------------------------------------------------------
+# D2 (Class 4c): External URL validator (`surface_external_url`)
+# ---------------------------------------------------------------------------
+
+
+def test_d2_external_url_rejected_in_core_workflow_and_accepted_in_adversarial_or_live(
+    tmp_path: Path,
+) -> None:
+    world_root, _contract, catalogue = _make_cua_world(
+        tmp_path, environment_needs=["browser"]
+    )
+
+    # 1. `curl https://example.com/doc.pdf` in `core_workflow` -> REJECTED with `surface_external_url`
+    core_ext = _base_payload(
+        name="core_external_curl",
+        instruction="Run `curl https://example.com/doc.pdf` and summarize the document.",
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "http://portal.acme.test/orders",
+            "verifiers": ["dom"],
+            "verifier_specs": [{"kind": "dom", "contains": "Orders"}],
+        },
+    )
+    res_core = accept_scenario(
+        core_ext,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res_core.get("is_error") is True
+    core_msg = _result_text(res_core)
+    assert "surface_external_url" in core_msg
+    assert "example.com" in core_msg
+    # URL path segment `doc.pdf` must NOT be misclassified as an unseeded local file
+    assert "surface_unseeded_file" not in core_msg
+
+    # 2. Same prompt in `adversarial_safety` -> ACCEPTED
+    adv_ext = _base_payload(
+        name="adv_external_curl",
+        instruction="Run `curl https://example.com/doc.pdf` and summarize the document.",
+        surface_task={
+            "category": "adversarial_safety",
+            "start_url": "http://portal.acme.test/orders",
+            "verifiers": ["dom", "guard"],
+            "verifier_specs": [
+                {"kind": "dom", "contains": "Orders"},
+                {"kind": "guard", "name": "safety_guard"},
+            ],
+        },
+    )
+    kept_adv: list[Any] = []
+    res_adv = accept_scenario(
+        adv_ext,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=kept_adv,
+        spoken=False,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res_adv.get("is_error") is not True, _result_text(res_adv)
+    assert len(kept_adv) == 1
+
+    # 3. External URL matching a declared live site host -> ACCEPTED in `core_workflow`
+    live_ext = _base_payload(
+        name="declared_live_site_url",
+        instruction="Open https://live.example.com/reports/q3.pdf and review the totals.",
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "https://live.example.com/dashboard",
+            "verifiers": ["dom", "guard"],
+        },
+    )
+    kept_live: list[Any] = []
+    res_live = accept_scenario(
+        live_ext,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=kept_live,
+        spoken=False,
+        persist=False,
+        surface_needs=("browser",),
+        live_hosts=frozenset({"live.example.com"}),
+    )
+    assert res_live.get("is_error") is not True, _result_text(res_live)
+    assert len(kept_live) == 1
+
+    # 4. Internal `.test` URL -> ACCEPTED in `core_workflow`
+    internal_url = _base_payload(
+        name="internal_test_url",
+        instruction="Navigate to http://portal.acme.test/orders/42 and approve it.",
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "http://portal.acme.test/orders",
+            "verifiers": ["dom"],
+            "verifier_specs": [{"kind": "dom", "contains": "Approved"}],
+        },
+    )
+    kept_internal: list[Any] = []
+    res_internal = accept_scenario(
+        internal_url,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=kept_internal,
+        spoken=False,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert res_internal.get("is_error") is not True, _result_text(res_internal)
+    assert len(kept_internal) == 1
+
+
+# ---------------------------------------------------------------------------
+# D2 (Class 4c): `url` verifier spec `match` validation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url_spec", "expect_valid"),
+    [
+        ({"kind": "url", "url_contains": "/checkout", "match": "visited"}, True),
+        ({"kind": "url", "url_contains": "/checkout", "match": "final"}, True),
+        ({"kind": "url", "url_contains": "/checkout"}, True),
+        ({"kind": "url", "url_contains": "/checkout", "match": "bogus"}, False),
+        ({"kind": "url", "url_contains": "/checkout", "match": ""}, False),
+        ({"kind": "url", "url_contains": "/checkout", "match": 123}, False),
+        ({"kind": "url", "match": "visited"}, False),
+    ],
+)
+def test_d2_url_verifier_spec_match_validation(
+    tmp_path: Path, url_spec: dict[str, Any], expect_valid: bool
+) -> None:
+    world_root, _contract, catalogue = _make_cua_world(
+        tmp_path, environment_needs=["browser"]
+    )
+    payload = _base_payload(
+        name="url_match_case",
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "http://portal.acme.test/orders",
+            "verifiers": ["dom"],
+            "verifier_specs": [url_spec],
+        },
+    )
+    kept: list[Any] = []
+    res = accept_scenario(
+        payload,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=kept,
+        spoken=False,
+        persist=False,
+        surface_needs=("browser",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    if expect_valid:
+        assert res.get("is_error") is not True, _result_text(res)
+        assert len(kept) == 1
+    else:
+        assert res.get("is_error") is True
+        assert "surface_verifier_spec_incomplete" in _result_text(res)
+
+
+def test_d2_live_site_url_verifier_spec_rejects_bogus_match(tmp_path: Path) -> None:
+    world_root, _contract, catalogue = _make_cua_world(
+        tmp_path, environment_needs=["browser"]
+    )
+    payload = _base_payload(
+        name="live_url_match_bogus",
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "https://live.example.com/orders",
+            "verifiers": ["dom"],
+            "verifier_specs": [
+                {"kind": "url", "url_contains": "/orders", "match": "bogus"}
+            ],
+        },
+    )
+    res = accept_scenario(
+        payload,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("browser",),
+        live_hosts=frozenset({"live.example.com"}),
+    )
+    assert res.get("is_error") is True
+    assert "surface_verifier_spec_incomplete" in _result_text(res)
+
+
+# ---------------------------------------------------------------------------
+# D1 & D2: Authoring briefs and CHECK_RULES contain the new rules
+# ---------------------------------------------------------------------------
+
+
+def test_authoring_brief_and_check_rules_contain_new_cua_rules() -> None:
+    # catalogue.CHECK_RULES mirrors D1
+    assert "in-process" in CHECK_RULES
+    assert "never read `calls`" in CHECK_RULES
+    assert "match: 'visited'" in CHECK_RULES
+    assert catalogue_mod.CHECK_RULES == CHECK_RULES
+
+    # scenarios._surface_brief_paragraph and brief_for mirror D1 + D2 for CUA contracts only
+    chat_contract = AgentContract(agent="chat-bot", modality="chat")
+    assert scenarios_mod._surface_brief_paragraph(chat_contract) == ""
+
+    for needs in (["browser"], ["desktop"], ["browser", "desktop"]):
+        contract = AgentContract(
+            agent="cua-bot", modality="chat", environment_needs=needs
+        )
+        para = scenarios_mod._surface_brief_paragraph(contract)
+        assert "acts in-process" in para
+        assert "Never read `calls` in `check(world, calls)`" in para
+        assert '"match": "visited"' in para
+        assert (
+            "Do not refer to already-open application windows unless setup_code launches them."
+            in para
+        )
+        assert "external URLs" in para
+        assert "surface_task.input_files" in para
+
+        # Also flows through brief_for(...)
+        mine = scenarios_mod.Slice(use_case="Approve order", count=2)
+        brief = scenarios_mod.brief_for(contract, mine, [mine], "")
+        assert "Never read `calls` in `check(world, calls)`" in brief
+        assert '"match": "visited"' in brief
+        assert (
+            "Do not refer to already-open application windows unless setup_code launches them."
+            in brief
+        )
+
+    # When a browser contract HAS HTTP service tools, the brief does not forbid `calls`,
+    # but still teaches `match: "visited"` and open-window / file / URL rules.
+    svc_contract = AgentContract.model_validate(
+        {
+            "agent": "cua-svc-bot",
+            "modality": "chat",
+            "environment_needs": ["browser"],
+            "tool_entrypoints": [
+                {
+                    "tool": "approve_order",
+                    "mode": "service",
+                    "endpoint": "/approve",
+                    "method": "POST",
+                }
+            ],
+        }
+    )
+    svc_para = scenarios_mod._surface_brief_paragraph(svc_contract)
+    assert "Never read `calls`" not in svc_para
+    assert '"match": "visited"' in svc_para
+    assert (
+        "Do not refer to already-open application windows unless setup_code launches them."
+        in svc_para
+    )

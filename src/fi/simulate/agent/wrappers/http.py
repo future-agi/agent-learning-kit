@@ -1240,7 +1240,7 @@ class HTTPAgentWrapper(AgentWrapper):
                 )
                 if extracted_final:
                     final_text = extracted_final
-                else:
+                elif state != "completed":
                     extracted_any = _extract_async_text(
                         data,
                         response_path=self.response_path,
@@ -2617,7 +2617,7 @@ _ASYNC_FINAL_TEXT_KEYS = (
     "output",
     "result",
 )
-_ASYNC_MESSAGE_TEXT_KEYS = ("message", "text", "content")
+_ASYNC_MESSAGE_TEXT_KEYS = ("detail", "message", "text", "content")
 _ASYNC_CONTAINER_KEYS = (
     "payload",
     "data",
@@ -2838,7 +2838,10 @@ def _text_from_async_value(value: Any, *, depth: int = 0) -> str:
             return ""
         for key in (*_ASYNC_FINAL_TEXT_KEYS, *_ASYNC_MESSAGE_TEXT_KEYS):
             if key in value:
-                extracted = _text_from_async_value(value.get(key), depth=depth + 1)
+                raw_val = value.get(key)
+                if key == "detail" and not isinstance(raw_val, str):
+                    continue
+                extracted = _text_from_async_value(raw_val, depth=depth + 1)
                 if extracted:
                     return extracted
         return ""
@@ -2895,7 +2898,10 @@ def _extract_async_text(
             continue
         for key in _ASYNC_MESSAGE_TEXT_KEYS:
             if key in container:
-                text = _text_from_async_value(container.get(key))
+                raw_val = container.get(key)
+                if key == "detail" and not isinstance(raw_val, str):
+                    continue
+                text = _text_from_async_value(raw_val)
                 if text:
                     return text
     if search_events:

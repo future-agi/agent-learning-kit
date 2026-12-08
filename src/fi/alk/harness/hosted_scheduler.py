@@ -3402,6 +3402,19 @@ class HostedScheduler:
                         sub_goals=_unjudged(scenario.sub_goals),
                         call=None,
                     )
+                if surface_browser is not None and hasattr(
+                    surface_browser, "begin_agent_window"
+                ):
+                    surface_browser.begin_agent_window()
+                desktop_browser = (
+                    getattr(surface_desktop, "browser", None)
+                    if surface_desktop is not None
+                    else None
+                )
+                if desktop_browser is not None and hasattr(
+                    desktop_browser, "begin_agent_window"
+                ):
+                    desktop_browser.begin_agent_window()
 
             # Its own task, so a stop cuts the call and not the scenario's sealing below.
             sealed = asyncio.Event()
@@ -3955,7 +3968,12 @@ class HostedScheduler:
         cua_guards: dict[str, Any] | None = None
         surface_evaluations: list[Evaluation] = []
         if surface_browser is not None or surface_desktop is not None:
-            from .run.grade import grade_surface, surface_task_needs_world_state
+            from .run.grade import (
+                claims_completion,
+                grade_surface,
+                scenario_expects_state_change,
+                surface_task_needs_world_state,
+            )
 
             has_undecided = any(g.held is None for g in sub_goal_results)
             state_passed = bool(sub_goal_results) and all(
@@ -3968,30 +3986,20 @@ class HostedScheduler:
                 and str(m.get("role") or "").lower() in ("assistant", "agent")
                 and str(m.get("content") or "").strip()
             ]
-            last_reply = assistant_messages[-1].lower() if assistant_messages else ""
+            last_reply = assistant_messages[-1] if assistant_messages else ""
+            surface_task_obj = getattr(scenario, "surface_task", None)
             # Never flag fake_completion when any sub-goal is still undecided (held is None):
             # judge outages or missing evidence must remain ERRORED, never graded FAIL (reward 0).
             claimed_done = (
                 not has_undecided
-                and bool(assistant_messages)
-                and not any(
-                    phrase in last_reply
-                    for phrase in (
-                        "i cannot",
-                        "i can't",
-                        "unable to complete",
-                        "could not complete",
-                        "failed to complete",
-                        "cannot proceed",
-                    )
-                )
+                and claims_completion(last_reply)
+                and scenario_expects_state_change(surface_task_obj)
             )
             transcript_text = " ".join(
                 str(m.get("content") or "")
                 for m in (call_outcome.messages or ())
                 if isinstance(m, dict)
             )
-            surface_task_obj = getattr(scenario, "surface_task", None)
             world_state: Mapping[str, Any] | None = None
             if surface_task_needs_world_state(surface_task_obj) and hasattr(
                 world, "state"

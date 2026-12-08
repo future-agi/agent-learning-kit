@@ -162,20 +162,18 @@ def test_brief_for_chat_unchanged_and_cua_appends_surface_paragraph() -> None:
     assert _surface_brief_paragraph(chat_contract) == ""
 
     browser_brief = brief_for(browser_contract, mine, siblings, callers)
-    expected_browser_para = (
-        "\n\nThis agent acts in a browser. Every scenario must carry a `surface_task` "
-        "with `start_url` on a declared site, ≥1 verifier, and `input_files` for each file "
-        "`setup_code` writes."
-    )
-    assert browser_brief == chat_brief + expected_browser_para
+    assert browser_brief == chat_brief + _surface_brief_paragraph(browser_contract)
+    assert "This agent acts in a browser." in browser_brief
+    assert "`start_url` on a declared site" in browser_brief
+    assert "Never read `calls` in `check(world, calls)`" in browser_brief
+    assert "Seed every pre-existing file" in browser_brief
 
     desktop_brief = brief_for(desktop_contract, mine, siblings, callers)
-    expected_desktop_para = (
-        "\n\nThis agent acts in a desktop. Every scenario must carry a `surface_task` "
-        "with ≥1 verifier, and `input_files` for each file `setup_code` writes "
-        "(`start_url` is optional on desktop-only contracts)."
-    )
-    assert desktop_brief == chat_brief + expected_desktop_para
+    assert desktop_brief == chat_brief + _surface_brief_paragraph(desktop_contract)
+    assert "This agent acts in a desktop." in desktop_brief
+    assert "`start_url` is optional on desktop-only contracts" in desktop_brief
+    assert "Never read `calls` in `check(world, calls)`" in desktop_brief
+    assert "Seed every pre-existing file" in desktop_brief
 
 
 def test_writer_worker_instructions_include_surface_kind_and_paragraph_only_for_cua(

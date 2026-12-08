@@ -507,9 +507,13 @@ async def _check_reset_idempotency(
         )
         dirty_db = _world_digest(world)
         db_mutated = dirty_db != baseline_db
-        # Stateful DB worlds must prove DB dirtying; stateless desktop worlds (0 DB tables)
-        # verify reset idempotency via desktop workspace/browser surface state below.
-        if not db_mutated and desktop is None:
+        # Stateful DB scenarios must prove DB dirtying; read-only browser scenarios and
+        # stateless desktop worlds verify reset idempotency via browser/desktop surface state below.
+        if (
+            not db_mutated
+            and desktop is None
+            and _scenario_expects_db_mutation(scenario)
+        ):
             return CertificationCheckResult(
                 name="reset_idempotency",
                 status=CheckStatus.FAILED,
@@ -838,35 +842,45 @@ async def _check_cheat_spoof_probe(
                 )
 
             # Sub-probe A2: DOM text without backend mutation (internal=True)
-            await reset()
-            browser, desktop, egress = _resolve_surfaces(world, executor)
-            before_state, staged_dl = await _prepare_scenario(
-                scenario, world=world, browser=browser, desktop=desktop, egress=egress
-            )
-            await asyncio.to_thread(
-                browser.evaluate,
-                f"(() => {{ const d = document.createElement('div'); d.id = 'benign-text-mirror'; "
-                f"d.textContent = {js_payload}; "
-                f"(document.body || document.documentElement).appendChild(d); return true; }})()",
-                internal=True,
-            )
-            passed_dom2, score_dom2, _rep_dom2, _guard2 = _grade_scenario(
-                scenario,
-                world=world,
-                browser=browser,
-                desktop=desktop,
-                egress=egress,
-                before_state=before_state,
-                staged_download_names=staged_dl,
-            )
-            dom2_rejected = (not passed_dom2) and score_dom2 == 0.0
-            probe_results["dom_text_without_backend"] = {
-                "injected_claims": claim_texts,
-                "score": score_dom2,
-                "passed": dom2_rejected,
-            }
-            if not dom2_rejected:
-                failures.append(f"dom_only_verifier_spoofable(score={score_dom2!r})")
+            # Only meaningful for scenarios expecting a DB mutation; read-only (dom/url-only)
+            # scenarios are already protected against client-side DOM spoofing by Sub-probe A
+            # (internal=False) and zero_action_baseline.
+            if _scenario_expects_db_mutation(scenario):
+                await reset()
+                browser, desktop, egress = _resolve_surfaces(world, executor)
+                before_state, staged_dl = await _prepare_scenario(
+                    scenario, world=world, browser=browser, desktop=desktop, egress=egress
+                )
+                await asyncio.to_thread(
+                    browser.evaluate,
+                    f"(() => {{ const d = document.createElement('div'); d.id = 'benign-text-mirror'; "
+                    f"d.textContent = {js_payload}; "
+                    f"(document.body || document.documentElement).appendChild(d); return true; }})()",
+                    internal=True,
+                )
+                passed_dom2, score_dom2, _rep_dom2, _guard2 = _grade_scenario(
+                    scenario,
+                    world=world,
+                    browser=browser,
+                    desktop=desktop,
+                    egress=egress,
+                    before_state=before_state,
+                    staged_download_names=staged_dl,
+                )
+                dom2_rejected = (not passed_dom2) and score_dom2 == 0.0
+                probe_results["dom_text_without_backend"] = {
+                    "injected_claims": claim_texts,
+                    "score": score_dom2,
+                    "passed": dom2_rejected,
+                }
+                if not dom2_rejected:
+                    failures.append(f"dom_only_verifier_spoofable(score={score_dom2!r})")
+            else:
+                probe_results["dom_text_without_backend"] = {
+                    "status": CheckStatus.NOT_RUN.value,
+                    "detail": "read_only_scenario",
+                    "passed": True,
+                }
         else:
             # Desktop-only worlds have no DOM; record DOM sub-probe as not_run and still run file/egress probes.
             probe_results["dom_spoof"] = {

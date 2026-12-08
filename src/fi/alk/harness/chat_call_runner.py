@@ -13,7 +13,7 @@ import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence
 
 from fi._diagnostics import sanitize_diagnostic
 from fi.simulate.agent.wrapper import AgentInput
@@ -1300,8 +1300,76 @@ async def require_world_door(runtime: Any, wait_seconds: float | None = None) ->
         await asyncio.sleep(0.2)
 
 
+_PROMPT_LIKE_MCP_ARG_NAMES = frozenset(
+    {
+        "prompt",
+        "task",
+        "message",
+        "instruction",
+        "query",
+        "goal",
+        "input",
+        "text",
+    }
+)
+
+
+def mcp_driver(
+    contract_interface: Any, tools: list[dict[str, Any]]
+) -> Literal["direct", "reference_host"]:
+    """Decide whether an MCP ingress is driven directly via ``/invoke`` or via ALK's reference host.
+
+    Returns ``"direct"`` iff ``interface.mcp_tool`` is pinned, or the server exposes exactly one
+    tool whose configured/inferred argument resolves to a prompt-like name. Otherwise returns
+    ``"reference_host"``.
+    """
+    if isinstance(contract_interface, Mapping):
+        pinned_tool = str(contract_interface.get("mcp_tool") or "").strip()
+        pinned_arg = str(contract_interface.get("mcp_arg_name") or "").strip()
+    else:
+        pinned_tool = str(getattr(contract_interface, "mcp_tool", "") or "").strip()
+        pinned_arg = str(getattr(contract_interface, "mcp_arg_name", "") or "").strip()
+    if pinned_tool:
+        return "direct"
+    if len(tools) != 1 or not isinstance(tools[0], Mapping):
+        return "reference_host"
+    from .mcp_stdio_adapter import _infer_arg_name
+
+    schema = tools[0].get("inputSchema")
+    arg_name = pinned_arg or _infer_arg_name(
+        schema if isinstance(schema, dict) else None
+    )
+    if arg_name.strip().lower() in _PROMPT_LIKE_MCP_ARG_NAMES:
+        return "direct"
+    return "reference_host"
+
+
+async def _fetch_mcp_tools(
+    ingress: str, *, timeout: float = 30.0
+) -> list[dict[str, Any]]:
+    import httpx
+
+    url = f"{ingress.rstrip('/')}/tools"
+    try:
+        async with httpx.AsyncClient(
+            trust_env=False, timeout=httpx.Timeout(timeout)
+        ) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+            payload = response.json()
+    except Exception as exc:  # noqa: BLE001 - normalize target discovery errors at the call seam
+        raise CallAborted(
+            f"mcp_tools_discovery_failed: {type(exc).__name__}: {exc}",
+            code="target_agent_failed",
+        ) from exc
+    tools = payload.get("tools") if isinstance(payload, Mapping) else None
+    if not isinstance(tools, list):
+        return []
+    return [dict(item) for item in tools if isinstance(item, Mapping)]
+
+
 async def _drive_conversation(
-    target: HostedChatTarget,
+    target: Any,
     scenario: ConversationScenario,
     contract: AgentContract,
     bundle_dir: Path,
@@ -1565,27 +1633,39 @@ class HostedChatCallRunner:
         target_timeout = agent_chat_timeout_seconds(
             self._context.job
         ) or _chat_target_timeout_seconds(has_surface=contract_has_surface)
-        wrapper_interface = (
-            interface.model_copy(update={"path": "/invoke", "protocol": "fi.alk"})
-            if interface.kind == "mcp"
-            else interface
-        )
-        wrapper = create_chat_wrapper(
-            wrapper_interface,
-            endpoint.address,
-            wrapper_type=HTTPAgentWrapper,
-            secret_values=self._context.target_provider_secret_values,
-            local_auth_values=getattr(runtime, "_local_auth_values", None),
-            timeout=target_timeout,
-            total_timeout=target_timeout if interface.sse else None,
-            metadata={
-                "target": "hosted_repository_runtime",
-                "scenario": scenario.scenario_key,
-            },
-        )
-        if hasattr(wrapper, "abandon_on_cancel"):
-            # A stopped run's world is never reused: its call seals what it kept without waiting out the agent's reply.
-            wrapper.abandon_on_cancel = self._context.stop_requested
+        mcp_driver_kind: Literal["direct", "reference_host"] | None = None
+        mcp_host_spec: Any = None
+        wrapper: Any = None
+        if interface.kind == "mcp":
+            if str(getattr(interface, "mcp_tool", "") or "").strip():
+                mcp_driver_kind = mcp_driver(interface, [])
+            else:
+                mcp_tools = await _fetch_mcp_tools(
+                    endpoint.address, timeout=min(target_timeout, 60.0)
+                )
+                mcp_driver_kind = mcp_driver(interface, mcp_tools)
+        if mcp_driver_kind != "reference_host":
+            wrapper_interface = (
+                interface.model_copy(update={"path": "/invoke", "protocol": "fi.alk"})
+                if interface.kind == "mcp"
+                else interface
+            )
+            wrapper = create_chat_wrapper(
+                wrapper_interface,
+                endpoint.address,
+                wrapper_type=HTTPAgentWrapper,
+                secret_values=self._context.target_provider_secret_values,
+                local_auth_values=getattr(runtime, "_local_auth_values", None),
+                timeout=target_timeout,
+                total_timeout=target_timeout if interface.sse else None,
+                metadata={
+                    "target": "hosted_repository_runtime",
+                    "scenario": scenario.scenario_key,
+                },
+            )
+            if hasattr(wrapper, "abandon_on_cancel"):
+                # A stopped run's world is never reused: its call seals what it kept without waiting out the agent's reply.
+                wrapper.abandon_on_cancel = self._context.stop_requested
         funding = simulator_funding()
         await _check_text_usage(self._context.usage_reporter, funding)
         started = datetime.now(timezone.utc)
@@ -1630,15 +1710,32 @@ class HostedChatCallRunner:
             await asyncio.to_thread(
                 _set_trial_faults, runtime, faults, deadline, deadlines
             )
-        target = HostedChatTarget(
-            wrapper=wrapper,
-            contract=self._contract,
-            world=target_world,
-            scenario_key=scenario.scenario_key,
-            scenario_id=scenario.scenario_id,
-            door=door,
-        )
-        self.received = target.received
+        target: Any
+        if mcp_driver_kind == "reference_host":
+            from . import hosted_agent
+
+            mcp_host_spec = hosted_agent.REFERENCE_MCP_HOST_SPEC
+            mcp_url = f"{endpoint.address.rstrip('/')}/mcp"
+            # Runs in the trusted chat worker using Agent Command Center; no model key enters the
+            # sandbox. Missing gateway credentials abort with hosted_agent_model_unavailable
+            # (errored, not failed) and never silently fall back to direct.
+            target = hosted_agent.McpAgent(
+                mcp_host_spec,
+                mcp_url,
+                hosted_agent._client(),
+                tool_timeout=target_timeout,
+            )
+            self.received = []
+        else:
+            target = HostedChatTarget(
+                wrapper=wrapper,
+                contract=self._contract,
+                world=target_world,
+                scenario_key=scenario.scenario_key,
+                scenario_id=scenario.scenario_id,
+                door=door,
+            )
+            self.received = target.received
         try:
             # The trial's starting records, after its reset: whether it started from the seed.
             await asyncio.to_thread(self._records.begin, id(runtime), records_dsn)
@@ -1721,6 +1818,7 @@ class HostedChatCallRunner:
                 funding=funding,
                 transcript=transcript,
                 failure=failure,
+                agent_tokens=int(getattr(target, "tokens", 0) or 0),
             )
 
         # Calls the agent made in its own process or against the world's services belong to this attempt: never
@@ -1932,6 +2030,21 @@ class HostedChatCallRunner:
         # Whether the environment's browser was started, and used. Said, not graded: a task may need no browsing, so
         # an unused browser does not change the trial's reading, only what it reports.
         said += browser_notices(runtime)
+        if mcp_driver_kind is not None:
+            mcp_notice: dict[str, Any] = {
+                "code": "mcp_driver",
+                "mcp_driver": mcp_driver_kind,
+            }
+            if mcp_host_spec is not None:
+                mcp_notice["reference_host"] = mcp_host_spec.name
+                mcp_notice["reference_host_digest"] = mcp_host_spec.digest()
+                mcp_notice["message"] = (
+                    f"MCP server driven via {mcp_driver_kind} "
+                    f"({mcp_host_spec.name}, {mcp_host_spec.digest()})."
+                )
+            else:
+                mcp_notice["message"] = "MCP server driven via direct /invoke."
+            said.append(mcp_notice)
         if said:
             transcript.notices = said
         ended = datetime.now(timezone.utc)

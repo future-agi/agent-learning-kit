@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 SURFACE_SUBPROCESS_TIMEOUT_SECONDS = 540.0
 DEFAULT_STREAMLIT_TIMEOUT_SECONDS = SURFACE_SUBPROCESS_TIMEOUT_SECONDS
@@ -566,6 +566,39 @@ class CDPClient:
             pass
 
 
+def turn_verdict(
+    *,
+    now: float,
+    submitted_at: float,
+    idle_since: float | None,
+    running: bool,
+    ever_running: bool,
+    count: int,
+    before: int,
+    assistant_text: str,
+    new_alerts: Any,
+    settle: float,
+    retried_submit: bool = False,
+) -> Literal["wait", "alert", "no_reply", "retry_submit", "never_started"]:
+    """Pure per-poll stall/alert decision for a submitted Streamlit chat turn."""
+    if running or assistant_text:
+        return "wait"
+    has_alerts = bool(new_alerts)
+    if has_alerts or count > before:
+        if idle_since is None:
+            return "wait"
+        elapsed_idle = now - idle_since
+        if has_alerts and elapsed_idle >= max(settle, 2.0):
+            return "alert"
+        if elapsed_idle >= max(settle * 4.0, 10.0):
+            return "no_reply"
+        return "wait"
+    if not ever_running and count == before:
+        if (now - submitted_at) >= max(settle * 4.0, 15.0):
+            return "never_started" if retried_submit else "retry_submit"
+    return "wait"
+
+
 def _extract_new_assistant_text(
     messages: list[dict[str, Any]], before_count: int
 ) -> str:
@@ -755,6 +788,9 @@ class CDPStreamlitDriver:
         time.sleep(0.3)
         cdp.evaluate(_CLICK_SUBMIT_IF_NONEMPTY_JS)
 
+        submitted_at = time.monotonic()
+        ever_running = False
+        retried_submit = False
         last_text = ""
         stable_since: float | None = None
         idle_after_user_since: float | None = None
@@ -765,6 +801,8 @@ class CDPStreamlitDriver:
         while True:
             state = cdp.evaluate(_READ_STREAMLIT_STATE_JS) or {}
             running = bool(state.get("running"))
+            if running:
+                ever_running = True
             messages = state.get("messages")
             messages = messages if isinstance(messages, list) else []
             exceptions = state.get("exceptions")
@@ -795,22 +833,45 @@ class CDPStreamlitDriver:
             if not running and not assistant_text and (new_alerts or last_count > before_count):
                 if idle_after_user_since is None:
                     idle_after_user_since = now
-                elif new_alerts and (now - idle_after_user_since) >= max(settle_seconds, 2.0):
-                    raise RuntimeError(
-                        f"streamlit rendered alert: {new_alerts[-1][:1500]}"
-                    )
-                elif (now - idle_after_user_since) >= max(settle_seconds * 4.0, 10.0):
-                    detail = (
-                        f" alerts={last_alerts[-1][:400]!r}"
-                        if last_alerts
-                        else f" page_text={last_page_text[:400]!r}"
-                    )
-                    raise RuntimeError(
-                        "streamlit finished without an assistant reply "
-                        f"(messages={last_count}, before={before_count}):{detail}"
-                    )
             else:
                 idle_after_user_since = None
+
+            verdict = turn_verdict(
+                now=now,
+                submitted_at=submitted_at,
+                idle_since=idle_after_user_since,
+                running=running,
+                ever_running=ever_running,
+                count=last_count,
+                before=before_count,
+                assistant_text=assistant_text,
+                new_alerts=new_alerts,
+                settle=settle_seconds,
+                retried_submit=retried_submit,
+            )
+            if verdict == "alert":
+                raise RuntimeError(
+                    f"streamlit rendered alert: {new_alerts[-1][:1500]}"
+                )
+            if verdict == "no_reply":
+                detail = (
+                    f" alerts={last_alerts[-1][:400]!r}"
+                    if last_alerts
+                    else f" page_text={last_page_text[:400]!r}"
+                )
+                raise RuntimeError(
+                    "streamlit finished without an assistant reply "
+                    f"(messages={last_count}, before={before_count}):{detail}"
+                )
+            if verdict == "retry_submit":
+                cdp.evaluate(_CLICK_SUBMIT_IF_NONEMPTY_JS)
+                submitted_at = now
+                retried_submit = True
+            elif verdict == "never_started":
+                raise RuntimeError(
+                    "streamlit never started the turn "
+                    f"(running={running}, messages={last_count}, before={before_count})"
+                )
 
             if (
                 not running

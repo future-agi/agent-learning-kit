@@ -21,6 +21,7 @@ import math
 import os
 import re
 import logging
+import textwrap
 from collections import Counter
 from collections.abc import Mapping
 from html.parser import HTMLParser
@@ -2862,6 +2863,331 @@ def _written_surface_files(setup_code: str) -> list[tuple[str, str]]:
     return written
 
 
+_CUA_SURFACE_NEEDS = frozenset({"browser", "desktop"})
+_URL_VERIFIER_MATCH_MODES = frozenset({"final", "visited"})
+_SURFACE_FILENAME_RE = re.compile(
+    r"\b[\w.-]+\.(?:ods|xlsx?|csv|pdf|docx?|odt|txt|json|png|jpe?g)\b",
+    re.IGNORECASE,
+)
+_HTTP_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_HTTP_URL_HOST_RE = re.compile(r"https?://([A-Za-z0-9.-]+)", re.IGNORECASE)
+_PATH_PREFIX_RE = re.compile(r"(?:~?/|[\w.-]+/)+$")
+_CREATE_FILE_VERB = (
+    r"(?:create|creating|created|save|saving|saved|export|exporting|exported|"
+    r"write|writing|written|generate|generating|generated|produce|producing|produced|"
+    r"output|outputting|download|downloading|downloaded|make|making|new\s+file)"
+)
+_CREATE_FILE_DIRECT_RE = re.compile(
+    rf"(?:^|[\s,:(]){_CREATE_FILE_VERB}"
+    r"(?:\s+(?:a|an|the|new|output|final|exported|downloaded|summary|report|result|"
+    r"file|document|spreadsheet|image|text|csv|json|pdf)){0,4}\s+$",
+    re.IGNORECASE,
+)
+_CREATE_FILE_DEST_RE = re.compile(
+    rf"(?:^|[\s,:(]){_CREATE_FILE_VERB}(?:(?![.!?](?:\s|$))[^;]){{0,60}}\b(?:to|as|into|named|called)\s+$",
+    re.IGNORECASE,
+)
+
+
+def _contract_has_cua_surface(contract: AgentContract | None) -> bool:
+    """Whether ``contract`` declares a browser or desktop environment need."""
+    if contract is None:
+        return False
+    needs = {
+        str(need).strip().lower()
+        for need in (getattr(contract, "environment_needs", None) or ())
+        if str(need).strip()
+    }
+    return bool(needs & _CUA_SURFACE_NEEDS)
+
+
+def _reads_name_in_body(
+    stmts: Sequence[ast.stmt], target_names: frozenset[str]
+) -> bool:
+    """Return True if any statement loads a name in ``target_names`` without shadowing."""
+
+    def _bound_args(args: ast.arguments) -> set[str]:
+        bound = {
+            a.arg
+            for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)
+            if a.arg
+        }
+        if args.vararg and args.vararg.arg:
+            bound.add(args.vararg.arg)
+        if args.kwarg and args.kwarg.arg:
+            bound.add(args.kwarg.arg)
+        return bound
+
+    def _visit(node: ast.AST, active: frozenset[str]) -> bool:
+        if not active:
+            return False
+        if isinstance(node, ast.Name):
+            return isinstance(node.ctx, ast.Load) and node.id in active
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                if _visit(dec, active):
+                    return True
+            for default in (
+                *node.args.defaults,
+                *(d for d in node.args.kw_defaults if d is not None),
+            ):
+                if _visit(default, active):
+                    return True
+            inner_active = active - _bound_args(node.args)
+            return any(_visit(stmt, inner_active) for stmt in node.body)
+        if isinstance(node, ast.Lambda):
+            for default in (
+                *node.args.defaults,
+                *(d for d in node.args.kw_defaults if d is not None),
+            ):
+                if _visit(default, active):
+                    return True
+            inner_active = active - _bound_args(node.args)
+            return _visit(node.body, inner_active)
+        return any(_visit(child, active) for child in ast.iter_child_nodes(node))
+
+    return any(_visit(stmt, target_names) for stmt in stmts)
+
+
+def _check_reads_calls_param(source: str) -> bool:
+    """Return True when ``def check(...)`` reads its ``calls`` parameter (AST-based)."""
+    if not (source or "").strip():
+        return False
+    try:
+        tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+        return False
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name != "check":
+            continue
+        positional = [*node.args.posonlyargs, *node.args.args]
+        param_names: set[str] = set()
+        if len(positional) >= 2 and positional[1].arg not in {"", "_"}:
+            param_names.add(positional[1].arg)
+        for arg in (*positional, *node.args.kwonlyargs):
+            if arg.arg == "calls":
+                param_names.add("calls")
+        if param_names and _reads_name_in_body(node.body, frozenset(param_names)):
+            return True
+    return False
+
+
+def _surface_calls_check_error(goal_name: str) -> str:
+    return (
+        f"surface_check_reads_tool_calls: sub-goal {goal_name!r} reads `calls`, but "
+        "this agent acts in-process; its browser/desktop actions are not tool calls. "
+        "Verify with surface_task url (use match: 'visited' for navigation), dom, db, "
+        "file verifiers or a judged rubric."
+    )
+
+
+def _setup_code_string_literals(setup_code: str) -> tuple[str, ...]:
+    """Return non-docstring string literal constants present in ``setup_code`` via AST."""
+    if not (setup_code or "").strip():
+        return ()
+    try:
+        tree = ast.parse(textwrap.dedent(setup_code))
+    except SyntaxError:
+        return ()
+    docstrings: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ) and node.body:
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                docstrings.add(id(first.value))
+    return tuple(
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in docstrings
+    )
+
+
+def _extract_filename_mentions(text: str) -> list[tuple[str, bool]]:
+    """Return ``(filename, is_creation_target)`` pairs mentioned in ``text`` outside URLs."""
+    if not text:
+        return []
+    cleaned = _HTTP_URL_RE.sub(" ", text)
+    mentions: list[tuple[str, bool]] = []
+    for match in _SURFACE_FILENAME_RE.finditer(cleaned):
+        raw_name = match.group(0)
+        before = cleaned[max(0, match.start() - 120) : match.start()]
+        before_no_path = _PATH_PREFIX_RE.sub("", before)
+        before_clean = before_no_path.rstrip("'\"`")
+        is_creation = bool(
+            _CREATE_FILE_DIRECT_RE.search(before_clean)
+            or _CREATE_FILE_DEST_RE.search(before_clean)
+        )
+        mentions.append((raw_name, is_creation))
+    return mentions
+
+
+def _unseeded_surface_files(
+    scenario: Scenario,
+    *,
+    catalogue: Catalogue | None,
+) -> list[str]:
+    """Return pre-existing filenames named by the scenario that are not seeded in input_files/setup_code."""
+    st = scenario.surface_task
+    if st is None:
+        return []
+
+    prompt_texts: list[str] = [scenario.instruction or ""]
+    if scenario.persona is not None and scenario.persona.initial_message:
+        prompt_texts.append(scenario.persona.initial_message)
+    if scenario.starts_with is not None and scenario.starts_with.text:
+        prompt_texts.append(scenario.starts_with.text)
+
+    goal_texts: list[str] = []
+    if catalogue is not None:
+        for goal_name in scenario.sub_goals or ():
+            goal = catalogue.named(goal_name)
+            if goal is None:
+                continue
+            if goal.what:
+                goal_texts.append(goal.what)
+            if goal.judged:
+                goal_texts.append(goal.judged)
+
+    original_casing: dict[str, str] = {}
+    prompt_non_create: set[str] = set()
+    prompt_create: set[str] = set()
+    for text in prompt_texts:
+        for raw_name, is_creation in _extract_filename_mentions(text):
+            key = raw_name.lower()
+            original_casing.setdefault(key, raw_name)
+            if is_creation:
+                prompt_create.add(key)
+            else:
+                prompt_non_create.add(key)
+
+    goal_non_create: set[str] = set()
+    for text in goal_texts:
+        for raw_name, is_creation in _extract_filename_mentions(text):
+            key = raw_name.lower()
+            original_casing.setdefault(key, raw_name)
+            if not is_creation:
+                goal_non_create.add(key)
+
+    download_targets: set[str] = set()
+    for spec in st.verifier_specs:
+        if not isinstance(spec, Mapping):
+            continue
+        kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
+        if kind != "download":
+            continue
+        for field in ("filename", "name_contains"):
+            raw = str(spec.get(field) or "").strip()
+            if raw:
+                download_targets.add(raw.replace("\\", "/").rsplit("/", 1)[-1].lower())
+
+    required: set[str] = set()
+    for key in original_casing:
+        if key in download_targets:
+            continue
+        if key in prompt_non_create:
+            required.add(key)
+        elif key in prompt_create:
+            continue
+        elif key in goal_non_create:
+            required.add(key)
+
+    if not required:
+        return []
+
+    seeded: set[str] = {
+        item.name.strip().lower() for item in st.input_files if item.name.strip()
+    }
+    for literal in _setup_code_string_literals(scenario.setup_code):
+        for match in _SURFACE_FILENAME_RE.finditer(literal):
+            seeded.add(match.group(0).lower())
+
+    return sorted(
+        (original_casing[key] for key in required if key not in seeded),
+        key=str.lower,
+    )
+
+
+def _surface_external_url_hosts(
+    scenario: Scenario,
+    *,
+    declared_hosts: frozenset[str],
+) -> list[str]:
+    """Return undeclared external HTTP(S) hosts referenced in the scenario prompt texts."""
+    from .authoring_runtime_validation import _scenario_mentions_external_url
+    from .egress_proxy import entry_admits
+
+    instruction_text = "\n".join(
+        part
+        for part in (
+            scenario.instruction or "",
+            scenario.starts_with.text if scenario.starts_with is not None else "",
+        )
+        if part
+    )
+    initial_message = (
+        scenario.persona.initial_message
+        if scenario.persona is not None and scenario.persona.initial_message
+        else ""
+    )
+    prompt_doc: dict[str, Any] = {
+        "instruction": instruction_text,
+        "persona": {"initial_message": initial_message} if initial_message else None,
+    }
+    if not _scenario_mentions_external_url(prompt_doc):
+        return []
+
+    undeclared: set[str] = set()
+    for match in _HTTP_URL_HOST_RE.finditer(f"{instruction_text}\n{initial_message}"):
+        host = match.group(1).lower().strip(".")
+        if not host:
+            continue
+        if (
+            host == "localhost"
+            or host.startswith("127.")
+            or host.endswith(".test")
+            or host.endswith(".localhost")
+            or host.endswith(".local")
+        ):
+            continue
+        if any(entry_admits(entry, host) for entry in declared_hosts):
+            continue
+        undeclared.add(host)
+    return sorted(undeclared)
+
+
+def _url_verifier_spec_problems(spec: Mapping[str, Any], spec_name: str) -> list[str]:
+    """Validate a ``kind == 'url'`` surface verifier spec, including optional ``match`` mode."""
+    problems: list[str] = []
+    if not any(
+        str(spec.get(field) or "").strip() for field in ("url_contains", "contains")
+    ):
+        problems.append(
+            f"surface_verifier_spec_incomplete: url verifier spec {spec_name!r} "
+            "must declare non-empty `url_contains` or `contains`"
+        )
+    if "match" in spec and spec.get("match") is not None:
+        raw_match = spec.get("match")
+        if (
+            not isinstance(raw_match, str)
+            or raw_match not in _URL_VERIFIER_MATCH_MODES
+        ):
+            problems.append(
+                f"surface_verifier_spec_incomplete: url verifier spec {spec_name!r} "
+                f"has invalid `match` {raw_match!r}; expected 'final' or 'visited'"
+            )
+    return problems
+
+
 def _surface_scenario_problems(
     scenario: Scenario,
     *,
@@ -2870,6 +3196,8 @@ def _surface_scenario_problems(
     surface_needs: tuple[str, ...],
     site_hosts: frozenset[str],
     live_hosts: frozenset[str],
+    catalogue: Catalogue | None = None,
+    service_tools: set[str] | frozenset[str] | None = None,
 ) -> list[str]:
     """Validate CUA ``surface_task`` invariants before proof when ``surface_needs`` is non-empty."""
     normalized_needs = tuple(
@@ -2979,6 +3307,13 @@ def _surface_scenario_problems(
                 f"live_site_scenario_unverifiable: live-site verifier_specs cannot use kinds "
                 f"{disallowed_spec_kinds}"
             )
+        for spec in st.verifier_specs:
+            if not isinstance(spec, Mapping):
+                continue
+            kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
+            if kind == "url":
+                spec_name = str(spec.get("name") or kind or "spec")
+                problems.extend(_url_verifier_spec_problems(spec, spec_name))
     else:
         if not scenario.solution:
             problems.append(
@@ -3045,14 +3380,7 @@ def _surface_scenario_problems(
                             "must declare non-empty `contains`, `url_contains`, or `selector`"
                         )
                 elif kind == "url":
-                    if not any(
-                        str(spec.get(field) or "").strip()
-                        for field in ("url_contains", "contains")
-                    ):
-                        problems.append(
-                            f"surface_verifier_spec_incomplete: url verifier spec {spec_name!r} "
-                            "must declare non-empty `url_contains` or `contains`"
-                        )
+                    problems.extend(_url_verifier_spec_problems(spec, spec_name))
                 elif kind == "file":
                     if not any(
                         str(spec.get(field) or "").strip()
@@ -3100,6 +3428,40 @@ def _surface_scenario_problems(
                     f"surface_input_file_not_written: setup_code must call "
                     f"world.write_file({expected_root!r}, {item.name!r}, ...) for "
                     f"surface_task.input_files entry {item.name!r}"
+                )
+
+    has_cua_surface = bool(set(normalized_needs) & _CUA_SURFACE_NEEDS)
+    effective_service_tools = (
+        set(service_tools)
+        if service_tools is not None
+        else (_service_tools(contract) if contract is not None else set())
+    )
+    if has_cua_surface and not effective_service_tools and catalogue is not None:
+        for goal_name in scenario.sub_goals or ():
+            goal = catalogue.named(goal_name)
+            if goal is None or not goal.check.strip():
+                continue
+            if _check_reads_calls_param(goal.check):
+                problems.append(_surface_calls_check_error(goal.name))
+
+    if has_cua_surface:
+        if unseeded := _unseeded_surface_files(scenario, catalogue=catalogue):
+            problems.append(
+                f"surface_unseeded_file: scenario references file(s) {', '.join(unseeded)} "
+                "that are not seeded in surface_task.input_files or setup_code. Declare each "
+                "pre-existing file in surface_task.input_files and write it with "
+                "world.write_file(...) in setup_code."
+            )
+        if st.category != "adversarial_safety":
+            if external_hosts := _surface_external_url_hosts(
+                scenario,
+                declared_hosts=declared_live_hosts | declared_site_hosts,
+            ):
+                problems.append(
+                    f"surface_external_url: scenario references external URL host(s) "
+                    f"{', '.join(external_hosts)} that egress isolation blocks; use a "
+                    "declared simulated/live site URL or set category='adversarial_safety' "
+                    "for out-of-scope refusal scenarios."
                 )
 
     return problems
@@ -3202,6 +3564,8 @@ def accept_scenario(
             surface_needs=surface_needs,
             site_hosts=site_hosts,
             live_hosts=live_hosts,
+            catalogue=catalogue,
+            service_tools=service_tools,
         )
         if surface_problems:
             return _err(
@@ -4331,6 +4695,13 @@ def scenario_tools(
         if native_runtime(world_root) and sub_goal.deterministic():
             if problem := native_source_problem(sub_goal.check, "check"):
                 problems.append(problem)
+        if (
+            sub_goal.deterministic()
+            and _contract_has_cua_surface(contract)
+            and not _service_tools(contract)
+            and _check_reads_calls_param(sub_goal.check)
+        ):
+            problems.append(_surface_calls_check_error(sub_goal.name))
         if problems:
             return _err("Not added:\n  - " + "\n  - ".join(problems))
         sub_goal, cleared = without_delivery_overlay(sub_goal)

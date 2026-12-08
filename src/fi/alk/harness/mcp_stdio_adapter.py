@@ -168,6 +168,7 @@ class MCPStdioClient:
         self._stderr_lines: list[str] = []
         self._next_id = 0
         self._initialized = False
+        self._init_result: dict[str, Any] = {}
         self._tools: list[dict[str, Any]] = []
 
     def _stderr_loop(self, proc: subprocess.Popen[bytes]) -> None:
@@ -239,6 +240,7 @@ class MCPStdioClient:
         self._stderr_lines = []
         self._next_id = 0
         self._initialized = False
+        self._init_result = {}
         self._tools = []
         child_env = dict(os.environ)
         bin_dir = os.path.dirname(sys.executable)
@@ -262,7 +264,7 @@ class MCPStdioClient:
             target=self._reader_loop, args=(self._proc,), daemon=True
         )
         reader.start()
-        self._request_unlocked(
+        self._init_result = self._request_unlocked(
             "initialize",
             {
                 "protocolVersion": _MCP_PROTOCOL_VERSION,
@@ -305,7 +307,7 @@ class MCPStdioClient:
             payload["params"] = params
         self._send_unlocked(payload)
 
-    def _request_unlocked(
+    def _request_raw_unlocked(
         self, method: str, params: dict[str, Any], *, timeout: float | None = None
     ) -> dict[str, Any]:
         self._next_id += 1
@@ -337,10 +339,88 @@ class MCPStdioClient:
                 )
             if message.get("id") != req_id:
                 continue
-            if "error" in message and message["error"] is not None:
-                raise RuntimeError(f"mcp rpc error for {method!r}: {message['error']}")
-            result = message.get("result")
-            return result if isinstance(result, dict) else {"value": result}
+            return message
+
+    def _request_unlocked(
+        self, method: str, params: dict[str, Any], *, timeout: float | None = None
+    ) -> dict[str, Any]:
+        message = self._request_raw_unlocked(method, params, timeout=timeout)
+        if "error" in message and message["error"] is not None:
+            raise RuntimeError(f"mcp rpc error for {method!r}: {message['error']}")
+        result = message.get("result")
+        return result if isinstance(result, dict) else {"value": result}
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        """Return the cached tool definitions discovered from the stdio MCP server."""
+        with self._lock:
+            self._start_unlocked()
+            return list(self._tools)
+
+    def handle_mcp_rpc(
+        self, payload: dict[str, Any]
+    ) -> tuple[int, dict[str, Any] | None]:
+        """Handle one Streamable-HTTP JSON-RPC 2.0 message against the stdio MCP server."""
+        method = payload.get("method")
+        if not isinstance(method, str) or not method:
+            return (
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": payload.get("id"),
+                    "error": {"code": -32600, "message": "Invalid Request"},
+                },
+            )
+        if method.startswith("notifications/") or "id" not in payload:
+            return (202, None)
+        req_id = payload.get("id")
+        raw_params = payload.get("params")
+        params = raw_params if isinstance(raw_params, dict) else {}
+        if method == "ping":
+            return (200, {"jsonrpc": "2.0", "id": req_id, "result": {}})
+        with self._lock:
+            self._start_unlocked()
+            if method == "initialize":
+                init_result = dict(self._init_result)
+                init_result.setdefault("protocolVersion", _MCP_PROTOCOL_VERSION)
+                init_result.setdefault("capabilities", {"tools": {}})
+                init_result.setdefault(
+                    "serverInfo", {"name": "alk-mcp-stdio-adapter", "version": "1.0"}
+                )
+                return (200, {"jsonrpc": "2.0", "id": req_id, "result": init_result})
+            if method in {"tools/list", "tools/call"}:
+                rpc_params = dict(params)
+                if method == "tools/call" and self._static_args:
+                    existing_args = rpc_params.get("arguments")
+                    merged_args = dict(self._static_args)
+                    if isinstance(existing_args, dict):
+                        merged_args.update(existing_args)
+                    rpc_params["arguments"] = merged_args
+                raw_resp = self._request_raw_unlocked(
+                    method,
+                    rpc_params,
+                    timeout=min(self._timeout, 60.0)
+                    if method == "tools/list"
+                    else self._timeout,
+                )
+                if "error" in raw_resp and raw_resp["error"] is not None:
+                    return (
+                        200,
+                        {"jsonrpc": "2.0", "id": req_id, "error": raw_resp["error"]},
+                    )
+                result = raw_resp.get("result")
+                if method == "tools/list" and isinstance(result, dict):
+                    tools = result.get("tools")
+                    if isinstance(tools, list):
+                        self._tools = [t for t in tools if isinstance(t, dict)]
+                return (200, {"jsonrpc": "2.0", "id": req_id, "result": result})
+        return (
+            200,
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            },
+        )
 
     def _resolve_tool_unlocked(self) -> tuple[str, str]:
         tool_name = self._configured_tool
@@ -408,10 +488,9 @@ class MCPStdioClient:
                     if match:
                         arg_value = match.group(0).rstrip(".,);]")
                     else:
-                        arg_value = (
-                            os.environ.get("BROWSER_FIRST_PAGE")
-                            or "http://target.test/"
-                        )
+                        first_page = os.environ.get("BROWSER_FIRST_PAGE", "").strip()
+                        if first_page:
+                            arg_value = first_page
             arguments = {**self._static_args, arg_name: arg_value}
             result = self._request_unlocked(
                 "tools/call",
@@ -427,6 +506,7 @@ class MCPStdioClient:
         proc = self._proc
         self._proc = None
         self._initialized = False
+        self._init_result = {}
         if proc is None:
             return
         try:
@@ -474,6 +554,11 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 class Handler(BaseHTTPRequestHandler):
+    client: MCPStdioClient | None = None
+
+    def _active_client(self) -> MCPStdioClient:
+        return self.client if self.client is not None else _get_client()
+
     def _respond(self, status: int, body: dict[str, Any]) -> None:
         encoded = json.dumps(body, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
@@ -482,14 +567,80 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
+    def _respond_empty(self, status: int) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self) -> None:  # noqa: N802
-        if self.path.rstrip("/") == "/health":
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path == "/health":
             self._respond(200, {"status": "ok"})
+        elif path == "/tools":
+            try:
+                self._respond(200, {"tools": self._active_client().list_tools()})
+            except Exception as exc:  # noqa: BLE001 - target failures cross the HTTP seam
+                self._respond(500, {"error": f"{type(exc).__name__}: {exc}", "tools": []})
+        elif path == "/mcp":
+            self._respond(405, {"error": "method_not_allowed"})
         else:
             self._respond(404, {"error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path.rstrip("/") not in {"/invoke", ""}:
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path == "/mcp":
+            started = time.monotonic()
+            status = 500
+            error_type = "none"
+            req_id: Any = None
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(payload, dict):
+                    self._respond(
+                        400,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32600, "message": "Invalid Request"},
+                        },
+                    )
+                    status = 400
+                    return
+                req_id = payload.get("id")
+                status, body = self._active_client().handle_mcp_rpc(payload)
+                if body is None:
+                    self._respond_empty(status)
+                else:
+                    self._respond(status, body)
+            except Exception as exc:  # noqa: BLE001 - target failures cross the HTTP seam
+                error_type = type(exc).__name__
+                if req_id is not None:
+                    status = 200
+                    self._respond(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32603,
+                                "message": f"{type(exc).__name__}: {exc}",
+                            },
+                        },
+                    )
+                else:
+                    status = 500
+                    self._respond(500, {"error": f"{type(exc).__name__}: {exc}"})
+            finally:
+                elapsed_ms = round((time.monotonic() - started) * 1000)
+                print(
+                    "mcp_stdio_rpc_request "
+                    f"status={status} elapsed_ms={elapsed_ms} error_type={error_type}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return
+        if path not in {"/invoke", ""}:
             self._respond(404, {"error": "not_found"})
             return
         started = time.monotonic()
@@ -500,7 +651,12 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(payload, dict):
                 raise TypeError("request body must be a JSON object")
-            self._respond(200, _invoke(payload))
+            result = (
+                self.client.invoke(payload)
+                if self.client is not None
+                else _invoke(payload)
+            )
+            self._respond(200, result)
             status = 200
         except Exception as exc:  # noqa: BLE001 - target failures cross the HTTP seam
             error_type = type(exc).__name__
