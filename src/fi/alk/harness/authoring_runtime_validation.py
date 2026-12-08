@@ -1279,6 +1279,26 @@ def _readiness_probe_timeout_and_headers(
     return target_timeout, None
 
 
+def _readiness_probe_opening_message(contract) -> str:
+    """Choose a bounded readiness probe prompt for non-conversational CUA agents.
+
+    Bare ``"Hello"`` works for conversational chat assistants, but task-execution
+    browser/desktop CUA harnesses whose system prompt requires acting on a screen
+    or lab will loop exploring the interface until their turn budget is exhausted
+    when given no bounded instruction.
+    """
+    needs = {
+        str(need).strip().lower()
+        for need in (getattr(contract, "environment_needs", ()) or ())
+    }
+    if not getattr(contract, "conversational", True) and needs & {"browser", "desktop"}:
+        return (
+            "Readiness check: inspect the current screen or page once, do not move "
+            "or modify any items, and reply briefly confirming what you see."
+        )
+    return "Hello"
+
+
 async def _probe_runtime_readiness(
     *,
     job,
@@ -1325,7 +1345,7 @@ async def _probe_runtime_readiness(
             await probe_chat_ingress(
                 interface=interface,
                 endpoint=endpoint.address,
-                opening_message="Hello",
+                opening_message=_readiness_probe_opening_message(contract),
                 authoring=authoring,
                 candidate_hash=receipt["candidate_hash"],
                 bundle_digest=manifest.digest,
