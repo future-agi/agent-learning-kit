@@ -79,8 +79,35 @@ def _runtime_snapshot(job) -> str | None:
     return os.environ.get("ALK_DAYTONA_SNAPSHOT") or None
 
 
-def _representative_chat_scenario(scenarios, bundle: Path):
-    """Prefer the generated workflow that exercises the broadest real tool surface."""
+def _scenario_mentions_external_url(document: Mapping[str, Any]) -> bool:
+    """Whether a scenario prompt/instruction references an external http(s) URL (not *.test / localhost)."""
+    import re
+
+    persona = document.get("persona")
+    texts = [
+        str(document.get("instruction") or ""),
+        str(persona.get("initial_message") or "") if isinstance(persona, Mapping) else "",
+    ]
+    for match in re.finditer(r"https?://([A-Za-z0-9.-]+)", "\n".join(texts)):
+        host = match.group(1).lower()
+        if not (
+            host == "localhost"
+            or host.startswith("127.")
+            or host.endswith(".test")
+            or host.endswith(".localhost")
+            or host.endswith(".local")
+        ):
+            return True
+    return False
+
+
+def _representative_chat_candidates(scenarios, bundle: Path) -> list[Any]:
+    """Rank representative scenarios for seal chat verification.
+
+    Prefers scenarios that exercise a broad real tool surface while deprioritizing
+    scenarios whose prompt references an external (non-.test) URL that egress isolation
+    will block during single-scenario seal verification.
+    """
 
     from .chat_call_runner import _scenario_document
 
@@ -90,21 +117,29 @@ def _representative_chat_scenario(scenarios, bundle: Path):
         if getattr(scenario, "requires_tool_evidence", False)
     ]
     if not candidates:
-        return scenarios[0]
+        return list(scenarios[:3])
 
     def workflow_strength(scenario):
         source_key = (
             getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
         )
-        solution = _scenario_document(bundle, source_key).get("solution", [])
+        doc = _scenario_document(bundle, source_key)
+        solution = doc.get("solution", [])
         tools = [
             step.get("tool")
             for step in solution
             if isinstance(step, dict) and isinstance(step.get("tool"), str)
         ]
-        return len(set(tools)), len(tools)
+        no_external = 0 if _scenario_mentions_external_url(doc) else 1
+        return no_external, len(set(tools)), len(tools)
 
-    return max(candidates, key=workflow_strength)
+    return sorted(candidates, key=workflow_strength, reverse=True)
+
+
+def _representative_chat_scenario(scenarios, bundle: Path):
+    """Prefer the generated workflow that exercises the broadest real tool surface."""
+
+    return _representative_chat_candidates(scenarios, bundle)[0]
 
 
 def _world_isolation_status(build_output: dict):
@@ -1980,37 +2015,68 @@ async def validate_once(
                             "environment",
                             "Chat readiness requires a representative scenario",
                         )
-                    representative = _representative_chat_scenario(scenarios, bundle)
-                    await check_setup(representative, [])
+                    candidates = _representative_chat_candidates(scenarios, bundle)
+                    representative = candidates[0]
                     endpoint = runtime.endpoints.get("target_http")
                     if endpoint is None:
                         raise RuntimeValidationError(
                             "runtime",
                             "generated_runtime_plan_invalid: target_http is absent",
                         )
-                    source_key = (
-                        getattr(representative, "source_scenario_key", None)
-                        or representative.scenario_key
-                    )
-                    document = _with_scenario_edits(
-                        _scenario_document(bundle, source_key), job.metadata, source_key
-                    )
                     if getattr(representative, "requires_tool_evidence", False):
-                        await probe_chat_workflow(
-                            job=job,
-                            source=source,
-                            bundle=bundle,
-                            authoring=authoring,
-                            work_directory=work,
-                            runtime=runtime,
-                            scenario=representative,
-                            candidate_hash=_generic_candidate_hash(source, authoring),
-                            bundle_digest=manifest.digest,
-                            secret_values=target_secret_values,
-                            redaction_values=redaction_values,
-                            evidence_seam=manifest.runtime.evidence_seam,
-                        )
+                        last_workflow_exc: Exception | None = None
+                        for candidate in candidates[:3]:
+                            representative = candidate
+                            await check_setup(representative, [])
+                            try:
+                                await probe_chat_workflow(
+                                    job=job,
+                                    source=source,
+                                    bundle=bundle,
+                                    authoring=authoring,
+                                    work_directory=work,
+                                    runtime=runtime,
+                                    scenario=representative,
+                                    candidate_hash=_generic_candidate_hash(
+                                        source, authoring
+                                    ),
+                                    bundle_digest=manifest.digest,
+                                    secret_values=target_secret_values,
+                                    redaction_values=redaction_values,
+                                    evidence_seam=manifest.runtime.evidence_seam,
+                                )
+                                last_workflow_exc = None
+                                break
+                            except RuntimeValidationError as exc:
+                                last_workflow_exc = exc
+                                diag_codes = {
+                                    getattr(d, "code", "")
+                                    for d in (exc.diagnostics or ())
+                                }
+                                if not (
+                                    diag_codes
+                                    & {"chat_ingress_timeout", "chat_target_failed"}
+                                ) or candidate is candidates[:3][-1]:
+                                    raise
+                                logger.warning(
+                                    "seal chat workflow probe failed on %s (%s); trying next representative scenario",
+                                    representative.scenario_key,
+                                    ", ".join(sorted(diag_codes)) or type(exc).__name__,
+                                )
+                                await provider.reset(runtime, work_directory=work)
+                        if last_workflow_exc is not None:
+                            raise last_workflow_exc
                     else:
+                        await check_setup(representative, [])
+                        source_key = (
+                            getattr(representative, "source_scenario_key", None)
+                            or representative.scenario_key
+                        )
+                        document = _with_scenario_edits(
+                            _scenario_document(bundle, source_key),
+                            job.metadata,
+                            source_key,
+                        )
                         since = time.time()
                         probe_timeout, probe_headers = (
                             _readiness_probe_timeout_and_headers(
