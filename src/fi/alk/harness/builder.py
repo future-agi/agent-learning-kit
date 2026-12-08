@@ -325,7 +325,7 @@ def suite_server(
     async def check_health(args: dict[str, Any]) -> dict[str, Any]:
         current = contract_of(out)
         problems = await asyncio.to_thread(
-            suite_health, current, out, kept, prove_all=bool(args.get("prove")), sealed=sealed
+            suite_health, current, out, list(kept), prove_all=bool(args.get("prove")), sealed=sealed
         )
         return _ok("Healthy: nothing broken found." if not problems else "\n".join(problems))
 
