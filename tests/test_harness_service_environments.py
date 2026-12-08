@@ -3526,6 +3526,7 @@ def test_devices_under_reservations_is_still_a_host_device():
         )
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every link")
 def test_a_link_this_user_cannot_follow_is_refused(tmp_path):
     """``/proc/1/root`` is a link only root may read, and the daemon runs as root."""
     (tmp_path / "up").symlink_to("/proc/1/root")
@@ -3549,3 +3550,77 @@ def test_a_path_that_cannot_be_resolved_is_refused(tmp_path, monkeypatch):
     for fields in ({"volumes": ["./locked:/h:ro"]}, {"env_file": ["locked/.env"]}):
         with pytest.raises(ProvisionError, match="forbidden host access"):
             _validate_compose_security(_svc(**fields), str(tmp_path))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches every folder")
+def test_a_link_behind_a_folder_this_user_cannot_search_is_refused(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "link").symlink_to("/var/run/docker.sock")
+    vault.chmod(0o000)
+    try:
+        for fields in ({"volumes": ["./vault/link:/h"]}, {"env_file": ["vault/link"]}):
+            with pytest.raises(ProvisionError, match="forbidden host access"):
+                _validate_compose_security(_svc(**fields), str(tmp_path))
+    finally:
+        vault.chmod(0o700)
+
+
+def test_a_link_that_loops_is_refused(tmp_path):
+    (tmp_path / "loop").symlink_to("loop")
+    with pytest.raises(ProvisionError, match="forbidden host access"):
+        _validate_compose_security(_svc(env_file=["loop"]), str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        {"cache_to": ["type=local,dest=./sub/link/../taken"]},
+        {"cache_from": ["type=local,src=./sub/link/../taken"]},
+        {"dockerfile": "./sub/link/../taken"},
+    ],
+    ids=["cache_to", "cache_from", "dockerfile"],
+)
+def test_a_path_that_climbs_out_through_a_link_is_refused(tmp_path, build):
+    source = tmp_path / "job"
+    (source / "sub").mkdir(parents=True)
+    (tmp_path / "outside" / "deep").mkdir(parents=True)
+    (source / "sub" / "link").symlink_to(tmp_path / "outside" / "deep")
+    with pytest.raises(ProvisionError, match=f"agent: build.{next(iter(build))}"):
+        _validate_compose_security(
+            _svc(build={"context": ".", **build}), str(source)
+        )
+
+
+@pytest.mark.parametrize("key", ["secrets", "cache_from", "cache_to"])
+def test_a_build_list_that_is_a_number_is_refused(tmp_path, key):
+    with pytest.raises(ProvisionError, match=f"agent: build.{key}"):
+        _validate_compose_security(
+            _svc(build={"context": ".", key: 5}), str(tmp_path)
+        )
+
+
+def test_the_override_that_resets_env_file_leaves_nothing_to_check(
+    tmp_path, monkeypatch
+):
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        "services:\n  agent:\n    image: x\n    env_file: .env.local\n",
+        override='services:\n  "agent":\n    env_file: !reset []\n',
+    )
+    _validate_compose_security(config, source=tmp_path)
+
+
+def test_a_reset_in_the_submitted_files_is_not_the_harness_override(
+    tmp_path, monkeypatch
+):
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        "include:\n  - inner.yml\nservices:\n  agent:\n    env_file: !reset []\n",
+        extra={"inner.yml": "services:\n  agent:\n    env_file: /etc/hosts\n"},
+    )
+    with pytest.raises(ProvisionError, match="agent: env_file could not be checked"):
+        _validate_compose_security(config, source=tmp_path)
+
