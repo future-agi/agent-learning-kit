@@ -210,3 +210,40 @@ def test_the_field_and_the_reading_ask_for_the_answer_outright(tmp_path):
             "load_dotenv",
         ):
             assert form in text, form
+
+
+@pytest.mark.parametrize(
+    "execution",
+    [pytest.param({}, id="left-out"), pytest.param({"execution": "auto"}, id="auto")],
+)
+def test_beside_a_compose_file_left_to_the_build_the_service_name_answers(
+    tmp_path, source, execution
+):
+    # The build runs the repository's Compose file, and the process is then its service.
+    (source / "docker-compose.yml").write_text(
+        "services:\n  web:\n    build: .\n", encoding="utf-8"
+    )
+    destination = tmp_path / "out"
+    submit = submitter(destination, source)
+
+    asked = submit(payload(**execution))
+
+    assert ASKED in text_of(asked)
+    assert "under the selected service's name" in text_of(asked)
+    assert 'under "agent"' not in text_of(asked)
+
+    fresh = submitter(tmp_path / "again", source)
+    result = fresh(payload(**execution, required_environment={"web": ["OPENAI_API_KEY"]}))
+    assert not result.get("is_error"), result
+
+
+def test_a_native_runtime_beside_a_compose_file_still_runs_as_agent(tmp_path, source):
+    (source / "docker-compose.yml").write_text(
+        "services:\n  web:\n    build: .\n", encoding="utf-8"
+    )
+
+    asked = submitter(tmp_path / "out", source)(
+        payload(execution="native", required_environment={"web": ["OPENAI_API_KEY"]})
+    )
+
+    assert 'under "agent"' in text_of(asked)

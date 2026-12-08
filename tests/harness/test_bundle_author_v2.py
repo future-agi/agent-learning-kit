@@ -2290,7 +2290,8 @@ def test_an_app_authored_as_compose_is_observed_for_its_hand_offs_behind_the_too
     assert any("framework instrumentors" in " ".join(command) for command in agent.build_commands)
 
 
-def test_a_native_contract_with_no_tools_api_in_its_compose_stays_native(tmp_path: Path) -> None:
+@pytest.mark.parametrize("answer", [{}, {"agent": []}], ids=["no-answer", "needs-nothing"])
+def test_a_native_contract_with_no_tools_api_in_its_compose_stays_native(tmp_path: Path, answer: dict) -> None:
     import shutil
 
     source = tmp_path / "returns"
@@ -2302,6 +2303,7 @@ def test_a_native_contract_with_no_tools_api_in_its_compose_stays_native(tmp_pat
         "language": "python", "execution": "native", "command": ["python", "agent.py"],
         "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
                       "path": "/v1/chat/completions", "health_path": "/health"},
+        "required_environment": answer,
     }
     dependencies = [{"name": "returns_ledger", "kind": "service", "engine": "http",
                      "reached": {"dsn_env": "RETURNS_API_URL"}, "used_by": ["get_order"]}]

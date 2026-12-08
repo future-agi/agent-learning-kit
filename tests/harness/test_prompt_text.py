@@ -368,3 +368,88 @@ def test_a_file_is_walked_once_for_all_the_parts_it_holds(tmp_path, monkeypatch)
     assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
     assert as_text == ["\n\n".join(f"Part {number}." for number in range(50))]
     assert len(walks) == 1
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        r"Say \"hi\" and stop.",
+        r"A tab:\tdone.",
+        r"Use \\n for breaks.",
+        "This line goes on \\",
+    ],
+    ids=["quote", "tab", "backslash", "continuation"],
+)
+def test_lines_inside_a_string_stay_as_written_when_an_escape_changes_them(tmp_path, line) -> None:
+    source = f'PROMPT = """\n{line}\nLast.\n"""\n'
+
+    excerpt, as_text = copied(tmp_path, source, 2, 3)
+
+    assert as_text == []
+    assert excerpt == as_written(source, 2, 3)
+
+
+def test_lines_inside_a_raw_string_are_its_text_backslashes_and_all(tmp_path) -> None:
+    source = 'PROMPT = r"""\nUse \\n for breaks.\nLast.\n"""\n'
+
+    assert copied(tmp_path, source, 2, 3)[1] == [as_written(source, 2, 3)]
+
+
+def test_lines_inside_strings_joined_over_lines_stay_as_written(tmp_path) -> None:
+    source = 'PROMPT = (\n    "first "\n    "second "\n    "third"\n)\n'
+
+    assert copied(tmp_path, source, 3, 3)[1] == []
+
+
+def test_a_long_string_is_tokenized_once_for_all_the_parts_inside_it(tmp_path, monkeypatch) -> None:
+    from fi.alk.harness import prompt_text
+
+    reads: list[object] = []
+    real = prompt_text.tokenize.generate_tokens
+    monkeypatch.setattr(
+        prompt_text.tokenize,
+        "generate_tokens",
+        lambda readline: reads.append(readline) or real(readline),
+    )
+    body = "".join(f"Part {number}.\n" for number in range(50))
+    (tmp_path / "persona.py").write_text(f'PROMPT = """\n{body}"""\n', encoding="utf-8")
+    contract = AgentContract(
+        agent="a",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="persona.py", start_line=line, end_line=line) for line in range(2, 52)
+        ],
+    )
+    as_text: list[str] = []
+
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert as_text == ["\n\n".join(f"Part {number}." for number in range(50))]
+    assert len(reads) == 1
+
+
+def test_lines_that_never_held_the_quote_do_not_replace_it_with_their_text(tmp_path) -> None:
+    (tmp_path / "agent.py").write_text(
+        'PROMPT = "Answer in one short sentence, politely."\n', encoding="utf-8"
+    )
+    quote = "You are a travel planner who books flights."
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=tmp_path)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+    call = {
+        "agent": "support",
+        "modality": "chat",
+        "real_use_cases": ["a return"],
+        "hard_constraints": ["Never guess."],
+        "tools": [{"name": "look_up_order", "args": ["order_id"]}],
+        "system_prompt_excerpt": quote,
+        "system_prompt_from": [{"path": "agent.py", "start_line": 1, "end_line": 1}],
+    }
+    results = []
+    for _ in range(4):
+        results.append(asyncio.run(submit.handler(dict(call))))
+        if not results[-1].get("is_error"):
+            break
+
+    assert not results[-1].get("is_error"), results
+    assert len(results) > 1, "the first call is sent back for the mismatch"
+    assert _saved_prompt(destination) == quote
