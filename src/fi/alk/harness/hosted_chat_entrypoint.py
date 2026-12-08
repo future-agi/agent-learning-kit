@@ -13,7 +13,8 @@ import time
 import traceback
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import ExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
@@ -954,6 +955,7 @@ class HostedChatRuntime:
         # asked for a small repair: then consequential writes are allowed.
         self._opened_with: tuple[bool, bool] | None = None
         self._last_progress: Any = None
+        self._last_finish_progress = 0.0
         self._idle_turns = 0
         # Set when an adaptation job's session opens: the binding work and its gates.
         self.workbench: Any = None
@@ -1056,6 +1058,8 @@ class HostedChatRuntime:
                 policy=self.policy,
             )
         )
+        if stage.tool_progress_at is None:
+            stage.tool_progress_at = lambda: self._last_finish_progress
         return stage
 
     def _hosted_prompt(self) -> str:
@@ -1124,6 +1128,8 @@ class HostedChatRuntime:
                 "until a tool result proves it."
             ),
         )
+        if stage.tool_progress_at is None:
+            stage.tool_progress_at = lambda: self._last_finish_progress
         return stage
 
     async def _checkpoint_design_validation(self) -> None:
@@ -1151,6 +1157,36 @@ class HostedChatRuntime:
             # A lost UI update must not invalidate a real proof. The next update
             # carries the latest counts; the final tool result remains authoritative.
             traceback.print_exc()
+
+    async def _emit_finish_progress(self, message: str) -> None:
+        """Emit a finish_build progress update to the hosted conversation event stream."""
+        try:
+            await self.client.emit(
+                "authoring_activity",
+                stage="builder",
+                payload={"event_type": "finish_build_progress", "event": {"message": message}},
+            )
+        except ConversationLeaseEnded:
+            pass
+        except Exception:  # noqa: BLE001 - progress updates must not fail finish_build
+            traceback.print_exc()
+
+    def _finish_progress_reporter(
+        self, loop: asyncio.AbstractEventLoop
+    ) -> tuple[Callable[[str], None], list[Future[Any]]]:
+        """Return a thread-safe progress callback and the pending emit futures it schedules."""
+        pending: list[Future[Any]] = []
+
+        def report(message: str) -> None:
+            self._last_finish_progress = time.monotonic()
+            try:
+                pending.append(
+                    asyncio.run_coroutine_threadsafe(self._emit_finish_progress(message), loop)
+                )
+            except Exception:  # noqa: BLE001 - a closed loop or emit error must not fail proving
+                pass
+
+        return report, pending
 
     def _design_postgres(self) -> str:
         if not self._design_dsn:
@@ -1297,6 +1333,8 @@ class HostedChatRuntime:
         )
         if self._nudge is not None:
             self._nudge_tools(stage, catalogue)
+        if stage.tool_progress_at is None:
+            stage.tool_progress_at = lambda: self._last_finish_progress
         return stage
 
     def _cast_servers(self, contract: Any) -> dict[str, Any] | None:
@@ -1850,14 +1888,32 @@ class HostedChatRuntime:
 
             # Fewer when the plan's cells hold fewer distinct cases than were asked for; yield.json says so.
             asked = supported_count(self.workspace, int(self.job.get("scenario_count") or 0))
-            missing = (
-                ["no contract is saved"] if not has_contract
-                else ["no world is saved"] if not has_world
-                else ["no scenarios are saved"] if not kept
-                else await asyncio.to_thread(
-                    suite_health, contract, self.workspace, kept, prove_all=True, sealed=False
+            if not has_contract:
+                missing = ["no contract is saved"]
+            elif not has_world:
+                missing = ["no world is saved"]
+            elif not kept:
+                missing = ["no scenarios are saved"]
+            else:
+                on_progress, pending_progress = self._finish_progress_reporter(
+                    asyncio.get_running_loop()
                 )
-            )
+                try:
+                    missing = await asyncio.to_thread(
+                        suite_health,
+                        contract,
+                        self.workspace,
+                        kept,
+                        prove_all=True,
+                        sealed=False,
+                        on_progress=on_progress,
+                    )
+                finally:
+                    if pending_progress:
+                        await asyncio.gather(
+                            *(asyncio.wrap_future(future) for future in pending_progress),
+                            return_exceptions=True,
+                        )
             if not missing and len(kept) < asked:
                 missing = [
                     f"{len(kept)} of the {asked} scenarios the build asked for are saved; "

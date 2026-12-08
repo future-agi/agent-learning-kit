@@ -6244,3 +6244,150 @@ def test_submit_scenario_does_not_block_event_loop(tmp_path, monkeypatch):
     assert "Kept." in said["content"][0]["text"]
     assert seen_tids and seen_tids[0] != main_tid
     assert ticks >= 3
+
+
+def _live_build_runtime(tmp_path, monkeypatch, *, client_cls=None, scenario_count=3):
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness.proofs import Proof, record_proof
+
+    class LiveBuildClient(BuilderClient):
+        def __init__(self):
+            super().__init__()
+            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+
+        async def overview(self):
+            return {}
+
+    monkeypatch.setenv("ALK_HARNESS", "claude")
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    builder:\n      enabled: true\n",
+        encoding="utf-8",
+    )
+    names = [f"case-{idx}" for idx in range(scenario_count)]
+    workspace = _suite(tmp_path / "authoring", *names)
+    for name in names:
+        record_proof(
+            workspace,
+            name,
+            Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+            solution_steps=1,
+        )
+    client = (client_cls or LiveBuildClient)()
+    runtime = HostedChatRuntime(
+        client=client,  # type: ignore[arg-type]
+        policy=load_chat_policy(policy),
+        workspace=workspace,
+        source=tmp_path,
+        job={"metadata": {"agent_name": "demo"}, "scenario_count": scenario_count},
+    )
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+    monkeypatch.setattr(runtime, "_after_saved", lambda **kwargs: None)
+    return runtime, client
+
+
+def test_finish_build_emits_per_scenario_progress_events(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=3)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    assert stage.tool_progress_at() == 0.0
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+    emitted_during_prove: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.05)
+        emitted_during_prove.append(
+            sum(1 for ev in client.events if ev.get("kind") == "authoring_activity")
+        )
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(prove_mod, "prove", slow_prove)
+
+    said, ticks = _run_with_heartbeat(lambda: finish.handler({}))
+    assert not said.get("is_error")
+    assert seen_tids and all(tid != main_tid for tid in seen_tids)
+    assert ticks >= 3
+    assert stage.tool_progress_at() > 0.0
+    assert emitted_during_prove[0] >= 1
+
+    progress_messages = [
+        ev["payload"]["event"]["message"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "finish_build_progress"
+    ]
+    assert progress_messages == ["proving 1 of 3", "proving 2 of 3", "proving 3 of 3"]
+
+
+def test_finish_build_ignores_progress_emit_failures(tmp_path, monkeypatch):
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+
+    class FailingEmitClient(BuilderClient):
+        def __init__(self):
+            super().__init__()
+            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+
+        async def overview(self):
+            return {}
+
+        async def emit(self, kind, **kwargs):
+            if kind == "authoring_activity":
+                raise RuntimeError("transient emit failure")
+            return await super().emit(kind, **kwargs)
+
+    runtime, _client = _live_build_runtime(
+        tmp_path, monkeypatch, client_cls=FailingEmitClient, scenario_count=2
+    )
+    stage = asyncio.run(runtime._open_builder())
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+
+    monkeypatch.setattr(
+        prove_mod,
+        "prove",
+        lambda *args, **kwargs: Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+    )
+
+    said = asyncio.run(finish.handler({}))
+    assert not said.get("is_error")
+
+
+def test_suite_health_ignores_failing_progress_callback(tmp_path, monkeypatch):
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    workspace = _suite(tmp_path, "case-0")
+    contract = builder.contract_of(workspace)
+    kept = load_scenarios(workspace)
+    monkeypatch.setattr(
+        prove_mod,
+        "prove",
+        lambda *args, **kwargs: Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+    )
+
+    def broken_progress(_message: str) -> None:
+        raise ValueError("callback exploded")
+
+    problems = builder.suite_health(
+        contract,
+        workspace,
+        kept,
+        prove_all=True,
+        sealed=False,
+        on_progress=broken_progress,
+    )
+    assert problems == []

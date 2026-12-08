@@ -607,6 +607,7 @@ def suite_health(
     *,
     prove_all: bool = False,
     sealed: bool = True,
+    on_progress: Callable[[str], None] | None = None,
 ) -> list[str]:
     """Everything broken in the suite, one line each, or nothing."""
     from .catalogue import load_catalogue
@@ -658,7 +659,13 @@ def suite_health(
     if prove_all:
         from .prove import prove
 
-        for scenario in kept:
+        total = len(kept)
+        for index, scenario in enumerate(kept, start=1):
+            if on_progress is not None:
+                try:
+                    on_progress(f"proving {index} of {total}")
+                except Exception:  # noqa: BLE001 - progress reporting must never break health checks
+                    pass
             proof = prove(scenario, catalogue, out, postgres_only=attached)
             if not proof.holds:
                 problems.append(f"{scenario.name}: proof no longer holds. {proof.why()}"[:600])
