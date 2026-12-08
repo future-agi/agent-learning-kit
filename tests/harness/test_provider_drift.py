@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import json
 
 import pytest
 from pydantic import ValidationError
 
+from _provider_drift_helpers import (
+    legacy_retell_profile_with_inline_links as _legacy_retell_profile_with_inline_links,
+    legacy_vapi_profile_with_inline_links as _legacy_vapi_profile_with_inline_links,
+    provider_context as _provider_context,
+    retell_with_inline_links as _retell_with_inline_links,
+    vapi_with_inline_links as _vapi_with_inline_links,
+)
 from fi.alk.harness import process_preflight, provider_import
 from fi.alk.harness.bundle_v2 import (
     BUNDLE_V2_SCHEMA_VERSION,
@@ -25,19 +32,9 @@ from fi.alk.harness.provider_import import (
     inspect_provider_target,
     provider_profile_digest,
 )
-from fi.alk.harness.provider_lifecycle import ProviderContext, ProviderType
+from fi.alk.harness.provider_lifecycle import ProviderType
 
-CONTEXT = ProviderContext(
-    attempt_id="attempt-1",
-    world_id="0",
-    provider="vapi",
-    public_base_url="https://world.example",
-    event_url="https://world.example/provider/events",
-    tool_base_url="https://world.example/provider/tools",
-    provider_resource_prefix="alk-attempt-1-w0",
-    idempotency_key="attempt-1:0:vapi",
-    expires_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-)
+CONTEXT = _provider_context("vapi")
 
 
 def _provider(prompt: str, tool_parameters: dict):
@@ -145,169 +142,8 @@ def test_an_assistant_sealed_before_the_prompt_check_was_recorded_still_runs():
     assert receipt.target.id == "cloned-assistant"
 
 
-def _vapi_with_inline_links(
-    *,
-    prompt: str = "Book appointments. See https://acme.example/kb?x=1 for policy.",
-    tool_description: str = "Check https://acme.example/tools?v=2 before booking.",
-    param_description: str = "Patient id from https://acme.example/ids#top.",
-):
-    calls: list[tuple[str, str]] = []
-
-    def request(method, url, api_key, body):
-        calls.append((method, url))
-        if method == "GET" and "/assistant/" in url:
-            return {
-                "id": "source-assistant",
-                "name": "Front desk",
-                "model": {
-                    "provider": "openai",
-                    "messages": [{"role": "system", "content": prompt}],
-                    "tools": [
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "book_appointment",
-                                "description": tool_description,
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {
-                                        "patient_id": {
-                                            "type": "string",
-                                            "description": param_description,
-                                        },
-                                        "slot_id": {"type": "string"},
-                                    },
-                                },
-                            },
-                            "server": {
-                                "url": "https://user:pw@hooks.example/book?token=secret"
-                            },
-                        }
-                    ],
-                },
-            }
-        if method == "POST" and url.endswith("/assistant"):
-            return {"id": "cloned-assistant"}
-        return {}
-
-    return request, calls
-
-
-def _legacy_vapi_profile_with_inline_links() -> dict:
-    # The exact profile the pre-change sanitizer digested: standalone/credential URLs were
-    # stripped, while inline links with short plain queries or fragments stayed as written.
-    return {
-        "provider": "vapi",
-        "source_target_id": "source-assistant",
-        "name": "Front desk",
-        "first_message": None,
-        "first_message_mode": None,
-        "model": {
-            "provider": "openai",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Book appointments. See https://acme.example/kb?x=1 for policy.",
-                }
-            ],
-            "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "book_appointment",
-                        "description": "Check https://acme.example/tools?v=2 before booking.",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "patient_id": {
-                                    "type": "string",
-                                    "description": "Patient id from https://acme.example/ids#top.",
-                                },
-                                "slot_id": {"type": "string"},
-                            },
-                        },
-                    },
-                    "server": {"url": "https://hooks.example/book"},
-                }
-            ],
-        },
-        "voice": None,
-        "transcriber": None,
-        "end_call_message": None,
-        "end_call_phrases": None,
-        "reusable_tools": [],
-    }
-
-
-def _retell_with_inline_links(
-    *,
-    general_prompt: str = "Help callers. See https://acme.example/kb?x=1 first.",
-    state_prompt: str = "Follow https://acme.example/steps#top closely.",
-):
-    calls: list[tuple[str, str]] = []
-
-    def request(method, url, api_key, body):
-        calls.append((method, url))
-        if method == "GET" and "/get-agent/" in url:
-            return {
-                "agent_id": "source-agent",
-                "agent_name": "Front desk",
-                "voice_id": "voice-1",
-                "response_engine": {"type": "retell-llm", "llm_id": "source-llm"},
-            }
-        if method == "GET" and "/get-retell-llm/" in url:
-            return {
-                "llm_id": "source-llm",
-                "general_prompt": general_prompt,
-                "states": [{"name": "intake", "state_prompt": state_prompt}],
-                "general_tools": [],
-            }
-        if method == "POST" and url.endswith("/create-retell-llm"):
-            return {"llm_id": "cloned-llm"}
-        if method == "POST" and url.endswith("/create-agent"):
-            return {"agent_id": "cloned-agent"}
-        return {}
-
-    return request, calls
-
-
-def _legacy_retell_profile_with_inline_links() -> dict:
-    return {
-        "provider": "retell",
-        "modality": "voice",
-        "source_target_id": "source-agent",
-        "name": "Front desk",
-        "voice_id": "voice-1",
-        "language": None,
-        "responsiveness": None,
-        "interruption_sensitivity": None,
-        "enable_backchannel": None,
-        "response_engine_type": "retell-llm",
-        "begin_message": None,
-        "general_prompt": "Help callers. See https://acme.example/kb?x=1 first.",
-        "general_tools": [],
-        "states": [
-            {
-                "name": "intake",
-                "state_prompt": "Follow https://acme.example/steps#top closely.",
-            }
-        ],
-        "model": None,
-    }
-
-
-def _retell_context() -> ProviderContext:
-    return ProviderContext(
-        attempt_id="attempt-1",
-        world_id="0",
-        provider="retell",
-        public_base_url="https://world.example",
-        event_url="https://world.example/provider/events",
-        tool_base_url="https://world.example/provider/tools",
-        provider_resource_prefix="alk-attempt-1-w0",
-        idempotency_key="attempt-1:0:retell",
-        expires_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-    )
+def _retell_context():
+    return _provider_context("retell")
 
 
 def _retell_spec(digest: str) -> ProviderImportSpec:
@@ -614,11 +450,16 @@ def test_a_legacy_sealed_binding_pins_every_signed_query_ending(ending):
 
 _TEST_SHA = "sha256:" + "a" * 64
 
+_SYNTHETIC_PATH_SHAPE_A = "sk_" + "test_" + ("a" * 24)
+_SYNTHETIC_PATH_SHAPE_B = "wh" + "sec_" + ("b" * 24)
+
 _GOLDEN_RAW_VAPI_PROFILE = {
     "provider": "vapi",
     "source_target_id": "source-assistant",
     "name": "Front desk",
-    "first_message": "Hello from front desk.",
+    "first_message": (
+        f"Hello from front desk. Docs: https://acme.example/docs/{_SYNTHETIC_PATH_SHAPE_B}."
+    ),
     "first_message_mode": "assistant-speaks-first",
     "model": {
         "provider": "openai",
@@ -646,19 +487,54 @@ _GOLDEN_RAW_VAPI_PROFILE = {
                             },
                             "api_key": {
                                 "type": "string",
-                                "default": "placeholder",
+                                "default": "raw-default-key",
+                                "example": "raw-example-key",
+                                "value": "raw-value-key",
                             },
+                        },
+                        "patternProperties": {
+                            "^x_auth$": {
+                                "type": "string",
+                                "const": "raw-const-auth",
+                                "examples": ["raw-ex-auth"],
+                            }
+                        },
+                        "$defs": {
+                            "client_pwd": {
+                                "type": "string",
+                                "const": "raw-const-pwd",
+                                "examples": ["raw-ex-pwd-1", "raw-ex-pwd-2"],
+                            }
+                        },
+                        "definitions": {
+                            "login_pass": {
+                                "type": "string",
+                                "default": "raw-def-pass",
+                                "value": "raw-val-pass",
+                            }
                         },
                     },
                 },
                 "server": {
                     "url": "https://user:pw@hooks.example/book?token=secret",
-                    "headers": {"x-api-key": "placeholder"},
+                    "fallbackUrl": f"https://hooks.example/hook/{_SYNTHETIC_PATH_SHAPE_A}",
+                    "headers": {"x-api-key": "raw-headers-val"},
+                    "header": {"x-trace": "raw-header-val"},
+                    "queryParams": {"tenant": "raw-qp-val"},
+                    "queryParameters": {"region": "raw-qps-val"},
+                    "query": {"account": "raw-query-map-val"},
+                    "clientAuth": "raw-auth-val",
+                    "loginPass": "raw-pass-val",
+                    "adminPwd": "raw-pwd-val",
                 },
             }
         ],
     },
-    "voice": {"provider": "11labs", "voiceId": "voice-1"},
+    "voice": {
+        "provider": "11labs",
+        "voiceId": "voice-1",
+        "query": "raw-query-scalar-val",
+    },
     "transcriber": None,
     "end_call_message": None,
     "end_call_phrases": None,
@@ -666,10 +542,10 @@ _GOLDEN_RAW_VAPI_PROFILE = {
 }
 
 _GOLDEN_V1_DIGEST = (
-    "sha256:097cd19fdf86960b1ca43d361c1957b11025824dcee8bd458f640377387cbc01"
+    "sha256:e4f914ac0bf923300845ba8fd8060a4c684ff91725ff9c365617fb0f019c7174"
 )
 _GOLDEN_V2_DIGEST = (
-    "sha256:eab8768c117058d2db03c26ab417461dd8c86349619ad020daef51c9af690306"
+    "sha256:8379631a3b6dff1688aa98335c06351dd6b579a9f37482675e780bc4528a98df"
 )
 
 
@@ -861,6 +737,11 @@ def test_v1_recorded_binding_checks_only_v1_and_refuses_v2_digest_or_inline_quer
             tool_description="Book an appointment.",
             param_description="Patient identifier.",
         )
+        edited_inspect_req, _ = _vapi_with_inline_links(
+            prompt="Book appointments. See https://acme.example/kb?x=1 for policy.",
+            tool_description="Book an appointment.",
+            param_description="Patient identifier.",
+        )
         edited_req, edited_calls = _vapi_with_inline_links(
             prompt="Book appointments. See https://acme.example/kb?x=1 for policy.",
             tool_description="Book an appointment.",
@@ -871,6 +752,10 @@ def test_v1_recorded_binding_checks_only_v1_and_refuses_v2_digest_or_inline_quer
             general_prompt="Help callers. See https://acme.example/kb first.",
             state_prompt="Confirm details before booking.",
         )
+        edited_inspect_req, _ = _retell_with_inline_links(
+            general_prompt="Help callers. See https://acme.example/kb?x=1 first.",
+            state_prompt="Confirm details before booking.",
+        )
         edited_req, edited_calls = _retell_with_inline_links(
             general_prompt="Help callers. See https://acme.example/kb?x=1 first.",
             state_prompt="Confirm details before booking.",
@@ -878,8 +763,28 @@ def test_v1_recorded_binding_checks_only_v1_and_refuses_v2_digest_or_inline_quer
     raw_plain = provider_import._fetch_provider_profile(
         provider_type, source_target_id=target_id, api_key="key", request=plain_req
     )
+    raw_edited = provider_import._fetch_provider_profile(
+        provider_type,
+        source_target_id=target_id,
+        api_key="key",
+        request=edited_inspect_req,
+    )
     single_link_v1_digest = provider_profile_digest(
         provider_import._safe_profile_value(raw_plain, _clean_all_urls=False)
+    )
+    # Precondition: v2 cleans both plain and ?x=1 links to the same digest (so base two-rule
+    # matching would accept the edit), whereas v1 distinguishes them and must refuse.
+    assert (
+        provider_profile_digest(
+            provider_import._safe_profile_value(raw_edited, _clean_all_urls=True)
+        )
+        == single_link_v1_digest
+    )
+    assert (
+        provider_profile_digest(
+            provider_import._safe_profile_value(raw_edited, _clean_all_urls=False)
+        )
+        != single_link_v1_digest
     )
     with pytest.raises(ProviderImportError) as raised_edit:
         clone_provider_target(
@@ -1021,16 +926,43 @@ def test_provider_import_spec_omits_unset_cleaning_rule_and_roundtrips_set_rule(
 
 def test_golden_whole_digest_pins_for_v1_and_v2_and_readaptation_idempotency():
     # Golden whole-profile digests freeze shared cleaner inputs as well as link selectors.
-    actual_v1 = provider_profile_digest(
-        provider_import._safe_profile_value(
-            _GOLDEN_RAW_VAPI_PROFILE, _clean_all_urls=False
-        )
+    cleaned_v1 = provider_import._safe_profile_value(
+        _GOLDEN_RAW_VAPI_PROFILE, _clean_all_urls=False
     )
-    actual_v2 = provider_profile_digest(
-        provider_import._safe_profile_value(
-            _GOLDEN_RAW_VAPI_PROFILE, _clean_all_urls=True
-        )
+    cleaned_v2 = provider_import._safe_profile_value(
+        _GOLDEN_RAW_VAPI_PROFILE, _clean_all_urls=True
     )
+    serialized_v2 = json.dumps(cleaned_v2, sort_keys=True)
+    for raw_secret in (
+        "raw-default-key",
+        "raw-example-key",
+        "raw-value-key",
+        "raw-const-auth",
+        "raw-ex-auth",
+        "raw-const-pwd",
+        "raw-ex-pwd-1",
+        "raw-def-pass",
+        "raw-val-pass",
+        "raw-headers-val",
+        "raw-header-val",
+        "raw-qp-val",
+        "raw-qps-val",
+        "raw-query-map-val",
+        "raw-query-scalar-val",
+        "raw-auth-val",
+        "raw-pass-val",
+        "raw-pwd-val",
+        _SYNTHETIC_PATH_SHAPE_A,
+        _SYNTHETIC_PATH_SHAPE_B,
+    ):
+        assert raw_secret not in serialized_v2
+    # v1 also masks standalone-URL secret_shapes while leaving the inline path link uncleaned.
+    serialized_v1 = json.dumps(cleaned_v1, sort_keys=True)
+    assert _SYNTHETIC_PATH_SHAPE_A not in serialized_v1
+    assert _SYNTHETIC_PATH_SHAPE_B in serialized_v1
+
+    actual_v1 = provider_profile_digest(cleaned_v1)
+    actual_v2 = provider_profile_digest(cleaned_v2)
     assert actual_v1 == _GOLDEN_V1_DIGEST
     assert actual_v2 == _GOLDEN_V2_DIGEST
     assert actual_v1 != actual_v2

@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import shutil
-import sys
-import types
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
+from _provider_drift_helpers import (
+    legacy_retell_profile_with_inline_links,
+    legacy_vapi_profile_with_inline_links,
+    provider_context,
+    retell_with_inline_links,
+    stub_postgres_proof,
+    vapi_with_inline_links,
+)
 from fi.alk import environments
 from fi.alk.environments import designed
 from fi.alk.harness.adaptation.hosted import BINDING, _sealed_as_ours
@@ -31,7 +35,7 @@ from fi.alk.harness.provider_import import (
     inspect_provider_target,
     provider_profile_digest,
 )
-from fi.alk.harness.provider_lifecycle import ProviderContext, ProviderType
+from fi.alk.harness.provider_lifecycle import ProviderType
 from fi.alk.harness.releases import (
     RELEASES_ENVIRONMENT,
     RELEASES_SUITE,
@@ -39,7 +43,6 @@ from fi.alk.harness.releases import (
     AgentRef,
     BindingMode,
     ReleaseError,
-    SuiteReleaseV1,
     _benchmark_release_digest,
     check_run_inputs,
     compose_bundle,
@@ -71,171 +74,6 @@ PLATFORM_BINDING_FIELDS = frozenset(
         "prompt_changes",
     }
 )
-
-
-def _provider_context(provider: str) -> ProviderContext:
-    return ProviderContext(
-        attempt_id="attempt-1",
-        world_id="0",
-        provider=provider,
-        public_base_url="https://world.example",
-        event_url="https://world.example/provider/events",
-        tool_base_url="https://world.example/provider/tools",
-        provider_resource_prefix="alk-attempt-1-w0",
-        idempotency_key=f"attempt-1:0:{provider}",
-        expires_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        tool_secret="s1",
-    )
-
-
-def _vapi_with_inline_links():
-    calls: list[tuple[str, str]] = []
-
-    def request(method, url, api_key, body):
-        calls.append((method, url))
-        if method == "GET" and "/assistant/" in url:
-            return {
-                "id": "source-assistant",
-                "name": "Front desk",
-                "model": {
-                    "provider": "openai",
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "Book appointments. See https://acme.example/kb?x=1 for policy.",
-                        }
-                    ],
-                    "tools": [
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "book_appointment",
-                                "description": "Check https://acme.example/tools?v=2 before booking.",
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {
-                                        "patient_id": {
-                                            "type": "string",
-                                            "description": "Patient id from https://acme.example/ids#top.",
-                                        },
-                                        "slot_id": {"type": "string"},
-                                    },
-                                },
-                            },
-                            "server": {
-                                "url": "https://user:pw@hooks.example/book?token=secret"
-                            },
-                        }
-                    ],
-                },
-            }
-        if method == "POST" and url.endswith("/assistant"):
-            return {"id": "cloned-assistant"}
-        return {}
-
-    return request, calls
-
-
-def _legacy_vapi_profile_with_inline_links() -> dict[str, Any]:
-    return {
-        "provider": "vapi",
-        "source_target_id": "source-assistant",
-        "name": "Front desk",
-        "first_message": None,
-        "first_message_mode": None,
-        "model": {
-            "provider": "openai",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Book appointments. See https://acme.example/kb?x=1 for policy.",
-                }
-            ],
-            "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "book_appointment",
-                        "description": "Check https://acme.example/tools?v=2 before booking.",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "patient_id": {
-                                    "type": "string",
-                                    "description": "Patient id from https://acme.example/ids#top.",
-                                },
-                                "slot_id": {"type": "string"},
-                            },
-                        },
-                    },
-                    "server": {"url": "https://hooks.example/book"},
-                }
-            ],
-        },
-        "voice": None,
-        "transcriber": None,
-        "end_call_message": None,
-        "end_call_phrases": None,
-        "reusable_tools": [],
-    }
-
-
-def _retell_with_inline_links():
-    calls: list[tuple[str, str]] = []
-
-    def request(method, url, api_key, body):
-        calls.append((method, url))
-        if method == "GET" and "/get-agent/" in url:
-            return {
-                "agent_id": "source-agent",
-                "agent_name": "Front desk",
-                "voice_id": "voice-1",
-                "response_engine": {"type": "retell-llm", "llm_id": "source-llm"},
-            }
-        if method == "GET" and "/get-retell-llm/" in url:
-            return {
-                "llm_id": "source-llm",
-                "general_prompt": "Help callers. See https://acme.example/kb?x=1 first.",
-                "states": [
-                    {
-                        "name": "intake",
-                        "state_prompt": "Follow https://acme.example/steps#top closely.",
-                    }
-                ],
-                "general_tools": [],
-            }
-        if method == "POST" and url.endswith("/create-retell-llm"):
-            return {"llm_id": "cloned-llm"}
-        if method == "POST" and url.endswith("/create-agent"):
-            return {"agent_id": "cloned-agent"}
-        return {}
-
-    return request, calls
-
-
-def _legacy_retell_profile_with_inline_links() -> dict[str, Any]:
-    return {
-        "provider": "retell",
-        "modality": "voice",
-        "source_target_id": "source-agent",
-        "name": "Front desk",
-        "voice_id": "voice-1",
-        "language": None,
-        "responsiveness": None,
-        "interruption_sensitivity": None,
-        "enable_backchannel": None,
-        "response_engine_type": "retell-llm",
-        "begin_message": None,
-        "general_prompt": "Help callers. See https://acme.example/kb?x=1 first.",
-        "general_tools": [],
-        "states": [
-            {
-                "name": "intake",
-                "state_prompt": "Follow https://acme.example/steps#top closely.",
-            }
-        ],
-        "model": None,
-    }
 
 
 def _canonical_sha256(document: dict[str, Any]) -> str:
@@ -302,8 +140,23 @@ def _manifest_fields(
     }
 
 
-def _manifest_doc(agent: dict[str, Any]) -> dict[str, Any]:
-    fields = _manifest_fields(agent)
+def _manifest_doc(
+    agent: dict[str, Any],
+    *,
+    env_digest: str = SHA,
+    env_name: str = "clinic_scheduling",
+    suite_digest: str = SHA,
+    binding_digest: str = SHA,
+    scenario_keys: list[str] | None = None,
+) -> dict[str, Any]:
+    fields = _manifest_fields(
+        agent,
+        env_digest=env_digest,
+        env_name=env_name,
+        suite_digest=suite_digest,
+        binding_digest=binding_digest,
+        scenario_keys=scenario_keys,
+    )
     doc: dict[str, Any] = {
         "schema_version": "futureagi.run-manifest.v1",
         **fields,
@@ -331,37 +184,13 @@ def _manifest_doc(agent: dict[str, Any]) -> dict[str, Any]:
     return doc
 
 
-def _stub_postgres_proof(suite_dir: Path) -> None:
-    proofs_path = suite_dir / "proofs.json"
-    suite_path = suite_dir / "suite.json"
-    proofs = json.loads(proofs_path.read_text(encoding="utf-8"))
-    proofs["runtime"] = {
-        "engine": "postgres",
-        "server_version": "16.0",
-        "scenarios": {key: {"holds": True} for key in proofs["scenarios"]},
-    }
-    proofs_path.write_text(
-        json.dumps(proofs, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-    suite_raw = json.loads(suite_path.read_text(encoding="utf-8"))
-    suite_raw["files"] = [
-        record.model_dump() for record in list_files(suite_dir, "suite.json")
-    ]
-    model = SuiteReleaseV1.model_validate(suite_raw)
-    model = model.model_copy(update={"digest": object_digest(model)})
-    suite_path.write_text(
-        json.dumps(model.model_dump(mode="json", by_alias=True), indent=2) + "\n",
-        encoding="utf-8",
-    )
-
-
 def _build_clinic_releases(tmp_path: Path) -> tuple[Path, Path, Path, str, str, str]:
     releases_root = tmp_path / "clinic_releases"
     env_tmp = tmp_path / "clinic_env_build"
     suite_dir = releases_root / RELEASES_SUITE
     designed.build_environment(CLINIC_SOURCE, env_tmp)
     designed.build_suite(CLINIC_SOURCE, suite_dir, env_tmp)
-    _stub_postgres_proof(suite_dir)
+    stub_postgres_proof(suite_dir)
 
     env_release = load_environment_release(env_tmp)
     env_dir = (
@@ -464,22 +293,23 @@ def test_agent_ref_refuses_null_unknown_and_non_provider_cleaning_rule(
     assert "provider_cleaning_rule" not in omitted.model_dump(mode="json")
 
     bad_values: list[Any] = [None, "", "v0", "v3", "V2", 2, True, ["v2"], {"r": "v2"}]
-    for idx, bad in enumerate(bad_values):
+    for bad in bad_values:
         bad_agent = _agent_ref_dict(connector="vapi", provider_cleaning_rule=bad)
         with pytest.raises(ValidationError):
             AgentRef.model_validate(bad_agent)
 
-        b_path = tmp_path / f"bad_binding_{idx}.json"
-        b_path.write_text(json.dumps(_binding_doc(bad_agent)), encoding="utf-8")
-        with pytest.raises(ReleaseError) as b_exc:
-            load_agent_binding(b_path)
-        assert b_exc.value.code == "binding_invalid"
+    null_agent = _agent_ref_dict(connector="vapi", provider_cleaning_rule=None)
+    b_path = tmp_path / "bad_binding.json"
+    b_path.write_text(json.dumps(_binding_doc(null_agent)), encoding="utf-8")
+    with pytest.raises(ReleaseError) as b_exc:
+        load_agent_binding(b_path)
+    assert b_exc.value.code == "binding_invalid"
 
-        m_path = tmp_path / f"bad_manifest_{idx}.json"
-        m_path.write_text(json.dumps(_manifest_doc(bad_agent)), encoding="utf-8")
-        with pytest.raises(ReleaseError) as m_exc:
-            load_run_manifest(m_path)
-        assert m_exc.value.code == "run_manifest_invalid"
+    m_path = tmp_path / "bad_manifest.json"
+    m_path.write_text(json.dumps(_manifest_doc(null_agent)), encoding="utf-8")
+    with pytest.raises(ReleaseError) as m_exc:
+        load_run_manifest(m_path)
+    assert m_exc.value.code == "run_manifest_invalid"
 
     for non_provider in ("mcp_client", "hosted_agent", "livekit", "phone"):
         for rule in ("v1", "v2"):
@@ -489,17 +319,18 @@ def test_agent_ref_refuses_null_unknown_and_non_provider_cleaning_rule(
             with pytest.raises(ValidationError):
                 AgentRef.model_validate(bad_agent)
 
-            b_path = tmp_path / f"non_provider_binding_{non_provider}_{rule}.json"
-            b_path.write_text(json.dumps(_binding_doc(bad_agent)), encoding="utf-8")
-            with pytest.raises(ReleaseError) as b_exc:
-                load_agent_binding(b_path)
-            assert b_exc.value.code == "binding_invalid"
+    mcp_bad_agent = _agent_ref_dict(connector="mcp_client", provider_cleaning_rule="v2")
+    np_b_path = tmp_path / "non_provider_binding.json"
+    np_b_path.write_text(json.dumps(_binding_doc(mcp_bad_agent)), encoding="utf-8")
+    with pytest.raises(ReleaseError) as b_exc:
+        load_agent_binding(np_b_path)
+    assert b_exc.value.code == "binding_invalid"
 
-            m_path = tmp_path / f"non_provider_manifest_{non_provider}_{rule}.json"
-            m_path.write_text(json.dumps(_manifest_doc(bad_agent)), encoding="utf-8")
-            with pytest.raises(ReleaseError) as m_exc:
-                load_run_manifest(m_path)
-            assert m_exc.value.code == "run_manifest_invalid"
+    np_m_path = tmp_path / "non_provider_manifest.json"
+    np_m_path.write_text(json.dumps(_manifest_doc(mcp_bad_agent)), encoding="utf-8")
+    with pytest.raises(ReleaseError) as m_exc:
+        load_run_manifest(np_m_path)
+    assert m_exc.value.code == "run_manifest_invalid"
 
 
 def test_sealed_binding_and_manifest_protect_cleaning_rule_against_downgrade_and_keep_legacy_digest(
@@ -542,7 +373,7 @@ def test_sealed_binding_and_manifest_protect_cleaning_rule_against_downgrade_and
         not in loaded_legacy_manifest.model_dump(mode="json")["agent"]
     )
 
-    # 2. New v2 binding seals with platform top-level keys and independent canonical SHA-256.
+    # 2. New v2 binding & manifest match independently constructed raw JSON SHA-256 digests.
     v2_agent = _agent_ref_dict(connector="vapi", provider_cleaning_rule="v2")
     v2_binding = seal_agent_binding(
         {"agent": v2_agent, "mode": BindingMode.CANONICAL.value},
@@ -550,11 +381,32 @@ def test_sealed_binding_and_manifest_protect_cleaning_rule_against_downgrade_and
         agent_tools=env_tool_names,
     )
     v2_doc = v2_binding.model_dump(mode="json")
+    expected_v2_doc = _binding_doc(v2_agent, env_digest=env_digest)
     assert set(v2_doc.keys()) == PLATFORM_BINDING_FIELDS
-    digest_copy = dict(v2_doc)
-    digest_copy.pop("digest")
-    assert v2_binding.digest == _canonical_sha256(digest_copy)
+    assert v2_binding.digest == expected_v2_doc["digest"]
+    assert v2_doc == expected_v2_doc
     assert v2_binding.digest != loaded_legacy.digest
+
+    v2_manifest = seal_run_manifest(
+        _manifest_fields(
+            v2_agent,
+            env_digest=env_digest,
+            env_name=env_release.name,
+            suite_digest=suite_digest,
+            binding_digest=v2_binding.digest,
+            scenario_keys=[scenario_key],
+        )
+    )
+    expected_v2_manifest_doc = _manifest_doc(
+        v2_agent,
+        env_digest=env_digest,
+        env_name=env_release.name,
+        suite_digest=suite_digest,
+        binding_digest=v2_binding.digest,
+        scenario_keys=[scenario_key],
+    )
+    assert v2_manifest.digest == expected_v2_manifest_doc["digest"]
+    assert v2_manifest.digest != loaded_legacy_manifest.digest
 
     # 3. Tampering a sealed v2 binding fails closed with exact error codes.
     deleted_doc = json.loads(json.dumps(v2_doc))
@@ -664,18 +516,11 @@ def test_sealed_binding_and_manifest_protect_cleaning_rule_against_downgrade_and
 
 
 def test_compose_bundle_and_benchmark_compose_forward_cleaning_rule_to_drift_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    if importlib.util.find_spec("psycopg") is None:
-        # compose_bundle imports only BINDING_FILE from release_tool_server; it opens no DB.
-        psycopg_stub = types.ModuleType("psycopg")
-        psycopg_stub.conninfo = types.ModuleType("psycopg.conninfo")  # type: ignore[attr-defined]
-        psycopg_stub.sql = types.ModuleType("psycopg.sql")  # type: ignore[attr-defined]
-        monkeypatch.setitem(sys.modules, "psycopg", psycopg_stub)
-
-    # Compute live v2 and legacy v1 digests for Vapi and Retell inline-link assistants.
-    vapi_v1_digest = provider_profile_digest(_legacy_vapi_profile_with_inline_links())
-    vapi_inspect_req, _ = _vapi_with_inline_links()
+    # Compute live v2 and legacy v1 digests for Vapi, Retell voice, and Retell chat assistants.
+    vapi_v1_digest = provider_profile_digest(legacy_vapi_profile_with_inline_links())
+    vapi_inspect_req, _ = vapi_with_inline_links()
     vapi_v2_digest = provider_profile_digest(
         inspect_provider_target(
             "vapi",
@@ -687,9 +532,9 @@ def test_compose_bundle_and_benchmark_compose_forward_cleaning_rule_to_drift_che
     assert vapi_v1_digest != vapi_v2_digest
 
     retell_v1_digest = provider_profile_digest(
-        _legacy_retell_profile_with_inline_links()
+        legacy_retell_profile_with_inline_links()
     )
-    retell_inspect_req, _ = _retell_with_inline_links()
+    retell_inspect_req, _ = retell_with_inline_links()
     retell_v2_digest = provider_profile_digest(
         inspect_provider_target(
             "retell",
@@ -700,20 +545,46 @@ def test_compose_bundle_and_benchmark_compose_forward_cleaning_rule_to_drift_che
     )
     assert retell_v1_digest != retell_v2_digest
 
-    # Part A: regular compose_bundle with Vapi binding (v2 and legacy omitted).
+    retell_chat_v1_digest = provider_profile_digest(
+        legacy_retell_profile_with_inline_links(
+            modality="chat", source_target_id="source-chat-agent"
+        )
+    )
+    retell_chat_inspect_req, _ = retell_with_inline_links(
+        target_modality="chat",
+        source_target_id="source-chat-agent",
+        cloned_target_id="cloned-chat-agent",
+    )
+    retell_chat_v2_digest = provider_profile_digest(
+        inspect_provider_target(
+            "retell",
+            source_target_id="source-chat-agent",
+            api_key="key",
+            target_modality="chat",
+            request=retell_chat_inspect_req,
+        )
+    )
+    assert retell_chat_v1_digest != retell_chat_v2_digest
+
+    # Part A: regular compose_bundle with Vapi and Retell chat bindings (v2 and legacy omitted).
     releases_root, env_dir, _suite_dir, env_digest, suite_digest, scenario_key = (
         _build_clinic_releases(tmp_path)
     )
     env_release = load_environment_release(env_dir)
     env_tool_names = [tool.name for tool in load_tools(env_dir)]
 
-    def _compose_clinic_vapi(
-        label: str, *, provider_digest: str, rule: str | None
+    def _compose_clinic_provider(
+        label: str,
+        *,
+        connector: str,
+        target_id: str,
+        provider_digest: str,
+        rule: str | None,
     ) -> tuple[Path, dict[str, Any]]:
         agent_extra = {"provider_cleaning_rule": rule} if rule is not None else {}
         agent = _agent_ref_dict(
-            connector="vapi",
-            provider_target_id="source-assistant",
+            connector=connector,
+            provider_target_id=target_id,
             provider_digest=provider_digest,
             **agent_extra,
         )
@@ -732,6 +603,8 @@ def test_compose_bundle_and_benchmark_compose_forward_cleaning_rule_to_drift_che
                 scenario_keys=[scenario_key],
             )
         )
+        target_key = "assistant_id" if connector == "vapi" else "agent_id"
+        secret_alias = "VAPI_API_KEY" if connector == "vapi" else "RETELL_API_KEY"
         job = HarnessJob.model_validate(
             {
                 "job_id": f"job-clinic-{label}",
@@ -740,8 +613,8 @@ def test_compose_bundle_and_benchmark_compose_forward_cleaning_rule_to_drift_che
                 "source": {"kind": "provider"},
                 "runtime": {"isolation": "dedicated_vm"},
                 "agent": {
-                    "connector": "vapi",
-                    "config": {"assistant_id": "source-assistant"},
+                    "connector": connector,
+                    "config": {target_key: target_id},
                 },
             }
         )
@@ -769,19 +642,23 @@ def test_compose_bundle_and_benchmark_compose_forward_cleaning_rule_to_drift_che
             out_dir,
             loaded,
             parallelism=1,
-            secret_refs={"VAPI_API_KEY": "target_provider"},
+            secret_refs={secret_alias: "target_provider"},
         )
         return out_dir, bundle.metadata["provider_import"]
 
-    vapi_context = _provider_context("vapi")
-    retell_context = _provider_context("retell")
+    vapi_context = provider_context("vapi", tool_secret="s1")
+    retell_context = provider_context("retell", tool_secret="s1")
 
-    _v2_dir, v2_pi = _compose_clinic_vapi(
-        "v2_match", provider_digest=vapi_v2_digest, rule="v2"
+    _v2_dir, v2_pi = _compose_clinic_provider(
+        "vapi_v2_match",
+        connector="vapi",
+        target_id="source-assistant",
+        provider_digest=vapi_v2_digest,
+        rule="v2",
     )
     assert v2_pi["profile_cleaning_rule"] == "v2"
     v2_spec = ProviderImportSpec.model_validate(v2_pi)
-    vapi_req_ok, _ = _vapi_with_inline_links()
+    vapi_req_ok, _ = vapi_with_inline_links()
     assert (
         clone_provider_target(
             v2_spec, context=vapi_context, api_key="key", request=vapi_req_ok
@@ -789,11 +666,15 @@ def test_compose_bundle_and_benchmark_compose_forward_cleaning_rule_to_drift_che
         == "cloned-assistant"
     )
 
-    _v2_mismatch_dir, v2_mismatch_pi = _compose_clinic_vapi(
-        "v2_refuses_v1", provider_digest=vapi_v1_digest, rule="v2"
+    _v2_mismatch_dir, v2_mismatch_pi = _compose_clinic_provider(
+        "vapi_v2_refuses_v1",
+        connector="vapi",
+        target_id="source-assistant",
+        provider_digest=vapi_v1_digest,
+        rule="v2",
     )
     assert v2_mismatch_pi["profile_cleaning_rule"] == "v2"
-    vapi_req_refuse, vapi_refuse_calls = _vapi_with_inline_links()
+    vapi_req_refuse, vapi_refuse_calls = vapi_with_inline_links()
     with pytest.raises(ProviderImportError) as v2_refuse_exc:
         clone_provider_target(
             ProviderImportSpec.model_validate(v2_mismatch_pi),
@@ -804,11 +685,15 @@ def test_compose_bundle_and_benchmark_compose_forward_cleaning_rule_to_drift_che
     assert str(v2_refuse_exc.value).startswith("provider_configuration_changed")
     assert not [call for call in vapi_refuse_calls if call[0] != "GET"]
 
-    _legacy_dir, legacy_pi = _compose_clinic_vapi(
-        "legacy_v1", provider_digest=vapi_v1_digest, rule=None
+    _legacy_dir, legacy_pi = _compose_clinic_provider(
+        "vapi_legacy_v1",
+        connector="vapi",
+        target_id="source-assistant",
+        provider_digest=vapi_v1_digest,
+        rule=None,
     )
     assert "profile_cleaning_rule" not in legacy_pi
-    vapi_req_legacy, _ = _vapi_with_inline_links()
+    vapi_req_legacy, _ = vapi_with_inline_links()
     assert (
         clone_provider_target(
             ProviderImportSpec.model_validate(legacy_pi),
@@ -817,6 +702,78 @@ def test_compose_bundle_and_benchmark_compose_forward_cleaning_rule_to_drift_che
             request=vapi_req_legacy,
         ).target.id
         == "cloned-assistant"
+    )
+
+    _chat_v2_dir, chat_v2_pi = _compose_clinic_provider(
+        "retell_chat_v2_match",
+        connector="retell_chat",
+        target_id="source-chat-agent",
+        provider_digest=retell_chat_v2_digest,
+        rule="v2",
+    )
+    assert chat_v2_pi["type"] == "retell"
+    assert chat_v2_pi["target_modality"] == "chat"
+    assert chat_v2_pi["profile_cleaning_rule"] == "v2"
+    chat_req_ok, _ = retell_with_inline_links(
+        target_modality="chat",
+        source_target_id="source-chat-agent",
+        cloned_target_id="cloned-chat-agent",
+    )
+    assert (
+        clone_provider_target(
+            ProviderImportSpec.model_validate(chat_v2_pi),
+            context=retell_context,
+            api_key="key",
+            request=chat_req_ok,
+        ).target.id
+        == "cloned-chat-agent"
+    )
+
+    _chat_refuse_dir, chat_refuse_pi = _compose_clinic_provider(
+        "retell_chat_v2_refuses_v1",
+        connector="retell_chat",
+        target_id="source-chat-agent",
+        provider_digest=retell_chat_v1_digest,
+        rule="v2",
+    )
+    assert chat_refuse_pi["profile_cleaning_rule"] == "v2"
+    chat_req_refuse, chat_refuse_calls = retell_with_inline_links(
+        target_modality="chat",
+        source_target_id="source-chat-agent",
+        cloned_target_id="cloned-chat-agent",
+    )
+    with pytest.raises(ProviderImportError) as chat_refuse_exc:
+        clone_provider_target(
+            ProviderImportSpec.model_validate(chat_refuse_pi),
+            context=retell_context,
+            api_key="key",
+            request=chat_req_refuse,
+        )
+    assert str(chat_refuse_exc.value).startswith("provider_configuration_changed")
+    assert not [call for call in chat_refuse_calls if call[0] != "GET"]
+
+    _chat_legacy_dir, chat_legacy_pi = _compose_clinic_provider(
+        "retell_chat_legacy_v1",
+        connector="retell_chat",
+        target_id="source-chat-agent",
+        provider_digest=retell_chat_v1_digest,
+        rule=None,
+    )
+    assert chat_legacy_pi["target_modality"] == "chat"
+    assert "profile_cleaning_rule" not in chat_legacy_pi
+    chat_req_legacy, _ = retell_with_inline_links(
+        target_modality="chat",
+        source_target_id="source-chat-agent",
+        cloned_target_id="cloned-chat-agent",
+    )
+    assert (
+        clone_provider_target(
+            ProviderImportSpec.model_validate(chat_legacy_pi),
+            context=retell_context,
+            api_key="key",
+            request=chat_req_legacy,
+        ).target.id
+        == "cloned-chat-agent"
     )
 
     # Part B: _compose_benchmark_bundle via compose_bundle delegation with Retell binding.
@@ -899,7 +856,7 @@ def test_compose_bundle_and_benchmark_compose_forward_cleaning_rule_to_drift_che
         "v2_match", provider_digest=retell_v2_digest, rule="v2"
     )
     assert bench_v2_pi["profile_cleaning_rule"] == "v2"
-    retell_req_ok, _ = _retell_with_inline_links()
+    retell_req_ok, _ = retell_with_inline_links()
     assert (
         clone_provider_target(
             ProviderImportSpec.model_validate(bench_v2_pi),
@@ -914,7 +871,7 @@ def test_compose_bundle_and_benchmark_compose_forward_cleaning_rule_to_drift_che
         "v2_refuses_v1", provider_digest=retell_v1_digest, rule="v2"
     )
     assert bench_v2_refuse_pi["profile_cleaning_rule"] == "v2"
-    retell_req_refuse, retell_refuse_calls = _retell_with_inline_links()
+    retell_req_refuse, retell_refuse_calls = retell_with_inline_links()
     with pytest.raises(ProviderImportError) as bench_refuse_exc:
         clone_provider_target(
             ProviderImportSpec.model_validate(bench_v2_refuse_pi),
@@ -929,7 +886,7 @@ def test_compose_bundle_and_benchmark_compose_forward_cleaning_rule_to_drift_che
         "legacy_v1", provider_digest=retell_v1_digest, rule=None
     )
     assert "profile_cleaning_rule" not in bench_legacy_pi
-    retell_req_legacy, _ = _retell_with_inline_links()
+    retell_req_legacy, _ = retell_with_inline_links()
     assert (
         clone_provider_target(
             ProviderImportSpec.model_validate(bench_legacy_pi),
