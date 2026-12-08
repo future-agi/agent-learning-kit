@@ -1,0 +1,2 @@
+- name: futureagi
+  _target_: fi.alk.trainer_adapters.verl.FutureAgiAgentLoop
