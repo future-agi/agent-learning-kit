@@ -171,8 +171,18 @@ def read_site_host_aliases(
     # when the two diverge (e.g. contract declares app.test while site.json serves example-com.test).
     # Uses setdefault so explicit env/contract/bundle/job overrides always win.
     if bundle_dir is not None and isinstance(contract_raw, Mapping):
-        site_path = Path(bundle_dir) / "site.json"
-        if site_path.is_file():
+        site_path = next(
+            (
+                candidate
+                for candidate in (
+                    Path(bundle_dir) / "site.json",
+                    Path(bundle_dir) / "generated" / "tool-server" / "site.json",
+                )
+                if candidate.is_file()
+            ),
+            None,
+        )
+        if site_path is not None:
             try:
                 site_raw = json.loads(site_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):

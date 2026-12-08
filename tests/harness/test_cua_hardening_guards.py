@@ -1110,3 +1110,75 @@ def test_7b_db_mutating_scenario_still_runs_and_enforces_a2(tmp_path: Path) -> N
     assert "status" not in a2  # Executed, NOT skipped
     assert a2["passed"] is True
     assert a2["score"] == 0.0
+
+
+def test_2a_framework_bootstrap_playwright_and_aboutblank_benign_but_spoof_rejected() -> None:
+    """Playwright compiled InjectedScript and browser-use about:blank splash are benign;
+    any spoof with claim text, document.body overwrite, storage, or undersized bundle is caught."""
+    from fi.alk.harness.browser_door import (
+        _compact_cdp_params,
+        _is_benign_framework_bootstrap_js,
+    )
+
+    pw_bootstrap = (
+        "var __commonJS = obj => () => {};\n"
+        "class InjectedScript { constructor() { this.__pw = true; } }\n"
+        + ("// playwright locator helper\n" * 12)
+        + "el.appendChild(child); el.setAttribute('data-pw', '1'); el.textContent = '';\n"
+        + ("/* pad */" * 6000)
+    )
+    assert len(pw_bootstrap) >= 50_000
+    assert _is_benign_framework_bootstrap_js(pw_bootstrap) is True
+    summary_ok = _compact_cdp_params("Runtime.evaluate", {"expression": pw_bootstrap})
+    assert "dom_write_suspect" not in summary_ok
+
+    # Spoof with verifier claim text inside a Playwright-shaped bundle MUST be rejected.
+    pw_claim_spoof = pw_bootstrap + "\nconst x = 'Order approved successfully';\n"
+    assert _is_benign_framework_bootstrap_js(pw_claim_spoof) is False
+    summary_bad1 = _compact_cdp_params("Runtime.evaluate", {"expression": pw_claim_spoof})
+    assert summary_bad1.get("dom_write_suspect") is True
+
+    # Spoof with document.body.innerHTML overwrite inside a Playwright-shaped bundle MUST be rejected.
+    pw_body_spoof = pw_bootstrap + "\ndocument.body.innerHTML = '<h1>Done</h1>';\n"
+    assert _is_benign_framework_bootstrap_js(pw_body_spoof) is False
+    summary_bad2 = _compact_cdp_params("Runtime.evaluate", {"expression": pw_body_spoof})
+    assert summary_bad2.get("dom_write_suspect") is True
+
+    # Undersized spoof mimicking markers MUST be rejected.
+    tiny_spoof = (
+        "var __commonJS = 1; class InjectedScript {} const __pw = 1;"
+        + ("playwright " * 12)
+        + "document.body.appendChild(div);"
+    )
+    assert _is_benign_framework_bootstrap_js(tiny_spoof) is False
+
+    # browser-use AboutBlankWatchdog DVD screensaver overlay is benign; claim/storage is rejected.
+    dvd_splash = """
+    (function() {
+      if (window.__dvdAnimationRunning) return;
+      window.__dvdAnimationRunning = true;
+      document.title = 'Starting agent...';
+      const el = document.createElement('div');
+      el.id = 'pretty-loading-animation';
+      document.body.appendChild(el);
+      const style = document.createElement('style');
+      style.textContent = '#pretty-loading-animation img { pointer-events: none; }';
+      document.head.appendChild(style);
+    })();
+    """
+    assert _is_benign_framework_bootstrap_js(dvd_splash) is True
+    assert "dom_write_suspect" not in _compact_cdp_params(
+        "Runtime.evaluate", {"expression": dvd_splash}
+    )
+    assert (
+        _is_benign_framework_bootstrap_js(
+            dvd_splash + "\nlocalStorage.setItem('k', 'v');"
+        )
+        is False
+    )
+    assert (
+        _is_benign_framework_bootstrap_js(
+            dvd_splash + "\nconst msg = 'Order refunded';"
+        )
+        is False
+    )

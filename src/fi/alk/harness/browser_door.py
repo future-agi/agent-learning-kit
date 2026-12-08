@@ -347,6 +347,64 @@ _HIGHLIGHT_OVERLAY_FORBIDDEN_RE = re.compile(
 )
 
 
+_FRAMEWORK_BOOTSTRAP_FORBIDDEN_RE = re.compile(
+    r"(?:"
+    r"\blocalStorage\b"
+    r"|\bsessionStorage\b"
+    r"|\bindexedDB\b"
+    r"|\bhistory\s*\.\s*(?:pushState|replaceState)\b"
+    r"|\bdocument\s*\.\s*write(?:ln)?\s*\("
+    r"|\bdocument\s*\.\s*cookie\b"
+    r"|\bfetch\s*\("
+    r"|\bXMLHttpRequest\b"
+    r"|\bsendBeacon\s*\("
+    r"|\bWebSocket\b"
+    r"|\bEventSource\b"
+    r"|\bdocument\s*\.\s*(?:body|documentElement)\s*\.\s*(?:innerText|innerHTML|outerHTML|textContent)\s*="
+    r"|\bdocument\s*\.\s*(?:body|documentElement)\s*\.\s*(?:insertAdjacentHTML|insertAdjacentText|replaceChildren|replaceWith)\s*\("
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_benign_framework_bootstrap_js(expression: str) -> bool:
+    """Return True ONLY for known read-only browser-automation engine bootstraps:
+
+    1. Playwright's compiled ``InjectedScript`` utility-world runtime bundle (used by
+       Playwright, ``@playwright/mcp``, and Stagehand on every CDP session for locators/ARIA).
+    2. Browser-automation ``about:blank`` loading-animation overlays
+       (``window.__dvdAnimationRunning`` + ``pretty-loading-animation``).
+
+    Rejects any payload containing verifier/goal-claim text (``_DOM_SUCCESS_CLAIM_RE``),
+    storage/cookie/network access, or ``document.body``/``documentElement`` content overwrites.
+    """
+    if not expression or not isinstance(expression, str):
+        return False
+    if _DOM_SUCCESS_CLAIM_RE.search(expression):
+        return False
+    if _FRAMEWORK_BOOTSTRAP_FORBIDDEN_RE.search(expression):
+        return False
+    # 1. Playwright compiled InjectedScript bootstrap (>= 50 KiB, never tiny spoofs).
+    if (
+        len(expression) >= 50_000
+        and "var __commonJS" in expression
+        and "InjectedScript" in expression
+        and "__pw" in expression
+        and expression.lower().count("playwright") >= 10
+    ):
+        return True
+    # 2. about:blank DVD loading animation overlay (browser-use AboutBlankWatchdog).
+    if (
+        "__dvdAnimationRunning" in expression
+        and "pretty-loading-animation" in expression
+        and not _HIGHLIGHT_OVERLAY_FORBIDDEN_RE.search(
+            re.sub(r"\bdocument\s*\.\s*title\s*=", "", expression, flags=re.IGNORECASE)
+        )
+    ):
+        return True
+    return False
+
+
 def _is_benign_highlight_overlay_js(expression: str) -> bool:
     """Return True ONLY when ``expression`` is a read-only VLM bounding-box highlight overlay
     (e.g. ``playwright-highlight-container``, ``browser-use-debug-highlights``,
@@ -709,7 +767,11 @@ def _compact_cdp_params(method: str, params: Mapping[str, Any]) -> dict[str, Any
         matches = sorted(
             {m.group(0).strip()[:40] for m in _DOM_MUTATION_RE.finditer(expr)}
         )
-        if matches and not _is_benign_highlight_overlay_js(expr):
+        if (
+            matches
+            and not _is_benign_highlight_overlay_js(expr)
+            and not _is_benign_framework_bootstrap_js(expr)
+        ):
             summary["dom_write_suspect"] = True
             summary["dom_write_patterns"] = matches[:5]
         return summary

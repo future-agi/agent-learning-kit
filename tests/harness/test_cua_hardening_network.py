@@ -1193,3 +1193,37 @@ console.log(JSON.stringify({
     assert len(fallback_lines) == 2
     assert any("launch_cdp_connect_failed" in line for line in fallback_lines)
     assert any("launch_persistent_cdp_connect_failed" in line for line in fallback_lines)
+
+
+def test_a4_read_site_host_aliases_finds_certified_bundle_generated_site_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Certified bundles store site.json at generated/tool-server/site.json;
+    read_site_host_aliases must auto-alias declared simulated hosts to it."""
+    monkeypatch.delenv("ALK_SITE_HOST_ALIASES", raising=False)
+    bundle_dir = tmp_path / "certified-bundle"
+    (bundle_dir / "generated" / "tool-server").mkdir(parents=True)
+    (bundle_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                "surface": {
+                    "sites": [
+                        {
+                            "name": "moodle_portal",
+                            "host": "dle.plaksha.edu.in",
+                            "mode": "simulated",
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bundle_dir / "generated" / "tool-server" / "site.json").write_text(
+        json.dumps({"host": "moodle-plaksha.test", "name": "Plaksha Moodle"}),
+        encoding="utf-8",
+    )
+    from fi.alk.harness import browser_runtime
+
+    aliases = browser_runtime.read_site_host_aliases(None, bundle_dir=bundle_dir)
+    assert aliases == {"dle.plaksha.edu.in": "moodle-plaksha.test"}

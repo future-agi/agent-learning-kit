@@ -997,3 +997,58 @@ def test_authoring_brief_and_check_rules_contain_new_cua_rules() -> None:
         "Do not refer to already-open application windows unless setup_code launches them."
         in svc_para
     )
+
+
+def test_d3_save_site_refuses_empty_placeholder_scaffold_and_accepts_real_html(
+    tmp_path: Path,
+) -> None:
+    """save_site must reject an unscaffolded index.html containing both 'No collections declared.'
+    and 'No actions declared.', and accept once write_site_file writes real interactive HTML."""
+    import asyncio
+
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.tools import world_tools
+
+    contract = AgentContract.model_validate(
+        {
+            "agent": "general-browser-agent",
+            "modality": "chat",
+            "environment_needs": ["browser"],
+            "surface": {
+                "sites": [
+                    {
+                        "name": "demo_portal",
+                        "host": "demo.test",
+                        "mode": "simulated",
+                        "purpose": "Interactive demo portal for browser agent evaluation",
+                    }
+                ]
+            },
+        }
+    )
+    dest = tmp_path / "world-out"
+    server, _world = world_tools(contract, dest, source_root=tmp_path)
+    by_name = {t.name: t for t in server.tools}
+
+    sc = asyncio.run(by_name["scaffold_site"].handler({"host": "demo.test", "name": "Demo"}))
+    assert not sc.get("is_error"), sc
+
+    refused = asyncio.run(by_name["save_site"].handler({}))
+    assert refused.get("is_error") is True
+    assert "site_placeholder_empty" in str(refused)
+
+    written = asyncio.run(
+        by_name["write_site_file"].handler(
+            {
+                "path": "index.html",
+                "content": (
+                    "<!DOCTYPE html><html><head><title>Demo</title></head>"
+                    "<body><h1>Demo Portal</h1><a href='/about'>More information</a></body></html>"
+                ),
+            }
+        )
+    )
+    assert not written.get("is_error"), written
+
+    accepted = asyncio.run(by_name["save_site"].handler({}))
+    assert not accepted.get("is_error"), accepted

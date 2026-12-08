@@ -1241,17 +1241,24 @@ class HTTPAgentWrapper(AgentWrapper):
                 if extracted_final:
                     final_text = extracted_final
                 elif state != "completed":
-                    extracted_any = _extract_async_text(
-                        data,
-                        response_path=self.response_path,
-                        run_id=run_id,
+                    raw_level = data.get("level")
+                    level = (
+                        raw_level.strip().lower()
+                        if isinstance(raw_level, str)
+                        else ""
                     )
-                    if extracted_any:
-                        latest_text = extracted_any
-                    else:
-                        delta = data.get("delta")
-                        if isinstance(delta, str) and delta:
-                            delta_parts.append(delta)
+                    if level not in {"pending", "debug", "trace"}:
+                        extracted_any = _extract_async_text(
+                            data,
+                            response_path=self.response_path,
+                            run_id=run_id,
+                        )
+                        if extracted_any:
+                            latest_text = extracted_any
+                        else:
+                            delta = data.get("delta")
+                            if isinstance(delta, str) and delta:
+                                delta_parts.append(delta)
             elif isinstance(data, str) and data.strip():
                 latest_text = data.strip()
             if state == "completed":

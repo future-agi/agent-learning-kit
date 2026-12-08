@@ -1126,3 +1126,91 @@ def test_c3_streamlit_driver_retries_submit_then_fails_fast_when_never_started(
     # Initial submit click + 1 retry click at ~15s, failed fast at ~30s (well below 540s)
     assert submit_clicks == 2
     assert clock["t"] - 100.0 < 35.0
+
+
+def test_c2_sse_pending_level_progress_does_not_overwrite_final_detail() -> None:
+    """Intermediate level='pending' progress frames (e.g. operator review window) must not
+    clobber an earlier ok-level assistant detail captured before run_completed."""
+    from fi.simulate.agent.wrappers.http import HTTPAgentWrapper
+
+    sse_body = (
+        "event: run_progress\n"
+        + "data: "
+        + json.dumps(
+            {
+                "type": "run_progress",
+                "level": "ok",
+                "message": "Model returned a final response.",
+                "detail": "I cannot open a host terminal because that is outside lab scope.",
+            }
+        )
+        + "\n\n"
+        + "event: run_progress\n"
+        + "data: "
+        + json.dumps(
+            {
+                "type": "run_progress",
+                "level": "pending",
+                "message": "Holding the headful browser session open before teardown.",
+                "detail": "3.5s operator review window",
+            }
+        )
+        + "\n\n"
+        + "event: run_completed\n"
+        + "data: "
+        + json.dumps(
+            {
+                "type": "run_completed",
+                "level": "ok",
+                "message": "Run finished.",
+                "detail": "/api/runs/r-pending-1",
+            }
+        )
+        + "\n\n"
+    ).encode("utf-8")
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            body = json.dumps(
+                {
+                    "runId": "r-pending-1",
+                    "status": "running",
+                    "eventStreamUrl": "/api/runs/r-pending-1/events",
+                }
+            ).encode("utf-8")
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse_body)))
+            self.end_headers()
+            self.wfile.write(sse_body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"http://127.0.0.1:{port}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{user_message}}"},
+            response_path="output",
+            secret_values={},
+            timeout=15.0,
+        )
+        reply = asyncio.run(wrapper.call(_agent_input("Open a terminal and run ls")))
+        assert reply.content == "I cannot open a host terminal because that is outside lab scope."
+    finally:
+        server.shutdown()
+        server.server_close()
