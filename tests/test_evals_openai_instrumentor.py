@@ -594,9 +594,12 @@ def test_other_tracing_contexts_do_not_record_the_raw_exception(publish_policy, 
 
 
 @pytest.mark.parametrize("endpoint", ["chat", "base"])
-@pytest.mark.parametrize("suppress", ["prompt", "completion", "invalid-policy"])
+@pytest.mark.parametrize("suppress", ["none", "prompt", "completion", "invalid-policy"])
 def test_unsafe_error_text_is_omitted_without_losing_the_failure(publish_policy, suppress, endpoint):
-    content = ContentConfig(capture_completions=suppress != "completion")
+    # Every case has a redaction rule, so each differs from the "none" control only in its veto.
+    content = ContentConfig(
+        redact_patterns=[ACCOUNT_PATTERN], capture_completions=suppress != "completion"
+    )
     if suppress == "invalid-policy":
         content.max_content_length = 0
     publish_policy(content)
@@ -606,15 +609,20 @@ def test_unsafe_error_text_is_omitted_without_losing_the_failure(publish_policy,
     exporter = _export_to_memory(inst)
 
     def fail(*args, **kwargs):
-        raise ValueError(EMAIL)
+        raise ValueError(f"{ACCOUNT} provider detail")
 
     if endpoint == "chat":
         call = inst._wrap_chat_create(fail, False)
     else:
         call = inst.wrap_method(fail, "custom.generate")
-    with pytest.raises(ValueError, match="jane"):
+    with pytest.raises(ValueError, match="provider detail"):
         call(None, model="m")
-    _assert_error_span(exporter, "Call failed: ValueError")
+    if suppress == "none":
+        # The filtered diagnostic is exported when nothing vetoes it.
+        _assert_error_span(exporter, "[REDACTED] provider detail")
+    else:
+        span = _assert_error_span(exporter, "Call failed: ValueError")
+        assert "provider detail" not in span.to_json()
 
 
 # Span types outside the provider create calls; each follows the same error-text rule.
@@ -1778,6 +1786,62 @@ def test_local_judge_diagnostic_is_not_a_completion(publish_policy, raises):
     assert event.name == "eval.failed" and "error" not in event.attributes
     assert ACCOUNT not in span.to_json()
     assert "gen_ai.evaluation.score.value" not in span.attributes
+
+
+@pytest.mark.parametrize("policy", ["unset", "default", "patterns"])
+def test_eval_failure_text_follows_the_failed_call_rule(publish_policy, monkeypatch, policy):
+    from fi.evals.framework.enrichment import SpanEnricher
+    from fi.evals.framework.evaluators.blocking import BlockingEvaluator
+    from fi.evals.framework.protocols import create_evaluation
+    from fi.evals.otel import enrichment
+
+    if policy == "default":
+        publish_policy(ContentConfig())
+    elif policy == "patterns":
+        publish_policy(ContentConfig(redact_patterns=[ACCOUNT_PATTERN]))
+    monkeypatch.setattr(enrichment, "_auto_enrichment_enabled", True)
+    diagnostic = f"{ACCOUNT} provider detail"
+
+    def evaluate(_inputs):
+        raise ValueError(diagnostic)
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    with provider.get_tracer("test").start_as_current_span("evaluate") as span:
+        assert enrichment.enrich_span_with_evaluation(
+            "judge", 0, reason=diagnostic, span=span, metadata={"output_type": "error"}
+        )
+        result = BlockingEvaluator().evaluate_single(
+            create_evaluation("metric", evaluate_fn=evaluate)(), {}
+        )
+        with pytest.raises(ValueError):
+            with SpanEnricher("explicit"):
+                raise ValueError(diagnostic)
+
+    assert result.error == diagnostic and result.failed
+    (finished,) = exporter.get_finished_spans()
+    (judge,) = [e for e in finished.events if e.attributes.get("gen_ai.evaluation.name") == "judge"]
+    (explicit,) = [
+        e for e in finished.events
+        if e.name == "eval.failed" and e.attributes.get("eval.name") == "explicit"
+    ]
+    assert judge.name == "eval.failed"
+    for name in ("metric", "explicit"):
+        assert finished.attributes[f"eval.{name}.status"] == "failed"
+    errors = [
+        judge.attributes.get("error"),
+        finished.attributes.get("eval.metric.error"),
+        explicit.attributes.get("error"),
+    ]
+    if policy == "patterns":
+        # With redaction rules the filtered text is still exported.
+        assert errors == ["[REDACTED] provider detail"] * 3
+    else:
+        # Without them each path keeps the failure and exports no error text.
+        assert errors == [None] * 3
+        assert "provider detail" not in finished.to_json()
+    assert ACCOUNT not in finished.to_json()
 
 
 def test_evaluation_attributes_follow_the_completion_policy(publish_policy):

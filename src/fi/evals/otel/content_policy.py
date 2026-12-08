@@ -151,13 +151,16 @@ def _capture_filter(kind, capture, policy, patterns):
 
 
 def apply_error(error: Any, capture_prompts=None, capture_completions=None) -> Optional[str]:
-    """An error may quote input or output, so require both permissions from one snapshot."""
+    """An error may quote input or output, so require both permissions from one snapshot.
+
+    As with a failed call's status, the text also needs redaction rules; without them it is omitted.
+    """
     policy, patterns = _state
     if capture_prompts is None:
         capture_prompts = getattr(policy, "capture_prompts", True)
     if capture_completions is None:
         capture_completions = getattr(policy, "capture_completions", True)
-    if error is None:
+    if error is None or not patterns:
         return None
     transform = _capture_filter("error", bool(capture_prompts and capture_completions), policy, patterns)
     return transform(error) if transform is not None else None
