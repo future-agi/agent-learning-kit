@@ -1114,7 +1114,7 @@ def test_exemption_without_verdict_exits_2(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "bad_verdict",
-    ["unknown_verdict", "hackable", "ok", "vacuous_untouched", "vacuous_nop", "reference_fails"],
+    ["unknown_verdict", "hackable", "ok", "vacuous_untouched", "vacuous_nop", "reference_fails", "unavailable"],
 )
 def test_exemption_invalid_or_fatal_verdict_exits_2(tmp_path, monkeypatch, bad_verdict):
     bad_exemptions = tmp_path / "bad_exemptions_verdict.json"
@@ -1271,3 +1271,136 @@ def test_unavailable_exhausts_retries_exits_3(sealed_retail_single, tmp_path, mo
     assert code == 3
     assert attempts["count"] == 3
     assert sleeps == [1.0, 2.0]
+
+
+# --- An anti-gaming check or reference run that measured nothing is never ok ----------------------------------
+
+
+def _verdict(**overrides):
+    args = {
+        "untouched": 0.0,
+        "nop": 0.0,
+        "has_solution": True,
+        "has_deterministic": True,
+        "check_broken_detail": None,
+        "trainer_unsolvable_detail": None,
+        "ref_results": (True, True, True),
+        "runs": 3,
+    }
+    args.update(overrides)
+    return gates._task_verdict(**args)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, "ok"),
+        ({"untouched": None}, "unavailable"),
+        ({"nop": None}, "unavailable"),
+        ({"untouched": None, "nop": None}, "unavailable"),
+        ({"ref_results": (True, True, None)}, "flaky"),
+        ({"ref_results": (True, None, None)}, "unavailable"),
+        ({"ref_results": (True, None), "runs": 2}, "flaky"),
+        ({"ref_results": (True,), "runs": 1}, "ok"),
+        ({"ref_results": (None,), "runs": 1}, "unavailable"),
+        ({"untouched": 1.0, "nop": None}, "vacuous_untouched"),
+        ({"nop": None, "check_broken_detail": "boom"}, "check_broken"),
+        ({"nop": None, "has_deterministic": False}, "not_settleable"),
+    ],
+)
+def test_unmeasured_checks_never_ok(overrides, expected):
+    assert _verdict(**overrides)[0] == expected
+
+
+def test_unmeasured_detail_names_the_missing_check():
+    assert _verdict(nop=None, unavailable_detail="503")[1] == "nop not measured: 503"
+    assert _verdict(ref_results=(True, None, None))[1] == "1/3 reference runs measured"
+    assert _verdict(ref_results=(True, True, None))[1] == "2/3, 1 run unmeasured"
+
+
+def _gate_one(env_root, suite_root, *, runs):
+    return gates.gate_world(
+        env_root,
+        suite_root,
+        ENV,
+        runs=runs,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+        sleep=lambda seconds: None,
+    )
+
+
+@pytest.mark.parametrize("mode", ["raises", "no_reward"])
+def test_ungraded_untouched_and_nop_are_unavailable_after_retries(sealed_retail_single, tmp_path, monkeypatch, mode):
+    from fi.alk.harness.bundle_releases import BundleReleases
+    from fi.alk.harness.terminal_verdict import Decision, Status
+
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    calls = {"count": 0}
+
+    def _ungraded(self, ep):
+        calls["count"] += 1
+        if mode == "raises":
+            raise RuntimeError("judge 503")
+        return Decision(Status.ERRORED, "judge_unavailable", "outage")
+
+    monkeypatch.setattr(BundleReleases, "grade", _ungraded)
+    report = _gate_one(env_root, suite_root, runs=2)
+    task = report.tasks[0]
+    assert task.untouched is None and task.nop is None
+    assert task.reference == (True, True)
+    assert task.verdict == "unavailable"
+    assert "untouched and nop not measured" in task.detail
+    assert calls["count"] == 6  # untouched + nop, first try and two retries
+    assert report.unverified() is True
+
+
+def test_ungraded_nop_alone_is_unavailable(sealed_retail_single, tmp_path, monkeypatch):
+    from fi.alk.harness.bundle_releases import BundleReleases
+
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    orig_grade = BundleReleases.grade
+
+    def _nop_raises(self, ep):
+        if self._customer is not None:  # the nop pass runs with the customer; untouched does not
+            raise RuntimeError("judge 503")
+        return orig_grade(self, ep)
+
+    monkeypatch.setattr(BundleReleases, "grade", _nop_raises)
+    task = _gate_one(env_root, suite_root, runs=2).tasks[0]
+    assert task.untouched == 0.0
+    assert task.nop is None
+    assert task.verdict == "unavailable"
+
+
+def _ref_runs_failing(monkeypatch, failing: set[int]):
+    from fi.alk.harness.bundle_releases import BundleReleases
+
+    orig_grade_parts = BundleReleases.grade_parts
+    seen = {"run": 0}
+
+    def _grade_parts(self, ep):
+        seen["run"] += 1
+        if seen["run"] in failing:
+            raise RuntimeError("judge 503")
+        return orig_grade_parts(self, ep)
+
+    monkeypatch.setattr(BundleReleases, "grade_parts", _grade_parts)
+
+
+def test_one_of_three_reference_runs_unmeasured_is_flaky(sealed_retail_single, tmp_path, monkeypatch):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _ref_runs_failing(monkeypatch, {2})
+    task = _gate_one(env_root, suite_root, runs=3).tasks[0]
+    assert task.reference == (True, None, True)
+    assert task.verdict == "flaky"
+
+
+def test_two_of_three_reference_runs_unmeasured_is_unavailable(sealed_retail_single, tmp_path, monkeypatch):
+    env_root, suite_root = _copy_world(sealed_retail_single, tmp_path / "w")
+    _ref_runs_failing(monkeypatch, {2, 3, 5, 6, 8, 9})  # runs 2 and 3 of every attempt
+    task = _gate_one(env_root, suite_root, runs=3).tasks[0]
+    assert task.reference == (True, None, None)
+    assert task.verdict == "unavailable"

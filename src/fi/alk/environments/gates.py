@@ -4,6 +4,9 @@ Gate rule (fail-closed):
 - Every task must reach ``ok``, or be listed in the per-world exemption file
   (``gate_exemptions.json`` by default, or ``--exemptions``) with non-empty ``reason``
   and ``verdict`` fields, AND at least one task in the world must be ``ok``.
+- A check that measured nothing never passes: an untouched or nop grade that raised or
+  carried no reward makes the task ``unavailable``; ``ok`` needs all N reference runs
+  measured and held (N-1 measured and held is ``flaky``; fewer is ``unavailable``).
 - ``unavailable`` tasks are retried twice with exponential backoff before recording the
   final task verdict.
 - Exit codes:
@@ -14,7 +17,7 @@ Gate rule (fail-closed):
   - ``3``: unverified (zero ``ok`` tasks even if all are exempted, any unexempted
     ``not_settleable`` / ``no_reference`` / ``trainer_unsolvable`` / non-fatal ``flaky`` /
     ``check_broken``, any ``unavailable`` task remaining after retries, or any unavailable
-    world — re-run or exempt).
+    world; re-run, or exempt a verdict other than ``unavailable``).
 """
 
 from __future__ import annotations
@@ -49,7 +52,9 @@ DEFAULT_EXEMPTIONS = Path(__file__).with_name("gate_exemptions.json")
 EXEMPTABLE_VERDICTS = frozenset(
     {"not_settleable", "no_reference", "trainer_unsolvable", "flaky", "check_broken"}
 )
-VALID_EXEMPTION_VERDICTS = EXEMPTABLE_VERDICTS | frozenset({"unavailable"})
+# ``unavailable`` means nothing was measured, so it is never exemptable: an exemption naming it is refused at load
+# rather than accepted and then silently ignored.
+VALID_EXEMPTION_VERDICTS = EXEMPTABLE_VERDICTS
 
 
 class GateInputError(ValueError):
@@ -284,7 +289,15 @@ def _task_verdict(
     trainer_unsolvable_detail: str | None,
     ref_results: tuple[bool | None, ...],
     unavailable_detail: str = "",
+    runs: int | None = None,
 ) -> tuple[str, str]:
+    """One task's verdict. An anti-gaming check or reference run that measured nothing is never read as a pass.
+
+    On a task that could otherwise reach ``ok``, ``untouched`` / ``nop`` of ``None`` mean the grade raised or
+    carried no reward, so the task is ``unavailable`` (retried, then exit 3). ``ok`` needs every one of ``runs`` reference runs decided and held; with exactly one run
+    unmeasured and the rest held the task is ``flaky``; with more than one unmeasured it is ``unavailable``.
+    """
+    expected_runs = len(ref_results) if runs is None else runs
     if untouched == 1.0:
         return "vacuous_untouched", ""
     if nop == 1.0:
@@ -297,14 +310,25 @@ def _task_verdict(
         return "no_reference", ""
     if not has_deterministic:
         return "not_settleable", ""
+    # Past here the task can reach ok or flaky, so its anti-gaming checks must have been measured.
+    unmeasured = [name for name, value in (("untouched", untouched), ("nop", nop)) if value is None]
+    if unmeasured:
+        reason = f"{' and '.join(unmeasured)} not measured"
+        return "unavailable", f"{reason}: {unavailable_detail}" if unavailable_detail else reason
     if all(result is None for result in ref_results):
         return "unavailable", unavailable_detail
     decided = [result for result in ref_results if result is not None]
     if not any(decided):
         return "reference_fails", ""
+    held = sum(1 for result in decided if result)
+    missing = expected_runs - len(decided)
     if not all(decided):
-        held = sum(1 for result in decided if result)
         return "flaky", f"{held}/{len(decided)}"
+    if missing == 1 and expected_runs > 1:
+        return "flaky", f"{held}/{expected_runs}, 1 run unmeasured"
+    if missing > 0:
+        reason = f"{len(decided)}/{expected_runs} reference runs measured"
+        return "unavailable", f"{reason}: {unavailable_detail}" if unavailable_detail else reason
     return "ok", ""
 
 
@@ -433,6 +457,7 @@ def _evaluate_task(
         trainer_unsolvable_detail=trainer_unsolvable_detail,
         ref_results=tuple(ref_results),
         unavailable_detail=task_error,
+        runs=runs,
     )
     exempted = False
     exemption_reason = ""
