@@ -1580,6 +1580,30 @@ def _plan_python(
                     "download-files",
                 ]
             )
+        if (root / "pyproject.toml").is_file():
+            doc = _pyproject_document(component / "pyproject.toml")
+            proj = doc.get("project", {}) if isinstance(doc, dict) else {}
+            dep_entries: list[str] = [
+                str(d) for d in (proj.get("dependencies") or []) if isinstance(d, str)
+            ]
+            opt_deps = proj.get("optional-dependencies") or {}
+            if isinstance(opt_deps, dict):
+                selected_groups = set(extras or [])
+                for grp, items in opt_deps.items():
+                    if grp in selected_groups and isinstance(items, list):
+                        dep_entries.extend(str(d) for d in items if isinstance(d, str))
+            if any(
+                re.match(r"^qwen[-_]agent(?:\s|\[|[<>=!~@;]|$)", dep.strip(), re.IGNORECASE)
+                for dep in dep_entries
+            ):
+                commands.append(
+                    [
+                        *(["uv", "pip"] if version else [".venv/bin/python", "-m", "pip"]),
+                        "install",
+                        *(["--python", ".venv/bin/python"] if version else []),
+                        "soundfile",
+                    ]
+                )
         run = [
             "uv",
             "run",
@@ -5820,7 +5844,7 @@ def resolve_environment_plan(
         )
         environment: dict[str, str] = {}
         for name, value in process.environment.items():
-            if "${" not in value:
+            if "${" not in value or name == "ALK_SUBPROCESS_COMMAND":
                 environment[name] = value
                 continue
             match = re.fullmatch(
@@ -6092,6 +6116,8 @@ def _source_tool_trace_environment(
         if isinstance(requirement, str)
     ):
         environment["ALK_CREWAI_TOOL_TRACE"] = "1"
+        environment.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
+        environment.setdefault("OTEL_SDK_DISABLED", "true")
     return environment
 
 
