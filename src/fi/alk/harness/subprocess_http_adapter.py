@@ -11,6 +11,7 @@ Repositories can opt into the richer callback or HTTP contracts without using th
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -25,7 +26,8 @@ _ARGV_MESSAGE_PLACEHOLDER = re.compile(
     r"\{\{user_message\}\}|\{\{new_message_content\}\}|\{user_message\}|\$\{ALK_USER_MESSAGE\}|\$ALK_USER_MESSAGE(?![A-Za-z0-9_])"
 )
 DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 110.0
-SURFACE_SUBPROCESS_TIMEOUT_SECONDS = 600.0
+SURFACE_SUBPROCESS_TIMEOUT_SECONDS = 540.0
+TURN_TIMEOUT_HEADER = "X-ALK-Turn-Timeout"
 
 
 def _subprocess_timeout_seconds() -> float:
@@ -36,7 +38,20 @@ def _subprocess_timeout_seconds() -> float:
         value = float(raw)
     except ValueError:
         return DEFAULT_SUBPROCESS_TIMEOUT_SECONDS
-    return value if value > 0 else DEFAULT_SUBPROCESS_TIMEOUT_SECONDS
+    return value if math.isfinite(value) and value > 0 else DEFAULT_SUBPROCESS_TIMEOUT_SECONDS
+
+
+def _resolve_turn_timeout(header_value: str | None) -> float:
+    configured = _subprocess_timeout_seconds()
+    if not header_value:
+        return configured
+    try:
+        requested = float(header_value.strip())
+    except ValueError:
+        return configured
+    if not math.isfinite(requested) or requested <= 0:
+        return configured
+    return min(configured, requested)
 
 
 def _command() -> list[str]:
@@ -116,7 +131,9 @@ def _expand_command(command: list[str], utterance: str) -> tuple[list[str], bool
     return expanded, substituted
 
 
-def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
+def _invoke(
+    payload: dict[str, Any], *, timeout: float | None = None
+) -> dict[str, Any]:
     messages = payload.get("messages")
     messages = messages if isinstance(messages, list) else []
     new_message = payload.get("new_message")
@@ -140,7 +157,11 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
     argv, _ = _expand_command(COMMAND, utterance)
     stdin_mode = os.environ.get("ALK_SUBPROCESS_STDIN_MODE", "").strip().lower()
     stdin_data = (utterance + "\n") if stdin_mode == "plain" else (encoded + "\n")
-    timeout = _subprocess_timeout_seconds()
+    effective_timeout = (
+        timeout
+        if timeout is not None and math.isfinite(timeout) and timeout > 0
+        else _subprocess_timeout_seconds()
+    )
     try:
         completed = subprocess.run(  # noqa: S603 - argv is sealed in the bundle manifest
             argv,
@@ -148,13 +169,13 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
             text=True,
             capture_output=True,
             env=environment,
-            timeout=timeout,
+            timeout=effective_timeout,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
         detail = _format_streams(exc.stdout, exc.stderr)
         raise RuntimeError(
-            f"submitted command timed out after {timeout:.0f}s: {detail}"
+            f"submitted command timed out after {effective_timeout:.0f}s: {detail}"
         ) from exc
     if completed.returncode:
         detail = _format_streams(completed.stdout, completed.stderr)
@@ -189,7 +210,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(payload, dict):
                 raise TypeError("request body must be a JSON object")
-            self._respond(200, _invoke(payload))
+            turn_timeout = _resolve_turn_timeout(self.headers.get(TURN_TIMEOUT_HEADER))
+            self._respond(200, _invoke(payload, timeout=turn_timeout))
             status = 200
         except Exception as exc:  # noqa: BLE001 - target failures cross the HTTP seam
             error_type = type(exc).__name__

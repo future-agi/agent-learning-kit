@@ -687,6 +687,7 @@ def _needs_runtime_plan_repair(diagnostics) -> bool:
     runtime_codes = {
         "generated_runtime_plan_invalid",
         "chat_ingress_configuration_invalid",
+        "chat_ingress_timeout",
         "process_dependency_timeout",
         "tool_endpoint_unreachable",
     }
@@ -1253,6 +1254,31 @@ def _baseline_world_digest(world) -> str:
         return world_state_digest(world)
 
 
+def _readiness_probe_timeout_and_headers(
+    job, contract, interface
+) -> tuple[float, dict[str, str] | None]:
+    """Compute HTTP readiness deadline and adapter turn-timeout headroom.
+
+    For ``interface.kind == "command"`` targets (subprocess / Streamlit bridges),
+    bound readiness probes to at most 240s with a 30s adapter headroom header
+    (``X-ALK-Turn-Timeout``) so interactive prompts or hanging CLIs surface
+    their partial stdout/stderr quickly and enter ``runtime_repair``.
+    """
+    from .chat_call_runner import (
+        _chat_target_timeout_seconds,
+        agent_chat_timeout_seconds,
+    )
+
+    target_timeout = agent_chat_timeout_seconds(job) or _chat_target_timeout_seconds(
+        has_surface=bool(contract.environment_needs)
+    )
+    if interface is not None and interface.kind == "command":
+        probe_timeout = min(target_timeout, 240.0)
+        adapter_timeout = max(10.0, probe_timeout - 30.0)
+        return probe_timeout, {"X-ALK-Turn-Timeout": f"{adapter_timeout:g}"}
+    return target_timeout, None
+
+
 async def _probe_runtime_readiness(
     *,
     job,
@@ -1268,11 +1294,7 @@ async def _probe_runtime_readiness(
     redactions,
     compare_baseline=True,
 ):
-    from .chat_call_runner import (
-        _tools,
-        _chat_target_timeout_seconds,
-        agent_chat_timeout_seconds,
-    )
+    from .chat_call_runner import _tools
     from .chat_readiness import probe_chat_ingress
     from .process_runtime import ProcessRuntimeError
 
@@ -1294,6 +1316,9 @@ async def _probe_runtime_readiness(
         "bundle_digest": manifest.digest,
         "reset": "failed",
     }
+    probe_timeout, probe_headers = _readiness_probe_timeout_and_headers(
+        job, contract, interface
+    )
     probe_failed = False
     try:
         try:
@@ -1308,10 +1333,8 @@ async def _probe_runtime_readiness(
                 redaction_values=redactions,
                 local_auth_values=getattr(runtime, "_local_auth_values", None),
                 tools=_tools(contract) if interface.include_tools else (),
-                timeout=agent_chat_timeout_seconds(job)
-                or _chat_target_timeout_seconds(
-                    has_surface=bool(contract.environment_needs)
-                ),
+                timeout=probe_timeout,
+                **({"headers": probe_headers} if probe_headers else {}),
             )
         except Exception:
             probe_failed = True
@@ -1916,8 +1939,6 @@ async def validate_once(
                     _scenario_document,
                     _with_scenario_edits,
                     _tools,
-                    _chat_target_timeout_seconds,
-                    agent_chat_timeout_seconds,
                 )
                 from .chat_readiness import probe_chat_ingress, probe_chat_workflow
 
@@ -1971,6 +1992,11 @@ async def validate_once(
                         )
                     else:
                         since = time.time()
+                        probe_timeout, probe_headers = (
+                            _readiness_probe_timeout_and_headers(
+                                job, contract, interface
+                            )
+                        )
                         await probe_chat_ingress(
                             interface=interface,
                             endpoint=endpoint.address,
@@ -1986,10 +2012,8 @@ async def validate_once(
                             ),
                             tools=_tools(contract) if interface.include_tools else (),
                             scenario_id=representative.scenario_id,
-                            timeout=agent_chat_timeout_seconds(job)
-                            or _chat_target_timeout_seconds(
-                                has_surface=bool(contract.environment_needs)
-                            ),
+                            timeout=probe_timeout,
+                            **({"headers": probe_headers} if probe_headers else {}),
                         )
                         # A test message can call tools too; then ask for the rest.
                         try:

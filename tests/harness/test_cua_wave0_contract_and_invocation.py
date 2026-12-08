@@ -587,14 +587,14 @@ def test_g4_pnpm_standalone_and_tsx_commands(tmp_path: Path) -> None:
         "console.log('ready')\n", encoding="utf-8"
     )
 
-    for cmd in (
-        ["npx", "tsx", "src/index.ts"],
-        ["pnpm", "exec", "tsx", "src/index.ts"],
-        ["node", "--import", "tsx", "src/index.ts"],
+    for cmd, expected in (
+        (["npx", "tsx", "src/index.ts"], ["npx", "--no-install", "tsx", "src/index.ts"]),
+        (["pnpm", "exec", "tsx", "src/index.ts"], ["pnpm", "exec", "tsx", "src/index.ts"]),
+        (["node", "--import", "tsx", "src/index.ts"], ["node", "--import", "tsx", "src/index.ts"]),
     ):
         proc = _plan_source_process(tmp_path, **_node_kwargs(tmp_path, cmd))
         assert proc.build_commands[-1] == _PNPM_INSTALL
-        assert proc.run_command == cmd
+        assert proc.run_command == expected
 
 
 def test_g4_pnpm_workspace_package_subdir_and_packaging(tmp_path: Path) -> None:
@@ -757,7 +757,7 @@ def test_g5_surface_turn_timeouts_default_to_600_and_chat_voice_unchanged(
         environment_needs=["browser"],
     )
     surface_control = next(p for p in surface_plan.processes if p.name == "agent")
-    assert surface_control.environment["ALK_SUBPROCESS_TIMEOUT_SECONDS"] == "600"
+    assert surface_control.environment["ALK_SUBPROCESS_TIMEOUT_SECONDS"] == "540"
 
 
 # ---------------------------------------------------------------------------

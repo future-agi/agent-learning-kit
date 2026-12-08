@@ -1616,6 +1616,11 @@ def _plan_python(
         )
         commands.append(["uv", "pip", "check", "--python", ".venv/bin/python"])
     run = run_override or run
+    env_update: dict[str, str] | None = None
+    if len(run) >= 2 and Path(run[0]).name == "uv" and run[1] == "run":
+        env_update = dict(process.environment)
+        env_update.setdefault("UV_OFFLINE", "1")
+        env_update.setdefault("UV_NO_SYNC", "1")
     run_component = member
     if run_folder is not None:
         run_component = run_folder.resolve().relative_to(root)
@@ -1631,13 +1636,14 @@ def _plan_python(
                     (run_component / ".venv").as_posix(),
                 ]
             )
-    return process.model_copy(
-        update={
-            "build_commands": commands,
-            "run_command": run,
-            "source_component": run_component.as_posix(),
-        }
-    )
+    updates: dict[str, Any] = {
+        "build_commands": commands,
+        "run_command": run,
+        "source_component": run_component.as_posix(),
+    }
+    if env_update is not None:
+        updates["environment"] = env_update
+    return process.model_copy(update=updates)
 
 
 # Starts a process's command in a folder below its build root: the folder, then the command.
@@ -1800,6 +1806,57 @@ def _is_node_install_process(process: Any) -> bool:
     )
 
 
+def _offline_uv_run_command(command: Sequence[str]) -> list[str]:
+    """Ensure explicit ``uv run`` commands never contact PyPI inside egress-locked sandboxes."""
+    tokens = [str(item) for item in command]
+    if len(tokens) < 2 or Path(tokens[0]).name != "uv" or tokens[1] != "run":
+        return tokens
+    flags: set[str] = set()
+    idx = 2
+    while idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx] != "--":
+        flag = tokens[idx].partition("=")[0]
+        flags.add(flag)
+        if (
+            "=" not in tokens[idx]
+            and flag
+            in {
+                "--python",
+                "-p",
+                "--project",
+                "--directory",
+                "--with",
+                "--extra",
+                "--group",
+                "--package",
+                "--env-file",
+            }
+        ):
+            idx += 2
+        else:
+            idx += 1
+    if "--no-sync" in flags:
+        return tokens
+    inserted: list[str] = []
+    if "--offline" not in flags:
+        inserted.append("--offline")
+    inserted.append("--no-sync")
+    return [tokens[0], tokens[1], *inserted, *tokens[2:]]
+
+
+def _offline_npx_command(command: Sequence[str]) -> list[str]:
+    """Ensure ``npx`` commands never fetch from registry.npmjs.org inside egress-locked sandboxes."""
+    tokens = [str(item) for item in command]
+    if not tokens or Path(tokens[0]).name != "npx":
+        return tokens
+    idx = 1
+    while idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx] != "--":
+        flag = tokens[idx].partition("=")[0]
+        if flag in {"--no-install", "--no"}:
+            return tokens
+        idx += 1
+    return [tokens[0], "--no-install", *tokens[1:]]
+
+
 def _node_command_body(command: Sequence[str]) -> tuple[str, int] | None:
     """Return ``(runner_kind, first_operand_index)`` for supported Node/tsx commands."""
     tokens = list(command)
@@ -1807,10 +1864,11 @@ def _node_command_body(command: Sequence[str]) -> tuple[str, int] | None:
         return None
     if tokens[0] == "node":
         return ("node", 1)
-    if tokens[:2] == ["npx", "tsx"]:
-        return ("tsx", 2)
-    if tokens[:3] == ["npx", "--no-install", "tsx"]:
-        return ("tsx", 3)
+    if Path(tokens[0]).name == "npx":
+        if tokens[1:2] == ["tsx"]:
+            return ("tsx", 2)
+        if len(tokens) >= 3 and tokens[1] in {"--no-install", "--no"} and tokens[2] == "tsx":
+            return ("tsx", 3)
     if tokens[:3] == ["pnpm", "exec", "tsx"]:
         return ("tsx", 3)
     if tokens[:4] == ["corepack", "pnpm", "exec", "tsx"]:
@@ -2036,6 +2094,7 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         raise BundleAuthorError(
             "runtime_node_command_required: expected node, npx tsx, or pnpm exec tsx argv"
         )
+    command = _offline_npx_command(command)
     if (
         kwargs.get("extras")
         or kwargs.get("requirements_files")
@@ -2102,6 +2161,8 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
                 raise BundleAuthorError("runtime_node_manifest_unsafe")
         relative_component = root.relative_to(install_root).as_posix()
         ws_env = dict(kwargs.get("environment") or {})
+        if command and Path(command[0]).name == "npx":
+            ws_env.setdefault("npm_config_offline", "true")
         if install_cmd == _PNPM_INSTALL:
             ws_env.setdefault("npm_config_manage_package_manager_versions", "false")
             ws_env.setdefault("pnpm_config_manage_package_manager_versions", "false")
@@ -2188,6 +2249,8 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         if path.is_symlink() or not path.resolve().is_relative_to(source):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
     node_env = dict(kwargs.get("environment") or {})
+    if command and Path(command[0]).name == "npx":
+        node_env.setdefault("npm_config_offline", "true")
     if is_pnpm:
         node_env.setdefault("npm_config_manage_package_manager_versions", "false")
         node_env.setdefault("pnpm_config_manage_package_manager_versions", "false")
@@ -3036,12 +3099,14 @@ def _submitted_command(process: SourceProcess, command: list[str]) -> list[str]:
 
     if not command:
         return list(process.run_command)
-    normalized = server_command([str(item) for item in command])
+    normalized = _offline_uv_run_command(
+        _offline_npx_command(server_command([str(item) for item in command]))
+    )
     if normalized[0] in {"python", "python3", "python3.11", "python3.12", "python3.13"}:
         if process.run_command[:3] == ["uv", "run", "--no-sync"]:
             return [*process.run_command[:4], *normalized[1:]]
         return [process.run_command[0], *normalized[1:]]
-    if process.run_command[:3] == ["uv", "run", "--no-sync"] and normalized[0] != "uv":
+    if process.run_command[:3] == ["uv", "run", "--no-sync"] and Path(normalized[0]).name != "uv":
         return ["uv", "run", "--no-sync", *normalized]
     return normalized
 
@@ -5372,7 +5437,7 @@ def resolve_environment_plan(
                 environment_needs
                 and "ALK_SUBPROCESS_TIMEOUT_SECONDS" not in adapter_env
             ):
-                adapter_env["ALK_SUBPROCESS_TIMEOUT_SECONDS"] = "600"
+                adapter_env["ALK_SUBPROCESS_TIMEOUT_SECONDS"] = "540"
             process = process.model_copy(
                 update={
                     "run_command": python_command
@@ -5424,7 +5489,7 @@ def resolve_environment_plan(
                 environment_needs
                 and "ALK_STREAMLIT_TIMEOUT_SECONDS" not in streamlit_env
             ):
-                streamlit_env["ALK_STREAMLIT_TIMEOUT_SECONDS"] = "600"
+                streamlit_env["ALK_STREAMLIT_TIMEOUT_SECONDS"] = "540"
             process = process.model_copy(
                 update={
                     "run_command": python_command + ["-c", _streamlit_adapter_source()],

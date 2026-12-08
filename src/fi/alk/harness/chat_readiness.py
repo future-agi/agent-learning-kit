@@ -131,6 +131,7 @@ async def probe_chat_ingress(
     scenario_key=None,
     timeout=120.0,
     local_auth_values=None,
+    headers=None,
 ):
     from .authoring_runtime_validation import RuntimeValidationError
 
@@ -160,6 +161,7 @@ async def probe_chat_ingress(
             total_timeout=timeout,
             secret_values=secret_values,
             local_auth_values=local_auth_values,
+            headers=headers,
         )
         response = await wrapper.call(
             AgentInput(

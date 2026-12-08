@@ -13,6 +13,7 @@ from __future__ import annotations
 import atexit
 import base64
 import json
+import math
 import os
 import shutil
 import signal
@@ -30,9 +31,11 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-DEFAULT_STREAMLIT_TIMEOUT_SECONDS = 600.0
+SURFACE_SUBPROCESS_TIMEOUT_SECONDS = 540.0
+DEFAULT_STREAMLIT_TIMEOUT_SECONDS = SURFACE_SUBPROCESS_TIMEOUT_SECONDS
 DEFAULT_STREAMLIT_STARTUP_TIMEOUT_SECONDS = 120.0
 DEFAULT_STREAMLIT_SETTLE_SECONDS = 2.0
+TURN_TIMEOUT_HEADER = "X-ALK-Turn-Timeout"
 
 _STRIP_STREAMLIT_OPTIONS = frozenset(
     {
@@ -208,7 +211,19 @@ def _float_env(name: str, default: float) -> float:
         value = float(raw)
     except ValueError:
         return default
-    return value if value > 0 else default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+def _resolve_turn_timeout(configured: float, header_value: str | None) -> float:
+    if not header_value:
+        return configured
+    try:
+        requested = float(header_value.strip())
+    except ValueError:
+        return configured
+    if not math.isfinite(requested) or requested <= 0:
+        return configured
+    return min(configured, requested)
 
 
 def _allocate_loopback_port() -> int:
@@ -896,8 +911,15 @@ class StreamlitBridge:
         except Exception:  # noqa: BLE001
             return False
 
-    def invoke(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def invoke(
+        self, payload: dict[str, Any], *, timeout: float | None = None
+    ) -> dict[str, Any]:
         utterance, thread_id = _extract_utterance_and_thread(payload)
+        effective_timeout = (
+            min(self._timeout, timeout)
+            if timeout is not None and math.isfinite(timeout) and timeout > 0
+            else self._timeout
+        )
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
                 tail = self._stderr_tail()
@@ -907,7 +929,7 @@ class StreamlitBridge:
                 url=self.internal_url,
                 utterance=utterance,
                 thread_id=thread_id,
-                timeout=self._timeout,
+                timeout=effective_timeout,
                 settle_seconds=self._settle_seconds,
             )
             return {"content": content}
@@ -989,7 +1011,11 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(payload, dict):
                 raise TypeError("request body must be a JSON object")
-            self._respond(200, self._active_bridge().invoke(payload))
+            bridge = self._active_bridge()
+            turn_timeout = _resolve_turn_timeout(
+                bridge._timeout, self.headers.get(TURN_TIMEOUT_HEADER)
+            )
+            self._respond(200, bridge.invoke(payload, timeout=turn_timeout))
             status = 200
         except Exception as exc:  # noqa: BLE001 - target failures cross the HTTP seam
             error_type = type(exc).__name__
