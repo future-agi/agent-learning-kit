@@ -1,0 +1,471 @@
+"""The rules a submitted Compose file has to pass before any container is created from it.
+
+They take a rendered config and the job's folders, and raise ``ProvisionError`` naming each
+refused setting."""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import re
+from collections.abc import Sequence
+from typing import Any
+
+# Added by ``_config`` to the render it returns: the ``env_file`` paths of each service, read
+# from a render that does not resolve them. Not a Compose key; it never reaches ``compose run``.
+_ENV_FILES_KEY = "x-alk-env-files"
+
+
+def _env_file_paths(entries: Any) -> list[str]:
+    """The paths of an ``env_file`` value: a string, or a list of strings and ``path`` entries."""
+    if not entries:
+        return []
+    if not isinstance(entries, list):
+        entries = [entries]
+    return [
+        str(entry.get("path") if isinstance(entry, dict) else entry)
+        for entry in entries
+    ]
+
+
+_NETWORK_HINT = (
+    "; declare networks in this file without external or name, and use network_mode only "
+    "as none or service:<a service in this file>"
+)
+
+
+# The Docker socket, the containerd socket and every directory that holds one: a bind of any of
+# them hands the container a daemon, which undoes every rule below. A rootless daemon's socket
+# is ``/run/user/<uid>/docker.sock`` and Docker Desktop's is under ``~/.docker/run``.
+_DOCKER_SOCKET_AND_PARENTS = frozenset(
+    {
+        "/",
+        "/run",
+        "/var",
+        "/var/run",
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "/run/user",
+        "/run/containerd",
+        "/run/containerd/containerd.sock",
+    }
+)
+_ROOTLESS_SOCKET = re.compile(r"^/run/user(/[^/]+(/docker\.sock)?)?$")
+
+
+def _docker_socket_paths() -> frozenset[str]:
+    """The literal set, the user's Desktop socket folder, and what each resolves to on this host
+    (``/var/run`` is a link)."""
+    home = os.path.expanduser("~")
+    named = _DOCKER_SOCKET_AND_PARENTS | {
+        posixpath.join(home, ".docker/run"),
+        posixpath.join(home, ".docker/run/docker.sock"),
+    }
+    return named | {os.path.realpath(path) for path in named}
+
+
+def _is_daemon_socket_path(path: str) -> bool:
+    # ``/var/run`` is ``/run`` on a Linux host, so read both spellings of the same place.
+    lexical = re.sub(r"^/var/run(?=/|$)", "/run", path)
+    return (
+        path in _docker_socket_paths()
+        or lexical in _docker_socket_paths()
+        or bool(_ROOTLESS_SOCKET.match(lexical))
+    )
+
+
+def _mounts_docker_socket(volume: Any, root: str | None = None) -> bool:
+    """True for a bind (long or short form) whose source, once resolved, is the socket or a parent.
+
+    The runner resolves the source on the host before Docker mounts it, so a link in the job's
+    own folder that points at the socket mounts the socket: compare the real path as well.
+    ``root`` is the job's source; a relative source is read from there.
+    """
+    if isinstance(volume, dict):
+        if str(volume.get("type") or "bind") != "bind":
+            return False
+        source = str(volume.get("source") or "")
+    else:
+        text = str(volume)
+        if "docker.sock:" in text:
+            return True
+        source = text.split(":", 1)[0]
+    if not source.startswith("/"):
+        if root is None or not source:
+            return False
+        source = posixpath.join(root, source)
+    return any(
+        _is_daemon_socket_path(posixpath.normpath(re.sub(r"/{2,}", "/", path)))
+        for path in (source, os.path.realpath(source))
+    )
+
+
+# Deny by default: a service field this list does not name is refused, so a field added to
+# Compose later cannot reach the host unnoticed. Keys the function value-checks below
+# (network_mode, pid, ipc, uts, userns_mode, cgroup, volumes_from, security_opt, build, deploy,
+# logging, volumes, env_file, post_start, pre_stop) are listed; privileged and devices are refused
+# outright and are not.
+_ALLOWED_SERVICE_FIELDS = frozenset(
+    {
+        "image", "platform", "build", "command", "entrypoint", "environment", "env_file",
+        "working_dir", "user", "group_add", "depends_on", "healthcheck", "volumes", "ports",
+        "expose", "restart", "init", "stop_grace_period", "stop_signal", "read_only", "tmpfs",
+        "shm_size", "ulimits", "mem_limit", "mem_reservation", "memswap_limit",
+        "mem_swappiness", "cpus", "cpu_shares", "cpu_quota", "cpu_period", "cpuset",
+        "pids_limit", "networks", "hostname", "domainname", "mac_address", "dns", "dns_opt",
+        "dns_search", "labels", "annotations", "logging", "extra_hosts", "container_name",
+        "deploy", "cap_drop", "profiles", "links", "scale", "pull_policy", "tty",
+        "stdin_open", "post_start", "pre_stop", "attach", "develop", "network_mode", "pid", "ipc",
+        "uts", "userns_mode", "cgroup", "volumes_from", "security_opt", "secrets", "configs",
+        "blkio_config", "cpu_count", "cpu_percent", "cpu_rt_runtime", "cpu_rt_period",
+    }
+)  # fmt: skip
+
+
+# Compose's ``build`` fields. A name not here is refused; the ones that read the host or the
+# network are value-checked in ``_build_violations``.
+_ALLOWED_BUILD_FIELDS = frozenset(
+    {
+        "context", "dockerfile", "dockerfile_inline", "target", "args", "network", "labels",
+        "platforms", "tags", "pull", "no_cache", "shm_size", "ulimits", "extra_hosts",
+        "additional_contexts", "cache_from", "cache_to", "secrets", "ssh", "privileged",
+        "entitlements", "provenance", "sbom",
+    }
+)  # fmt: skip
+
+
+def _inside_source(path: Any, roots: tuple[str, ...], base: str | None = None) -> bool:
+    """True when ``path`` resolves inside one of the job's folders (its source, then the folder of
+    its compose file). A relative path is read from ``base``, a folder of the first root. A URL is
+    never inside, and with no folder given nothing absolute is."""
+    text = str(path)
+    if not text or "://" in text or text.startswith("git@"):
+        return False
+    anchor = roots[0] if roots else "/.alk-no-source"
+    candidate = os.path.realpath(
+        posixpath.normpath(posixpath.join(anchor, base or "", text))
+    )
+    for top in map(os.path.realpath, roots or (anchor,)):
+        if candidate == top or candidate.startswith(top.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def _cache_path_is_outside(entry: Any, key: str, roots: tuple[str, ...]) -> bool:
+    """A ``type=local`` cache entry reads (``src``) or writes (``dest``) a path on the host."""
+    if isinstance(entry, dict):
+        fields = {str(name): str(value) for name, value in entry.items()}
+    else:
+        fields = dict(
+            part.split("=", 1) for part in str(entry).split(",") if "=" in part
+        )
+    if fields.get("type") != "local":
+        return False
+    return not _inside_source(fields.get(key, ""), roots)
+
+
+def _names_own_file(
+    entry: Any, defined: Any, roots: tuple[str, ...], *, inline: bool = False
+) -> bool:
+    """True when a ``secrets`` or ``configs`` entry names a top-level spec that is the job's own:
+    a ``file`` inside its folders or, where ``inline`` allows it, the spec's own ``content``.
+    ``environment`` reads the harness's variables and ``external`` something made elsewhere."""
+    reference = entry.get("source") if isinstance(entry, dict) else entry
+    spec = defined.get(str(reference)) if isinstance(defined, dict) else None
+    if not isinstance(spec, dict) or spec.get("environment") or spec.get("external"):
+        return False
+    if spec.get("file"):
+        return _inside_source(spec["file"], roots)
+    return inline and "content" in spec
+
+
+def _build_violations(
+    name: str, build: Any, config: dict[str, Any], roots: tuple[str, ...]
+) -> list[str]:
+    """Refuse a ``build`` that reads the host into the image or hands the image the host."""
+    if isinstance(build, str):
+        build = {"context": build}
+    if not isinstance(build, dict):
+        return []
+    found = [
+        f"{name}: build field {field} is not allowed"
+        for field in sorted(str(key) for key in build)
+        if field not in _ALLOWED_BUILD_FIELDS and not field.startswith("x-")
+    ]
+    context = str(build.get("context") or ".")
+    if not _inside_source(context, roots):
+        found.append(f"{name}: build.context")
+    elif build.get("dockerfile") and not _inside_source(
+        build["dockerfile"], roots, base=context
+    ):
+        found.append(f"{name}: build.dockerfile")
+    contexts = build.get("additional_contexts") or {}
+    if isinstance(contexts, list):
+        contexts = dict(
+            str(item).split("=", 1) for item in contexts if "=" in str(item)
+        )
+    for value in contexts.values() if isinstance(contexts, dict) else [""]:
+        # Another service's image or a registry image is not the host.
+        if str(value).startswith(("service:", "docker-image://")):
+            continue
+        if not _inside_source(value, roots):
+            found.append(f"{name}: build.additional_contexts")
+            break
+    if build.get("ssh"):
+        found.append(f"{name}: build.ssh")
+    # A secret from the harness's environment or from a host file outside the source would be
+    # readable from a RUN step.
+    if not all(
+        _names_own_file(entry, config.get("secrets"), roots)
+        for entry in build.get("secrets") or []
+    ):
+        found.append(f"{name}: build.secrets")
+    for key, path_key in (("cache_from", "src"), ("cache_to", "dest")):
+        entries = build.get(key) or []
+        if isinstance(entries, (str, dict)):
+            entries = [entries]
+        if any(_cache_path_is_outside(entry, path_key, roots) for entry in entries):
+            found.append(f"{name}: build.{key}")
+    return found
+
+
+_HARDENING_SECURITY_OPTIONS = frozenset(
+    {"no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"}
+)
+_ALLOWED_DEPLOY_FIELDS = frozenset(
+    {
+        "mode", "replicas", "labels", "update_config", "rollback_config", "restart_policy",
+        "placement", "endpoint_mode", "resources",
+    }
+)  # fmt: skip
+_LOCAL_LOGGING_DRIVERS = frozenset({"", "json-file", "local", "none"})
+
+
+def _deploy_violations(name: str, deploy: Any) -> list[str]:
+    """Check ``deploy`` as nested keys. ``resources.reservations.devices`` is how a service asks
+    for a GPU (a host device), so it is refused as ``devices`` is."""
+    if not isinstance(deploy, dict):
+        return []
+    found = [
+        f"{name}: deploy field {field} is not allowed"
+        for field in sorted(str(key) for key in deploy)
+        if field not in _ALLOWED_DEPLOY_FIELDS and not field.startswith("x-")
+    ]
+    resources = deploy.get("resources") or {}
+    if not isinstance(resources, dict):
+        return found
+    allowed = {"limits": {"cpus", "memory", "pids"}, "reservations": {"cpus", "memory"}}
+    for key in sorted(str(key) for key in resources):
+        if key not in allowed:
+            found.append(f"{name}: deploy.resources field {key} is not allowed")
+            continue
+        section = resources[key] or {}
+        if not isinstance(section, dict):
+            continue
+        if key == "reservations" and section.get("devices"):
+            found.append(f"{name}: host devices")
+        found.extend(
+            f"{name}: deploy.resources.{key} field {field} is not allowed"
+            for field in sorted(str(item) for item in section)
+            if field not in allowed[key] | {"devices"} and not field.startswith("x-")
+        )
+    return found
+
+
+_ALLOWED_HOOK_FIELDS = frozenset(
+    {"command", "user", "working_dir", "environment", "privileged"}
+)
+
+
+def _volume_options_are_private(options: Any) -> bool:
+    """True for no options, or a tmpfs volume: the only ``local`` options that stay in memory."""
+    if not options:
+        return True
+    if not isinstance(options, dict) or set(options) - {"type", "device", "o"}:
+        return False
+    mount_options = {part.strip() for part in str(options.get("o") or "").split(",")}
+    return (
+        str(options.get("type") or "") == "tmpfs"
+        and str(options.get("device") or "tmpfs") == "tmpfs"
+        and not mount_options & {"bind", "rbind"}
+    )
+
+
+def _validate_compose_security(
+    config: dict[str, Any],
+    source: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
+) -> None:
+    """Reject host-escape primitives before any submitted container is created.
+
+    Messages carry a category and the file's own service/network keys, never a rendered value:
+    the config is interpolated with the environment and uploaded runtime values.
+    """
+    violations: list[str] = []
+    network_rule_failed = False
+    services = config["services"]
+    # The job's own folders, for the rules that compare a path with them. Without any, only an
+    # absolute path can be judged, and a rule that needs a folder treats that as outside.
+    if source is None:
+        roots: tuple[str, ...] = ()
+    elif isinstance(source, (str, os.PathLike)):
+        roots = (os.fspath(source),)
+    else:
+        roots = tuple(os.fspath(item) for item in source)
+    root = roots[0] if roots else None
+    for name, service in services.items():
+        if service.get("privileged"):
+            violations.append(f"{name}: privileged")
+        mode = str(service.get("network_mode") or "")
+        # Docker reads any other string, in any case, as the name of a network to join.
+        if mode and mode != "none":
+            if not (
+                mode.startswith("service:") and mode[len("service:") :] in services
+            ):
+                violations.append(
+                    f"{name}: network_mode=host"
+                    if mode.lower() == "host"
+                    else f"{name}: network_mode outside the project"
+                )
+                network_rule_failed = True
+        for key, extra in (("pid", ()), ("ipc", ("none", "private", "shareable"))):
+            value = str(service.get(key) or "")
+            if not value or value in extra:
+                continue
+            if value.startswith("service:") and value[len("service:") :] in services:
+                continue
+            violations.append(
+                f"{name}: {key}=host"
+                if value.lower() == "host"
+                else f"{name}: {key} outside the project"
+            )
+        # Host namespaces: Compose's only other value is "host" (any case); a name is not read.
+        for key in ("uts", "userns_mode", "cgroup"):
+            value = str(service.get(key) or "")
+            if value and value != "private":
+                violations.append(f"{name}: {key} outside the project")
+        for entry in service.get("volumes_from") or []:
+            donor = str(entry)
+            if donor.startswith("container:"):
+                violations.append(f"{name}: volumes_from outside the project")
+                continue
+            for suffix in (":ro", ":rw"):
+                if donor.endswith(suffix):
+                    donor = donor[: -len(suffix)]
+                    break
+            if donor not in services:
+                violations.append(f"{name}: volumes_from outside the project")
+        build = service.get("build")
+        if isinstance(build, dict):
+            if str(build.get("network") or "") not in {"", "default", "none"}:
+                violations.append(f"{name}: build.network")
+                network_rule_failed = True
+            if build.get("privileged"):
+                violations.append(f"{name}: build.privileged")
+            if build.get("entitlements"):
+                violations.append(f"{name}: build.entitlements")
+        violations.extend(_build_violations(name, build, config, roots))
+        # Both are mounted into the running container.
+        for key in ("secrets", "configs"):
+            entries = service.get(key) or []
+            if not isinstance(entries, list) or not all(
+                _names_own_file(entry, config.get(key), roots, inline=key == "configs")
+                for entry in entries
+            ):
+                violations.append(f"{name}: {key}")
+        if service.get("devices"):
+            violations.append(f"{name}: host devices")
+        # Hardening only: ``seccomp=unconfined``, ``apparmor=unconfined`` or ``label=disable``
+        # would switch the container's confinement off.
+        security = service.get("security_opt") or []
+        if not isinstance(security, list) or any(
+            str(value) not in _HARDENING_SECURITY_OPTIONS for value in security
+        ):
+            violations.append(f"{name}: security_opt")
+        violations.extend(_deploy_violations(name, service.get("deploy")))
+        # Any other logging driver makes the daemon dial out from the host's network namespace
+        # (syslog, fluentd, gelf) or send with the daemon's own credentials (awslogs).
+        logging = service.get("logging")
+        if isinstance(logging, dict) and str(logging.get("driver") or "") not in (
+            _LOCAL_LOGGING_DRIVERS
+        ):
+            violations.append(f"{name}: logging driver")
+        # A dotenv file is read into the container's environment: only the job's own are its to read.
+        env_files = _env_file_paths(service.get("env_file")) + _env_file_paths(
+            (config.get(_ENV_FILES_KEY) or {}).get(name)
+        )
+        if any("$" in path for path in env_files):
+            violations.append(f"{name}: env_file path with a variable")
+        elif any(not _inside_source(path, roots) for path in env_files):
+            violations.append(f"{name}: env_file outside the project")
+        # A lifecycle hook is an exec in the service's container. ``privileged`` gives it every
+        # capability with no seccomp or AppArmor profile, which the service's own flag refuses.
+        # ``user`` and ``environment`` stay inside the container and are accepted as on the service.
+        for hook_key in ("post_start", "pre_stop"):
+            for hook in service.get(hook_key) or []:
+                if not isinstance(hook, dict):
+                    continue
+                if hook.get("privileged"):
+                    violations.append(f"{name}: {hook_key} privileged")
+                violations.extend(
+                    f"{name}: {hook_key} field {field} is not allowed"
+                    for field in sorted(str(key) for key in hook)
+                    if field not in _ALLOWED_HOOK_FIELDS and not field.startswith("x-")
+                )
+        for key in sorted(str(key) for key in service):
+            if key in _ALLOWED_SERVICE_FIELDS or key.startswith("x-"):
+                continue
+            if key in ("privileged", "devices") and service.get(key):
+                continue  # already reported above
+            violations.append(f"{name}: field {key} is not allowed")
+        for volume in service.get("volumes") or []:
+            if _mounts_docker_socket(volume, root):
+                violations.append(f"{name}: Docker socket mount")
+            # ``image`` mounts another image's root filesystem; ``npipe`` and ``cluster`` are
+            # not Linux mounts. Compose's own default for a long entry is ``volume`` or ``bind``.
+            if isinstance(volume, dict) and str(volume.get("type") or "bind") not in {
+                "bind",
+                "volume",
+                "tmpfs",
+            }:
+                violations.append(f"{name}: volume type")
+    project = str(config.get("name") or "")
+    for key, spec in (config.get("volumes") or {}).items():
+        if not isinstance(spec, dict):
+            continue
+        # A named volume is only the job's own while it is created under the job's project and
+        # driven by ``local`` without options: ``o=bind`` with a ``device`` is a host bind, and
+        # a ``subpath`` of it reaches anything below that device.
+        if spec.get("external"):
+            violations.append(f"volume {key}: external")
+        declared = spec.get("name")
+        if declared and declared != f"{project}_{key}":
+            violations.append(f"volume {key}: named outside the project")
+        if str(spec.get("driver") or "") not in {"", "local"}:
+            violations.append(f"volume {key}: driver")
+        if not _volume_options_are_private(spec.get("driver_opts")):
+            violations.append(f"volume {key}: driver_opts")
+    for key, spec in (config.get("networks") or {}).items():
+        if not isinstance(spec, dict):
+            continue
+        if spec.get("external"):
+            violations.append(f"network {key}: external")
+            network_rule_failed = True
+        declared = spec.get("name")
+        if declared and declared != f"{project}_{key}":
+            violations.append(f"network {key}: named outside the project")
+            network_rule_failed = True
+        if str(spec.get("driver") or "") not in {"", "bridge"}:
+            violations.append(f"network {key}: driver")
+            network_rule_failed = True
+        if spec.get("driver_opts"):
+            violations.append(f"network {key}: driver_opts")
+            network_rule_failed = True
+    if violations:
+        # ``provision`` imports this module, so its error type is read here.
+        from .provision import ProvisionError
+
+        raise ProvisionError(
+            "submitted Compose requests forbidden host access: "
+            + ", ".join(violations)
+            + (_NETWORK_HINT if network_rule_failed else "")
+        )
