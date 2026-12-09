@@ -104,9 +104,9 @@ a2a = [
 ]
 nli = ["transformers>=5.2.0,<6", "torch>=2.10.0,<3"]
 # Trainer plug-ins (fi.alk.trainer_adapters), pinned to the versions the adapters were written against.
-trainer-trl = ["trl==1.19.0", "datasets>=3"]
-trainer-verl = ["verl==0.9.0"]
-trainer-tinker = ["tinker-cookbook==0.8.0"]
+trainer-trl = ["trl==1.19.0; python_version >= '3.11'", "datasets>=3"]
+trainer-verl = ["verl==0.9.0; python_version >= '3.11'"]
+trainer-tinker = ["tinker-cookbook==0.8.0; python_version >= '3.11'"]
 embeddings = ["sentence-transformers>=5.2.3,<6"]
 # What `harness-ui/server.py` needs to serve the harness over HTTP. Declared rather than left to
 # whatever happens to be in the environment: uv sync removes anything undeclared, so an ad hoc

@@ -14,6 +14,7 @@ from fi.alk.harness.releases import ReleaseError
 from fi.alk.harness.url_gym.scrub import (
     ScrubContext,
     assert_sealed_artifact_clean,
+    extract_credential_secret_values,
     scrub_body_bytes,
     scrub_exchange_headers,
     scrub_url,
@@ -227,12 +228,14 @@ def test_replay_content_preservation_html_amp_fragment_short_secret_json_numbers
     assert "VaultPass!2026" not in ctx.scrub_text("pw=VaultPass!2026 path=/admin/panel")
     assert "/admin/panel" in ctx.scrub_text("pw=VaultPass!2026 path=/admin/panel")
 
-    # 3. JSON integers/floats (including Luhn-valid 16-digit IDs) stay strictly numeric.
+    # 3. Benign JSON integers/floats stay strictly numeric while numeric PCI/OTP/secret fields are scrubbed.
     json_payload = {
-        "order_id": 4111111111111111,
-        "account_num": 4532015112830366,
+        "id": 1001,
+        "count": 5,
+        "timestamp": 1700000000,
+        "non_luhn_ref": 4111111111111112,
         "price": 19.99,
-        "api_key": 1234567890123456,
+        "active": True,
         "card_str": "4111-1111-1111-1111",
     }
     scrubbed_json = json.loads(
@@ -240,16 +243,126 @@ def test_replay_content_preservation_html_amp_fragment_short_secret_json_numbers
             json.dumps(json_payload).encode("utf-8"), "application/json", ctx
         ).decode("utf-8")
     )
-    assert scrubbed_json["order_id"] == 4111111111111111
-    assert isinstance(scrubbed_json["order_id"], int)
-    assert scrubbed_json["account_num"] == 4532015112830366
-    assert isinstance(scrubbed_json["account_num"], int)
+    assert scrubbed_json["id"] == 1001
+    assert isinstance(scrubbed_json["id"], int)
+    assert scrubbed_json["count"] == 5
+    assert isinstance(scrubbed_json["count"], int)
+    assert scrubbed_json["timestamp"] == 1700000000
+    assert isinstance(scrubbed_json["timestamp"], int)
+    assert scrubbed_json["non_luhn_ref"] == 4111111111111112
+    assert isinstance(scrubbed_json["non_luhn_ref"], int)
     assert scrubbed_json["price"] == 19.99
     assert isinstance(scrubbed_json["price"], float)
-    assert scrubbed_json["api_key"] == 1234567890123456
-    assert isinstance(scrubbed_json["api_key"], int)
+    assert scrubbed_json["active"] is True
     # String card value IS still scrubbed.
     assert scrubbed_json["card_str"] == "XXXX-XXXX-XXXX-0001"
+
+
+def test_scrub_json_numeric_pci_and_otp_while_preserving_benign_ints() -> None:
+    ctx = ScrubContext()
+    payload = {
+        "card_number": 4111111111111111,
+        "cvv": 123,
+        "otp": 987654,
+        "pin": 4321,
+        "ssn": 123456789,
+        "passcode": 555666,
+        "security_code": 789,
+        "api_key": 1234567890123456,
+        "unlabeled_luhn_pan": 4532015112830366,
+        "price": 42,
+        "count": 5,
+        "id": 1001,
+        "timestamp": 1700000000,
+        "ok": True,
+        "flag": False,
+        "nextPageToken": "page_cursor_2",
+    }
+    scrubbed = json.loads(
+        scrub_body_bytes(
+            json.dumps(payload).encode("utf-8"), "application/json", ctx
+        ).decode("utf-8")
+    )
+
+    # Luhn card numbers become deterministic card placeholders.
+    assert scrubbed["card_number"] == "XXXX-XXXX-XXXX-0001"
+    assert scrubbed["unlabeled_luhn_pan"] == "XXXX-XXXX-XXXX-0002"
+    # Numeric PCI/OTP/secret fields are redacted to string placeholders.
+    for sensitive_key, raw_num in (
+        ("cvv", 123),
+        ("otp", 987654),
+        ("pin", 4321),
+        ("ssn", 123456789),
+        ("passcode", 555666),
+        ("security_code", 789),
+        ("api_key", 1234567890123456),
+    ):
+        assert isinstance(scrubbed[sensitive_key], str), sensitive_key
+        assert str(raw_num) not in scrubbed[sensitive_key], sensitive_key
+        assert scrubbed[sensitive_key].startswith("alk_sim_secret_"), sensitive_key
+
+    # Benign numbers, booleans, and pagination tokens remain intact.
+    assert scrubbed["price"] == 42 and type(scrubbed["price"]) is int
+    assert scrubbed["count"] == 5 and type(scrubbed["count"]) is int
+    assert scrubbed["id"] == 1001 and type(scrubbed["id"]) is int
+    assert scrubbed["timestamp"] == 1700000000 and type(scrubbed["timestamp"]) is int
+    assert scrubbed["ok"] is True
+    assert scrubbed["flag"] is False
+    assert scrubbed["nextPageToken"] == "page_cursor_2"
+
+
+def test_extract_credential_secret_values_ssot_consistency(tmp_path: Path) -> None:
+    # Non-generic short username (< 8 chars, >= 4 chars) like "rhada77" IS included and scrubbed.
+    cred_user = {
+        "username": "rhada77",
+        "password": "pw!9",
+        "cookies": [
+            {"name": "sid", "value": "sess_tok_abcd"},
+            {"name": "short", "value": "xy"},
+        ],
+        "local_storage": {"auth": "ls_secret_999", "flag": "1"},
+    }
+    secrets = extract_credential_secret_values(cred_user)
+    assert "rhada77" in secrets
+    assert "pw!9" in secrets
+    assert "sess_tok_abcd" in secrets
+    assert "ls_secret_999" in secrets
+    assert "xy" not in secrets
+    assert "1" not in secrets
+
+    ctx = ScrubContext(secret_values=secrets)
+    scrubbed_dom = ctx.scrub_text("Welcome back, rhada77! Visit /admin/panel")
+    assert "rhada77" not in scrubbed_dom
+    assert "/admin/panel" in scrubbed_dom
+    scrubbed_json = ctx.scrub_json_value({"greeting": "Welcome back, rhada77", "path": "/admin/panel"})
+    assert "rhada77" not in scrubbed_json["greeting"]
+    assert scrubbed_json["path"] == "/admin/panel"
+
+    # Sealed artifact containing scrubbed output passes assert_sealed_artifact_clean with the same SSOT list.
+    out_dir = tmp_path / "sealed_rhada"
+    out_dir.mkdir()
+    (out_dir / "index.html").write_text(scrubbed_dom, encoding="utf-8")
+    (out_dir / "data.json").write_text(json.dumps(scrubbed_json), encoding="utf-8")
+    assert_sealed_artifact_clean(out_dir, secrets)
+
+    # Generic short route usernames ("admin", "user", "test", "demo", "guest", "root", "staff", "login")
+    # are excluded so "/admin/panel" is never corrupted and compile/runtime scan the exact same list.
+    for generic in ("admin", "user", "test", "demo", "guest", "root", "staff", "login"):
+        cred_generic = {"username": generic, "password": "RealPassword#2026"}
+        gen_secrets = extract_credential_secret_values(cred_generic)
+        assert generic not in gen_secrets
+        assert "RealPassword#2026" in gen_secrets
+        gen_ctx = ScrubContext(secret_values=gen_secrets)
+        assert gen_ctx.scrub_text(f"/{generic}/panel pw=RealPassword#2026") == (
+            f"/{generic}/panel pw=alk_sim_secret_1"
+        )
+        gen_dir = tmp_path / f"sealed_{generic}"
+        gen_dir.mkdir()
+        (gen_dir / "route.html").write_text(
+            gen_ctx.scrub_text(f'<a href="/{generic}/panel">Panel</a>'),
+            encoding="utf-8",
+        )
+        assert_sealed_artifact_clean(gen_dir, gen_secrets)
 
 
 def test_assert_sealed_artifact_clean_catches_all_encodings_and_chunk_boundaries(

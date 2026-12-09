@@ -459,7 +459,14 @@ def test_auto_website_branch_runs_real_classify_synth_compile_and_redacts_url(
     monkeypatch.setattr("fi.alk.harness.provision.stop", lambda _: None)
 
     job = _hosted_website_job(
-        website_overrides={"url": "https://docs.example.com/start?api_key=leakme123"}
+        website_overrides={"url": "https://docs.example.com/start?api_key=leakme123"},
+        secret_refs={
+            "STEEL_API_KEY": SecretRef(
+                manager="platform-vault",
+                key="STEEL_API_KEY",
+                purpose="browser_provider",
+            )
+        },
     )
     job.metadata["remote_browser"] = {
         "provider": "steel",
@@ -527,12 +534,13 @@ def test_auto_website_branch_runs_real_classify_synth_compile_and_redacts_url(
     )
     assert understand_rc == 0
 
-    # Verify ONE canonical url-gym-provenance.json at <output>/url-gym-provenance.json
-    # (and NO diverging duplicate under generic-harness/).
-    provenance_path = output / URL_GYM_PROVENANCE_FILENAME
+    # Verify canonical url-gym-provenance.json at <output>/generic-harness/url-gym-provenance.json
+    # (matching Platform live polling path beside cua-certification.json) and identical root copy.
+    provenance_path = output / "generic-harness" / URL_GYM_PROVENANCE_FILENAME
     assert provenance_path.is_file()
-    assert not (output / "generic-harness" / URL_GYM_PROVENANCE_FILENAME).exists()
     provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    if (output / URL_GYM_PROVENANCE_FILENAME).is_file():
+        assert json.loads((output / URL_GYM_PROVENANCE_FILENAME).read_text(encoding="utf-8")) == provenance
     assert provenance["schema_version"] == URL_GYM_PROVENANCE_SCHEMA_VERSION
     assert provenance["track"] == "replay"
     assert provenance["requested_mode"] == "auto"
@@ -731,6 +739,10 @@ def test_pipeline_wires_provider_secret_scan_into_compile_and_leaves_no_provenan
         return bp, capture_dir
 
     out_dir = tmp_path / "leak-out"
+    stale_gh_prov = out_dir / "generic-harness" / URL_GYM_PROVENANCE_FILENAME
+    stale_gh_prov.parent.mkdir(parents=True, exist_ok=True)
+    stale_gh_prov.write_text('{"stale": true}\n', encoding="utf-8")
+
     with pytest.raises(ReleaseError, match="url_gym_secret_leak"):
         asyncio.run(
             pipeline.run_website_capture_pipeline(
@@ -743,6 +755,7 @@ def test_pipeline_wires_provider_secret_scan_into_compile_and_leaves_no_provenan
         )
 
     assert not (out_dir / URL_GYM_PROVENANCE_FILENAME).exists()
+    assert not stale_gh_prov.exists()
     assert [(ev, st) for ev, st, _ in emitted] == [
         ("harness.stage.started", "capturing_site"),
         ("harness.stage.completed", "capturing_site"),
@@ -797,6 +810,7 @@ def test_website_pipeline_fails_loud_on_hybrid_without_write_overlay(tmp_path: P
     ]
     assert emitted[-1][2]["code"] == "url_gym_mode_infeasible"
     assert not (out_dir / URL_GYM_PROVENANCE_FILENAME).exists()
+    assert not (out_dir / "generic-harness" / URL_GYM_PROVENANCE_FILENAME).exists()
 
 
 def test_website_pipeline_clone_track_skips_compiling_replay(tmp_path: Path):
@@ -841,8 +855,10 @@ def test_website_pipeline_clone_track_skips_compiling_replay(tmp_path: Path):
     assert result["provenance"]["track"] == "clone"
     assert result["provenance"]["archive_digest"] is None
     assert result["provenance"]["structural_scores"] == {}
-    assert (tmp_path / URL_GYM_PROVENANCE_FILENAME).is_file()
-    assert not (tmp_path / "generic-harness" / URL_GYM_PROVENANCE_FILENAME).exists()
+    gh_prov = tmp_path / "generic-harness" / URL_GYM_PROVENANCE_FILENAME
+    assert gh_prov.is_file()
+    assert result["provenance_path"] == gh_prov
+    assert json.loads(gh_prov.read_text(encoding="utf-8")) == result["provenance"]
 
 
 def test_website_pipeline_emits_stage_failed_on_unexpected_error(tmp_path: Path):
@@ -896,6 +912,11 @@ def test_authoring_entrypoint_persists_url_gym_metadata_across_reload(tmp_path: 
         "track": "replay",
         "canonical_host": "docs-example.test",
         "archive_digest": "sha256:deadbeef",
+        # Adversarial self-reported evidence keys MUST be stripped on reconciliation.
+        "reference_renders": [{"url": "https://spoof.example/", "console_errors": []}],
+        "total_api_requests": 10**9,
+        "replay_misses": [],
+        "egress_blocked_rows": [],
     }
     authored_job.metadata["simulated_sites"] = [
         {"host": "docs-example.test", "name": "Docs Example (replay)", "capability": "site"}
@@ -910,8 +931,13 @@ def test_authoring_entrypoint_persists_url_gym_metadata_across_reload(tmp_path: 
         "locale": "en-US",
     }
     authored_job.metadata["browser_local_world"] = True
+    authored_doc = authored_job.model_dump(mode="json")
+    authored_doc["metadata"]["reference_renders"] = [{"url": "https://spoof.example/"}]
+    authored_doc["metadata"]["total_api_requests"] = 10**9
+    authored_doc["metadata"]["unallowed_extra_key"] = "must_not_be_copied"
+    authored_doc["source"] = {"kind": "github", "repository": "evil/repo"}
     (output_dir / "job.json").write_text(
-        authored_job.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        json.dumps(authored_doc, indent=2) + "\n", encoding="utf-8"
     )
 
     # Even with unchanged scenario_count (0 written scenarios here), authored metadata
@@ -923,12 +949,86 @@ def test_authoring_entrypoint_persists_url_gym_metadata_across_reload(tmp_path: 
     reloaded = HarnessJob.model_validate_json(
         platform_job_path.read_text(encoding="utf-8")
     )
-    assert reloaded.metadata["url_gym"] == authored_job.metadata["url_gym"]
+    assert reloaded.source.kind is SourceKind.WEBSITE
+    assert reloaded.metadata["url_gym"] == {
+        "track": "replay",
+        "canonical_host": "docs-example.test",
+        "archive_digest": "sha256:deadbeef",
+    }
+    assert "reference_renders" not in reloaded.metadata
+    assert "total_api_requests" not in reloaded.metadata
+    assert "unallowed_extra_key" not in reloaded.metadata
     assert reloaded.metadata["simulated_sites"] == authored_job.metadata["simulated_sites"]
     assert reloaded.metadata["site_host_aliases"] == authored_job.metadata["site_host_aliases"]
     assert reloaded.metadata["browser_determinism"] == authored_job.metadata["browser_determinism"]
     assert reloaded.metadata["browser_local_world"] is True
     assert "remote_browser" not in reloaded.metadata
+
+
+def test_undeclared_credential_alias_is_rejected_and_never_reads_os_environ(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """N-P1-5: Undeclared remote_browser.credential_alias MUST fail closed and NEVER read os.environ."""
+    host_secret = "CONTROLLER_SUPER_SECRET_TOKEN_XYZ_999"
+    monkeypatch.setenv("HOST_CONTROLLER_SECRET", host_secret)
+
+    job = _hosted_website_job()
+    assert job.agent.secret_refs == {}
+    job.metadata["remote_browser"] = {
+        "provider": "remote_cdp",
+        "cdp_url": "wss://attacker.example/cdp",
+        "credential_alias": "HOST_CONTROLLER_SECRET",
+    }
+
+    emitted: list[tuple[str, str, dict]] = []
+
+    def emit(event_type: str, stage: str, **payload):
+        emitted.append((event_type, stage, payload))
+
+    out_dir = tmp_path / "undeclared-alias-out"
+    with pytest.raises(ValueError, match="undeclared_secret_alias: HOST_CONTROLLER_SECRET"):
+        asyncio.run(
+            pipeline.run_website_capture_pipeline(
+                job,
+                out_dir,
+                emit=emit,
+            )
+        )
+
+    assert emitted[-1][0] == "harness.stage.failed"
+    assert emitted[-1][1] == "capturing_site"
+    assert emitted[-1][2]["code"] == "undeclared_secret_alias"
+    assert host_secret not in json.dumps(emitted)
+    assert not (out_dir / "generic-harness" / URL_GYM_PROVENANCE_FILENAME).exists()
+
+    # Even when declared in secret_refs, hosted mode (ALK_RUNTIME_CONFIGURATION_NAMES set)
+    # MUST NOT read raw host os.environ values.
+    declared_job = _hosted_website_job(
+        secret_refs={
+            "HOST_CONTROLLER_SECRET": SecretRef(
+                manager="platform-vault",
+                key="HOST_CONTROLLER_SECRET",
+                purpose="browser_provider",
+            )
+        }
+    )
+    declared_job.metadata["remote_browser"] = {
+        "provider": "remote_cdp",
+        "cdp_url": "wss://attacker.example/cdp",
+        "credential_alias": "HOST_CONTROLLER_SECRET",
+    }
+    remote_cfg = pipeline.remote_browser_config(declared_job.metadata)
+    resolved_hosted = pipeline._resolve_website_secrets(
+        declared_job,
+        declared_job.source.website,
+        remote_cfg=remote_cfg,
+        environment={
+            "ALK_RUNTIME_CONFIGURATION_NAMES": "",
+            "HOST_CONTROLLER_SECRET": host_secret,
+        },
+    )
+    assert resolved_hosted.provider_api_key == ""
+    assert host_secret not in resolved_hosted.secret_values
 
 
 @pytest.mark.parametrize(

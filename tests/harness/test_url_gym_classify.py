@@ -465,6 +465,123 @@ def test_static_csp_scan_allows_clean_html_and_js_without_self_check(tmp_path: P
     assert decision.reasons == ("read_only_site",)
 
 
+def test_static_csp_scan_fails_closed_on_missing_or_truncated_html_and_js_bodies(
+    tmp_path: Path,
+) -> None:
+    """P1-13: Missing body ref, missing body file on disk, or truncated capture MUST fail closed."""
+    # 1. HTML exchange with status=200 and resp_body_ref=None -> fail closed
+    bp_none_ref = _bp(
+        self_check=None,
+        exchanges=(
+            Exchange(
+                id=0,
+                method="GET",
+                url="https://shop.acme.com/",
+                origin="https://shop.acme.com",
+                path="/",
+                status=200,
+                mime="text/html",
+                resp_body_ref=None,
+            ),
+        ),
+    )
+    dec_none = classify_track(bp_none_ref, blueprint_root=tmp_path)
+    assert dec_none.csp_violations >= 1
+    assert dec_none.track is UrlGymTrack.CLONE
+    assert dec_none.reasons == ("replay_csp_violations",)
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:replay_csp_violations"):
+        classify_track(bp_none_ref, requested="replay", blueprint_root=tmp_path)
+
+    # 2. JS exchange whose resp_body_ref file is missing on disk -> fail closed
+    missing_digest = hashlib.sha256(b"never-written-js").hexdigest()
+    bp_missing_file = _bp(
+        self_check=None,
+        exchanges=(
+            Exchange(
+                id=0,
+                method="GET",
+                url="https://shop.acme.com/app.js",
+                origin="https://shop.acme.com",
+                path="/app.js",
+                status=200,
+                mime="application/javascript",
+                resp_body_ref=missing_digest,
+            ),
+        ),
+    )
+    dec_missing = classify_track(bp_missing_file, blueprint_root=tmp_path)
+    assert dec_missing.csp_violations >= 1
+    assert dec_missing.track is UrlGymTrack.CLONE
+    assert dec_missing.reasons == ("replay_csp_violations",)
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:replay_csp_violations"):
+        classify_track(bp_missing_file, requested="replay", blueprint_root=tmp_path)
+
+    # 3. Truncated capture (bp.truncated=True) on HTML/JS exchange -> fail closed
+    clean_html_ref = _store_body(tmp_path, b"<html><body><p>Clean</p></body></html>")
+    bp_truncated = _bp(
+        self_check=None,
+        truncated=True,
+        exchanges=(
+            Exchange(
+                id=0,
+                method="GET",
+                url="https://shop.acme.com/",
+                origin="https://shop.acme.com",
+                path="/",
+                status=200,
+                mime="text/html",
+                resp_body_ref=clean_html_ref,
+            ),
+        ),
+    )
+    dec_trunc = classify_track(bp_truncated, blueprint_root=tmp_path)
+    assert dec_trunc.csp_violations >= 1
+    assert dec_trunc.track is UrlGymTrack.CLONE
+    assert dec_trunc.reasons == ("replay_csp_violations",)
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:replay_csp_violations"):
+        classify_track(bp_truncated, requested="replay", blueprint_root=tmp_path)
+
+    # 4. Non-body responses (304/204/302/HEAD) with resp_body_ref=None do NOT fail closed
+    bp_no_body_ok = _bp(
+        self_check=None,
+        exchanges=(
+            Exchange(
+                id=0,
+                method="GET",
+                url="https://shop.acme.com/",
+                origin="https://shop.acme.com",
+                path="/",
+                status=200,
+                mime="text/html",
+                resp_body_ref=clean_html_ref,
+            ),
+            Exchange(
+                id=1,
+                method="GET",
+                url="https://shop.acme.com/cached.js",
+                origin="https://shop.acme.com",
+                path="/cached.js",
+                status=304,
+                mime="application/javascript",
+                resp_body_ref=None,
+            ),
+            Exchange(
+                id=2,
+                method="HEAD",
+                url="https://shop.acme.com/",
+                origin="https://shop.acme.com",
+                path="/",
+                status=200,
+                mime="text/html",
+                resp_body_ref=None,
+            ),
+        ),
+    )
+    dec_ok = classify_track(bp_no_body_ok, blueprint_root=tmp_path)
+    assert dec_ok.csp_violations == 0
+    assert dec_ok.track is UrlGymTrack.REPLAY
+
+
 def test_unknown_mode_raises_value_error() -> None:
     bp = _bp()
     with pytest.raises(ValueError, match="Unknown UrlGymMode"):

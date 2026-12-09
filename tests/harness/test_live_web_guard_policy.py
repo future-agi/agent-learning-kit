@@ -490,6 +490,120 @@ def test_resolve_host_ips_caches_and_handles_oserror(
         live_web_guard._clear_dns_cache()
 
 
+def test_dns_failure_and_timeout_fail_closed_with_check_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    live_web_guard._clear_dns_cache()
+    policy_with_dns = _policy(
+        BrowserEgressPolicy.OPEN_READ_ONLY,
+        allowed_sites=(),
+        check_dns=True,
+    )
+    policy_no_dns = _policy(
+        BrowserEgressPolicy.OPEN_READ_ONLY,
+        allowed_sites=(),
+        check_dns=False,
+    )
+
+    # Empty resolved_ips sequence fails closed in is_ssrf_url and decide().
+    assert is_ssrf_url("https://www.example.com/", resolved_ips=()) is True
+    assert (
+        decide(
+            policy_no_dns,
+            url="https://www.example.com/",
+            method="GET",
+            resource_type="Document",
+            is_main_frame=True,
+            resolved_ips=(),
+        )
+        is RequestVerdict.BLOCK_SSRF
+    )
+
+    # 1. NXDOMAIN (socket.gaierror) with check_dns=True MUST return BLOCK_SSRF.
+    def _nxdomain_getaddrinfo(
+        host: str,
+        port: object,
+        *,
+        type: int = 0,
+    ) -> list[tuple[object, ...]]:
+        del host, port, type
+        raise socket.gaierror("NXDOMAIN")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _nxdomain_getaddrinfo)
+    try:
+        assert (
+            decide(
+                policy_with_dns,
+                url="https://nxdomain.example.invalid/page",
+                method="GET",
+                resource_type="Document",
+                is_main_frame=True,
+            )
+            is RequestVerdict.BLOCK_SSRF
+        )
+        # Subresource NXDOMAIN also fails closed.
+        assert (
+            decide(
+                policy_with_dns,
+                url="https://nxdomain.example.invalid/script.js",
+                method="GET",
+                resource_type="Script",
+                is_main_frame=False,
+            )
+            is RequestVerdict.BLOCK_SSRF
+        )
+        # check_dns=False with resolved_ips=None remains unaffected (no DNS I/O).
+        assert (
+            decide(
+                policy_no_dns,
+                url="https://nxdomain.example.invalid/page",
+                method="GET",
+                resource_type="Document",
+                is_main_frame=True,
+            )
+            is RequestVerdict.CONTINUE
+        )
+    finally:
+        live_web_guard._clear_dns_cache()
+
+    # 2. DNS timeout with check_dns=True MUST return BLOCK_SSRF.
+    release_event = threading.Event()
+    real_resolve = live_web_guard.resolve_host_ips
+
+    def _slow_getaddrinfo(
+        host: str,
+        port: object,
+        *,
+        type: int = 0,
+    ) -> list[tuple[object, ...]]:
+        del host, port, type
+        release_event.wait(timeout=5.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _slow_getaddrinfo)
+    monkeypatch.setattr(
+        live_web_guard,
+        "resolve_host_ips",
+        lambda host, *, timeout=0.05: real_resolve(host, timeout=0.05),
+    )
+    try:
+        assert (
+            decide(
+                policy_with_dns,
+                url="https://slow-dns.example.com/page",
+                method="GET",
+                resource_type="Document",
+                is_main_frame=True,
+            )
+            is RequestVerdict.BLOCK_SSRF
+        )
+    finally:
+        release_event.set()
+        live_web_guard._clear_dns_cache()
+
+
 # ---------------------------------------------------------------------------
 # Rule 2: Top-level Document navigation across all 3 egress policies
 # ---------------------------------------------------------------------------

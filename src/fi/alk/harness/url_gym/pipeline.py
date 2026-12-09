@@ -41,12 +41,79 @@ from .compile_replay import (
     build_url_gym_provenance,
     compile_replay_world,
 )
+from . import scrub
 from .contract import canonical_host_for_slug, synthesize_contract
 from .determinism import DEFAULT_LOCALE, DEFAULT_TIMEZONE
-from .explorer import Explorer, _extract_credential_secrets
+from .explorer import Explorer
 from .scrub import assert_sealed_artifact_clean
 
 DEFAULT_HOSTED_SECRETS_PATH = Path("/run/futureagi/secrets.json")
+_GENERIC_CREDENTIAL_USERNAMES = frozenset(
+    {
+        "admin",
+        "administrator",
+        "root",
+        "user",
+        "test",
+        "demo",
+        "guest",
+        "info",
+        "support",
+        "system",
+        "owner",
+        "staff",
+        "member",
+        "operator",
+        "default",
+        "anonymous",
+    }
+)
+
+
+def _extract_credential_secret_values(
+    auth_credential: Mapping[str, Any] | None,
+) -> list[str]:
+    """Delegate to ``scrub.extract_credential_secret_values`` (SSOT) with a matching fallback."""
+    if not isinstance(auth_credential, Mapping):
+        return []
+    extractor = getattr(scrub, "extract_credential_secret_values", None)
+    if callable(extractor):
+        return [str(v) for v in extractor(auth_credential) if isinstance(v, str) and v]
+
+    out: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str) and val and val not in out:
+            out.append(val)
+
+    username = auth_credential.get("username")
+    if (
+        isinstance(username, str)
+        and len(username.strip()) >= 4
+        and username.strip().lower() not in _GENERIC_CREDENTIAL_USERNAMES
+    ):
+        _add(username)
+    for key in (
+        "password",
+        "token",
+        "api_key",
+        "secret",
+        "access_token",
+        "session_token",
+        "bearer",
+    ):
+        _add(auth_credential.get(key))
+    cookies = auth_credential.get("cookies")
+    if isinstance(cookies, Sequence) and not isinstance(cookies, (str, bytes)):
+        for item in cookies:
+            if isinstance(item, Mapping):
+                _add(item.get("value"))
+    for nested_key in ("local_storage", "headers"):
+        nested = auth_credential.get(nested_key)
+        if isinstance(nested, Mapping):
+            for val in nested.values():
+                _add(val)
+    return out
 
 
 @dataclass(frozen=True)
@@ -90,6 +157,39 @@ def _read_secrets_file(path: Path | None) -> dict[str, str]:
     }
 
 
+def _ref_purpose_value(ref: Any) -> str:
+    raw = ref.get("purpose") if isinstance(ref, Mapping) else getattr(ref, "purpose", None)
+    return str(getattr(raw, "value", raw) or "").strip().lower()
+
+
+def _ref_key_value(ref: Any) -> str:
+    raw = ref.get("key") if isinstance(ref, Mapping) else getattr(ref, "key", None)
+    return str(raw or "").strip()
+
+
+def _require_declared_secret_ref(
+    alias: str,
+    *,
+    secret_refs: Mapping[str, Any],
+    expected_purpose: SecretPurpose,
+) -> Any:
+    cleaned = alias.strip()
+    ref = secret_refs.get(cleaned)
+    if ref is None:
+        raise ValueError(f"undeclared_secret_alias: {cleaned}")
+    if _ref_purpose_value(ref) != expected_purpose.value:
+        if expected_purpose is SecretPurpose.TARGET_SITE_LOGIN:
+            raise RuntimeError(
+                f"website_auth_secret_ref_purpose_invalid: {cleaned!r} must have purpose "
+                f"{expected_purpose.value!r}"
+            )
+        raise RuntimeError(
+            f"website_provider_secret_purpose_invalid: {cleaned!r} must have purpose "
+            f"{expected_purpose.value!r}"
+        )
+    return ref
+
+
 def _lookup_secret_value(
     alias: str,
     *,
@@ -97,22 +197,25 @@ def _lookup_secret_value(
     file_secrets: Mapping[str, str],
     environment: Mapping[str, str],
 ) -> str:
+    """Resolve a declared secret alias without ever reading undeclared host env vars."""
     cleaned = alias.strip()
     if not cleaned:
         return ""
+    ref = secret_refs.get(cleaned)
+    if ref is None:
+        return ""
     if cleaned in file_secrets:
         return file_secrets[cleaned]
-    ref = secret_refs.get(cleaned)
-    ref_key = str(getattr(ref, "key", "") or "").strip() if ref is not None else ""
+    ref_key = _ref_key_value(ref)
     if ref_key and ref_key in file_secrets:
         return file_secrets[ref_key]
     from_runtime = runtime_configuration_value(cleaned, environment=environment)
     if from_runtime:
         return from_runtime
-    if cleaned in environment and environment[cleaned]:
-        return str(environment[cleaned])
-    if ref_key and ref_key in environment and environment[ref_key]:
-        return str(environment[ref_key])
+    if ref_key:
+        from_ref_runtime = runtime_configuration_value(ref_key, environment=environment)
+        if from_ref_runtime:
+            return from_ref_runtime
     return ""
 
 
@@ -128,7 +231,8 @@ def _resolve_website_secrets(
 
     All resolved secret strings (login credential values and provider keys) are collected
     into ``secret_values`` so both the Explorer scrub pass and ``compile_replay_world``
-    sealed-artifact scan verify zero leakage.
+    sealed-artifact scan verify zero leakage. Every referenced alias MUST be explicitly
+    declared in ``job.agent.secret_refs`` with the matching purpose.
     """
     env = environment if environment is not None else os.environ
     file_secrets: dict[str, str] = {}
@@ -149,7 +253,7 @@ def _resolve_website_secrets(
 
     # Collect all BROWSER_PROVIDER secret values for leak scanning regardless of provider path.
     for alias, ref in secret_refs.items():
-        if getattr(ref, "purpose", None) == SecretPurpose.BROWSER_PROVIDER.value:
+        if _ref_purpose_value(ref) == SecretPurpose.BROWSER_PROVIDER.value:
             val = _lookup_secret_value(
                 str(alias),
                 secret_refs=secret_refs,
@@ -164,16 +268,11 @@ def _resolve_website_secrets(
     if remote_cfg is not None:
         cred_alias = (remote_cfg.credential_alias or "").strip()
         if cred_alias:
-            ref = secret_refs.get(cred_alias)
-            if (
-                ref is not None
-                and getattr(ref, "purpose", None)
-                != SecretPurpose.BROWSER_PROVIDER.value
-            ):
-                raise RuntimeError(
-                    f"website_provider_secret_purpose_invalid: {cred_alias!r} must have purpose "
-                    f"{SecretPurpose.BROWSER_PROVIDER.value!r}"
-                )
+            _require_declared_secret_ref(
+                cred_alias,
+                secret_refs=secret_refs,
+                expected_purpose=SecretPurpose.BROWSER_PROVIDER,
+            )
             provider_api_key = _lookup_secret_value(
                 cred_alias,
                 secret_refs=secret_refs,
@@ -183,16 +282,11 @@ def _resolve_website_secrets(
             _record_secret(provider_api_key)
         proxy_alias = (remote_cfg.proxy_url_alias or "").strip()
         if remote_cfg.proxy_mode == ProxyMode.BYO and proxy_alias:
-            ref = secret_refs.get(proxy_alias)
-            if (
-                ref is not None
-                and getattr(ref, "purpose", None)
-                != SecretPurpose.BROWSER_PROVIDER.value
-            ):
-                raise RuntimeError(
-                    f"website_provider_secret_purpose_invalid: {proxy_alias!r} must have purpose "
-                    f"{SecretPurpose.BROWSER_PROVIDER.value!r}"
-                )
+            _require_declared_secret_ref(
+                proxy_alias,
+                secret_refs=secret_refs,
+                expected_purpose=SecretPurpose.BROWSER_PROVIDER,
+            )
             resolved_proxy = _lookup_secret_value(
                 proxy_alias,
                 secret_refs=secret_refs,
@@ -207,15 +301,11 @@ def _resolve_website_secrets(
     auth_credential: dict[str, Any] | None = None
     auth_alias = str(getattr(website, "auth_secret_alias", None) or "").strip()
     if auth_alias:
-        ref = secret_refs.get(auth_alias)
-        if (
-            ref is not None
-            and getattr(ref, "purpose", None) != SecretPurpose.TARGET_SITE_LOGIN.value
-        ):
-            raise RuntimeError(
-                f"website_auth_secret_ref_purpose_invalid: {auth_alias!r} must have purpose "
-                f"{SecretPurpose.TARGET_SITE_LOGIN.value!r}"
-            )
+        _require_declared_secret_ref(
+            auth_alias,
+            secret_refs=secret_refs,
+            expected_purpose=SecretPurpose.TARGET_SITE_LOGIN,
+        )
         raw_auth = _lookup_secret_value(
             auth_alias,
             secret_refs=secret_refs,
@@ -239,7 +329,7 @@ def _resolve_website_secrets(
                 f"auth secret {auth_alias!r} must be a non-empty JSON object",
             )
         auth_credential = dict(parsed_auth)
-        for item in _extract_credential_secrets(auth_credential):
+        for item in _extract_credential_secret_values(auth_credential):
             _record_secret(item)
 
     return ResolvedWebsiteSecrets(
@@ -454,6 +544,8 @@ def _classify_exception_for_stage(
     detail = redact_outbound_text(raw_msg, extra_secret_values=secret_values)
     if isinstance(exc, ValueError) and raw_msg.startswith("url_gym_mode_infeasible:"):
         return EXIT_REFUSED, "url_gym_mode_infeasible", detail, FailureDomain.ENVIRONMENT
+    if isinstance(exc, ValueError) and raw_msg.startswith("undeclared_secret_alias:"):
+        return EXIT_REFUSED, "undeclared_secret_alias", detail, FailureDomain.PLATFORM_SYNC
     if isinstance(exc, RuntimeError) and raw_msg.startswith(
         "website_capture_requires_remote_browser:"
     ):
@@ -463,7 +555,9 @@ def _classify_exception_for_stage(
             detail,
             FailureDomain.ENVIRONMENT,
         )
-    if isinstance(exc, RuntimeError) and raw_msg.startswith("website_auth_secret_"):
+    if isinstance(exc, RuntimeError) and raw_msg.startswith(
+        ("website_auth_secret_", "website_provider_secret_")
+    ):
         code = raw_msg.split(":", 1)[0].strip()
         return EXIT_REFUSED, code, detail, FailureDomain.PLATFORM_SYNC
     return 1, f"{stage}_failed", detail, FailureDomain.ENVIRONMENT
@@ -531,6 +625,11 @@ async def run_website_capture_pipeline(
 
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
+    root_provenance_path = destination / URL_GYM_PROVENANCE_FILENAME
+    provenance_path = destination / "generic-harness" / URL_GYM_PROVENANCE_FILENAME
+    # Clear any stale provenance artifacts before running so failures never leave stale data.
+    root_provenance_path.unlink(missing_ok=True)
+    provenance_path.unlink(missing_ok=True)
     safe_target_url = _strip_url_secrets(website.url)
 
     meta = getattr(job, "metadata", None)
@@ -629,7 +728,23 @@ async def run_website_capture_pipeline(
 
     needs_replay_compile = track in (UrlGymTrack.REPLAY, UrlGymTrack.HYBRID)
     canonical_host = canonical_host_for_slug(blueprint.canonical_slug)
-    provenance_path = destination / URL_GYM_PROVENANCE_FILENAME
+
+    def _write_canonical_provenance(payload: Mapping[str, Any]) -> None:
+        write_json_atomic(provenance_path, dict(payload))
+        if not root_provenance_path.is_file():
+            write_json_atomic(root_provenance_path, dict(payload))
+        if resolved_secrets.secret_values:
+            try:
+                assert_sealed_artifact_clean(
+                    provenance_path, resolved_secrets.secret_values
+                )
+                assert_sealed_artifact_clean(
+                    root_provenance_path, resolved_secrets.secret_values
+                )
+            except Exception:
+                provenance_path.unlink(missing_ok=True)
+                root_provenance_path.unlink(missing_ok=True)
+                raise
 
     # 3. compiling_replay (when REPLAY or HYBRID with write_overlay)
     compile_result: Any = None
@@ -665,9 +780,9 @@ async def run_website_capture_pipeline(
                 )
 
             # Use the canonical provenance written by compile_replay_world when available;
-            # otherwise build and write the exact same canonical schema AFTER verifying clean bundle.
+            # otherwise build the exact same canonical schema AFTER verifying clean bundle.
             compiled_url_gym = _extract_attr_or_key(compile_result, "url_gym")
-            if provenance_path.is_file() and isinstance(compiled_url_gym, Mapping):
+            if root_provenance_path.is_file() and isinstance(compiled_url_gym, Mapping):
                 provenance = dict(compiled_url_gym)
             else:
                 _assert_no_symlinks(destination)
@@ -704,8 +819,10 @@ async def run_website_capture_pipeline(
                         else None
                     ),
                 )
-                write_json_atomic(provenance_path, provenance)
+            _write_canonical_provenance(provenance)
         except Exception as exc:
+            provenance_path.unlink(missing_ok=True)
+            root_provenance_path.unlink(missing_ok=True)
             _emit_stage_failure(
                 emit,
                 destination,
@@ -726,8 +843,10 @@ async def run_website_capture_pipeline(
                 archive_digest=None,
                 requested_mode=website.mode,
             )
-            write_json_atomic(provenance_path, provenance)
+            _write_canonical_provenance(provenance)
         except Exception as exc:
+            provenance_path.unlink(missing_ok=True)
+            root_provenance_path.unlink(missing_ok=True)
             _emit_stage_failure(
                 emit,
                 destination,

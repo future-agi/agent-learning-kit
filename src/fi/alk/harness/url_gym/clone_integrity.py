@@ -118,15 +118,10 @@ def _coerce_context(ctx: CloneIntegrityContext | Mapping[str, Any] | Any) -> Clo
     metadata: Mapping[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
 
     raw_renders = _get("reference_renders")
-    if raw_renders is None:
-        raw_renders = metadata.get("reference_renders", ())
-
     raw_misses = _get("replay_misses")
     raw_total_api = _get("total_api_requests")
     raw_egress = _get("egress_blocked_rows")
     raw_overlay_resps = _get("overlay_responses")
-    if raw_overlay_resps is None:
-        raw_overlay_resps = metadata.get("overlay_responses", ())
 
     return CloneIntegrityContext(
         bundle_root=Path(raw_bundle),
@@ -207,46 +202,90 @@ def _is_csp_violation_entry(entry: Any) -> bool:
 
 
 def _resolve_blueprint_dir(ctx: CloneIntegrityContext) -> Path | None:
-    """Resolve blueprint directory across explicit root, bundle/blueprint, and bundle/../blueprint."""
+    """Resolve blueprint directory across explicit root and all canonical bundle layouts."""
     candidates: list[Path] = []
     if ctx.blueprint_root is not None:
         candidates.append(ctx.blueprint_root)
     candidates.extend(
         [
+            ctx.bundle_root / "generated" / "tool-server" / "blueprint",
+            ctx.bundle_root / "tool-server" / "blueprint",
             ctx.bundle_root / "blueprint",
             ctx.bundle_root.parent / "blueprint",
+            ctx.bundle_root.parent / "url-gym-capture",
         ]
     )
     first_dir: Path | None = None
+    first_with_ref: Path | None = None
+    first_with_bp: Path | None = None
     for candidate in candidates:
         if not candidate.is_dir():
             continue
         if first_dir is None:
             first_dir = candidate
-        if (candidate / "blueprint.json").is_file() or (candidate / "reference").is_dir():
+        has_bp = (candidate / "blueprint.json").is_file()
+        has_ref = (candidate / "reference").is_dir()
+        if has_bp and has_ref:
             return candidate
-    return first_dir
+        if has_bp and first_with_bp is None:
+            first_with_bp = candidate
+        if has_ref and first_with_ref is None:
+            first_with_ref = candidate
+    return first_with_bp or first_with_ref or first_dir
 
 
-def _replay_manifest_candidates(bundle_root: Path) -> tuple[Path, Path]:
+def _replay_manifest_candidates(bundle_root: Path) -> tuple[Path, ...]:
     return (
         bundle_root / "replay" / "manifest.json",
         bundle_root / "tool-server" / "replay" / "manifest.json",
+        bundle_root / "generated" / "tool-server" / "replay" / "manifest.json",
     )
 
 
-def _site_manifest_candidates(bundle_root: Path) -> tuple[Path, Path]:
+def _site_manifest_candidates(bundle_root: Path) -> tuple[Path, ...]:
     return (
         bundle_root / "site.json",
         bundle_root / "tool-server" / "site.json",
+        bundle_root / "generated" / "tool-server" / "site.json",
     )
 
 
-def _clone_site_index_candidates(bundle_root: Path) -> tuple[Path, Path]:
+def _clone_site_index_candidates(bundle_root: Path) -> tuple[Path, ...]:
     return (
         bundle_root / "site" / "index.html",
         bundle_root / "tool-server" / "site" / "index.html",
+        bundle_root / "generated" / "tool-server" / "site" / "index.html",
     )
+
+
+def _tools_json_candidates(bundle_root: Path) -> tuple[Path, ...]:
+    return (
+        bundle_root / "tools.json",
+        bundle_root / "tool-server" / "tools.json",
+        bundle_root / "generated" / "tool-server" / "tools.json",
+    )
+
+
+def _site_routes_candidates(bundle_root: Path) -> tuple[Path, ...]:
+    return (
+        bundle_root / "site_routes.json",
+        bundle_root / "tool-server" / "site_routes.json",
+        bundle_root / "generated" / "tool-server" / "site_routes.json",
+    )
+
+
+def _resolve_replay_dir(bundle_root: Path) -> Path | None:
+    for manifest_path in _replay_manifest_candidates(bundle_root):
+        if manifest_path.is_file():
+            return manifest_path.parent
+    return None
+
+
+def _resolve_site_dir(bundle_root: Path) -> Path | None:
+    for idx_path in _clone_site_index_candidates(bundle_root):
+        if idx_path.is_file():
+            return idx_path.parent
+    return None
 
 
 def _check_bundle_structure(ctx: CloneIntegrityContext) -> dict[str, Any]:
@@ -433,15 +472,9 @@ def _count_network_event_api_requests(events: Any) -> int:
 def _discover_reference_renders(
     ctx: CloneIntegrityContext,
 ) -> list[dict[str, Any]]:
-    """Collect explicit reference renders, or render discovered reference routes via live executor."""
+    """Collect explicit programmatic renders, or render discovered reference routes via live executor."""
     if ctx.reference_renders:
         return [dict(r) for r in ctx.reference_renders if isinstance(r, Mapping)]
-
-    meta_renders = ctx.metadata.get("reference_renders")
-    if isinstance(meta_renders, Sequence) and not isinstance(meta_renders, (str, bytes)):
-        extracted = [dict(r) for r in meta_renders if isinstance(r, Mapping)]
-        if extracted:
-            return extracted
 
     bp_dir = _resolve_blueprint_dir(ctx)
     blueprint_doc = (
@@ -511,7 +544,7 @@ def _discover_reference_renders(
 
     if browser is not None and hasattr(browser, "navigate") and routes:
         live_renders: list[dict[str, Any]] = []
-        for route in routes:
+        for route_idx, route in enumerate(routes):
             url = str(route.get("url") or "").strip()
             if not url:
                 continue
@@ -559,16 +592,28 @@ def _discover_reference_renders(
             if actual_ax is None:
                 actual_ax = snap.get("ax_tree")
             if actual_ax is not None:
+                render_rec["a11y_tree"] = actual_ax
                 render_rec["actual_ax_tree"] = actual_ax
-            if snap.get("screenshot") is not None:
-                render_rec["actual_screenshot"] = snap["screenshot"]
+
+            raw_snap_shot = snap.get("screenshot")
+            if isinstance(raw_snap_shot, (bytes, bytearray)) and raw_snap_shot:
+                render_rec["actual_screenshot"] = bytes(raw_snap_shot)
+            elif isinstance(raw_snap_shot, (str, Path)) and str(raw_snap_shot).strip():
+                render_rec["actual_screenshot_path"] = Path(raw_snap_shot)
+            elif isinstance(snap.get("screenshot_path"), (str, Path)) and str(
+                snap["screenshot_path"]
+            ).strip():
+                render_rec["actual_screenshot_path"] = Path(snap["screenshot_path"])
             elif callable(getattr(browser, "screenshot", None)):
                 try:
-                    shot_bytes = browser.screenshot()
-                    if isinstance(shot_bytes, (bytes, bytearray)) and shot_bytes:
-                        render_rec["actual_screenshot"] = bytes(shot_bytes)
+                    shot = browser.screenshot()
+                    if isinstance(shot, (bytes, bytearray)) and shot:
+                        render_rec["actual_screenshot"] = bytes(shot)
+                    elif isinstance(shot, (str, Path)) and str(shot).strip():
+                        render_rec["actual_screenshot_path"] = Path(shot)
                 except Exception:  # noqa: BLE001
                     pass
+
             if snap.get("dhash") is not None:
                 render_rec["actual_dhash"] = snap["dhash"]
             if snap.get("network_events") is not None:
@@ -585,14 +630,38 @@ def _discover_reference_renders(
                     render_rec["egress_blocked"] = eg_count
             if route.get("dhash"):
                 render_rec["reference_dhash"] = route["dhash"]
-            if route.get("screenshot_ref") and bp_dir is not None:
-                ref_shot = bp_dir / str(route["screenshot_ref"])
-                if ref_shot.is_file():
+            if bp_dir is not None:
+                ref_shot: Path | None = None
+                if route.get("screenshot_ref"):
+                    cand = bp_dir / str(route["screenshot_ref"])
+                    if cand.is_file():
+                        ref_shot = cand
+                if ref_shot is None:
+                    state_id = route.get("id")
+                    if state_id is not None and not isinstance(state_id, bool):
+                        cand = bp_dir / "reference" / f"state_{state_id}.png"
+                        if cand.is_file():
+                            ref_shot = cand
+                if ref_shot is None:
+                    cand = bp_dir / "reference" / f"state_{route_idx}.png"
+                    if cand.is_file():
+                        ref_shot = cand
+                if ref_shot is not None:
                     render_rec["reference_screenshot_path"] = ref_shot
-            if route.get("ax_tree_ref") and bp_dir is not None:
-                ref_ax = _load_json_file(bp_dir / str(route["ax_tree_ref"]))
-                if ref_ax is not None:
-                    render_rec["reference_ax_tree"] = ref_ax
+
+                if route.get("ax_tree_ref"):
+                    ax_ref_str = str(route["ax_tree_ref"])
+                    ref_ax = _load_json_file(bp_dir / ax_ref_str)
+                    if ref_ax is None:
+                        ax_name = Path(ax_ref_str).name
+                        for ax_subdir in ("ax", "ax_trees"):
+                            ref_ax = _load_json_file(bp_dir / ax_subdir / ax_name)
+                            if ref_ax is not None:
+                                break
+                    if ref_ax is not None:
+                        render_rec["reference_ax_tree"] = ref_ax
+            if "reference_ax_tree" not in render_rec and route.get("ax_tree") is not None:
+                render_rec["reference_ax_tree"] = route["ax_tree"]
             live_renders.append(render_rec)
         return live_renders
 
@@ -730,14 +799,6 @@ def _check_zero_egress(
                     if len(samples) < 10:
                         samples.append(dict(row) if isinstance(row, Mapping) else str(row))
 
-    meta_rows = ctx.metadata.get("egress_blocked_rows")
-    if isinstance(meta_rows, Sequence) and not isinstance(meta_rows, (str, bytes)):
-        explicit_count += len(meta_rows)
-        for row in meta_rows:
-            if len(samples) < 10:
-                samples.append(dict(row) if isinstance(row, Mapping) else str(row))
-    meta_count = _count_field(ctx.metadata.get("egress_blocked_count"))
-
     world_event_count = 0
     world_ledger_count = 0
     proxy_blocked_count = 0
@@ -822,7 +883,7 @@ def _check_zero_egress(
                 )
 
     runtime_count = max(world_event_count, world_ledger_count, proxy_blocked_count)
-    total_blocked = explicit_count + max(meta_count, runtime_count)
+    total_blocked = explicit_count + runtime_count
     result: dict[str, Any] = {
         "passed": total_blocked == 0 and not read_errors,
         "egress_blocked_count": total_blocked,
@@ -868,11 +929,6 @@ def _check_api_miss_rate(
                     miss_rows.extend(r for r in raw_tbl if isinstance(r, Mapping))
             except Exception as exc:  # noqa: BLE001
                 read_errors.append(f"world.state: {type(exc).__name__}: {exc}")
-        meta_misses = ctx.metadata.get("replay_misses")
-        if not miss_rows and isinstance(meta_misses, Sequence) and not isinstance(
-            meta_misses, (str, bytes)
-        ):
-            miss_rows.extend(r for r in meta_misses if isinstance(r, Mapping))
 
     for render in renders:
         r_misses = render.get("replay_misses")
@@ -883,16 +939,9 @@ def _check_api_miss_rate(
         row for row in miss_rows if not _is_static_or_telemetry_miss(row)
     ]
 
-    # Denominator MUST come ONLY from actual runtime API requests, NEVER from
-    # total captured blueprint/manifest exchanges.
+    # Denominator MUST come ONLY from explicit programmatic arguments or live runtime
+    # renders — NEVER from job metadata or total captured blueprint/manifest exchanges.
     total_api_requests: int | None = ctx.total_api_requests
-    if total_api_requests is None and ctx.metadata.get("total_api_requests") is not None:
-        try:
-            total_api_requests = int(ctx.metadata["total_api_requests"])
-        except (TypeError, ValueError) as exc:
-            read_errors.append(
-                f"metadata.total_api_requests: {type(exc).__name__}: {exc}"
-            )
     if total_api_requests is None:
         render_api_sum = 0
         for render in renders:
@@ -937,10 +986,7 @@ def _load_registered_tools(ctx: CloneIntegrityContext) -> tuple[bool, set[str]]:
     """Return ``(tools_file_found, registered_tool_names)`` from ``tools.json``."""
     names: set[str] = set()
     found_file = False
-    for candidate in (
-        ctx.bundle_root / "tools.json",
-        ctx.bundle_root / "tool-server" / "tools.json",
-    ):
+    for candidate in _tools_json_candidates(ctx.bundle_root):
         doc = _load_json_file(candidate)
         if doc is None:
             continue
@@ -956,11 +1002,6 @@ def _load_registered_tools(ctx: CloneIntegrityContext) -> tuple[bool, set[str]]:
                         names.add(tname.strip())
                 elif isinstance(item, str) and item.strip():
                     names.add(item.strip())
-    if not found_file:
-        meta_tools = ctx.metadata.get("registered_tools")
-        if isinstance(meta_tools, Sequence) and not isinstance(meta_tools, (str, bytes)):
-            names.update(str(t).strip() for t in meta_tools if str(t).strip())
-            found_file = bool(names)
     return found_file, names
 
 
@@ -1002,10 +1043,7 @@ def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, An
     checked_sources: list[str] = []
 
     # 1. Check site_routes.json if present
-    for routes_path in (
-        ctx.bundle_root / "site_routes.json",
-        ctx.bundle_root / "tool-server" / "site_routes.json",
-    ):
+    for routes_path in _site_routes_candidates(ctx.bundle_root):
         if not routes_path.is_file():
             continue
         raw_doc = _load_json_file(routes_path)
@@ -1020,10 +1058,7 @@ def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, An
             alias_errors.append(f"{routes_path.name}: {exc}")
 
     # 2. Check replay/manifest.json["write_overlay"] if present
-    for manifest_path in (
-        ctx.bundle_root / "replay" / "manifest.json",
-        ctx.bundle_root / "tool-server" / "replay" / "manifest.json",
-    ):
+    for manifest_path in _replay_manifest_candidates(ctx.bundle_root):
         if not manifest_path.is_file():
             continue
         raw_manifest = _load_json_file(manifest_path)
@@ -1225,7 +1260,12 @@ def _check_structural_fidelity(
                 bytes_key="actual_screenshot",
                 path_key="actual_screenshot_path",
             )
-            if ref_dhash is not None or actual_dhash is not None:
+            ref_visual_declared = bool(
+                render.get("reference_dhash")
+                or render.get("reference_screenshot")
+                or render.get("reference_screenshot_path")
+            )
+            if ref_dhash is not None or ref_visual_declared:
                 dhash_dist = hamming_distance(ref_dhash, actual_dhash)
                 if dhash_dist is None:
                     # Reference visual provided without a valid comparable actual visual -> fail route.

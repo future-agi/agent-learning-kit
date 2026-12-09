@@ -1042,6 +1042,130 @@ def test_explorer_fetch_robots_blocks_ssrf_redirects_and_caps_body(
     assert bytes_emitted[0] <= (256 * 1024) + (32 * 1024)
 
 
+def test_explorer_fetch_robots_pins_validated_ip_against_dns_rebinding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If DNS rebinds from 93.184.216.34 to 127.0.0.1, _ssrf_safe_fetch_text NEVER connects to 127.0.0.1."""
+    received_headers: list[dict[str, str]] = []
+
+    class _RobotsHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            received_headers.append(
+                {k.lower(): v for k, v in self.headers.items()}
+            )
+            if self.path == "/gzip-robots.txt":
+                body = b"User-agent: *\nDisallow: /bomb\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = b"User-agent: *\nDisallow: /pinned-only\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RobotsHandler)
+    local_port = int(server.server_address[1])
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    real_getaddrinfo = socket.getaddrinfo
+    real_create_connection = socket.create_connection
+    rebind_lookup_count = [0]
+    connected_hosts: list[str] = []
+
+    def _rebinding_getaddrinfo(
+        host: str,
+        port: Any,
+        family: int = 0,
+        type: int = 0,  # noqa: A002
+        proto: int = 0,
+        flags: int = 0,
+    ) -> list[Any]:
+        if host == "rebind.example.com":
+            rebind_lookup_count[0] += 1
+            ip = "93.184.216.34" if rebind_lookup_count[0] == 1 else "127.0.0.1"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+        return real_getaddrinfo(host, port, family, type, proto, flags)
+
+    def _intercept_create_connection(
+        address: tuple[str, int],
+        timeout: float | None = None,
+        source_address: tuple[str, int] | None = None,
+        **kwargs: Any,
+    ) -> socket.socket:
+        host, _port = address
+        connected_hosts.append(host)
+        assert host != "127.0.0.1", "DNS rebinding connected to 127.0.0.1!"
+        assert host == "93.184.216.34", f"Expected pinned public IP, got {host!r}"
+        return real_create_connection(
+            ("127.0.0.1", local_port),
+            timeout=timeout,
+            source_address=source_address,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(socket, "getaddrinfo", _rebinding_getaddrinfo)
+    monkeypatch.setattr(socket, "create_connection", _intercept_create_connection)
+    try:
+        text = explorer_mod._ssrf_safe_fetch_text(
+            "http://rebind.example.com/robots.txt",
+            check_dns=True,
+        )
+        assert text == "User-agent: *\nDisallow: /pinned-only\n"
+        assert rebind_lookup_count[0] == 1
+        assert connected_hosts == ["93.184.216.34"]
+        assert received_headers
+        assert received_headers[0].get("host") == "rebind.example.com"
+        assert received_headers[0].get("accept-encoding") == "identity"
+
+        # Unexpected Content-Encoding: gzip despite Accept-Encoding: identity is rejected.
+        rebind_lookup_count[0] = 0
+        assert (
+            explorer_mod._ssrf_safe_fetch_text(
+                "http://rebind.example.com/gzip-robots.txt",
+                check_dns=True,
+            )
+            is None
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Verify HTTPS transport preserves Host header + SNI hostname while connecting to pinned IP.
+    captured_pinned: list[httpx.Request] = []
+
+    def _fake_super_handle(self: httpx.HTTPTransport, req: httpx.Request) -> httpx.Response:
+        del self
+        captured_pinned.append(req)
+        return httpx.Response(200, text="User-agent: *\n", request=req)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _fake_super_handle)
+    transport = explorer_mod._PinnedIPTransport(
+        {("rebind.example.com", 443): "93.184.216.34"},
+        check_dns=True,
+    )
+    try:
+        resp = transport.handle_request(
+            httpx.Request("GET", "https://rebind.example.com/robots.txt")
+        )
+        assert resp.status_code == 200
+        assert len(captured_pinned) == 1
+        pinned_req = captured_pinned[0]
+        assert pinned_req.url.host == "93.184.216.34"
+        assert pinned_req.headers.get("host") == "rebind.example.com"
+        assert pinned_req.extensions.get("sni_hostname") == b"rebind.example.com"
+    finally:
+        transport.close()
+
+
 def test_explorer_scrubs_interaction_flow_fields_in_blueprint(tmp_path: Path) -> None:
     base = "http://fixture.example.com"
     vault_secret = "FlowVaultSecret#77"
@@ -1091,6 +1215,7 @@ def test_explorer_scrubs_interaction_flow_fields_in_blueprint(tmp_path: Path) ->
             robots_fetcher=lambda _u: "",
             reload_delay_seconds=0.0,
             nav_wait_seconds=0.0,
+            check_dns=False,
         )
         bp = explorer.explore(f"{base}/")
         assert len(bp.flows) == 2
@@ -1375,6 +1500,7 @@ def test_explorer_unit_budgets_robots_denylist_mutations_volatility(
             openapi_spec='{"openapi":"3.0.3","info":{"title":"Test","version":"1.0"},"paths":{"/api/submit":{"post":{"operationId":"submit"}}}}',
             reload_delay_seconds=0.0,
             nav_wait_seconds=0.05,
+            check_dns=False,
         )
         bp = explorer.explore(f"{base}/")
 
@@ -1440,6 +1566,7 @@ def test_explorer_unit_all_three_capture_failure_codes(tmp_path: Path) -> None:
             robots_fetcher=lambda _u: "",
             retry_with_stealth=lambda: (stealth_calls.__setitem__(0, stealth_calls[0] + 1) or None),
             nav_wait_seconds=0.0,
+            check_dns=False,
         )
         with pytest.raises(CaptureFailureError) as exc_bot:
             exp.explore(f"{base}/")
@@ -1480,6 +1607,7 @@ def test_explorer_unit_all_three_capture_failure_codes(tmp_path: Path) -> None:
             },
             robots_fetcher=lambda _u: "",
             nav_wait_seconds=0.0,
+            check_dns=False,
         )
         with pytest.raises(CaptureFailureError) as exc_mfa:
             exp.explore(f"{base}/")
@@ -1508,6 +1636,7 @@ def test_explorer_unit_all_three_capture_failure_codes(tmp_path: Path) -> None:
             budget=ExplorerBudget(per_host_rps=1000.0),
             robots_fetcher=lambda _u: "",
             nav_wait_seconds=0.0,
+            check_dns=False,
         )
         with pytest.raises(CaptureFailureError) as exc_basic:
             exp.explore(f"{base}/")
@@ -1538,6 +1667,7 @@ def test_explorer_unit_all_three_capture_failure_codes(tmp_path: Path) -> None:
             },
             robots_fetcher=lambda _u: "",
             nav_wait_seconds=0.0,
+            check_dns=False,
         )
         with pytest.raises(CaptureFailureError) as exc_nopw:
             exp.explore(f"{base}/")
@@ -1568,6 +1698,7 @@ def test_explorer_unit_all_three_capture_failure_codes(tmp_path: Path) -> None:
             },
             robots_fetcher=lambda _u: "",
             nav_wait_seconds=0.0,
+            check_dns=False,
         )
         with pytest.raises(CaptureFailureError) as exc_sso:
             exp.explore(f"{base}/")
@@ -1589,6 +1720,7 @@ def test_explorer_unit_all_three_capture_failure_codes(tmp_path: Path) -> None:
             auth_credential={"oauth_client_assertion": "unsupported"},
             robots_fetcher=lambda _u: "",
             nav_wait_seconds=0.0,
+            check_dns=False,
         )
         with pytest.raises(CaptureFailureError) as exc_bad:
             exp.explore(f"{base}/")

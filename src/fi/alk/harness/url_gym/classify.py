@@ -337,12 +337,18 @@ def _effective_exchange_mime(exchange: Exchange) -> str:
     return ""
 
 
-def _read_blueprint_body_safe(blueprint_root: Path, ref: str | None) -> bytes | None:
+def _read_blueprint_body_safe(
+    blueprint_root: Path, ref: str | None
+) -> tuple[bytes | None, bool]:
+    """Read a captured response body safely inside ``blueprint_root``.
+
+    Returns ``(body_bytes_or_none, was_truncated)``.
+    """
     if not ref:
-        return None
+        return None, False
     raw = ref.strip()
     if not raw:
-        return None
+        return None, False
     root_resolved = blueprint_root.resolve()
     digest = raw.removeprefix("sha256:").strip().lower() if raw.startswith("sha256:") else raw.lower()
     candidates: list[Path] = []
@@ -359,12 +365,12 @@ def _read_blueprint_body_safe(blueprint_root: Path, ref: str | None) -> bytes | 
     else:
         rel_path = Path(raw)
         if rel_path.is_absolute() or ".." in rel_path.parts:
-            return None
+            return None, False
         candidates.append(blueprint_root / rel_path)
 
     for candidate in candidates:
         if candidate.is_symlink():
-            return None
+            return None, False
         try:
             resolved = candidate.resolve()
             resolved.relative_to(root_resolved)
@@ -374,40 +380,72 @@ def _read_blueprint_body_safe(blueprint_root: Path, ref: str | None) -> bytes | 
             try:
                 if resolved.stat().st_size > _MAX_CSP_SCAN_BODY_BYTES:
                     with resolved.open("rb") as handle:
-                        return handle.read(_MAX_CSP_SCAN_BODY_BYTES)
-                return resolved.read_bytes()
+                        return handle.read(_MAX_CSP_SCAN_BODY_BYTES), True
+                return resolved.read_bytes(), False
             except OSError:
-                return None
-    return None
+                return None, False
+    return None, False
+
+
+def _exchange_requires_csp_body_scan(exchange: Exchange) -> tuple[bool, bool]:
+    """Return ``(is_html, is_js)`` for exchanges expected to carry a scannable body."""
+    mime = _effective_exchange_mime(exchange)
+    is_html = mime.startswith("text/html") or mime.startswith("application/xhtml")
+    is_js = mime in _JS_MIMES
+    if not is_html and not is_js:
+        return False, False
+    if exchange.method.strip().upper() == "HEAD":
+        return False, False
+    if exchange.status in (204, 205, 304) or (300 <= exchange.status < 400):
+        return False, False
+    return is_html, is_js
 
 
 def _scan_static_csp_violations(
     bp: SiteBlueprint,
     blueprint_root: Path | None,
 ) -> int:
-    """Scan captured HTML and JS bodies for un-hashable strict-CSP blockers."""
-    if blueprint_root is None:
-        return 0
-    root_path = Path(blueprint_root)
-    if not root_path.is_dir() or root_path.is_symlink():
-        return 0
+    """Scan captured HTML and JS bodies for un-hashable strict-CSP blockers.
+
+    Fails closed (counts a violation) whenever captured HTML/JS bodies are truncated
+    or missing/unreadable under ``blueprint_root`` so an incomplete capture cannot
+    silently classify as ``replay``.
+    """
+    scannable: list[tuple[Exchange, bool, bool]] = []
+    for exchange in bp.exchanges:
+        is_html, is_js = _exchange_requires_csp_body_scan(exchange)
+        if is_html or is_js:
+            scannable.append((exchange, is_html, is_js))
 
     violations = 0
+    if bp.truncated and scannable:
+        violations += 1
+
+    if blueprint_root is None:
+        return violations
+
+    root_path = Path(blueprint_root)
+    if not root_path.is_dir() or root_path.is_symlink():
+        return violations + (1 if scannable else 0)
+
     scanned_refs: set[tuple[str, str]] = set()
-    for exchange in bp.exchanges:
+    for exchange, is_html, _is_js in scannable:
         if not exchange.resp_body_ref:
-            continue
-        mime = _effective_exchange_mime(exchange)
-        is_html = mime.startswith("text/html") or mime.startswith("application/xhtml")
-        is_js = mime in _JS_MIMES
-        if not is_html and not is_js:
+            violations += 1
             continue
         dedup_key = ("html" if is_html else "js", exchange.resp_body_ref)
         if dedup_key in scanned_refs:
             continue
         scanned_refs.add(dedup_key)
 
-        body = _read_blueprint_body_safe(root_path, exchange.resp_body_ref)
+        body, body_truncated = _read_blueprint_body_safe(
+            root_path, exchange.resp_body_ref
+        )
+        if body is None:
+            violations += 1
+            continue
+        if body_truncated:
+            violations += 1
         if not body:
             continue
         try:

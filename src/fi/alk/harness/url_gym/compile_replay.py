@@ -751,19 +751,17 @@ def _site_pages(bp: SiteBlueprint) -> list[str]:
     return sorted(pages)
 
 
-def _copy_reference_screenshots(blueprint_root: Path, output_world_root: Path) -> int:
-    """Copy ``blueprint_root/reference`` into ``output_world_root/blueprint/reference``."""
-    src_ref = blueprint_root / "reference"
-    if not src_ref.exists() or src_ref.is_symlink() or not src_ref.is_dir():
+def _copy_safe_tree(src_dir: Path, dst_dir: Path) -> int:
+    """Copy regular files from ``src_dir`` into ``dst_dir`` without following symlinks."""
+    if not src_dir.exists() or src_dir.is_symlink() or not src_dir.is_dir():
         return 0
-    dst_ref = output_world_root / "blueprint" / "reference"
-    if dst_ref.exists():
-        shutil.rmtree(dst_ref)
-    dst_ref.mkdir(parents=True, exist_ok=True)
+    if dst_dir.exists():
+        shutil.rmtree(dst_dir)
+    dst_dir.mkdir(parents=True, exist_ok=True)
     copied = 0
-    for dirpath, dirnames, filenames in os.walk(src_ref, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
         base = Path(dirpath)
-        rel_dir = base.relative_to(src_ref)
+        rel_dir = base.relative_to(src_dir)
         # Skip symlinked directories cleanly.
         dirnames[:] = [d for d in sorted(dirnames) if not (base / d).is_symlink()]
         for filename in sorted(filenames):
@@ -773,10 +771,81 @@ def _copy_reference_screenshots(blueprint_root: Path, output_world_root: Path) -
             st = src_file.lstat()
             if not stat.S_ISREG(st.st_mode):
                 continue
-            target_dir = dst_ref / rel_dir
+            target_dir = dst_dir / rel_dir
             target_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_file, target_dir / filename)
             copied += 1
+    return copied
+
+
+def _copy_reference_screenshots(blueprint_root: Path, output_world_root: Path) -> int:
+    """Copy ``blueprint_root/reference`` into ``output_world_root/blueprint/reference``."""
+    return _copy_safe_tree(
+        blueprint_root / "reference",
+        output_world_root / "blueprint" / "reference",
+    )
+
+
+def _copy_blueprint_artifacts(
+    bp: SiteBlueprint,
+    blueprint_root: Path,
+    output_world_root: Path,
+) -> int:
+    """Copy ``blueprint.json``, ``reference/``, ``ax/``, ``ax_trees/``, and state refs safely."""
+    dst_bp = output_world_root / "blueprint"
+    dst_bp.mkdir(parents=True, exist_ok=True)
+    copied = 0
+
+    copied += _copy_reference_screenshots(blueprint_root, output_world_root)
+    copied += _copy_safe_tree(blueprint_root / "ax", dst_bp / "ax")
+    copied += _copy_safe_tree(blueprint_root / "ax_trees", dst_bp / "ax_trees")
+
+    # Copy any state-referenced screenshot/AX files stored at relative paths inside blueprint_root.
+    if blueprint_root.is_dir() and not blueprint_root.is_symlink():
+        bp_root_resolved = blueprint_root.resolve()
+        for state in bp.states:
+            for rel_raw in (state.screenshot_ref, state.ax_tree_ref):
+                rel_str = str(rel_raw or "").strip()
+                if not rel_str:
+                    continue
+                rel_path = Path(rel_str)
+                if rel_path.is_absolute() or ".." in rel_path.parts:
+                    continue
+                src_file = blueprint_root / rel_path
+                dst_file = dst_bp / rel_path
+                if dst_file.exists():
+                    continue
+                if src_file.is_symlink() or not src_file.exists():
+                    continue
+                try:
+                    resolved = src_file.resolve()
+                    resolved.relative_to(bp_root_resolved)
+                    st = src_file.lstat()
+                except (OSError, ValueError):
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+                copied += 1
+
+    # Always materialize blueprint.json alongside reference screenshots & AX trees.
+    src_bp_json = blueprint_root / "blueprint.json"
+    dst_bp_json = dst_bp / "blueprint.json"
+    copied_bp_json = False
+    if src_bp_json.exists() and not src_bp_json.is_symlink():
+        try:
+            st = src_bp_json.lstat()
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISREG(st.st_mode):
+            shutil.copy2(src_bp_json, dst_bp_json)
+            copied_bp_json = True
+            copied += 1
+    if not copied_bp_json:
+        write_json_atomic(dst_bp_json, bp.model_dump(mode="json"))
+        copied += 1
+
     return copied
 
 
@@ -963,7 +1032,7 @@ def compile_replay_world(
     )
     (site_dir / "index.html").write_text(placeholder_html, encoding="utf-8")
 
-    _copy_reference_screenshots(bp_root, out_root)
+    _copy_blueprint_artifacts(bp, bp_root, out_root)
 
     # Validate the compiled replay world and scan for symlinks + secret leaks BEFORE writing
     # provenance so a check or scrub failure never leaves a stale provenance file behind.

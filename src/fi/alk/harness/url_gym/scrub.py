@@ -37,6 +37,79 @@ from ..visual_evidence import _strip_url_secrets
 
 MIN_SCAN_SECRET_LEN = 4
 MIN_INLINE_SECRET_LEN = 8
+_GENERIC_SHORT_ROUTE_WORDS = frozenset(
+    {"admin", "user", "test", "demo", "guest", "root", "staff", "login"}
+)
+_PAGINATION_KEY_NAMES = frozenset(
+    {
+        "page_token",
+        "next_page_token",
+        "next_token",
+        "continuation_token",
+        "next_continuation_token",
+        "client_token",
+    }
+)
+_SENSITIVE_NUMERIC_KEYS = frozenset(
+    {
+        "cvv",
+        "cvc",
+        "cvv2",
+        "cvc2",
+        "cid",
+        "pin",
+        "otp",
+        "totp",
+        "hotp",
+        "mfa",
+        "mfa_code",
+        "otp_code",
+        "verification_code",
+        "security_code",
+        "card_code",
+        "card_number",
+        "cardnumber",
+        "card_num",
+        "cc_number",
+        "credit_card",
+        "pan",
+        "ssn",
+        "social_security",
+        "social_security_number",
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "pwd",
+        "passcode",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "session_token",
+        "auth_token",
+        "auth_code",
+    }
+)
+_SENSITIVE_NUMERIC_SUFFIXES = (
+    "_cvv",
+    "_cvc",
+    "_cvv2",
+    "_pin",
+    "_otp",
+    "_totp",
+    "_ssn",
+    "_secret",
+    "_token",
+    "_password",
+    "_passwd",
+    "_passcode",
+    "_security_code",
+    "_verification_code",
+    "_card_number",
+    "_api_key",
+)
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _DEFAULT_SCAN_CHUNK_BYTES = 256 * 1024
 _MAX_GZIP_SCAN_BYTES = 64 * 1024 * 1024
 _GZIP_MAGIC = b"\x1f\x8b"
@@ -175,6 +248,79 @@ _BINARY_CONTENT_TYPES = frozenset(
 )
 
 _B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def _is_generic_short_word(value: str) -> bool:
+    """Return True for short (< 8 char) generic route/UI words that would corrupt paths like ``/admin/panel``."""
+    return (
+        len(value) < MIN_INLINE_SECRET_LEN
+        and value.strip().lower() in _GENERIC_SHORT_ROUTE_WORDS
+    )
+
+
+def _is_sensitive_numeric_key(key: str) -> bool:
+    """Return True when a JSON key names PCI/OTP/credential material (excluding pagination tokens)."""
+    if not key:
+        return False
+    norm = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", key.strip()).replace("-", "_").lower()
+    if norm in _PAGINATION_KEY_NAMES:
+        return False
+    if norm in _SENSITIVE_NUMERIC_KEYS:
+        return True
+    return any(norm.endswith(suffix) for suffix in _SENSITIVE_NUMERIC_SUFFIXES)
+
+
+def extract_credential_secret_values(
+    auth_credential: Mapping[str, Any] | None,
+) -> tuple[str, ...]:
+    """SSOT extraction of credential secret values shared by capture, compile, and runtime scanning.
+
+    Includes ``password``, ``cookies[].value``, ``local_storage`` (and ``headers``) values, and
+    other secret fields of length >= ``MIN_SCAN_SECRET_LEN`` (4). Includes ``username`` when length
+    >= 4 EXCEPT short (< 8 char) generic route words (e.g. ``admin``, ``user``, ``test``) so raw
+    substring scrubbing never corrupts paths like ``/admin/panel`` and compile/runtime scanners
+    always agree on the exact same secret list.
+    """
+    if not isinstance(auth_credential, Mapping):
+        return ()
+    out: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str) and len(val) >= MIN_SCAN_SECRET_LEN:
+            out.append(val)
+
+    username = auth_credential.get("username")
+    if (
+        isinstance(username, str)
+        and len(username) >= MIN_SCAN_SECRET_LEN
+        and not _is_generic_short_word(username)
+    ):
+        out.append(username)
+
+    for key in (
+        "password",
+        "token",
+        "api_key",
+        "secret",
+        "access_token",
+        "session_token",
+        "bearer",
+    ):
+        _add(auth_credential.get(key))
+
+    cookies = auth_credential.get("cookies")
+    if isinstance(cookies, Sequence) and not isinstance(cookies, (str, bytes)):
+        for item in cookies:
+            if isinstance(item, Mapping):
+                _add(item.get("value"))
+
+    for nested_key in ("local_storage", "headers"):
+        nested = auth_credential.get(nested_key)
+        if isinstance(nested, Mapping):
+            for val in nested.values():
+                _add(val)
+
+    return tuple(dict.fromkeys(out))
 
 
 def _passes_luhn(digits: str) -> bool:
@@ -317,11 +463,12 @@ class ScrubContext:
         self._card_map: dict[str, str] = {}
         self._jwt_map: dict[str, str] = {}
         # Pre-assign deterministic placeholders for declared vault secrets and their encodings.
-        # Only secrets of length >= MIN_INLINE_SECRET_LEN (8) are eligible for inline substring
-        # replacement so short tokens like "admin" do not rewrite unrelated paths such as "/admin/panel".
+        # Short (< 8 char) generic route words (e.g. "admin") are skipped for inline substring
+        # replacement so unrelated paths such as "/admin/panel" are never corrupted; non-generic
+        # secrets of length >= MIN_SCAN_SECRET_LEN (e.g. "rhada77") are scrubbed inline everywhere.
         self._secret_replacements: list[tuple[str, str]] = []
         for secret in self._secret_values:
-            if len(secret) < MIN_INLINE_SECRET_LEN:
+            if _is_generic_short_word(secret):
                 continue
             placeholder = self._secret_placeholder_unlocked(secret)
             for form in _secret_encoded_forms(secret):
@@ -665,11 +812,17 @@ class ScrubContext:
                 lower_key = key.strip().lower()
                 if _is_csrf_form_key(lower_key):
                     return self.csrf_placeholder(node)
-                if not node.startswith(("http://", "https://")) and named_secret(
-                    key, node
+                if not node.startswith(("http://", "https://")) and (
+                    _is_sensitive_numeric_key(key) or named_secret(key, node)
                 ):
                     if _JWT_RE.fullmatch(node):
                         return self.jwt_placeholder(node)
+                    stripped = node.strip()
+                    if _CARD_CANDIDATE_RE.fullmatch(stripped):
+                        with self._lock:
+                            card = self._card_placeholder_unlocked(stripped)
+                        if card != stripped:
+                            return card
                     return self.secret_placeholder(node)
             return self.scrub_text(node)
         if isinstance(node, dict):
@@ -679,7 +832,15 @@ class ScrubContext:
             }
         if isinstance(node, list):
             return [self.scrub_json_value(item, key=key) for item in node]
-        # Keep JSON numbers (int/float), booleans, and None untouched so IDs,
+        if isinstance(node, int) and not isinstance(node, bool):
+            digits = str(abs(node))
+            if 13 <= len(digits) <= 19 and _passes_luhn(digits):
+                with self._lock:
+                    return self._card_placeholder_unlocked(digits)
+            if key and (_is_sensitive_numeric_key(key) or named_secret(key, node)):
+                return self.secret_placeholder(str(node))
+            return node
+        # Keep benign JSON numbers (int/float), booleans, and None untouched so IDs,
         # timestamps, and numeric metrics are never converted into strings.
         return node
 
@@ -947,7 +1108,7 @@ def _scrub_binary_secrets(data: bytes, ctx: ScrubContext) -> bytes:
         return data
     out = data
     for secret in ctx.secret_values:
-        if len(secret) < MIN_INLINE_SECRET_LEN:
+        if _is_generic_short_word(secret):
             continue
         placeholder = ctx.secret_placeholder(secret).encode("ascii")
         for form in _secret_encoded_forms(secret):
@@ -1368,6 +1529,7 @@ __all__ = [
     "MIN_SCAN_SECRET_LEN",
     "ScrubContext",
     "assert_sealed_artifact_clean",
+    "extract_credential_secret_values",
     "scrub_body_bytes",
     "scrub_exchange_headers",
     "scrub_url",

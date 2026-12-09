@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -281,6 +282,64 @@ def test_hoist_inline_styles_preserves_windows_1252_encoding(tmp_path: Path) -> 
         assert "café" in served_bytes.decode("windows-1252")
 
 
+def test_compile_replay_world_windows_1252_inline_style_csp_hash(
+    tmp_path: Path,
+) -> None:
+    """P1-16: Non-UTF-8 inline <style> CSP hashes MUST decode via charset before UTF-8 hashing."""
+    style_text = "body::after{content:'café'}"
+    raw_cp1252 = (
+        '<html><head><meta charset="windows-1252">'
+        f"<style>{style_text}</style></head>"
+        "<body><p>café</p></body></html>"
+    ).encode("windows-1252")
+    assert b"caf\xe9" in raw_cp1252
+
+    bp_root = tmp_path / "bp-cp1252-csp"
+    out_root = tmp_path / "world-cp1252-csp"
+    html_ref = _store_body(bp_root, raw_cp1252)
+    bp = SiteBlueprint(
+        target_url="https://cafe.acme.com/",
+        canonical_slug="acme-cafe",
+        capture_epoch_ms=1_765_238_400_000,
+        prng_seed=77,
+        origins=(Origin(host="cafe.acme.com", scheme="https", port=443),),
+        states=(
+            StateCapture(
+                id=0,
+                url="https://cafe.acme.com/",
+                path_template="/",
+                title="Cafe",
+            ),
+        ),
+        exchanges=(
+            Exchange(
+                id=0,
+                method="GET",
+                url="https://cafe.acme.com/",
+                origin="https://cafe.acme.com",
+                path="/",
+                status=200,
+                resp_headers={"content-type": "text/html; charset=windows-1252"},
+                resp_body_ref=html_ref,
+                mime="text/html",
+            ),
+        ),
+    )
+
+    result = compile_replay_world(bp, bp_root, out_root)
+    style_hashes = result["manifest"]["csp"]["style_hashes"]
+
+    expected_digest = hashlib.sha256(style_text.encode("utf-8")).digest()
+    expected_token = f"'sha256-{base64.b64encode(expected_digest).decode('ascii')}'"
+    corrupted_digest = hashlib.sha256(
+        style_text.replace("é", "\ufffd").encode("utf-8")
+    ).digest()
+    corrupted_token = f"'sha256-{base64.b64encode(corrupted_digest).decode('ascii')}'"
+
+    assert expected_token in style_hashes
+    assert corrupted_token not in style_hashes
+
+
 def test_compile_replay_world_does_not_leave_provenance_on_secret_leak(
     tmp_path: Path,
 ) -> None:
@@ -359,8 +418,12 @@ def test_compile_replay_world_end_to_end(tmp_path: Path) -> None:
     raw_site_json = json.loads((output_root / SITE_MANIFEST).read_text(encoding="utf-8"))
     assert raw_site_json["kind"] == "Replay"
 
-    # Reference screenshots copied for downstream clone_integrity checks.
+    # Reference screenshots, blueprint.json, and ax_trees copied for downstream clone_integrity checks.
     assert (output_root / "blueprint" / "reference" / "state_0.png").is_file()
+    assert (output_root / "blueprint" / "blueprint.json").is_file()
+    bp_doc = json.loads((output_root / "blueprint" / "blueprint.json").read_text(encoding="utf-8"))
+    assert bp_doc["canonical_slug"] == "acme-docs"
+    assert len(bp_doc["states"]) == 2
 
     # Provenance written and returned.
     provenance_path = output_root / URL_GYM_PROVENANCE_FILENAME

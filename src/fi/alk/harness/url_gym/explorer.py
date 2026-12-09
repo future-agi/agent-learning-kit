@@ -14,6 +14,7 @@ and runs:
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -53,7 +54,12 @@ from .blueprint import (
     VolatileRules,
 )
 from .capture_recorder import CaptureRecorder, ExplorerBudget
-from .scrub import MIN_INLINE_SECRET_LEN, ScrubContext, scrub_body_bytes, scrub_url
+from .scrub import (
+    ScrubContext,
+    extract_credential_secret_values,
+    scrub_body_bytes,
+    scrub_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -604,33 +610,8 @@ def _validate_auth_credential(auth_credential: Any) -> str:
     )
 
 
-def _extract_credential_secrets(auth_credential: Mapping[str, Any] | None) -> list[str]:
-    """Collect secret strings from ``auth_credential`` so ``ScrubContext`` scrubs them everywhere."""
-    if not isinstance(auth_credential, Mapping):
-        return []
-    out: list[str] = []
-    username = auth_credential.get("username")
-    if isinstance(username, str) and len(username) >= MIN_INLINE_SECRET_LEN:
-        # Short usernames (< 8 chars, e.g. "admin") are excluded from arbitrary substring
-        # replacement to avoid corrupting paths like "/admin/panel"; email-like usernames
-        # are still redacted by ScrubContext's email scrubber.
-        out.append(username)
-    password = auth_credential.get("password")
-    if isinstance(password, str) and password:
-        out.append(password)
-    cookies = auth_credential.get("cookies")
-    if isinstance(cookies, (list, tuple)):
-        for item in cookies:
-            if isinstance(item, Mapping):
-                val = item.get("value")
-                if isinstance(val, str) and val:
-                    out.append(val)
-    ls = auth_credential.get("local_storage")
-    if isinstance(ls, Mapping):
-        for val in ls.values():
-            if isinstance(val, str) and val:
-                out.append(val)
-    return out
+# Compatibility alias for the SSOT extractor in ``scrub.py``.
+_extract_credential_secrets = extract_credential_secret_values
 
 
 class _NoAliasSafeLoader(yaml.SafeLoader):
@@ -856,46 +837,143 @@ def _origin_write_patterns(raw_origin: str) -> tuple[str, ...]:
     return (f"https://{host_part}/*", f"http://{host_part}/*")
 
 
-def _validate_robots_hop(url: str, *, check_dns: bool) -> bool:
-    """Validate one robots.txt HTTP(S) hop against SSRF (scheme, host, and resolved IPs)."""
+def _normalize_robots_host(raw_host: str) -> str:
+    """Normalize a hostname to lowercase ASCII/IDNA without brackets or trailing dots."""
+    host = (raw_host or "").strip().strip("[]").lower().rstrip(".")
+    if not host:
+        return ""
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            return ""
+    return host
+
+
+def _validate_robots_hop(url: str, *, check_dns: bool) -> str | None:
+    """Validate one robots.txt HTTP(S) hop against SSRF and return the pinned IP (or ``None``).
+
+    When ``check_dns=True``, resolves DNS once, rejects any forbidden/private IP across all
+    returned records, and returns the exact validated IP string so the HTTP transport connects
+    directly to that IP without a second DNS lookup (preventing DNS rebinding).
+    When ``check_dns=False``, returns the normalized host string (or canonical IP for literals).
+    """
     try:
         parsed = urlsplit(url)
     except ValueError:
-        return False
+        return None
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
-        return False
+        return None
     if is_ssrf_url(url):
-        return False
-    host = parsed.hostname.strip("[]").lower().rstrip(".")
-    if check_dns and not _is_ip_literal(host):
+        return None
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+    host = _normalize_robots_host(parsed.hostname)
+    if not host:
+        return None
+    if _is_ip_literal(host):
         try:
-            port = parsed.port or (443 if scheme == "https" else 80)
+            canonical = str(ipaddress.ip_address(host))
         except ValueError:
-            return False
-        try:
-            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except OSError:
-            return False
-        resolved_ips: list[str] = []
-        for info in infos:
-            sockaddr = info[4]
-            if not sockaddr:
-                continue
-            ip_str = str(sockaddr[0]).split("%", 1)[0]
-            if not ip_str:
-                continue
+            # Public obfuscated IPv4 literal that passed is_ssrf_url; resolve to canonical IP.
             try:
-                if is_forbidden_ip(ip_str, allow_loopback=False):
-                    return False
-            except ValueError:
-                return False
+                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            except OSError:
+                return None
+            for info in infos:
+                sockaddr = info[4]
+                if sockaddr and sockaddr[0]:
+                    ip_str = str(sockaddr[0]).split("%", 1)[0]
+                    try:
+                        if ip_str and not is_forbidden_ip(ip_str, allow_loopback=False):
+                            return ip_str
+                    except ValueError:
+                        return None
+            return None
+        try:
+            if is_forbidden_ip(canonical, allow_loopback=False):
+                return None
+        except ValueError:
+            return None
+        return canonical
+    if not check_dns:
+        return host
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    resolved_ips: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        if not ip_str:
+            continue
+        try:
+            if is_forbidden_ip(ip_str, allow_loopback=False):
+                return None
+        except ValueError:
+            return None
+        if ip_str not in resolved_ips:
             resolved_ips.append(ip_str)
-        if not resolved_ips:
-            return False
-        if is_ssrf_url(url, resolved_ips=resolved_ips):
-            return False
-    return True
+    if not resolved_ips:
+        return None
+    if is_ssrf_url(url, resolved_ips=resolved_ips):
+        return None
+    return resolved_ips[0]
+
+
+class _PinnedIPTransport(httpx.HTTPTransport):
+    """``httpx.HTTPTransport`` that connects strictly to pre-validated IPs (anti-DNS-rebinding)."""
+
+    def __init__(
+        self,
+        pinned_ips: dict[tuple[str, int], str],
+        *,
+        check_dns: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._pinned_ips = pinned_ips
+        self._check_dns = check_dns
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        scheme = request.url.scheme.lower()
+        orig_host = _normalize_robots_host(request.url.host)
+        port = request.url.port or (443 if scheme == "https" else 80)
+        pinned_ip = self._pinned_ips.get((orig_host, port))
+        if self._check_dns and not pinned_ip:
+            raise httpx.ConnectError(
+                f"refusing unvalidated robots.txt connection to {orig_host}:{port}",
+                request=request,
+            )
+        if pinned_ip and pinned_ip != orig_host:
+            headers = request.headers.copy()
+            if "host" not in {k.lower() for k in headers.keys()}:
+                default_port = 443 if scheme == "https" else 80
+                host_fmt = f"[{orig_host}]" if ":" in orig_host else orig_host
+                headers["Host"] = (
+                    f"{host_fmt}:{port}" if port != default_port else host_fmt
+                )
+            extensions = dict(request.extensions)
+            if scheme == "https" and "sni_hostname" not in extensions:
+                extensions["sni_hostname"] = orig_host.encode("ascii")
+            pinned_url = request.url.copy_with(host=pinned_ip)
+            pinned_request = httpx.Request(
+                method=request.method,
+                url=pinned_url,
+                headers=headers,
+                stream=request.stream,
+                extensions=extensions,
+            )
+            return super().handle_request(pinned_request)
+        return super().handle_request(request)
 
 
 def _ssrf_safe_fetch_text(
@@ -906,41 +984,67 @@ def _ssrf_safe_fetch_text(
     max_redirects: int = _MAX_ROBOTS_REDIRECTS,
     timeout: float = 5.0,
 ) -> str | None:
-    """Fetch a small text resource with per-hop SSRF/DNS validation and a strict byte cap."""
+    """Fetch a small text resource with per-hop SSRF/DNS pinning and a strict byte cap."""
     current_url = url
-    with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-        for hop in range(max_redirects + 1):
-            if not _validate_robots_hop(current_url, check_dns=check_dns):
-                logger.debug("SSRF check blocked robots.txt hop: %s", current_url)
-                return None
-            with client.stream(
-                "GET",
-                current_url,
-                headers={"User-Agent": "ALKExplorer/1.0"},
-                follow_redirects=False,
-            ) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    if hop >= max_redirects:
-                        return None
-                    location = (resp.headers.get("location") or "").strip()
-                    if not location:
-                        return None
-                    current_url = urljoin(current_url, location)
-                    continue
-                if 200 <= resp.status_code < 300:
-                    buf = bytearray()
-                    for chunk in resp.iter_bytes(chunk_size=_ROBOTS_STREAM_CHUNK_BYTES):
-                        if not chunk:
-                            continue
-                        remaining = max_bytes - len(buf)
-                        if remaining <= 0:
-                            break
-                        if len(chunk) >= remaining:
-                            buf.extend(chunk[:remaining])
-                            break
-                        buf.extend(chunk)
-                    return bytes(buf).decode("utf-8", errors="replace")
-                return None
+    pinned_ips: dict[tuple[str, int], str] = {}
+    with _PinnedIPTransport(pinned_ips, check_dns=check_dns) as transport:
+        with httpx.Client(
+            timeout=timeout,
+            follow_redirects=False,
+            transport=transport,
+        ) as client:
+            for hop in range(max_redirects + 1):
+                validated_ip = _validate_robots_hop(current_url, check_dns=check_dns)
+                if validated_ip is None:
+                    logger.debug("SSRF check blocked robots.txt hop: %s", current_url)
+                    return None
+                parsed_hop = urlsplit(current_url)
+                hop_scheme = (parsed_hop.scheme or "").lower()
+                hop_host = _normalize_robots_host(parsed_hop.hostname or "")
+                hop_port = parsed_hop.port or (443 if hop_scheme == "https" else 80)
+                pinned_ips[(hop_host, hop_port)] = validated_ip
+                with client.stream(
+                    "GET",
+                    current_url,
+                    headers={
+                        "User-Agent": "ALKExplorer/1.0",
+                        "Accept-Encoding": "identity",
+                        "Connection": "close",
+                    },
+                    follow_redirects=False,
+                ) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        if hop >= max_redirects:
+                            return None
+                        location = (resp.headers.get("location") or "").strip()
+                        if not location:
+                            return None
+                        current_url = urljoin(current_url, location)
+                        continue
+                    if 200 <= resp.status_code < 300:
+                        content_encoding = (
+                            resp.headers.get("content-encoding") or ""
+                        ).strip().lower()
+                        if content_encoding not in ("", "identity"):
+                            logger.debug(
+                                "Rejecting unexpected compressed robots.txt (%s): %s",
+                                content_encoding,
+                                current_url,
+                            )
+                            return None
+                        buf = bytearray()
+                        for chunk in resp.iter_bytes(chunk_size=_ROBOTS_STREAM_CHUNK_BYTES):
+                            if not chunk:
+                                continue
+                            remaining = max_bytes - len(buf)
+                            if remaining <= 0:
+                                break
+                            if len(chunk) >= remaining:
+                                buf.extend(chunk[:remaining])
+                                break
+                            buf.extend(chunk)
+                        return bytes(buf).decode("utf-8", errors="replace")
+                    return None
     return None
 
 
@@ -1814,7 +1918,10 @@ class Explorer:
         allowed_sites = _build_allowed_sites(target_host, self._extra_origins)
         all_secrets = tuple(
             dict.fromkeys(
-                [*self._explicit_secrets, *_extract_credential_secrets(self._auth_credential)]
+                [
+                    *self._explicit_secrets,
+                    *extract_credential_secret_values(self._auth_credential),
+                ]
             )
         )
         scrub_ctx = ScrubContext(secret_values=all_secrets)

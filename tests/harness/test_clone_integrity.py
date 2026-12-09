@@ -987,9 +987,6 @@ def test_certify_surface_wires_clone_integrity_only_when_url_gym_metadata_presen
         metadata={
             "url_gym": {
                 "track": "replay",
-                "reference_renders": [_clean_render("https://docs.acme.com/")],
-                "replay_misses": [],
-                "total_api_requests": 20,
             }
         },
     )
@@ -1325,9 +1322,6 @@ def test_certify_surface_resolves_blueprint_and_vault_secrets_for_website_job(
         metadata={
             "url_gym": {
                 "track": "replay",
-                "reference_renders": [_clean_render("https://docs.acme.com/")],
-                "replay_misses": [],
-                "total_api_requests": 20,
             }
         },
     )
@@ -1578,3 +1572,260 @@ def test_clone_integrity_fails_closed_on_egress_and_miss_log_read_errors(
     assert len(res.evidence["sub_checks"]["zero_egress"]["read_errors"]) == 4
     assert res.evidence["sub_checks"]["api_miss_rate"]["passed"] is False
     assert len(res.evidence["sub_checks"]["api_miss_rate"]["read_errors"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Wave 4 Round-2 Opus audit regression tests (N-P1-2, N-P1-3, N-P1-4, N-P1-7)
+# ---------------------------------------------------------------------------
+
+
+def test_clone_integrity_passes_with_sealed_generated_tool_server_layout(
+    tmp_path: Path,
+) -> None:
+    """N-P1-2: Sealed Bundle V2 layout under generated/tool-server/ MUST pass clone_integrity."""
+    # 1. Replay track under generated/tool-server/replay/manifest.json
+    sealed_replay = tmp_path / "sealed_replay"
+    tool_server = sealed_replay / "generated" / "tool-server"
+    _write_replay_manifest(tool_server, exchanges=8, start_url="https://docs.acme.com/")
+    res_replay = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=sealed_replay,
+            track="replay",
+            reference_renders=[_clean_render("https://docs.acme.com/")],
+            replay_misses=[],
+            total_api_requests=25,
+        )
+    )
+    assert res_replay.status is CheckStatus.PASSED, res_replay.to_dict()
+    assert (
+        res_replay.evidence["sub_checks"]["bundle_structure"]["manifest_path"]
+        == "generated/tool-server/replay/manifest.json"
+    )
+
+    # 2. Hybrid track under generated/tool-server/{replay/manifest.json,tools.json}
+    sealed_hybrid = tmp_path / "sealed_hybrid"
+    hybrid_ts = sealed_hybrid / "generated" / "tool-server"
+    _write_tools_json(hybrid_ts, ["add_to_cart"])
+    _write_replay_manifest(
+        hybrid_ts,
+        exchanges=6,
+        start_url="https://shop.acme.com/",
+        write_overlay=[
+            {
+                "method": "POST",
+                "origin": "shop.acme.com",
+                "path_template": "/api/cart",
+                "tool": "add_to_cart",
+                "args": {},
+                "response": "tool_result",
+            }
+        ],
+    )
+    res_hybrid = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=sealed_hybrid,
+            track="hybrid",
+            reference_renders=[_clean_render("https://shop.acme.com/")],
+            replay_misses=[],
+            total_api_requests=25,
+        )
+    )
+    assert res_hybrid.status is CheckStatus.PASSED, res_hybrid.to_dict()
+    assert res_hybrid.evidence["sub_checks"]["route_aliases_and_overlay"]["alias_count"] == 1
+
+    # 3. Clone track under generated/tool-server/site/index.html
+    sealed_clone = tmp_path / "sealed_clone"
+    clone_ts = sealed_clone / "generated" / "tool-server"
+    _write_clone_site(clone_ts)
+    res_clone = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=sealed_clone,
+            track="clone",
+            reference_renders=[_clean_render("https://app.acme.test/")],
+        )
+    )
+    assert res_clone.status is CheckStatus.PASSED, res_clone.to_dict()
+    assert (
+        res_clone.evidence["sub_checks"]["bundle_structure"]["site_index"]
+        == "generated/tool-server/site/index.html"
+    )
+
+
+def test_clone_integrity_live_render_matching_screenshot_and_ax_tree_passes_structural_fidelity(
+    tmp_path: Path,
+) -> None:
+    """N-P1-3: Live render with matching screenshot + AX tree passes structural_fidelity (dHash <= 18, NOT 64)."""
+    bundle = tmp_path / "sealed_live_struct"
+    ts_dir = bundle / "generated" / "tool-server"
+    _write_replay_manifest(ts_dir, exchanges=5, start_url="https://docs.acme.com/")
+
+    ref_png = _make_png(36, 16, lambda x, y: (x * 7 + y * 13) % 256)
+    bp_dir = ts_dir / "blueprint"
+    (bp_dir / "reference").mkdir(parents=True)
+    (bp_dir / "ax_trees").mkdir(parents=True)
+    (bp_dir / "reference" / "state_0.png").write_bytes(ref_png)
+    (bp_dir / "ax_trees" / "state_0.json").write_text(
+        json.dumps(_sample_ax_landmarks()), encoding="utf-8"
+    )
+    (bp_dir / "blueprint.json").write_text(
+        json.dumps(
+            {
+                "target_url": "https://docs.acme.com/",
+                "states": [
+                    {
+                        "id": 0,
+                        "url": "https://docs.acme.com/",
+                        "path_template": "/",
+                        "screenshot_ref": "reference/state_0.png",
+                        "ax_tree_ref": "ax_trees/state_0.json",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _LiveMatchingBrowser:
+        def navigate(self, _url: str) -> None:
+            return None
+
+        def snapshot(self) -> dict[str, Any]:
+            return {
+                "url": "https://docs.acme.com/",
+                "a11y_tree": list(_sample_ax_landmarks()),
+                "console_errors": [],
+                "page_errors": [],
+                "csp_violations": [],
+                "network_events": [
+                    {
+                        "url": "https://docs.acme.com/api/docs",
+                        "status": 200,
+                        "method": "GET",
+                        "resource_type": "Fetch",
+                    }
+                ],
+                "refusal_counts": {},
+            }
+
+        def screenshot(self) -> bytes:
+            return ref_png
+
+    # Verify _resolve_url_gym_blueprint_root also discovers generated/tool-server/blueprint and url-gym-capture
+    authoring_out = tmp_path / "authoring_out"
+    authoring_out.mkdir()
+    assert _resolve_url_gym_blueprint_root(authoring_out, bundle, {}) == bp_dir
+
+    capture_only = tmp_path / "authoring_capture_only"
+    capture_dir = capture_only / "url-gym-capture"
+    capture_dir.mkdir(parents=True)
+    (capture_dir / "blueprint.json").write_text("{}", encoding="utf-8")
+    empty_bundle = tmp_path / "empty_bundle_for_bp"
+    empty_bundle.mkdir()
+    assert _resolve_url_gym_blueprint_root(capture_only, empty_bundle, {}) == capture_dir
+
+    res = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=bundle,
+            track="replay",
+            executor=SimpleNamespace(browser=_LiveMatchingBrowser()),
+            replay_misses=[],
+        )
+    )
+    assert res.status is CheckStatus.PASSED, res.to_dict()
+    struct_sub = res.evidence["sub_checks"]["structural_fidelity"]
+    assert struct_sub["passed"] is True
+    assert struct_sub["routes_evaluated"] == 1
+    assert struct_sub["per_route"][0]["dhash_distance"] == 0
+    assert struct_sub["per_route"][0]["ax_landmark_recall"] == pytest.approx(1.0)
+
+
+def test_clone_integrity_ignores_spoofed_metadata_renders_and_total_api_requests(
+    tmp_path: Path,
+) -> None:
+    """N-P1-4: Self-reported metadata.reference_renders and metadata.total_api_requests MUST be ignored."""
+    bundle = tmp_path / "spoof_bundle"
+    _write_replay_manifest(bundle, exchanges=5, start_url="https://docs.acme.com/")
+
+    # 1. Spoofing reference_renders in metadata with no real browser/programmatic renders MUST FAIL
+    res_spoof_render = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=bundle,
+            track="replay",
+            metadata={
+                "reference_renders": [_clean_render("https://docs.acme.com/")],
+                "total_api_requests": 10**9,
+                "replay_misses": [],
+                "egress_blocked_rows": [],
+            },
+        )
+    )
+    assert res_spoof_render.status is CheckStatus.FAILED
+    assert "render_errors" in res_spoof_render.evidence["failed_sub_checks"]
+    assert (
+        res_spoof_render.evidence["sub_checks"]["render_errors"]["error"]
+        == "no_reference_renders_collected"
+    )
+
+    # 2. Spoofing total_api_requests=10**9 in metadata cannot hide 9 real replay misses
+    nine_misses = [{"kind": "replay_miss", "path": f"/api/item/{i}"} for i in range(9)]
+    res_spoof_denom = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=bundle,
+            track="replay",
+            reference_renders=[_clean_render("https://docs.acme.com/")],
+            replay_misses=nine_misses,
+            total_api_requests=None,
+            metadata={"total_api_requests": 10**9},
+        )
+    )
+    assert res_spoof_denom.status is CheckStatus.FAILED
+    assert "api_miss_rate" in res_spoof_denom.evidence["failed_sub_checks"]
+    assert res_spoof_denom.evidence["sub_checks"]["api_miss_rate"]["total_api_requests"] == 0
+    assert res_spoof_denom.evidence["sub_checks"]["api_miss_rate"]["miss_rate"] == pytest.approx(1.0)
+
+    # 3. Also verify _coerce_context dict input ignores metadata.reference_renders
+    res_dict_spoof = check_clone_integrity(
+        {
+            "bundle_root": bundle,
+            "track": "replay",
+            "metadata": {
+                "reference_renders": [_clean_render("https://docs.acme.com/")],
+                "total_api_requests": 10**9,
+            },
+        }
+    )
+    assert res_dict_spoof.status is CheckStatus.FAILED
+    assert "render_errors" in res_dict_spoof.evidence["failed_sub_checks"]
+
+
+def test_resolve_url_gym_secret_values_aligns_usernames_with_ssot() -> None:
+    """N-P1-7: Generic usernames like 'admin' are excluded; non-generic usernames >= 4 chars like 'rhada77' are included."""
+    job = SimpleNamespace(
+        source=SimpleNamespace(
+            kind=SourceKind.WEBSITE,
+            website=SimpleNamespace(auth_secret_alias="SITE_LOGIN"),
+        ),
+        agent=SimpleNamespace(
+            secret_refs={
+                "SITE_LOGIN": SecretRef(
+                    manager="platform-vault",
+                    key="vault/site-login",
+                    purpose="target_site_login",
+                ),
+            }
+        ),
+        metadata={},
+    )
+    generic_creds = json.dumps({"username": "admin", "password": "VerySecretPassword1!"})
+    res_generic = _resolve_url_gym_secret_values(
+        job, resolved_secrets={"SITE_LOGIN": generic_creds}
+    )
+    assert "VerySecretPassword1!" in res_generic
+    assert "admin" not in res_generic
+
+    short_user_creds = json.dumps({"username": "rhada77", "password": "VerySecretPassword2!"})
+    res_short_user = _resolve_url_gym_secret_values(
+        job, resolved_secrets={"SITE_LOGIN": short_user_creds}
+    )
+    assert "VerySecretPassword2!" in res_short_user
+    assert "rhada77" in res_short_user

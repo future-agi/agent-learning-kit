@@ -1149,56 +1149,111 @@ def _resolve_url_gym_blueprint_root(
         candidates.append(Path(explicit))
     candidates.extend(
         [
+            bundle / "generated" / "tool-server" / "blueprint",
+            bundle / "tool-server" / "blueprint",
+            bundle / "blueprint",
             bundle.parent / "blueprint",
             authoring / "blueprint",
             authoring / "generic-harness" / "blueprint",
-            bundle / "blueprint",
+            authoring / "url-gym-capture",
         ]
     )
     first_dir: Path | None = None
+    first_with_bp: Path | None = None
+    first_with_ref: Path | None = None
     for candidate in candidates:
         if not candidate.is_dir():
             continue
         if first_dir is None:
             first_dir = candidate
-        if (candidate / "blueprint.json").is_file() or (candidate / "reference").is_dir():
+        has_bp = (candidate / "blueprint.json").is_file()
+        has_ref = (candidate / "reference").is_dir()
+        if has_bp and has_ref:
             return candidate
-    return first_dir
+        if has_bp and first_with_bp is None:
+            first_with_bp = candidate
+        if has_ref and first_with_ref is None:
+            first_with_ref = candidate
+    return first_with_bp or first_with_ref or first_dir
 
 
-def _extract_secret_strings(raw_value: Any) -> list[str]:
-    """Extract raw and structured credential secret strings from a resolved secret value."""
+_GENERIC_CREDENTIAL_USERNAMES = frozenset(
+    {
+        "admin",
+        "administrator",
+        "root",
+        "user",
+        "test",
+        "demo",
+        "guest",
+        "info",
+        "support",
+        "system",
+        "owner",
+        "staff",
+        "member",
+        "operator",
+        "default",
+        "anonymous",
+    }
+)
+
+
+def _extract_credential_secret_values(doc: Mapping[str, Any]) -> list[str]:
+    """Delegate to ``url_gym.scrub.extract_credential_secret_values`` (SSOT) with a matching fallback."""
+    from .url_gym import scrub as _scrub_mod
+
+    extractor = getattr(_scrub_mod, "extract_credential_secret_values", None)
+    if callable(extractor):
+        return [str(v) for v in extractor(doc) if isinstance(v, str) and v]
+
     out: list[str] = []
 
     def _add(val: Any) -> None:
-        if isinstance(val, str) and val:
+        if isinstance(val, str) and val and val not in out:
             out.append(val)
 
-    def _extract_mapping(doc: Mapping[str, Any]) -> None:
-        for key in (
-            "username",
-            "password",
-            "token",
-            "api_key",
-            "secret",
-            "access_token",
-            "session_token",
-            "bearer",
-        ):
-            _add(doc.get(key))
-        cookies = doc.get("cookies")
-        if isinstance(cookies, Sequence) and not isinstance(cookies, (str, bytes)):
-            for item in cookies:
-                if isinstance(item, Mapping):
-                    _add(item.get("value"))
-        for nested_key in ("local_storage", "headers"):
-            nested = doc.get(nested_key)
-            if isinstance(nested, Mapping):
-                for val in nested.values():
-                    _add(val)
+    username = doc.get("username")
+    if (
+        isinstance(username, str)
+        and len(username.strip()) >= 4
+        and username.strip().lower() not in _GENERIC_CREDENTIAL_USERNAMES
+    ):
+        _add(username)
+    for key in (
+        "password",
+        "token",
+        "api_key",
+        "secret",
+        "access_token",
+        "session_token",
+        "bearer",
+    ):
+        _add(doc.get(key))
+    cookies = doc.get("cookies")
+    if isinstance(cookies, Sequence) and not isinstance(cookies, (str, bytes)):
+        for item in cookies:
+            if isinstance(item, Mapping):
+                _add(item.get("value"))
+    for nested_key in ("local_storage", "headers"):
+        nested = doc.get(nested_key)
+        if isinstance(nested, Mapping):
+            for val in nested.values():
+                _add(val)
+    return out
+
+
+def _extract_secret_strings(raw_value: Any) -> list[str]:
+    """Extract raw and structured credential secret strings via the SSOT extractor."""
+    out: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str) and val and val not in out:
+            out.append(val)
 
     if isinstance(raw_value, Mapping):
-        _extract_mapping(raw_value)
+        for item in _extract_credential_secret_values(raw_value):
+            _add(item)
     elif isinstance(raw_value, str) and raw_value:
         stripped = raw_value.strip()
         if stripped.startswith("{") and stripped.endswith("}"):
@@ -1207,7 +1262,9 @@ def _extract_secret_strings(raw_value: Any) -> list[str]:
             except ValueError:
                 parsed = None
             if isinstance(parsed, Mapping):
-                _extract_mapping(parsed)
+                for item in _extract_credential_secret_values(parsed):
+                    _add(item)
+                return out
         _add(raw_value)
     return out
 

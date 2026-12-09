@@ -13,6 +13,7 @@ per-blob SHA-256 verification.
 from __future__ import annotations
 
 import base64
+import codecs
 import hashlib
 import ipaddress
 import json
@@ -63,6 +64,14 @@ _EXECUTABLE_SCRIPT_TYPES = frozenset(
 )
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_HEADER_CHARSET_RE = re.compile(
+    r"""charset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;,]+))""",
+    re.IGNORECASE,
+)
+_META_CHARSET_RE = re.compile(
+    r"""<meta\b[^>]*?\bcharset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"';/>]+))""",
+    re.IGNORECASE,
+)
 
 
 class ReplayIntegrityError(ValueError):
@@ -242,11 +251,84 @@ class _InlineCspHashExtractor(HTMLParser):
             self._buffer = []
 
 
-def extract_inline_csp_hashes(html_body: bytes) -> tuple[list[str], list[str]]:
+def _lookup_valid_charset(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    candidate = raw.strip().strip("\"'").lower()
+    if not candidate:
+        return None
+    try:
+        codecs.lookup(candidate)
+    except LookupError:
+        return None
+    return candidate
+
+
+def _extract_header_charset(content_type: str | None) -> str | None:
+    if not content_type:
+        return None
+    match = _HEADER_CHARSET_RE.search(content_type)
+    if match is None:
+        return None
+    raw = match.group(1) or match.group(2) or match.group(3)
+    return _lookup_valid_charset(raw)
+
+
+def _extract_meta_charset(html_body: bytes) -> str | None:
+    head_sample = html_body[:4096].decode("latin-1")
+    match = _META_CHARSET_RE.search(head_sample)
+    if match is None:
+        return None
+    raw = match.group(1) or match.group(2) or match.group(3)
+    return _lookup_valid_charset(raw)
+
+
+def _detect_html_charset(
+    html_body: bytes,
+    content_type: str | None = None,
+) -> str:
+    header_cs = _extract_header_charset(content_type)
+    if header_cs:
+        return header_cs
+    if html_body.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if html_body.startswith(b"\xff\xfe"):
+        return "utf-16-le"
+    if html_body.startswith(b"\xfe\xff"):
+        return "utf-16-be"
+    meta_cs = _extract_meta_charset(html_body)
+    if meta_cs:
+        return meta_cs
+    return "utf-8"
+
+
+def _decode_html_for_csp(
+    html_body: bytes,
+    content_type: str | None = None,
+) -> str:
+    """Decode HTML bytes using declared charset, BOM, or meta tag before CSP3 UTF-8 hashing."""
+    preferred = _detect_html_charset(html_body, content_type)
+    tried: list[str] = []
+    for charset in (preferred, "utf-8", "cp1252", "latin-1"):
+        if charset in tried:
+            continue
+        tried.append(charset)
+        try:
+            return html_body.decode(charset, errors="strict")
+        except UnicodeDecodeError:
+            continue
+    return html_body.decode("latin-1")
+
+
+def extract_inline_csp_hashes(
+    html_body: bytes,
+    *,
+    content_type: str | None = None,
+) -> tuple[list[str], list[str]]:
     """Return sorted ``(script_hashes, style_hashes)`` for inline blocks in HTML."""
     if not html_body:
         return [], []
-    text = html_body.decode("utf-8", errors="replace")
+    text = _decode_html_for_csp(html_body, content_type=content_type)
     parser = _InlineCspHashExtractor()
     parser.feed(text)
     parser.close()
@@ -609,17 +691,21 @@ class ArchiveWriter:
             self._staged_blobs[blob_sha256] = (self._staging_pos, len(body_bytes))
             self._staging_pos += len(body_bytes)
 
+        raw_content_type = ""
+        for hk, hv in norm_resp_headers.items():
+            if hk.lower() == "content-type" and hv:
+                raw_content_type = hv
+                break
         eff_mime = mime.strip()
-        if not eff_mime:
-            for hk, hv in norm_resp_headers.items():
-                if hk.lower() == "content-type":
-                    eff_mime = hv.split(";", 1)[0].strip().lower()
-                    break
+        if not eff_mime and raw_content_type:
+            eff_mime = raw_content_type.split(";", 1)[0].strip().lower()
 
         if body_bytes and (
             eff_mime.startswith("text/html") or eff_mime.startswith("application/xhtml")
         ):
-            s_hashes, st_hashes = extract_inline_csp_hashes(body_bytes)
+            s_hashes, st_hashes = extract_inline_csp_hashes(
+                body_bytes, content_type=raw_content_type or None
+            )
             self._script_hashes.update(s_hashes)
             self._style_hashes.update(st_hashes)
 

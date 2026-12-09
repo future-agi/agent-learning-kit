@@ -62,6 +62,28 @@ _AUTHORED_METADATA_KEYS: tuple[str, ...] = (
     "browser_first_page",
     "browser_local_world",
 )
+_UNTRUSTED_URL_GYM_EVIDENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "reference_renders",
+        "total_api_requests",
+        "egress_blocked_rows",
+        "egress_blocked_count",
+        "replay_misses",
+        "overlay_responses",
+        "registered_tools",
+    }
+)
+
+
+def _sanitize_authored_metadata_value(key: str, value: Any) -> Any:
+    """Strip self-reported verification evidence from authored ``url_gym`` metadata."""
+    if key == "url_gym" and isinstance(value, dict):
+        return {
+            k: v
+            for k, v in value.items()
+            if k not in _UNTRUSTED_URL_GYM_EVIDENCE_KEYS
+        }
+    return value
 
 
 def _persist_authored_scenario_count(
@@ -73,9 +95,10 @@ def _persist_authored_scenario_count(
     running, and source-less website authoring populates ``url_gym`` plus offline
     browser surface metadata (``simulated_sites``, ``site_host_aliases``,
     ``browser_determinism``, ``browser_first_page``, ``browser_local_world``) into
-    ``<output>/job.json``.  Reconciling both into ``job_path`` ensures subsequent
-    reloads (runtime validation, ``--certify-only``, and Bundle V2) never drop
-    authored metadata or scenario count adjustments.
+    ``<output>/job.json``.  Reconciling ONLY that explicit allowlist into ``job_path``
+    ensures subsequent reloads (runtime validation, ``--certify-only``, and Bundle V2)
+    never drop authored metadata, never copy untrusted verification evidence
+    (``reference_renders``, ``total_api_requests``, etc.), and never overwrite ``source.kind``.
     """
     authored_count = len(load_written(output))
     on_disk_doc = _job_document(job_path)
@@ -95,10 +118,16 @@ def _persist_authored_scenario_count(
     merged_meta: dict[str, Any] = dict(on_disk_meta or in_memory_meta)
     for key in _AUTHORED_METADATA_KEYS:
         if key in in_memory_meta and in_memory_meta[key] is not None:
-            merged_meta[key] = in_memory_meta[key]
+            merged_meta[key] = _sanitize_authored_metadata_value(
+                key, in_memory_meta[key]
+            )
     for key in _AUTHORED_METADATA_KEYS:
         if key in authored_meta and authored_meta[key] is not None:
-            merged_meta[key] = authored_meta[key]
+            merged_meta[key] = _sanitize_authored_metadata_value(
+                key, authored_meta[key]
+            )
+    for forbidden_key in _UNTRUSTED_URL_GYM_EVIDENCE_KEYS:
+        merged_meta.pop(forbidden_key, None)
 
     if "url_gym" in merged_meta:
         # Once the website pipeline compiles an offline world, drop the capture-only

@@ -289,8 +289,9 @@ def is_ssrf_url(
     host, _port = extracted
     if _is_forbidden_ssrf_host_name(host) or _is_forbidden_host_ip(host):
         return True
-    if resolved_ips and _any_forbidden_resolved_ip(resolved_ips):
-        return True
+    if resolved_ips is not None:
+        if not resolved_ips or _any_forbidden_resolved_ip(resolved_ips):
+            return True
     return False
 
 
@@ -470,12 +471,17 @@ def decide(
     if _is_forbidden_ssrf_host_name(host) or _is_forbidden_host_ip(host):
         return RequestVerdict.BLOCK_SSRF
 
-    effective_resolved_ips: Sequence[str]
+    effective_resolved_ips: Sequence[str] | None
     if resolved_ips is None:
         if policy.check_dns and not _is_ip_literal(host):
-            effective_resolved_ips = resolve_host_ips(host)
+            try:
+                effective_resolved_ips = resolve_host_ips(host)
+            except OSError:
+                return RequestVerdict.BLOCK_SSRF
+            if not effective_resolved_ips:
+                return RequestVerdict.BLOCK_SSRF
         else:
-            effective_resolved_ips = ()
+            effective_resolved_ips = None
     else:
         effective_resolved_ips = resolved_ips
 
