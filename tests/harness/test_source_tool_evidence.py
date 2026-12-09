@@ -1122,3 +1122,121 @@ def test_a_constructed_tool_whose_class_needs_what_its_entrypoint_builds_must_sa
     assert any(problem.startswith("tool[lookup_weather]:construct-needs-factory") for problem in problems) is refused
     if refused:
         assert "needs state, client, context" in problems[0]
+
+
+@pytest.mark.parametrize(
+    ("code", "binding", "tool", "expected"),
+    [
+        (
+            "from google.adk import Agent\nfrom google.adk.tools import AgentTool\n"
+            "helper = Agent(name='helper')\nroot = Agent(name='root', tools=[AgentTool(agent=helper)])\n",
+            "helper",
+            "helper",
+            True,
+        ),
+        (
+            "from google.adk.agents import LlmAgent as L\nfrom google.adk.tools.agent_tool import AgentTool as AT\n"
+            "helper = L(name='helper')\nroot = L(name='root', tools=[AT(helper)])\n",
+            "helper",
+            "helper",
+            True,
+        ),
+        (
+            "from google.adk import agents\nfrom google.adk.tools import agent_tool\n"
+            "helper = agents.SequentialAgent(name='helper')\n"
+            "root = agents.Agent(name='root', tools=[agent_tool.AgentTool(agent=helper)])\n",
+            "helper",
+            "helper",
+            True,
+        ),
+        (
+            "import google.adk.agents\nimport google.adk.tools.agent_tool\n"
+            "helper = google.adk.agents.LoopAgent(name='helper')\n"
+            "wrapped = google.adk.tools.agent_tool.AgentTool(agent=helper)\n",
+            "wrapped",
+            "helper",
+            True,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools.agent_tool import AgentTool\n"
+            "google_search_grounding = AgentTool(agent=Agent(name='google_search_grounding'))\n",
+            "google_search_grounding",
+            "google_search_grounding",
+            True,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools.agent_tool import AgentTool\n"
+            "class Agent:\n    def __init__(self, **kw): pass\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "from .local import Agent\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "from mylib import Agent\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "import mylib as Agent\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            "helper",
+            False,
+        ),
+        (
+            "import google.adk.agents\nimport google.adk.tools.agent_tool\n"
+            "import google.genai\n"
+            "helper = google.adk.agents.LoopAgent(name='helper')\n"
+            "wrapped = google.adk.tools.agent_tool.AgentTool(agent=helper)\n",
+            "wrapped",
+            "helper",
+            True,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "try:\n    from mylib import Agent\nexcept ImportError:\n    pass\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "if True:\n    from mylib import Agent\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "helper = Agent(name='helper')\n"
+            "def build(helper):\n    return AgentTool(agent=helper)\n",
+            "helper",
+            "helper",
+            False,
+        ),
+    ],
+)
+def test_module_exposes_adk_agent_tool_import_forms(
+    tmp_path, code, binding, tool, expected
+):
+    from fi.alk.harness.source_tool_evidence import module_exposes_adk_agent_tool
+
+    source = tmp_path / "source"
+    (source / "pkg").mkdir(parents=True)
+    (source / "pkg" / "agent.py").write_text(code, encoding="utf-8")
+    assert module_exposes_adk_agent_tool(source, "pkg.agent", binding, tool) is expected

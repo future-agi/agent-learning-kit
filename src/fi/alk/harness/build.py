@@ -93,7 +93,8 @@ def blockers(
                 from .tool_certification import framework_coordination
 
                 if framework_coordination(tool, entry, contract, Path(source_root)):
-                    # The framework injects it to coordinate the workers; its calls are observed in the run.
+                    # The framework provides it to coordinate the workers (injected middleware or ADK AgentTool);
+                    # its calls are observed in the run.
                     continue
             problems.append(
                 f"{tool.name}: no runnable shipped entrypoint was identified; expose the real "

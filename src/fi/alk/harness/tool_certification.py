@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contract import AgentContract, runtime_owns_tools
-from .source_tool_evidence import module_defines_top_level_function
+from .source_tool_evidence import (
+    module_defines_top_level_function,
+    module_exposes_adk_agent_tool,
+)
 from .world_door import READ_METHODS
 
 if TYPE_CHECKING:
@@ -135,26 +138,41 @@ def _fingerprint(raw: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
-def framework_coordination(tool: Any, entry: Any, contract: AgentContract, source: Path) -> bool:
-    """Whether a tool is the agent framework's own worker coordination, in a contract with workers, reading and
-    changing no world table: imported from a package the submitted source does not contain, or, recorded as having no
-    importable seam (a framework middleware injects it while the agent runs), defined nowhere in the source."""
+def framework_coordination(tool: Any, entry: Any, contract: AgentContract, source: Path) -> str | None:
+    """The framework name when a tool is the agent framework's own worker coordination (in a contract with workers,
+    reading and changing no world table), else None: imported from a package the submitted source does not contain;
+    recorded as having no importable seam while injected by a framework middleware; or an ADK sub-agent exposed in
+    the source via ``google.adk`` ``AgentTool``."""
     if not contract.workers or tool.tables_read or tool.tables_changed:
-        return False
+        return None
     if entry.mode in {"", "unreachable"}:
-        # Only on positive evidence: a known framework injects this tool, and the source uses that framework.
+        # Only on positive evidence: a known framework injects this tool, or the module exposes an ADK AgentTool.
         from .framework_servers import framework_injected
 
-        return framework_injected(tool.name, entry.notes, lambda package: _source_imports(source, package)) is not None
+        injected = framework_injected(tool.name, entry.notes, lambda package: _source_imports(source, package))
+        if injected is not None:
+            return injected
+        if (
+            module_exposes_adk_agent_tool(source, entry.module.strip(), entry.callable.strip(), tool.name)
+            and not any(
+                (folder / "adk").exists() or (folder / "adk.py").is_file()
+                for folder in _source_modules(source, "google")
+                if folder.is_dir()
+            )
+        ):
+            return "google.adk"
+        return None
     if entry.mode not in {"import", "construct"}:
-        return False
+        return None
     package = entry.module.strip().split(".")[0]
     if not package:
-        return False
+        return None
     found = _source_modules(source, package)
     # Absent from the source, or shipped there only as the framework's own library that the app depends on (a
     # framework's monorepo holds both the library and its example apps).
-    return not found or _library_the_app_depends_on(source, package, found)
+    if not found or _library_the_app_depends_on(source, package, found):
+        return package
+    return None
 
 
 def _watched_in_source(entry: Any, source: Path) -> bool:
@@ -348,9 +366,12 @@ def certify_tool_inventory(
                     ),
                 )
             )
-        elif source is not None and framework_coordination(tool, entry, contract, source):
-            # The multi-agent framework's own tool (an async sub-agent launch or check): it starts and follows the
-            # workers, so it has no world code to compile and touches no table; its calls are observed in the run.
+        elif source is not None and (
+            coordination_framework := framework_coordination(tool, entry, contract, source)
+        ):
+            # The multi-agent framework's own tool (an async sub-agent launch/check or ADK AgentTool): it starts and
+            # follows the workers, so it has no world code to compile and touches no table; its calls are observed in
+            # the run.
             results.append(
                 ToolCertification(
                     tool=tool.name,
@@ -359,7 +380,7 @@ def certify_tool_inventory(
                     availability=ToolAvailability.RUNTIME_ONLY,
                     schema_validated=True,
                     implementation_validated=False,
-                    reason=f"provided by the agent framework ({entry.module.split('.')[0] or 'injected as it runs'}) "
+                    reason=f"provided by the agent framework ({coordination_framework}) "
                     "to coordinate its workers; not a world action",
                 )
             )
