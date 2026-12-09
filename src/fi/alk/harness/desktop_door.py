@@ -652,34 +652,44 @@ class DesktopSession:
                             exc,
                         )
             else:
-                xterm = shutil.which("xterm")
-                if xterm:
-                    try:
-                        self._terminal_proc = subprocess.Popen(
-                            [
-                                xterm,
-                                "-bg",
-                                "#0f172a",
-                                "-fg",
-                                "#e2e8f0",
-                                "-geometry",
-                                "100x28+80+60",
-                                "-title",
-                                "Workspace Terminal",
-                                "-e",
-                                "bash",
-                                "-lc",
-                                'cd "$HOME" && ls -la; exec bash',
-                            ],
-                            **self._popen_kwargs(self._x11_env(daemon=False)),
-                        )
-                    except OSError as exc:
-                        logger.warning("desktop: xterm launch skipped: %s", exc)
+                self._launch_workspace_terminal()
 
             self._start_daemon()
         except BaseException:
             self.close()
             raise
+
+    def _launch_workspace_terminal(self) -> None:
+        """Launch a fresh Workspace Terminal in ``self.workspace_dir`` for desktop-only worlds."""
+        if self._terminal_proc is not None:
+            _kill_proc_group(self._terminal_proc)
+            self._terminal_proc = None
+        if self._display_num is None or self.start_browser:
+            return
+        xterm = shutil.which("xterm")
+        if not xterm:
+            return
+        try:
+            self._terminal_proc = subprocess.Popen(
+                [
+                    xterm,
+                    "-bg",
+                    "#0f172a",
+                    "-fg",
+                    "#e2e8f0",
+                    "-geometry",
+                    "100x28+80+60",
+                    "-title",
+                    "Workspace Terminal",
+                    "-e",
+                    "bash",
+                    "-lc",
+                    'cd "$HOME" && ls -la; exec bash',
+                ],
+                **self._popen_kwargs(self._x11_env(daemon=False)),
+            )
+        except OSError as exc:
+            logger.warning("desktop: xterm launch skipped: %s", exc)
 
     def _start_accessibility_bus(self) -> None:
         """Start an isolated per-display D-Bus session and AT-SPI2 registry daemon when installed."""
@@ -1546,8 +1556,6 @@ class DesktopSession:
                     "chromium" in title or "chrome" in title or "about:blank" in title
                 ):
                     continue
-                if self._terminal_proc is not None and "workspace terminal" in title:
-                    continue
                 try:
                     subprocess.run(
                         [wmctrl, "-i", "-c", wid],
@@ -1559,8 +1567,11 @@ class DesktopSession:
 
     def reset(self) -> None:
         """Clean ALL workspace files (including dotfiles), close agent windows, clear clipboard,
-        release held modifier keys, reset browser context, and clear action logs."""
+        release held modifier keys, restart desktop-only terminal, reset browser context, and clear action logs."""
         with self._action_lock:
+            if self._terminal_proc is not None:
+                _kill_proc_group(self._terminal_proc)
+                self._terminal_proc = None
             self._clean_desktop_runtime_state()
             if self.workspace_dir.is_dir():
                 for child in self.workspace_dir.iterdir():
@@ -1581,6 +1592,8 @@ class DesktopSession:
                             self.first_page,
                             exc,
                         )
+            elif not self.start_browser:
+                self._launch_workspace_terminal()
             with self._lock:
                 self._actions.clear()
 

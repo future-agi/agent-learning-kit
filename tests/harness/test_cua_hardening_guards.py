@@ -1419,3 +1419,42 @@ def test_evaluate_visual_rubric_uses_agentcc_v1_chat_completions(
     res2 = evaluate_visual_rubric(b"\x89PNG\r\n\x1a\n", "check button")
     assert res2["passed"] is True
     assert seen_urls[-1] == "https://gateway.example.test/v1/chat/completions"
+
+
+def test_desktop_reset_restarts_workspace_terminal_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DesktopSession.reset() must kill the previous Workspace Terminal process and spawn
+    a fresh one so shell state/history/scrollback never leaks across episodes."""
+    from fi.alk.harness import desktop_door
+
+    killed: list[int] = []
+    spawned: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+    next_pid = [100]
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        spawned.append(list(cmd))
+        next_pid[0] += 1
+        return _FakeProc(next_pid[0])
+
+    monkeypatch.setattr(desktop_door, "_kill_proc_group", lambda proc: killed.append(proc.pid) if proc else None)
+    monkeypatch.setattr(desktop_door.shutil, "which", lambda name: "/usr/bin/xterm" if name == "xterm" else None)
+    monkeypatch.setattr(desktop_door.subprocess, "Popen", _fake_popen)
+
+    sess = desktop_door.DesktopSession(tmp_path / "desk", start_browser=False)
+    sess.workspace_dir.mkdir(parents=True, exist_ok=True)
+    sess._display_num = 99
+    sess._launch_workspace_terminal()
+    first_pid = sess._terminal_proc.pid
+    assert len(spawned) == 1
+
+    sess.reset()
+    assert first_pid in killed
+    assert sess._terminal_proc is not None
+    assert sess._terminal_proc.pid != first_pid
+    assert len(spawned) == 2
