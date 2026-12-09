@@ -65,6 +65,7 @@ def test_runtime_pydantic_floor_features() -> None:
     importlib.import_module("fi.alk.episode.models")
 
     # SkipJsonSchema (pydantic>=2.2) keeps source_subfolder out of the generated schema.
+    assert "source_subfolder" in Runtime.model_fields
     schema = Runtime.model_json_schema()
     assert "source_subfolder" not in schema.get("properties", {})
 
