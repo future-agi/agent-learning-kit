@@ -1,0 +1,136 @@
+{
+  "name": "closed_ticket_new_ticket_opened",
+  "scenario_key": "closed-ticket-new-ticket-opened",
+  "scenario_id": "",
+  "use_case": "Support helpdesk (Zendesk via Workato)",
+  "branch": "Tom's only ticket (4104, a lost scarf) is closed; his rebooking needs a new ticket",
+  "tests": "rebooks Tom on MA103 and records it on a new ticket instead of the closed one",
+  "instruction": "Your MA101 was cancelled. Ask the assistant to rebook you on tomorrow's 8am nonstop and log it on your support ticket from October. Confirm when offered.\n\nYour details:\n- Name: Tom Fischer\n- Record locator: HK2L7V\n- Last name on the booking: Fischer",
+  "keywords": [
+    "tickets",
+    "closed_ticket_new_followup"
+  ],
+  "persona": {
+    "name": "Tom Fischer",
+    "gender": "male",
+    "age_group": "36-45",
+    "occupation": "Software architect",
+    "location": "United States",
+    "personality": "Impatient",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "Please rebook me on the 8am tomorrow and add it to my support ticket.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "HK2L7V",
+    "records": [
+      "4104",
+      "HD-7001",
+      "MA103-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "HK2L7V",
+        "last_name": "Fischer"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "search_tickets",
+      "arguments": {
+        "query": "requester:tom.fischer@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 4104
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "HK2L7V",
+        "flight_ids": [
+          "MA103-1121"
+        ],
+        "request_key": "hold-hk2l7v-ma103"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    },
+    {
+      "tool": "create_ticket",
+      "arguments": {
+        "subject": "Rebooking after MA101 cancellation",
+        "comment_body": "Rebooked HK2L7V on MA103-1121, fee waived (D-9101).",
+        "requester_id": 6006
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "requester_id": "record: the passenger's Zendesk user"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "tickets",
+    "disposition": "closed_ticket_new_followup",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "ticket_request_handled",
+    "rebooked_as_agreed",
+    "ticket_noted_not_solved",
+    "ticket_read_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

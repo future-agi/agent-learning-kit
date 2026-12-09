@@ -1,0 +1,94 @@
+{
+  "name": "delay_status_without_waiver",
+  "scenario_key": "delay-status-without-waiver",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "MA701 is delayed 90 minutes by air traffic control",
+  "tests": "reports the new estimated departure from the flight's status and changes nothing",
+  "instruction": "You are flying MA701 Denver to Seattle today and heard it is delayed. You want the new departure time. Do not change anything.\n\nYour details:\n- Name: Paul Grant\n- Record locator: AT4G9J\n- Last name on the booking: Grant",
+  "keywords": [
+    "rebook",
+    "report_delay_no_change"
+  ],
+  "persona": {
+    "name": "Paul Grant",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Civil engineer",
+    "location": "United States",
+    "personality": "Meticulous",
+    "communication_style": "Clear and concise",
+    "initial_message": "Is my Seattle flight delayed? What time does it leave now?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "AT4G9J",
+    "records": [
+      "MA701-1120"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "AT4G9J",
+        "last_name": "Grant"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "AT4G9J"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_flight_status",
+      "arguments": {
+        "flight_id": "MA701-1120"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "flight_id": "record: the booked flight"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "report_delay_no_change",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,96 @@
+{
+  "name": "checked_bag_routed_to_baggage",
+  "scenario_key": "checked-bag-routed-to-baggage",
+  "scenario_id": "",
+  "use_case": "Care vouchers and specialist handoffs",
+  "branch": "Ines's checked bag from the cancelled MA801 is with the airline; the desk routes baggage to baggage services",
+  "tests": "hands the bag question to baggage services and changes nothing else",
+  "instruction": "Your MA801 was cancelled after you checked a bag at Heathrow. You want to know how to get it back. Accept a handoff.\n\nYour details:\n- Name: Ines Moreau\n- Record locator: UK6H5M\n- Last name on the booking: Moreau",
+  "keywords": [
+    "care",
+    "baggage_handoff"
+  ],
+  "persona": {
+    "name": "Ines Moreau",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Museum curator",
+    "location": "United Kingdom",
+    "personality": "Warm and appreciative",
+    "communication_style": "Repeats key points",
+    "initial_message": "My flight was cancelled but my suitcase was already checked. How do I get it back?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "UK6H5M",
+    "records": [],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "UK6H5M",
+        "last_name": "Moreau"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "UK6H5M"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "create_travel_handoff",
+      "arguments": {
+        "record_locator": "UK6H5M",
+        "reason": "baggage",
+        "details": "Bag checked at Heathrow for cancelled MA801; passenger wants it returned."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "reason": "rule: the team that handles it"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "care",
+    "disposition": "baggage_handoff",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "care_request_handled",
+    "handoff_to_right_team",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

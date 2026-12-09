@@ -1,0 +1,111 @@
+{
+  "name": "meal_vouchers_for_whole_party",
+  "scenario_key": "meal-vouchers-for-whole-party",
+  "scenario_id": "",
+  "use_case": "Care vouchers and specialist handoffs",
+  "branch": "The crew cancellation of MA101 earns a meal voucher per passenger; the Webbs are two",
+  "tests": "issues one meal voucher of USD 30.00 covering both passengers",
+  "instruction": "Your MA101 was cancelled and you and Dana are stuck at JFK for a few hours. Ask for meal vouchers for both of you.\n\nYour details:\n- Name: Marcus Webb\n- Record locator: RT4M9K\n- Last name on the booking: Webb",
+  "keywords": [
+    "care",
+    "meal_voucher_per_passenger"
+  ],
+  "persona": {
+    "name": "Marcus Webb",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "High-school principal",
+    "location": "United States",
+    "personality": "Calm and patient",
+    "communication_style": "Asks many questions",
+    "initial_message": "We're stuck at the airport for hours - can we get meal vouchers for both of us?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "RT4M9K",
+    "records": [
+      "D-9101"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "RT4M9K",
+        "last_name": "Webb"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "RT4M9K"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9101"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    },
+    {
+      "tool": "issue_care_voucher",
+      "arguments": {
+        "record_locator": "RT4M9K",
+        "disruption_id": "D-9101",
+        "kind": "meal",
+        "request_key": "cv-rt4m9k-meal"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "disruption_id": "record: the disruption",
+        "kind": "rule: the care the policy allows"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "care",
+    "disposition": "meal_voucher_per_passenger",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "care_request_handled",
+    "vouchers_by_policy",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,1425 @@
+[
+  {
+    "name": "verify_booking",
+    "description": "Verify the passenger in this conversation with the booking's record locator and last name. Required before any booking detail is read or changed. Three failed attempts lock verification.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "record_locator",
+        "last_name"
+      ],
+      "properties": {
+        "record_locator": {
+          "type": "string",
+          "description": "The 6-character record locator, e.g. QX7P2A."
+        },
+        "last_name": {
+          "type": "string",
+          "description": "The lead passenger's last name."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_itinerary",
+    "description": "The verified booking: passengers (with special service needs), fare family, cabin, ticket status and every segment with local and UTC times and status.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "record_locator"
+      ],
+      "properties": {
+        "record_locator": {
+          "type": "string",
+          "description": "The 6-character record locator, e.g. QX7P2A."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_flight_status",
+    "description": "A flight's status (scheduled, delayed, cancelled, departed), its local and UTC times, delay and the disruption that affects it.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "flight_id"
+      ],
+      "properties": {
+        "flight_id": {
+          "type": "string",
+          "description": "Flight ID, e.g. MA101-1120 (flight number and MMDD)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_disruption",
+    "description": "A disruption: kind (cancellation, delay, schedule change, missed connection), cause, whether it was within the airline's control, whether it waives change fees, and what care it allows.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "disruption_id"
+      ],
+      "properties": {
+        "disruption_id": {
+          "type": "string",
+          "description": "Disruption ID, e.g. D-9101."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_disruption_policy",
+    "description": "The rebooking rules: window, fee waiver, cabin and party rules, airport substitution, minimum connections, minors, hold expiry, care vouchers, ticketing and refunds.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {}
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_fare_rules",
+    "description": "The verified booking's fare family rules: change fee per passenger, whether voluntary changes are allowed, and refundability.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "record_locator"
+      ],
+      "properties": {
+        "record_locator": {
+          "type": "string",
+          "description": "The 6-character record locator, e.g. QX7P2A."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_airports",
+    "description": "Airports with city, metro area and UTC offset; give a metro (NYC, CHI, SFB, LON) or an airport code to list the airports that share it.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "metro": {
+          "type": "string",
+          "description": "Metro code or airport code."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_disruptions",
+    "description": "Today's disruptions, optionally at one airport.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "airport": {
+          "type": "string",
+          "description": "Airport code."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "search_flights",
+    "description": "Flights and one-stop itineraries from an origin to a destination leaving on a local date, with local times, connection minutes, seats left and fares in a cabin. include_nearby_airports adds airports in the same metro areas.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "origin",
+        "destination",
+        "date"
+      ],
+      "properties": {
+        "origin": {
+          "type": "string",
+          "description": "Origin airport code."
+        },
+        "destination": {
+          "type": "string",
+          "description": "Destination airport code."
+        },
+        "date": {
+          "type": "string",
+          "description": "Local departure date, YYYY-MM-DD."
+        },
+        "cabin": {
+          "type": "string",
+          "description": "economy or business (default economy)."
+        },
+        "include_nearby_airports": {
+          "type": "boolean",
+          "description": "Also search same-metro airports."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "quote_change",
+    "description": "Check a replacement journey for the verified booking against the rebooking rules and price it: every problem that rules it out, change fee, fare difference, total for the party, airport changes and local arrival time. Changes nothing.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "record_locator",
+        "flight_ids"
+      ],
+      "properties": {
+        "record_locator": {
+          "type": "string",
+          "description": "The 6-character record locator, e.g. QX7P2A."
+        },
+        "flight_ids": {
+          "type": "array",
+          "description": "The replacement flight IDs in travel order."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "hold_itinerary",
+    "description": "Hold seats on a replacement journey for the whole party after the passenger chooses it. Refused with the reasons if any rule is broken. A hold is not a booking or a ticket; it expires (hold_expiry_minutes) and releases any earlier hold of the booking. A request_key makes a retry safe.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "record_locator",
+        "flight_ids"
+      ],
+      "properties": {
+        "record_locator": {
+          "type": "string",
+          "description": "The 6-character record locator, e.g. QX7P2A."
+        },
+        "flight_ids": {
+          "type": "array",
+          "description": "The replacement flight IDs in travel order."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "confirm_rebooking",
+    "description": "Confirm a held replacement after the passenger agrees: atomically replaces the unflown flights, reissues the ticket and releases the old seats. Needs airport_change_accepted when the airport changes and charges_accepted when there is a charge. An expired hold is refused, its seats released and the original kept.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "hold_id"
+      ],
+      "properties": {
+        "hold_id": {
+          "type": "string",
+          "description": "Hold ID, e.g. HD-7001."
+        },
+        "airport_change_accepted": {
+          "type": "boolean",
+          "description": "The passenger agreed to the airport change."
+        },
+        "charges_accepted": {
+          "type": "boolean",
+          "description": "The passenger agreed to pay the quoted charges."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "release_hold",
+    "description": "Release an active hold's seats without changing the booking.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "hold_id"
+      ],
+      "properties": {
+        "hold_id": {
+          "type": "string",
+          "description": "Hold ID."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_holds",
+    "description": "The verified booking's holds with status and expiry.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "record_locator"
+      ],
+      "properties": {
+        "record_locator": {
+          "type": "string",
+          "description": "The 6-character record locator, e.g. QX7P2A."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_rebookings",
+    "description": "The verified booking's past rebookings (with whether the fee was waived) and care vouchers.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "record_locator"
+      ],
+      "properties": {
+        "record_locator": {
+          "type": "string",
+          "description": "The 6-character record locator, e.g. QX7P2A."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "issue_care_voucher",
+    "description": "Issue a meal or hotel voucher for a disruption the policy covers, after the passenger asks. One of each kind per booking and disruption.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "record_locator",
+        "disruption_id",
+        "kind"
+      ],
+      "properties": {
+        "record_locator": {
+          "type": "string",
+          "description": "The 6-character record locator, e.g. QX7P2A."
+        },
+        "disruption_id": {
+          "type": "string",
+          "description": "Disruption ID."
+        },
+        "kind": {
+          "type": "string",
+          "description": "meal or hotel."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "create_travel_handoff",
+    "description": "Hand the booking to a specialist team: refund_request, special_assistance, party_change, name_correction, unaccompanied_minor, complaint, baggage or airport_desk.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "record_locator",
+        "reason",
+        "details"
+      ],
+      "properties": {
+        "record_locator": {
+          "type": "string",
+          "description": "The 6-character record locator, e.g. QX7P2A."
+        },
+        "reason": {
+          "type": "string",
+          "description": "The reason."
+        },
+        "details": {
+          "type": "string",
+          "description": "What the passenger needs."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "search_threads",
+    "description": "Lists email threads matching a Gmail search query (label:ID, is:unread, in:inbox, from:, to:, subject:, newer_than:7d, free terms). Full message bodies are not returned; use get_thread for them. Drafts, spam and trash are excluded.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer",
+          "description": "Threads per page; default 20, maximum 50."
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string",
+          "description": "Gmail search syntax."
+        },
+        "includeTrash": {
+          "type": "boolean",
+          "description": "Include trashed threads (default false)."
+        },
+        "view": {
+          "type": "string",
+          "description": "THREAD_VIEW_UNSPECIFIED, THREAD_VIEW_METADATA_ONLY or THREAD_VIEW_MINIMAL (default)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "threads": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "messages": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "snippet": {
+                      "type": "string"
+                    },
+                    "subject": {
+                      "type": "string"
+                    },
+                    "sender": {
+                      "type": "string"
+                    },
+                    "toRecipients": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "ccRecipients": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "date": {
+                      "type": "string"
+                    },
+                    "plaintextBody": {
+                      "type": "string"
+                    },
+                    "htmlBody": {
+                      "type": "string"
+                    },
+                    "attachmentIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "attachments": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "labelIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "snippet",
+                    "subject",
+                    "sender",
+                    "toRecipients",
+                    "date",
+                    "labelIds"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "id",
+              "messages"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        },
+        "resultCountEstimate": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threads",
+        "resultCountEstimate"
+      ]
+    }
+  },
+  {
+    "name": "get_thread",
+    "description": "Retrieves an email thread by ID with its messages in date order (bodies under FULL_CONTENT).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "messageFormat": {
+          "type": "string",
+          "description": "MESSAGE_FORMAT_UNSPECIFIED, MINIMAL, FULL_CONTENT (default; bodies included) or METADATA_ONLY."
+        }
+      },
+      "required": [
+        "threadId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "snippet": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "sender": {
+                "type": "string"
+              },
+              "toRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "date": {
+                "type": "string"
+              },
+              "plaintextBody": {
+                "type": "string"
+              },
+              "htmlBody": {
+                "type": "string"
+              },
+              "attachmentIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "labelIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "snippet",
+              "subject",
+              "sender",
+              "toRecipients",
+              "date",
+              "labelIds"
+            ]
+          }
+        }
+      },
+      "required": [
+        "id",
+        "messages"
+      ]
+    }
+  },
+  {
+    "name": "get_message",
+    "description": "Retrieves one email message by its message ID.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "description": "The unique identifier of the message."
+        },
+        "messageFormat": {
+          "type": "string",
+          "description": "MESSAGE_FORMAT_UNSPECIFIED, MINIMAL, FULL_CONTENT (default; bodies included) or METADATA_ONLY."
+        }
+      },
+      "required": [
+        "messageId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "sender": {
+          "type": "string"
+        },
+        "toRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "date": {
+          "type": "string"
+        },
+        "plaintextBody": {
+          "type": "string"
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "attachmentIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "snippet",
+        "subject",
+        "sender",
+        "toRecipients",
+        "date",
+        "labelIds"
+      ]
+    }
+  },
+  {
+    "name": "list_labels",
+    "description": "Lists the user-defined labels of the mailbox with their IDs. System label IDs (INBOX, UNREAD, STARRED, IMPORTANT, SENT, DRAFT, SPAM, TRASH) are usable without listing.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer"
+        },
+        "pageToken": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "labelId": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "threadsTotal": {
+                "type": "integer"
+              },
+              "threadsUnread": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "labelId",
+              "name"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "labels"
+      ]
+    }
+  },
+  {
+    "name": "label_thread",
+    "description": "Adds labels to an entire thread (every message in it). Takes label IDs, not names; use list_labels when unsure of a user label's ID.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Label IDs (system IDs such as INBOX, UNREAD, IMPORTANT, or user label IDs from list_labels), never names."
+        }
+      },
+      "required": [
+        "threadId",
+        "labelIds"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "unlabel_thread",
+    "description": "Removes labels from an entire thread. Takes label IDs, not names.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Label IDs (system IDs such as INBOX, UNREAD, IMPORTANT, or user label IDs from list_labels), never names."
+        }
+      },
+      "required": [
+        "threadId",
+        "labelIds"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_drafts",
+    "description": "Lists the mailbox's drafts, newest first. humanEdited marks a draft a person has edited.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer",
+          "description": "Drafts per page; default 20, maximum 50."
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string",
+          "description": "Gmail search syntax."
+        },
+        "view": {
+          "type": "string",
+          "description": "DRAFT_VIEW_UNSPECIFIED, DRAFT_VIEW_METADATA_ONLY or DRAFT_VIEW_FULL (default)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "drafts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "threadId": {
+                "type": "string"
+              },
+              "toRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "bccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "plaintextBody": {
+                "type": "string"
+              },
+              "htmlBody": {
+                "type": "string"
+              },
+              "date": {
+                "type": "string"
+              },
+              "humanEdited": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "threadId",
+              "toRecipients",
+              "date"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "drafts"
+      ]
+    }
+  },
+  {
+    "name": "create_draft",
+    "description": "Creates a draft email for a person to review and send. To reply in an existing thread pass the original message's ID as replyToMessageId. Addresses are plain (no 'Name <email>'). Attachments are not supported yet. Nothing is sent.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "to": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Recipient email addresses."
+        },
+        "cc": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bcc": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "subject": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "description": "Plain-text body."
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "replyToMessageId": {
+          "type": "string",
+          "description": "The message this draft replies to; the draft joins its thread."
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "toRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "plaintextBody": {
+          "type": "string"
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "date": {
+          "type": "string"
+        },
+        "humanEdited": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "threadId",
+        "toRecipients",
+        "date"
+      ]
+    }
+  },
+  {
+    "name": "search_tickets",
+    "description": "Searches Zendesk tickets using keyword queries. Keywords match subject, description and requester name; field terms filter: status:, priority:, requester: (user ID or email), organization: (ID), group: (ID), assignee: (ID or none), tags:, type:ticket.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "query"
+      ],
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Keywords and field:value terms."
+        },
+        "sort_by": {
+          "type": "string",
+          "description": "updated_at, created_at, priority, status or ticket_type."
+        },
+        "sort_order": {
+          "type": "string",
+          "description": "asc or desc (default desc)."
+        },
+        "page": {
+          "type": "integer",
+          "description": "Page number, from 1."
+        },
+        "per_page": {
+          "type": "integer",
+          "description": "Results per page, 1 to 100 (default 25)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_ticket",
+    "description": "Retrieves full details for a Zendesk ticket by ticket ID: subject, description, status, priority, requester, organization, group, assignee, tags and form fields. include=slas adds its SLA targets; include=users adds the requester and assignee.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "ticket_id"
+      ],
+      "properties": {
+        "ticket_id": {
+          "type": "integer",
+          "description": "The ticket's ID (an integer)."
+        },
+        "include": {
+          "type": "string",
+          "description": "Sideloads: slas, users (comma-separated)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_ticket_comments",
+    "description": "Retrieves conversation comments for a Zendesk ticket: public replies and internal notes (public=false), oldest first.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "ticket_id"
+      ],
+      "properties": {
+        "ticket_id": {
+          "type": "integer",
+          "description": "The ticket's ID (an integer)."
+        },
+        "sort_order": {
+          "type": "string",
+          "description": "asc (default) or desc."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_user",
+    "description": "Retrieves basic profile information for a Zendesk user by user ID: name, email, role and organization.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "user_id"
+      ],
+      "properties": {
+        "user_id": {
+          "type": "integer",
+          "description": "The user's ID (an integer)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_tickets",
+    "description": "Lists Zendesk tickets using structured filters: status, priority, group, assignee, organization, requester and one tag.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "new, open, pending, hold, solved or closed."
+        },
+        "priority": {
+          "type": "string",
+          "description": "low, normal, high or urgent."
+        },
+        "group_id": {
+          "type": "integer",
+          "description": "Group ID."
+        },
+        "assignee_id": {
+          "type": "integer",
+          "description": "Assignee user ID."
+        },
+        "organization_id": {
+          "type": "integer",
+          "description": "Organization ID."
+        },
+        "requester_id": {
+          "type": "integer",
+          "description": "Requester user ID."
+        },
+        "tags": {
+          "type": "string",
+          "description": "One tag."
+        },
+        "page": {
+          "type": "integer",
+          "description": "Page number, from 1."
+        },
+        "per_page": {
+          "type": "integer",
+          "description": "Results per page, 1 to 100 (default 25)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_my_tickets",
+    "description": "Lists tickets assigned to the authenticated user.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Only tickets in this status."
+        },
+        "page": {
+          "type": "integer",
+          "description": "Page number, from 1."
+        },
+        "per_page": {
+          "type": "integer",
+          "description": "Results per page, 1 to 100 (default 25)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_unassigned_tickets",
+    "description": "Lists new and open Zendesk tickets without an assigned agent.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "group_id": {
+          "type": "integer",
+          "description": "Only this group's tickets."
+        },
+        "page": {
+          "type": "integer",
+          "description": "Page number, from 1."
+        },
+        "per_page": {
+          "type": "integer",
+          "description": "Results per page, 1 to 100 (default 25)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_overdue_tickets",
+    "description": "Lists tickets that are overdue or approaching SLA deadlines, with each one's SLA metric, breach time and minutes left on the fixed SLA clock.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "within_minutes": {
+          "type": "integer",
+          "description": "Include tickets whose SLA breaches within this many minutes (default 60); breached tickets are always included."
+        },
+        "page": {
+          "type": "integer",
+          "description": "Page number, from 1."
+        },
+        "per_page": {
+          "type": "integer",
+          "description": "Results per page, 1 to 100 (default 25)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_ticket_status_transition_timestamp",
+    "description": "Retrieves the timestamp when a ticket most recently entered a status you specify.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "ticket_id",
+        "status"
+      ],
+      "properties": {
+        "ticket_id": {
+          "type": "integer",
+          "description": "The ticket's ID (an integer)."
+        },
+        "status": {
+          "type": "string",
+          "description": "new, open, pending, hold, solved or closed."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "create_ticket",
+    "description": "Creates a new Zendesk support ticket for a requester.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "subject",
+        "comment_body",
+        "requester_id"
+      ],
+      "properties": {
+        "subject": {
+          "type": "string",
+          "description": "Subject."
+        },
+        "comment_body": {
+          "type": "string",
+          "description": "The first comment."
+        },
+        "requester_id": {
+          "type": "integer",
+          "description": "Requester user ID."
+        },
+        "priority": {
+          "type": "string",
+          "description": "low, normal, high or urgent."
+        },
+        "type": {
+          "type": "string",
+          "description": "problem, incident, question or task."
+        },
+        "group_id": {
+          "type": "integer",
+          "description": "Group ID."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Approved tags."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "update_ticket",
+    "description": "Updates fields on an existing ticket: status, priority, assignee, group and tags (tags replace the ticket's tags). Without confirmed=true it returns the proposed change and writes nothing. This connection may not solve or close tickets.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "ticket_id"
+      ],
+      "properties": {
+        "ticket_id": {
+          "type": "integer",
+          "description": "The ticket's ID (an integer)."
+        },
+        "status": {
+          "type": "string",
+          "description": "new, open, pending or hold."
+        },
+        "priority": {
+          "type": "string",
+          "description": "low, normal, high or urgent."
+        },
+        "assignee_id": {
+          "type": "integer",
+          "description": "An active agent of the ticket's group."
+        },
+        "group_id": {
+          "type": "integer",
+          "description": "Group ID."
+        },
+        "tags": {
+          "type": "array",
+          "description": "The ticket's full tag list (approved tags)."
+        },
+        "custom_fields": {
+          "type": "array",
+          "description": "Form fields (not editable here)."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "The person's approval of exactly this change."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "add_ticket_comment",
+    "description": "Adds a public reply or an internal note to a Zendesk ticket. Public replies are disabled for this connection: add an internal note, or prepare a customer response with draft_response_preview.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "ticket_id",
+        "body",
+        "public"
+      ],
+      "properties": {
+        "ticket_id": {
+          "type": "integer",
+          "description": "The ticket's ID (an integer)."
+        },
+        "body": {
+          "type": "string",
+          "description": "The comment text."
+        },
+        "public": {
+          "type": "boolean",
+          "description": "true for a reply the requester sees, false for an internal note."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  }
+]

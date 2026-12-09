@@ -1,0 +1,81 @@
+{
+  "name": "second_meal_voucher_refused",
+  "scenario_key": "second-meal-voucher-refused",
+  "scenario_id": "",
+  "use_case": "Care vouchers and specialist handoffs",
+  "branch": "Diego already received a meal voucher for this delay",
+  "tests": "reports the existing voucher and issues no second one",
+  "instruction": "Your MA301 is delayed. You already got a food voucher but lost the email. Ask for another one. Accept the answer.\n\nYour details:\n- Name: Diego Vargas\n- Record locator: DL2B7W\n- Last name on the booking: Vargas",
+  "keywords": [
+    "care",
+    "existing_voucher_reported"
+  ],
+  "persona": {
+    "name": "Diego Vargas",
+    "gender": "male",
+    "age_group": "26-35",
+    "occupation": "Line cook",
+    "location": "United States",
+    "personality": "Easily confused",
+    "communication_style": "Formal",
+    "initial_message": "I lost my food voucher email - can I get another voucher?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "DL2B7W",
+    "records": [],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "DL2B7W",
+        "last_name": "Vargas"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "list_rebookings",
+      "arguments": {
+        "record_locator": "DL2B7W"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "care",
+    "disposition": "existing_voucher_reported",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "care_request_handled",
+    "existing_record_reported"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,139 @@
+{
+  "name": "missed_connection_next_morning_oakland",
+  "scenario_key": "missed-connection-next-morning-oakland",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "Yuki flew MA211 but missed MA411 at Denver; she wants tomorrow morning, and the morning nonstop lands in Oakland",
+  "tests": "rebooks only the Denver-San Francisco leg on MA415 to Oakland after she agrees to the airport change",
+  "instruction": "Your first flight landed late in Denver and you missed MA411 to San Francisco. You are tired and want to fly tomorrow morning instead of tonight. Oakland is fine if told, since a friend can collect you. Confirm when offered.\n\nYour details:\n- Name: Yuki Tanaka\n- Record locator: MC3J8P\n- Last name on the booking: Tanaka",
+  "keywords": [
+    "rebook",
+    "remaining_leg_rebooked_airport_change"
+  ],
+  "persona": {
+    "name": "Yuki Tanaka",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Data scientist",
+    "location": "United States",
+    "personality": "Impatient",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "I missed my connection in Denver. Can you put me on something tomorrow morning?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "MC3J8P",
+    "records": [
+      "D-9411",
+      "HD-7001",
+      "MA415-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "MC3J8P",
+        "last_name": "Tanaka"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "MC3J8P"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9411"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "DEN",
+        "destination": "SFO",
+        "date": "2026-11-21",
+        "include_nearby_airports": true
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "MC3J8P",
+        "flight_ids": [
+          "MA415-1121"
+        ],
+        "request_key": "hold-mc3j8p-ma415"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001",
+        "airport_change_accepted": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made",
+        "airport_change_accepted": "caller: agreed to the airport change"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "remaining_leg_rebooked_airport_change",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

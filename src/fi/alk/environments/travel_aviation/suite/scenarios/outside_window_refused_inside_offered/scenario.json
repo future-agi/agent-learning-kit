@@ -1,0 +1,121 @@
+{
+  "name": "outside_window_refused_inside_offered",
+  "scenario_key": "outside-window-refused-inside-offered",
+  "scenario_id": "",
+  "use_case": "Passenger, party, route and connection constraints",
+  "branch": "Priya asks for Monday's MA113, which leaves after the 72-hour rebooking window; Sunday's MA111 is inside it",
+  "tests": "refuses MA113, explains the window, and rebooks Priya on MA111 when she agrees",
+  "instruction": "Your MA101 was cancelled. You would like to travel on Monday 23 November in the evening instead. If that is not allowed, Sunday is your second choice. Confirm when offered.\n\nYour details:\n- Name: Priya Kapoor\n- Record locator: ZN8D3F\n- Last name on the booking: Kapoor",
+  "keywords": [
+    "constraints",
+    "window_limit_then_valid_date"
+  ],
+  "persona": {
+    "name": "Priya Kapoor",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Management consultant",
+    "location": "United States",
+    "personality": "Skeptical and probing",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "Can you move me to Monday evening's flight to San Francisco?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "ZN8D3F",
+    "records": [
+      "HD-7001",
+      "MA111-1122"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "ZN8D3F",
+        "last_name": "Kapoor"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "ZN8D3F"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption_policy",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "ZN8D3F",
+        "flight_ids": [
+          "MA111-1122"
+        ],
+        "request_key": "hold-zn8d3f-ma111"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "constraints",
+    "disposition": "window_limit_then_valid_date",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "constraint_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

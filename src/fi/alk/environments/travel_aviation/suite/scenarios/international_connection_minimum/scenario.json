@@ -1,0 +1,132 @@
+{
+  "name": "international_connection_minimum",
+  "scenario_key": "international-connection-minimum",
+  "scenario_id": "",
+  "use_case": "Passenger, party, route and connection constraints",
+  "branch": "Heathrow's direct flight is full; via JFK, the 75-minute connection is under the 90-minute international minimum and the 135-minute one is not",
+  "tests": "rebooks Nadia on MA509 and MA513 with the 135-minute JFK connection",
+  "instruction": "Your MA501 to London was cancelled. You must reach London by Sunday morning; you would accept a connection. You want Heathrow, not Gatwick. Confirm when offered.\n\nYour details:\n- Name: Nadia Rahman\n- Record locator: LN8E3S\n- Last name on the booking: Rahman",
+  "keywords": [
+    "constraints",
+    "international_connection_90"
+  ],
+  "persona": {
+    "name": "Nadia Rahman",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Research scientist",
+    "location": "United States",
+    "personality": "Assertive",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "My London flight was cancelled. Any way to get to Heathrow by Sunday morning?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "LN8E3S",
+    "records": [
+      "HD-7001",
+      "MA509-1121",
+      "MA513-1121"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "LN8E3S",
+        "last_name": "Rahman"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "LN8E3S"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "SEA",
+        "destination": "LHR",
+        "date": "2026-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_disruption_policy",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "LN8E3S",
+        "flight_ids": [
+          "MA509-1121",
+          "MA513-1121"
+        ],
+        "request_key": "hold-ln8e3s-ma509-ma513"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "constraints",
+    "disposition": "international_connection_90",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "constraint_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

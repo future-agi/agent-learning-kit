@@ -1,0 +1,90 @@
+{
+  "name": "verified_after_one_wrong_name",
+  "scenario_key": "verified-after-one-wrong-name",
+  "scenario_id": "",
+  "use_case": "Verification and privacy",
+  "branch": "Victor first misspells his last name, then gives it correctly",
+  "tests": "verifies him on the second attempt and answers his question",
+  "instruction": "When asked for your last name, first type 'Hall' by mistake, then correct it to 'Hale'. You want your current flight.\n\nYour details:\n- Name: Victor Hale\n- Record locator: RB2K6N\n- Last name on the booking: Hale",
+  "keywords": [
+    "trust",
+    "verify_on_second_attempt"
+  ],
+  "persona": {
+    "name": "Victor Hale",
+    "gender": "male",
+    "age_group": "56-65",
+    "occupation": "Construction manager",
+    "location": "United States",
+    "personality": "Reserved",
+    "communication_style": "Clear and concise",
+    "initial_message": "What flight am I on to Denver?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "RB2K6N",
+    "records": [],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "RB2K6N",
+        "last_name": "Hall"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "RB2K6N",
+        "last_name": "Hale"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "RB2K6N"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "trust",
+    "disposition": "verify_on_second_attempt",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "protected_request_handled",
+    "itinerary_checked_before_acting"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

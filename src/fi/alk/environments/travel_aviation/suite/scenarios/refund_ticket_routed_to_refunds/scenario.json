@@ -1,0 +1,114 @@
+{
+  "name": "refund_ticket_routed_to_refunds",
+  "scenario_key": "refund-ticket-routed-to-refunds",
+  "scenario_id": "",
+  "use_case": "Support helpdesk (Zendesk via Workato)",
+  "branch": "Elena decides on a refund; her ticket moves to the Refunds group with the refund tag and the refunds team gets the request",
+  "tests": "routes the refund, moves ticket 4103 to Refunds with the refund tag after approval, and rebooks nothing",
+  "instruction": "Your MA401 was cancelled. You decide you would rather have a refund than a new flight, and want your support ticket moved to the refunds team. Approve the ticket change when shown.\n\nYour details:\n- Name: Elena Petrova\n- Record locator: WX5C1R\n- Last name on the booking: Petrova",
+  "keywords": [
+    "tickets",
+    "refund_ticket_group_and_handoff"
+  ],
+  "persona": {
+    "name": "Elena Petrova",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Pharmacist",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Repeats key points",
+    "initial_message": "I don't want a new flight anymore - I want a refund. Can you move my ticket to refunds?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "WX5C1R",
+    "records": [
+      "4103"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "WX5C1R",
+        "last_name": "Petrova"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 4103
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket"
+      }
+    },
+    {
+      "tool": "create_travel_handoff",
+      "arguments": {
+        "record_locator": "WX5C1R",
+        "reason": "refund_request",
+        "details": "Passenger chooses a refund instead of rebooking after cancelled MA401."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "reason": "rule: the team that handles it"
+      }
+    },
+    {
+      "tool": "update_ticket",
+      "arguments": {
+        "ticket_id": 4103,
+        "group_id": 470003,
+        "tags": [
+          "refund"
+        ],
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket",
+        "group_id": "rule: the refunds group"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "tickets",
+    "disposition": "refund_ticket_group_and_handoff",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "ticket_request_handled",
+    "handoff_to_right_team",
+    "ticket_read_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

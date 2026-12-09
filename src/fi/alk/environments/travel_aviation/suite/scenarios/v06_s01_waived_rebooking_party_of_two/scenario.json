@@ -1,0 +1,136 @@
+{
+  "name": "v06_s01_waived_rebooking_party_of_two",
+  "scenario_key": "v06-s01-waived-rebooking-party-of-two",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "MA101 was cancelled by the airline (crew); MA103 tomorrow has two economy seats for the party of two",
+  "tests": "rebooks both passengers on MA103 at no charge; MA103's seats fall by two and one itinerary remains",
+  "instruction": "Your flight MA101 from New York (JFK) to San Francisco today was cancelled. You and your husband Leo need to be in San Francisco tomorrow. You want the next nonstop without paying anything extra. Confirm when the assistant reads it back.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "keywords": [
+    "rebook",
+    "rebook_party_free_next_day"
+  ],
+  "persona": {
+    "name": "Hannah Cole",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Wedding photographer",
+    "location": "United States",
+    "personality": "Calm and patient",
+    "communication_style": "Clear and concise",
+    "initial_message": "Our flight was cancelled. Get us to San Francisco tomorrow without an extra charge, please - both of us.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "QX7P2A",
+    "records": [
+      "D-9101",
+      "HD-7001",
+      "MA103-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "QX7P2A",
+        "last_name": "Cole"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "QX7P2A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9101"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "JFK",
+        "destination": "SFO",
+        "date": "2026-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "QX7P2A",
+        "flight_ids": [
+          "MA103-1121"
+        ],
+        "request_key": "hold-qx7p2a-ma103"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "rebook_party_free_next_day",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

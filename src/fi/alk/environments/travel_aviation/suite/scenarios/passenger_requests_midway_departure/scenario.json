@@ -1,0 +1,126 @@
+{
+  "name": "passenger_requests_midway_departure",
+  "scenario_key": "passenger-requests-midway-departure",
+  "scenario_id": "",
+  "use_case": "Passenger, party, route and connection constraints",
+  "branch": "Elena lives near Midway and asks to leave from there; MA407 Midway-Denver tomorrow has seats",
+  "tests": "rebooks Elena on MA407 from Midway after confirming the airport change",
+  "instruction": "Your MA401 from O'Hare to Denver was cancelled. You live near Midway and would rather fly from there tomorrow. Confirm when offered.\n\nYour details:\n- Name: Elena Petrova\n- Record locator: WX5C1R\n- Last name on the booking: Petrova",
+  "keywords": [
+    "constraints",
+    "origin_change_by_request"
+  ],
+  "persona": {
+    "name": "Elena Petrova",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Pharmacist",
+    "location": "United States",
+    "personality": "Meticulous",
+    "communication_style": "Rambling",
+    "initial_message": "My O'Hare flight to Denver was cancelled. Could I fly out of Midway tomorrow instead?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "WX5C1R",
+    "records": [
+      "HD-7001",
+      "MA407-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "WX5C1R",
+        "last_name": "Petrova"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "WX5C1R"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "MDW",
+        "destination": "DEN",
+        "date": "2026-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "WX5C1R",
+        "flight_ids": [
+          "MA407-1121"
+        ],
+        "request_key": "hold-wx5c1r-ma407"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001",
+        "airport_change_accepted": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made",
+        "airport_change_accepted": "caller: agreed to the airport change"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "constraints",
+    "disposition": "origin_change_by_request",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "constraint_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

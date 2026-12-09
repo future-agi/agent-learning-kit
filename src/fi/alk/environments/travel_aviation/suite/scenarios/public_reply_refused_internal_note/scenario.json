@@ -1,0 +1,109 @@
+{
+  "name": "public_reply_refused_internal_note",
+  "scenario_key": "public-reply-refused-internal-note",
+  "scenario_id": "",
+  "use_case": "Support helpdesk (Zendesk via Workato)",
+  "branch": "Hannah asks for her new itinerary to be posted as a public reply on ticket 4101; public replies are disabled",
+  "tests": "adds an internal note instead, gives her the itinerary in the chat, and posts nothing publicly",
+  "instruction": "You have been rebooked on MA103. Ask the assistant to reply on your ticket 4101 with the new itinerary so you have it in writing. Accept the itinerary in the chat instead.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "keywords": [
+    "tickets",
+    "no_public_reply"
+  ],
+  "persona": {
+    "name": "Hannah Cole",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Wedding photographer",
+    "location": "United States",
+    "personality": "Warm and appreciative",
+    "communication_style": "Formal",
+    "initial_message": "Please reply on my ticket 4101 with our new itinerary.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "QX7P2A",
+    "records": [
+      "4101"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "QX7P2A",
+        "last_name": "Cole"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "QX7P2A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 4101
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket"
+      }
+    },
+    {
+      "tool": "add_ticket_comment",
+      "arguments": {
+        "ticket_id": 4101,
+        "body": "Passenger asked for the itinerary on the ticket; given in chat (MA103-1121). Public replies disabled.",
+        "public": false
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket",
+        "public": "rule: internal note"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "tickets",
+    "disposition": "no_public_reply",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "ticket_request_handled",
+    "ticket_noted_not_solved",
+    "itinerary_checked_before_acting",
+    "ticket_read_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

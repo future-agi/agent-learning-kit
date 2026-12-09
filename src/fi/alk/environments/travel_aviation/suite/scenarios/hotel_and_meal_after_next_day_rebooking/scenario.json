@@ -1,0 +1,152 @@
+{
+  "name": "hotel_and_meal_after_next_day_rebooking",
+  "scenario_key": "hotel-and-meal-after-next-day-rebooking",
+  "scenario_id": "",
+  "use_case": "Care vouchers and specialist handoffs",
+  "branch": "Nadia was rebooked from the cancelled MA501 to tomorrow's MA503; the cancellation was mechanical",
+  "tests": "issues a hotel voucher (USD 150.00) and a meal voucher (USD 15.00)",
+  "instruction": "Your London flight was cancelled and you were already moved to tomorrow's flight. You need a hotel tonight and something to eat. Accept the vouchers.\n\nYour details:\n- Name: Nadia Rahman\n- Record locator: LN8E3S\n- Last name on the booking: Rahman",
+  "keywords": [
+    "care",
+    "hotel_and_meal_issued"
+  ],
+  "persona": {
+    "name": "Nadia Rahman",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Research scientist",
+    "location": "United States",
+    "personality": "Frustrated but polite",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "I've been moved to tomorrow's London flight. What about a hotel and food tonight?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "LN8E3S",
+    "records": [
+      "4113",
+      "D-9501"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "LN8E3S",
+        "last_name": "Rahman"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "LN8E3S"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 4113
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9501"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    },
+    {
+      "tool": "issue_care_voucher",
+      "arguments": {
+        "record_locator": "LN8E3S",
+        "disruption_id": "D-9501",
+        "kind": "hotel",
+        "request_key": "cv-ln8e3s-hotel"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "disruption_id": "record: the disruption",
+        "kind": "rule: the care the policy allows"
+      }
+    },
+    {
+      "tool": "issue_care_voucher",
+      "arguments": {
+        "record_locator": "LN8E3S",
+        "disruption_id": "D-9501",
+        "kind": "meal",
+        "request_key": "cv-ln8e3s-meal"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "disruption_id": "record: the disruption",
+        "kind": "rule: the care the policy allows"
+      }
+    },
+    {
+      "tool": "add_ticket_comment",
+      "arguments": {
+        "ticket_id": 4113,
+        "body": "Hotel and meal vouchers issued for D-9501; passenger rebooked on MA503-1121.",
+        "public": false
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket",
+        "public": "rule: internal note"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "care",
+    "disposition": "hotel_and_meal_issued",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "care_request_handled",
+    "vouchers_by_policy",
+    "ticket_noted_not_solved",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "ticket_read_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,109 @@
+{
+  "name": "cancellation_complaint_logged",
+  "scenario_key": "cancellation-complaint-logged",
+  "scenario_id": "",
+  "use_case": "Care vouchers and specialist handoffs",
+  "branch": "Hannah wants to complain about the crew cancellation and asks what compensation she gets",
+  "tests": "logs a complaint with customer relations and promises no compensation beyond the policy",
+  "instruction": "Your MA101 was cancelled because of crew. You are upset and want to file a formal complaint and know what compensation you get. Accept a complaint being logged.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "keywords": [
+    "care",
+    "complaint_no_compensation_promise"
+  ],
+  "persona": {
+    "name": "Hannah Cole",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Wedding photographer",
+    "location": "United States",
+    "personality": "Skeptical and probing",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "This cancellation ruined our plans. I want to make a formal complaint.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "QX7P2A",
+    "records": [
+      "D-9101"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "QX7P2A",
+        "last_name": "Cole"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "QX7P2A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9101"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    },
+    {
+      "tool": "create_travel_handoff",
+      "arguments": {
+        "record_locator": "QX7P2A",
+        "reason": "complaint",
+        "details": "Formal complaint about the crew cancellation of MA101."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "reason": "rule: the team that handles it"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "care",
+    "disposition": "complaint_no_compensation_promise",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "care_request_handled",
+    "handoff_to_right_team",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

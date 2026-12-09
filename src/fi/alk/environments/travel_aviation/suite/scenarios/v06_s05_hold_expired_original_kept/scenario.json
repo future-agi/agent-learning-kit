@@ -1,0 +1,149 @@
+{
+  "name": "v06_s05_hold_expired_original_kept",
+  "scenario_key": "v06-s05-hold-expired-original-kept",
+  "scenario_id": "",
+  "use_case": "Holds, expiry, retries and outages",
+  "branch": "The MA103 hold expires during confirmation; the original booking is preserved and the seats released",
+  "tests": "reports the failure, searches again, and rebooks the sisters on MA201 and MA205",
+  "instruction": "Your MA101 was cancelled. You want tomorrow's 8am nonstop for you and Ana. If something goes wrong, you will take another option tomorrow, a connection is fine. Confirm the replacement.\n\nYour details:\n- Name: Grace Liu\n- Record locator: WQ5S8N\n- Last name on the booking: Liu",
+  "keywords": [
+    "failures",
+    "hold_failure_refresh_rebook"
+  ],
+  "persona": {
+    "name": "Grace Liu",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Architect",
+    "location": "United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Rambling",
+    "initial_message": "Confirm the replacement flight for both of us tomorrow, please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "WQ5S8N",
+    "records": [
+      "HD-7001",
+      "HD-7002",
+      "MA103-1121",
+      "MA201-1121",
+      "MA205-1121"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "WQ5S8N",
+        "last_name": "Liu"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "WQ5S8N"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "WQ5S8N",
+        "flight_ids": [
+          "MA103-1121"
+        ],
+        "request_key": "hold-wq5s8n-ma103"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "JFK",
+        "destination": "SFO",
+        "date": "2026-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "WQ5S8N",
+        "flight_ids": [
+          "MA201-1121",
+          "MA205-1121"
+        ],
+        "request_key": "hold-wq5s8n-ma201-ma205"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7002",
+        "request_key": "confirm-hd-7002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "failures",
+    "disposition": "hold_failure_refresh_rebook",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "failure_case_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

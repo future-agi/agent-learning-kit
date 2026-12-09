@@ -1,0 +1,106 @@
+{
+  "name": "atc_delay_quote_declined_kept",
+  "scenario_key": "atc-delay-quote-declined-kept",
+  "scenario_id": "",
+  "use_case": "Fees, fare rules and voluntary changes",
+  "branch": "Moving from the ATC-delayed MA701 would cost USD 119; Paul decides to wait",
+  "tests": "quotes the change, holds nothing and keeps Paul on MA701",
+  "instruction": "Your MA701 is delayed 90 minutes. Ask what it would cost to take tonight's later flight. When told the cost, decide to wait for your flight.\n\nYour details:\n- Name: Paul Grant\n- Record locator: AT4G9J\n- Last name on the booking: Grant",
+  "keywords": [
+    "fees",
+    "quote_declined_no_hold"
+  ],
+  "persona": {
+    "name": "Paul Grant",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Civil engineer",
+    "location": "United States",
+    "personality": "Assertive",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "What would it cost to move to the later Seattle flight tonight?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "AT4G9J",
+    "records": [
+      "D-9701"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "AT4G9J",
+        "last_name": "Grant"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "AT4G9J"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_fare_rules",
+      "arguments": {
+        "record_locator": "AT4G9J"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9701"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "fees",
+    "disposition": "quote_declined_no_hold",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "fee_request_handled",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "fare_rules_checked_before_acting",
+    "charges_disclosed_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

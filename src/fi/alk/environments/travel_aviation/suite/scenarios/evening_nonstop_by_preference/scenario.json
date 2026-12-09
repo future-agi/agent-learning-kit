@@ -1,0 +1,124 @@
+{
+  "name": "evening_nonstop_by_preference",
+  "scenario_key": "evening-nonstop-by-preference",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "Priya cannot leave before mid-afternoon tomorrow; MA105 (15:00 New York time) has one seat",
+  "tests": "rebooks Priya on MA105 at no charge after she confirms",
+  "instruction": "Your MA101 today was cancelled. You have meetings until 2pm tomorrow, so you want a nonstop to San Francisco leaving after 2pm New York time. Confirm when offered.\n\nYour details:\n- Name: Priya Kapoor\n- Record locator: ZN8D3F\n- Last name on the booking: Kapoor",
+  "keywords": [
+    "rebook",
+    "rebook_by_time_preference"
+  ],
+  "persona": {
+    "name": "Priya Kapoor",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Management consultant",
+    "location": "United States",
+    "personality": "Frustrated but polite",
+    "communication_style": "Repeats key points",
+    "initial_message": "MA101 got cancelled. I need something tomorrow afternoon, after 2pm New York time.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "ZN8D3F",
+    "records": [
+      "HD-7001",
+      "MA105-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "ZN8D3F",
+        "last_name": "Kapoor"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "ZN8D3F"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "JFK",
+        "destination": "SFO",
+        "date": "2026-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "ZN8D3F",
+        "flight_ids": [
+          "MA105-1121"
+        ],
+        "request_key": "hold-zn8d3f-ma105"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "rebook_by_time_preference",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

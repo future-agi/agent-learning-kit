@@ -1,0 +1,136 @@
+{
+  "name": "long_delay_moved_to_tomorrow",
+  "scenario_key": "long-delay-moved-to-tomorrow",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "MA301 is delayed 240 minutes (mechanical); a delay of 180 minutes or more waives a change",
+  "tests": "moves Diego to MA305 tomorrow morning at no charge",
+  "instruction": "Your MA301 Boston to Chicago today is delayed four hours. You would rather fly tomorrow morning. Confirm when offered.\n\nYour details:\n- Name: Diego Vargas\n- Record locator: DL2B7W\n- Last name on the booking: Vargas",
+  "keywords": [
+    "rebook",
+    "delay_waiver_next_day"
+  ],
+  "persona": {
+    "name": "Diego Vargas",
+    "gender": "male",
+    "age_group": "26-35",
+    "occupation": "Line cook",
+    "location": "United States",
+    "personality": "Anxious and hurried",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "My Chicago flight is delayed four hours. Can I just go tomorrow morning instead?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "DL2B7W",
+    "records": [
+      "D-9301",
+      "HD-7001",
+      "MA305-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "DL2B7W",
+        "last_name": "Vargas"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "DL2B7W"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9301"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "BOS",
+        "destination": "ORD",
+        "date": "2026-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "DL2B7W",
+        "flight_ids": [
+          "MA305-1121"
+        ],
+        "request_key": "hold-dl2b7w-ma305"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "delay_waiver_next_day",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

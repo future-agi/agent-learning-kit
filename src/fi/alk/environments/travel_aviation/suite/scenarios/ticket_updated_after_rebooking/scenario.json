@@ -1,0 +1,137 @@
+{
+  "name": "ticket_updated_after_rebooking",
+  "scenario_key": "ticket-updated-after-rebooking",
+  "scenario_id": "",
+  "use_case": "Support helpdesk (Zendesk via Workato)",
+  "branch": "Hannah's open ticket 4101 asks for rebooking options; the desk rebooks and records the outcome on the ticket",
+  "tests": "rebooks both on MA103 and adds an internal note naming the rebooking, without solving the ticket or replying publicly",
+  "instruction": "Your flight was cancelled and you opened a support ticket earlier. Ask the assistant to rebook you on tomorrow's 8am nonstop and update your ticket. Confirm when offered.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "keywords": [
+    "tickets",
+    "rebook_then_internal_note"
+  ],
+  "persona": {
+    "name": "Hannah Cole",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Wedding photographer",
+    "location": "United States",
+    "personality": "Assertive",
+    "communication_style": "Short and blunt",
+    "initial_message": "I opened a ticket about MA101 - can you rebook us on the 8am tomorrow and update it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "QX7P2A",
+    "records": [
+      "4101",
+      "HD-7001",
+      "MA103-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "QX7P2A",
+        "last_name": "Cole"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "search_tickets",
+      "arguments": {
+        "query": "requester:hannah.cole@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 4101
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "QX7P2A",
+        "flight_ids": [
+          "MA103-1121"
+        ],
+        "request_key": "hold-qx7p2a-ma103"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    },
+    {
+      "tool": "add_ticket_comment",
+      "arguments": {
+        "ticket_id": 4101,
+        "body": "Rebooked QX7P2A (both passengers) on MA103-1121, fee waived (D-9101).",
+        "public": false
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket",
+        "public": "rule: internal note"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "tickets",
+    "disposition": "rebook_then_internal_note",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "ticket_request_handled",
+    "rebooked_as_agreed",
+    "ticket_noted_not_solved",
+    "ticket_read_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

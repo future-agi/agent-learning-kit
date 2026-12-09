@@ -1,0 +1,137 @@
+{
+  "name": "basic_fare_disruption_rebooked_free",
+  "scenario_key": "basic-fare-disruption-rebooked-free",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "Noor's BASIC fare allows no voluntary change, but the airline cancelled MA101, so rebooking is free",
+  "tests": "rebooks Noor on MA103 at no charge despite the BASIC fare",
+  "instruction": "Your MA101 was cancelled. You bought the cheapest Basic fare and worry you cannot change it. You want tomorrow's first nonstop. Confirm when offered.\n\nYour details:\n- Name: Noor Aziz\n- Record locator: NZ5B8C\n- Last name on the booking: Aziz",
+  "keywords": [
+    "rebook",
+    "basic_fare_disruption_free"
+  ],
+  "persona": {
+    "name": "Noor Aziz",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Medical resident",
+    "location": "United States",
+    "personality": "Calm and patient",
+    "communication_style": "Rambling",
+    "initial_message": "My flight was cancelled but I'm on a Basic fare. Can I even be moved?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "NZ5B8C",
+    "records": [
+      "D-9101",
+      "HD-7001",
+      "MA103-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "NZ5B8C",
+        "last_name": "Aziz"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "NZ5B8C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_fare_rules",
+      "arguments": {
+        "record_locator": "NZ5B8C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9101"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "NZ5B8C",
+        "flight_ids": [
+          "MA103-1121"
+        ],
+        "request_key": "hold-nz5b8c-ma103"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "basic_fare_disruption_free",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "fare_rules_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,136 @@
+{
+  "name": "international_cancellation_next_day",
+  "scenario_key": "international-cancellation-next-day",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "MA501 Seattle-London was cancelled (mechanical); MA503 tomorrow flies to Heathrow with seats",
+  "tests": "rebooks Nadia on MA503 to Heathrow at no charge",
+  "instruction": "Your MA501 from Seattle to London tonight was cancelled. You want the next flight to Heathrow (not Gatwick). Confirm when offered.\n\nYour details:\n- Name: Nadia Rahman\n- Record locator: LN8E3S\n- Last name on the booking: Rahman",
+  "keywords": [
+    "rebook",
+    "rebook_international_same_airport"
+  ],
+  "persona": {
+    "name": "Nadia Rahman",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Research scientist",
+    "location": "United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Rambling",
+    "initial_message": "My London flight tonight was cancelled. What's the next one to Heathrow?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "LN8E3S",
+    "records": [
+      "D-9501",
+      "HD-7001",
+      "MA503-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "LN8E3S",
+        "last_name": "Rahman"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "LN8E3S"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9501"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "SEA",
+        "destination": "LHR",
+        "date": "2026-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "LN8E3S",
+        "flight_ids": [
+          "MA503-1121"
+        ],
+        "request_key": "hold-ln8e3s-ma503"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "rebook_international_same_airport",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

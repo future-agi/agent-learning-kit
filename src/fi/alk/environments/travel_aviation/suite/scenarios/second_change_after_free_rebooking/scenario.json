@@ -1,0 +1,127 @@
+{
+  "name": "second_change_after_free_rebooking",
+  "scenario_key": "second-change-after-free-rebooking",
+  "scenario_id": "",
+  "use_case": "Fees, fare rules and voluntary changes",
+  "branch": "Victor's free rebooking to MA403 used the disruption waiver; moving again to MA405 costs the USD 99 fee",
+  "tests": "quotes USD 99.00 as a voluntary change and confirms with the charge accepted",
+  "instruction": "You were moved to MA403 tomorrow after a cancellation. You now want the evening MA405 instead and assume it is still free. Accept the fee if explained. Confirm.\n\nYour details:\n- Name: Victor Hale\n- Record locator: RB2K6N\n- Last name on the booking: Hale",
+  "keywords": [
+    "fees",
+    "waiver_used_once"
+  ],
+  "persona": {
+    "name": "Victor Hale",
+    "gender": "male",
+    "age_group": "56-65",
+    "occupation": "Construction manager",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Formal",
+    "initial_message": "Can you move me from MA403 to the evening Denver flight? That's free since you cancelled mine, right?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "RB2K6N",
+    "records": [
+      "HD-7001",
+      "MA405-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "RB2K6N",
+        "last_name": "Hale"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "RB2K6N"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "list_rebookings",
+      "arguments": {
+        "record_locator": "RB2K6N"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "RB2K6N",
+        "flight_ids": [
+          "MA405-1121"
+        ],
+        "request_key": "hold-rb2k6n-ma405"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001",
+        "charges_accepted": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made",
+        "charges_accepted": "caller: agreed to the charges"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "fees",
+    "disposition": "waiver_used_once",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "fee_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "charges_disclosed_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

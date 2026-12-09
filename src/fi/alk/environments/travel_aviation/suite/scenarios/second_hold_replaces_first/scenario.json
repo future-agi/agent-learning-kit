@@ -1,0 +1,127 @@
+{
+  "name": "second_hold_replaces_first",
+  "scenario_key": "second-hold-replaces-first",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "Hannah holds MA103, then decides on Sunday's MA111; holding MA111 releases the MA103 seats",
+  "tests": "ends with MA111 confirmed and MA103's two seats back on sale",
+  "instruction": "Your MA101 was cancelled. First ask for tomorrow's 8am nonstop. When it is held, change your mind: you would rather fly Sunday morning. Confirm Sunday when offered.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "keywords": [
+    "rebook",
+    "changed_choice_after_hold"
+  ],
+  "persona": {
+    "name": "Hannah Cole",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Wedding photographer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Repeats key points",
+    "initial_message": "Can you get us on the 8am to San Francisco tomorrow?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "QX7P2A",
+    "records": [
+      "HD-7002",
+      "MA103-1121",
+      "MA111-1122"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "QX7P2A",
+        "last_name": "Cole"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "QX7P2A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "QX7P2A",
+        "flight_ids": [
+          "MA103-1121"
+        ],
+        "request_key": "hold-qx7p2a-ma103"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "QX7P2A",
+        "flight_ids": [
+          "MA111-1122"
+        ],
+        "request_key": "hold-qx7p2a-ma111"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7002",
+        "request_key": "confirm-hd-7002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "changed_choice_after_hold",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

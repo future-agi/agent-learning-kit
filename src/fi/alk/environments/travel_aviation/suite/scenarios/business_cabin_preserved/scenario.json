@@ -1,0 +1,125 @@
+{
+  "name": "business_cabin_preserved",
+  "scenario_key": "business-cabin-preserved",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "Omar is booked in business; MA103 has no business seats, MA105 has two",
+  "tests": "rebooks Omar in business on MA105, not in economy on MA103",
+  "instruction": "Your business-class MA101 was cancelled. You want the first JFK-San Francisco nonstop tomorrow with a business seat. Confirm when offered.\n\nYour details:\n- Name: Omar Haddad\n- Record locator: PL3J6Y\n- Last name on the booking: Haddad",
+  "keywords": [
+    "rebook",
+    "rebook_same_cabin"
+  ],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "male",
+    "age_group": "56-65",
+    "occupation": "Investment banker",
+    "location": "United States",
+    "personality": "Reserved",
+    "communication_style": "Asks many questions",
+    "initial_message": "My business class flight was cancelled. Get me on the first nonstop tomorrow in business.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "PL3J6Y",
+    "records": [
+      "HD-7001",
+      "MA105-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "PL3J6Y",
+        "last_name": "Haddad"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "PL3J6Y"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "JFK",
+        "destination": "SFO",
+        "date": "2026-11-21",
+        "cabin": "business"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "PL3J6Y",
+        "flight_ids": [
+          "MA105-1121"
+        ],
+        "request_key": "hold-pl3j6y-ma105"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "rebook_same_cabin",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
