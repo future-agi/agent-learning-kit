@@ -209,6 +209,7 @@ def _start_guard_fixture_server() -> tuple[
                 body = (
                     "<!doctype html><html><head><title>Opener Page</title></head>"
                     "<body><h1>Opener Page</h1>"
+                    "<button id='open-popup' type='button' onclick='window.__openPopup()'>Open Popup</button>"
                     "<script>"
                     "window.__popupResults = [];"
                     "window.addEventListener('message', (e) => { window.__popupResults.push(e.data); });"
@@ -229,6 +230,7 @@ def _start_guard_fixture_server() -> tuple[
                 body = (
                     "<!doctype html><html><head><title>Popup Page</title></head>"
                     "<body><p>Popup Loaded</p>"
+                    "<button id='post-btn' type='button' onclick='sendWrite(2)'>Post Write</button>"
                     "<script>"
                     "async function sendWrite(seq) {"
                     "  try {"
@@ -985,7 +987,7 @@ def test_harness_bootstrap_initiator_tagging_and_counts(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not HAS_CHROMIUM, reason="alk-chromium not available")
 def test_live_web_guard_real_chromium_popup_and_cdp_lock_e2e(tmp_path: Path) -> None:
-    """Real alk-chromium E2E for P0-1: CdpProxy locks Target.setAutoAttach, Runtime.runIfWaitingForDebugger, and guarded popup Target.detachFromTarget."""
+    """Real alk-chromium E2E: dedicated guard browser session isolates auto-attach, locks Fetch.* and protected sessions, and blocks Target.detachFromTarget by BOTH sessionId and targetId."""
     from aiohttp import ClientSession
 
     server, port, received_writes, _received_gets = _start_guard_fixture_server()
@@ -999,9 +1001,17 @@ def test_live_web_guard_real_chromium_popup_and_cdp_lock_e2e(tmp_path: Path) -> 
     )
 
     async def _ws_cdp_call(
-        ws: Any, req_id: int, method: str, params: dict[str, Any]
+        ws: Any,
+        req_id: int,
+        method: str,
+        params: dict[str, Any],
+        *,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
-        await ws.send_json({"id": req_id, "method": method, "params": params})
+        frame: dict[str, Any] = {"id": req_id, "method": method, "params": params}
+        if session_id:
+            frame["sessionId"] = session_id
+        await ws.send_json(frame)
         while True:
             msg = await asyncio.wait_for(ws.receive_json(), timeout=5.0)
             if isinstance(msg, dict) and msg.get("id") == req_id:
@@ -1011,19 +1021,28 @@ def test_live_web_guard_real_chromium_popup_and_cdp_lock_e2e(tmp_path: Path) -> 
         session.start()
         session.arm_live_web_guard(policy)
 
-        async def _check_proxy_refusals(
-            commands: list[tuple[int, str, dict[str, Any]]],
+        guard_bsid = session._guard_browser_session_id
+        assert guard_bsid, "expected Target.attachToBrowserTarget to return a dedicated guard browser session"
+        assert session.proxy._lock_root_auto_attach is False
+
+        async def _send_proxy_commands(
+            commands: list[tuple[int, str, dict[str, Any], str | None]],
         ) -> list[dict[str, Any]]:
             replies: list[dict[str, Any]] = []
             async with ClientSession() as client:
                 async with client.ws_connect(session.proxy.authed_ws_url) as ws:
-                    for req_id, method, params in commands:
-                        replies.append(await _ws_cdp_call(ws, req_id, method, params))
+                    for req_id, method, params, sid in commands:
+                        replies.append(
+                            await _ws_cdp_call(
+                                ws, req_id, method, params, session_id=sid
+                            )
+                        )
             return replies
 
-        # 1. Agent attempting Target.setAutoAttach(autoAttach=False) or Runtime.runIfWaitingForDebugger is refused with fetch_domain_locked.
+        # 1. Agent root Target.setAutoAttach(autoAttach=False) is ALLOWED (Playwright/Puppeteer compatibility)
+        #    and cannot disarm the harness's dedicated guard browser session; Fetch.disable & touching guard_bsid are refused.
         pre_replies = asyncio.run(
-            _check_proxy_refusals(
+            _send_proxy_commands(
                 [
                     (
                         1,
@@ -1033,16 +1052,34 @@ def test_live_web_guard_real_chromium_popup_and_cdp_lock_e2e(tmp_path: Path) -> 
                             "waitForDebuggerOnStart": False,
                             "flatten": True,
                         },
+                        None,
                     ),
-                    (2, "Runtime.runIfWaitingForDebugger", {}),
+                    (2, "Fetch.disable", {}, None),
+                    (
+                        3,
+                        "Target.setAutoAttach",
+                        {
+                            "autoAttach": False,
+                            "waitForDebuggerOnStart": False,
+                            "flatten": True,
+                        },
+                        guard_bsid,
+                    ),
+                    (
+                        4,
+                        "Target.detachFromTarget",
+                        {"sessionId": guard_bsid},
+                        None,
+                    ),
                 ]
             )
         )
-        for reply in pre_replies:
+        assert "error" not in pre_replies[0], f"root Target.setAutoAttach should succeed: {pre_replies[0]}"
+        for reply in pre_replies[1:]:
             assert "error" in reply
             assert "fetch_domain_locked" in str(reply["error"].get("message") or "")
 
-        # 2. Open a popup via window.open(...) -> popup auto-attaches and its POST is blocked (403 write_blocked).
+        # 2. Open a popup via window.open(...) -> popup STILL auto-attaches via guard_bsid and its POST is blocked (403 write_blocked).
         session.navigate(
             f"http://allowed.example.com:{port}/with-popup", wait_seconds=0.3
         )
@@ -1073,30 +1110,42 @@ def test_live_web_guard_real_chromium_popup_and_cdp_lock_e2e(tmp_path: Path) -> 
         }
         assert received_writes == []
 
+        assert session._transport is not None
+        targets = (
+            session._transport.call("Target.getTargets", {}, timeout=5.0).get(
+                "targetInfos"
+            )
+            or []
+        )
+        popup_targets = [
+            str(info.get("targetId") or "")
+            for info in targets
+            if "/popup-page" in str(info.get("url") or "")
+        ]
+        assert len(popup_targets) >= 1, f"popup target not found in targets={targets!r}"
+        popup_tid = popup_targets[0]
         with session._guarded_sessions_lock:
-            guarded_sids = list(session._guarded_sessions)
-        assert len(guarded_sids) >= 1, "popup session was not registered in _guarded_sessions"
-        popup_sid = guarded_sids[0]
+            popup_sid = session._guarded_targets.get(popup_tid)
+        assert popup_sid, f"popup target {popup_tid!r} was not registered in _guarded_targets"
 
-        # 3. Agent attempting Target.detachFromTarget on the guarded popup sessionId is refused with fetch_domain_locked.
+        # 3. Agent attempting Target.detachFromTarget by EITHER sessionId OR targetId is refused with fetch_domain_locked.
         detach_replies = asyncio.run(
-            _check_proxy_refusals(
+            _send_proxy_commands(
                 [
-                    (
-                        3,
-                        "Target.detachFromTarget",
-                        {"sessionId": popup_sid},
-                    )
+                    (5, "Target.detachFromTarget", {"sessionId": popup_sid}, None),
+                    (6, "Target.detachFromTarget", {"targetId": popup_tid}, None),
                 ]
             )
         )
-        assert "error" in detach_replies[0]
-        assert "fetch_domain_locked" in str(
-            detach_replies[0]["error"].get("message") or ""
-        )
-        # Disconnecting the agent WebSocket must also keep the popup session guarded.
+        for detach_reply in detach_replies:
+            assert "error" in detach_reply
+            assert "fetch_domain_locked" in str(
+                detach_reply["error"].get("message") or ""
+            )
+        # Disconnecting the agent WebSocket must also keep the popup session and target guarded.
         with session._guarded_sessions_lock:
             assert popup_sid in session._guarded_sessions
+            assert session._guarded_targets.get(popup_tid) == popup_sid
 
         # 4. Subsequent POST inside the popup is STILL blocked with 403 write_blocked and never reaches the server.
         session.evaluate("window.__popup.postMessage('post_again', '*')", internal=True)
@@ -1116,8 +1165,148 @@ def test_live_web_guard_real_chromium_popup_and_cdp_lock_e2e(tmp_path: Path) -> 
         assert received_writes == []
 
         snap = session.snapshot()
-        assert snap["refusal_counts"].get("fetch_domain_locked", 0) >= 3
+        assert snap["refusal_counts"].get("fetch_domain_locked", 0) >= 5
         assert snap["refusal_counts"].get("write_blocked", 0) >= 2
+    finally:
+        session.close()
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.skipif(not HAS_CHROMIUM, reason="alk-chromium not available")
+def test_live_web_guard_playwright_connect_over_cdp_and_popup_post_e2e(
+    tmp_path: Path,
+) -> None:
+    """Real alk-chromium + Playwright connect_over_cdp E2E: Playwright connects natively while live-web guard still blocks popup POSTs and refuses Target.detachFromTarget {targetId}."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    from aiohttp import ClientSession
+
+    server, port, received_writes, _received_gets = _start_guard_fixture_server()
+    host_overrides = {"allowed.example.com": "127.0.0.1"}
+    session = BrowserSession(tmp_path / "live-pw-cdp", host_overrides=host_overrides)
+    policy = LiveWebPolicy(
+        egress_policy=BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        allowed_sites=("allowed.example.com",),
+        read_only_writes=True,
+        block_heavy_media=True,
+    )
+
+    def _probe_detach_target_by_id(ws_url: str, target_id: str) -> dict[str, Any]:
+        box: dict[str, Any] = {}
+
+        async def _run() -> dict[str, Any]:
+            async with ClientSession() as client:
+                async with client.ws_connect(ws_url) as ws:
+                    await ws.send_json(
+                        {
+                            "id": 42,
+                            "method": "Target.detachFromTarget",
+                            "params": {"targetId": target_id},
+                        }
+                    )
+                    while True:
+                        msg = await asyncio.wait_for(ws.receive_json(), timeout=5.0)
+                        if isinstance(msg, dict) and msg.get("id") == 42:
+                            return msg
+
+        def _thread_main() -> None:
+            try:
+                box["reply"] = asyncio.run(_run())
+            except BaseException as exc:  # noqa: BLE001
+                box["error"] = exc
+
+        t = threading.Thread(target=_thread_main, daemon=True)
+        t.start()
+        t.join(timeout=15.0)
+        if t.is_alive():
+            raise TimeoutError("Target.detachFromTarget WS probe timed out")
+        if "error" in box:
+            raise box["error"]
+        return box["reply"]
+
+    try:
+        session.start()
+        session.arm_live_web_guard(policy)
+        assert session._guard_browser_session_id
+
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(session.proxy.authed_http_url)
+            try:
+                assert browser.contexts, "Playwright connect_over_cdp returned no browser contexts"
+                ctx = browser.contexts[0]
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+
+                # 1. Playwright navigates cleanly and opens the popup (which immediately fires POST /api/popup-write-1).
+                page.goto(
+                    f"http://allowed.example.com:{port}/with-popup", wait_until="load"
+                )
+                with page.expect_popup(timeout=10_000) as popup_info:
+                    page.click("#open-popup")
+                popup = popup_info.value
+                popup.wait_for_load_state("load", timeout=10_000)
+
+                popup_results: list[dict[str, Any]] = []
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    val = page.evaluate("window.__popupResults")
+                    if isinstance(val, list) and len(val) >= 1:
+                        popup_results = val
+                        break
+                    time.sleep(0.1)
+                assert len(popup_results) >= 1, "popup did not report initial POST outcome"
+                assert popup_results[0].get("seq") == 1
+                assert popup_results[0].get("status") == 403
+                assert json.loads(str(popup_results[0].get("body") or "{}")) == {
+                    "error": "write_blocked"
+                }
+                assert received_writes == []
+
+                # 2. Target.detachFromTarget {targetId: popup_tid} over CdpProxy is refused with fetch_domain_locked.
+                assert session._transport is not None
+                targets = (
+                    session._transport.call("Target.getTargets", {}, timeout=5.0).get(
+                        "targetInfos"
+                    )
+                    or []
+                )
+                popup_tids = [
+                    str(info.get("targetId") or "")
+                    for info in targets
+                    if "/popup-page" in str(info.get("url") or "")
+                ]
+                assert len(popup_tids) >= 1, f"popup target missing from targets={targets!r}"
+                popup_tid = popup_tids[0]
+
+                detach_reply = _probe_detach_target_by_id(
+                    session.proxy.authed_ws_url, popup_tid
+                )
+                assert "error" in detach_reply
+                assert "fetch_domain_locked" in str(
+                    detach_reply["error"].get("message") or ""
+                )
+
+                # 3. Playwright triggers a second POST inside the popup -> STILL blocked with 403 write_blocked!
+                popup.click("#post-btn")
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    val = page.evaluate("window.__popupResults")
+                    if isinstance(val, list) and len(val) >= 2:
+                        popup_results = val
+                        break
+                    time.sleep(0.1)
+                assert len(popup_results) >= 2, "popup did not report second POST outcome"
+                assert popup_results[1].get("seq") == 2
+                assert popup_results[1].get("status") == 403
+                assert json.loads(str(popup_results[1].get("body") or "{}")) == {
+                    "error": "write_blocked"
+                }
+                assert received_writes == []
+            finally:
+                browser.close()
+
+        snap = session.snapshot()
+        assert snap["refusal_counts"].get("write_blocked", 0) >= 2
+        assert snap["refusal_counts"].get("fetch_domain_locked", 0) >= 1
     finally:
         session.close()
         server.shutdown()

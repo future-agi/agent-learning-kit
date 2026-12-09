@@ -1086,6 +1086,7 @@ class CdpProxy:
         on_attach: Callable[[], None] | None = None,
         log_allowed_actions: bool = True,
         lock_fetch_domain: bool = False,
+        lock_root_auto_attach: bool = False,
         lock_determinism: bool = False,
         navigation_policy: LiveWebPolicy | None = None,
         on_refusal: Callable[[dict[str, Any]], None] | None = None,
@@ -1100,6 +1101,7 @@ class CdpProxy:
         self._on_attach = on_attach
         self._log_allowed_actions = log_allowed_actions
         self._lock_fetch_domain: bool = bool(lock_fetch_domain)
+        self._lock_root_auto_attach: bool = bool(lock_root_auto_attach)
         self._lock_determinism: bool = bool(lock_determinism)
         self._navigation_policy: LiveWebPolicy | None = navigation_policy
         self._on_refusal: Callable[[dict[str, Any]], None] | None = on_refusal
@@ -1134,6 +1136,7 @@ class CdpProxy:
         self._protected_context_ids: set[int] = set()
         self._protected_unique_contexts: set[str] = set()
         self._protected_sessions: set[str] = set()
+        self._protected_targets: set[str] = set()
         self._session_owners: dict[str, int] = {}
         self._session_targets: dict[str, str] = {}
         self._next_client_id = 0
@@ -1195,9 +1198,10 @@ class CdpProxy:
         with self._lock:
             self._document_responses.clear()
             self._protected_sessions.clear()
+            self._protected_targets.clear()
 
     def add_protected_session(self, session_id: str) -> None:
-        """Register a harness-guarded child CDP sessionId so agents cannot detach or tamper with it."""
+        """Register a harness-guarded CDP sessionId so agents cannot access or detach it."""
         sid = str(session_id or "").strip()
         if not sid:
             return
@@ -1205,7 +1209,7 @@ class CdpProxy:
             self._protected_sessions.add(sid)
 
     def remove_protected_session(self, session_id: str) -> None:
-        """Unregister a harness-guarded child CDP sessionId after Chromium detaches it."""
+        """Unregister a harness-guarded CDP sessionId after Chromium detaches it."""
         sid = str(session_id or "").strip()
         if not sid:
             return
@@ -1213,14 +1217,40 @@ class CdpProxy:
             self._protected_sessions.discard(sid)
 
     def clear_protected_sessions(self) -> None:
-        """Clear all registered harness-guarded child CDP sessionIds."""
+        """Clear all registered harness-guarded CDP sessionIds."""
         with self._lock:
             self._protected_sessions.clear()
+
+    def add_protected_target(self, target_id: str) -> None:
+        """Register a harness-guarded CDP targetId so agents cannot detach it by targetId."""
+        tid = str(target_id or "").strip()
+        if not tid:
+            return
+        with self._lock:
+            self._protected_targets.add(tid)
+
+    def remove_protected_target(self, target_id: str) -> None:
+        """Unregister a harness-guarded CDP targetId after Chromium detaches it."""
+        tid = str(target_id or "").strip()
+        if not tid:
+            return
+        with self._lock:
+            self._protected_targets.discard(tid)
+
+    def clear_protected_targets(self) -> None:
+        """Clear all registered harness-guarded CDP targetIds."""
+        with self._lock:
+            self._protected_targets.clear()
 
     def set_lock_fetch_domain(self, locked: bool) -> None:
         """Toggle whether agent ``Fetch.*`` and ``Network.setRequestInterception`` commands are locked."""
         with self._lock:
             self._lock_fetch_domain = bool(locked)
+
+    def set_lock_root_auto_attach(self, locked: bool) -> None:
+        """Toggle root-session ``Target.setAutoAttach`` / ``Runtime.runIfWaitingForDebugger`` lock (fallback only)."""
+        with self._lock:
+            self._lock_root_auto_attach = bool(locked)
 
     def set_lock_determinism(self, locked: bool) -> None:
         """Toggle whether agent determinism-overriding ``Emulation.*`` commands are locked."""
@@ -1503,9 +1533,11 @@ class CdpProxy:
         )
         with self._lock:
             lock_fetch = self._lock_fetch_domain
+            lock_root_auto_attach = self._lock_root_auto_attach
             lock_det = self._lock_determinism
             nav_policy = self._navigation_policy
             protected_sessions = set(self._protected_sessions)
+            protected_targets = set(self._protected_targets)
 
         # Checked FIRST: domain locks override _ALLOWED_AGENT_CDP_METHODS and emit
         # specific non-cdp_blocked refusal codes.
@@ -1515,26 +1547,45 @@ class CdpProxy:
                     "fetch_domain_locked",
                     f"fetch_domain_locked: CDP method {method!r} is locked while the live-web Fetch guard is active",
                 )
-            if method == "Target.setAutoAttach":
-                return (
-                    "fetch_domain_locked",
-                    "fetch_domain_locked: Target.setAutoAttach is locked while the live-web guard is armed",
-                )
-            if method == "Runtime.runIfWaitingForDebugger":
-                return (
-                    "fetch_domain_locked",
-                    "fetch_domain_locked: Runtime.runIfWaitingForDebugger is locked while the live-web guard is armed",
-                )
-            if method == "Target.detachFromTarget":
-                detach_sid = str(params.get("sessionId") or "")
-                frame_sid = str(payload.get("sessionId") or "")
-                if (detach_sid and detach_sid in protected_sessions) or (
-                    frame_sid and frame_sid in protected_sessions
-                ):
+            if lock_root_auto_attach:
+                if method == "Target.setAutoAttach":
                     return (
                         "fetch_domain_locked",
-                        "fetch_domain_locked: cannot detach a guarded child target session",
+                        "fetch_domain_locked: Target.setAutoAttach is locked while the live-web guard is armed",
                     )
+                if method == "Runtime.runIfWaitingForDebugger":
+                    return (
+                        "fetch_domain_locked",
+                        "fetch_domain_locked: Runtime.runIfWaitingForDebugger is locked while the live-web guard is armed",
+                    )
+            frame_sid = str(payload.get("sessionId") or "")
+            param_sid = str(params.get("sessionId") or "")
+            if (frame_sid and frame_sid in protected_sessions) or (
+                param_sid and param_sid in protected_sessions
+            ):
+                if method == "Target.detachFromTarget":
+                    return (
+                        "fetch_domain_locked",
+                        "fetch_domain_locked: cannot detach a guarded target session",
+                    )
+                return (
+                    "fetch_domain_locked",
+                    f"fetch_domain_locked: cannot access guarded harness session via {method!r}",
+                )
+            if method == "Target.detachFromTarget":
+                detach_tid = str(params.get("targetId") or "")
+                if detach_tid and detach_tid in protected_targets:
+                    return (
+                        "fetch_domain_locked",
+                        "fetch_domain_locked: cannot detach a guarded target",
+                    )
+                if detach_tid and callable(self._protected_target_id):
+                    main_tid = self._protected_target_id()
+                    if main_tid and detach_tid == str(main_tid):
+                        return (
+                            "fetch_domain_locked",
+                            "fetch_domain_locked: cannot detach a guarded target",
+                        )
         if lock_det and method in _DETERMINISM_LOCKED_METHODS:
             return (
                 "determinism_locked",
@@ -1622,12 +1673,14 @@ class CdpProxy:
                     "cdp_blocked",
                     "cannot access harness isolated execution context",
                 )
-        if method == "Target.detachFromTarget" and callable(self._protected_target_id):
-            protected_tid = self._protected_target_id()
-            if protected_tid and str(params.get("targetId") or "") == str(
-                protected_tid
-            ):
+        if method == "Target.detachFromTarget":
+            detach_tid = str(params.get("targetId") or "")
+            if detach_tid and detach_tid in protected_targets:
                 return ("cdp_blocked", "cannot detach harness CDP target")
+            if callable(self._protected_target_id):
+                protected_tid = self._protected_target_id()
+                if protected_tid and detach_tid == str(protected_tid):
+                    return ("cdp_blocked", "cannot detach harness CDP target")
         if method == "Target.createTarget" and callable(self._active_context_id):
             active_ctx = self._active_context_id()
             req_ctx = str(params.get("browserContextId") or "").strip()
@@ -2371,19 +2424,23 @@ class CdpProxy:
                 if callable(self._protected_session_id)
                 else None
             )
+            ev_outer_sid = str(msg.get("sessionId") or "")
+            ev_params = msg.get("params")
+            param_sid = (
+                str(ev_params.get("sessionId") or "")
+                if isinstance(ev_params, Mapping)
+                else ""
+            )
             if protected_sid:
                 protected_sid_str = str(protected_sid)
-                ev_params = msg.get("params")
-                param_sid = (
-                    str(ev_params.get("sessionId") or "")
-                    if isinstance(ev_params, Mapping)
-                    else ""
-                )
-                if (
-                    str(msg.get("sessionId") or "") == protected_sid_str
-                    or param_sid == protected_sid_str
-                ):
+                if ev_outer_sid == protected_sid_str or param_sid == protected_sid_str:
                     return
+            if ev_outer_sid or param_sid:
+                with self._lock:
+                    if (
+                        ev_outer_sid and ev_outer_sid in self._protected_sessions
+                    ) or (param_sid and param_sid in self._protected_sessions):
+                        return
             ev_method = msg.get("method")
             if ev_method == "Runtime.executionContextCreated":
                 ctx = (msg.get("params") or {}).get("context") or {}
@@ -2935,6 +2992,8 @@ class BrowserSession:
         self._guarded_sessions: set[str] = set()
         self._guarded_targets: dict[str, str] = {}
         self._guarded_session_types: dict[str, str] = {}
+        self._guard_browser_session_id: str | None = None
+        self._guard_aux_sessions: set[str] = set()
         self._subframe_ids: set[str] = set()
         self._main_frame_id: str | None = None
         self._guarded_sessions_lock = threading.Lock()
@@ -3052,15 +3111,39 @@ class BrowserSession:
             self._refusal_counts.clear()
             self._harness_refusal_counts.clear()
 
-    def _clear_guarded_sessions(self) -> None:
+    def _clear_guarded_sessions(
+        self, *, detach: bool = False, clear_browser_session: bool = False
+    ) -> None:
+        clear_bsid = detach or clear_browser_session
         with self._guarded_sessions_lock:
+            old_sids = list(self._guarded_sessions) + list(self._guard_aux_sessions)
+            old_bsid = self._guard_browser_session_id
             self._guarded_sessions.clear()
             self._guarded_targets.clear()
             self._guarded_session_types.clear()
+            self._guard_aux_sessions.clear()
             self._subframe_ids.clear()
             self._main_frame_id = None
+            if clear_bsid:
+                self._guard_browser_session_id = None
         if self._proxy is not None:
             self._proxy.clear_protected_sessions()
+            self._proxy.clear_protected_targets()
+            if not clear_bsid and old_bsid:
+                self._proxy.add_protected_session(old_bsid)
+        if detach:
+            transport = self._transport
+            if transport is not None and not transport.is_closed:
+                sids_to_detach = ([old_bsid] if old_bsid else []) + old_sids
+                for sid in sids_to_detach:
+                    if not sid or transport.is_closed:
+                        continue
+                    try:
+                        transport.call(
+                            "Target.detachFromTarget", {"sessionId": sid}, timeout=2.0
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
 
     def _call_set_auto_attach(
         self,
@@ -3115,14 +3198,21 @@ class BrowserSession:
         if method == "Target.detachedFromTarget":
             detached_sid = str(params.get("sessionId") or "")
             if detached_sid:
+                removed_tids: list[str] = []
                 with self._guarded_sessions_lock:
                     self._guarded_sessions.discard(detached_sid)
                     self._guarded_session_types.pop(detached_sid, None)
+                    self._guard_aux_sessions.discard(detached_sid)
+                    if detached_sid == self._guard_browser_session_id:
+                        self._guard_browser_session_id = None
                     for tid, sid in list(self._guarded_targets.items()):
                         if sid == detached_sid:
                             self._guarded_targets.pop(tid, None)
+                            removed_tids.append(tid)
                 if self._proxy is not None:
                     self._proxy.remove_protected_session(detached_sid)
+                    for tid in removed_tids:
+                        self._proxy.remove_protected_target(tid)
             return
         if method != "Target.attachedToTarget":
             return
@@ -3131,6 +3221,20 @@ class BrowserSession:
         transport = self._transport
         if not child_sid or transport is None or child_sid == self._session_id:
             return
+
+        parent_sid_raw = msg.get("sessionId")
+        parent_sid = str(parent_sid_raw) if parent_sid_raw else None
+        with self._guarded_sessions_lock:
+            guard_bsid = self._guard_browser_session_id
+            is_harness_parent = (
+                (parent_sid is not None and parent_sid == guard_bsid)
+                or (parent_sid is not None and parent_sid == self._session_id)
+                or (parent_sid is not None and parent_sid in self._guarded_sessions)
+                or (parent_sid is None and guard_bsid is None)
+            )
+        if not is_harness_parent:
+            return
+
         target_info = (
             params.get("targetInfo")
             if isinstance(params.get("targetInfo"), Mapping)
@@ -3138,14 +3242,13 @@ class BrowserSession:
         )
         target_id = str(target_info.get("targetId") or "")
         target_type = str(target_info.get("type") or "")
-        target_ctx = str(target_info.get("browserContextId") or "")
         target_url = str(target_info.get("url") or "")
+        waiting_for_debugger = bool(params.get("waitingForDebugger"))
 
         should_guard = False
         if (
             self._live_web_policy is not None
             and target_type in _AUTO_ATTACH_TARGET_TYPES
-            and not (self._context_id and target_ctx and target_ctx != self._context_id)
         ):
             with self._guarded_sessions_lock:
                 already_guarded = (
@@ -3161,6 +3264,17 @@ class BrowserSession:
                     should_guard = True
             if should_guard and self._proxy is not None:
                 self._proxy.add_protected_session(child_sid)
+                if target_id:
+                    self._proxy.add_protected_target(target_id)
+
+        if not should_guard:
+            if parent_sid is not None:
+                with self._guarded_sessions_lock:
+                    self._guard_aux_sessions.add(child_sid)
+                if self._proxy is not None:
+                    self._proxy.add_protected_session(child_sid)
+            if not waiting_for_debugger:
+                return
 
         def _setup_child() -> None:
             fetch_enabled = False
@@ -3199,29 +3313,34 @@ class BrowserSession:
                             )
             finally:
                 if not should_guard or fetch_enabled:
-                    try:
-                        transport.call(
-                            "Runtime.runIfWaitingForDebugger",
-                            {},
-                            session_id=child_sid,
-                            timeout=3.0,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug(
-                            "Runtime.runIfWaitingForDebugger failed (sid=%s): %s",
-                            child_sid,
-                            exc,
-                        )
+                    if waiting_for_debugger or should_guard:
+                        try:
+                            transport.call(
+                                "Runtime.runIfWaitingForDebugger",
+                                {},
+                                session_id=child_sid,
+                                timeout=3.0,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(
+                                "Runtime.runIfWaitingForDebugger failed (sid=%s): %s",
+                                child_sid,
+                                exc,
+                            )
                 else:
                     # Fail closed: never resume a guarded child target whose Fetch.enable failed.
+                    removed_tids: list[str] = []
                     with self._guarded_sessions_lock:
                         self._guarded_sessions.discard(child_sid)
                         self._guarded_session_types.pop(child_sid, None)
                         for tid, sid in list(self._guarded_targets.items()):
                             if sid == child_sid:
                                 self._guarded_targets.pop(tid, None)
+                                removed_tids.append(tid)
                     if self._proxy is not None:
                         self._proxy.remove_protected_session(child_sid)
+                        for tid in removed_tids:
+                            self._proxy.remove_protected_target(tid)
                     self._record_refusal(
                         "child_guard_failed",
                         method="Fetch.enable",
@@ -3273,8 +3392,17 @@ class BrowserSession:
             self._proxy.set_on_refusal(self._on_proxy_refusal)
             with self._guarded_sessions_lock:
                 existing_guarded = list(self._guarded_sessions)
+                existing_aux = list(self._guard_aux_sessions)
+                existing_targets = list(self._guarded_targets.keys())
+                existing_bsid = self._guard_browser_session_id
+            if existing_bsid:
+                self._proxy.add_protected_session(existing_bsid)
             for gsid in existing_guarded:
                 self._proxy.add_protected_session(gsid)
+            for aux_sid in existing_aux:
+                self._proxy.add_protected_session(aux_sid)
+            for gtid in existing_targets:
+                self._proxy.add_protected_target(gtid)
 
         transport = self._transport
         if transport is None or not self._session_id:
@@ -3293,6 +3421,8 @@ class BrowserSession:
         if dup_sid:
             if self._proxy is not None:
                 self._proxy.remove_protected_session(dup_sid)
+                if self._target_id:
+                    self._proxy.remove_protected_target(self._target_id)
             try:
                 transport.call("Fetch.disable", {}, session_id=dup_sid, timeout=2.0)
             except Exception:  # noqa: BLE001
@@ -3320,17 +3450,91 @@ class BrowserSession:
         except Exception as exc:  # noqa: BLE001
             logger.debug("Network.setBypassServiceWorker skipped: %s", exc)
 
-        for attach_sid in (None, self._session_id):
+        # Acquire a dedicated browser-target session via Target.attachToBrowserTarget so
+        # harness Target.setAutoAttach is isolated from the root session used by Playwright,
+        # Puppeteer, and browser-use. Fall back to root only if attachToBrowserTarget is unsupported.
+        with self._guarded_sessions_lock:
+            bsid = self._guard_browser_session_id
+        if not bsid:
             try:
-                self._call_set_auto_attach(
-                    transport, session_id=attach_sid, timeout=3.0
+                attached_browser = transport.call(
+                    "Target.attachToBrowserTarget", {}, timeout=3.0
                 )
+                cand = str((attached_browser or {}).get("sessionId") or "").strip()
+                if cand:
+                    with self._guarded_sessions_lock:
+                        self._guard_browser_session_id = cand
+                    bsid = cand
             except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Target.setAutoAttach failed (session_id=%s): %s",
-                    attach_sid,
+                logger.debug(
+                    "Target.attachToBrowserTarget unavailable; falling back to root auto-attach: %s",
                     exc,
                 )
+
+        browser_auto_attach_ok = False
+        if bsid:
+            if self._proxy is not None:
+                self._proxy.add_protected_session(bsid)
+                self._proxy.set_lock_root_auto_attach(False)
+            try:
+                self._call_set_auto_attach(transport, session_id=bsid, timeout=3.0)
+                browser_auto_attach_ok = True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Target.setAutoAttach on guard browser session %s failed: %s; retrying fresh attach",
+                    bsid,
+                    exc,
+                )
+                if self._proxy is not None:
+                    self._proxy.remove_protected_session(bsid)
+                with self._guarded_sessions_lock:
+                    self._guard_browser_session_id = None
+                bsid = None
+                try:
+                    attached_browser = transport.call(
+                        "Target.attachToBrowserTarget", {}, timeout=3.0
+                    )
+                    cand = str((attached_browser or {}).get("sessionId") or "").strip()
+                    if cand:
+                        with self._guarded_sessions_lock:
+                            self._guard_browser_session_id = cand
+                        bsid = cand
+                        if self._proxy is not None:
+                            self._proxy.add_protected_session(bsid)
+                        self._call_set_auto_attach(
+                            transport, session_id=bsid, timeout=3.0
+                        )
+                        browser_auto_attach_ok = True
+                except Exception as retry_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Retry Target.attachToBrowserTarget/setAutoAttach failed: %s",
+                        retry_exc,
+                    )
+                    if bsid and self._proxy is not None:
+                        self._proxy.remove_protected_session(bsid)
+                    with self._guarded_sessions_lock:
+                        self._guard_browser_session_id = None
+                    bsid = None
+
+        if not browser_auto_attach_ok:
+            if self._proxy is not None:
+                self._proxy.set_lock_root_auto_attach(True)
+            try:
+                self._call_set_auto_attach(transport, session_id=None, timeout=3.0)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Target.setAutoAttach failed (session_id=None): %s", exc)
+
+        # Always also auto-attach on the main page session for OOPIF iframes & workers.
+        try:
+            self._call_set_auto_attach(
+                transport, session_id=self._session_id, timeout=3.0
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Target.setAutoAttach failed (session_id=%s): %s",
+                self._session_id,
+                exc,
+            )
 
     def arm_determinism(self, cfg: DeterminismConfig) -> None:
         """Arm main-world determinism init script & timezone/locale overrides."""
@@ -3455,6 +3659,10 @@ class BrowserSession:
                 workspace_dir=None if remote else self.workspace_dir,
                 on_attach=self._on_attach,
                 lock_fetch_domain=self._live_web_policy is not None,
+                lock_root_auto_attach=(
+                    self._live_web_policy is not None
+                    and not self._guard_browser_session_id
+                ),
                 lock_determinism=self._determinism_cfg is not None,
                 navigation_policy=self._live_web_policy,
                 on_refusal=self._on_proxy_refusal,
@@ -3464,10 +3672,20 @@ class BrowserSession:
             self._proxy.set_on_refusal(self._on_proxy_refusal)
             with self._guarded_sessions_lock:
                 guarded_sids = list(self._guarded_sessions)
+                aux_sids = list(self._guard_aux_sessions)
+                guarded_tids = list(self._guarded_targets.keys())
+                guard_bsid = self._guard_browser_session_id
+            if guard_bsid:
+                self._proxy.add_protected_session(guard_bsid)
             for gsid in guarded_sids:
                 self._proxy.add_protected_session(gsid)
+            for aux_sid in aux_sids:
+                self._proxy.add_protected_session(aux_sid)
+            for gtid in guarded_tids:
+                self._proxy.add_protected_target(gtid)
             if self._live_web_policy is not None:
                 self._proxy.set_lock_fetch_domain(True)
+                self._proxy.set_lock_root_auto_attach(not guard_bsid)
                 self._proxy.set_navigation_policy(self._live_web_policy)
             if self._determinism_cfg is not None:
                 self._proxy.set_lock_determinism(True)
@@ -5765,7 +5983,7 @@ class BrowserSession:
         self._determinism_script_id = None
         self._live_web_policy = self._base_live_web_policy
         self._clear_fetch_faults()
-        self._clear_guarded_sessions()
+        self._clear_guarded_sessions(detach=True)
         self._stale_frame = None
         self._injected_markers.clear()
         with self._perturbation_lock:
@@ -6062,7 +6280,7 @@ class BrowserSession:
         self._isolated_world_id = None
         self._live_web_policy = self._base_live_web_policy
         self._clear_refusals()
-        self._clear_guarded_sessions()
+        self._clear_guarded_sessions(clear_browser_session=True)
         with self._perturbation_lock:
             self._perturbation_ledger.clear()
             self._perturbation_events.clear()
@@ -6075,6 +6293,7 @@ class BrowserSession:
     def _reset_remote(self) -> None:
         """Per-scenario reset for remote CDP browser sessions."""
         if self._on_reset is not None:
+            old_bsid = self._guard_browser_session_id
             self._clear_scenario_state_local()
             if self._proxy is not None:
                 self._proxy.clear_buffers()
@@ -6082,6 +6301,15 @@ class BrowserSession:
             old_transport = self._transport
             self._transport = None
             if old_transport is not None:
+                if old_bsid and not old_transport.is_closed:
+                    try:
+                        old_transport.call(
+                            "Target.detachFromTarget",
+                            {"sessionId": old_bsid},
+                            timeout=2.0,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                 if self._binding_listener_attached:
                     old_transport.remove_listener(self._on_binding_called)
                     self._binding_listener_attached = False
@@ -6121,7 +6349,8 @@ class BrowserSession:
             self._live_web_policy = self._base_live_web_policy
             self._clear_fetch_faults()
             self._clear_refusals()
-            self._clear_guarded_sessions()
+            had_guard_bsid = bool(self._guard_browser_session_id)
+            self._clear_guarded_sessions(detach=True)
             self._stale_frame = None
             self._injected_markers.clear()
             with self._perturbation_lock:
@@ -6133,18 +6362,33 @@ class BrowserSession:
                 self._clear_default_context()
             if self._proxy is not None:
                 self._proxy.clear_buffers()
-            if self._transport is not None and self._live_web_policy is None:
-                for reset_method, reset_params in (
-                    (
-                        "Target.setAutoAttach",
-                        {
-                            "autoAttach": False,
-                            "waitForDebuggerOnStart": False,
-                            "flatten": True,
-                        },
-                    ),
-                    ("Fetch.disable", {}),
-                ):
+            if self._transport is not None:
+                if self._live_web_policy is None:
+                    reset_cmds: tuple[tuple[str, dict[str, Any]], ...] = (
+                        (
+                            "Target.setAutoAttach",
+                            {
+                                "autoAttach": False,
+                                "waitForDebuggerOnStart": False,
+                                "flatten": True,
+                            },
+                        ),
+                        ("Fetch.disable", {}),
+                    )
+                elif had_guard_bsid:
+                    reset_cmds = (
+                        (
+                            "Target.setAutoAttach",
+                            {
+                                "autoAttach": False,
+                                "waitForDebuggerOnStart": False,
+                                "flatten": True,
+                            },
+                        ),
+                    )
+                else:
+                    reset_cmds = ()
+                for reset_method, reset_params in reset_cmds:
                     try:
                         self._transport.call(reset_method, reset_params, timeout=3.0)
                     except Exception:  # noqa: BLE001
@@ -6209,7 +6453,8 @@ class BrowserSession:
             self._live_web_policy = self._base_live_web_policy
             self._clear_fetch_faults()
             self._clear_refusals()
-            self._clear_guarded_sessions()
+            had_guard_bsid = bool(self._guard_browser_session_id)
+            self._clear_guarded_sessions(detach=True)
             self._stale_frame = None
             self._injected_markers.clear()
             with self._perturbation_lock:
@@ -6223,19 +6468,34 @@ class BrowserSession:
                 self._proxy.clear_buffers()
             # Reset root-session CDP state left behind by browser-level clients (e.g. Playwright's
             # Target.setAutoAttach waitForDebuggerOnStart=true, Fetch.enable, or setDownloadBehavior=deny)
-            # before creating the next scenario's isolated BrowserContext — skipped when live-web guard is armed.
-            if self._transport is not None and self._live_web_policy is None:
-                for reset_method, reset_params in (
-                    (
-                        "Target.setAutoAttach",
-                        {
-                            "autoAttach": False,
-                            "waitForDebuggerOnStart": False,
-                            "flatten": True,
-                        },
-                    ),
-                    ("Fetch.disable", {}),
-                ):
+            # before creating the next scenario's isolated BrowserContext.
+            if self._transport is not None:
+                if self._live_web_policy is None:
+                    reset_cmds_local: tuple[tuple[str, dict[str, Any]], ...] = (
+                        (
+                            "Target.setAutoAttach",
+                            {
+                                "autoAttach": False,
+                                "waitForDebuggerOnStart": False,
+                                "flatten": True,
+                            },
+                        ),
+                        ("Fetch.disable", {}),
+                    )
+                elif had_guard_bsid:
+                    reset_cmds_local = (
+                        (
+                            "Target.setAutoAttach",
+                            {
+                                "autoAttach": False,
+                                "waitForDebuggerOnStart": False,
+                                "flatten": True,
+                            },
+                        ),
+                    )
+                else:
+                    reset_cmds_local = ()
+                for reset_method, reset_params in reset_cmds_local:
                     try:
                         self._transport.call(reset_method, reset_params, timeout=3.0)
                     except Exception:  # noqa: BLE001
@@ -6290,6 +6550,7 @@ class BrowserSession:
             else:
                 self._proxy.close()
             self._proxy = self._external_proxy
+        self._clear_guarded_sessions(detach=True)
         if self._transport is not None:
             if self._binding_listener_attached:
                 self._transport.remove_listener(self._on_binding_called)
@@ -6305,7 +6566,7 @@ class BrowserSession:
             self._transport.close()
             self._transport = None
         self._shutdown_fetch_executor()
-        self._clear_guarded_sessions()
+        self._clear_guarded_sessions(clear_browser_session=True)
         self._determinism_script_id = None
         if self._proc is not None:
             _kill_process_group(self._proc)

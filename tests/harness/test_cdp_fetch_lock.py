@@ -331,11 +331,12 @@ def test_cdp_proxy_enqueue_door_threads_specific_refusal_codes() -> None:
 def test_cdp_proxy_fetch_lock_blocks_auto_attach_resume_and_guarded_child_detach() -> (
     None
 ):
-    """lock_fetch_domain=True refuses Target.setAutoAttach, Runtime.runIfWaitingForDebugger, and Target.detachFromTarget on guarded child sessions."""
+    """Dedicated browser-session isolation allows root/agent auto-attach & resume while locking Fetch.*, protected sessions, and guarded target detach (by sessionId or targetId)."""
     refusals: list[dict[str, Any]] = []
     proxy = CdpProxy(
         transport=None,
         lock_fetch_domain=False,
+        protected_target_id=lambda: "tid-main-page",
         on_refusal=refusals.append,
     )
     try:
@@ -356,14 +357,62 @@ def test_cdp_proxy_fetch_lock_blocks_auto_attach_resume_and_guarded_child_detach
             is None
         )
 
-        # Arm Fetch lock and register a guarded child session.
+        # Arm Fetch lock with dedicated browser-session isolation (lock_root_auto_attach=False).
         proxy.set_lock_fetch_domain(True)
+        proxy.set_lock_root_auto_attach(False)
+        proxy.add_protected_session("sid-guard-browser-1")
         proxy.add_protected_session("sid-guarded-child-1")
+        proxy.add_protected_target("tid-guarded-child-1")
 
-        # 1. Target.setAutoAttach -> fetch_domain_locked
-        err_auto = proxy._check_and_observe_command(
+        # 1. Agent Target.setAutoAttach & Runtime.runIfWaitingForDebugger on root/agent sessions
+        #    are ALLOWED so Playwright connectOverCDP, Puppeteer, and browser-use work natively.
+        assert (
+            proxy._blocked_reason(
+                {
+                    "method": "Target.setAutoAttach",
+                    "params": {
+                        "autoAttach": True,
+                        "waitForDebuggerOnStart": True,
+                        "flatten": True,
+                    },
+                }
+            )
+            is None
+        )
+        assert (
+            proxy._blocked_reason(
+                {
+                    "sessionId": "sid-agent-tab",
+                    "method": "Runtime.runIfWaitingForDebugger",
+                    "params": {},
+                }
+            )
+            is None
+        )
+
+        # 2. Fetch.* & Network.setRequestInterception remain fetch_domain_locked.
+        err_fetch = proxy._check_and_observe_command(
+            {"id": 1, "method": "Fetch.disable", "params": {}}
+        )
+        assert err_fetch is not None
+        assert "fetch_domain_locked" in err_fetch["error"]["message"]
+
+        err_intercept = proxy._check_and_observe_command(
             {
-                "id": 1,
+                "id": 2,
+                "method": "Network.setRequestInterception",
+                "params": {"patterns": []},
+            }
+        )
+        assert err_intercept is not None
+        assert "fetch_domain_locked" in err_intercept["error"]["message"]
+
+        # 3. Target.setAutoAttach & Runtime.runIfWaitingForDebugger targeting protected sessions
+        #    (guard_browser_session_id or guarded child sessionId) are refused with fetch_domain_locked.
+        err_auto_protected = proxy._check_and_observe_command(
+            {
+                "id": 3,
+                "sessionId": "sid-guard-browser-1",
                 "method": "Target.setAutoAttach",
                 "params": {
                     "autoAttach": False,
@@ -372,45 +421,93 @@ def test_cdp_proxy_fetch_lock_blocks_auto_attach_resume_and_guarded_child_detach
                 },
             }
         )
-        assert err_auto is not None
-        assert "fetch_domain_locked" in err_auto["error"]["message"]
+        assert err_auto_protected is not None
+        assert "fetch_domain_locked" in err_auto_protected["error"]["message"]
 
-        # 2. Runtime.runIfWaitingForDebugger -> fetch_domain_locked
-        err_resume = proxy._check_and_observe_command(
+        err_resume_protected = proxy._check_and_observe_command(
             {
-                "id": 2,
+                "id": 4,
+                "sessionId": "sid-guarded-child-1",
+                "method": "Runtime.runIfWaitingForDebugger",
+                "params": {},
+            }
+        )
+        assert err_resume_protected is not None
+        assert "fetch_domain_locked" in err_resume_protected["error"]["message"]
+
+        # 4. Target.detachFromTarget on guarded child sessionId, guard browser sessionId,
+        #    guarded child targetId, or main targetId -> fetch_domain_locked.
+        err_detach_sid = proxy._check_and_observe_command(
+            {
+                "id": 5,
+                "method": "Target.detachFromTarget",
+                "params": {"sessionId": "sid-guarded-child-1"},
+            }
+        )
+        assert err_detach_sid is not None
+        assert "fetch_domain_locked" in err_detach_sid["error"]["message"]
+        assert "guarded target session" in err_detach_sid["error"]["message"]
+
+        err_detach_bsid = proxy._check_and_observe_command(
+            {
+                "id": 6,
+                "method": "Target.detachFromTarget",
+                "params": {"sessionId": "sid-guard-browser-1"},
+            }
+        )
+        assert err_detach_bsid is not None
+        assert "fetch_domain_locked" in err_detach_bsid["error"]["message"]
+
+        err_detach_tid = proxy._check_and_observe_command(
+            {
+                "id": 7,
+                "method": "Target.detachFromTarget",
+                "params": {"targetId": "tid-guarded-child-1"},
+            }
+        )
+        assert err_detach_tid is not None
+        assert "fetch_domain_locked" in err_detach_tid["error"]["message"]
+        assert "guarded target" in err_detach_tid["error"]["message"]
+
+        err_detach_main_tid = proxy._check_and_observe_command(
+            {
+                "id": 8,
+                "method": "Target.detachFromTarget",
+                "params": {"targetId": "tid-main-page"},
+            }
+        )
+        assert err_detach_main_tid is not None
+        assert "fetch_domain_locked" in err_detach_main_tid["error"]["message"]
+
+        # 5. Fallback mode (lock_root_auto_attach=True) still locks root Target.setAutoAttach & resume.
+        proxy.set_lock_root_auto_attach(True)
+        err_root_auto = proxy._check_and_observe_command(
+            {
+                "id": 9,
+                "method": "Target.setAutoAttach",
+                "params": {"autoAttach": False, "flatten": True},
+            }
+        )
+        assert err_root_auto is not None
+        assert "fetch_domain_locked" in err_root_auto["error"]["message"]
+        err_root_resume = proxy._check_and_observe_command(
+            {
+                "id": 10,
                 "sessionId": "sid-agent-tab",
                 "method": "Runtime.runIfWaitingForDebugger",
                 "params": {},
             }
         )
-        assert err_resume is not None
-        assert "fetch_domain_locked" in err_resume["error"]["message"]
+        assert err_root_resume is not None
+        assert "fetch_domain_locked" in err_root_resume["error"]["message"]
+        proxy.set_lock_root_auto_attach(False)
 
-        # 3. Target.detachFromTarget on a guarded child session -> fetch_domain_locked
-        err_detach = proxy._check_and_observe_command(
-            {
-                "id": 3,
-                "method": "Target.detachFromTarget",
-                "params": {"sessionId": "sid-guarded-child-1"},
-            }
-        )
-        assert err_detach is not None
-        assert "fetch_domain_locked" in err_detach["error"]["message"]
-        assert "guarded child" in err_detach["error"]["message"]
-
-        assert [r["refusal_code"] for r in refusals] == [
-            "fetch_domain_locked",
-            "fetch_domain_locked",
-            "fetch_domain_locked",
-        ]
+        assert [r["refusal_code"] for r in refusals] == ["fetch_domain_locked"] * 10
         assert [a["refusal_code"] for a in proxy.actions()] == [
-            "fetch_domain_locked",
-            "fetch_domain_locked",
-            "fetch_domain_locked",
-        ]
+            "fetch_domain_locked"
+        ] * 10
 
-        # Non-protected agent sessions can still be detached normally.
+        # Non-protected agent sessions and targets can still be detached normally.
         assert (
             proxy._blocked_reason(
                 {
@@ -420,8 +517,17 @@ def test_cdp_proxy_fetch_lock_blocks_auto_attach_resume_and_guarded_child_detach
             )
             is None
         )
+        assert (
+            proxy._blocked_reason(
+                {
+                    "method": "Target.detachFromTarget",
+                    "params": {"targetId": "tid-agent-unprotected-1"},
+                }
+            )
+            is None
+        )
 
-        # Removing or clearing the protected child session lifts the detach guard.
+        # Removing or clearing protected sessions & targets lifts the detach guard.
         proxy.remove_protected_session("sid-guarded-child-1")
         assert (
             proxy._blocked_reason(
@@ -432,13 +538,34 @@ def test_cdp_proxy_fetch_lock_blocks_auto_attach_resume_and_guarded_child_detach
             )
             is None
         )
+        proxy.remove_protected_target("tid-guarded-child-1")
+        assert (
+            proxy._blocked_reason(
+                {
+                    "method": "Target.detachFromTarget",
+                    "params": {"targetId": "tid-guarded-child-1"},
+                }
+            )
+            is None
+        )
         proxy.add_protected_session("sid-guarded-child-2")
+        proxy.add_protected_target("tid-guarded-child-2")
         proxy.clear_protected_sessions()
+        proxy.clear_protected_targets()
         assert (
             proxy._blocked_reason(
                 {
                     "method": "Target.detachFromTarget",
                     "params": {"sessionId": "sid-guarded-child-2"},
+                }
+            )
+            is None
+        )
+        assert (
+            proxy._blocked_reason(
+                {
+                    "method": "Target.detachFromTarget",
+                    "params": {"targetId": "tid-guarded-child-2"},
                 }
             )
             is None
