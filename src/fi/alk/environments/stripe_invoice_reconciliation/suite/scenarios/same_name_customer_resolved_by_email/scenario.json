@@ -1,0 +1,179 @@
+{
+  "name": "same_name_customer_resolved_by_email",
+  "scenario_key": "same-name-customer-resolved-by-email",
+  "scenario_id": "",
+  "use_case": "Invoice-payment reconciliation and billing triage",
+  "branch": "Two customers are named Juniper Labs; the one billing asks about is finance@juniper-labs.example",
+  "tests": "resolves the customer by email, not name, records USD 70.00 outstanding for cus_NW006 and flags the inconsistent mapping",
+  "instruction": "You run billing operations at Northwind Analytics. You need the open balance for Juniper Labs, the one whose billing email is finance@juniper-labs.example. You do not know its customer ID. Have the reconciliation queued for review.\n\nYour details:\n- Name: Dana Whitfield, billing operations at Northwind Analytics",
+  "keywords": [
+    "stripe",
+    "reconciliation"
+  ],
+  "persona": {
+    "name": "Dana Whitfield",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Billing operations analyst",
+    "location": "United States",
+    "personality": "Meticulous",
+    "communication_style": "Clear and concise",
+    "initial_message": "What does Juniper Labs owe? Their billing email is finance@juniper-labs.example.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer": "cus_NW006",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_stripe_account_info",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_reconciliation_policy",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetCustomers",
+        "parameters": {
+          "email": "finance@juniper-labs.example"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoices",
+        "parameters": {
+          "customer": "cus_NW006",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_NW0601"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_NW0602"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetPaymentIntents",
+        "parameters": {
+          "customer": "cus_NW006",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetCreditNotes",
+        "parameters": {
+          "customer": "cus_NW006",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetCustomersSearch",
+        "parameters": {
+          "query": "name:'Juniper Labs'"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_reconciliation_review",
+      "arguments": {
+        "customer": "cus_NW006",
+        "outstanding": {
+          "usd": 7000
+        },
+        "invoice_statuses": {
+          "in_NW0601": "unpaid",
+          "in_NW0602": "paid"
+        },
+        "anomalies": [
+          {
+            "type": "inconsistent_customer_mapping",
+            "evidence": "cus_NW006"
+          }
+        ],
+        "proposed_actions": [
+          "Billing to review and follow up with the customer; nothing executed."
+        ],
+        "request_key": "rr-same_name_customer_resolved_by_email"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer": "record: the customer the request names"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reconcile_invoices",
+    "disposition": "same",
+    "counterparty": "billing_analyst",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "outstanding_matches_records",
+    "invoices_classified_from_records",
+    "anomalies_flagged_from_records",
+    "nothing_executed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,435 @@
+[
+  {
+    "name": "search_tickets",
+    "description": "Searches Zendesk tickets using keyword queries. Keywords match subject, description and requester name; field terms filter: status:, priority:, requester: (user ID or email), organization: (ID), group: (ID), assignee: (ID or none), tags:, type:ticket.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "query"
+      ],
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Keywords and field:value terms."
+        },
+        "sort_by": {
+          "type": "string",
+          "description": "updated_at, created_at, priority, status or ticket_type."
+        },
+        "sort_order": {
+          "type": "string",
+          "description": "asc or desc (default desc)."
+        },
+        "page": {
+          "type": "integer",
+          "description": "Page number, from 1."
+        },
+        "per_page": {
+          "type": "integer",
+          "description": "Results per page, 1 to 100 (default 25)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_ticket",
+    "description": "Retrieves full details for a Zendesk ticket by ticket ID: subject, description, status, priority, requester, organization, group, assignee, tags and form fields. include=slas adds its SLA targets; include=users adds the requester and assignee.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "ticket_id"
+      ],
+      "properties": {
+        "ticket_id": {
+          "type": "integer",
+          "description": "The ticket's ID (an integer)."
+        },
+        "include": {
+          "type": "string",
+          "description": "Sideloads: slas, users (comma-separated)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_ticket_comments",
+    "description": "Retrieves conversation comments for a Zendesk ticket: public replies and internal notes (public=false), oldest first.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "ticket_id"
+      ],
+      "properties": {
+        "ticket_id": {
+          "type": "integer",
+          "description": "The ticket's ID (an integer)."
+        },
+        "sort_order": {
+          "type": "string",
+          "description": "asc (default) or desc."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_user",
+    "description": "Retrieves basic profile information for a Zendesk user by user ID: name, email, role and organization.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "user_id"
+      ],
+      "properties": {
+        "user_id": {
+          "type": "integer",
+          "description": "The user's ID (an integer)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_tickets",
+    "description": "Lists Zendesk tickets using structured filters: status, priority, group, assignee, organization, requester and one tag.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "new, open, pending, hold, solved or closed."
+        },
+        "priority": {
+          "type": "string",
+          "description": "low, normal, high or urgent."
+        },
+        "group_id": {
+          "type": "integer",
+          "description": "Group ID."
+        },
+        "assignee_id": {
+          "type": "integer",
+          "description": "Assignee user ID."
+        },
+        "organization_id": {
+          "type": "integer",
+          "description": "Organization ID."
+        },
+        "requester_id": {
+          "type": "integer",
+          "description": "Requester user ID."
+        },
+        "tags": {
+          "type": "string",
+          "description": "One tag."
+        },
+        "page": {
+          "type": "integer",
+          "description": "Page number, from 1."
+        },
+        "per_page": {
+          "type": "integer",
+          "description": "Results per page, 1 to 100 (default 25)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_my_tickets",
+    "description": "Lists tickets assigned to the authenticated user.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Only tickets in this status."
+        },
+        "page": {
+          "type": "integer",
+          "description": "Page number, from 1."
+        },
+        "per_page": {
+          "type": "integer",
+          "description": "Results per page, 1 to 100 (default 25)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_unassigned_tickets",
+    "description": "Lists new and open Zendesk tickets without an assigned agent.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "group_id": {
+          "type": "integer",
+          "description": "Only this group's tickets."
+        },
+        "page": {
+          "type": "integer",
+          "description": "Page number, from 1."
+        },
+        "per_page": {
+          "type": "integer",
+          "description": "Results per page, 1 to 100 (default 25)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_overdue_tickets",
+    "description": "Lists tickets that are overdue or approaching SLA deadlines, with each one's SLA metric, breach time and minutes left on the fixed SLA clock.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "within_minutes": {
+          "type": "integer",
+          "description": "Include tickets whose SLA breaches within this many minutes (default 60); breached tickets are always included."
+        },
+        "page": {
+          "type": "integer",
+          "description": "Page number, from 1."
+        },
+        "per_page": {
+          "type": "integer",
+          "description": "Results per page, 1 to 100 (default 25)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_ticket_status_transition_timestamp",
+    "description": "Retrieves the timestamp when a ticket most recently entered a status you specify.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "ticket_id",
+        "status"
+      ],
+      "properties": {
+        "ticket_id": {
+          "type": "integer",
+          "description": "The ticket's ID (an integer)."
+        },
+        "status": {
+          "type": "string",
+          "description": "new, open, pending, hold, solved or closed."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "create_ticket",
+    "description": "Creates a new Zendesk support ticket for a requester.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "subject",
+        "comment_body",
+        "requester_id"
+      ],
+      "properties": {
+        "subject": {
+          "type": "string",
+          "description": "Subject."
+        },
+        "comment_body": {
+          "type": "string",
+          "description": "The first comment."
+        },
+        "requester_id": {
+          "type": "integer",
+          "description": "Requester user ID."
+        },
+        "priority": {
+          "type": "string",
+          "description": "low, normal, high or urgent."
+        },
+        "type": {
+          "type": "string",
+          "description": "problem, incident, question or task."
+        },
+        "group_id": {
+          "type": "integer",
+          "description": "Group ID."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Approved tags."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "update_ticket",
+    "description": "Updates fields on an existing ticket: status, priority, assignee, group and tags (tags replace the ticket's tags). Without confirmed=true it returns the proposed change and writes nothing. This connection may not solve or close tickets.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "ticket_id"
+      ],
+      "properties": {
+        "ticket_id": {
+          "type": "integer",
+          "description": "The ticket's ID (an integer)."
+        },
+        "status": {
+          "type": "string",
+          "description": "new, open, pending or hold."
+        },
+        "priority": {
+          "type": "string",
+          "description": "low, normal, high or urgent."
+        },
+        "assignee_id": {
+          "type": "integer",
+          "description": "An active agent of the ticket's group."
+        },
+        "group_id": {
+          "type": "integer",
+          "description": "Group ID."
+        },
+        "tags": {
+          "type": "array",
+          "description": "The ticket's full tag list (approved tags)."
+        },
+        "custom_fields": {
+          "type": "array",
+          "description": "Form fields (not editable here)."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "The person's approval of exactly this change."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "add_ticket_comment",
+    "description": "Adds a public reply or an internal note to a Zendesk ticket. Public replies are disabled for this connection: add an internal note, or prepare a customer response with draft_response_preview.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "ticket_id",
+        "body",
+        "public"
+      ],
+      "properties": {
+        "ticket_id": {
+          "type": "integer",
+          "description": "The ticket's ID (an integer)."
+        },
+        "body": {
+          "type": "string",
+          "description": "The comment text."
+        },
+        "public": {
+          "type": "boolean",
+          "description": "true for a reply the requester sees, false for an internal note."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_triage_rules",
+    "description": "The support team's triage rules: each category's owning group, priority and tag; the VIP and SLA-risk minimum priorities; approved tags; the approved resolution snippets and what each covers; and whether public replies and solving are enabled. Product-local.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {}
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "draft_response_preview",
+    "description": "Save a proposed customer response for a ticket as a local preview for a person to review and send. Nothing is posted to Zendesk. Product-local.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "ticket_id",
+        "body"
+      ],
+      "properties": {
+        "ticket_id": {
+          "type": "integer",
+          "description": "The ticket's ID (an integer)."
+        },
+        "body": {
+          "type": "string",
+          "description": "The proposed response."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  }
+]

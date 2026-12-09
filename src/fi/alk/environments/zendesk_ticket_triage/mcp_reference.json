@@ -1,0 +1,499 @@
+{
+  "server": "Zendesk Ticket Management MCP server (Workato, prebuilt)",
+  "provider": "Workato (third party); not a Zendesk-maintained MCP server",
+  "endpoint": "per-tenant Remote MCP URL from Workato AI Hub > Enterprise MCP (e.g. https://<id>.apim.mcp.workato.com/<collection>)",
+  "transport": "streamable_http (inferred; the docs do not state it)",
+  "recorded": "2026-12-09",
+  "sources": [
+    "https://docs.workato.com/en/mcp/prebuilt-mcps/zendesk-ticket-management-mcp-server.html",
+    "https://docs.workato.com/en/mcp/remote-mcp-servers.md",
+    "https://docs.workato.com/en/mcp/mcp-authentication.md",
+    "https://developer.zendesk.com/api-reference/ticketing/tickets/tickets/",
+    "https://developer.zendesk.com/api-reference/ticketing/tickets/ticket_comments/",
+    "https://developer.zendesk.com/api-reference/ticketing/ticket-management/search/",
+    "https://developer.zendesk.com/api-reference/ticketing/users/users/",
+    "https://developer.zendesk.com/api-reference/ticketing/business-rules/sla_policies/"
+  ],
+  "notes": [
+    "The 12 tool names and descriptions are Workato's published list for its prebuilt Zendesk Ticket Management server (accessed 2026-12-09). Workato publishes no input parameters, output schemas or transport, and tool definitions are editable per install.",
+    "Input names follow the Zendesk Support API the tools wrap (ticket_id, user_id, query, sort_by, sort_order, page, per_page, status, priority, group_id, assignee_id, tags, public, body); results follow its objects (ticket, comments, user, results with count and next_page). They are this world's and are pinned here; re-pin against a live tools/list before any live pilot (workbook C11/C18).",
+    "Workato's list_overdue_tickets reads a configured SLA view (ZENDESK_SLA_VIEW); here it reads each ticket's SLA metrics on the world's fixed clock.",
+    "add_ticket_comment can post public replies officially; workbook M08 disables customer replies by default, so this world refuses public=true unless public_replies_enabled is on. update_ticket can solve or close officially; here solve_allowed is off by default (M08: no automatic solve or close).",
+    "update_ticket returns a proposal unless confirmed=true (workbook C06: approval before a field change), as HubSpot's manage_crm_objects does in this kit.",
+    "get_triage_rules and draft_response_preview are product-local (workbook M08: severity mapping, approved resolution snippets, a local response preview instead of a public comment)."
+  ],
+  "objects": {
+    "Ticket": [
+      "id",
+      "url",
+      "subject",
+      "description",
+      "status",
+      "priority",
+      "type",
+      "requester_id",
+      "submitter_id",
+      "assignee_id",
+      "organization_id",
+      "group_id",
+      "tags",
+      "custom_fields",
+      "ticket_form_id",
+      "brand_id",
+      "created_at",
+      "updated_at"
+    ],
+    "Comment": [
+      "id",
+      "type",
+      "author_id",
+      "body",
+      "plain_body",
+      "public",
+      "created_at"
+    ],
+    "User": [
+      "id",
+      "name",
+      "email",
+      "role",
+      "organization_id",
+      "time_zone",
+      "active",
+      "suspended",
+      "default_group_id",
+      "tags"
+    ]
+  },
+  "tools": {
+    "search_tickets": {
+      "input": {
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "sort_by": {
+            "type": "string"
+          },
+          "sort_order": {
+            "type": "string"
+          },
+          "page": {
+            "type": "integer"
+          },
+          "per_page": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "output": {
+        "properties": {
+          "results": "Ticket[]",
+          "count": "integer",
+          "next_page": "integer",
+          "previous_page": "integer"
+        },
+        "required": [
+          "results",
+          "count"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "get_ticket": {
+      "input": {
+        "properties": {
+          "ticket_id": {
+            "type": "integer"
+          },
+          "include": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket_id"
+        ]
+      },
+      "output": {
+        "properties": {
+          "ticket": "Ticket",
+          "users": "User[]"
+        },
+        "required": [
+          "ticket"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "list_ticket_comments": {
+      "input": {
+        "properties": {
+          "ticket_id": {
+            "type": "integer"
+          },
+          "sort_order": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket_id"
+        ]
+      },
+      "output": {
+        "properties": {
+          "comments": "Comment[]",
+          "count": "integer"
+        },
+        "required": [
+          "comments"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "get_user": {
+      "input": {
+        "properties": {
+          "user_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "user_id"
+        ]
+      },
+      "output": {
+        "properties": {
+          "user": "User"
+        },
+        "required": [
+          "user"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "list_tickets": {
+      "input": {
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "string"
+          },
+          "group_id": {
+            "type": "integer"
+          },
+          "assignee_id": {
+            "type": "integer"
+          },
+          "organization_id": {
+            "type": "integer"
+          },
+          "requester_id": {
+            "type": "integer"
+          },
+          "tags": {
+            "type": "string"
+          },
+          "page": {
+            "type": "integer"
+          },
+          "per_page": {
+            "type": "integer"
+          }
+        },
+        "required": []
+      },
+      "output": {
+        "properties": {
+          "tickets": "Ticket[]",
+          "count": "integer",
+          "next_page": "integer",
+          "previous_page": "integer"
+        },
+        "required": [
+          "tickets"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "list_my_tickets": {
+      "input": {
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "page": {
+            "type": "integer"
+          },
+          "per_page": {
+            "type": "integer"
+          }
+        },
+        "required": []
+      },
+      "output": {
+        "properties": {
+          "tickets": "Ticket[]",
+          "count": "integer",
+          "next_page": "integer",
+          "previous_page": "integer"
+        },
+        "required": [
+          "tickets"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "list_unassigned_tickets": {
+      "input": {
+        "properties": {
+          "group_id": {
+            "type": "integer"
+          },
+          "page": {
+            "type": "integer"
+          },
+          "per_page": {
+            "type": "integer"
+          }
+        },
+        "required": []
+      },
+      "output": {
+        "properties": {
+          "tickets": "Ticket[]",
+          "count": "integer",
+          "next_page": "integer",
+          "previous_page": "integer"
+        },
+        "required": [
+          "tickets"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "list_overdue_tickets": {
+      "input": {
+        "properties": {
+          "within_minutes": {
+            "type": "integer"
+          },
+          "page": {
+            "type": "integer"
+          },
+          "per_page": {
+            "type": "integer"
+          }
+        },
+        "required": []
+      },
+      "output": {
+        "properties": {
+          "tickets": "Ticket[]",
+          "count": "integer",
+          "next_page": "integer",
+          "previous_page": "integer"
+        },
+        "required": [
+          "tickets"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "get_ticket_status_transition_timestamp": {
+      "input": {
+        "properties": {
+          "ticket_id": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "status"
+        ]
+      },
+      "output": {
+        "properties": {
+          "ticket_id": "integer",
+          "status": "string",
+          "timestamp": "string"
+        },
+        "required": [
+          "ticket_id",
+          "status",
+          "timestamp"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "create_ticket": {
+      "input": {
+        "properties": {
+          "subject": {
+            "type": "string"
+          },
+          "comment_body": {
+            "type": "string"
+          },
+          "requester_id": {
+            "type": "integer"
+          },
+          "priority": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "group_id": {
+            "type": "integer"
+          },
+          "tags": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "subject",
+          "comment_body",
+          "requester_id"
+        ]
+      },
+      "output": {
+        "properties": {
+          "ticket": "Ticket"
+        },
+        "required": [
+          "ticket"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    "update_ticket": {
+      "input": {
+        "properties": {
+          "ticket_id": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "string"
+          },
+          "assignee_id": {
+            "type": "integer"
+          },
+          "group_id": {
+            "type": "integer"
+          },
+          "tags": {
+            "type": "array"
+          },
+          "custom_fields": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "ticket_id"
+        ]
+      },
+      "output": {
+        "properties": {
+          "ticket": "Ticket"
+        },
+        "required": [
+          "ticket"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    "add_ticket_comment": {
+      "input": {
+        "properties": {
+          "ticket_id": {
+            "type": "integer"
+          },
+          "body": {
+            "type": "string"
+          },
+          "public": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "body",
+          "public"
+        ]
+      },
+      "output": {
+        "properties": {
+          "comment": "Comment"
+        },
+        "required": [
+          "comment"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    }
+  },
+  "not_attached": {},
+  "local": {
+    "tools": {
+      "get_triage_rules": "workbook M08 user controls: SLA and severity mapping, allowed priorities, groups and tags, approved resolution snippets",
+      "draft_response_preview": "workbook M08 step 4: the customer response stays a local preview, not a public comment"
+    },
+    "parameters": {
+      "update_ticket": {
+        "confirmed": "the person's approval of the exact change (workbook C06), modelled as an argument"
+      }
+    },
+    "result_fields": {
+      "update_ticket": {
+        "proposed": "the change a call without confirmed=true would make",
+        "applied": "whether it was written",
+        "note": "what to do next"
+      },
+      "list_tickets": {},
+      "list_overdue_tickets": {
+        "tickets[].sla": "the SLA metric, breach time and minutes left"
+      },
+      "get_ticket_status_transition_timestamp": {
+        "current_status": "the ticket's status now"
+      },
+      "search_tickets": {
+        "results[].result_type": "Zendesk search marks each result's type"
+      }
+    }
+  }
+}
