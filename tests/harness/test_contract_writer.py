@@ -1653,24 +1653,33 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
         "_write_generic_certificate",
-    ): (2, _READS + " (the certificate, including eval-only soft-failure seals)"),
+    ): (1, _READS + " (the certificate)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
-        "stamp_certified_bundle_rl_eligibility",
+        "_seal_soft_cua_outcome",
     ): (
-        3,
+        5,
         _READS
-        + " (stamps rl_eligible/rl_blocked_reason on certified-bundle manifest.json, not contract.json)",
+        + " (seals eval-only soft-failure certificates/manifest metadata; writes no contract.json)",
     ),
     (
         "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
         "write_text",
     ): (
-        6,
+        3,
         _READS
-        + " (diagnostics and runtime-validation records, including soft-failure eval-only seals)",
+        + " (diagnostics and runtime-validation records)",
+    ),
+    (
+        "fi.alk.harness.cli",
+        "_auto",
+        "_auto_enable_local_certified_surfaces",
+    ): (
+        1,
+        _READS
+        + " (populates local --certified job.metadata surface/host aliases; writes no contract.json)",
     ),
     (
         "fi.alk.harness.authoring_runtime_validation",
