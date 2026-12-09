@@ -68,7 +68,12 @@ def _stop_popen(handle: pr.PopenProcess) -> None:
 
 
 def _make_in_place_manifest() -> SimpleNamespace:
-    db = ManagedProcess(name="db", engine=ManagedEngine.POSTGRES, version="16", user=ProcessUser.SVC_DATA)
+    db = ManagedProcess(
+        name="db",
+        engine=ManagedEngine.POSTGRES,
+        version="16",
+        user=ProcessUser.SVC_DATA,
+    )
     agent = SourceProcess(
         name="agent",
         working_directory=".",
@@ -78,12 +83,16 @@ def _make_in_place_manifest() -> SimpleNamespace:
     )
     return SimpleNamespace(
         processes=[db, agent],
-        capabilities={"pg": SimpleNamespace(protocol="postgres", service="db", port_key="db")},
+        capabilities={
+            "pg": SimpleNamespace(protocol="postgres", service="db", port_key="db")
+        },
         seed=SimpleNamespace(
             stores=[
                 SimpleNamespace(
                     capability="pg",
-                    baseline=SimpleNamespace(strategy=BaselineStrategy.TEMPLATE_DATABASE),
+                    baseline=SimpleNamespace(
+                        strategy=BaselineStrategy.TEMPLATE_DATABASE
+                    ),
                     sentinel=SimpleNamespace(query="SELECT 1", expected="1"),
                 )
             ]
@@ -122,16 +131,27 @@ def test_failed_in_place_reset_preserves_kept_handles_for_full_respawn(
         provider._manifest = manifest
         provider._bundle_digest = "sha256:test"
         provider._build_output = SimpleNamespace(
-            stores=[SimpleNamespace(process_name="db", strategy=BaselineStrategy.TEMPLATE_DATABASE, path=None)]
+            stores=[
+                SimpleNamespace(
+                    process_name="db",
+                    strategy=BaselineStrategy.TEMPLATE_DATABASE,
+                    path=None,
+                )
+            ]
         )
         provider._job_shared_handles = {
-            "db": pr.SpawnedWorldProcess(process_name="db", handle=db_handle, port=db_port, world_index=None)
+            "db": pr.SpawnedWorldProcess(
+                process_name="db", handle=db_handle, port=db_port, world_index=None
+            )
         }
         provider._world_handles = {
             2: {
                 "db": provider._job_shared_handles["db"],
                 "agent": pr.SpawnedWorldProcess(
-                    process_name="agent", handle=agent_handle, port=agent_port, world_index=2
+                    process_name="agent",
+                    handle=agent_handle,
+                    port=agent_port,
+                    world_index=2,
                 ),
             }
         }
@@ -147,7 +167,9 @@ def test_failed_in_place_reset_preserves_kept_handles_for_full_respawn(
         provider._context = pr.SpawnContext(
             work_directory=tmp_path,
             port_plan=port_plan,
-            credentials={"db": pr.EngineCredentials(username="postgres", password="pw")},
+            credentials={
+                "db": pr.EngineCredentials(username="postgres", password="pw")
+            },
             secret_values={},
             secret_purposes={},
             require_declared_user=False,
@@ -168,13 +190,20 @@ def test_failed_in_place_reset_preserves_kept_handles_for_full_respawn(
                 )
             return None
 
-        def fake_spawn_world(manifest_arg, *, world_index, context, shared_handles=None):
-            pr.claim_world_port(agent_port, process_name="agent", world_index=world_index)
+        def fake_spawn_world(
+            manifest_arg, *, world_index, context, shared_handles=None
+        ):
+            pr.claim_world_port(
+                agent_port, process_name="agent", world_index=world_index
+            )
             new_handle = SimpleNamespace(is_running=lambda: True)
             handles = {
                 **(shared_handles or {}),
                 "agent": pr.SpawnedWorldProcess(
-                    process_name="agent", handle=new_handle, port=agent_port, world_index=world_index
+                    process_name="agent",
+                    handle=new_handle,
+                    port=agent_port,
+                    world_index=world_index,
                 ),
             }
             return pr.WorldSpawnResult(handles=handles, endpoints={})
@@ -198,13 +227,17 @@ def test_failed_in_place_reset_preserves_kept_handles_for_full_respawn(
 
 def test_reset_template_database_serializes_concurrent_calls_on_same_engine() -> None:
     db_port = _free_port()
-    admin_creds = pr.EngineCredentials(username="postgres", password="pw", world_secret="secret")
+    admin_creds = pr.EngineCredentials(
+        username="postgres", password="pw", world_secret="secret"
+    )
     active = 0
     max_active = 0
     guard = threading.Lock()
     barrier = threading.Barrier(4)
 
-    def racing_sql_runner(*, host, port, user, password, dbname, statement, read_only=False):
+    def racing_sql_runner(
+        *, host, port, user, password, dbname, statement, read_only=False
+    ):
         nonlocal active, max_active
         with guard:
             active += 1
@@ -222,8 +255,12 @@ def test_reset_template_database_serializes_concurrent_calls_on_same_engine() ->
 
     def reset_one(world_index: int) -> None:
         barrier.wait(timeout=5)
-        role = pr.EngineCredentials(username=f"alk_w{world_index}", password=f"pw{world_index}")
-        reader = pr.EngineCredentials(username=f"alk_r{world_index}", password=f"rpw{world_index}")
+        role = pr.EngineCredentials(
+            username=f"alk_w{world_index}", password=f"pw{world_index}"
+        )
+        reader = pr.EngineCredentials(
+            username=f"alk_r{world_index}", password=f"rpw{world_index}"
+        )
         pr._reset_template_database(
             host="localhost",
             port=db_port,
