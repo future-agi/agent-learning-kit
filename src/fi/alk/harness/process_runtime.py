@@ -8038,7 +8038,10 @@ def _clone_or_reset_world(
         # to the exception (never terminated here) so the caller — which alone knows whether this
         # is a first clone with nothing to lose, or a reset it may still want to retry — can merge
         # it into its own live-handle bookkeeping before deciding what to do next.
-        exc.partial_handles = new_handles  # type: ignore[attr-defined]
+        # In place, this world's own processes were never stopped: they stay tracked.
+        exc.partial_handles = (  # type: ignore[attr-defined]
+            {**existing_handles, **new_handles} if in_place else new_handles
+        )
         raise
 
     # `spawn_world` sets its own (more complete — it starts from `new_handles` and accumulates
