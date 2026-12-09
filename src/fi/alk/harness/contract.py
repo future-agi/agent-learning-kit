@@ -1369,6 +1369,10 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
     )
 
 
+# Runtime connections reached with supplied credentials; no seam inside the sandbox to configure.
+RUNTIME_CONNECTION_KINDS = frozenset({"transport", "inference"})
+
+
 class Dependency(BaseModel):
     """Something the agent reaches for that has to exist before it can work.
 

@@ -4055,6 +4055,8 @@ def resolve_environment_plan(
         and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
     )
     if compose is None and runtime_dependencies and not provider_connect_only:
+        from .contract import RUNTIME_CONNECTION_KINDS
+
         for dependency in runtime_dependencies:
             reached = dependency.get("reached") or {}
             if dependency.get("kind", "").lower() in {
@@ -4066,9 +4068,14 @@ def resolve_environment_plan(
                 raise BundleAuthorError(
                     f"runtime_dependency_unsupported: {dependency.get('name')} ({dependency.get('engine') or 'undeclared engine'}) requires a local engine declaration"
                 )
-            if dependency.get("engine") and not any(
-                reached.get(key)
-                for key in ("dsn_env", "host", "config_key", "loader_module")
+            if (
+                dependency.get("engine")
+                and str(dependency.get("kind") or "").strip().lower()
+                not in RUNTIME_CONNECTION_KINDS
+                and not any(
+                    reached.get(key)
+                    for key in ("dsn_env", "host", "config_key", "loader_module")
+                )
             ):
                 raise BundleAuthorError(
                     f"runtime_dependency_unsupported: {dependency.get('name')} has no configured connection seam"

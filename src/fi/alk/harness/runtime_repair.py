@@ -1987,8 +1987,11 @@ async def request_runtime_plan_patch(
     submission_schema = _RuntimeSubmission.model_json_schema()
     if not allow_ingress_repair or allowed != {"chat_ingress_failed"}:
         submission_schema["properties"].pop("mode")
+    from .contract import RUNTIME_CONNECTION_KINDS
+
     missing_loader = any(
         dependency.engine
+        and dependency.kind.strip().lower() not in RUNTIME_CONNECTION_KINDS
         and not any(
             getattr(dependency.reached, field)
             for field in ("dsn_env", "host", "config_key", "loader_module")

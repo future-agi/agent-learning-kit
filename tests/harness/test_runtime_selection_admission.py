@@ -365,6 +365,49 @@ def test_native_local_dependency_is_reported(tmp_path):
         )
 
 
+@pytest.mark.parametrize("kind", ["inference", "transport", " Inference "])
+def test_native_inference_and_transport_dependencies_do_not_require_seam(tmp_path, kind):
+    (tmp_path / "server.py").write_text("print('source')")
+    plan = resolve_environment_plan(
+        tmp_path,
+        job(),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=native(),
+        runtime_dependencies=[
+            {
+                "name": "google_vertex_ai",
+                "kind": kind,
+                "engine": "google-genai",
+                "reached": {},
+            }
+        ],
+    )
+    assert plan.control_service == "agent"
+
+
+def test_native_inference_dependency_with_database_still_requires_local_engine(tmp_path):
+    (tmp_path / "server.py").write_text("print('source')")
+    with pytest.raises(
+        BundleAuthorError, match="requires a local engine declaration"
+    ):
+        resolve_environment_plan(
+            tmp_path,
+            job(),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime=native(),
+            runtime_dependencies=[
+                {
+                    "name": "google_vertex_ai",
+                    "kind": "inference",
+                    "engine": "google-genai",
+                    "reached": {"database": "x"},
+                }
+            ],
+        )
+
+
 def test_invalid_selection_and_required_names():
     for runtime in [
         {"execution": "compose"},

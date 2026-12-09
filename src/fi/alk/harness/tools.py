@@ -1449,7 +1449,7 @@ def contract_tools(
                             "name": {"type": "string"},
                             "kind": {
                                 "type": "string",
-                                "description": "transport or inference",
+                                "description": "Exactly one of: transport, inference.",
                             },
                             "what": {"type": "string"},
                             "engine": {"type": "string"},
