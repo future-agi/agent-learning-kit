@@ -68,7 +68,11 @@ from .egress_proxy import (
     entry_admits,
     is_forbidden_ip,
 )
-from .releases import SITE_KEY_HEADER, ReleaseError, validate_site_host
+from .releases import (
+    ORIGINAL_HOST_HEADER,
+    ORIGINAL_SCHEME_HEADER,
+    SITE_KEY_HEADER,
+)
 from .site_tls import SiteTls
 from .world_door import ActionLog
 
@@ -701,44 +705,6 @@ def _housekeeping(host: str) -> bool:
     return name == HOUSEKEEPING_HOST or name.endswith("." + HOUSEKEEPING_HOST)
 
 
-def _validate_routes(
-    routes: Mapping[str, tuple[int, str]] | None,
-) -> dict[str, tuple[int, str]]:
-    """Validate simulated-site proxy routes: reserved-TLD host -> (loopback port, ASCII site key)."""
-    if not routes:
-        return {}
-    validated: dict[str, tuple[int, str]] = {}
-    for raw_host, target in routes.items():
-        try:
-            host = validate_site_host(raw_host)
-        except ReleaseError as exc:
-            raise ValueError(str(exc)) from exc
-        if not isinstance(target, tuple) or len(target) != 2:
-            raise ValueError(
-                f"simulated site route for {host!r} must be a (port, site_key) tuple"
-            )
-        port, site_key = target
-        if (
-            not isinstance(port, int)
-            or isinstance(port, bool)
-            or not 1 <= port <= 65535
-        ):
-            raise ValueError(
-                f"simulated site route for {host!r} has invalid port {port!r}"
-            )
-        if (
-            not isinstance(site_key, str)
-            or not site_key
-            or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in site_key)
-        ):
-            raise ValueError(f"simulated site route for {host!r} has invalid site key")
-        existing = validated.get(host)
-        if existing is not None and existing != (port, site_key):
-            raise ValueError(f"conflicting simulated site routes for {host!r}")
-        validated[host] = (port, site_key)
-    return validated
-
-
 def _leads_back(address: str) -> bool:
     """True for any loopback, private/RFC1918, CGNAT, link-local/IMDS, unspecified, or IPv4-mapped IPv6 address."""
     return is_forbidden_ip(address, allow_loopback=False)
@@ -776,8 +742,6 @@ class BrowserProxy(EgressProxy):
         connect: Callable[[str, int], socket.socket] | None = None,
         resolve: Callable[[str], list[str]] = _resolve,
     ) -> None:
-        self._routes_lock = threading.RLock()
-        self._routes: dict[str, tuple[int, str]] = _validate_routes(routes)
         self._local_world_ports: frozenset[int] = frozenset(
             int(p)
             for p in (allow_local_world_ports or ())
@@ -798,25 +762,13 @@ class BrowserProxy(EgressProxy):
         super().__init__(
             sites,
             log,
+            routes=routes,
             host_overrides=host_overrides,
             host_aliases=host_aliases,
             read_only_writes=read_only_writes,
             resolve=resolve,
             site_tls=site_tls,
         )
-
-    def set_routes(
-        self,
-        routes: Mapping[str, tuple[int, str]] | None,
-        *,
-        host_aliases: Mapping[str, str] | str | None = None,
-    ) -> None:
-        """Atomically validate and replace simulated-site routes (and optional host aliases)."""
-        validated = _validate_routes(routes)
-        with self._routes_lock:
-            self._routes = validated
-        if host_aliases is not None:
-            self.set_host_aliases(host_aliases)
 
     def _route_for(self, host: str) -> tuple[int, str] | None:
         normalized = _normalize_host(host)
@@ -883,8 +835,9 @@ class BrowserProxy(EgressProxy):
         return self.allows(host)
 
     def stripped_request_headers(self) -> tuple[str, ...]:
-        # Strip any client-supplied site key on every host so it can never spoof or leak externally.
-        return (SITE_KEY_HEADER,)
+        # Strip any client-supplied site key or original-origin headers on every host
+        # so they can never spoof or leak externally.
+        return (SITE_KEY_HEADER, ORIGINAL_HOST_HEADER, ORIGINAL_SCHEME_HEADER)
 
     def request_headers(self, host: str) -> dict[str, str]:
         route = self._route_for(host)
