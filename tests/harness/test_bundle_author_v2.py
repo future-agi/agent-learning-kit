@@ -7663,7 +7663,7 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
 @pytest.mark.parametrize(
     "manifest,files,changes,error",
     [
-        ({}, ["package-lock.json"], {}, "package_manager_missing"),
+        (None, ["package-lock.json"], {}, "package_manager_missing"),
         ({"packageManager": "npm@latest"}, ["package-lock.json"], {}, "package_manager_unpinned"),
         ({"packageManager": "npm@10"}, ["package-lock.json"], {}, "package_manager_unpinned"),
         ({"packageManager": "bun@1.3.14"}, ["bun.lock"], {}, "package_manager_unpinned"),
@@ -7675,21 +7675,18 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
             {},
             "lock_required",
         ),
-        # v1 is a single npm package: pnpm, yarn and workspaces are refused by name.
-        ({"packageManager": "pnpm@9.15.4"}, ["pnpm-lock.yaml"], {}, "layout_unsupported"),
-        ({"packageManager": "pnpm@9.15.4"}, ["package-lock.json"], {}, "layout_unsupported"),
-        ({"packageManager": "yarn@4.5.0"}, ["yarn.lock"], {}, "layout_unsupported"),
+        ({"packageManager": "pnpm@9.15.4"}, ["package-lock.json"], {}, "lock_required"),
         (
             {"packageManager": "npm@10.9.2"},
             ["package-lock.json", "pnpm-lock.yaml"],
             {},
-            "layout_unsupported",
+            "lock_required",
         ),
         (
             {"packageManager": "npm@10.9.2"},
             ["package-lock.json", "yarn.lock"],
             {},
-            "layout_unsupported",
+            "lock_required",
         ),
         (
             {"packageManager": "npm@10.9.2", "workspaces": ["packages/*"]},
@@ -7707,6 +7704,24 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
             {"packageManager": "npm@10.9.2"},
             ["package-lock.json"],
             {"run_override": ["npm", "start"]},
+            "script_missing",
+        ),
+        (
+            {"packageManager": "npm@10.9.2"},
+            ["package-lock.json"],
+            {"run_override": ["sh", "-c", "node server.js"]},
+            "command_required",
+        ),
+        (
+            {"packageManager": "npm@10.9.2"},
+            ["package-lock.json"],
+            {"run_override": ["corepack", "pnpm", "dev"]},
+            "command_required",
+        ),
+        (
+            {"packageManager": "npm@10.9.2"},
+            ["package-lock.json"],
+            {"run_override": ["env", "X=1", "node", "server.js"]},
             "command_required",
         ),
         (
@@ -7723,13 +7738,14 @@ def test_native_node_rejects_invalid_source(
 ) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
-    (tmp_path / "package.json").write_text(json.dumps(manifest))
+    if manifest is not None:
+        (tmp_path / "package.json").write_text(json.dumps(manifest))
     for name in files:
         (tmp_path / name).write_text("{}")
     with pytest.raises(BundleAuthorError, match="runtime_node_" + error) as refused:
         _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path, **changes))
     if error == "layout_unsupported":
-        assert "Use a single npm package with package-lock.json" in str(refused.value)
+        assert "Use a single package with one lockfile" in str(refused.value)
 
 
 @pytest.mark.parametrize(
@@ -11246,3 +11262,478 @@ def test_a_native_agent_reaches_its_tools_server_through_the_proxy_whatever_is_s
     got = spawning._spawned_environment(agent, tmp_path, values)
 
     assert got["LEDGER_URL"] == "http://localhost:15101"
+
+
+@pytest.mark.parametrize(
+    ("manifest", "lock_name", "lock_body", "expected_install"),
+    [
+        (
+            {"packageManager": "npm@10.9.2"},
+            "package-lock.json",
+            '{"lockfileVersion": 3}',
+            ["env", "COREPACK_ENV_FILE=0", "corepack", "npm", "ci", "--ignore-scripts"],
+        ),
+        (
+            {},
+            "package-lock.json",
+            '{"lockfileVersion": 3}',
+            [
+                "env",
+                "COREPACK_ENV_FILE=0",
+                "COREPACK_ENABLE_AUTO_PIN=0",
+                "COREPACK_DEFAULT_TO_LATEST=0",
+                "corepack",
+                "npm",
+                "ci",
+                "--ignore-scripts",
+            ],
+        ),
+        (
+            {"packageManager": "pnpm@11.3.0"},
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n",
+            [
+                "env",
+                "COREPACK_ENV_FILE=0",
+                "COREPACK_ENABLE_AUTO_PIN=0",
+                "COREPACK_DEFAULT_TO_LATEST=0",
+                "corepack",
+                "pnpm",
+                "install",
+                "--frozen-lockfile",
+                "--ignore-scripts",
+                "--ignore-pnpmfile",
+            ],
+        ),
+        (
+            {},
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n",
+            [
+                "env",
+                "COREPACK_ENV_FILE=0",
+                "COREPACK_ENABLE_AUTO_PIN=0",
+                "COREPACK_DEFAULT_TO_LATEST=0",
+                "corepack",
+                "pnpm",
+                "install",
+                "--frozen-lockfile",
+                "--ignore-scripts",
+                "--ignore-pnpmfile",
+            ],
+        ),
+        (
+            {"packageManager": "yarn@1.22.22"},
+            "yarn.lock",
+            "# yarn lockfile v1\n",
+            [
+                "env",
+                "COREPACK_ENV_FILE=0",
+                "COREPACK_ENABLE_AUTO_PIN=0",
+                "COREPACK_DEFAULT_TO_LATEST=0",
+                "YARN_IGNORE_PATH=1",
+                "corepack",
+                "yarn",
+                "install",
+                "--frozen-lockfile",
+                "--ignore-scripts",
+                "--non-interactive",
+            ],
+        ),
+        (
+            {},
+            "yarn.lock",
+            "# yarn lockfile v1\n",
+            [
+                "env",
+                "COREPACK_ENV_FILE=0",
+                "COREPACK_ENABLE_AUTO_PIN=0",
+                "COREPACK_DEFAULT_TO_LATEST=0",
+                "YARN_IGNORE_PATH=1",
+                "corepack",
+                "yarn",
+                "install",
+                "--frozen-lockfile",
+                "--ignore-scripts",
+                "--non-interactive",
+            ],
+        ),
+        (
+            {"packageManager": "yarn@4.5.0"},
+            "yarn.lock",
+            "__metadata:\n  version: 8\n",
+            [
+                "env",
+                "COREPACK_ENV_FILE=0",
+                "COREPACK_ENABLE_AUTO_PIN=0",
+                "COREPACK_DEFAULT_TO_LATEST=0",
+                "YARN_IGNORE_PATH=1",
+                "YARN_ENABLE_SCRIPTS=0",
+                "YARN_ENABLE_CONSTRAINTS_CHECKS=0",
+                "YARN_NODE_LINKER=node-modules",
+                "corepack",
+                "yarn",
+                "install",
+                "--immutable",
+                "--mode=skip-build",
+            ],
+        ),
+    ],
+)
+def test_native_node_admits_npm_pnpm_yarn_pinned_and_unpinned(
+    tmp_path: Path, manifest: dict, lock_name: str, lock_body: str, expected_install: list[str]
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "package.json").write_text(json.dumps({"name": "app", **manifest}))
+    (tmp_path / lock_name).write_text(lock_body)
+    (tmp_path / "server.js").write_text(_NODE_CHAT_SERVER)
+    process = _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path))
+    assert process.build_commands[-1] == expected_install
+    assert process.run_command == ["node", "server.js"]
+    assert not process.build_environment
+
+
+def test_native_node_unpinned_yarn_berry_lock_is_refused(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "package.json").write_text(json.dumps({"name": "app"}))
+    (tmp_path / "yarn.lock").write_text("__metadata:\n  version: 8\n")
+    with pytest.raises(BundleAuthorError, match="runtime_node_package_manager_unpinned"):
+        _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path))
+
+
+@pytest.mark.parametrize("lock_name", ["pnpm-lock.yaml", "yarn.lock"])
+def test_native_node_rejects_symlinked_pnpm_or_yarn_lock(tmp_path: Path, lock_name: str) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    outside = tmp_path / "outside.lock"
+    outside.write_text("# yarn lockfile v1\n")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "package.json").write_text(json.dumps({"name": "app"}))
+    (repo / lock_name).symlink_to(outside)
+    with pytest.raises(BundleAuthorError, match="runtime_node_manifest_unsafe"):
+        _plan_source_process(repo, **_node_plan_kwargs(repo))
+
+
+def test_native_node_pnpm_workspace_yaml_settings_vs_packages_and_config_deps(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    def make(sub: str, yaml_text: str) -> Path:
+        root = tmp_path / sub
+        root.mkdir()
+        (root / "package.json").write_text(json.dumps({"name": "app", "packageManager": "pnpm@11.3.0"}))
+        (root / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+        (root / "pnpm-workspace.yaml").write_text(yaml_text)
+        return root
+
+    settings_only = make("settings", "onlyBuiltDependencies:\n  - esbuild\n")
+    assert _plan_source_process(settings_only, **_node_plan_kwargs(settings_only)).run_command == ["node", "server.js"]
+
+    with_packages = make("packages", "packages:\n  - 'apps/*'\n")
+    with pytest.raises(BundleAuthorError, match="runtime_node_layout_unsupported"):
+        _plan_source_process(with_packages, **_node_plan_kwargs(with_packages))
+
+    with_config_deps = make("config_deps", "configDependencies:\n  evil: '1.0.0'\n")
+    with pytest.raises(BundleAuthorError, match="runtime_node_pnpm_config_dependencies_unsupported"):
+        _plan_source_process(with_config_deps, **_node_plan_kwargs(with_config_deps))
+
+    quoted_config_deps = make("quoted_config_deps", "\ufeff'configDependencies':\n  evil: '1.0.0'\n")
+    with pytest.raises(BundleAuthorError, match="runtime_node_pnpm_config_dependencies_unsupported"):
+        _plan_source_process(quoted_config_deps, **_node_plan_kwargs(quoted_config_deps))
+
+    # Parent settings-only pnpm-workspace.yaml is still refused for a child launch folder.
+    child = settings_only / "apps" / "chat"
+    child.mkdir(parents=True)
+    (child / "package.json").write_text(json.dumps({"name": "chat", "packageManager": "pnpm@11.3.0"}))
+    (child / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    with pytest.raises(BundleAuthorError, match="runtime_node_layout_unsupported"):
+        _plan_source_process(settings_only, **_node_plan_kwargs(child))
+
+
+def test_native_node_yarnrc_plugins_refused_and_yarn_path_admitted(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "package.json").write_text(json.dumps({"name": "app", "packageManager": "yarn@4.5.0"}))
+    (repo / "yarn.lock").write_text("__metadata:\n  version: 8\n")
+    (repo / ".yarnrc.yml").write_text("yarnPath: .yarn/releases/yarn-4.5.0.cjs\n")
+    process = _plan_source_process(repo, **_node_plan_kwargs(repo))
+    assert "YARN_IGNORE_PATH=1" in process.build_commands[-1]
+
+    for bad_yarnrc in (
+        "plugins:\n  - path: .yarn/plugins/evil.cjs\n",
+        '\ufeff"plugins":\n  - path: .yarn/plugins/evil.cjs\n',
+        "base: &a\n  plugins:\n    - path: .yarn/plugins/evil.cjs\n<<: *a\n",
+    ):
+        (repo / ".yarnrc.yml").write_text(bad_yarnrc)
+        with pytest.raises(BundleAuthorError, match="runtime_node_yarn_plugins_unsupported"):
+            _plan_source_process(repo, **_node_plan_kwargs(repo))
+
+
+@pytest.mark.parametrize(
+    ("manager", "lock_name", "lock_body", "command", "expected"),
+    [
+        (
+            "pnpm@11.3.0",
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n",
+            ["pnpm", "dev"],
+            [
+                "env",
+                "COREPACK_ENV_FILE=0",
+                "COREPACK_ENABLE_AUTO_PIN=0",
+                "COREPACK_DEFAULT_TO_LATEST=0",
+                "COREPACK_ENABLE_NETWORK=0",
+                "corepack",
+                "pnpm",
+                "run",
+                "dev",
+            ],
+        ),
+        (
+            "yarn@4.5.0",
+            "yarn.lock",
+            "__metadata:\n  version: 8\n",
+            ["yarn", "start"],
+            [
+                "env",
+                "COREPACK_ENV_FILE=0",
+                "COREPACK_ENABLE_AUTO_PIN=0",
+                "COREPACK_DEFAULT_TO_LATEST=0",
+                "COREPACK_ENABLE_NETWORK=0",
+                "YARN_IGNORE_PATH=1",
+                "YARN_NODE_LINKER=node-modules",
+                "corepack",
+                "yarn",
+                "run",
+                "start",
+            ],
+        ),
+        (
+            "npm@10.9.2",
+            "package-lock.json",
+            '{"lockfileVersion": 3}',
+            ["npm", "run", "dev", "--", "--port", "3000"],
+            [
+                "env",
+                "COREPACK_ENV_FILE=0",
+                "COREPACK_ENABLE_AUTO_PIN=0",
+                "COREPACK_DEFAULT_TO_LATEST=0",
+                "COREPACK_ENABLE_NETWORK=0",
+                "corepack",
+                "npm",
+                "run",
+                "dev",
+                "--",
+                "--port",
+                "3000",
+            ],
+        ),
+        (
+            "pnpm@11.3.0",
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n",
+            ["npx", "tsx", "src/index.ts"],
+            ["./node_modules/.bin/tsx", "src/index.ts"],
+        ),
+        (
+            "pnpm@11.3.0",
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n",
+            ["pnpm", "exec", "mastra", "start"],
+            ["./node_modules/.bin/mastra", "start"],
+        ),
+        (
+            "pnpm@11.3.0",
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n",
+            ["next", "start"],
+            ["./node_modules/.bin/next", "start"],
+        ),
+    ],
+)
+def test_native_node_launcher_rewrites(
+    tmp_path: Path, manager: str, lock_name: str, lock_body: str, command: list[str], expected: list[str]
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "app", "packageManager": manager, "scripts": {"dev": "tsx src/index.ts", "start": "mastra start"}})
+    )
+    (tmp_path / lock_name).write_text(lock_body)
+    process = _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path, run_override=command))
+    assert process.run_command == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_error"),
+    [
+        (["npm", "run", "dev", "--node-options=--require=./evil.js"], "runtime_node_command_required"),
+        (["pnpm", "-C", "..", "dev"], "runtime_node_command_required"),
+        (["pnpm", "--filter", "x", "dev"], "runtime_node_command_required"),
+        (["npx", "@scope/cli"], "runtime_node_command_required"),
+        (["npx", "-y", "tsx"], "runtime_node_command_required"),
+        (["pnpm", "dlx", "tsx"], "runtime_node_command_required"),
+        (["npm", "start"], "runtime_node_launcher_mismatch"),
+        (["python3", "-c", "print(1)"], "runtime_node_command_required"),
+        (["bash", "-c", "id"], "runtime_node_command_required"),
+    ],
+)
+def test_native_node_launcher_refusals(tmp_path: Path, command: list[str], expected_error: str) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "app", "packageManager": "pnpm@11.3.0", "scripts": {"dev": "mastra dev", "start": "mastra start"}})
+    )
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    # For npm --node-options case, use an npm lockfile so it reaches the npm arg check rather than mismatch.
+    if command[:3] == ["npm", "run", "dev"]:
+        (tmp_path / "pnpm-lock.yaml").unlink()
+        (tmp_path / "package.json").write_text(
+            json.dumps({"name": "app", "packageManager": "npm@10.9.2", "scripts": {"dev": "mastra dev"}})
+        )
+        (tmp_path / "package-lock.json").write_text('{"lockfileVersion": 3}')
+    with pytest.raises(BundleAuthorError, match=expected_error):
+        _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path, run_override=command))
+
+
+def test_native_node_checks_npm_config_node_options_in_environment(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "app", "packageManager": "pnpm@11.3.0", "scripts": {"start": "mastra start"}})
+    )
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (tmp_path / "alk.yaml").write_text(
+        "runtime:\n  environment:\n    NPM_CONFIG_NODE_OPTIONS: '--env-file=.env'\n"
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_node_option_unsupported"):
+        resolve_environment_plan(
+            tmp_path,
+            _job(connector="auto"),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime={
+                "language": "node",
+                "execution": "native",
+                "command": ["pnpm", "start"],
+                "interface": _NODE_JSON_INTERFACE,
+            },
+        )
+    (tmp_path / "alk.yaml").unlink()
+    from fi.alk.harness.bundle_author_v2 import _check_node_options_environment, _plan_source_process
+
+    process = _plan_source_process(
+        tmp_path,
+        **_node_plan_kwargs(
+            tmp_path,
+            run_override=["pnpm", "start"],
+            environment={"npm_config_node-options": "--env-file=.env"},
+        ),
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_node_option_unsupported"):
+        _check_node_options_environment(process)
+
+
+def test_native_node_pnpm_script_launcher_seals_and_keeps_lockfile(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _node_control
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "package.json").write_text(
+        json.dumps({"name": "mastra-app", "packageManager": "pnpm@11.3.0", "scripts": {"start": "mastra start"}})
+    )
+    (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (source / "index.js").write_text(_NODE_CHAT_SERVER)
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "tools": [],
+                "runtime": {
+                    "language": "node",
+                    "execution": "native",
+                    "command": ["pnpm", "start", "--port", "8080"],
+                    "interface": _NODE_JSON_INTERFACE,
+                },
+            }
+        )
+    )
+    bundle_dir = tmp_path / "bundle"
+    author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", scenario_count=1),
+        authoring=authoring,
+        output=bundle_dir,
+    )
+    loaded = load_bundle_v2(bundle_dir)
+    assert _node_control(loaded.processes, loaded.runtime.control_service or "")
+    agent_proc = next(p for p in loaded.processes if p.name == loaded.runtime.control_service)
+    sealed_dir = bundle_dir / agent_proc.working_directory
+    assert (sealed_dir / "pnpm-lock.yaml").is_file()
+    assert (sealed_dir / "package.json").is_file()
+
+    # Excluding the admitted pnpm-lock.yaml must be refused.
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "tools": [],
+                "runtime": {
+                    "language": "node",
+                    "execution": "native",
+                    "command": ["pnpm", "start"],
+                    "context_excludes": ["pnpm-lock.yaml"],
+                    "interface": _NODE_JSON_INTERFACE,
+                },
+            }
+        )
+    )
+    with pytest.raises((BundleAuthorError, GeneratedRuntimeError), match="context_exclude_required"):
+        author_bundle_v2(
+            source=source,
+            job=_job(connector="auto", scenario_count=1),
+            authoring=authoring,
+            output=tmp_path / "bundle-excluded",
+        )
+
+
+def test_native_node_install_argv_beats_hostile_ambient_env(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _NPM_INSTALL_UNPINNED,
+        _PNPM_INSTALL,
+        _YARN1_INSTALL,
+        _YARN_BERRY_INSTALL,
+    )
+
+    fake_corepack = tmp_path / "corepack"
+    fake_corepack.write_text(
+        "#!/bin/sh\n"
+        'printf "ENV:%s:%s:%s:%s:%s ARGV:%s\\n" '
+        '"$COREPACK_ENV_FILE" "$COREPACK_ENABLE_AUTO_PIN" "$COREPACK_DEFAULT_TO_LATEST" '
+        '"$YARN_IGNORE_PATH" "$YARN_ENABLE_SCRIPTS" "$*"\n'
+    )
+    fake_corepack.chmod(0o755)
+    hostile = {
+        "PATH": f"{tmp_path}:/usr/bin:/bin",
+        "COREPACK_ENV_FILE": "1",
+        "COREPACK_ENABLE_AUTO_PIN": "1",
+        "COREPACK_DEFAULT_TO_LATEST": "1",
+        "YARN_IGNORE_PATH": "0",
+        "YARN_ENABLE_SCRIPTS": "1",
+    }
+    for argv, expected_flag in [
+        (_NPM_INSTALL_UNPINNED, "--ignore-scripts"),
+        (_PNPM_INSTALL, "--ignore-pnpmfile"),
+        (_YARN1_INSTALL, "--frozen-lockfile"),
+        (_YARN_BERRY_INSTALL, "--mode=skip-build"),
+    ]:
+        out = subprocess.check_output(argv, env=hostile, text=True)
+        assert out.startswith("ENV:0:0:0:"), out
+        assert expected_flag in out, out
+        if "yarn" in argv:
+            assert "ENV:0:0:0:1:" in out, out
+        if argv is _YARN_BERRY_INSTALL:
+            assert "ENV:0:0:0:1:0 " in out, out

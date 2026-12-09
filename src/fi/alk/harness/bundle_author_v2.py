@@ -1619,16 +1619,93 @@ def _python_component_command(
 
 
 _NODE_LANGUAGES = {"node", "nodejs"}
-# Corepack runs the exact npm the source pins. COREPACK_ENV_FILE=0 keeps a source .corepack.env from
-# choosing the registry or integrity keys; it is argv, so no declared environment value overrides it.
-_NPM_INSTALL = ["env", "COREPACK_ENV_FILE=0", "corepack", "npm", "ci", "--ignore-scripts"]
-_NODE_LAYOUT_UNSUPPORTED = (
-    "runtime_node_layout_unsupported: Not supported yet: npm/pnpm workspaces, pnpm and yarn. "
-    "Use a single npm package with package-lock.json."
+# Corepack runs the exact package manager the source pins (or the image's bundled known-good version
+# when unpinned). COREPACK_ENV_FILE=0 keeps a source .corepack.env from choosing the registry or
+# integrity keys; it is argv, so no declared environment value overrides it.
+_COREPACK_ENV = (
+    "env",
+    "COREPACK_ENV_FILE=0",
+    "COREPACK_ENABLE_AUTO_PIN=0",
+    "COREPACK_DEFAULT_TO_LATEST=0",
 )
-# Files that make the launch folder, or a folder above it, part of a layout v1 does not install.
-_NODE_FOREIGN_LAYOUT = ("pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock")
-_NODE_PARENT_LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "bun.lock", "bun.lockb", *_NODE_FOREIGN_LAYOUT)
+# Pinned npm keeps the byte-identical v1 argv so already-sealed bundles stay recognized.
+_NPM_INSTALL = ["env", "COREPACK_ENV_FILE=0", "corepack", "npm", "ci", "--ignore-scripts"]
+_NPM_INSTALL_UNPINNED = [*_COREPACK_ENV, "corepack", "npm", "ci", "--ignore-scripts"]
+_PNPM_INSTALL = [
+    *_COREPACK_ENV,
+    "corepack",
+    "pnpm",
+    "install",
+    "--frozen-lockfile",
+    "--ignore-scripts",
+    "--ignore-pnpmfile",
+]
+_YARN1_INSTALL = [
+    *_COREPACK_ENV,
+    "YARN_IGNORE_PATH=1",
+    "corepack",
+    "yarn",
+    "install",
+    "--frozen-lockfile",
+    "--ignore-scripts",
+    "--non-interactive",
+]
+_YARN_BERRY_INSTALL = [
+    *_COREPACK_ENV,
+    "YARN_IGNORE_PATH=1",
+    "YARN_ENABLE_SCRIPTS=0",
+    "YARN_ENABLE_CONSTRAINTS_CHECKS=0",
+    "YARN_NODE_LINKER=node-modules",
+    "corepack",
+    "yarn",
+    "install",
+    "--immutable",
+    "--mode=skip-build",
+]
+_NODE_INSTALLS: dict[tuple[str, ...], str] = {
+    tuple(_NPM_INSTALL): "package-lock.json",
+    tuple(_NPM_INSTALL_UNPINNED): "package-lock.json",
+    tuple(_PNPM_INSTALL): "pnpm-lock.yaml",
+    tuple(_YARN1_INSTALL): "yarn.lock",
+    tuple(_YARN_BERRY_INSTALL): "yarn.lock",
+}
+_NODE_LAYOUT_UNSUPPORTED = (
+    "runtime_node_layout_unsupported: Not supported yet: npm, pnpm and yarn workspaces. "
+    "Use a single package with one lockfile."
+)
+_NODE_ALL_LOCKS = (
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "npm-shrinkwrap.json",
+    "bun.lock",
+    "bun.lockb",
+)
+_NODE_SUPPORTED_LOCK_MANAGERS = {
+    "package-lock.json": "npm",
+    "pnpm-lock.yaml": "pnpm",
+    "yarn.lock": "yarn",
+}
+_NODE_PARENT_LOCKS = (*_NODE_ALL_LOCKS, "pnpm-workspace.yaml")
+_NODE_BIN_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+_NODE_BIN_PREFIX = "./node_modules/.bin/"
+_NODE_BIN_DENYLIST = frozenset(
+    {"node", "npm", "pnpm", "yarn", "npx", "corepack", "env", "sh", "bash", "dlx", "bunx"}
+)
+_NODE_PIN_RE = re.compile(
+    r"^(npm|pnpm|yarn)@([0-9]+)\.[0-9]+\.[0-9]+(?:\+sha(?:1|224|256|384|512)\.[0-9a-f]+)?$"
+)
+
+
+def _node_install_step(process: Any) -> str | None:
+    """Lockfile name when ``process`` carries an admitted Node install step, else None."""
+    if not isinstance(process, SourceProcess):
+        return None
+    for step in process.build_commands:
+        lockfile = _NODE_INSTALLS.get(tuple(step))
+        if lockfile is not None:
+            return lockfile
+    return None
 # The only Node options v1 runs, from Node 22.11 `node --help` (V8's for the three `joined` ones), by how
 # each takes its value: `flag` none, `value` the next argument or `=`, `joined` only `=`, `preload` a module
 # loaded before the entry script. A relative or absolute preload is a file in the package that sealing
@@ -1742,23 +1819,37 @@ def _node_startup_operands(command: Sequence[str], where: str = "argv") -> list[
 
 
 def _check_node_options_environment(process: SourceProcess) -> None:
-    """Node reads NODE_OPTIONS at start as more options, and the process environment carries the agent's
-    value (alk.yaml runtime.environment, a config file's values) to the spawn: it gets the argv check. A path
+    """Node reads NODE_OPTIONS at start as more options, and npm copies npm_config_node_options into
+    NODE_OPTIONS for scripts; the process environment carries the agent's value (alk.yaml
+    runtime.environment, a config file's values) to the spawn: both get the argv check. A path
     preload or a quote is refused too, since sealing keeps only the files the command names."""
-    if any("NODE_OPTIONS" in resource.secret_aliases for resource in process.config_files.values()):
-        raise _node_option_unsupported("NODE_OPTIONS (secret)", "", "a secret's value cannot be checked at seal")
-    values = [process.environment.get("NODE_OPTIONS", "")]
-    values += [resource.values.get("NODE_OPTIONS", "") for resource in process.config_files.values()]
-    for value in filter(None, values):
+
+    def _is_node_options_key(name: str) -> bool:
+        return name == "NODE_OPTIONS" or name.lower().replace("-", "_") == "npm_config_node_options"
+
+    for resource in process.config_files.values():
+        for key in resource.secret_aliases:
+            if _is_node_options_key(key):
+                raise _node_option_unsupported(
+                    f"{key} (secret)", "", "a secret's value cannot be checked at seal"
+                )
+    entries: list[tuple[str, str]] = [
+        (key, value) for key, value in process.environment.items() if _is_node_options_key(key) and value
+    ]
+    for resource in process.config_files.values():
+        entries.extend(
+            (key, value) for key, value in resource.values.items() if _is_node_options_key(key) and value
+        )
+    for key, value in entries:
         if any(char in value for char in "\"'\\"):
             # Node's NODE_OPTIONS quoting differs from a shell's: refuse it rather than guess the split.
-            raise _node_option_unsupported("NODE_OPTIONS (quoting)", "", "use plain space-separated options")
+            raise _node_option_unsupported(f"{key} (quoting)", "", "use plain space-separated options")
         tokens = value.split()
-        for index, role, _value in _node_startup_operands(["node", *tokens], "NODE_OPTIONS"):
+        for index, role, _value in _node_startup_operands(["node", *tokens], key):
             raise _node_option_unsupported(
-                f"NODE_OPTIONS[{index}]",
+                f"{key}[{index}]",
                 role.removesuffix(" preload") if role.endswith(" preload") else "",
-                "NODE_OPTIONS may name no file: put a preload in the command",
+                f"{key} may name no file: put a preload in the command",
             )
 
 
@@ -1810,11 +1901,210 @@ def _node_startup_files(root: Path, command: Sequence[str]) -> list[str]:
     return files
 
 
+def _is_valid_node_bin(token: str) -> bool:
+    return (
+        bool(_NODE_BIN_NAME.fullmatch(token))
+        and token not in _NODE_BIN_DENYLIST
+        and not token.startswith("python")
+    )
+
+
+def _node_local_bin_argv(command: Sequence[str]) -> list[str]:
+    """Pin local package binaries to ./node_modules/.bin/<bin> so nothing resolves from system PATH."""
+    return [f"{_NODE_BIN_PREFIX}{command[0]}", *command[1:]]
+
+
+def _node_script_run_argv(manager: str, script: str, rest: Sequence[str], *, yarn_berry: bool) -> list[str]:
+    yarn_env: tuple[str, ...] = ()
+    if manager == "yarn":
+        yarn_env = (
+            ("YARN_IGNORE_PATH=1", "YARN_NODE_LINKER=node-modules")
+            if yarn_berry
+            else ("YARN_IGNORE_PATH=1",)
+        )
+    return [
+        *_COREPACK_ENV,
+        "COREPACK_ENABLE_NETWORK=0",
+        *yarn_env,
+        "corepack",
+        manager,
+        "run",
+        script,
+        *rest,
+    ]
+
+
+def _is_admitted_node_run_command(command: Sequence[str]) -> bool:
+    """Whether ``command`` is a rewritten script launcher or a pinned ./node_modules/.bin binary."""
+    if not command:
+        return False
+    if command[0].startswith(_NODE_BIN_PREFIX) and _is_valid_node_bin(
+        command[0].removeprefix(_NODE_BIN_PREFIX)
+    ):
+        return True
+    prefix_len = len(_COREPACK_ENV)
+    if tuple(command[:prefix_len]) != _COREPACK_ENV:
+        return False
+    index = prefix_len
+    if index >= len(command) or command[index] != "COREPACK_ENABLE_NETWORK=0":
+        return False
+    index += 1
+    while index < len(command) and command[index] in {
+        "YARN_IGNORE_PATH=1",
+        "YARN_NODE_LINKER=node-modules",
+    }:
+        index += 1
+    return (
+        index + 3 < len(command)
+        and command[index] == "corepack"
+        and command[index + 1] in {"npm", "pnpm", "yarn"}
+        and command[index + 2] == "run"
+        and bool(command[index + 3])
+    )
+
+
+def _node_run_command(
+    command: list[str],
+    manager: str,
+    manifest: dict[str, Any],
+    *,
+    yarn_berry: bool,
+) -> list[str]:
+    """Validate and normalize a Node process command.
+
+    - ``node ...`` stays as-is (caller checks ``_node_startup_files``).
+    - ``npm|pnpm|yarn`` script launchers normalize to a fixed Corepack ``run`` argv with network disabled.
+    - ``npx`` / ``<pm> exec`` / bare local bins normalize to ``["./node_modules/.bin/<bin>", *args]`` so
+      only lockfile-installed binaries can run and nothing falls through to system PATH or downloads on miss.
+    """
+    hint = "expected node argv, a package.json script (npm/pnpm/yarn run|start), or a local package bin"
+    if not command:
+        raise BundleAuthorError(f"runtime_node_command_required: {hint}")
+    head = command[0]
+    if head == "node":
+        return command
+
+    scripts = manifest.get("scripts")
+    scripts_map = scripts if isinstance(scripts, dict) else {}
+
+    if head in {"npm", "pnpm", "yarn"}:
+        if len(command) < 2:
+            raise BundleAuthorError(f"runtime_node_command_required: {hint}")
+        sub = command[1]
+        if sub.startswith("-"):
+            raise BundleAuthorError(
+                f"runtime_node_command_required: options before the subcommand ({sub}) are not supported"
+            )
+        if sub == "dlx":
+            raise BundleAuthorError(
+                "runtime_node_command_required: dlx downloads packages at run time; install it as a dependency"
+            )
+        if sub == "exec":
+            if head != manager:
+                raise BundleAuthorError(
+                    f"runtime_node_launcher_mismatch: package uses {manager}, not {head}"
+                )
+            rest = command[2:]
+            if rest[:1] == ["--"]:
+                rest = rest[1:]
+            if not rest or rest[0].startswith("-") or not _is_valid_node_bin(rest[0]):
+                raise BundleAuthorError(f"runtime_node_command_required: {hint}")
+            return _node_local_bin_argv(rest)
+        if head != manager:
+            raise BundleAuthorError(
+                f"runtime_node_launcher_mismatch: package uses {manager}, not {head}"
+            )
+        if sub == "start":
+            script = "start"
+            rest = command[2:]
+        elif sub in {"run", "run-script"}:
+            if len(command) < 3 or command[2].startswith("-"):
+                raise BundleAuthorError(f"runtime_node_command_required: {hint}")
+            script = command[2]
+            rest = command[3:]
+        elif head in {"pnpm", "yarn"}:
+            script = sub
+            rest = command[2:]
+        else:
+            raise BundleAuthorError(f"runtime_node_command_required: {hint}")
+        if script not in scripts_map or not isinstance(scripts_map.get(script), str):
+            raise BundleAuthorError(
+                f"runtime_node_script_missing: script {script!r} is not defined in package.json"
+            )
+        if head == "npm" and rest and rest[0] != "--":
+            raise BundleAuthorError(
+                "runtime_node_command_required: pass extra npm script arguments after '--'"
+            )
+        return _node_script_run_argv(manager, script, rest, yarn_berry=yarn_berry)
+
+    if head == "npx":
+        rest = command[1:]
+        if not rest or rest[0].startswith("-") or not _is_valid_node_bin(rest[0]):
+            raise BundleAuthorError(
+                "runtime_node_command_required: npx only runs an installed local binary without flags or package specs"
+            )
+        return _node_local_bin_argv(rest)
+
+    if head.startswith(_NODE_BIN_PREFIX) and _is_valid_node_bin(head.removeprefix(_NODE_BIN_PREFIX)):
+        return list(command)
+
+    if _is_valid_node_bin(head):
+        return _node_local_bin_argv(command)
+
+    raise BundleAuthorError(f"runtime_node_command_required: {hint}")
+
+
+def _load_node_yaml_mapping(path: Path) -> dict[str, Any]:
+    """Parse a repository Node YAML config (.yarnrc.yml / pnpm-workspace.yaml) as a YAML mapping."""
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise BundleAuthorError("runtime_node_manifest_invalid") from exc
+    if len(raw) > _LARGEST_RUNTIME_MANIFEST:
+        raise BundleAuthorError("runtime_node_manifest_invalid")
+    try:
+        text = raw.decode("utf-8").lstrip("\ufeff")
+        data = bounded_yaml_load(text)
+    except (UnicodeError, ValueError, yaml.YAMLError) as exc:
+        raise BundleAuthorError("runtime_node_manifest_invalid") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise BundleAuthorError("runtime_node_manifest_invalid")
+    return data
+
+
+def _check_yarnrc_plugins(root: Path, source: Path) -> None:
+    """Reject .yarnrc.yml plugins (run arbitrary JS at install) or symlinks in launch folder or parents."""
+    for folder in (root, *root.parents):
+        if not folder.is_relative_to(source):
+            break
+        yarnrc = folder / ".yarnrc.yml"
+        if not yarnrc.exists() and not yarnrc.is_symlink():
+            continue
+        if yarnrc.is_symlink() or not yarnrc.resolve().is_relative_to(source):
+            raise BundleAuthorError("runtime_node_manifest_unsafe")
+        if yarnrc.is_file():
+            doc = _load_node_yaml_mapping(yarnrc)
+            if "plugins" in doc:
+                raise BundleAuthorError(
+                    "runtime_node_yarn_plugins_unsupported: .yarnrc.yml plugins execute code at install time"
+                )
+
+
+def _yarn_lock_is_berry(lock_path: Path) -> bool:
+    try:
+        head = lock_path.read_text(encoding="utf-8", errors="replace")[:4096]
+    except OSError as exc:
+        raise BundleAuthorError("runtime_node_manifest_invalid") from exc
+    if "# yarn lockfile v1" in head:
+        return False
+    return "__metadata:" in head
+
+
 def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
-    """v1 Node: one npm package at the launch folder, installed from its own package-lock.json."""
+    """Single-package native Node: npm, pnpm, or yarn installed from its own lockfile."""
     command = list(kwargs.get("run_override") or [])
-    if command[:1] != ["node"]:
-        raise BundleAuthorError("runtime_node_command_required: expected node argv")
     if (
         kwargs.get("extras")
         or kwargs.get("requirements_files")
@@ -1824,52 +2114,103 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     source, root = source.resolve(), kwargs["root"].resolve()
     if not root.is_relative_to(source):
         raise BundleAuthorError("runtime_node_workdir_outside_source")
-    _node_startup_files(root, command)
     manifest_path = root / "package.json"
     if not manifest_path.is_file():
         raise BundleAuthorError(
             "runtime_node_package_manager_missing: no package.json in the launch folder"
         )
     manifest = _node_manifest(manifest_path)
-    manager = manifest.get("packageManager")
-    manager = manager if isinstance(manager, str) else ""
-    has_lock = (root / "package-lock.json").is_file()
-    if (
-        manager.startswith(("pnpm@", "yarn@"))
-        or "workspaces" in manifest
-        or any((root / name).exists() for name in _NODE_FOREIGN_LAYOUT)
-    ):
+
+    # Check workspaces and parent layout before lockfiles so parent-workspace tests keep layout_unsupported.
+    if "workspaces" in manifest:
         raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+    has_supported_lock = any((root / name).is_file() for name in _NODE_SUPPORTED_LOCK_MANAGERS)
     for parent in root.parents:
         if not parent.is_relative_to(source):
             break
-        # A parent workspace, or a parent lock the workdir lacks, means npm would install the parent's tree.
         if (parent / "pnpm-workspace.yaml").exists() or (
-            not has_lock and any((parent / name).exists() for name in _NODE_PARENT_LOCKS)
+            not has_supported_lock and any((parent / name).exists() for name in _NODE_PARENT_LOCKS)
         ):
             raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
         if (parent / "package.json").is_file() and "workspaces" in _node_manifest(
             parent / "package.json"
         ):
             raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
-    if "packageManager" not in manifest:
-        raise BundleAuthorError("runtime_node_package_manager_missing")
-    if not re.fullmatch(
-        r"npm@[0-9]+\.[0-9]+\.[0-9]+(?:\+sha(?:1|224|256|384|512)\.[0-9a-f]+)?", manager
-    ):
-        raise BundleAuthorError("runtime_node_package_manager_unpinned")
-    locks = [
-        name
-        for name in ("package-lock.json", "npm-shrinkwrap.json", "bun.lock", "bun.lockb")
-        if (root / name).is_file()
-    ]
-    if locks != ["package-lock.json"]:
+
+    # Validate packageManager format first when declared so non-Node pins (e.g. bun@1.3.14) still
+    # surface package_manager_unpinned before lockfile checks.
+    pinned = False
+    pinned_manager = ""
+    pinned_major = 0
+    if "packageManager" in manifest:
+        raw_manager = manifest.get("packageManager")
+        manager_str = raw_manager if isinstance(raw_manager, str) else ""
+        pin_match = _NODE_PIN_RE.fullmatch(manager_str)
+        if not pin_match:
+            raise BundleAuthorError("runtime_node_package_manager_unpinned")
+        pinned = True
+        pinned_manager, pinned_major = pin_match.group(1), int(pin_match.group(2))
+
+    locks = [name for name in _NODE_ALL_LOCKS if (root / name).is_file()]
+    if len(locks) != 1 or locks[0] not in _NODE_SUPPORTED_LOCK_MANAGERS:
         raise BundleAuthorError(
-            "runtime_node_lock_required: expected exactly one source lockfile, package-lock.json"
+            "runtime_node_lock_required: expected exactly one lockfile "
+            "(package-lock.json, pnpm-lock.yaml, or yarn.lock)"
         )
-    for path in (manifest_path, root / "package-lock.json"):
+    lock_name = locks[0]
+    lock_manager = _NODE_SUPPORTED_LOCK_MANAGERS[lock_name]
+    lock_path = root / lock_name
+
+    yarn_berry = False
+    if pinned:
+        if pinned_manager != lock_manager:
+            raise BundleAuthorError(
+                f"runtime_node_lock_required: packageManager pins {pinned_manager}, "
+                f"which does not match {lock_name}"
+            )
+        yarn_berry = pinned_manager == "yarn" and pinned_major >= 2
+    elif lock_manager == "yarn":
+        if lock_path.is_symlink() or not lock_path.resolve().is_relative_to(source):
+            raise BundleAuthorError("runtime_node_manifest_unsafe")
+        if _yarn_lock_is_berry(lock_path):
+            raise BundleAuthorError(
+                "runtime_node_package_manager_unpinned: Yarn 2+ lockfile requires an exact packageManager pin"
+            )
+        yarn_berry = False
+
+    # Root pnpm-workspace.yaml: settings-only allowed for pnpm single packages; packages: / non-pnpm refused.
+    pnpm_ws = root / "pnpm-workspace.yaml"
+    if pnpm_ws.exists() or pnpm_ws.is_symlink():
+        if lock_manager != "pnpm":
+            raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+        if pnpm_ws.is_symlink() or not pnpm_ws.resolve().is_relative_to(source):
+            raise BundleAuthorError("runtime_node_manifest_unsafe")
+        ws_doc = _load_node_yaml_mapping(pnpm_ws)
+        if "packages" in ws_doc:
+            raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+        if "configDependencies" in ws_doc:
+            raise BundleAuthorError(
+                "runtime_node_pnpm_config_dependencies_unsupported: pnpm configDependencies can run install-time code"
+            )
+
+    if lock_manager == "yarn":
+        _check_yarnrc_plugins(root, source)
+
+    for path in (manifest_path, lock_path):
         if path.is_symlink() or not path.resolve().is_relative_to(source):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
+
+    run_command = _node_run_command(command, lock_manager, manifest, yarn_berry=yarn_berry)
+    if run_command[:1] == ["node"]:
+        _node_startup_files(root, run_command)
+
+    if lock_manager == "npm":
+        install_cmd = list(_NPM_INSTALL if pinned else _NPM_INSTALL_UNPINNED)
+    elif lock_manager == "pnpm":
+        install_cmd = list(_PNPM_INSTALL)
+    else:
+        install_cmd = list(_YARN_BERRY_INSTALL if yarn_berry else _YARN1_INSTALL)
+
     process = _python_process(
         name=kwargs["name"],
         working_directory=root.relative_to(source).as_posix(),
@@ -1884,9 +2225,9 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         update={
             "build_commands": [
                 ["python3", "-I", "-c", _NODE_TOOLCHAIN_PROBE],
-                list(_NPM_INSTALL),
+                install_cmd,
             ],
-            "run_command": command,
+            "run_command": run_command,
             "source_component": ".",
         }
     )
@@ -4941,7 +5282,7 @@ def resolve_environment_plan(
     for process in processes:
         if _SPANS_NEWLY_ON in (getattr(process, "environment", None) or {}):
             raise BundleAuthorError(f"runtime_environment_reserved_name: {_SPANS_NEWLY_ON}")
-        if isinstance(process, SourceProcess) and _NPM_INSTALL in process.build_commands:
+        if _node_install_step(process) is not None:
             _check_node_options_environment(process)
 
     # A Compose agent, selected or authored, gets the framework observation too, but not import-mode tool bindings.
@@ -5096,12 +5437,13 @@ def _uses_source_tool_trace(processes: Sequence[Any]) -> bool:
 
 
 def _node_control(processes: Sequence[Any], control_service: str) -> bool:
-    """Whether the control process is a Node one (its build runs ``npm ci``). The Python tool
-    tracer and the in-process door never reach it, whatever language the contract names."""
+    """Whether the control process is a Node one (its build runs an admitted Node package manager
+    install). The Python tool tracer and the in-process door never reach it, whatever language the
+    contract names."""
     return any(
         isinstance(process, SourceProcess)
         and process.name == control_service
-        and _NPM_INSTALL in process.build_commands
+        and _node_install_step(process) is not None
         for process in processes
     )
 
@@ -5135,15 +5477,20 @@ def _package_process_sources(
         declared_component = (component / process.source_component).resolve()
         if not declared_component.is_relative_to(component):
             raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
-        if _NPM_INSTALL in process.build_commands:
-            # `npm ci` needs the lockfile admission checked, and Node the entry script and preloads it
-            # resolves, also from a Dockerfile CMD. An application argument stays the author's to exclude.
+        node_lockfile = _node_install_step(process)
+        if node_lockfile is not None:
+            # Node installs need the lockfile and manifest admission checked, plus the entry script
+            # and preloads for plain `node` commands (also from a Dockerfile CMD).
             command = process.run_command
             if command[:2] == ["sh", "-c"] and len(command) == 3:
                 command = shlex.split(command[2])  # a listen port rewritten by _consumable_source_process
-            if command[:1] != ["node"]:
+            if command[:1] == ["node"]:
+                startup_files = _node_startup_files(declared_component, command)
+            elif _is_admitted_node_run_command(command):
+                startup_files = []
+            else:
                 raise GeneratedRuntimeError("generated_runtime_node_command_unparsed")
-            required = ["package-lock.json", *_node_startup_files(declared_component, command)]
+            required = [node_lockfile, "package.json", *startup_files]
         else:
             required = list(
                 selected_runtime.command if selected_runtime else process.run_command
