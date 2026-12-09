@@ -2,9 +2,12 @@
 
 The agent runs in the sandbox as in any hosted run; only its model lives outside. Its OpenAI-compatible client is
 pointed at this relay (`environment()`), one per world, on loopback. Each call is forwarded unchanged to the trainer's
-endpoint with the trainer's key and `X-FI-Episode-Id`, the call execution the scheduler is running in this world (read
-from the world's call file on every request), so the trainer can pair each reward with the outputs that earned it. The
-trainer's key lives only in this process: the agent holds a local token that is good for nothing but this relay.
+endpoint with the trainer's key and `X-FI-Episode-Id`, `X-FI-Attempt-Number`, and `X-FI-Call-Seq` (read from the
+world's call file on every request), so the trainer can pair each reward with the outputs that earned it. The trainer's
+key lives only in this process: the agent holds a local token that is good for nothing but this relay.
+
+Only OpenAI-compatible HTTP calls under `/v1/...` with `Authorization: Bearer ...` are supported; non-OpenAI SDKs
+(such as Anthropic or Google GenAI without an OpenAI-compatible base URL) are not translated by this relay.
 
 A call made while no episode runs is refused, never forwarded unlabelled."""
 
@@ -12,9 +15,11 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import secrets
 import threading
 from collections import Counter
+from collections.abc import Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -26,6 +31,17 @@ CALL_SEQ_HEADER = "X-FI-Call-Seq"
 # base URL stands for that `/v1`.
 _PREFIX = "/v1"
 _PIECE = 65536
+_MAX_REQUEST_BYTES = 32 * 1024 * 1024
+_MAX_CHUNK_LINE = 65537
+_HEX_SIZE = re.compile(rb"[0-9a-fA-F]+")
+_MODEL_PROVIDERS = (
+    r"OPENAI|AZURE_OPENAI|ANTHROPIC|LLM|MODEL|GATEWAY|AGENTCC|GEMINI|GOOGLE_GENAI|MISTRAL"
+    r"|GROQ|COHERE|DEEPSEEK|OPENROUTER|LITELLM|TOGETHER|FIREWORKS|XAI|PERPLEXITY"
+)
+_MODEL_BASE_URL_ALIAS = re.compile(
+    rf"(?:[A-Z0-9]+_)*(?:{_MODEL_PROVIDERS})_(?:API_)?(?:BASE_URL|BASE|ENDPOINT|URL|HOST)"
+)
+_MODEL_API_KEY_ALIAS = re.compile(rf"(?:[A-Z0-9]+_)*(?:{_MODEL_PROVIDERS})_API_KEY")
 # Never forwarded: the hop to this relay, the agent's local token, a label the agent tried to set itself, and the
 # body's framing, which is sent again for the body as read.
 _DROPPED_REQUEST = frozenset(
@@ -47,20 +63,74 @@ _DROPPED_REQUEST = frozenset(
     }
 )
 # The answer is relayed until the trainer closes it, so its own framing is not.
-_DROPPED_RESPONSE = frozenset({"content-length", "transfer-encoding", "connection", "keep-alive"})
+_DROPPED_RESPONSE = frozenset(
+    {"content-length", "transfer-encoding", "connection", "keep-alive"}
+)
+
+
+class _BadChunkedBody(Exception):
+    pass
+
+
+class _PayloadTooLarge(Exception):
+    pass
+
+
+def _read_chunked_body(rfile, *, max_bytes: int) -> bytes:
+    """Decode an HTTP/1.1 chunked request body up to `max_bytes`."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        line = rfile.readline(_MAX_CHUNK_LINE)
+        if not line or not line.endswith(b"\n"):
+            raise _BadChunkedBody("malformed chunk size line")
+        size_part = line.rstrip(b"\r\n").split(b";", 1)[0].strip()
+        if not _HEX_SIZE.fullmatch(size_part):
+            raise _BadChunkedBody("invalid chunk size")
+        chunk_size = int(size_part, 16)
+        if chunk_size == 0:
+            while True:
+                trailer = rfile.readline(_MAX_CHUNK_LINE)
+                if not trailer or not trailer.endswith(b"\n"):
+                    raise _BadChunkedBody("malformed chunk trailer")
+                if trailer in (b"\r\n", b"\n"):
+                    break
+            break
+        if total + chunk_size > max_bytes:
+            raise _PayloadTooLarge(f"request body exceeds {max_bytes} bytes")
+        data = rfile.read(chunk_size)
+        if len(data) != chunk_size:
+            raise _BadChunkedBody("incomplete chunk data")
+        terminator = rfile.readline(3)
+        if terminator not in (b"\r\n", b"\n"):
+            raise _BadChunkedBody("missing chunk terminator")
+        chunks.append(data)
+        total += chunk_size
+    return b"".join(chunks)
 
 
 class PolicyRelay:
-    """One world's relay to the trainer, counting the calls it forwards for each episode."""
+    """One world's relay to the trainer (OpenAI-compatible), counting `2xx` calls for each episode attempt."""
 
-    def __init__(self, base_url: str, api_key: str, call_file: Path, *, timeout: float | None = None) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        call_file: Path,
+        *,
+        timeout: float | None = None,
+        max_request_bytes: int = _MAX_REQUEST_BYTES,
+    ) -> None:
         target = urlsplit(base_url.rstrip("/"))
         if target.scheme not in {"http", "https"} or not target.hostname:
             raise ValueError("the policy endpoint must be an absolute http(s) URL")
+        if max_request_bytes < 1:
+            raise ValueError("max_request_bytes must be positive")
         self._target = target
         self._api_key = api_key
         self._call_file = call_file
         self._timeout = timeout if timeout is not None else _call_seconds()
+        self._max_request_bytes = max_request_bytes
         self._token = secrets.token_hex(24)
         self._calls: Counter[tuple[str, int]] = Counter()
         self._sequences: Counter[tuple[str, int]] = Counter()
@@ -73,10 +143,23 @@ class PolicyRelay:
     def url(self) -> str:
         return f"http://127.0.0.1:{self.server.server_address[1]}{_PREFIX}"
 
-    def environment(self) -> dict[str, str]:
+    def environment(self, agent_env_names: Iterable[str] = ()) -> dict[str, str]:
         """The agent's model settings: the openai SDKs read `OPENAI_BASE_URL`, langchain and litellm
-        `OPENAI_API_BASE`. The key is this relay's local token, never the trainer's."""
-        return {"OPENAI_BASE_URL": self.url, "OPENAI_API_BASE": self.url, "OPENAI_API_KEY": self._token}
+        `OPENAI_API_BASE`, and any agent-declared model/gateway base-URL or API-key alias is also
+        redirected here. The key is this relay's local token, never the trainer's."""
+        env = {
+            "OPENAI_BASE_URL": self.url,
+            "OPENAI_API_BASE": self.url,
+            "OPENAI_API_KEY": self._token,
+        }
+        for raw_name in agent_env_names:
+            name = str(raw_name)
+            upper = name.upper()
+            if _MODEL_BASE_URL_ALIAS.fullmatch(upper):
+                env[name] = self.url
+            elif _MODEL_API_KEY_ALIAS.fullmatch(upper):
+                env[name] = self._token
+        return env
 
     def calls(self, episode: str, attempt: int | None = None) -> int:
         """How many calls this relay forwarded for `episode` (or a specific `attempt`)."""
@@ -140,40 +223,134 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
             return
 
         def _forward(self) -> None:
-            if not secrets.compare_digest(self.headers.get("authorization", ""), f"Bearer {relay._token}"):
-                self._refuse(401, "invalid_token", "this relay takes only the token it was given")
+            if not secrets.compare_digest(
+                self.headers.get("authorization", ""), f"Bearer {relay._token}"
+            ):
+                self._refuse(
+                    401, "invalid_token", "this relay takes only the token it was given"
+                )
                 return
             path = self.path
-            if path != _PREFIX and not path.startswith(_PREFIX + "/") and not path.startswith(_PREFIX + "?"):
+            if (
+                path != _PREFIX
+                and not path.startswith(_PREFIX + "/")
+                and not path.startswith(_PREFIX + "?")
+            ):
                 self._refuse(404, "not_found", f"the relay serves {_PREFIX}/...")
-                return
-            if self.headers.get("transfer-encoding"):
-                self._refuse(411, "length_required", "send the request body with a content-length")
                 return
             pair = relay.episode_attempt()
             if pair is None:
-                self._refuse(409, "no_episode", "no episode is running in this world, so the call is not forwarded")
+                self._refuse(
+                    409,
+                    "no_episode",
+                    "no episode is running in this world, so the call is not forwarded",
+                )
                 return
             episode, attempt = pair
+            transfer_encodings = [
+                token.strip().lower()
+                for header_value in (self.headers.get_all("transfer-encoding") or [])
+                for token in header_value.split(",")
+                if token.strip()
+            ]
+            if transfer_encodings:
+                if transfer_encodings != ["chunked"]:
+                    self._refuse(
+                        400,
+                        "unsupported_transfer_encoding",
+                        "only chunked transfer-encoding is supported",
+                    )
+                    return
+                try:
+                    body = _read_chunked_body(
+                        self.rfile, max_bytes=relay._max_request_bytes
+                    )
+                except _PayloadTooLarge as exc:
+                    self._refuse(413, "payload_too_large", str(exc))
+                    return
+                except _BadChunkedBody as exc:
+                    self._refuse(400, "invalid_body", str(exc))
+                    return
+            else:
+                lengths = self.headers.get_all("content-length") or []
+                if len({value.strip() for value in lengths}) > 1:
+                    self._refuse(
+                        400,
+                        "invalid_content_length",
+                        "conflicting content-length headers",
+                    )
+                    return
+                if lengths:
+                    try:
+                        size = int(lengths[0].strip())
+                    except ValueError:
+                        self._refuse(
+                            400,
+                            "invalid_content_length",
+                            "content-length must be a non-negative integer",
+                        )
+                        return
+                    if size < 0:
+                        self._refuse(
+                            400,
+                            "invalid_content_length",
+                            "content-length must be a non-negative integer",
+                        )
+                        return
+                    if size > relay._max_request_bytes:
+                        self._refuse(
+                            413,
+                            "payload_too_large",
+                            f"request body exceeds {relay._max_request_bytes} bytes",
+                        )
+                        return
+                else:
+                    size = 0
+                body = self.rfile.read(size) if size else b""
+                if len(body) != size:
+                    self._refuse(
+                        400,
+                        "incomplete_body",
+                        "request body ended before content-length bytes",
+                    )
+                    return
             seq = relay.next_sequence(episode, attempt)
-            size = int(self.headers.get("content-length") or 0)
-            body = self.rfile.read(size) if size else b""
-            headers = {key: value for key, value in self.headers.items() if key.lower() not in _DROPPED_REQUEST}
+            headers = {
+                key: value
+                for key, value in self.headers.items()
+                if key.lower() not in _DROPPED_REQUEST
+            }
             headers["Authorization"] = f"Bearer {relay._api_key}"
             headers[EPISODE_HEADER] = episode
             headers[ATTEMPT_HEADER] = str(attempt)
             headers[CALL_SEQ_HEADER] = str(seq)
             headers["Content-Length"] = str(len(body))
-            connection_type = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-            upstream = connection_type(target.hostname, target.port, timeout=relay._timeout)
+            connection_type = (
+                http.client.HTTPSConnection
+                if target.scheme == "https"
+                else http.client.HTTPConnection
+            )
+            upstream = connection_type(
+                target.hostname, target.port, timeout=relay._timeout
+            )
             try:
-                upstream.request(self.command, target.path + path[len(_PREFIX) :], body=body, headers=headers)
+                upstream.request(
+                    self.command,
+                    target.path + path[len(_PREFIX) :],
+                    body=body,
+                    headers=headers,
+                )
                 answer = upstream.getresponse()
             except (OSError, http.client.HTTPException):
                 upstream.close()
-                self._refuse(502, "policy_unreachable", "the trainer's endpoint could not be reached")
+                self._refuse(
+                    502,
+                    "policy_unreachable",
+                    "the trainer's endpoint could not be reached",
+                )
                 return
-            relay.count(episode, attempt)  # the call reached the trainer, whatever it answered
+            if 200 <= answer.status < 300:
+                relay.count(episode, attempt)
             try:
                 self.send_response(answer.status, answer.reason)
                 for key, value in answer.getheaders():
@@ -192,7 +369,9 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                 upstream.close()
 
         def _refuse(self, status: int, code: str, message: str) -> None:
-            content = json.dumps({"error": {"message": message, "type": "policy_relay", "code": code}}).encode()
+            content = json.dumps(
+                {"error": {"message": message, "type": "policy_relay", "code": code}}
+            ).encode()
             self.send_response(status)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(content)))
