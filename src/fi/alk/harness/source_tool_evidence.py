@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import re
 import tokenize
+from collections.abc import Sequence
 from pathlib import Path
 
 from .contract import AgentContract, ToolEntry
@@ -249,5 +250,160 @@ def module_defines_top_level_function(source: Path, module: str, name: str) -> b
                 isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and node.name == name
                 for node in tree.body
+            )
+    return False
+
+
+_SCRIPT_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+_DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
+_TS_SIBLING = {".js": ".ts", ".mjs": ".mts", ".cjs": ".cts"}
+_JS_IDENT = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_JS_MODULE_PART = re.compile(r"^[\w$@-]+$")
+
+
+def _strip_js_comments(text: str) -> str:
+    """Remove // and /* */ comments while preserving string literals and newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                cur = text[i]
+                out.append(cur)
+                i += 1
+                if cur == "\\" and i < n:
+                    out.append(text[i])
+                    i += 1
+                elif cur == quote:
+                    break
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out.append(" ")
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    i += 2
+                    break
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _script_relative_path(module: str) -> Path | None:
+    raw = module.strip()
+    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
+        return None
+    if raw.startswith("./"):
+        raw = raw[2:]
+    lower = raw.lower()
+    if lower.endswith(_DECLARATION_SUFFIXES):
+        return None
+    if "/" in raw or lower.endswith(_SCRIPT_SUFFIXES):
+        parts = raw.split("/")
+        if any(
+            not part or part in {".", "..", "node_modules"} or part.startswith(".")
+            for part in parts
+        ):
+            return None
+        return Path(*parts)
+    parts = raw.split(".")
+    if any(
+        not part
+        or part in {"node_modules"}
+        or part.startswith(".")
+        or not _JS_MODULE_PART.fullmatch(part)
+        for part in parts
+    ):
+        return None
+    return Path(*parts)
+
+
+def _script_file_in(candidate: Path, root: Path) -> bool:
+    if candidate.name.lower().endswith(_DECLARATION_SUFFIXES):
+        return False
+    if not _file_in(candidate, root):
+        return False
+    try:
+        rel = candidate.resolve().relative_to(root)
+    except (OSError, ValueError):
+        return False
+    return not any(
+        part == "node_modules" or part.startswith(".") for part in rel.parts
+    )
+
+
+def _script_candidates(base: Path, relative: Path) -> list[Path]:
+    lower = relative.name.lower()
+    if lower.endswith(_DECLARATION_SUFFIXES):
+        return []
+    suffix = relative.suffix.lower()
+    if suffix in _SCRIPT_SUFFIXES:
+        candidates = [base / relative]
+        sibling = _TS_SIBLING.get(suffix)
+        if sibling is not None:
+            candidates.append((base / relative).with_suffix(sibling))
+        return candidates
+    candidates = [
+        base / relative.parent / f"{relative.name}{ext}" for ext in _SCRIPT_SUFFIXES
+    ]
+    candidates.extend(base / relative / f"index{ext}" for ext in _SCRIPT_SUFFIXES)
+    return candidates
+
+
+def _declares_top_level_js_callable(stripped: str, name: str) -> bool:
+    escaped = re.escape(name)
+    patterns = (
+        rf"^(?:export[ \t]+(?:default[ \t]+)?)?(?:async[ \t]+)?function(?:[ \t]*\*)?[ \t]+{escaped}\b",
+        rf"^(?:export[ \t]+)?(?:const|let|var)[ \t]+{escaped}(?:[ \t]*:[^=\n]+)?[ \t]*=",
+        rf"^(?:export[ \t]+(?:default[ \t]+)?)?(?:abstract[ \t]+)?class[ \t]+{escaped}\b",
+        rf"^export[ \t]*\{{[^}}]*?(?<![\w$]){escaped}(?![\w$])[^}}]*?\}}",
+        rf"^(?:module\.)?exports\.{escaped}[ \t]*=",
+        rf"^module\.exports[ \t]*=[ \t]*\{{[^}}]*?(?<![\w$]){escaped}(?![\w$])[^}}]*?\}}",
+    )
+    return any(re.search(pat, stripped, re.MULTILINE) for pat in patterns)
+
+
+def script_module_defines(
+    root: Path, bases: Sequence[Path], module: str, name: str, tool: str
+) -> bool:
+    """Whether the JS/TS ``module`` under ``bases`` (within ``root``) defines ``name`` at
+    column 0 outside comments and references ``tool`` outside comments."""
+    callable_name = name.strip()
+    tool_name = tool.strip()
+    if not _JS_IDENT.fullmatch(callable_name) or not tool_name:
+        return False
+    relative = _script_relative_path(module)
+    if relative is None:
+        return False
+    resolved_root = root.resolve()
+    for base in bases:
+        for candidate in _script_candidates(base, relative):
+            if not _script_file_in(candidate, resolved_root):
+                continue
+            text = read_module(candidate, _LARGEST_TOOL_MODULE)
+            if text is None:
+                return False
+            stripped = _strip_js_comments(text)
+            if not _declares_top_level_js_callable(stripped, callable_name):
+                return False
+            if tool_name == callable_name:
+                return True
+            return (
+                re.search(rf"(?<![\w$]){re.escape(tool_name)}(?![\w$])", stripped)
+                is not None
             )
     return False

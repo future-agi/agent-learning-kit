@@ -2015,6 +2015,19 @@ def test_voice_certification_reads_the_whole_source_without_a_folder(tmp_path, m
     assert [call["source"] for call in certified] == [tmp_path]
 
 
+def test_javascript_certification_keeps_subfolder_even_with_root_pyproject(tmp_path, monkeypatch):
+    (tmp_path / "apps" / "server").mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='polyglot'\nversion='0'\n")
+    from fi.alk.harness.contract import Runtime
+
+    folder = Runtime(language="node", source_subfolder="apps/server", workdir="apps/server")
+    certified: list = []
+
+    _validate_with_stubs(tmp_path, monkeypatch, runtime=folder, certified=certified)
+
+    assert [call["source"] for call in certified] == [(tmp_path / "apps" / "server").resolve()]
+
+
 def _stub_local_validation(tmp_path, monkeypatch, check_invariants, fixed_user=False):
     """validate_once's collaborators for a local run of one scenario; returns its arguments."""
     from fi.alk.harness import (
