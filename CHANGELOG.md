@@ -20,6 +20,16 @@ All notable release changes for Agent Learning Kit are tracked here.
   `heartbeat` placeholders to `events.spool.jsonl` so offline replay and trial completion never create sequence
   holes, and capability URLs are stripped from logs and rejected-event diagnostic artifacts (see
   `docs/reference/hosted-outbound-channels.md`).
+- In-place world resets (`fi.alk.harness.process_runtime._clone_or_reset_world`) now preserve kept per-world
+  handles in `partial_handles` when `_seal_world_store` fails, so the subsequent full-respawn retry terminates
+  the still-running world processes instead of colliding on their ports. Template-database resets
+  (`_reset_template_database`) are now serialized per `(host, port)` to prevent concurrent PostgreSQL catalog
+  updates (`tuple concurrently updated` on `REVOKE SET ON PARAMETER`) across parallel validation lanes.
+- `validate_scenario` and `accept_scenario` now reject scenarios that have only `worker:<id>` sub-goals and 0 `task`
+  sub-goals (sharing `task_sub_goal_problems`), while still allowing `as_it_was=True` restores of previously saved
+  scenarios. `SubGoal.worker` strips whitespace around the worker id, and `worker_subjects_note` and the build/scenario
+  skills guide writers to add `worker:<id>` sub-goals only for `separate` workers and grade in-process (`shared`)
+  workers with a `task` sub-goal.
 - Agent discovery (`fi.alk.harness.scan_walk`) now reports a multi-agent app as one parent agent. A
   `langgraph.json` graph, a thin client or router coordinator, or a coordinator file (`orchestrator.py`,
   `supervisor.py`, `coordinator.py`, `router.py`, `workflow.py`, `flow.py`) that reaches two or more agents in

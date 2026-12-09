@@ -7815,6 +7815,23 @@ def _reader_login_statements(reader: EngineCredentials | None, world_db: str) ->
     ]
 
 
+_TEMPLATE_DB_LOCKS_GUARD = threading.Lock()
+_TEMPLATE_DB_LOCKS: dict[tuple[str, int], threading.Lock] = {}
+
+
+def _template_db_lock(host: str, port: int) -> threading.Lock:
+    """Serialize template-database resets per `(host, port)` so parallel world resets do not
+    contend on cluster-wide PostgreSQL catalogs (e.g. `pg_parameter_acl` during `REVOKE SET ON
+    PARAMETER`) with `tuple concurrently updated`."""
+    key = (host, port)
+    with _TEMPLATE_DB_LOCKS_GUARD:
+        lock = _TEMPLATE_DB_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _TEMPLATE_DB_LOCKS[key] = lock
+        return lock
+
+
 def _reset_template_database(
     *,
     host: str,
@@ -7849,28 +7866,91 @@ def _reset_template_database(
         password=credentials.password,
         dbname="postgres",
     )
-    _call_sql(
-        sql_runner,
-        stage="reset",
-        process_name=process_name,
-        **admin,
-        statement=(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-            f"WHERE datname = '{world_db}' AND pid <> pg_backend_pid()"
-        ),
-    )
-    _call_sql(
-        sql_runner,
-        stage="reset",
-        process_name=process_name,
-        **admin,
-        statement=f'DROP DATABASE IF EXISTS "{world_db}"',
-    )
-    if not isolate:
-        for statement in [
-            f'CREATE DATABASE "{world_db}" TEMPLATE "{template_db}"',
-            *_reader_login_statements(reader, world_db),
-        ]:
+    with _template_db_lock(host, port):
+        _call_sql(
+            sql_runner,
+            stage="reset",
+            process_name=process_name,
+            **admin,
+            statement=(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                f"WHERE datname = '{world_db}' AND pid <> pg_backend_pid()"
+            ),
+        )
+        _call_sql(
+            sql_runner,
+            stage="reset",
+            process_name=process_name,
+            **admin,
+            statement=f'DROP DATABASE IF EXISTS "{world_db}"',
+        )
+        if not isolate:
+            for statement in [
+                f'CREATE DATABASE "{world_db}" TEMPLATE "{template_db}"',
+                *_reader_login_statements(reader, world_db),
+            ]:
+                _call_sql(
+                    sql_runner,
+                    stage="reset",
+                    process_name=process_name,
+                    **admin,
+                    statement=statement,
+                )
+            return
+        statements = [
+            f'CREATE DATABASE "{world_db}" TEMPLATE "{template_db}" ALLOW_CONNECTIONS false',
+            f'REVOKE ALL ON DATABASE "{world_db}" FROM PUBLIC',
+        ]
+        if role is not None:
+            statements += [
+                "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
+                f"{_literal(role.username)}) THEN CREATE ROLE \"{role.username}\" LOGIN IN ROLE "
+                f'"{WORLD_ROLE_GROUP}"; END IF; END $$',
+                f'ALTER ROLE "{role.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
+                f"PASSWORD {_literal(role.password)}",
+                f'GRANT CONNECT ON DATABASE "{world_db}" TO "{role.username}"',
+                *_only_member_of(role.username, WORLD_ROLE_GROUP),
+            ]
+            # The world's store role: the world group's rights, past row security, and replica mode for a reset.
+            store = _store_role_of(credentials, role)
+            statements += [
+                "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
+                f"{_literal(store.username)}) THEN CREATE ROLE \"{store.username}\" LOGIN IN ROLE "
+                f'"{WORLD_ROLE_GROUP}"; END IF; END $$',
+                f'ALTER ROLE "{store.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS '
+                f"PASSWORD {_literal(store.password)}",
+                # The store role resets with the world's triggers suspended from its first statement, and can never
+                # turn them back on: no right to set the mode, which its every session starts in.
+                "DO $$ BEGIN IF current_setting('server_version_num')::int >= 150000 THEN "
+                f"EXECUTE 'REVOKE SET ON PARAMETER session_replication_role FROM \"{store.username}\"'; END IF; END $$",
+                f'GRANT CONNECT ON DATABASE "{world_db}" TO "{store.username}"',
+                *_only_member_of(store.username, WORLD_ROLE_GROUP),
+                STORE_ROLE_DEFAULT.format(role=store.username),
+            ]
+            # The world's log reader: in no world group, only the log group's read of the log and the marker.
+            log = _log_role_of(credentials, role)
+            statements += [
+                "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
+                f"{_literal(log.username)}) THEN CREATE ROLE \"{log.username}\" LOGIN IN ROLE "
+                f'"{LOG_ROLE_GROUP}"; END IF; END $$',
+                f'ALTER ROLE "{log.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS '
+                f"PASSWORD {_literal(log.password)}",
+                f'GRANT CONNECT ON DATABASE "{world_db}" TO "{log.username}"',
+                *_only_member_of(log.username, LOG_ROLE_GROUP),
+            ]
+        if role is not None and door is not None:
+            statements += [
+                "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
+                f"{_literal(door.username)}) THEN CREATE ROLE \"{door.username}\" LOGIN IN ROLE "
+                f'"{DOOR_ROLE_GROUP}"; END IF; END $$',
+                f'ALTER ROLE "{door.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
+                f"PASSWORD {_literal(door.password)}",
+                f'GRANT CONNECT ON DATABASE "{world_db}" TO "{door.username}"',
+                *_only_member_of(door.username, DOOR_ROLE_GROUP),
+            ]
+        statements += _reader_login_statements(reader, world_db)
+        statements.append(f'ALTER DATABASE "{world_db}" ALLOW_CONNECTIONS true')
+        for statement in statements:
             _call_sql(
                 sql_runner,
                 stage="reset",
@@ -7878,68 +7958,6 @@ def _reset_template_database(
                 **admin,
                 statement=statement,
             )
-        return
-    statements = [
-        f'CREATE DATABASE "{world_db}" TEMPLATE "{template_db}" ALLOW_CONNECTIONS false',
-        f'REVOKE ALL ON DATABASE "{world_db}" FROM PUBLIC',
-    ]
-    if role is not None:
-        statements += [
-            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-            f"{_literal(role.username)}) THEN CREATE ROLE \"{role.username}\" LOGIN IN ROLE "
-            f'"{WORLD_ROLE_GROUP}"; END IF; END $$',
-            f'ALTER ROLE "{role.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
-            f"PASSWORD {_literal(role.password)}",
-            f'GRANT CONNECT ON DATABASE "{world_db}" TO "{role.username}"',
-            *_only_member_of(role.username, WORLD_ROLE_GROUP),
-        ]
-        # The world's store role: the world group's rights, past row security, and replica mode for a reset.
-        store = _store_role_of(credentials, role)
-        statements += [
-            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-            f"{_literal(store.username)}) THEN CREATE ROLE \"{store.username}\" LOGIN IN ROLE "
-            f'"{WORLD_ROLE_GROUP}"; END IF; END $$',
-            f'ALTER ROLE "{store.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS '
-            f"PASSWORD {_literal(store.password)}",
-            # The store role resets with the world's triggers suspended from its first statement, and can never
-            # turn them back on: no right to set the mode, which its every session starts in.
-            "DO $$ BEGIN IF current_setting('server_version_num')::int >= 150000 THEN "
-            f"EXECUTE 'REVOKE SET ON PARAMETER session_replication_role FROM \"{store.username}\"'; END IF; END $$",
-            f'GRANT CONNECT ON DATABASE "{world_db}" TO "{store.username}"',
-            *_only_member_of(store.username, WORLD_ROLE_GROUP),
-            STORE_ROLE_DEFAULT.format(role=store.username),
-        ]
-        # The world's log reader: in no world group, only the log group's read of the log and the marker.
-        log = _log_role_of(credentials, role)
-        statements += [
-            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-            f"{_literal(log.username)}) THEN CREATE ROLE \"{log.username}\" LOGIN IN ROLE "
-            f'"{LOG_ROLE_GROUP}"; END IF; END $$',
-            f'ALTER ROLE "{log.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS '
-            f"PASSWORD {_literal(log.password)}",
-            f'GRANT CONNECT ON DATABASE "{world_db}" TO "{log.username}"',
-            *_only_member_of(log.username, LOG_ROLE_GROUP),
-        ]
-    if role is not None and door is not None:
-        statements += [
-            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-            f"{_literal(door.username)}) THEN CREATE ROLE \"{door.username}\" LOGIN IN ROLE "
-            f'"{DOOR_ROLE_GROUP}"; END IF; END $$',
-            f'ALTER ROLE "{door.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
-            f"PASSWORD {_literal(door.password)}",
-            f'GRANT CONNECT ON DATABASE "{world_db}" TO "{door.username}"',
-            *_only_member_of(door.username, DOOR_ROLE_GROUP),
-        ]
-    statements += _reader_login_statements(reader, world_db)
-    statements.append(f'ALTER DATABASE "{world_db}" ALLOW_CONNECTIONS true')
-    for statement in statements:
-        _call_sql(
-            sql_runner,
-            stage="reset",
-            process_name=process_name,
-            **admin,
-            statement=statement,
-        )
 
 
 def _stores_reset_in_place(manifest: EnvironmentBundleV2) -> bool:
@@ -8007,7 +8025,14 @@ def _clone_or_reset_world(
 
     store_by_process = _store_by_process_name(manifest)
     baseline_by_process = {record.process_name: record for record in baseline.stores}
-    new_handles: dict[str, SpawnedWorldProcess] = dict(job_shared_handles)
+    # When `in_place` is True, existing per-world processes were kept alive, so any failure
+    # during `_seal_world_store` must still report them in `partial_handles` rather than
+    # dropping them from `_world_handles` and orphaning their listening ports.
+    new_handles: dict[str, SpawnedWorldProcess] = (
+        {**existing_handles, **job_shared_handles}
+        if in_place
+        else dict(job_shared_handles)
+    )
     try:
         for process in manifest.processes:
             if not isinstance(process, ManagedProcess):
