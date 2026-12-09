@@ -21,6 +21,7 @@ from collections import Counter
 from collections.abc import Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -891,6 +892,19 @@ def _runtime_provider(job, secrets: Path, authoring: Path, *, local_runtime: boo
     )
 
 
+class ValidationOutcome(int):
+    """Scenario count returned by ``validate_once`` together with the live ``drivable`` map."""
+
+    drivable: dict[str, str | None] | None
+
+    def __new__(
+        cls, count: int, drivable: dict[str, str | None] | None = None
+    ) -> ValidationOutcome:
+        instance = super().__new__(cls, count)
+        instance.drivable = drivable
+        return instance
+
+
 async def validate_once(
     job,
     source: Path,
@@ -901,7 +915,7 @@ async def validate_once(
     reuse_invariants_only: bool = False,
     review=None,
     readiness_only: bool = False,
-) -> int:
+) -> ValidationOutcome:
     from .bundle_author_v2 import author_bundle_v2
     from .compose_integration import enabled as compose_enabled
     from .hosted_compose_bootstrap import initialize_hosted_compose
@@ -1061,9 +1075,20 @@ async def validate_once(
             from .bundle_v2 import RuntimeKindV2
             if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
                 from .compose_integration import validate_native
-                return await validate_native(job=job, source=source, authoring=authoring,
-                    bundle=bundle, manifest=manifest, work=work, values=target_secret_values,
-                    redactions=redaction_values, executor=executor, readiness_only=readiness_only)
+                return ValidationOutcome(
+                    await validate_native(
+                        job=job,
+                        source=source,
+                        authoring=authoring,
+                        bundle=bundle,
+                        manifest=manifest,
+                        work=work,
+                        values=target_secret_values,
+                        redactions=redaction_values,
+                        executor=executor,
+                        readiness_only=readiness_only,
+                    )
+                )
 
             runtimes = await provider.provision(
                 manifest,
@@ -1082,7 +1107,7 @@ async def validate_once(
                     runtimes[0], rng=random.Random(job.seed or 0)
                 )
                 await review(world.read_only(), runtimes[0].endpoints)
-                return 0
+                return ValidationOutcome(0)
             # From here onward the generated build/start plan has succeeded. Failures belong to
             # the generated world, tool boundary, or scenarios rather than runtime discovery.
             phase = "environment"
@@ -1334,7 +1359,7 @@ async def validate_once(
                         chat_ingress=CheckStatus.NOT_APPLICABLE,
                     )
                     _freeze_certified_bundle(bundle, authoring)
-                return len(scenarios)
+                return ValidationOutcome(len(scenarios))
             if generic:
                 from .chat_call_runner import (
                     _scenario_document,
@@ -1585,7 +1610,20 @@ async def validate_once(
                 # artifacts are one example).  The consumer re-verifies the certificate and all
                 # authoring fingerprints before accepting this directory.
                 _freeze_certified_bundle(bundle, authoring)
-            return len(scenarios)
+            drivable: dict[str, str | None] | None = None
+            if generic:
+                from .tool_certification import drivable_tools
+
+                try:
+                    drivable = drivable_tools(contract, tool_report, runtime.endpoints)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not compute drivable tools for rl-serve.json: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    drivable = None
+            return ValidationOutcome(len(scenarios), drivable)
         except RuntimeValidationError as exc:
             validation_error = RuntimeValidationError(
                 exc.phase,
@@ -2280,12 +2318,12 @@ async def validate_and_repair(
     sleeper=asyncio.sleep,
     readiness_only: bool = False,
     deadline_at: float | None = None,
-) -> None:
+) -> dict[str, str | None] | None:
     """Two repairs per phase; environment repairs cannot exhaust setup's budget. `deadline_at` (epoch seconds) is when
     the build is stopped, when known: handing held cases back never runs into it."""
     token = _SOURCE_MASKS.set({})
     try:
-        await _validate_and_repair(
+        return await _validate_and_repair(
             job,
             source,
             authoring,
@@ -2311,7 +2349,7 @@ async def _validate_and_repair(
     sleeper,
     readiness_only: bool,
     deadline_at: float | None = None,
-) -> None:
+) -> dict[str, str | None] | None:
     from .job import HarnessJob
 
     base_guidance = (
@@ -2323,12 +2361,11 @@ async def _validate_and_repair(
         else frozenset()
     )
     if validate is None:
-        if readiness_only:
-
-            async def validate(job, source, authoring):
-                return await validate_once(job, source, authoring, readiness_only=True)
-        else:
-            validate = validate_once
+        validate = (
+            partial(validate_once, readiness_only=True)
+            if readiness_only
+            else validate_once
+        )
     generic = bool(
         job is not None
         and isinstance(getattr(job, "metadata", None), dict)
@@ -2529,12 +2566,15 @@ async def _validate_and_repair(
         asked = int(getattr(job, "scenario_count", 0) or 0)
         held_since: float | None = None
         last_validation = 0.0
+        last_drivable: dict[str, str | None] | None = None
         for _attempt in range(decision_bound + budgets.held_case_rounds):
             # A record left by an earlier attempt must never speak for this one.
             failure_record.clear()
             try:
                 validation_started = _held_clock()
-                count = await validate(job, source, authoring)
+                result = await validate(job, source, authoring)
+                count = int(result)
+                last_drivable = getattr(result, "drivable", None)
                 # How long one more validation takes, so a held-case round leaves room for it before the deadline.
                 last_validation = _held_clock() - validation_started
             except RuntimeValidationError as exc:
@@ -2884,7 +2924,7 @@ async def _validate_and_repair(
                     )
                 write_history()
                 if readiness_only:
-                    return
+                    return last_drivable
                 evidence_path = (
                     authoring
                     / "generic-harness"
@@ -2911,7 +2951,7 @@ async def _validate_and_repair(
                         )
                         + "\n"
                     )
-                return
+                return last_drivable
         raise RuntimeValidationError(
             "environment", "generic repair controller decision bound exhausted"
         )
@@ -2921,7 +2961,9 @@ async def _validate_and_repair(
         print(f"runtime validation: attempt {attempt + 1}/5", flush=True)
         failure_record.clear()
         try:
-            count = await validate(job, source, authoring)
+            result = await validate(job, source, authoring)
+            count = int(result)
+            last_drivable = getattr(result, "drivable", None)
         except RuntimeValidationError as exc:
             print(f"runtime validation: {exc.phase}: {exc}", flush=True)
             failure_record.record(exc.phase, exc)
@@ -2954,4 +2996,4 @@ async def _validate_and_repair(
                 )
                 + "\n"
             )
-            return
+            return last_drivable

@@ -6364,8 +6364,11 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = (), reviewe
         load_bundle_v2(staging)
         previous = bundle.with_name(bundle.name + ".previous")
         shutil.rmtree(previous, ignore_errors=True)
+        from .authoring_entrypoint import RL_SERVE_FILE
+
         bundle.rename(previous)
         staging.rename(bundle)
+        (authoring_root / RL_SERVE_FILE).unlink(missing_ok=True)
         shutil.rmtree(previous)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
