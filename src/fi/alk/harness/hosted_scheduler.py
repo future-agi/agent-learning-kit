@@ -473,6 +473,13 @@ async def apply_surface_task_setup(
             "declared_perturbations": list(task.perturbations),
         }
 
+    if (
+        hasattr(target_browser, "is_alive")
+        and hasattr(target_browser, "reset")
+        and not target_browser.is_alive()
+    ):
+        await asyncio.to_thread(target_browser.reset)
+
     if task.start_url:
         await asyncio.to_thread(target_browser.navigate, task.start_url)
 

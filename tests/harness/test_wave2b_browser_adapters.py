@@ -694,6 +694,7 @@ def test_kit_browser_playwright_mcp_graceful_noop_when_absent_or_disabled_or_fai
         """
         const box = document.createElement('div');
         box.className = 'stagehand-highlight';
+        box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;';
         document.documentElement.appendChild(box);
         """,
         # Generic Set-of-Marks (mark_page / agent-benchmark) overlay

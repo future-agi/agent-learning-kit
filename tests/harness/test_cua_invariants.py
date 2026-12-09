@@ -684,3 +684,159 @@ def test_t5_counts_distinct_navigation_and_scroll_while_t4_stays_strict() -> Non
         strict_task, cua_guards=guards_scroll, world_diff={"changes": []}
     )
     assert "required_interaction_missing" in res_t4_scroll["failed"]
+
+
+def test_browser_session_attached_to_active_agent_target_and_wrong_target_fallback(
+    tmp_path,
+) -> None:
+    """BrowserSession._attached_to_active_target switches to the agent's live tab and restores."""
+    from fi.alk.harness.browser_door import BrowserSession
+    from fi.alk.harness.run.grade import _snapshot_wrong_target
+
+    class _FakeProxy:
+        def __init__(self, targets: list[str]) -> None:
+            self._targets = list(targets)
+
+        def agent_page_targets(self) -> list[str]:
+            return list(self._targets)
+
+    class _FakeTransport:
+        def __init__(self, live_targets: list[dict[str, Any]]) -> None:
+            self._live_targets = live_targets
+            self.calls: list[tuple[str, dict[str, Any] | None]] = []
+            self.is_closed = False
+
+        def call(
+            self, method: str, params: dict[str, Any] | None = None, timeout: float = 5.0
+        ) -> dict[str, Any]:
+            self.calls.append((method, params))
+            if method == "Target.getTargets":
+                return {"targetInfos": self._live_targets}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "S-AGENT"}
+            return {}
+
+    session = BrowserSession(tmp_path / "b")
+    session._target_id = "H1"
+    session._session_id = "S-HARNESS"
+    session._proc = type("_P", (), {"poll": lambda self: None})()
+    session._transport = _FakeTransport(
+        [
+            {"targetId": "H1", "type": "page", "url": "about:blank"},
+            {"targetId": "A2", "type": "page", "url": "http://posters.test/orders"},
+        ]
+    )
+    session._proxy = _FakeProxy(["A2"])  # type: ignore[assignment]
+
+    # Single unambiguous agent tab A2: attaches and passes _snapshot_wrong_target.
+    with session._attached_to_active_target() as active_tid:
+        assert active_tid == "A2"
+        assert session._target_id == "A2"
+        assert session._session_id == "S-AGENT"
+        assert (
+            _snapshot_wrong_target(
+                {"harness_target_id": active_tid, "agent_page_targets": ["A2"]}
+            )
+            is False
+        )
+
+    assert session._target_id == "H1"
+    assert session._session_id == "S-HARNESS"
+    assert any(m == "Target.detachFromTarget" for m, _ in session._transport.calls)
+
+    # Multi-tab decoy [A2, H1]: stays strictly fail-closed and refuses to mask A2.
+    session._proxy = _FakeProxy(["A2", "H1"])  # type: ignore[assignment]
+    with session._attached_to_active_target() as decoy_tid:
+        assert decoy_tid == "H1"
+        assert (
+            _snapshot_wrong_target(
+                {"harness_target_id": decoy_tid, "agent_page_targets": ["A2", "H1"]}
+            )
+            is True
+        )
+
+    # When the single agent tab is closed/unreachable, fail closed to H1 so _snapshot_wrong_target fires.
+    session._proxy = _FakeProxy(["A2"])  # type: ignore[assignment]
+    session._transport = _FakeTransport(
+        [{"targetId": "H1", "type": "page", "url": "about:blank"}]
+    )
+    with session._attached_to_active_target() as fallback_tid:
+        assert fallback_tid == "H1"
+        assert (
+            _snapshot_wrong_target(
+                {"harness_target_id": fallback_tid, "agent_page_targets": ["A2"]}
+            )
+            is True
+        )
+
+
+def test_browser_session_reset_respawns_on_closed_cdp_pipe(tmp_path) -> None:
+    """BrowserSession.reset catches a mid-reset closed CDP pipe and cleanly respawns."""
+    from fi.alk.harness.browser_door import BrowserSession
+
+    session = BrowserSession(tmp_path / "b")
+    events: list[str] = []
+    session.is_alive = lambda: True  # type: ignore[method-assign]
+    session._remove_ipt_script = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        RuntimeError("CDP pipe is closed")
+    )
+    session.close = lambda: events.append("close")  # type: ignore[method-assign]
+    session.start = lambda: events.append("start")  # type: ignore[method-assign]
+
+    session.reset()
+    assert events == ["close", "start"]
+
+
+def test_desktop_clean_runtime_state_preserves_managed_browser_by_pid(
+    monkeypatch, tmp_path
+) -> None:
+    """DesktopSession._clean_desktop_runtime_state must not close Chromium when its page title is a site name."""
+    import os
+    from fi.alk.harness import desktop_door
+
+    ds = desktop_door.DesktopSession(tmp_path / "d")
+    ds._display_num = 99
+    my_pid = os.getpid()
+    ds.browser = type(
+        "_B", (), {"_proc": type("_P", (), {"pid": my_pid})()}
+    )()
+    ds.windows = lambda: [  # type: ignore[method-assign]
+        {"id": "0x1", "desktop": "0", "pid": str(my_pid), "host": "h", "title": "DeskSearch"},
+        {"id": "0x2", "desktop": "0", "pid": "999999", "host": "h", "title": "LibreOffice Calc"},
+        {"id": "0x3", "desktop": "0", "pid": "999998", "host": "h", "title": "Google Chrome"},
+        {"id": "0x4", "desktop": "0", "pid": "0", "host": "h", "title": "Unknown Window"},
+    ]
+    closed: list[str] = []
+
+    monkeypatch.setattr(
+        desktop_door.shutil,
+        "which",
+        lambda name: "/usr/bin/wmctrl" if name == "wmctrl" else None,
+    )
+
+    def _fake_run(cmd, **kwargs):
+        if len(cmd) >= 4 and cmd[1:3] == ["-i", "-c"]:
+            closed.append(cmd[3])
+        return type("_R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(desktop_door.subprocess, "run", _fake_run)
+    ds._clean_desktop_runtime_state()
+    assert closed == ["0x2", "0x3", "0x4"]
+
+    # Also verify wmctrl -l -p parsing keeps PID even when window title is empty.
+    monkeypatch.setattr(
+        desktop_door.subprocess,
+        "run",
+        lambda cmd, **kw: type(
+            "_R",
+            (),
+            {"returncode": 0, "stdout": "0x10  0 4321   myhost \n0x11  0 4322   myhost DeskSearch\n", "stderr": ""},
+        )(),
+    )
+    ds_raw = desktop_door.DesktopSession(tmp_path / "d2")
+    ds_raw._display_num = 99
+    parsed = ds_raw.windows()
+    assert parsed == [
+        {"id": "0x10", "desktop": "0", "pid": "4321", "host": "myhost", "title": ""},
+        {"id": "0x11", "desktop": "0", "pid": "4322", "host": "myhost", "title": "DeskSearch"},
+    ]

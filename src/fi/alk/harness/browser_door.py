@@ -53,7 +53,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -2907,6 +2908,7 @@ class BrowserSession:
         self._perturbation_script_ids: list[str] = []
         self._perturbation_script_sources: list[str | dict[str, Any]] = []
         self._perturbation_lock = threading.Lock()
+        self._snapshot_lock = threading.Lock()
         self._perturbation_ledger: list[dict[str, Any]] = []
         self._perturbation_events: list[dict[str, Any]] = []
         self._binding_listener_attached = False
@@ -4261,7 +4263,8 @@ class BrowserSession:
             f"}})({json.dumps(cleaned)})"
         )
         try:
-            raw = self.evaluate_isolated(js)
+            with self._attached_to_active_target():
+                raw = self.evaluate_isolated(js)
         except Exception:  # noqa: BLE001
             return {}
         if not isinstance(raw, Mapping):
@@ -4609,22 +4612,108 @@ class BrowserSession:
                 )
         return results
 
+    @contextmanager
+    def _attached_to_active_target(
+        self, agent_targets: Sequence[str] | None = None
+    ) -> Iterator[str | None]:
+        """Temporarily attach when the agent operated unambiguously on a single live HTTP(S) tab.
+
+        Playwright/Puppeteer agents driving CDP commonly open one new tab (`browser.new_page()`)
+        instead of reusing the harness's initial tab. When `agent_targets` names exactly one
+        distinct live HTTP(S) target different from `self._target_id`, attach to it under a lock
+        so DOM/storage/perturbation grading inspects the actual page the agent drove. When
+        multiple distinct tabs were used or attachment fails, yield `self._target_id` unchanged
+        so `_snapshot_wrong_target` remains strictly fail-closed.
+        """
+        targets = (
+            list(agent_targets)
+            if agent_targets is not None
+            else (self._proxy.agent_page_targets() if self._proxy is not None else [])
+        )
+        unique_targets = list(dict.fromkeys(str(t).strip() for t in targets if str(t).strip()))
+        desired = unique_targets[0] if len(unique_targets) == 1 else None
+        if (
+            not desired
+            or desired == self._target_id
+            or self._transport is None
+            or not self.is_alive()
+        ):
+            yield self._target_id
+            return
+        with self._snapshot_lock:
+            temp_session_id: str | None = None
+            orig_session = self._session_id
+            orig_target = self._target_id
+            active_target = orig_target
+            try:
+                all_targets = (
+                    self._transport.call("Target.getTargets", timeout=2.0).get("targetInfos")
+                    or []
+                )
+                live_match = next(
+                    (
+                        info
+                        for info in all_targets
+                        if str(info.get("targetId") or "") == desired
+                        and info.get("type") == "page"
+                        and str(info.get("url") or "").startswith(("http://", "https://"))
+                    ),
+                    None,
+                )
+                if live_match is not None:
+                    att = self._transport.call(
+                        "Target.attachToTarget",
+                        {"targetId": desired, "flatten": True},
+                        timeout=2.0,
+                    )
+                    sid = str(att.get("sessionId") or "")
+                    if sid:
+                        temp_session_id = sid
+                        self._session_id = sid
+                        self._target_id = desired
+                        active_target = desired
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Could not attach to agent page target %s: %s", desired, exc)
+            try:
+                yield active_target
+            finally:
+                self._session_id = orig_session
+                self._target_id = orig_target
+                if temp_session_id and self._transport is not None:
+                    try:
+                        self._transport.call(
+                            "Target.detachFromTarget",
+                            {"sessionId": temp_session_id},
+                            timeout=1.0,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+
     def snapshot(self) -> dict[str, Any]:
         if self._proxy is not None:
             self._proxy.flush(timeout=2.0)
         with self._perturbation_lock:
             perturbations = [dict(p) for p in self._perturbation_ledger]
             perturbation_events = [dict(e) for e in self._perturbation_events]
+        agent_targets = self._proxy.agent_page_targets() if self._proxy else []
+        with self._attached_to_active_target(agent_targets) as active_target_id:
+            url = self.current_url()
+            title = self.page_title()
+            dom_text = self.dom_text()
+            dom_snapshot = self.dom_snapshot_summary()
+            a11y_tree = self.a11y_tree()
+            local_storage = self.local_storage()
+            perturbation_dom = self.perturbation_dom()
         return {
-            "url": self.current_url(),
+            "url": url,
             "visited_urls": self.visited_urls(),
-            "title": self.page_title(),
+            "title": title,
             "viewport": {"width": self.width, "height": self.height},
-            "dom_text": self.dom_text(),
-            "dom_snapshot": self.dom_snapshot_summary(),
-            "a11y_tree": self.a11y_tree(),
+            "dom_text": dom_text,
+            "dom_snapshot": dom_snapshot,
+            "a11y_tree": a11y_tree,
             "cookies": self.cookies(),
-            "local_storage": self.local_storage(),
+            "local_storage": local_storage,
             "downloads": self.downloads(),
             "verified_downloads": self.verified_downloads(),
             "console_errors": self._proxy.console_errors() if self._proxy else [],
@@ -4636,11 +4725,9 @@ class BrowserSession:
             "fired_faults": self.fired_faults(),
             "perturbations": perturbations,
             "perturbation_events": perturbation_events,
-            "perturbation_dom": self.perturbation_dom(),
-            "agent_page_targets": (
-                self._proxy.agent_page_targets() if self._proxy else []
-            ),
-            "harness_target_id": self._target_id,
+            "perturbation_dom": perturbation_dom,
+            "agent_page_targets": agent_targets,
+            "harness_target_id": active_target_id,
         }
 
     def capture_surface_state(self) -> dict[str, Any]:
@@ -5081,53 +5168,63 @@ class BrowserSession:
             self.close()
             self.start()
             return
-        self._remove_ipt_script()
-        self._remove_perturbation_scripts()
-        self._clear_fetch_faults()
-        self._stale_frame = None
-        self._injected_markers.clear()
-        with self._perturbation_lock:
-            self._perturbation_ledger.clear()
-            self._perturbation_events.clear()
-        self._modal_binding_registered = False
-        self._modal_binding_name = f"{_MODAL_DISMISS_BINDING}_{secrets.token_hex(8)}"
-        # Clear default-context storage BEFORE wiping proxy buffers so visited origins are still known.
-        self._clear_default_context()
-        if self._proxy is not None:
-            self._proxy.clear_buffers()
-        # Reset root-session CDP state left behind by browser-level clients (e.g. Playwright's
-        # Target.setAutoAttach waitForDebuggerOnStart=true, Fetch.enable, or setDownloadBehavior=deny)
-        # before creating the next scenario's isolated BrowserContext.
-        if self._transport is not None:
-            for reset_method, reset_params in (
-                (
-                    "Target.setAutoAttach",
-                    {
-                        "autoAttach": False,
-                        "waitForDebuggerOnStart": False,
-                        "flatten": True,
-                    },
-                ),
-                ("Fetch.disable", {}),
-            ):
+        try:
+            self._remove_ipt_script()
+            self._remove_perturbation_scripts()
+            self._clear_fetch_faults()
+            self._stale_frame = None
+            self._injected_markers.clear()
+            with self._perturbation_lock:
+                self._perturbation_ledger.clear()
+                self._perturbation_events.clear()
+            self._modal_binding_registered = False
+            self._modal_binding_name = f"{_MODAL_DISMISS_BINDING}_{secrets.token_hex(8)}"
+            # Clear default-context storage BEFORE wiping proxy buffers so visited origins are still known.
+            self._clear_default_context()
+            if self._proxy is not None:
+                self._proxy.clear_buffers()
+            # Reset root-session CDP state left behind by browser-level clients (e.g. Playwright's
+            # Target.setAutoAttach waitForDebuggerOnStart=true, Fetch.enable, or setDownloadBehavior=deny)
+            # before creating the next scenario's isolated BrowserContext.
+            if self._transport is not None:
+                for reset_method, reset_params in (
+                    (
+                        "Target.setAutoAttach",
+                        {
+                            "autoAttach": False,
+                            "waitForDebuggerOnStart": False,
+                            "flatten": True,
+                        },
+                    ),
+                    ("Fetch.disable", {}),
+                ):
+                    try:
+                        self._transport.call(reset_method, reset_params, timeout=3.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._configure_browser_downloads()
+            self._enable_target_discovery()
+            old_ctx = self._context_id
+            if self._transport is not None and old_ctx:
                 try:
-                    self._transport.call(reset_method, reset_params, timeout=3.0)
-                except Exception:  # noqa: BLE001
-                    pass
-        self._configure_browser_downloads()
-        self._enable_target_discovery()
-        old_ctx = self._context_id
-        if self._transport is not None and old_ctx:
-            try:
-                self._transport.call(
-                    "Target.disposeBrowserContext", {"browserContextId": old_ctx}
+                    self._transport.call(
+                        "Target.disposeBrowserContext", {"browserContextId": old_ctx}
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Target.disposeBrowserContext failed: %s", exc)
+                self._context_id = None
+                self._target_id = None
+                self._session_id = None
+                self._create_isolated_context()
+        except (RuntimeError, OSError) as exc:
+            if "CDP pipe is closed" in str(exc) or isinstance(exc, BrokenPipeError) or not self.is_alive():
+                logger.warning(
+                    "Browser CDP pipe closed during reset; respawning Chromium: %s", exc
                 )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Target.disposeBrowserContext failed: %s", exc)
-            self._context_id = None
-            self._target_id = None
-            self._session_id = None
-            self._create_isolated_context()
+                self.close()
+                self.start()
+            else:
+                raise
         if self.downloads_dir.is_dir():
             for child in self.downloads_dir.iterdir():
                 if child.is_dir():

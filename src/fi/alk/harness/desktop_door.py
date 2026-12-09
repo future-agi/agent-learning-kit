@@ -1351,7 +1351,7 @@ class DesktopSession:
             return []
         try:
             done = subprocess.run(
-                [wmctrl, "-l"],
+                [wmctrl, "-l", "-p"],
                 env=self._x11_env(),
                 capture_output=True,
                 text=True,
@@ -1360,16 +1360,28 @@ class DesktopSession:
             )
             out = []
             for line in done.stdout.splitlines():
-                parts = line.split(None, 3)
-                if len(parts) >= 4:
+                parts = line.split(None, 4)
+                if len(parts) >= 4 and parts[2].isdigit():
                     out.append(
                         {
                             "id": parts[0],
                             "desktop": parts[1],
-                            "host": parts[2],
-                            "title": parts[3],
+                            "pid": parts[2],
+                            "host": parts[3],
+                            "title": parts[4] if len(parts) >= 5 else "",
                         }
                     )
+                else:
+                    fallback = line.split(None, 3)
+                    if len(fallback) >= 4:
+                        out.append(
+                            {
+                                "id": fallback[0],
+                                "desktop": fallback[1],
+                                "host": fallback[2],
+                                "title": fallback[3],
+                            }
+                        )
             return out
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.warning("wmctrl failed: %s", exc)
@@ -1540,15 +1552,41 @@ class DesktopSession:
         # 3. Close agent-opened X11 windows (preserving the managed Chromium window if start_browser=True).
         wmctrl = shutil.which("wmctrl")
         if wmctrl:
+            browser_pid: int | None = None
+            browser_pgid: int | None = None
+            if self.browser is not None:
+                bproc = getattr(self.browser, "_proc", None)
+                if bproc is not None and getattr(bproc, "pid", None):
+                    browser_pid = int(bproc.pid)
+                    try:
+                        browser_pgid = os.getpgid(browser_pid)
+                    except OSError:
+                        browser_pgid = None
             for win in self.windows():
                 wid = win.get("id", "")
                 title = (win.get("title") or "").lower()
                 if not wid:
                     continue
-                if self.browser is not None and (
-                    "chromium" in title or "chrome" in title or "about:blank" in title
-                ):
-                    continue
+                if self.browser is not None:
+                    win_pid_raw = str(win.get("pid") or "").strip()
+                    win_pid = int(win_pid_raw) if win_pid_raw.isdigit() else 0
+                    if browser_pid is not None and win_pid > 0:
+                        if win_pid == browser_pid:
+                            continue
+                        if browser_pgid is not None:
+                            try:
+                                if os.getpgid(win_pid) == browser_pgid:
+                                    continue
+                            except OSError:
+                                pass
+                        # Known non-matching PID: do NOT exempt via title heuristic so agent-spawned
+                        # browser windows are still closed across scenarios.
+                    elif (
+                        "chromium" in title
+                        or "chrome" in title
+                        or "about:blank" in title
+                    ):
+                        continue
                 try:
                     subprocess.run(
                         [wmctrl, "-i", "-c", wid],
