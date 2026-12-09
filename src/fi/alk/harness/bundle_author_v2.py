@@ -4786,7 +4786,9 @@ def resolve_environment_plan(
                     update={
                         "environment": {
                             **candidate.environment,
-                            runtime_model.tool_service.url_environment: "{{TOOLS_API_URL}}",
+                            runtime_model.tool_service.url_environment: (
+                                "{{TOOLS_API_URL}}" + runtime_model.tool_service.url_path
+                            ),
                         }
                     }
                 )

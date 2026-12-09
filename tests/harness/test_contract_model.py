@@ -9349,3 +9349,51 @@ def test_the_definition_the_reading_is_shown_leaves_out_the_prompt_check(
     monkeypatch.setenv(PROVIDER_IMPORT_PROFILE_PATH_ENV, str(named))
     briefed = _provider_import_briefing()
     assert "Take bookings." in briefed and PROMPT_CHECK not in briefed
+
+
+@pytest.mark.parametrize("url_path", ["", "/mcp", "/api/v1/mcp/"])
+def test_runtime_tool_service_accepts_valid_url_path(url_path):
+    from fi.alk.harness.contract import RuntimeToolService
+
+    svc = RuntimeToolService(
+        command=["python", "-m", "mcp_server.server"],
+        port=8001,
+        url_environment="MCP_SERVER_URL",
+        url_path=url_path,
+    )
+    assert svc.url_path == url_path
+    dumped = svc.model_dump(mode="json")
+    if url_path == "":
+        assert "url_path" not in dumped
+    else:
+        assert dumped["url_path"] == url_path
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "mcp",
+        "/",
+        "//mcp",
+        "/a/../b",
+        "/./mcp",
+        "/mcp?x=1",
+        "/mcp#f",
+        "/m cp",
+        "/%2e%2e",
+        "/{{WORLD_DATABASE_URL}}",
+        "/w/tok",
+        "/w",
+        "/" + "a" * 256,
+    ],
+)
+def test_runtime_tool_service_rejects_invalid_url_path(bad_path):
+    from fi.alk.harness.contract import RuntimeToolService
+
+    with pytest.raises(ValueError, match="runtime_tool_service_url_path_invalid"):
+        RuntimeToolService(
+            command=["python", "-m", "mcp_server.server"],
+            port=8001,
+            url_environment="MCP_SERVER_URL",
+            url_path=bad_path,
+        )
