@@ -2266,8 +2266,13 @@ def _callback_entrypoint(root: Path) -> str:
     return candidate
 
 
+_JS_GRAPH_SUFFIXES = frozenset(
+    {".js", ".cjs", ".mjs", ".jsx", ".ts", ".cts", ".mts", ".tsx"}
+)
+
+
 def _langgraph_entrypoint(root: Path) -> str | None:
-    """Read a source-declared LangGraph graph without guessing an agent script."""
+    """Read a source-declared Python LangGraph graph without guessing an agent script."""
 
     path = root / "langgraph.json"
     if not path.is_file():
@@ -2277,6 +2282,17 @@ def _langgraph_entrypoint(root: Path) -> str | None:
     except (OSError, ValueError) as exc:
         raise BundleAuthorError(f"langgraph_config_invalid: {exc}") from exc
     graphs = document.get("graphs") if isinstance(document, dict) else None
+    if (
+        isinstance(graphs, dict)
+        and graphs
+        and all(
+            isinstance(value, str)
+            and Path(value.rsplit(":", 1)[0]).suffix in _JS_GRAPH_SUFFIXES
+            for value in graphs.values()
+        )
+    ):
+        # A LangGraph.js graph has no Python callable: its own JS dev server serves it (`server_runtime`).
+        return None
     if not isinstance(graphs, dict) or len(graphs) != 1:
         raise BundleAuthorError(
             "langgraph_graph_ambiguous: expected exactly one declared graph"

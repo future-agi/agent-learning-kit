@@ -4591,6 +4591,31 @@ def test_langgraph_graph_outside_source_is_rejected(tmp_path: Path) -> None:
         )
 
 
+def test_a_langgraphjs_graph_is_not_a_python_graph(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _langgraph_entrypoint
+
+    def config(graphs: dict) -> None:
+        (tmp_path / "langgraph.json").write_text(
+            json.dumps({"node_version": "20", "graphs": graphs}), encoding="utf-8"
+        )
+
+    for declaration in (
+        "./src/react_agent/graph.ts:graph",
+        "./src/graph.mjs:graph",
+        "./src/graph.js:graph",
+    ):
+        config({"agent": declaration})
+        assert _langgraph_entrypoint(tmp_path) is None
+    config({"a": "./src/a.ts:graph", "b": "./src/b.ts:graph"})
+    assert _langgraph_entrypoint(tmp_path) is None
+    config({"a": "./a.py:graph", "b": "./src/b.ts:graph"})
+    with pytest.raises(BundleAuthorError, match="langgraph_graph_ambiguous"):
+        _langgraph_entrypoint(tmp_path)
+    config({"agent": "./graph.rb:graph"})
+    with pytest.raises(BundleAuthorError, match="langgraph_graph_invalid"):
+        _langgraph_entrypoint(tmp_path)
+
+
 def test_nested_script_runtime_uses_project_environment_without_agent_py(
     tmp_path: Path,
 ) -> None:
@@ -10064,6 +10089,85 @@ def test_langgraph_dev_runs_without_its_file_watcher_and_other_commands_are_kept
     assert server_command(["langgraph", "dev", "--port", "8000"]) == ["langgraph", "dev", "--port", "8000", "--no-reload"]
     assert server_command([".venv/bin/langgraph", "dev", "--no-reload"]) == [".venv/bin/langgraph", "dev", "--no-reload"]
     assert server_command(["python", "agent.py"]) == ["python", "agent.py"]
+
+
+_LANGGRAPHJS_DEV = [
+    ["langgraphjs", "dev"],
+    ["npx", "@langchain/langgraph-cli", "dev"],
+    ["npx", "-y", "@langchain/langgraph-cli@0.0.40", "dev", "--no-browser"],
+    ["pnpm", "exec", "langgraphjs", "dev"],
+    ["pnpm", "dlx", "@langchain/langgraph-cli", "dev"],
+    ["yarn", "langgraphjs", "dev"],
+    ["./node_modules/.bin/langgraphjs", "dev", "--port", "3000"],
+]
+
+
+@pytest.mark.parametrize("command", _LANGGRAPHJS_DEV)
+def test_a_langgraphjs_dev_server_is_a_langgraph_server_without_watcher(command):
+    from fi.alk.harness.framework_servers import (
+        _is_langgraph_server_command,
+        server_command,
+        server_start_seconds,
+        serves_port_option,
+    )
+
+    assert _is_langgraph_server_command(command)
+    assert serves_port_option(command)
+    assert server_start_seconds(command, 180) == 600
+    assert server_command(command) == [*command, "--no-reload"]
+    assert server_command([*command, "--no-reload"]) == [*command, "--no-reload"]
+
+
+def test_only_a_langgraph_cli_dev_is_a_langgraph_server():
+    from fi.alk.harness.framework_servers import _is_langgraph_server_command
+
+    for command in (
+        ["langgraphjs", "up"],
+        ["npx", "@langchain/langgraph-cli", "build"],
+        ["npx", "@langchain/langgraph-cli-extra", "dev"],
+        ["npm", "run", "dev"],
+    ):
+        assert not _is_langgraph_server_command(command)
+
+
+def test_langgraphjs_dev_is_served_through_its_threads_and_runs_api(tmp_path: Path) -> None:
+    from fi.alk.harness.framework_servers import server_runtime
+
+    _node_package(tmp_path)
+    (tmp_path / "src" / "react_agent").mkdir(parents=True)
+    (tmp_path / "src" / "react_agent" / "graph.ts").write_text("export const graph = {};\n")
+    (tmp_path / "langgraph.json").write_text(
+        json.dumps(
+            {"node_version": "20", "graphs": {"agent": "./src/react_agent/graph.ts:graph"}}
+        ),
+        encoding="utf-8",
+    )
+    command = ["node", "node_modules/.bin/langgraphjs", "dev", "--no-browser"]
+    runtime = server_runtime(
+        tmp_path,
+        {"language": "node", "execution": "native", "workdir": ".", "command": command},
+    )
+
+    assert runtime is not None
+    assert runtime["command"] == [*command, "--port", "2024"]
+    interface = runtime["interface"]
+    assert interface["path"] == "/threads/{{langgraph_thread_id}}/runs/wait"
+    assert interface["health_path"] == "/ok"
+    assert interface["request_template"]["assistant_id"] == "agent"
+
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
+    )
+    agent = next(process for process in plan.processes if process.name == "agent")
+    launched = " ".join(agent.run_command)
+    assert plan.packaging == "generated_node"
+    assert "node_modules/.bin/langgraphjs dev" in launched
+    assert "--no-reload" in launched
+    assert agent.fixed_port_consumable is True
 
 
 def test_a_langgraph_dependency_outside_the_source_is_never_its_project(tmp_path: Path) -> None:
