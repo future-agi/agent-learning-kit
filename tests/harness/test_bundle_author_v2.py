@@ -11274,12 +11274,25 @@ def _write_alembic_repo(root: Path, *, prefix: str = "", include_r2: bool = Fals
 
 @pytest.mark.parametrize(
     "schema_from",
-    ["alembic/versions/001_init.py", "alembic/", "alembic/versions", ""],
+    [
+        "alembic/versions/001_init.py",
+        "alembic/env.py",
+        "alembic/",
+        "alembic/versions",
+        "",
+        "app/models.py",
+        "app",
+        "Alembic migrations (SQLModel models in app/models)",
+    ],
 )
 def test_alembic_source_schema_discovery_forms(tmp_path: Path, schema_from: str) -> None:
     from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
 
     repo = _write_alembic_repo(tmp_path / "repo", include_r2=True)
+    (repo / "alembic" / "env.py").write_text("# alembic env\n", encoding="utf-8")
+    (repo / "app").mkdir(parents=True, exist_ok=True)
+    (repo / "app" / "models.py").write_text("class User:\n    pass\n", encoding="utf-8")
+    (repo / "README.md").write_text("```sql\nCREATE TABLE readme_only (id INT);\n```\n", encoding="utf-8")
     contract = {"data_store": {"kind": "postgres", "schema_from": schema_from}}
     artifacts = _source_schema_artifacts(repo, contract=contract)
     assert [a.relative_path for a in artifacts] == [

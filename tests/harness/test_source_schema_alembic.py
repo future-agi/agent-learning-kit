@@ -274,7 +274,7 @@ def test_serial_and_identity_rules(tmp_path: Path) -> None:
     assert "SERIAL" not in sql
 
 
-def test_op_execute_and_bulk_insert(tmp_path: Path) -> None:
+def test_op_execute_get_bind_and_bulk_insert(tmp_path: Path) -> None:
     versions = _write_versions(
         tmp_path,
         {
@@ -283,13 +283,28 @@ def test_op_execute_and_bulk_insert(tmp_path: Path) -> None:
                 "def upgrade():\n"
                 '    op.execute("CREATE EXTENSION IF NOT EXISTS pgcrypto; INSERT INTO x VALUES (1);")\n'
                 '    op.bulk_insert(None, [{"a": 1}])\n'
-            )
+                '    conn = op.get_bind()\n'
+                '    status = sa.Enum("open", "closed", name="job_status")\n'
+                "    status.create(conn, checkfirst=True)\n"
+                '    conn.execute(sa.text("CREATE EXTENSION IF NOT EXISTS citext;"))\n'
+            ),
+            "002_data.py": (
+                'revision = "002"\ndown_revision = "001"\n'
+                "def upgrade():\n"
+                "    conn = op.get_bind()\n"
+                '    conn.execute("UPDATE x SET a = 2")\n'
+                '    conn.execute(sa.text("UPDATE x SET a = :val"), {"val": 3})\n'
+                '    op.get_bind().execute("SELECT 1")\n'
+            ),
         },
     )
 
     [(_, sql)] = alembic_revision_sql(versions, root=tmp_path)
     assert "CREATE EXTENSION IF NOT EXISTS pgcrypto;" in sql
+    assert "CREATE EXTENSION IF NOT EXISTS citext;" in sql
+    assert 'CREATE TYPE "job_status" AS ENUM (\'open\', \'closed\');' in sql
     assert "INSERT INTO" not in sql
+    assert "UPDATE" not in sql
 
 
 def test_ansi_server_defaults_alter_false_named_fk_early_vars_and_drop_if_exists(tmp_path: Path) -> None:
@@ -354,7 +369,9 @@ def test_unsupported_kwargs_fail_closed(tmp_path: Path, body: str) -> None:
     "body",
     [
         'if True:\n        op.create_table("t", sa.Column("id", sa.Integer()))\n',
-        'op.get_bind().execute("SELECT 1")\n',
+        'name = "x"\n    op.get_bind().execute(f"UPDATE {name} SET a = 1")\n',
+        'op.get_bind().execute(sa.text("CREATE TABLE t (id int)"), {"k": 1})\n',
+        'op.get_bind().scalars(sa.text("SELECT 1"))\n',
         'op.create_table("t", sa.Column("v", Vector(1536)))\n',
         'op.create_index("ix_t", "t", ["c"], postgresql_where="c IS NOT NULL")\n',
         'name = "x"\n    op.execute(f"CREATE TABLE {name} (id int)")\n',

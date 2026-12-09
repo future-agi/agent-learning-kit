@@ -1136,15 +1136,7 @@ class _RevisionTranslator:
             return
 
         if op_name == "execute" and batch_table is None:
-            if len(call.args) != 1 or call.keywords:
-                raise AlembicSchemaError(f"{where}: op.execute requires a single SQL literal argument")
-            arg = _resolve_var(call.args[0], env)
-            if isinstance(arg, ast.Call) and _call_tail(arg) == "text" and len(arg.args) == 1 and not arg.keywords:
-                sql_text = _eval_str(arg.args[0], env, where=where)
-            else:
-                sql_text = _eval_str(arg, env, where=where)
-            for stmt in documented_ddl_statements(sql_text):
-                self.statements.append(stmt.strip())
+            self._translate_execute(call, env, where=where, label="op.execute")
             return
 
         if op_name == "bulk_insert" and batch_table is None:
@@ -1152,15 +1144,33 @@ class _RevisionTranslator:
 
         raise AlembicSchemaError(f"{where}: unsupported Alembic operation op.{op_name}")
 
-    def _is_op_get_bind(self, node: ast.AST) -> bool:
+    def _translate_execute(
+        self, call: ast.Call, env: dict[str, ast.AST], *, where: str, label: str
+    ) -> None:
+        if not call.args or (label == "op.execute" and (len(call.args) != 1 or call.keywords)):
+            raise AlembicSchemaError(f"{where}: {label} requires a single SQL literal argument")
+        if label != "op.execute" and len(call.args) > 2:
+            raise AlembicSchemaError(f"{where}: {label} supports at most SQL and bind parameters")
+        arg = _resolve_var(call.args[0], env)
+        if isinstance(arg, ast.Call) and _call_tail(arg) == "text" and len(arg.args) == 1 and not arg.keywords:
+            sql_text = _eval_str(arg.args[0], env, where=where)
+        else:
+            sql_text = _eval_str(arg, env, where=where)
+        ddl = [stmt.strip() for stmt in documented_ddl_statements(sql_text)]
+        if ddl and (len(call.args) > 1 or call.keywords):
+            raise AlembicSchemaError(f"{where}: {label} DDL with extra arguments is not supported")
+        self.statements.extend(ddl)
+
+    def _is_op_get_bind(self, node: ast.AST, env: dict[str, ast.AST]) -> bool:
+        target = _resolve_var(node, env)
         return (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "get_bind"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "op"
-            and not node.args
-            and not node.keywords
+            isinstance(target, ast.Call)
+            and isinstance(target.func, ast.Attribute)
+            and target.func.attr == "get_bind"
+            and isinstance(target.func.value, ast.Name)
+            and target.func.value.id == "op"
+            and not target.args
+            and not target.keywords
         )
 
     def _translate_stmt(
@@ -1185,7 +1195,7 @@ class _RevisionTranslator:
                     and isinstance(call.func, ast.Attribute)
                     and call.func.attr == "create"
                     and call.args
-                    and self._is_op_get_bind(call.args[0])
+                    and self._is_op_get_bind(call.args[0], env)
                 ):
                     target = _resolve_var(call.func.value, env)
                     if isinstance(target, ast.Call) and _call_tail(target) in {"Enum", "ENUM"}:
@@ -1193,6 +1203,15 @@ class _RevisionTranslator:
                         if native_enum:
                             self._emit_enum(enum_name, values, create_type=True, where=where)
                         return
+                # op.get_bind().execute(<sql literal or sa.text(literal)>)
+                if (
+                    batch_alias is None
+                    and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "execute"
+                    and self._is_op_get_bind(call.func.value, env)
+                ):
+                    self._translate_execute(call, env, where=where, label="op.get_bind().execute")
+                    return
                 target_obj = batch_alias or "op"
                 if (
                     isinstance(call.func, ast.Attribute)

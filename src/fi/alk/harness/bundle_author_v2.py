@@ -1056,9 +1056,10 @@ def _source_schema_paths(
 _ALEMBIC_VERSION_DIRS = ("alembic/versions", "migrations/versions")
 
 
-def _alembic_versions_dir(
+def _alembic_versions_candidates(
     source: Path, contract: dict[str, Any] | None = None
-) -> Path | None:
+) -> list[Path]:
+    candidates: list[Path] = []
     store = (contract or {}).get("data_store")
     declared = (
         str(store.get("schema_from") or "").strip() if isinstance(store, dict) else ""
@@ -1067,20 +1068,29 @@ def _alembic_versions_dir(
         path = _contained_source_path(source, declared)
         if path is not None:
             if path.is_file() and path.suffix.lower() == ".py":
-                return path.parent
-            if path.is_dir():
+                nested = path.parent / "versions"
+                if nested.is_dir() and not nested.is_symlink():
+                    candidates.append(nested)
+                candidates.append(path.parent)
+            elif path.is_dir():
                 nested = path / "versions"
                 if nested.is_dir() and not nested.is_symlink():
-                    return nested
-                return path
-        return None
+                    candidates.append(nested)
+                candidates.append(path)
     folder = recorded_folder((contract or {}).get("runtime"))
     for conventional in _ALEMBIC_VERSION_DIRS:
         rel = f"{folder}/{conventional}" if folder else conventional
         path = _contained_source_path(source, rel)
         if path is not None and path.is_dir():
-            return path
-    return None
+            candidates.append(path)
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(candidate)
+    return unique
 
 
 def _alembic_source_schemas(
@@ -1091,17 +1101,17 @@ def _alembic_source_schemas(
     # shortcut: SQLite-targeted Alembic not adopted, upgrade when a SQLite+Alembic repo needs it
     if "sqlite" in kind.lower():
         return []
-    versions = _alembic_versions_dir(source, contract)
-    if versions is None:
-        return []
-    try:
-        translated = alembic_revision_sql(versions, root=source)
-    except AlembicSchemaError as exc:
-        raise BundleAuthorError(f"source_schema_alembic_unsupported: {exc}") from exc
-    return [
-        _SourceSchemaArtifact(relative_path=relpath, sql=sql)
-        for relpath, sql in translated
-    ]
+    for versions in _alembic_versions_candidates(source, contract):
+        try:
+            translated = alembic_revision_sql(versions, root=source)
+        except AlembicSchemaError as exc:
+            raise BundleAuthorError(f"source_schema_alembic_unsupported: {exc}") from exc
+        if translated:
+            return [
+                _SourceSchemaArtifact(relative_path=relpath, sql=sql)
+                for relpath, sql in translated
+            ]
+    return []
 
 
 def _source_schema_artifacts(
@@ -6583,13 +6593,12 @@ def _column_kind(definition: str) -> str | None:
     return None
 
 
-def _schema_column_types(sql_blocks: Sequence[Path | str]) -> dict[tuple[str, str], str]:
+def _schema_column_types(sql_blocks: Sequence[str]) -> dict[tuple[str, str], str]:
     """Apply public-table column declarations in schema file and statement order."""
     declared: dict[tuple[str, str], str | None] = {}
     created: set[str] = set()
     column = r'"?(?P<column>[A-Za-z_]\w*)"?\s+'
-    for entry in sql_blocks:
-        sql_text = entry.read_text(encoding="utf-8") if isinstance(entry, Path) else entry
+    for sql_text in sql_blocks:
         for statement in _sql_code(sql_text).split(";"):
             found = re.search(
                 rf"(?:\b(?P<create>CREATE)\s+TABLE\s+(?P<conditional>IF\s+NOT\s+EXISTS\s+)?|"
@@ -6654,8 +6663,8 @@ def declared_json_columns(
 
     These are the types the validation seed imports against (``inspect_postgres`` on the same
     schema), known here before any database exists, so a world can be checked where it is
-    written. Empty when the source declares no schema file, for example when its tables exist
-    only in ORM migrations.
+    written. Empty when the source exposes no parseable SQL, Alembic migration, or documented
+    README schema, for example when its tables exist only in ORM model classes.
     """
     if not source:
         return set()
