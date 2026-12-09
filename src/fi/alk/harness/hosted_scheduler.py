@@ -2858,90 +2858,111 @@ class HostedScheduler:
         scenario: Scenario,
         *,
         attempt: int,
+        abort_holder: list[ReceiptFailure | None],
         context: "_ScenarioContext",
-    ) -> ResultReceipt:
+    ) -> ResultReceipt | None:
         from .benchmark_world_dispatch import dispatch_benchmark_world_trial
 
-        world_index = 0
+        leased_world: tuple[int, EnvironmentRuntime] | None = None
+        pool_bundle = getattr(self._pool, "_bundle", None)
+        if pool_bundle is not None and bool(getattr(pool_bundle, "processes", None)):
+            leased_world = await self._lease_or_abandon(
+                exclude=frozenset(), abort_holder=abort_holder
+            )
+            if leased_world is None:
+                return None
+
+        world_index = leased_world[0] if leased_world is not None else 0
+        leased_runtime = leased_world[1] if leased_world is not None else None
         context.world_index = world_index
         context.attempt = attempt
         context.call = None
-        await self._emit(
-            self._outbound.scenario_started(
-                scenario_key=scenario.scenario_key,
-                world_index=world_index,
-                scenario_attempt=attempt,
-            ),
-            what="scenario_started",
-        )
-        if self._benchmark_agent_driver is None:
-            receipt = ResultReceipt(
-                scenario_key=scenario.scenario_key,
-                scenario_id=scenario.scenario_id,
-                scenario_attempt=attempt,
-                world_index=world_index,
-                status="errored",
-                sub_goals=(),
-                evaluations=(),
-                call=None,
-                failure=ReceiptFailure(
-                    domain="environment",
-                    stage="running",
-                    code="benchmark_agent_driver_missing",
-                    message="benchmark_agent_driver is required to execute benchmark world releases",
+        try:
+            await self._emit(
+                self._outbound.scenario_started(
+                    scenario_key=scenario.scenario_key,
+                    world_index=world_index,
+                    scenario_attempt=attempt,
                 ),
-                reason="benchmark_agent_driver not configured",
-                benchmark_artifacts={
-                    "task_id": scenario.scenario_key,
-                    "errored": True,
-                    "error_reason": "benchmark_agent_driver not configured",
-                    "turns_used": 0,
-                    "turns": 0,
-                    "outputs": [],
-                    "tool_calls": [],
-                },
+                what="scenario_started",
             )
-            await self._emit(self._outbound.receipt(receipt), what="receipt")
-            return receipt
-
-        assert self._benchmark_release_path is not None
-        current_attempt = attempt
-        while True:
-            context.attempt = current_attempt
-            if current_attempt > attempt:
-                await self._emit(
-                    self._outbound.scenario_started(
-                        scenario_key=scenario.scenario_key,
-                        world_index=world_index,
-                        scenario_attempt=current_attempt,
+            if self._benchmark_agent_driver is None:
+                receipt = ResultReceipt(
+                    scenario_key=scenario.scenario_key,
+                    scenario_id=scenario.scenario_id,
+                    scenario_attempt=attempt,
+                    world_index=world_index,
+                    status="errored",
+                    sub_goals=(),
+                    evaluations=(),
+                    call=None,
+                    failure=ReceiptFailure(
+                        domain="environment",
+                        stage="running",
+                        code="benchmark_agent_driver_missing",
+                        message="benchmark_agent_driver is required to execute benchmark world releases",
                     ),
-                    what="scenario_started",
+                    reason="benchmark_agent_driver not configured",
+                    benchmark_artifacts={
+                        "task_id": scenario.scenario_key,
+                        "errored": True,
+                        "error_reason": "benchmark_agent_driver not configured",
+                        "turns_used": 0,
+                        "turns": 0,
+                        "outputs": [],
+                        "tool_calls": [],
+                    },
                 )
-            dispatched = await asyncio.to_thread(
-                dispatch_benchmark_world_trial,
-                self._benchmark_release_path,
-                scenario.scenario_key,
-                self._benchmark_agent_driver,
-                suite_path=self._benchmark_suite_path,
-                expected_suite_digest=self._benchmark_expected_suite_digest,
-                user_simulator_driver=self._benchmark_user_simulator_driver,
-                require_user_simulator_for_tau2=True,
-                expose_http_tool_door=True,
-                scenario_id=scenario.scenario_id,
-                scenario_attempt=current_attempt,
-                world_index=world_index,
-            )
-            receipt = dispatched["receipt"]
-            context.call = receipt.call
-            if (
-                dispatched.get("retryable")
-                and current_attempt < 2
-                and not self._cancel_requested()
-            ):
-                current_attempt += 1
-                continue
-            await self._emit(self._outbound.receipt(receipt), what="receipt")
-            return receipt
+                await self._emit(self._outbound.receipt(receipt), what="receipt")
+                return receipt
+
+            assert self._benchmark_release_path is not None
+            current_attempt = attempt
+            while True:
+                context.attempt = current_attempt
+                if current_attempt > attempt:
+                    await self._emit(
+                        self._outbound.scenario_started(
+                            scenario_key=scenario.scenario_key,
+                            world_index=world_index,
+                            scenario_attempt=current_attempt,
+                        ),
+                        what="scenario_started",
+                    )
+                benchmark_task_id = str(
+                    getattr(scenario, "source_scenario_key", None)
+                    or scenario.scenario_key
+                )
+                dispatched = await asyncio.to_thread(
+                    dispatch_benchmark_world_trial,
+                    self._benchmark_release_path,
+                    benchmark_task_id,
+                    self._benchmark_agent_driver,
+                    suite_path=self._benchmark_suite_path,
+                    expected_suite_digest=self._benchmark_expected_suite_digest,
+                    user_simulator_driver=self._benchmark_user_simulator_driver,
+                    require_user_simulator_for_tau2=True,
+                    expose_http_tool_door=True,
+                    scenario_id=scenario.scenario_id,
+                    receipt_scenario_key=scenario.scenario_key,
+                    scenario_attempt=current_attempt,
+                    world_index=world_index,
+                    leased_runtime=leased_runtime,
+                )
+                receipt = dispatched["receipt"]
+                context.call = receipt.call
+                if (
+                    dispatched.get("retryable")
+                    and current_attempt < 2
+                    and not self._cancel_requested()
+                ):
+                    current_attempt += 1
+                    continue
+                await self._emit(self._outbound.receipt(receipt), what="receipt")
+                return receipt
+        finally:
+            if leased_world is not None:
+                await self._pool.release(world_index)
 
     async def _run_scenario(
         self,
@@ -2959,7 +2980,10 @@ class HostedScheduler:
             if abort_holder[0] is not None or self._cancel_requested():
                 return None
             return await self._run_benchmark_world_scenario(
-                scenario, attempt=attempt, context=context
+                scenario,
+                attempt=attempt,
+                abort_holder=abort_holder,
+                context=context,
             )
 
         if pre_leased is not None:

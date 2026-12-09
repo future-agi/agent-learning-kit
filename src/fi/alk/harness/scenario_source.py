@@ -558,6 +558,10 @@ def load_one(
     scenario_key = body.get("scenario_key", "")
     if not isinstance(scenario_key, str):
         raise ScenarioDocumentInvalid(f"{folder.name}: scenario_key is not a string")
+    if not scenario_key and isinstance(body.get("task_id"), str) and body["task_id"].strip():
+        # Public benchmark sealed scenario.json documents key each task by `task_id`
+        # (matching `suite_release.json`'s `scenarios[].key` and `execution_manifest[].scenario_key`).
+        scenario_key = body["task_id"].strip()
     scenario_id = body.get("scenario_id", "")
     if not isinstance(scenario_id, str):
         raise ScenarioDocumentInvalid(f"{folder.name}: scenario_id is not a string")

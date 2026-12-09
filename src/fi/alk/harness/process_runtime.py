@@ -3339,6 +3339,14 @@ def spawn_source_process(
                     .read_bytes()
                 )
                 observer.chmod(0o444)
+        if "ALK_BENCHMARK_PROXY_TARGET_FILE" in process.environment:
+            # Pre-create the per-trial proxy target pointer owned by the harness UID (0o644)
+            # before world_dir is chowned to svc-tools, so the harness can update it in-place
+            # under PER_USER isolation while svc-tools reads it.
+            proxy_target = world_dir / "benchmark_world_url.txt"
+            if not proxy_target.exists():
+                proxy_target.write_text("", encoding="utf-8")
+                proxy_target.chmod(0o644)
         if resolved_user is not None:
             chown(world_dir, resolved_user.pw_uid, resolved_user.pw_gid)
             # Worker channel tokens written before this world directory was given away stay readable by its process.
@@ -10355,6 +10363,27 @@ class ProcessRuntimeProvider:
             metadata["world_door_route"] = env["ALK_WORLD_DOOR_ROUTE"]
             if env.get("ALK_WORLD_DOOR_MARK"):
                 metadata["world_door_mark"] = _fill(env["ALK_WORLD_DOOR_MARK"])
+        proxy_proc = next(
+            (
+                one
+                for one in self._manifest.processes
+                if (getattr(one, "environment", None) or {}).get(
+                    "ALK_BENCHMARK_PROXY_TARGET_FILE"
+                )
+            ),
+            None,
+        )
+        if proxy_proc is not None:
+            proxy_target = (getattr(proxy_proc, "environment", None) or {}).get(
+                "ALK_BENCHMARK_PROXY_TARGET_FILE"
+            )
+            if proxy_target:
+                metadata["benchmark_proxy_target_file"] = _fill(
+                    proxy_target,
+                    world_scratch_dir(
+                        self._context.work_directory, world_index, proxy_proc.name
+                    ),
+                )
         trace = env.get("HARNESS_TOOL_TRACE")
         if trace:
             metadata["tool_trace_path"] = _fill(trace)
