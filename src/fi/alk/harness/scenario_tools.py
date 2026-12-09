@@ -20,6 +20,7 @@ import re
 import threading
 import logging
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
 
@@ -69,9 +70,17 @@ from .catalogue import (
     load_catalogue,
     save_catalogue,
     judged_wording_advisory,
+    normalize_covers_rules,
+    sub_goal_covers_rule,
     without_delivery_overlay,
 )
-from .contract import CALL_DIRECTIONS, AgentContract
+from .contract import (
+    CALL_DIRECTIONS,
+    AgentContract,
+    amended_rules,
+    resolve_contract_rule,
+    rule_id,
+)
 from .json_file import write_json_atomic
 from .folder import (
     INDEX,
@@ -135,6 +144,8 @@ from .scenario import (
     level_name,
     _pinned_identity,
     scenario_slug,
+    task_sub_goal_problem,
+    task_sub_goal_problems,
     unused_key,
     used_keys,
     with_unique_keys,
@@ -153,7 +164,12 @@ from .scenario import (
 from .simulator import load_simulator_prompt
 from .tools import brief, schema
 from .world_door import ToolCall, call_effect, fault_action, route_action
-from .world.snapshot import read_manifest, restore
+from .world.snapshot import (
+    clear_covered_untestable_rules,
+    load_untestable_rules,
+    read_manifest,
+    restore,
+)
 
 if TYPE_CHECKING:
     from .reviewed_build import ReviewedBuild
@@ -2384,6 +2400,7 @@ def accept_scenario(
     service_tools: set[str] | None = None,
     read_tools: set[str] | None = None,
     case_key: bool = False,
+    restoring_as_saved: bool = False,
 ) -> dict[str, Any]:
     """Validate one scenario, then prove it. A plain function so both halves are testable.
 
@@ -2400,7 +2417,7 @@ def accept_scenario(
     # Whether a case matching a removed one is meant as a new case: the submission's word, never a field of the case.
     payload = dict(payload)
     as_new = bool(payload.pop("as_new", False))
-    payload.pop("as_it_was", None)
+    restoring_as_saved = restoring_as_saved or bool(payload.pop("as_it_was", False))
     try:
         scenario = Scenario.model_validate(payload)
     except Exception as invalid:
@@ -2459,6 +2476,7 @@ def accept_scenario(
                 simulator_prompt,
                 allow_empty_solution=allow_empty_solution or workspace,
                 spoken=spoken,
+                require_task_sub_goal=not restoring_as_saved,
             )
             # A native or workspace agent has no world to prepare here, so the checks that read
             # one (credentials, invented identifiers, fixed sources) run only in the branch below.
@@ -2487,6 +2505,7 @@ def accept_scenario(
                     simulator_prompt,
                     allow_empty_solution=allow_empty_solution,
                     spoken=spoken,
+                    require_task_sub_goal=not restoring_as_saved,
                 )
                 problems.extend(contract_sequence_problems(scenario, hard_constraints or []))
                 problems.extend(_reviewed_order_item_problems(scenario, starting_state, contract))
@@ -2844,7 +2863,90 @@ def restored_changes(destination: Path, scenario: Scenario) -> list[str] | None:
     )
 
 
-def not_ready(kept: list[Scenario], wanted: int, catalogue: Catalogue) -> list[str]:
+def rule_coverage_problems(
+    kept: list[Scenario],
+    catalogue: Catalogue,
+    contract: AgentContract | None,
+    untestable_rules: Sequence[Mapping[str, str]] | None = None,
+) -> list[str]:
+    """Return problems when edited/added contract rules or rule-covering sub-goals lack scenario coverage."""
+    if contract is None:
+        return []
+    entries = list(untestable_rules or [])
+    untestable_ids = {
+        str(entry.get("rule_id") or "").strip()
+        for entry in entries
+        if str(entry.get("reason") or "").strip() and str(entry.get("rule_id") or "").strip()
+    }
+    untestable_texts = {
+        str(entry.get("rule") or "").strip().casefold()
+        for entry in entries
+        if str(entry.get("reason") or "").strip() and str(entry.get("rule") or "").strip()
+    }
+
+    def _is_untestable(rule_or_ref: str) -> bool:
+        ref = str(rule_or_ref or "").strip()
+        if not ref:
+            return False
+        if ref in untestable_ids or rule_id(ref) in untestable_ids:
+            return True
+        if ref.casefold() in untestable_texts:
+            return True
+        resolved = resolve_contract_rule(contract, ref)
+        if resolved is not None:
+            return (
+                rule_id(resolved) in untestable_ids
+                or resolved.strip().casefold() in untestable_texts
+            )
+        return False
+
+    used = {name for one in kept for name in one.sub_goals}
+    problems: list[str] = []
+    for rule in amended_rules(contract):
+        if _is_untestable(rule):
+            continue
+        rid = rule_id(rule)
+        covering = [sg.name for sg in catalogue.sub_goals if sub_goal_covers_rule(sg, rule)]
+        if not covering:
+            problems.append(
+                f"edited/added rule {rid} ({rule}) has no sub-goal covering it; "
+                f"add one with add_sub_goal(..., covers_rules=[{rid!r}])."
+            )
+        elif not any(name in used for name in covering):
+            problems.append(
+                f"edited/added rule {rid} ({rule}) is not exercised by any scenario yet "
+                f"(covering sub-goal(s): {', '.join(covering)})."
+            )
+    return problems
+
+
+def worker_without_task_problem(
+    name: str,
+    sub_goals: Sequence[Any],
+    catalogue: Catalogue,
+) -> str:
+    """Return a refusal when a scenario names at least one ``worker:*`` sub-goal but 0 ``task`` sub-goals."""
+    names = [str(one).strip() for one in sub_goals if str(one).strip()]
+    if not names:
+        return ""
+    worker_names = {
+        sg.name
+        for sg in catalogue.sub_goals
+        if getattr(sg, "worker", "")
+    }
+    if not any(sg in worker_names for sg in names):
+        return ""
+    return task_sub_goal_problem(name, names, catalogue, prefix="Not kept. ")
+
+
+def not_ready(
+    kept: list[Scenario],
+    wanted: int,
+    catalogue: Catalogue,
+    *,
+    contract: AgentContract | None = None,
+    untestable_rules: Sequence[Mapping[str, str]] | None = None,
+) -> list[str]:
     """Why this suite is not worth saving yet."""
     problems: list[str] = []
     if len(kept) < wanted:
@@ -2884,6 +2986,8 @@ def not_ready(kept: list[Scenario], wanted: int, catalogue: Catalogue) -> list[s
             "no sub-goal is used by more than one scenario, so nothing rolls up across the "
             "suite. Reuse the catalogue where the same thing is being checked."
         )
+    problems.extend(task_sub_goal_problems(kept, catalogue))
+    problems.extend(rule_coverage_problems(kept, catalogue, contract, untestable_rules))
     return problems
 
 
@@ -3337,6 +3441,9 @@ def scenario_tools(
             " `actor` names the actor this sub-goal depends on, by id, when it grades how the agent dealt with that "
             "actor (it always grades the agent, never the actor): it reads not applicable on a call the actor never "
             "came into. Leave it empty for a sub-goal about the person's task."
+        )
+        + (
+            " `covers_rules` lists the contract rules (by rule_id or exact rule text) this sub-goal grades."
         ),
         schema(
             {
@@ -3348,6 +3455,7 @@ def scenario_tools(
                 "overlay": str,
                 "actor": str,
                 "subject": str,
+                "covers_rules": list,
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],
@@ -3371,6 +3479,11 @@ def scenario_tools(
             )
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")
+        if sub_goal.covers_rules:
+            normalized_rules, rules_err = normalize_covers_rules(contract, sub_goal.covers_rules)
+            if rules_err:
+                return _err(rules_err)
+            sub_goal.covers_rules = normalized_rules
         if native_runtime(world_root) and sub_goal.deterministic():
             if problem := native_source_problem(sub_goal.check, "check"):
                 problems.append(problem)
@@ -3382,6 +3495,10 @@ def scenario_tools(
         ]
         catalogue.sub_goals.append(sub_goal)
         save_catalogue(catalogue, destination)
+        if sub_goal.covers_rules:
+            clear_covered_untestable_rules(world_root, sub_goal.covers_rules)
+            if destination != world_root:
+                clear_covered_untestable_rules(destination, sub_goal.covers_rules)
         # Bring scenarios already on disk that name this sub-goal into step with it.
         restated = refresh_check(destination, sub_goal)
         # A rewritten check can break scenarios proved against the old one.
@@ -3785,7 +3902,8 @@ def scenario_tools(
                 )
             return as_given or _err(said)
 
-        if args.get("as_it_was"):
+        restoring_as_saved = bool(args.get("as_it_was"))
+        if restoring_as_saved:
             # Restored exactly as last saved: the content is the removed record's, never a copy the model wrote.
             key = str((args.get("restored_from") or {}).get("key") or args.get("scenario_key") or "").strip()
             record = await removed_record(key) if key else None
@@ -3805,6 +3923,18 @@ def scenario_tools(
         if external_runtime_target and args.get("solution"):
             # Nothing local can replay reference calls against a connect-only agent.
             args = {**args, "solution": []}
+        if (
+            not restoring_as_saved
+            and isinstance(args.get("sub_goals"), (list, tuple))
+            and (
+                worker_gap := worker_without_task_problem(
+                    str(args.get("name") or ""),
+                    args["sub_goals"],
+                    catalogue,
+                )
+            )
+        ):
+            return _refuse(worker_gap)
 
         if scenario_problem:
             # The source binding may ask the judge's model; other writers keep running meanwhile.
@@ -3847,7 +3977,7 @@ def scenario_tools(
                     )
                 except ReleaseError as exc:
                     return _refuse(str(exc))
-            return await admit(args, _refuse)
+            return await admit(args, _refuse, restoring_as_saved=restoring_as_saved)
 
     def _round_out() -> list[str]:
         """The deals still being written: open, with cases left to write."""
@@ -3930,7 +4060,12 @@ def scenario_tools(
             f"{deal} with room left. Place it on one that is: " + ("; ".join(free) or "none is left")
         )
 
-    async def admit(args: dict[str, Any], _refuse: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    async def admit(
+        args: dict[str, Any],
+        _refuse: Callable[..., dict[str, Any]],
+        *,
+        restoring_as_saved: bool = False,
+    ) -> dict[str, Any]:
         """Everything after the slow preparation, checked and kept as one step while `admitting` is held."""
         # A submission carrying a kept scenario's key replaces that one, under its new name if renamed,
         # so the checks below never count it against itself.
@@ -4101,6 +4236,7 @@ def scenario_tools(
                 guard=accept_guard,
                 read_tools=_read_tools(contract),
                 case_key=reviewed is not None,
+                restoring_as_saved=restoring_as_saved,
                 max_duration_seconds=600.0,
                 progress_factory=progress_factory,
                 keepalive_message="proving scenario",
@@ -4625,6 +4761,27 @@ def scenario_tools(
                 f". {len(vocabulary)} keywords are the suite's vocabulary; deal them in the briefs, "
                 "because a writer that never sees the list cannot stay inside it"
             )
+        edited_rules = amended_rules(contract)
+        if edited_rules:
+            untestable = load_untestable_rules(world_root)
+            untestable_ids = {
+                str(e.get("rule_id") or "").strip()
+                for e in untestable
+                if str(e.get("reason") or "").strip()
+            }
+            testable_edited = [r for r in edited_rules if rule_id(r) not in untestable_ids]
+            if testable_edited:
+                summary_parts = []
+                for rule in testable_edited:
+                    rid = rule_id(rule)
+                    covering = [sg.name for sg in catalogue.sub_goals if sub_goal_covers_rule(sg, rule)]
+                    summary_parts.append(
+                        f"{rid} ({', '.join(covering) if covering else 'no covering sub-goal'})"
+                    )
+                said += (
+                    ". Edited/added contract rules that MUST each be covered by >=1 scenario and its "
+                    "covering sub-goal: " + "; ".join(summary_parts)
+                )
         usable = usable_call_actors() if with_actors else []
         offered, kinds_offered, _actor_ids = offered_parties() if with_actors else ([], 0, set())
         share = call_actor_share()
@@ -4814,6 +4971,9 @@ def scenario_tools(
                 "use cases written: "
                 + ", ".join(f"{name} ({n})" for name, n in by_worker.most_common(12))
             )
+        rule_gaps = rule_coverage_problems(kept, catalogue, contract, load_untestable_rules(world_root))
+        if rule_gaps:
+            lines.append("edited/added rule coverage still missing: " + "; ".join(rule_gaps))
         return _ok("\n".join(lines))
 
     @tool(
@@ -4948,12 +5108,27 @@ def scenario_tools(
         ),
     )
     async def save_scenarios(_args: dict[str, Any]) -> dict[str, Any]:
-        # Always written. Each of these already cleared all three gates on its way in, so this is
-        # persistence and not a second opinion: refusing here left proved work in memory only,
-        # which is how a suite that asked for fifty and reached twenty-eight saved nothing at all.
-        # What is off about the suite is said, not enforced.
+        # Always written for per-scenario validity (each scenario already cleared intake in
+        # `submit_scenario`), so partial suites still persist on unamended builds. Only the
+        # suite-level edited-rule coverage gate (`rule_coverage_problems`) refuses here before
+        # sealing the suite on disk while keeping proved work in `kept` in memory.
+        untestable = load_untestable_rules(world_root)
+        rule_problems = rule_coverage_problems(kept, catalogue, contract, untestable)
+        if rule_problems:
+            return _err(
+                "Not saved. Edited/added contract rules or rule-covering sub-goals lack scenario coverage:\n  - "
+                + "\n  - ".join(rule_problems)
+                + "\nWrite or update scenarios to exercise these rules and name their covering sub-goals, "
+                "then call save_scenarios again."
+            )
         count = int(target["count"] or 0)
-        noted = not_ready(kept, min(count, int(target["supports"])) if target.get("supports") else count, catalogue)
+        noted = not_ready(
+            kept,
+            min(count, int(target["supports"])) if target.get("supports") else count,
+            catalogue,
+            contract=contract,
+            untestable_rules=untestable,
+        )
         if target.get("supports"):
             from .authoring_runtime_validation import record_capacity
 

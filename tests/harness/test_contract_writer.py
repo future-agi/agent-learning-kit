@@ -24,6 +24,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from pydantic import BaseModel, Field
@@ -85,6 +86,8 @@ PINNED_FREE_TEXT = (
     "ToolSpec.returns",
     "ToolEntry.notes",
     "Dependency.what",
+    "PromptSource.text",
+    "DeclaredWorker.instructions",
 )
 
 
@@ -228,6 +231,7 @@ def _full_contract() -> AgentContract:
         "runtime_dependencies": [{"name": URL}],
         "data_store": {"kind": "database", "host": URL, "configured_by": URL},
         "workers": [{"id": URL, "name": URL, "tools": ["post"]}],
+        "system_prompt_from": [{"path": "prompt.py", "start_line": 1, "end_line": 1}],
         "amendment_records": [{"kind": "rule", "key": URL, "action": "removed", "text": URL}],
     }
     for name in FREE_TEXT:
@@ -243,6 +247,8 @@ def _full_contract() -> AgentContract:
                     ("dependencies", "Dependency"),
                     ("runtime_dependencies", "Dependency"),
                     ("amendment_records", "AmendmentRecord"),
+                    ("system_prompt_from", "PromptSource"),
+                    ("workers", "DeclaredWorker"),
                 )
                 if kind == model
                 for item in body[key]
@@ -270,7 +276,7 @@ def _free_values(body: dict[str, Any], name: str) -> list[Any]:
         if any(found.__name__ == model for found in _models_in(info.annotation))
         and typing.get_origin(info.annotation) is list
     ]
-    return [item[field] for key in keys for item in body[key]]
+    return [item[field] for key in keys for item in body.get(key) or []]
 
 
 def _without_free_text(body: dict[str, Any]) -> dict[str, Any]:
@@ -1431,7 +1437,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("fi.alk.harness.releases", "_compose_benchmark_bundle", "shutil.copytree"): (
         3, "copies the sealed benchmark world, suite scenarios and restricted verifier/simulator dirs"),
     ("fi.alk.harness.releases", "_compose_benchmark_bundle", "shutil.copyfile"): (
-        4, "copies release.json, world_init.json, benchmark env metadata docs and suite proofs/provision"),
+        5, "copies release.json, world_init.json, benchmark env metadata docs, suite proofs/provision and binding.json"),
     ("fi.alk.harness.releases", "_compose_benchmark_bundle", "write_text"): (
         2, "writes the generated contract.json and the bundle manifest"),
     ("fi.alk.harness.releases", "_compose_benchmark_bundle", "Path.rename"): (
@@ -1587,8 +1593,6 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         2, "writes generic-harness/yield.json, the build's runnable and held counts; writes no contract"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair", "mark_replay"): (
         1, "writes generic-harness/live-replay.json, which cases the next live pass proves again; writes no contract"),
-    ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair", "validate"): (
-        2, "calls its nested validate, which runs validate_once (listed above)"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair", "write_scenarios"): (
         1, "writes the scenario folders (folder.write_folder and write_index)"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair.repair", "_build"): (
@@ -2132,3 +2136,56 @@ def test_no_file_the_amend_chain_writes_holds_the_password(tmp_path: Path) -> No
     for path in written:
         text = path.read_text(encoding="utf-8")
         assert PASSWORD not in text and KEY not in text, path
+
+
+def test_prompt_text_copied_into_the_contract_is_cleaned_on_save(tmp_path: Path) -> None:
+    from fi.alk.harness.contract import AgentContract as Contract
+    from fi.alk.harness.contract import write_contract as write
+
+    line = "Call https://bot:hunter2pass@api.example.com/x?token=abcd1234efgh5678 now."
+    contract = Contract.model_validate(
+        {
+            "agent": "a",
+            "system_prompt_from": [
+                {"path": "main.py", "start_line": 1, "end_line": 1, "text": line},
+                {"path": "main.py", "start_line": 2, "end_line": 2, "text": "second"},
+            ],
+            "workers": [{"id": "w", "instructions": line}],
+        }
+    )
+    write(contract, tmp_path)
+    saved = (tmp_path / "contract.json").read_text(encoding="utf-8")
+    assert "hunter2pass" not in saved
+    body = json.loads(saved)
+    for text in (body["system_prompt_from"][0]["text"], body["workers"][0]["instructions"]):
+        url = re.search(r"https?://\S+", text)
+        assert url is not None
+        assert urlsplit(url.group(0)).hostname == "api.example.com"
+
+
+
+def test_prompt_text_sent_with_the_contract_is_replaced_by_the_source(tmp_path: Path) -> None:
+    from fi.alk.harness.contract import AgentContract as Contract
+    from fi.alk.harness.tools import _copy_prompt
+
+    (tmp_path / "main.py").write_text('PROMPT = """You help with billing."""\n', encoding="utf-8")
+    contract = Contract.model_validate(
+        {
+            "agent": "a",
+            "system_prompt_from": [
+                {"path": "main.py", "start_line": 1, "end_line": 1, "text": "Invented."}
+            ],
+            "workers": [
+                {
+                    "id": "w",
+                    "prompt_from": [
+                        {"path": "main.py", "start_line": 1, "end_line": 1, "text": "Invented."}
+                    ],
+                }
+            ],
+        }
+    )
+    assert _copy_prompt(contract, tmp_path) == []
+    assert contract.system_prompt_from[0].text == ""
+    assert contract.workers[0].prompt_from[0].text == ""
+    assert contract.workers[0].instructions == 'PROMPT = """You help with billing."""'
