@@ -266,6 +266,8 @@ _SETTING_CALLS = (["os", "getenv"], ["os", "environ", "get"])
 _TEST_FOLDERS = frozenset({"tests", "test"})
 # Subfolders that hold child/sub-agents belonging to a parent coordinator in the same project.
 _SUB_AGENT_FOLDERS = frozenset({"sub_agents", "subagents", "workers", "crews", "sub_crews"})
+_DELEGATION = re.compile(r"sub_?agent|handoff|hand_off|delegat|supervisor|orchestrat", re.IGNORECASE)
+_GENERIC_ENTRY_NAMES = frozenset({"main.py", "app.py", "server.py"})
 # Plain coordinator/entrypoint filenames that can unite multiple same-project child agents.
 _COORDINATOR_NAMES = frozenset(
     {
@@ -353,6 +355,7 @@ class _Facts:
     imports: tuple[tuple[int, tuple[str, ...]], ...]
     # `graph_id` references (e.g. DeepAgents AsyncSubAgent specs) to sibling langgraph.json graphs.
     graph_refs: tuple[str, ...] = ()
+    delegates: bool = False
 
 
 @dataclass(frozen=True)
@@ -695,8 +698,23 @@ class _OwnReader:
         self._tool_list = 0
         self._decorated = False
         self.graph_refs: dict[str, None] = {}
+        self.delegates = False
+
+    def _watched(self, tokens: Iterator[tokenize.TokenInfo]) -> Iterator[tokenize.TokenInfo]:
+        for token in tokens:
+            if (
+                not self.delegates
+                and (
+                    token.type == tokenize.NAME
+                    or (token.type == tokenize.STRING and not any(c.isspace() for c in token.string))
+                )
+                and _DELEGATION.search(token.string)
+            ):
+                self.delegates = True
+            yield token
 
     def read(self, tokens: Iterator[tokenize.TokenInfo]) -> None:
+        tokens = self._watched(tokens)
         prev = ""
         at_start = True
         token = next(tokens, None)
@@ -994,7 +1012,8 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
         tools=tuple(sorted(own.tools)),
         keys=tuple(sorted(keys)),
         imports=tuple(own.imports),
-        graph_refs=tuple(own.graph_refs),
+        graph_refs=tuple(own.graph_refs) if own.delegates else (),
+        delegates=own.delegates,
     )
 
 
@@ -1396,7 +1415,7 @@ class _Walk:
         self.hazards: dict[str, Hazard] = {} if hazards is None else hazards
         self.facts: dict[str, _Facts] = {}
         self.graphs: dict[str, str] = {}
-        self.graph_by_id: dict[str, str] = {}
+        self.graph_by_id: dict[tuple[str, str], str] = {}
         self.templates: dict[str, set[str]] = {}
         self.prompt_paths: list[str] = []
         self.unread = 0
@@ -1498,19 +1517,28 @@ class _Walk:
     def _keep_graphs(self, path: str, entries: list[tuple[str, str]]) -> None:
         targets = [target for _, target in entries]
         new = [target for target in dict.fromkeys(targets) if target not in self.graphs]
+        folder = posixpath.dirname(path)
         new_ids = [
             (graph_id, target)
             for graph_id, target in entries
-            if graph_id and graph_id not in self.graph_by_id
+            if graph_id and (folder, graph_id) not in self.graph_by_id
         ]
         self.reader.charge(
             sum(_ENTRY + _text(target) + _join_share(target) for target in new)
-            + sum(_ENTRY + _text(graph_id) for graph_id, _ in new_ids)
+            + sum(_ENTRY + _text(graph_id) + _text(folder) for graph_id, _ in new_ids)
         )
         for target in new:
             self.graphs[target] = path
         for graph_id, target in new_ids:
-            self.graph_by_id.setdefault(graph_id, target)
+            self.graph_by_id.setdefault((folder, graph_id), target)
+
+    def _graph_named(self, path: str, graph_id: str) -> str | None:
+        folder = posixpath.dirname(path)
+        while True:
+            target = self.graph_by_id.get((folder, graph_id))
+            if target is not None or not folder:
+                return target
+            folder = posixpath.dirname(folder)
 
     def _keep_package_dirs(self, folder: str, full: str) -> None:
         try:
@@ -1604,7 +1632,7 @@ class _Walk:
                 if target is not None and target != path:
                     found[target] = None
             for graph_id in self.facts[path].graph_refs:
-                target = self.graph_by_id.get(graph_id)
+                target = self._graph_named(path, graph_id)
                 if target is not None and target != path and target in self.facts:
                     found[self._keys[target]] = None
             self._edges[path] = tuple(found)
@@ -1690,7 +1718,6 @@ class _Walk:
     def agents(self, signs: dict[str, Sign]) -> list[_Agent]:
         work_signs = dict(signs)
         coordinators: set[str] = set()
-        reached_map: dict[str, list[str]] = {}
         side_cache: dict[str, bool] = {}
         project_cache: dict[str, str] = {}
 
@@ -1744,24 +1771,24 @@ class _Walk:
                     and project_of(target) == proj
                     and work_signs[target] not in _WEAKEST
                 ]
-                if len(same_strong) >= 2:
+                if len(same_strong) >= 2 and (
+                    posixpath.basename(path) not in _GENERIC_ENTRY_NAMES
+                    or facts.delegates
+                    or any(_in_sub_agent_folder(target) for target in same_strong)
+                ):
                     work_signs[path] = "agent_py"
                     coordinators.add(path)
-                    reached_map[path] = reached
 
         nodes = sorted(work_signs)
         for node in nodes:
-            if node not in reached_map:
-                reached_map[node] = self._reached(node, work_signs)
-            if (
-                reached_map[node]
-                and work_signs[node] in ("agent_py", "client", "model")
-                and not is_side(node)
-            ):
+            if work_signs[node] not in ("agent_py", "client", "model") or is_side(node):
+                continue
+            reached = self._reached(node, work_signs)
+            if reached:
                 proj = project_of(node)
                 same_strong = [
                     target
-                    for target in reached_map[node]
+                    for target in reached
                     if not is_side(target)
                     and _STRENGTH[work_signs[target]] > _STRENGTH[work_signs[node]]
                     and project_of(target) == proj
@@ -1778,7 +1805,7 @@ class _Walk:
         for node in nodes:
             edges[node] = [
                 target
-                for target in reached_map[node]
+                for target in self._reached(node, work_signs)
                 if self._absorbs(
                     node,
                     target,

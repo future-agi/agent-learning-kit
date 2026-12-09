@@ -590,3 +590,98 @@ def test_multi_part_system_prompt_from_emits_prompt_chain(tmp_path: Path) -> Non
     assert multi_agent["behaviour"][0]["transitions"] == ["refund"]
     assert multi_agent["behaviour"][1]["instructions"] == "Handle refund approvals."
     assert multi_agent["behaviour"][1]["tools"] == ["issue_refund"]
+
+
+def _part(text: str, **fields: object) -> dict:
+    return {"path": "prompts.py", "start_line": 1, "end_line": 1, "text": text, **fields}
+
+
+def test_unlabelled_parts_of_one_prompt_stay_one_unit() -> None:
+    agent = build_authored_agent(
+        _contract(
+            system_prompt_excerpt="You are polite.\n\nNever refund without an order ID.",
+            system_prompt_from=[
+                _part("You are polite."),
+                _part("Never refund without an order ID."),
+            ],
+            tools=[{"name": "lookup_order"}],
+        )
+    )
+    assert [unit["id"] for unit in agent["behaviour"]] == ["main"]
+    assert agent["behaviour"][0]["tools"] == ["lookup_order"]
+    assert agent["gaps"] == ["flow_not_described"]
+
+
+def test_workers_with_no_flow_information_keep_the_flow_gap() -> None:
+    agent = build_authored_agent(
+        _contract(
+            tools=[{"name": "refund"}, {"name": "ship"}],
+            workers=[
+                {"id": "billing", "tools": ["refund"]},
+                {"id": "shipping", "tools": ["ship"]},
+            ],
+        )
+    )
+    assert agent["gaps"] == ["flow_not_described"]
+    assert agent["behaviour"][0]["transitions"] == ["billing", "shipping"]
+
+
+def test_parent_cycle_keeps_every_worker_reachable_from_main() -> None:
+    agent = build_authored_agent(
+        _contract(
+            workers=[{"id": "a", "parent": "b"}, {"id": "b", "parent": "a"}],
+        )
+    )
+    units = {unit["id"]: unit for unit in agent["behaviour"]}
+    assert units["main"]["transitions"] == ["a", "b"]
+    assert agent["gaps"] == ["flow_not_described"]
+
+
+def test_worker_that_hands_back_to_main_keeps_that_transition() -> None:
+    agent = build_authored_agent(
+        _contract(workers=[{"id": "triage", "transitions": ["main"]}])
+    )
+    units = {unit["id"]: unit for unit in agent["behaviour"]}
+    assert units["triage"]["transitions"] == ["main"]
+    assert agent["gaps"] == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ('instruction: "You are a billing helper."', "You are a billing helper."),
+        ("instruction: 'It''s your turn.'", "It's your turn."),
+        ("instructions: |\n  You help.\n  Be brief.\n", "You help.\nBe brief."),
+        ("instructions: >\n  You help\n  briefly.\n", "You help briefly."),
+        ('PROMPT = """\n    You help.\n""".strip()', "You help."),
+        ('PROMPT = dedent("""\n    You help.\n    """)', "You help."),
+        ('PROMPT = "You are a billing agent. " + "Be brief."', "You are a billing agent. Be brief."),
+    ],
+)
+def test_prompt_wrappers_are_unwrapped(raw: str, expected: str) -> None:
+    agent = build_authored_agent(_contract(system_prompt_excerpt=raw))
+    assert agent["behaviour"][0]["instructions"] == expected
+
+
+def test_prompt_text_the_parser_cannot_hold_is_kept_as_written() -> None:
+    raw = "x = " + "-" * 200_000 + "1"
+    agent = build_authored_agent(_contract(system_prompt_excerpt=raw))
+    assert agent["behaviour"][0]["instructions"] == raw
+
+
+def test_repeated_unit_labels_take_linear_lookups() -> None:
+    from fi.alk.providers import agent as agent_module
+
+    class Counting(set):
+        lookups = 0
+
+        def __contains__(self, item: object) -> bool:
+            Counting.lookups += 1
+            return super().__contains__(item)
+
+    ids = agent_module._UnitIds()
+    ids.taken = Counting()
+    taken = [ids.take("step") for _ in range(2000)]
+    assert len(set(taken)) == 2000
+    assert taken[-1] == "step_2000"
+    assert Counting.lookups < 3 * 2000

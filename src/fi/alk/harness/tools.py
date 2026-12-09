@@ -14,6 +14,7 @@ import secrets
 import sys
 import weakref
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -261,6 +262,7 @@ def _checked_contract(
     # Only the save records lines it couldn't confirm, or that it copied the prompt whole.
     contract.unconfirmed_prompt_from = []
     contract.system_prompt_copied = False
+    _clear_copied_text(contract)
 
     problems = validate_contract(contract)
     for entry in contract.tool_entrypoints:
@@ -891,96 +893,92 @@ _LARGEST_PROMPT_FILE = 1024 * 1024
 _LARGEST_PROMPT_READ = 4 * _LARGEST_PROMPT_FILE
 
 
-def _copy_prompt_sources(
-    sources: list[Any],
-    field_prefix: str,
-    root: Path,
-    lines_of: dict[Path, list[str]],
-    too_large: set[Path],
-    found_at: dict[str, Path | None],
-    counters: list[int],
-) -> tuple[list[str], list[str]]:
-    parts: list[str] = []
-    problems: list[str] = []
-    for index, where in enumerate(sources):
-        if where.path not in found_at:
-            # Through links, resolving one path can cost a lookup for each part of every
-            # target; each is charged to the save's budget.
-            found_at[where.path] = resolved_in_source(root, where.path)
-        path = found_at[where.path]
-        if path is not None and secret_text(path.relative_to(root).as_posix()):
-            # Judged where it resolves, inside the source, before anything is opened: a file
-            # that exists, one that doesn't and a link to either get this same answer.
-            problems.append(
-                f"{field_prefix}[{index}]: {where.path} is kept out of this session because "
-                "it holds credentials; name the file the prompt is written in"
-            )
-            continue
-        raw = None
-        if path is not None and path not in lines_of and path not in too_large:
-            raw = read_source(path, _LARGEST_PROMPT_FILE)
-            if raw is None:
-                # Not a regular file, or one that can't be opened: the same answer as missing.
-                found_at[where.path] = path = None
-        if path is None:
-            problems.append(f"{field_prefix}[{index}]: {where.path} is not a file in the source")
-            continue
-        if raw is not None:
-            counters[0] += len(raw)
-            if counters[0] > _LARGEST_PROMPT_READ:
+@dataclass
+class _PromptReader:
+    root: Path
+    lines_of: dict[Path, list[str]] = field(default_factory=dict)
+    too_large: set[Path] = field(default_factory=set)
+    found_at: dict[str, Path | None] = field(default_factory=dict)
+    read_bytes: int = 0
+    copied_bytes: int = 0
+
+    def copy(self, sources: list[Any], field_prefix: str) -> tuple[list[str], list[str]]:
+        parts: list[str] = []
+        problems: list[str] = []
+        for index, where in enumerate(sources):
+            if where.path not in self.found_at:
+                # Through links, resolving one path can cost a lookup for each part of every
+                # target; each is charged to the save's budget.
+                self.found_at[where.path] = resolved_in_source(self.root, where.path)
+            path = self.found_at[where.path]
+            if path is not None and secret_text(path.relative_to(self.root).as_posix()):
+                # Judged where it resolves, inside the source, before anything is opened: a file
+                # that exists, one that doesn't and a link to either get this same answer.
                 problems.append(
-                    f"{field_prefix}[{index}]: the files named so far come to more than "
-                    "4 MiB; name only the files the prompt is written in"
+                    f"{field_prefix}[{index}]: {where.path} is kept out of this session because "
+                    "it holds credentials; name the file the prompt is written in"
+                )
+                continue
+            raw = None
+            if path is not None and path not in self.lines_of and path not in self.too_large:
+                raw = read_source(path, _LARGEST_PROMPT_FILE)
+                if raw is None:
+                    # Not a regular file, or one that can't be opened: the same answer as missing.
+                    self.found_at[where.path] = path = None
+            if path is None:
+                problems.append(f"{field_prefix}[{index}]: {where.path} is not a file in the source")
+                continue
+            if raw is not None:
+                self.read_bytes += len(raw)
+                if self.read_bytes > _LARGEST_PROMPT_READ:
+                    problems.append(
+                        f"{field_prefix}[{index}]: the files named so far come to more than "
+                        "4 MiB; name only the files the prompt is written in"
+                    )
+                    break
+                if len(raw) > _LARGEST_PROMPT_FILE:
+                    self.too_large.add(path)
+                else:
+                    self.lines_of[path] = source_lines(raw)
+            if path in self.too_large:
+                problems.append(
+                    f"{field_prefix}[{index}]: {where.path} is larger than 1 MiB; name the "
+                    "file the prompt is written in"
+                )
+                continue
+            lines = self.lines_of[path]
+            if not 1 <= where.start_line <= where.end_line <= len(lines):
+                problems.append(
+                    f"{field_prefix}[{index}]: lines {where.start_line}-{where.end_line} are "
+                    f"outside {where.path}, which has {len(lines)} lines"
+                )
+                continue
+            excerpt = "\n".join(lines[where.start_line - 1 : where.end_line])
+            self.copied_bytes += utf8_size(excerpt)
+            if self.copied_bytes > _LARGEST_PROMPT_FILE:
+                problems.append(
+                    f"{field_prefix}[{index}]: the lines named so far come to more than 1 MiB; "
+                    "name only the prompt's own lines, once each"
                 )
                 break
-            if len(raw) > _LARGEST_PROMPT_FILE:
-                too_large.add(path)
-            else:
-                lines_of[path] = source_lines(raw)
-        if path in too_large:
-            problems.append(
-                f"{field_prefix}[{index}]: {where.path} is larger than 1 MiB; name the "
-                "file the prompt is written in"
-            )
-            continue
-        lines = lines_of[path]
-        if not 1 <= where.start_line <= where.end_line <= len(lines):
-            problems.append(
-                f"{field_prefix}[{index}]: lines {where.start_line}-{where.end_line} are "
-                f"outside {where.path}, which has {len(lines)} lines"
-            )
-            continue
-        excerpt = "\n".join(lines[where.start_line - 1 : where.end_line])
-        counters[1] += utf8_size(excerpt)
-        if counters[1] > _LARGEST_PROMPT_FILE:
-            problems.append(
-                f"{field_prefix}[{index}]: the lines named so far come to more than 1 MiB; "
-                "name only the prompt's own lines, once each"
-            )
-            break
-        parts.append(excerpt)
-    return parts, problems
+            parts.append(excerpt)
+        return parts, problems
+
+
+def _clear_copied_text(contract: AgentContract) -> None:
+    for where in (
+        *contract.system_prompt_from,
+        *(one for worker in contract.workers for one in worker.prompt_from),
+    ):
+        where.text = ""
 
 
 def _copy_prompt(contract: AgentContract, source_root: Path) -> list[str]:
     """Replace the quoted excerpt with the lines `system_prompt_from` names, as written,
     and copy each worker's `prompt_from` into `worker.instructions`."""
-    root = source_root.resolve()
-    lines_of: dict[Path, list[str]] = {}
-    # A file past the limit is read once too, and what was read of it counts.
-    too_large: set[Path] = set()
-    # Each path named is resolved once, however many entries name it.
-    found_at: dict[str, Path | None] = {}
-    counters = [0, 0]  # [read_bytes, copied_bytes]
-    parts, problems = _copy_prompt_sources(
-        contract.system_prompt_from,
-        "system_prompt_from",
-        root,
-        lines_of,
-        too_large,
-        found_at,
-        counters,
-    )
+    _clear_copied_text(contract)
+    reader = _PromptReader(source_root.resolve())
+    parts, problems = reader.copy(contract.system_prompt_from, "system_prompt_from")
     if parts and not problems:
         contract.system_prompt_excerpt = "\n\n".join(parts)
         contract.system_prompt_copied = True
@@ -994,14 +992,8 @@ def _copy_prompt(contract: AgentContract, source_root: Path) -> list[str]:
     for w_index, worker in enumerate(contract.workers):
         if not worker.prompt_from:
             continue
-        w_parts, w_problems = _copy_prompt_sources(
-            worker.prompt_from,
-            f"workers[{w_index}].prompt_from",
-            root,
-            lines_of,
-            too_large,
-            found_at,
-            counters,
+        w_parts, w_problems = reader.copy(
+            worker.prompt_from, f"workers[{w_index}].prompt_from"
         )
         problems.extend(w_problems)
         if w_parts and not w_problems:

@@ -3463,6 +3463,7 @@ def test_multi_agent_parent_absorbs_children_across_coordinator_shapes(
             "main.py": (
                 "from agents.triage import triage\n"
                 "from agents.refund import refund\n"
+                "supervisor = create_supervisor([triage, refund])\n"
             ),
             "agents/triage.py": GRAPH,
             "agents/refund.py": GRAPH,
@@ -3504,3 +3505,74 @@ def test_multi_agent_parent_absorbs_children_across_coordinator_shapes(
     deep_result = _walk(deep)
     assert _entries(deep_result) == ["graphs/python/src/agent.py"]
     assert deep_result.agents[0].subfolder == "graphs/python"
+
+
+def test_plain_main_that_picks_one_of_two_agents_keeps_both(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "langgraph\n",
+            "main.py": (
+                "import sys\n"
+                "from agents.support import support\n"
+                "from agents.sales import sales\n"
+                "app = {'support': support, 'sales': sales}[sys.argv[1]]\n"
+            ),
+            "agents/support.py": GRAPH,
+            "agents/sales.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == ["agents/sales.py", "agents/support.py"]
+
+
+def test_graph_id_resolves_inside_its_own_langgraph_project(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "a_proj/langgraph.json": json.dumps({"graphs": {"agent": "./a.py:graph"}}),
+            "a_proj/a.py": GRAPH,
+            "b_proj/langgraph.json": json.dumps(
+                {"graphs": {"supervisor": "./sup.py:graph", "agent": "./sub.py:graph"}}
+            ),
+            "b_proj/sup.py": (
+                "from deepagents import create_deep_agent\n"
+                'SUBS = [{"name": "x", "graph_id": "agent"}]\n'
+                "graph = create_deep_agent(subagents=SUBS)\n"
+            ),
+            "b_proj/sub.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == ["a_proj/a.py", "b_proj/sup.py"]
+
+
+def test_graph_id_named_outside_a_sub_agent_spec_absorbs_nothing(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "langgraph.json": json.dumps(
+                {"graphs": {"alpha": "./alpha.py:graph", "beta": "./beta.py:graph"}}
+            ),
+            "alpha.py": GRAPH,
+            "beta.py": GRAPH + 'settings = dict(assistant="x", graph_id="alpha")\n',
+        },
+    )
+    assert _entries(_walk(tmp_path)) == ["alpha.py", "beta.py"]
+
+
+def test_a_docstring_about_orchestration_is_not_a_delegation_sign(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "langgraph\n",
+            "main.py": (
+                '"""Orchestrates nothing: picks one agent from the command line."""\n'
+                "import sys\n"
+                "from agents.support import support\n"
+                "from agents.sales import sales\n"
+                "app = {'support': support, 'sales': sales}[sys.argv[1]]\n"
+            ),
+            "agents/support.py": GRAPH,
+            "agents/sales.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == ["agents/sales.py", "agents/support.py"]
