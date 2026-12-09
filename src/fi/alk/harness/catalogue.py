@@ -58,6 +58,8 @@ class SubGoal(BaseModel):
     # Whose result this checks: the task as a whole, or `worker:<id>`, one of the agent's declared workers. A worker's
     # check is given only that worker's calls, and with none it is inconclusive: absence is never a pass.
     subject: str = "task"
+    # Contract hard-constraint rules (by `rule_id` or exact text) this sub-goal explicitly grades.
+    covers_rules: list[str] = Field(default_factory=list)
 
     @field_validator("subject")
     @classmethod
@@ -414,6 +416,20 @@ def authored_sub_goal(
             return str(args.get(field) or default)
         return str(getattr(previous, field)) if previous is not None else default
 
+    raw_rules = None
+    for alias in ("covers_rules", "rule_ids", "rules"):
+        if alias in args:
+            raw_rules = args.get(alias)
+            break
+    if raw_rules is None:
+        covers_rules = list(previous.covers_rules) if previous is not None else []
+    elif isinstance(raw_rules, str):
+        covers_rules = [raw_rules.strip()] if raw_rules.strip() else []
+    elif isinstance(raw_rules, (list, tuple, set)):
+        covers_rules = [str(one).strip() for one in raw_rules if str(one).strip()]
+    else:
+        raise ValueError("covers_rules must be a list of rule ids or rule texts")
+
     sub_goal = SubGoal(
         name=str(args.get("name") or ""),
         what=str(args.get("what") or ""),
@@ -423,6 +439,7 @@ def authored_sub_goal(
         overlay=str(args.get("overlay") or ""),
         subject=kept("subject", "task"),
         actor=kept("actor", ""),
+        covers_rules=covers_rules,
         **{field: str(args.get(field) or "") for field in CONTRACT_FIELDS},
     )
     # Labelled by what runs: a check makes it code, criteria a judge, both makes it both.
@@ -560,6 +577,44 @@ def unused_sub_goals(catalogue: "Catalogue", scenarios: Sequence[Any]) -> list[s
     """Catalogue entries no kept scenario names: probes, drafts and superseded duplicates."""
     named = {name for one in scenarios for name in (getattr(one, "sub_goals", None) or [])}
     return [one.name for one in catalogue.sub_goals if one.name not in named]
+
+
+def sub_goal_covers_rule(sub_goal: SubGoal, rule: str) -> bool:
+    """Whether `sub_goal` explicitly declares coverage for `rule` (by `rule_id` or text)."""
+    from .contract import rule_id
+
+    covered = [str(one).strip() for one in getattr(sub_goal, "covers_rules", None) or [] if str(one).strip()]
+    if not covered:
+        return False
+    rid = rule_id(rule)
+    text = str(rule or "").strip()
+    text_cf = text.casefold()
+    return any(
+        one == rid or one == text or one.casefold() == text_cf
+        for one in covered
+    )
+
+
+def normalize_covers_rules(contract: Any, refs: Sequence[str]) -> tuple[list[str], str | None]:
+    """Validate and normalize `covers_rules` references against `contract.hard_constraints`."""
+    from .contract import resolve_contract_rule, rule_id
+
+    normalized: list[str] = []
+    for ref in refs:
+        matched = resolve_contract_rule(contract, ref)
+        if matched is None:
+            available = "\n  - ".join(
+                f"{rule_id(r)}: {r}" for r in getattr(contract, "hard_constraints", None) or []
+            )
+            return (
+                [],
+                f"Not added: covers_rules references unknown rule {ref!r}."
+                + (f"\nContract rules:\n  - {available}" if available else ""),
+            )
+        rid = rule_id(matched)
+        if rid not in normalized:
+            normalized.append(rid)
+    return normalized, None
 
 
 def judged_wording_advisory(sub_goal: SubGoal) -> str:
