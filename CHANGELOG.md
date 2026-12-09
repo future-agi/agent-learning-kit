@@ -4,6 +4,9 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
+  made on a Mac carries next to each file. They were counted as unread Python, which marked an
+  upload's scan as truncated even when it found its one agent.
 - Agent discovery (`fi.alk.harness.scan_walk`) now reports a multi-agent app as one parent agent. A
   `langgraph.json` graph, a thin client or router coordinator, or a coordinator file (`orchestrator.py`,
   `supervisor.py`, `coordinator.py`, `router.py`, `workflow.py`, `flow.py`) that reaches two or more agents in

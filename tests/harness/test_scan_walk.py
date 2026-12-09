@@ -243,6 +243,29 @@ def test_a_pyproject_that_does_not_parse_is_not_an_unread_file(tmp_path: Path) -
     assert result.stopped == ""
 
 
+def test_macos_metadata_files_in_an_upload_are_not_unread(tmp_path: Path) -> None:
+    _write(tmp_path, {"agent/graph.py": GRAPH})
+    (tmp_path / "agent" / "._graph.py").write_bytes(
+        b"\x00\x05\x16\x07\x00\x02\x00\x00\xff\xfe"
+    )
+
+    result = _walk(tmp_path, upload=True)
+
+    assert _entries(result) == ["agent/graph.py"]
+    assert result.unread_files == 0
+
+
+def test_a_dot_underscore_python_file_without_the_metadata_header_is_still_read(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "._graph.py").write_bytes(b"\xff\xfe not python")
+    _write(tmp_path, {"graph.py": GRAPH})
+
+    result = _walk(tmp_path)
+
+    assert result.unread_files == 1
+
+
 def test_a_package_dir_outside_its_project_is_not_followed(tmp_path: Path) -> None:
     _write(
         tmp_path,
