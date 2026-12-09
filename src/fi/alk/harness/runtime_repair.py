@@ -1604,6 +1604,21 @@ def _validate_ingress_command(root, runtime, evidence_files):
     raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
 
 
+_CHAT_INGRESS_INTERFACE_FIELDS = frozenset(
+    {
+        "kind",
+        "protocol",
+        "port",
+        "path",
+        "health_path",
+        "request_template",
+        "response_path",
+        "model",
+        "command_input",
+    }
+)
+
+
 def _validate_ingress_repair(root, contract, runtime, evidence_files):
     from .contract import _runtime_template_names
 
@@ -1617,18 +1632,12 @@ def _validate_ingress_repair(root, contract, runtime, evidence_files):
     if runtime.command != original.command:
         _validate_ingress_command(root, runtime, evidence_files)
     before, after = original.interface, runtime.interface
-    fields = {
-        "kind",
-        "protocol",
-        "port",
-        "path",
-        "health_path",
-        "request_template",
-        "response_path",
-        "model",
-        "command_input",
-    }
-    if before is None or after is None or before.model_dump(exclude=fields) != after.model_dump(exclude=fields):
+    if (
+        before is None
+        or after is None
+        or before.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+        != after.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+    ):
         raise ValueError("runtime_repair_ingress_policy_changed")
     if after.kind == "command" and not runtime.command:
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
@@ -2103,10 +2112,7 @@ def validate_runtime_plan_patch(
                 exclude={"reached": {"loader_module"}}
             ) != replacement.model_dump(exclude={"reached": {"loader_module"}}):
                 raise ValueError("runtime_repair_dependency_identity_changed")
-            if not original.engine or any(
-                getattr(original.reached, field)
-                for field in ("dsn_env", "host", "config_key", "loader_module")
-            ):
+            if not original.needs_connection_seam():
                 raise ValueError("runtime_repair_dependency_seam_already_configured")
             module = replacement.reached.loader_module
             parts = module.split(".")
@@ -2272,11 +2278,28 @@ def validate_runtime_plan_patch(
         )
 
         original = contract.runtime
+        ingress_hint = (
+            ": correcting command, interface kind/protocol, port/path/health_path, "
+            "request_template, response_path, or command_input requires mode=chat_ingress"
+            if (
+                allow_ingress_repair
+                and allowed_diagnostic_codes == {"chat_ingress_failed"}
+                and contract.modality == "chat"
+                and original is not None
+                and original.interface is not None
+                and runtime.interface is not None
+                and runtime.model_dump(exclude={"command", "interface"})
+                == original.model_dump(exclude={"command", "interface"})
+                and runtime.interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+                == original.interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+            )
+            else ""
+        )
         mutable = {"extras", "requirements_files", "config_files", "interface"}
         if original is None or runtime.model_dump(
             exclude=mutable
         ) != original.model_dump(exclude=mutable):
-            raise ValueError("runtime_repair_readiness_only_setup_allowed")
+            raise ValueError("runtime_repair_readiness_only_setup_allowed" + ingress_hint)
         if (runtime.interface is None) != (original.interface is None):
             raise ValueError("runtime_repair_readiness_interface_changed")
         if runtime.interface is not None and original.interface is not None:
@@ -2294,7 +2317,7 @@ def validate_runtime_plan_patch(
             ) != original.interface.model_dump(
                 exclude=mutable_interface
             ):
-                raise ValueError("runtime_repair_readiness_interface_changed")
+                raise ValueError("runtime_repair_readiness_interface_changed" + ingress_hint)
             original_setup = original.interface.setup_requests
             repaired_setup = runtime.interface.setup_requests
             added_setup = repaired_setup[len(original_setup):]
@@ -3378,11 +3401,7 @@ async def request_runtime_plan_patch(
     if not (allow_ingress_repair and allowed == {"chat_ingress_failed"}):
         submission_schema["properties"].pop("mode")
     missing_loader = any(
-        dependency.engine
-        and not any(
-            getattr(dependency.reached, field)
-            for field in ("dsn_env", "host", "config_key", "loader_module")
-        )
+        dependency.needs_connection_seam()
         for dependency in contract.runtime_dependencies
     )
     if allowed != {"generated_runtime_plan_invalid"} or not missing_loader:

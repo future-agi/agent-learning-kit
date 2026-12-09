@@ -5425,6 +5425,7 @@ def apply_store_seed(
                     _refused_as_login(relative_path, str(failed)),
                     process=failed.process or process_name,
                     domain=failed.domain or FailureDomain.ENVIRONMENT,
+                    diagnostics=failed.diagnostics,
                     cause=failed.cause,
                 ) from failed
         if files is store.migrations and after_migrations is not None:

@@ -489,35 +489,49 @@ def _invariants_violated(detail: str) -> tuple:
 def _fallback_diagnostic(error, *, authoring: Path | None = None):
     from .diagnostics import HarnessDiagnostic
     from .job import HarnessStage
+    from .provider_import import PROVIDER_HTTP_STATUS
 
     detail = str(error)
     normalized = detail.casefold()
-    provider_lifecycle_failure = "provider_lifecycle/" in normalized
-    if (
-        provider_lifecycle_failure
-        and "http error 408" not in normalized
-        and "http error 429" not in normalized
-        and re.search(r"http error 4\d\d\b", normalized)
-    ):
-        # A lifecycle command is submitted source. A definitive external 4xx means
-        # that source/config/credential was rejected; changing generated world data
-        # cannot make it valid. Keep 408 and 429 in the transient bucket below.
+    lifecycle_failure = "provider_lifecycle/" in normalized
+    import_failure = "provider_import/" in normalized
+    status: int | None = None
+    if import_failure:
+        import_match = PROVIDER_HTTP_STATUS.search(detail)
+        if import_match is not None:
+            status = int(import_match.group(1))
+    elif lifecycle_failure:
+        lifecycle_statuses = [int(s) for s in re.findall(r"http error (\d{3})\b", normalized)]
+        status = next(
+            (s for s in lifecycle_statuses if 400 <= s < 500 and s not in (408, 429)),
+            next(
+                (s for s in lifecycle_statuses if s >= 500 or s in (408, 429)),
+                None,
+            ),
+        )
+    if status is not None and 400 <= status < 500 and status not in (408, 429):
+        # A provider lifecycle command or import request is driven by submitted source and
+        # credentials. A definitive external 4xx means that source/config/credential was
+        # rejected; changing generated world data cannot make it valid. Keep 408 and 429
+        # in the transient bucket below.
         code = "external_service_request_rejected"
         stage = HarnessStage.CONNECTING_AGENT
-    elif provider_lifecycle_failure and (
-        re.search(r"http error 5\d\d\b", normalized)
-        or "http error 408" in normalized
-        or "http error 429" in normalized
-        or any(
-            marker in normalized
-            for marker in (
-                "clientconnectordnserror",
-                "name resolution",
-                "temporary failure in name resolution",
-                "connection reset",
-                "connection refused",
-                "timed out",
-                "timeout",
+    elif (import_failure or lifecycle_failure) and (
+        (status is not None and (status >= 500 or status in (408, 429)))
+        or (import_failure and "provider_api_unavailable" in normalized)
+        or (
+            lifecycle_failure
+            and any(
+                marker in normalized
+                for marker in (
+                    "clientconnectordnserror",
+                    "name resolution",
+                    "temporary failure in name resolution",
+                    "connection reset",
+                    "connection refused",
+                    "timed out",
+                    "timeout",
+                )
             )
         )
     ):

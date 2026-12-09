@@ -1088,6 +1088,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                     reviewer.join()
             if status == 0 and validate_runtime and reviewed is None:
                 from .authoring_runtime_validation import validate_and_repair
+                from .understand import load as load_contract
 
                 _persist_authored_scenario_count(args.job, job, args.output.resolve())
                 runtime_job = HarnessJob.model_validate_json(args.job.read_text())
@@ -1095,6 +1096,26 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                     (args.output / "provider-import-profile.json").write_text(
                         json.dumps(profile) + "\n", encoding="utf-8"
                     )
+                if (
+                    args.await_harness
+                    and runtime_job.metadata.get("generic_harness_v1") is True
+                    and runtime_job.source.kind is not SourceKind.PROVIDER
+                ):
+                    try:
+                        contract = load_contract(args.output.resolve())
+                    except (OSError, ValueError):
+                        contract = None  # full validation reports an unreadable contract, as before
+                    if contract is not None and contract.modality != "voice":
+                        # The conversation's harness replaces _auto, so its runtime_readiness stage — the
+                        # only place a wrong connection declaration may be repaired — must run here,
+                        # before certification.
+                        asyncio.run(
+                            runtime_readiness(
+                                runtime_job,
+                                args.source.resolve(),
+                                args.output.resolve(),
+                            )
+                        )
                 drivable = asyncio.run(
                     validate_and_repair(
                         runtime_job,
