@@ -7452,7 +7452,7 @@ def test_stage_open_seal_abandon_writes_failure_file_and_exits_cleanly(tmp_path,
 
     monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", always_abandoned)
 
-    asyncio.run(runtime.run())
+    asyncio.run(asyncio.wait_for(runtime.run(), timeout=5.0))
 
     captured = capsys.readouterr()
     assert "Traceback" not in captured.err
