@@ -630,20 +630,32 @@ def _is_empty_reply(raw: Any) -> bool:
     return False
 
 
+def _names_and_rest(names: Any) -> tuple[List[str], int]:
+    """The names that are plain identifiers (at most 64 characters), and how many were not.
+
+    A key or a type name can be a value (an id, an email address); only an identifier is named.
+    """
+    named = sorted(
+        {name for name in names if isinstance(name, str) and _is_plain_name(name)}
+    )
+    rest = len({str(name) for name in names}) - len(named)
+    return named[:50], rest
+
+
+def _is_plain_name(name: str) -> bool:
+    return name.isidentifier() and name.isascii() and len(name) <= 64
+
+
 def _unreadable_record(raw: Any) -> Dict[str, Any]:
     """What was not read: the value's type name and its top-level key names, never a value."""
     try:
         mapped = _object_mapping(raw)
     except RecursionError:
-        return {"type": type(raw).__name__, "keys": []}
+        return {"type": type(raw).__name__, "keys": [], "other_keys": 0}
     if mapped is None and not isinstance(raw, (list, tuple, set)):
         mapped = getattr(raw, "__dict__", None)
-    keys = (
-        sorted(str(key)[:64] for key in mapped)[:50]
-        if isinstance(mapped, Mapping)
-        else []
-    )
-    return {"type": type(raw).__name__, "keys": keys}
+    keys, rest = _names_and_rest(list(mapped) if isinstance(mapped, Mapping) else [])
+    return {"type": type(raw).__name__, "keys": keys, "other_keys": rest}
 
 
 def _unreadable_stream_record(chunks: List[Any]) -> Dict[str, Any]:
@@ -653,16 +665,23 @@ def _unreadable_stream_record(chunks: List[Any]) -> Dict[str, Any]:
     for chunk in chunks:
         kind = _field(chunk, "type")
         if isinstance(kind, str):
-            kinds.add(kind[:64])
-        mapped = _object_mapping(chunk)
+            kinds.add(kind)
+        try:
+            mapped = _object_mapping(chunk)
+        except RecursionError:
+            continue
         if mapped is None:
             mapped = getattr(chunk, "__dict__", None)
         if isinstance(mapped, Mapping):
-            keys.update(str(key)[:64] for key in mapped)
+            keys.update(str(key) for key in mapped)
+    named_keys, other_keys = _names_and_rest(keys)
+    named_kinds, other_kinds = _names_and_rest(kinds)
     return {
         "type": "stream",
-        "keys": sorted(keys)[:50],
-        "chunk_types": sorted(kinds)[:50],
+        "keys": named_keys,
+        "other_keys": other_keys,
+        "chunk_types": named_kinds,
+        "other_chunk_types": other_kinds,
     }
 
 

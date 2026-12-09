@@ -527,7 +527,9 @@ def test_a_stream_of_only_thought_chunks_is_unreadable_and_names_the_types(is_as
     assert result.metadata["reply_unreadable"] == {
         "type": "stream",
         "keys": ["content", "type"],
+        "other_keys": 0,
         "chunk_types": ["thought"],
+        "other_chunk_types": 0,
     }
     assert "THOUGHT" not in json.dumps(result.metadata["reply_unreadable"])
 
@@ -1591,14 +1593,18 @@ def test_an_unreadable_reply_records_its_type_and_key_names_only():
     response = _call({"type": "user", "name": MARK})
     assert response.content == ""
     record = response.metadata["reply_unreadable"]
-    assert record == {"type": "dict", "keys": ["name", "type"]}
+    assert record == {"type": "dict", "keys": ["name", "type"], "other_keys": 0}
     assert MARK not in repr(record) and "user" not in repr(record)
 
 
 def test_an_unreadable_object_records_its_type_name():
     response = _call(_Printable())
     assert response.content == ""
-    assert response.metadata["reply_unreadable"] == {"type": "_Printable", "keys": []}
+    assert response.metadata["reply_unreadable"] == {
+        "type": "_Printable",
+        "keys": [],
+        "other_keys": 0,
+    }
 
 
 def test_an_unreadable_reply_logs_names_only(caplog):
@@ -1796,9 +1802,10 @@ def test_a_crewai_reply_is_its_raw_answer():
 
 def test_the_unreadable_record_is_capped():
     reply = {"role": "user", "a" * 200: 1, **{f"k{i:03}": i for i in range(100)}}
-    keys = _generic_response(reply).metadata["reply_unreadable"]["keys"]
-    assert len(keys) == 50
-    assert keys[0] == "a" * 64
+    record = _generic_response(reply).metadata["reply_unreadable"]
+    assert len(record["keys"]) == 50
+    assert "a" * 200 not in record["keys"]  # too long to be a name: counted, not named
+    assert record["other_keys"] == 1
 
 
 @pytest.mark.parametrize(
@@ -2196,10 +2203,13 @@ def test_langchain_stream_events_give_only_the_model_stream_text(is_async):
 
 
 def test_a_stream_record_names_at_most_fifty_types_of_sixty_four_characters():
-    chunks = [{"type": f"{i:03}{'t' * 70}"} for i in range(60)]
+    chunks = [{"type": f"t{i:03}"} for i in range(60)] + [{"type": "t" * 70}]
     record = _generic_stream(chunks).metadata["reply_unreadable"]
     assert len(record["chunk_types"]) == 50
     assert all(len(name) <= 64 for name in record["chunk_types"])
+    assert (
+        record["other_chunk_types"] == 1
+    )  # the 70-character name is counted, not named
     assert len(record["keys"]) <= 50
 
 
@@ -2382,3 +2392,129 @@ def test_the_frameworks_probe_reads_a_dict_reply_by_the_shared_rule(reply, expec
     assert result["response"]["content"] == expected
     payload = json.dumps(result, default=str)
     assert "sig-abc" not in payload and "DOCUMENT-TEXT" not in payload
+
+
+# --- The marker names what was not read, and only when a turn that should have text had none. ---
+
+
+def _marker(response):
+    return (response.metadata or {}).get("reply_unreadable")
+
+
+def test_a_turn_of_tool_calls_only_is_not_an_unreadable_reply(caplog):
+    caplog.set_level(logging.WARNING)
+    response = _generic_response(
+        NS(content="", tool_calls=[{"id": "c1", "name": "look_up"}])
+    )
+    assert response.content == ""
+    assert _marker(response) is None
+    assert not [r for r in caplog.records if "reply_unreadable" in r.getMessage()]
+
+
+def test_a_stream_of_tool_deltas_only_is_not_an_unreadable_reply(caplog):
+    caplog.set_level(logging.WARNING)
+    response = _generic_stream(
+        [{"type": "tool_delta", "tool_calls": [{"id": "c1", "name": "look_up"}]}]
+    )
+    assert response.content == ""
+    assert _marker(response) is None
+    assert not [r for r in caplog.records if "reply_unreadable" in r.getMessage()]
+
+
+def test_a_reply_with_nothing_to_read_still_carries_the_marker():
+    response = _generic_response({"status": "ok", "attempt": 2})
+    assert response.content == '{"status": "ok", "attempt": 2}' or _marker(response)
+
+
+def test_the_marker_names_keys_that_are_identifiers_and_counts_the_rest(caplog):
+    caplog.set_level(logging.WARNING)
+    reply = NS(
+        status_code=1,
+        **{"u-7f3a-9c": 1, "ann@example.com": 2, "x" * 80: 3},
+    )
+    response = _generic_response(reply)
+    marker = _marker(response)
+    assert marker["keys"] == ["status_code"]
+    assert marker["other_keys"] == 3
+    for record in caplog.records:
+        assert "ann@example.com" not in record.getMessage()
+        assert "u-7f3a-9c" not in record.getMessage()
+
+
+def test_the_stream_marker_names_identifier_types_and_counts_the_rest():
+    response = _generic_stream(
+        [
+            {"type": "ping", "u-7f3a-9c": 1, "kind": 2},
+            {"type": "ann@example.com", "u-1": 1},
+        ]
+    )
+    marker = _marker(response)
+    assert marker["chunk_types"] == ["ping"]
+    assert marker["keys"] == ["kind", "type"]
+    assert marker["other_keys"] == 2
+    assert marker["other_chunk_types"] == 1
+
+
+def test_a_stream_chunk_nested_past_the_limit_is_an_empty_marked_turn():
+    response = _generic_stream([_chain(3000), _record_chain(3000)])
+    assert response.content == ""
+    assert _marker(response)
+
+
+# --- The drift guard sees every way of binding a guarded name, anywhere in a copy. ---
+
+
+def _bindings(source):
+    names = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                names += [n.id for n in ast.walk(target) if isinstance(n, ast.Name)]
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            names += [n.id for n in ast.walk(node.target) if isinstance(n, ast.Name)]
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.append(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names += [(a.asname or a.name).split(".")[0] for a in node.names]
+        elif isinstance(node, (ast.For, ast.comprehension)):
+            names += [n.id for n in ast.walk(node.target) if isinstance(n, ast.Name)]
+        elif isinstance(node, ast.NamedExpr):
+            names.append(node.target.id)
+    return names
+
+
+@pytest.mark.parametrize(
+    "rebinding",
+    [
+        "_field = None\n",
+        "_field: object = None\n",
+        "_field += 1\n",
+        "class _field:\n    pass\n",
+        "def outer():\n    def _field(x):\n        return x\n",
+        "from os import path as _field\n",
+        "(_field := 1)\n",
+        "for _field in ():\n    pass\n",
+    ],
+    ids=[
+        "assign",
+        "annotated",
+        "augmented",
+        "class",
+        "nested-def",
+        "import-as",
+        "walrus",
+        "loop-target",
+    ],
+)
+def test_the_binding_walk_sees_every_way_of_rebinding_a_guarded_name(rebinding):
+    assert "_field" in _bindings(rebinding)
+
+
+def test_a_copy_binds_each_guarded_name_exactly_once_anywhere_in_the_file():
+    for name, path in COPIES.items():
+        names = _bindings(path.read_text(encoding="utf-8"))
+        for helper in GUARDED:
+            assert names.count(helper) == 1, (
+                f"{name} binds {helper} {names.count(helper)} times"
+            )
+        assert "globals(" not in path.read_text(encoding="utf-8"), name

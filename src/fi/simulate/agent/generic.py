@@ -365,13 +365,15 @@ class GenericAgentWrapper(AgentWrapper):
         metadata = self._extract_metadata(raw)
         if self.metadata:
             metadata = {**metadata, **self.metadata}
-        if not content and not _is_empty_reply(raw):
+        if not content and not tool_calls and not _is_empty_reply(raw):
             unreadable = _unreadable_record(raw)
             metadata = {**metadata, "reply_unreadable": unreadable}
             _LOG.warning(
-                "reply_unreadable: the agent reply held no answer text (type=%s, keys=%s)",
+                "reply_unreadable: the agent reply held no answer text (type=%s, keys=%s, "
+                "other_keys=%s)",
                 unreadable["type"],
                 unreadable["keys"],
+                unreadable["other_keys"],
             )
 
         return AgentResponse(
@@ -395,6 +397,18 @@ class GenericAgentWrapper(AgentWrapper):
         return self._coerce_stream_chunks(list(raw))
 
     def _coerce_stream_chunks(self, chunks: List[Any]) -> AgentResponse:
+        try:
+            return self._read_stream_chunks(chunks)
+        except RecursionError:
+            # A chunk nested past what the interpreter allows: an empty turn that says so.
+            unreadable = _unreadable_stream_record(chunks)
+            _LOG.warning("reply_unreadable: a stream chunk is nested too deep")
+            return AgentResponse(
+                content="",
+                metadata={**self.metadata, "reply_unreadable": unreadable},
+            )
+
+    def _read_stream_chunks(self, chunks: List[Any]) -> AgentResponse:
         content_parts: List[str] = []
         tool_calls: List[Dict[str, Any]] = []
         tool_responses: List[Dict[str, Any]] = []
@@ -437,13 +451,16 @@ class GenericAgentWrapper(AgentWrapper):
             },
             **self.metadata,
         }
-        if chunks and not content_parts:
+        if chunks and not content_parts and not tool_calls:
             unreadable = _unreadable_stream_record(chunks)
             metadata["reply_unreadable"] = unreadable
             _LOG.warning(
-                "reply_unreadable: the agent stream held no answer text (chunk_types=%s, keys=%s)",
+                "reply_unreadable: the agent stream held no answer text (chunk_types=%s, "
+                "keys=%s, other_chunk_types=%s, other_keys=%s)",
                 unreadable["chunk_types"],
                 unreadable["keys"],
+                unreadable["other_chunk_types"],
+                unreadable["other_keys"],
             )
         return AgentResponse(
             content="".join(content_parts),
