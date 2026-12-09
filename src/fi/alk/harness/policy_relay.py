@@ -26,85 +26,52 @@ from urllib.parse import quote, urlsplit
 
 EPISODE_HEADER = "X-FI-Episode-Id"
 ATTEMPT_HEADER = "X-FI-Attempt-Number"
+ATTEMPT_ID_HEADER = "X-FI-Attempt-Id"
 CALL_SEQ_HEADER = "X-FI-Call-Seq"
 # The agent's client calls `<base>/chat/completions` with a base that ends in `/v1`, as OpenAI's does; the trainer's
 # base URL stands for that `/v1`.
 _PREFIX = "/v1"
+_ALLOWED_PATHS = frozenset(
+    {
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/embeddings",
+        "/v1/models",
+    }
+)
 _PIECE = 65536
 _MAX_REQUEST_BYTES = 32 * 1024 * 1024
 _MAX_CHUNK_LINE = 65537
 _HEX_SIZE = re.compile(rb"[0-9a-fA-F]+")
-_MODEL_BASE_URL_ENVS: frozenset[str] = frozenset(
+_MODEL_BASE_URL_VARS = frozenset(
     {
         "OPENAI_BASE_URL",
         "OPENAI_API_BASE",
-        "AZURE_OPENAI_ENDPOINT",
-        "AZURE_OPENAI_BASE_URL",
-        "AZURE_OPENAI_API_BASE",
-        "ANTHROPIC_BASE_URL",
-        "ANTHROPIC_API_BASE",
         "LITELLM_BASE_URL",
         "LITELLM_API_BASE",
-        "LITELLM_PROXY_BASE_URL",
-        "LITELLM_PROXY_API_BASE",
         "LLM_BASE_URL",
         "LLM_API_BASE",
-        "MODEL_BASE_URL",
-        "MODEL_API_BASE",
-        "GATEWAY_BASE_URL",
-        "GATEWAY_API_BASE",
         "AGENTCC_BASE_URL",
-        "AGENTCC_API_BASE",
-        "GEMINI_BASE_URL",
-        "GOOGLE_GENAI_BASE_URL",
-        "OPENROUTER_BASE_URL",
-        "OPENROUTER_API_BASE",
-        "TOGETHER_BASE_URL",
-        "TOGETHER_API_BASE",
-        "TOGETHERAI_BASE_URL",
-        "TOGETHERAI_API_BASE",
-        "GROQ_BASE_URL",
-        "GROQ_API_BASE",
-        "DEEPSEEK_BASE_URL",
-        "DEEPSEEK_API_BASE",
-        "FIREWORKS_BASE_URL",
-        "FIREWORKS_API_BASE",
-        "MISTRAL_BASE_URL",
-        "MISTRAL_API_BASE",
-        "COHERE_BASE_URL",
-        "COHERE_API_BASE",
-        "XAI_BASE_URL",
-        "XAI_API_BASE",
-        "PERPLEXITY_BASE_URL",
-        "PERPLEXITY_API_BASE",
+        "GATEWAY_BASE_URL",
+        "LANGCHAIN_OPENAI_API_BASE",
+        "CREWAI_OPENAI_API_BASE",
     }
 )
-_MODEL_API_KEY_ENVS: frozenset[str] = frozenset(
+_MODEL_API_KEY_VARS = frozenset(
     {
         "OPENAI_API_KEY",
-        "AZURE_OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
         "LITELLM_API_KEY",
-        "LITELLM_PROXY_API_KEY",
         "LLM_API_KEY",
-        "MODEL_API_KEY",
-        "GATEWAY_API_KEY",
         "AGENTCC_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOGLE_GENAI_API_KEY",
-        "OPENROUTER_API_KEY",
-        "TOGETHER_API_KEY",
-        "TOGETHERAI_API_KEY",
-        "GROQ_API_KEY",
-        "DEEPSEEK_API_KEY",
-        "FIREWORKS_API_KEY",
-        "MISTRAL_API_KEY",
-        "COHERE_API_KEY",
-        "CO_API_KEY",
-        "XAI_API_KEY",
-        "PERPLEXITY_API_KEY",
+        "GATEWAY_API_KEY",
     }
+)
+_UNSUPPORTED_SDK_PREFIXES = (
+    "ANTHROPIC_",
+    "GEMINI_",
+    "GOOGLE_GENAI_",
+    "COHERE_",
 )
 _NON_POLICY_LLM_ENV_EXACT = frozenset(
     {
@@ -145,13 +112,23 @@ _NON_POLICY_LLM_ENV_EXACT = frozenset(
 )
 
 
+def is_known_model_env_var(name: str) -> bool:
+    """Whether `name` is a known OpenAI-compatible or unsupported model SDK env var."""
+    upper = name.upper()
+    return (
+        upper in _MODEL_BASE_URL_VARS
+        or upper in _MODEL_API_KEY_VARS
+        or upper.startswith(_UNSUPPORTED_SDK_PREFIXES)
+    )
+
+
 def is_non_policy_llm_env(name: str) -> bool:
     """Whether ``name`` is a non-policy LLM credential or provider base URL to strip in policy mode."""
     upper = name.upper()
     return (
         upper in _NON_POLICY_LLM_ENV_EXACT
-        or upper in _MODEL_BASE_URL_ENVS
-        or upper in _MODEL_API_KEY_ENVS
+        or upper in _MODEL_BASE_URL_VARS
+        or upper in _MODEL_API_KEY_VARS
     )
 
 
@@ -162,8 +139,6 @@ def strip_non_policy_llm_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return {
         key: value for key, value in env.items() if not is_non_policy_llm_env(str(key))
     }
-
-
 # Never forwarded: the hop to this relay, the agent's local token, a label the agent tried to set itself, and the
 # body's framing, which is sent again for the body as read.
 _DROPPED_REQUEST = frozenset(
@@ -172,6 +147,7 @@ _DROPPED_REQUEST = frozenset(
         "authorization",
         EPISODE_HEADER.lower(),
         ATTEMPT_HEADER.lower(),
+        ATTEMPT_ID_HEADER.lower(),
         CALL_SEQ_HEADER.lower(),
         "content-length",
         "transfer-encoding",
@@ -188,6 +164,10 @@ _DROPPED_REQUEST = frozenset(
 _DROPPED_RESPONSE = frozenset(
     {"content-length", "transfer-encoding", "connection", "keep-alive"}
 )
+
+
+class UnsupportedPolicySDKError(ValueError):
+    """Raised when an agent on Path B declares a non-OpenAI model SDK env var."""
 
 
 class _BadChunkedBody(Exception):
@@ -242,8 +222,8 @@ class PolicyRelay:
         *,
         timeout: float | None = None,
         max_request_bytes: int = _MAX_REQUEST_BYTES,
-        episode_path_routing: bool = False,
         url_mode: str = "header",
+        model: str | None = None,
     ) -> None:
         target = urlsplit(base_url.rstrip("/"))
         if target.scheme not in {"http", "https"} or not target.hostname:
@@ -257,8 +237,8 @@ class PolicyRelay:
         self._call_file = call_file
         self._timeout = timeout if timeout is not None else _call_seconds()
         self._max_request_bytes = max_request_bytes
-        self._episode_path_routing = episode_path_routing
         self._url_mode = url_mode
+        self._model = model.strip() if isinstance(model, str) and model.strip() else None
         self._token = secrets.token_hex(24)
         self._calls: Counter[tuple[str, int]] = Counter()
         self._sequences: Counter[tuple[str, int]] = Counter()
@@ -273,8 +253,9 @@ class PolicyRelay:
 
     def environment(self, agent_env_names: Iterable[str] = ()) -> dict[str, str]:
         """The agent's model settings: the openai SDKs read `OPENAI_BASE_URL`, langchain and litellm
-        `OPENAI_API_BASE`, and any agent-declared model/gateway base-URL or API-key alias is also
-        redirected here. The key is this relay's local token, never the trainer's."""
+        `OPENAI_API_BASE`, and exact known OpenAI-compatible model-SDK base-URL or API-key vars are
+        redirected here. Non-OpenAI SDKs fail fast. The key is this relay's local token, never the
+        trainer's."""
         env = {
             "OPENAI_BASE_URL": self.url,
             "OPENAI_API_BASE": self.url,
@@ -292,9 +273,13 @@ class PolicyRelay:
         for raw_name in agent_env_names:
             name = str(raw_name)
             upper = name.upper()
-            if upper in _MODEL_BASE_URL_ENVS:
+            if upper.startswith(_UNSUPPORTED_SDK_PREFIXES):
+                raise UnsupportedPolicySDKError(
+                    f"unsupported non-OpenAI SDK env var {name!r} on Path B run"
+                )
+            if upper in _MODEL_BASE_URL_VARS:
                 env[name] = self.url
-            elif upper in _MODEL_API_KEY_ENVS:
+            elif upper in _MODEL_API_KEY_VARS:
                 env[name] = self._token
         return env
 
@@ -305,7 +290,7 @@ class PolicyRelay:
                 return self._calls[(episode, attempt)]
             return sum(count for (ep, _), count in self._calls.items() if ep == episode)
 
-    def episode_attempt(self) -> tuple[str, int] | None:
+    def _read_call_file(self) -> tuple[str, int, str | None] | None:
         try:
             raw = self._call_file.read_text(encoding="utf-8")
         except OSError:
@@ -325,7 +310,12 @@ class PolicyRelay:
                 return None
         else:
             attempt = 1
-        return episode, attempt
+        attempt_id = lines[2].strip() if len(lines) >= 3 and lines[2].strip() else None
+        return episode, attempt, attempt_id
+
+    def episode_attempt(self) -> tuple[str, int] | None:
+        parsed = self._read_call_file()
+        return (parsed[0], parsed[1]) if parsed is not None else None
 
     def episode(self) -> str | None:
         pair = self.episode_attempt()
@@ -371,15 +361,23 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
             ):
                 self._refuse(404, "not_found", f"the relay serves {_PREFIX}/...")
                 return
-            pair = relay.episode_attempt()
-            if pair is None:
+            route = path.split("?", 1)[0]
+            if route not in _ALLOWED_PATHS:
+                self._refuse(
+                    501,
+                    "unsupported_protocol",
+                    f"the relay supports only {', '.join(sorted(_ALLOWED_PATHS))}",
+                )
+                return
+            call_info = relay._read_call_file()
+            if call_info is None:
                 self._refuse(
                     409,
                     "no_episode",
                     "no episode is running in this world, so the call is not forwarded",
                 )
                 return
-            episode, attempt = pair
+            episode, attempt, attempt_id = call_info
             transfer_encodings = [
                 token.strip().lower()
                 for header_value in (self.headers.get_all("transfer-encoding") or [])
@@ -447,6 +445,14 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                         "request body ended before content-length bytes",
                     )
                     return
+            if relay._model and body:
+                try:
+                    payload = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    payload = None
+                if isinstance(payload, dict):
+                    payload["model"] = relay._model
+                    body = json.dumps(payload).encode("utf-8")
             seq = relay.next_sequence(episode, attempt)
             headers = {
                 key: value
@@ -456,6 +462,8 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
             headers["Authorization"] = f"Bearer {relay._api_key}"
             headers[EPISODE_HEADER] = episode
             headers[ATTEMPT_HEADER] = str(attempt)
+            if attempt_id is not None:
+                headers[ATTEMPT_ID_HEADER] = attempt_id
             headers[CALL_SEQ_HEADER] = str(seq)
             headers["Content-Length"] = str(len(body))
             connection_type = (
@@ -468,13 +476,6 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
             )
             if relay._url_mode == "path":
                 upstream_path = f"{target.path}/fi/{quote(str(episode), safe='')}/{attempt}/v1{path[len(_PREFIX) :]}"
-            elif relay._episode_path_routing:
-                upstream_base = (
-                    target.path[: -len(_PREFIX)]
-                    if target.path == _PREFIX or target.path.endswith(_PREFIX)
-                    else target.path
-                )
-                upstream_path = f"{upstream_base}/policy/{quote(episode, safe='-._~')}/{attempt}{path}"
             else:
                 upstream_path = target.path + path[len(_PREFIX) :]
             try:
@@ -526,9 +527,12 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
 
 __all__ = [
     "ATTEMPT_HEADER",
+    "ATTEMPT_ID_HEADER",
     "CALL_SEQ_HEADER",
     "EPISODE_HEADER",
     "PolicyRelay",
+    "UnsupportedPolicySDKError",
+    "is_known_model_env_var",
     "is_non_policy_llm_env",
     "strip_non_policy_llm_env",
 ]

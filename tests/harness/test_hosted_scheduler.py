@@ -5849,7 +5849,61 @@ def test_a_path_b_receipt_counts_the_model_calls_the_relay_forwarded_for_its_epi
 
     by_key = {receipt.scenario_key: receipt for receipt in result.receipts}
     assert (by_key["s1"].call.policy_calls, by_key["s2"].call.policy_calls) == (3, 0)
+    assert by_key["s1"].status == "passed"
+    assert by_key["s2"].status == "errored"
+    assert by_key["s2"].failure is not None
+    assert by_key["s2"].failure.code == "policy_bypassed"
     assert labels == ["call-s1"] * 3
+
+
+def test_path_b_scheduler_writes_attempt_id_to_call_file_and_receipt(
+    tmp_path: Path,
+) -> None:
+    seen_call_files: list[str] = []
+    (tmp_path / "worlds" / "w0").mkdir(parents=True)
+    made = {"calls": 0}
+
+    class Provisioner(FakeProvisioner):
+        def policy_calls(self, episode: str) -> int:
+            return made["calls"]
+
+        def policy_attempt_id(self) -> str:
+            return "plat-77"
+
+    class Runner(FakeCallRunner):
+        async def run(self, scenario, runtime):
+            call_file = tmp_path / "worlds" / f"w{runtime.world_index}" / "simulation_call_execution_id"
+            seen_call_files.append(call_file.read_text(encoding="utf-8"))
+            made["calls"] += 1
+            return await super().run(scenario, runtime)
+
+    async def scenario() -> hs.RunResult:
+        outbound = FakeOutbound()
+        pool = hs.WorldPool(
+            Provisioner(1),
+            bundle=object(),
+            source=tmp_path / "source",
+            bundle_dir=tmp_path / "bundle",
+            work_directory=tmp_path,
+            instances=1,
+            outbound=outbound,
+        )
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner({"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))}),
+            outbound=outbound,
+            job_seed=1,
+        )
+        scenarios = [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)], call_execution_id="ep-77")]
+        return await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
+
+    [receipt] = asyncio.run(scenario()).receipts
+    assert seen_call_files == ["ep-77\n1\nplat-77.1"]
+    assert receipt.call is not None
+    assert receipt.call.attempt_id == "plat-77.1"
+    assert receipt.status == "passed"
 
 
 def test_a_retried_scenario_reports_only_its_last_attempts_model_calls() -> None:

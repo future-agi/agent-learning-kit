@@ -381,8 +381,10 @@ class PolicyEndpoint(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
     base_url: str = Field(min_length=1)
-    episode_path_routing: bool = False
     url_mode: Literal["header", "path"] = "header"
+    model: str | None = None
+    attempt_id: str | None = None
+    platform_attempt: int | None = Field(default=None, ge=1)
 
     @field_validator("base_url")
     @classmethod
@@ -640,8 +642,9 @@ class HarnessJob(BaseModel):
     @model_validator(mode="after")
     def _validate_job(self) -> HarnessJob:
         if (
-            self.public_material_admissions or self.public_test_fixture_admissions
-        ) and self.execution is not ExecutionMode.LOCAL:
+            (self.public_material_admissions or self.public_test_fixture_admissions)
+            and self.execution is not ExecutionMode.LOCAL
+        ):
             raise ValueError("public_material_admission_local_operator_required")
         if self.schema_version != HARNESS_JOB_SCHEMA_VERSION:
             raise ValueError(f"harness_job_version_unsupported: {self.schema_version}")

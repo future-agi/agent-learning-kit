@@ -1741,6 +1741,9 @@ class OutboundAdapter:
                 # Zero is the answer that matters: the agent never called the trainer's model.
                 call["policy_calls"] = policy_calls
                 call["reward_definition"] = REWARD_DEFINITION
+            policy_attempt_id = getattr(receipt.call, "attempt_id", None)
+            if policy_attempt_id:
+                call["attempt_id"] = policy_attempt_id
             mode = getattr(receipt.call, "mode", None)
             if mode:
                 call["mode"] = mode

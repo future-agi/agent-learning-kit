@@ -42,6 +42,7 @@ import re
 import threading
 import tempfile
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -535,6 +536,7 @@ class CallSummary:
     duplicate_commits: int = 0
     # RL path B: the agent's model calls the trainer's relay forwarded in this episode; None on every other run.
     policy_calls: int | None = None
+    attempt_id: str | None = None
     mode: str | None = None
 
 
@@ -1343,6 +1345,11 @@ class WorldPool:
                 pass
         return counter(episode)
 
+    def policy_attempt_id(self) -> str | None:
+        """RL path B: the platform attempt_id when supplied; None otherwise."""
+        getter = getattr(self._provisioner, "policy_attempt_id", None)
+        return getter() if getter is not None else None
+
     def last_reset_ms(self, world_index: int) -> int | None:
         """Duration in milliseconds of the most recent reset+readiness check for `world_index`."""
         return self._last_reset_ms.get(world_index)
@@ -2065,7 +2072,10 @@ def _skipped_receipt(scenario: Scenario) -> ResultReceipt:
 
 
 def _write_call_file(
-    path: Path, call_execution_id: str | None, attempt: int = 1
+    path: Path,
+    call_execution_id: str | None,
+    attempt: int = 1,
+    attempt_id: str | None = None,
 ) -> Path | None:
     _remove_call_file(path)
     if not call_execution_id:
@@ -2073,9 +2083,14 @@ def _write_call_file(
     if attempt < 1:
         raise ValueError(f"attempt must be >= 1, got {attempt}")
     staged = path.with_name(f".{path.name}.tmp")
+    content = (
+        f"{call_execution_id}\n{attempt}\n{attempt_id}"
+        if attempt_id
+        else f"{call_execution_id}\n{attempt}"
+    )
     try:
         staged.unlink(missing_ok=True)
-        staged.write_text(f"{call_execution_id}\n{attempt}", encoding="utf-8")
+        staged.write_text(content, encoding="utf-8")
         staged.chmod(0o444)
         os.replace(staged, path)
     except OSError as exc:
@@ -2900,8 +2915,19 @@ class HostedScheduler:
             episode = getattr(scenario, "call_execution_id", None)
             # A retry reuses the call execution, so the relay's count still holds the attempts before this one.
             policy_calls_before = self._pool.policy_calls(episode) if episode else None
+            try_attempt_id: str | None = None
+            if episode and policy_calls_before is not None:
+                platform_attempt = self._pool.policy_attempt_id()
+                try_attempt_id = (
+                    f"{platform_attempt}.{external_attempt}"
+                    if platform_attempt
+                    else uuid.uuid4().hex
+                )
             call_file = _write_call_file(
-                self._pool.call_file(world_index), episode, attempt=external_attempt
+                self._pool.call_file(world_index),
+                episode,
+                attempt=external_attempt,
+                attempt_id=try_attempt_id,
             )
             try:
                 try:
@@ -2930,7 +2956,12 @@ class HostedScheduler:
                     )
             finally:
                 _remove_call_file(call_file)
-            outcome = self._with_policy_calls(outcome, episode, policy_calls_before or 0)
+            outcome = self._with_policy_calls(
+                outcome,
+                episode,
+                policy_calls_before or 0,
+                attempt_id=try_attempt_id,
+            )
             pending_visual_recorder = context.visual_recorder
             context.visual_recorder = None
 
@@ -3888,7 +3919,12 @@ class HostedScheduler:
         )
 
     def _with_policy_calls(
-        self, outcome: ResultReceipt | _Retry, episode: str | None, before: int
+        self,
+        outcome: ResultReceipt | _Retry,
+        episode: str | None,
+        before: int,
+        *,
+        attempt_id: str | None = None,
     ) -> ResultReceipt | _Retry:
         """The receipt with this attempt's model calls through the trainer's relay, on a path-B run."""
         if not isinstance(outcome, ResultReceipt) or outcome.call is None or not episode:
@@ -3897,20 +3933,24 @@ class HostedScheduler:
         if calls is None:
             return outcome
         attempt_calls = calls - before
-        updated_call = replace(outcome.call, policy_calls=attempt_calls)
-        if attempt_calls == 0 and outcome.failure is None:
+        call = replace(
+            outcome.call,
+            policy_calls=attempt_calls,
+            attempt_id=attempt_id,
+        )
+        if attempt_calls == 0 and outcome.failure is None and outcome.call.turns > 0:
             return replace(
                 outcome,
                 status="errored",
                 evaluations=(),
-                call=updated_call,
+                call=call,
                 failure=_failure(
                     "policy_bypassed",
                     "Agent replied in policy mode with 0 calls to the policy relay; "
                     "configure the agent's OpenAI-compatible client to use OPENAI_BASE_URL and OPENAI_API_KEY.",
                 ),
             )
-        return replace(outcome, call=updated_call)
+        return replace(outcome, call=call)
 
     @staticmethod
     def _call_summary(outcome: CallOutcome | None) -> CallSummary | None:

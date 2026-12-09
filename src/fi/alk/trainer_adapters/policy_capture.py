@@ -19,6 +19,7 @@ from .. import trainer as sdk
 EPISODE_HEADER = "X-FI-Episode-Id"
 ATTEMPT_HEADER = "X-FI-Attempt-Number"
 CALL_SEQ_HEADER = "X-FI-Call-Seq"
+ATTEMPT_ID_HEADER = "X-FI-Attempt-Id"
 
 _PREFIX = "/v1"
 _MAX_REQUEST_BYTES = 32 * 1024 * 1024
@@ -260,6 +261,7 @@ def _extract_call_record(
     request_payload: Mapping[str, Any],
     attempt: int,
     call_index: int,
+    attempt_id: str | None = None,
 ) -> dict[str, Any]:
     choices = resp.get("choices") or []
     if not isinstance(choices, list) or not choices:
@@ -276,7 +278,7 @@ def _extract_call_record(
             f"completion_token_ids length ({len(completion_token_ids)}) "
             f"!= logprobs length ({len(logprobs)})"
         )
-    return {
+    record = {
         "call_index": call_index,
         "attempt_number": attempt,
         "model": resp.get("model") or request_payload.get("model"),
@@ -285,6 +287,9 @@ def _extract_call_record(
         "logprobs": logprobs,
         "finish_reason": choice0.get("finish_reason"),
     }
+    if attempt_id is not None:
+        record["attempt_id"] = attempt_id
+    return record
 
 
 class PolicyCaptureProxy:
@@ -316,6 +321,7 @@ class PolicyCaptureProxy:
         self._lock = threading.Lock()
         self._records: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self._flat_records: list[dict[str, Any]] = []
+        self._records_by_attempt_id: dict[str, list[dict[str, Any]]] = {}
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.start()
@@ -376,6 +382,7 @@ class PolicyCaptureProxy:
         request_payload: Mapping[str, Any],
         *,
         call_seq: int | None = None,
+        attempt_id: str | None = None,
     ) -> None:
         key = (episode_id, attempt)
         with self._lock:
@@ -385,6 +392,7 @@ class PolicyCaptureProxy:
                 request_payload=request_payload,
                 attempt=attempt,
                 call_index=len(bucket),
+                attempt_id=attempt_id,
             )
             bucket.append(record)
             flat_row = {
@@ -396,7 +404,11 @@ class PolicyCaptureProxy:
                 "logprobs": record["logprobs"],
                 "model": record["model"],
             }
+            if attempt_id is not None:
+                flat_row["attempt_id"] = attempt_id
             self._flat_records.append(flat_row)
+            if attempt_id is not None:
+                self._records_by_attempt_id.setdefault(attempt_id, []).append(record)
             if self._log_path is not None:
                 self._log_path.parent.mkdir(parents=True, exist_ok=True)
                 with self._log_path.open("a", encoding="utf-8") as handle:
@@ -412,6 +424,11 @@ class PolicyCaptureProxy:
         with self._lock:
             return list(self._records.get((episode_id, int(attempt)), ()))
 
+    def calls_for_attempt_id(self, attempt_id: str) -> list[dict[str, Any]]:
+        """Return captured call records for ``X-FI-Attempt-Id``."""
+        with self._lock:
+            return list(self._records_by_attempt_id.get(attempt_id, ()))
+
     def all_calls(self) -> dict[tuple[str, int], list[dict[str, Any]]]:
         """Return a copy of all captured call records keyed by ``(episode_id, attempt)``."""
         with self._lock:
@@ -422,6 +439,7 @@ class PolicyCaptureProxy:
         with self._lock:
             self._records.clear()
             self._flat_records.clear()
+            self._records_by_attempt_id.clear()
 
 
 def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
@@ -448,6 +466,7 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
         def _forward_post(self) -> None:
             try:
                 episode_id, attempt, subpath = _parse_route(self.path, self.headers)
+                attempt_id = (self.headers.get(ATTEMPT_ID_HEADER) or "").strip() or None
                 raw_body = _read_request_body(
                     self.headers, self.rfile, max_bytes=proxy._max_request_bytes
                 )
@@ -527,6 +546,7 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                         resp_json,
                         payload,
                         call_seq=call_seq,
+                        attempt_id=attempt_id,
                     )
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                     self._send_error_json(
@@ -729,6 +749,7 @@ def make_path_b_rollout_func(
 
 __all__ = [
     "ATTEMPT_HEADER",
+    "ATTEMPT_ID_HEADER",
     "CALL_SEQ_HEADER",
     "EPISODE_HEADER",
     "PolicyCaptureProxy",

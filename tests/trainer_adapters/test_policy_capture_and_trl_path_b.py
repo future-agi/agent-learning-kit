@@ -497,3 +497,31 @@ def test_path_b_rollout_func_with_sdk_transport(mock_vllm: _MockVLLMServer) -> N
     )
     assert batch["rewards"] == [1.0]
     assert batch["completion_ids"] == [[101, 102]]
+
+
+def test_policy_capture_proxy_records_attempt_id_header(mock_vllm) -> None:
+    import http.client
+
+    with PolicyCaptureProxy(mock_vllm.url) as proxy:
+        port = int(proxy.url.split(":")[2].split("/")[0])
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        body = json.dumps({"model": "qwen", "messages": [{"role": "user", "content": "hi"}]})
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-FI-Episode-Id": "ep-b3",
+                "X-FI-Attempt-Number": "2",
+                "X-FI-Attempt-Id": "plat-9.2",
+            },
+        )
+        ans = conn.getresponse()
+        ans.read()
+        conn.close()
+        assert ans.status == 200
+        records = proxy.calls_for_attempt_id("plat-9.2")
+        assert len(records) == 1
+        assert records[0]["attempt_id"] == "plat-9.2"
+        assert records[0]["attempt_number"] == 2

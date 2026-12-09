@@ -18,9 +18,11 @@ from fi.alk.harness import process_runtime as pr
 from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
 from fi.alk.harness.policy_relay import (
     ATTEMPT_HEADER,
+    ATTEMPT_ID_HEADER,
     CALL_SEQ_HEADER,
     EPISODE_HEADER,
     PolicyRelay,
+    UnsupportedPolicySDKError,
 )
 from fi.alk.harness.privilege import IsolationMode
 
@@ -114,6 +116,7 @@ def _post(
     *,
     token: str | None = None,
     path: str = "/v1/chat/completions",
+    headers: dict[str, str] | None = None,
 ):
     """A call the way the agent's OpenAI client makes it, from the environment it was given."""
     environment = relay.environment()
@@ -130,6 +133,7 @@ def _post(
             EPISODE_HEADER: "forged-by-the-agent",
             ATTEMPT_HEADER: "99",
             CALL_SEQ_HEADER: "99",
+            **(headers or {}),
         },
     )
     return connection, connection.getresponse()
@@ -569,7 +573,10 @@ def test_content_length_validation_and_size_cap(trainer, call_file) -> None:
         with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
             sock.sendall(f"{base_headers}Content-Length: 10\r\n\r\nabc".encode())
             sock.shutdown(socket.SHUT_WR)
-            raw = sock.recv(65536)
+            chunks = []
+            while chunk := sock.recv(65536):
+                chunks.append(chunk)
+            raw = b"".join(chunks)
         head, _, body_bytes = raw.partition(b"\r\n\r\n")
         assert int(head.split(b"\r\n", 1)[0].split(b" ", 2)[1]) == 400
         assert json.loads(body_bytes)["error"]["code"] == "incomplete_body"
@@ -620,7 +627,7 @@ def test_non_2xx_upstream_responses_do_not_increment_policy_calls(call_file) -> 
         server.shutdown()
 
 
-def test_environment_redirects_model_and_gateway_aliases_without_touching_non_model_urls(
+def test_environment_redirects_exact_model_vars_without_touching_non_model_urls(
     tmp_path: Path, relay, trainer
 ) -> None:
     env = relay.environment(
@@ -631,6 +638,17 @@ def test_environment_redirects_model_and_gateway_aliases_without_touching_non_mo
             "LLM_API_BASE",
             "LLM_API_KEY",
             "AGENTCC_BASE_URL",
+            "AGENTCC_API_KEY",
+            "LITELLM_BASE_URL",
+            "LITELLM_API_BASE",
+            "LITELLM_API_KEY",
+            "LANGCHAIN_OPENAI_API_BASE",
+            "CREWAI_OPENAI_API_BASE",
+            "PAYMENT_GATEWAY_URL",
+            "TOOLS_GATEWAY_URL",
+            "MODEL_HOST",
+            "PAYMENT_GATEWAY_API_KEY",
+            "SMS_GATEWAY_API_KEY",
             "DATABASE_URL",
             "FI_BASE_URL",
             "FI_API_KEY",
@@ -640,15 +658,35 @@ def test_environment_redirects_model_and_gateway_aliases_without_touching_non_mo
     assert env["OPENAI_BASE_URL"] == relay.url
     assert env["OPENAI_API_BASE"] == relay.url
     assert env["OPENAI_API_KEY"] == relay._token
-    assert env["GATEWAY_BASE_URL"] == relay.url
-    assert env["LLM_BASE_URL"] == relay.url
-    assert env["LLM_API_BASE"] == relay.url
-    assert env["AGENTCC_BASE_URL"] == relay.url
-    assert env["GATEWAY_API_KEY"] == relay._token
-    assert env["LLM_API_KEY"] == relay._token
-    assert "DATABASE_URL" not in env
-    assert "FI_BASE_URL" not in env
-    assert "FI_API_KEY" not in env
+    for url_var in (
+        "GATEWAY_BASE_URL",
+        "LLM_BASE_URL",
+        "LLM_API_BASE",
+        "AGENTCC_BASE_URL",
+        "LITELLM_BASE_URL",
+        "LITELLM_API_BASE",
+        "LANGCHAIN_OPENAI_API_BASE",
+        "CREWAI_OPENAI_API_BASE",
+    ):
+        assert env[url_var] == relay.url
+    for key_var in (
+        "GATEWAY_API_KEY",
+        "LLM_API_KEY",
+        "AGENTCC_API_KEY",
+        "LITELLM_API_KEY",
+    ):
+        assert env[key_var] == relay._token
+    for non_model_var in (
+        "PAYMENT_GATEWAY_URL",
+        "TOOLS_GATEWAY_URL",
+        "MODEL_HOST",
+        "PAYMENT_GATEWAY_API_KEY",
+        "SMS_GATEWAY_API_KEY",
+        "DATABASE_URL",
+        "FI_BASE_URL",
+        "FI_API_KEY",
+    ):
+        assert non_model_var not in env
 
     context = SimpleNamespace(
         policy_endpoint=(trainer.url, TRAINER_KEY),
@@ -656,8 +694,11 @@ def test_environment_redirects_model_and_gateway_aliases_without_touching_non_mo
         work_directory=tmp_path,
     )
     try:
-        scoped = pr._policy_environment(context, 0, ["GATEWAY_BASE_URL", "FI_BASE_URL"])
+        scoped = pr._policy_environment(
+            context, 0, ["GATEWAY_BASE_URL", "PAYMENT_GATEWAY_URL", "FI_BASE_URL"]
+        )
         assert scoped["GATEWAY_BASE_URL"] == context.policy_relays[0].url
+        assert "PAYMENT_GATEWAY_URL" not in scoped
         assert "FI_BASE_URL" not in scoped
     finally:
         for one in context.policy_relays.values():
@@ -665,89 +706,115 @@ def test_environment_redirects_model_and_gateway_aliases_without_touching_non_mo
 
 
 @pytest.mark.parametrize(
-    ("base_suffix", "expected_prefix"),
+    "sdk_var",
     [
-        ("/trainer/v1", "/trainer/policy/ep-42/2/v1/chat/completions"),
-        ("/v1", "/policy/ep-42/2/v1/chat/completions"),
-        ("", "/policy/ep-42/2/v1/chat/completions"),
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "GEMINI_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "COHERE_API_KEY",
     ],
 )
-def test_episode_path_routing_rewrites_upstream_url_with_episode_and_attempt(
-    trainer, tmp_path: Path, base_suffix: str, expected_prefix: str
+def test_environment_fails_fast_on_non_openai_sdk_vars(relay, sdk_var: str) -> None:
+    with pytest.raises(UnsupportedPolicySDKError, match=sdk_var):
+        relay.environment([sdk_var])
+
+
+@pytest.mark.parametrize(
+    "allowed_path",
+    [
+        "/v1/chat/completions",
+        "/v1/chat/completions?stream=false",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/embeddings",
+        "/v1/models",
+    ],
+)
+def test_v1_allow_list_forwards_supported_openai_paths(
+    relay, trainer, allowed_path: str
 ) -> None:
-    call_file = tmp_path / "worlds" / "w0" / "simulation_call_execution_id"
-    call_file.parent.mkdir(parents=True)
-    call_file.write_text("ep-42\n2")
-    port = int(trainer.url.split(":")[2].split("/")[0])
-    relay = PolicyRelay(
-        f"http://127.0.0.1:{port}{base_suffix}",
-        TRAINER_KEY,
-        call_file,
-        timeout=5,
-        episode_path_routing=True,
-    )
+    conn, ans = _post(relay, {"messages": []}, path=allowed_path)
+    ans.read()
+    conn.close()
+    assert ans.status == 200
+    assert len(trainer.seen) == 1
+    assert relay.calls("call-execution-1", attempt=1) == 1
+
+
+@pytest.mark.parametrize(
+    "blocked_path",
+    [
+        "/v1/messages",
+        "/v1/chat",
+        "/v1/openai/deployments/gpt4/chat/completions",
+        "/v1/responses/resp-1/cancel",
+        "/v1",
+        "/v1?foo=1",
+    ],
+)
+def test_v1_allow_list_rejects_unsupported_paths_with_501(
+    relay, trainer, blocked_path: str
+) -> None:
+    conn, ans = _post(relay, {"messages": []}, path=blocked_path)
+    body = json.loads(ans.read())
+    conn.close()
+    assert ans.status == 501
+    assert body["error"]["code"] == "unsupported_protocol"
+    assert trainer.seen == []
+    assert relay.calls("call-execution-1", attempt=1) == 0
+
+
+def test_v1beta_path_is_404_not_forwarded(relay, trainer) -> None:
+    conn, ans = _post(relay, {"messages": []}, path="/v1beta/models/gemini:generateContent")
+    body = json.loads(ans.read())
+    conn.close()
+    assert ans.status == 404
+    assert body["error"]["code"] == "not_found"
+    assert trainer.seen == []
+    assert relay.calls("call-execution-1", attempt=1) == 0
+
+
+def test_attempt_id_from_call_file_is_sent_and_spoofed_header_dropped(
+    trainer, call_file: Path
+) -> None:
+    call_file.write_text("ep-b3\n2\nplat-9.2\n", encoding="utf-8")
+    relay = PolicyRelay(trainer.url, TRAINER_KEY, call_file, timeout=5)
     try:
-        conn, ans = _post(relay, {"model": "gpt-4o-mini", "messages": []})
+        conn, ans = _post(
+            relay,
+            {"messages": []},
+            headers={ATTEMPT_ID_HEADER: "spoofed-attempt-id"},
+        )
         ans.read()
         conn.close()
         assert ans.status == 200
         [seen] = trainer.seen
-        assert seen["path"] == expected_prefix
-        assert seen["headers"][EPISODE_HEADER] == "ep-42"
-        assert seen["headers"][ATTEMPT_HEADER] == "2"
-        assert seen["headers"][CALL_SEQ_HEADER] == "1"
-
-        call_file.write_text("ep-43\n5")
-        conn, ans = _post(
-            relay, {"model": "gpt-4o-mini", "messages": []}, path="/v1/completions"
-        )
-        ans.read()
-        conn.close()
-        assert ans.status == 200
-        assert trainer.seen[-1]["path"] == expected_prefix.replace(
-            "/ep-42/2/v1/chat/completions", "/ep-43/5/v1/completions"
-        )
-        assert trainer.seen[-1]["headers"][EPISODE_HEADER] == "ep-43"
-        assert trainer.seen[-1]["headers"][ATTEMPT_HEADER] == "5"
+        lower_headers = {k.lower(): v for k, v in seen["headers"].items()}
+        assert lower_headers[EPISODE_HEADER.lower()] == "ep-b3"
+        assert lower_headers[ATTEMPT_HEADER.lower()] == "2"
+        assert lower_headers[ATTEMPT_ID_HEADER.lower()] == "plat-9.2"
     finally:
         relay.close()
 
 
-def test_episode_path_routing_is_wired_from_job_metadata(
-    tmp_path: Path, trainer
-) -> None:
-    _job(
-        tmp_path,
-        {
-            "policy_endpoint": {
-                "base_url": "https://trainer.example/v1",
-                "episode_path_routing": True,
-            }
-        },
-    )
-    assert pr._read_policy_episode_path_routing(tmp_path) is True
-
-    call_file = pr.simulation_call_file(tmp_path, 0)
-    call_file.parent.mkdir(parents=True)
-    call_file.write_text("ep-wired\n3")
-    context = SimpleNamespace(
-        policy_endpoint=(trainer.url, TRAINER_KEY),
-        policy_episode_path_routing=pr._read_policy_episode_path_routing(tmp_path),
-        policy_relays={},
-        work_directory=tmp_path,
+def test_policy_relay_rewrites_model_when_configured(trainer, call_file: Path) -> None:
+    relay = PolicyRelay(
+        trainer.url,
+        TRAINER_KEY,
+        call_file,
+        timeout=5,
+        model="Qwen/Qwen2.5-3B-Instruct",
     )
     try:
-        pr._policy_environment(context, 0)
-        conn, ans = _post(context.policy_relays[0], {"messages": []})
+        conn, ans = _post(relay, {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]})
         ans.read()
         conn.close()
         assert ans.status == 200
-        assert (
-            trainer.seen[-1]["path"] == "/trainer/policy/ep-wired/3/v1/chat/completions"
-        )
+        [seen] = trainer.seen
+        assert json.loads(seen["body"])["model"] == "Qwen/Qwen2.5-3B-Instruct"
     finally:
-        for one in context.policy_relays.values():
-            one.close()
+        relay.close()
 
 
 def test_policy_relay_url_mode_path_and_header(trainer, call_file: Path) -> None:
@@ -856,26 +923,30 @@ def test_b1a_policy_mode_strips_non_policy_llm_env_and_protects_non_model_urls(
     ):
         assert stripped[kept] == raw_env[kept]
 
-    env = relay.environment(raw_env.keys())
+    env = relay.environment(stripped.keys())
     for key in (
         "OPENAI_BASE_URL",
         "OPENAI_API_BASE",
-        "LITELLM_PROXY_API_BASE",
+        "LITELLM_BASE_URL",
         "LITELLM_API_BASE",
         "LLM_BASE_URL",
         "LLM_API_BASE",
-        "OPENROUTER_BASE_URL",
+        "AGENTCC_BASE_URL",
         "GATEWAY_BASE_URL",
+        "LANGCHAIN_OPENAI_API_BASE",
+        "CREWAI_OPENAI_API_BASE",
     ):
-        assert env[key] == relay.url
+        if key in stripped or key in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+            assert env[key] == relay.url
     for key in (
         "OPENAI_API_KEY",
-        "LITELLM_PROXY_API_KEY",
         "LITELLM_API_KEY",
         "LLM_API_KEY",
-        "OPENROUTER_API_KEY",
+        "AGENTCC_API_KEY",
+        "GATEWAY_API_KEY",
     ):
-        assert env[key] == relay._token
+        if key in stripped or key == "OPENAI_API_KEY":
+            assert env[key] == relay._token
     for untouched in (
         "PAYMENT_GATEWAY_URL",
         "TOOLS_GATEWAY_URL",
@@ -922,9 +993,9 @@ def test_b1a_spawn_world_processes_strips_and_redirects_all_agent_owned_processe
         user=ProcessUser.SVC_AGENT,
         working_directory=".",
         run_command=["python", "app.py"],
-        build_environment={"GEMINI_API_KEY": "build-gem", "APP_ENV": "prod"},
+        build_environment={"AWS_SECRET_ACCESS_KEY": "build-aws", "APP_ENV": "prod"},
         environment={
-            "ANTHROPIC_API_KEY": "env-ant",
+            "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/adc.json",
             "PAYMENT_GATEWAY_URL": "https://pay.test",
         },
     )
@@ -953,11 +1024,10 @@ def test_b1a_spawn_world_processes_strips_and_redirects_all_agent_owned_processe
         port_plan=SimpleNamespace(
             is_job_shared=lambda _n: False, port_for=lambda _n, _w: 9000
         ),
-        secret_values={"GEMINI_API_KEY": "sec-gem", "OTHER_SECRET": "keep"},
+        secret_values={"AWS_ACCESS_KEY_ID": "sec-aws", "OTHER_SECRET": "keep"},
         secret_purposes={},
         customer_code_environment={"GOOGLE_API_KEY": "cust-goog", "CUSTOM_FLAG": "yes"},
         policy_endpoint=(trainer.url, TRAINER_KEY),
-        policy_episode_path_routing=False,
         policy_relays={},
         local_auth_values={},
         local_auth_redactions={},
@@ -983,19 +1053,19 @@ def test_b1a_spawn_world_processes_strips_and_redirects_all_agent_owned_processe
         by_name = {entry["name"]: entry for entry in captured_calls}
         for agent_name in ("agent", "agent-tools"):
             entry = by_name[agent_name]
-            assert "GEMINI_API_KEY" not in entry["secret_values"]
+            assert "AWS_ACCESS_KEY_ID" not in entry["secret_values"]
             assert entry["secret_values"]["OTHER_SECRET"] == "keep"
             assert "GOOGLE_API_KEY" not in entry["customer_code_environment"]
             assert entry["customer_code_environment"]["CUSTOM_FLAG"] == "yes"
-            assert "GEMINI_API_KEY" not in entry["build_environment"]
-            assert "ANTHROPIC_API_KEY" not in entry["environment"]
+            assert "AWS_SECRET_ACCESS_KEY" not in entry["build_environment"]
+            assert "GOOGLE_APPLICATION_CREDENTIALS" not in entry["environment"]
             assert "OPENAI_API_KEY" not in entry["environment"]
             assert (
                 entry["egress_environment"]["OPENAI_BASE_URL"]
                 == context.policy_relays[0].url
             )
             assert (
-                entry["egress_environment"]["LITELLM_PROXY_API_BASE"]
+                entry["egress_environment"]["OPENAI_API_BASE"]
                 == context.policy_relays[0].url
             )
         assert (
