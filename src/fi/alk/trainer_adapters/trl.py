@@ -175,9 +175,30 @@ class FutureAgiEnvironment:
         return scored
 
 
-def _tool_method(spec: Mapping[str, Any]) -> Any:
+def _sanitize_tool_name(name: str, used: set[str]) -> str:
+    """Map an arbitrary tool name to a unique, public Python identifier."""
+    ident = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    if not ident or ident[0].isdigit() or ident.startswith("_"):
+        stripped = ident.lstrip("_")
+        ident = f"tool_{stripped}" if stripped else "tool"
+    if keyword.iskeyword(ident):
+        ident = f"{ident}_"
+    candidate = ident
+    suffix = 2
+    while (
+        candidate in used
+        or keyword.iskeyword(candidate)
+        or not candidate.isidentifier()
+    ):
+        candidate = f"{ident}_{suffix}"
+        suffix += 1
+    return candidate
+
+
+def _tool_method(spec: Mapping[str, Any], method_name: str | None = None) -> Any:
     """A typed method for one tool, with a Google-style docstring, so TRL can build the model's tool schema."""
     name = str(spec["name"])
+    py_name = method_name or name
     schema = spec.get("input_schema") or spec.get("parameters") or {}
     properties: Mapping[str, Mapping[str, Any]] = schema.get("properties") or {}
     required = set(schema.get("required") or [])
@@ -215,7 +236,7 @@ def _tool_method(spec: Mapping[str, Any]) -> Any:
     def method(self: FutureAgiEnvironment, **arguments: Any) -> str:
         return self._call(name, {k: v for k, v in arguments.items() if v is not None})
 
-    method.__name__ = method.__qualname__ = name
+    method.__name__ = method.__qualname__ = py_name
     method.__signature__ = inspect.Signature(params, return_annotation=str)  # type: ignore[attr-defined]
     method.__annotations__ = annotations
     method.__doc__ = str(spec.get("description") or f"Call {name}.") + (
@@ -247,8 +268,17 @@ def environment_factory(
         ) as probe:
             tools = probe.tools()
             terminal = probe.terminal_tool
-    else:
-        terminal = None
+            if terminal and not any(
+                str(s.get("name") or "") == terminal for s in tools
+            ):
+                tools = [
+                    *tools,
+                    {
+                        "name": terminal,
+                        "description": "End the episode.",
+                        "input_schema": {},
+                    },
+                ]
     namespace: dict[str, Any] = {
         "environment": environment,
         "split": split,
@@ -256,17 +286,15 @@ def environment_factory(
         "reward_fn": staticmethod(reward_fn) if reward_fn else None,
         "gate": SessionGate.for_process(max_concurrent_sessions),
     }
+    used = set(namespace) | _RESERVED | set(dir(FutureAgiEnvironment))
     for spec in tools:
         name = str(spec.get("name") or "")
-        if not name or name == terminal:
+        if not name:
             continue
-        if name in _RESERVED or not _IDENTIFIER.match(name) or keyword.iskeyword(name):
-            warnings.warn(
-                f"tool {name!r} is not offered to the model: its name cannot be a Python method",
-                stacklevel=2,
-            )
-        elif (method := _tool_method(spec)) is not None:
-            namespace[name] = method
+        method_name = _sanitize_tool_name(name, used)
+        if (method := _tool_method(spec, method_name=method_name)) is not None:
+            used.add(method_name)
+            namespace[method_name] = method
     return type(
         f"FutureAgi_{re.sub(r'[^A-Za-z0-9]', '_', environment)}",
         (FutureAgiEnvironment,),
