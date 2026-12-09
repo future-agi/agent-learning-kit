@@ -816,18 +816,18 @@ _LARGEST_PROMPT_FILE = 1024 * 1024
 _LARGEST_PROMPT_READ = 4 * _LARGEST_PROMPT_FILE
 
 
-def _copy_prompt(contract: AgentContract, source_root: Path) -> list[str]:
-    """Replace the quoted excerpt with the lines `system_prompt_from` names, as written."""
-    root = source_root.resolve()
+def _copy_prompt_sources(
+    sources: list[Any],
+    field_prefix: str,
+    root: Path,
+    lines_of: dict[Path, list[str]],
+    too_large: set[Path],
+    found_at: dict[str, Path | None],
+    counters: list[int],
+) -> tuple[list[str], list[str]]:
     parts: list[str] = []
     problems: list[str] = []
-    lines_of: dict[Path, list[str]] = {}
-    # A file past the limit is read once too, and what was read of it counts.
-    too_large: set[Path] = set()
-    # Each path named is resolved once, however many entries name it.
-    found_at: dict[str, Path | None] = {}
-    read = copied = 0
-    for index, where in enumerate(contract.system_prompt_from):
+    for index, where in enumerate(sources):
         if where.path not in found_at:
             # Through links, resolving one path can cost a lookup for each part of every
             # target; each is charged to the save's budget.
@@ -837,7 +837,7 @@ def _copy_prompt(contract: AgentContract, source_root: Path) -> list[str]:
             # Judged where it resolves, inside the source, before anything is opened: a file
             # that exists, one that doesn't and a link to either get this same answer.
             problems.append(
-                f"system_prompt_from[{index}]: {where.path} is kept out of this session because "
+                f"{field_prefix}[{index}]: {where.path} is kept out of this session because "
                 "it holds credentials; name the file the prompt is written in"
             )
             continue
@@ -848,13 +848,13 @@ def _copy_prompt(contract: AgentContract, source_root: Path) -> list[str]:
                 # Not a regular file, or one that can't be opened: the same answer as missing.
                 found_at[where.path] = path = None
         if path is None:
-            problems.append(f"system_prompt_from[{index}]: {where.path} is not a file in the source")
+            problems.append(f"{field_prefix}[{index}]: {where.path} is not a file in the source")
             continue
         if raw is not None:
-            read += len(raw)
-            if read > _LARGEST_PROMPT_READ:
+            counters[0] += len(raw)
+            if counters[0] > _LARGEST_PROMPT_READ:
                 problems.append(
-                    f"system_prompt_from[{index}]: the files named so far come to more than "
+                    f"{field_prefix}[{index}]: the files named so far come to more than "
                     "4 MiB; name only the files the prompt is written in"
                 )
                 break
@@ -864,29 +864,73 @@ def _copy_prompt(contract: AgentContract, source_root: Path) -> list[str]:
                 lines_of[path] = source_lines(raw)
         if path in too_large:
             problems.append(
-                f"system_prompt_from[{index}]: {where.path} is larger than 1 MiB; name the "
+                f"{field_prefix}[{index}]: {where.path} is larger than 1 MiB; name the "
                 "file the prompt is written in"
             )
             continue
         lines = lines_of[path]
         if not 1 <= where.start_line <= where.end_line <= len(lines):
             problems.append(
-                f"system_prompt_from[{index}]: lines {where.start_line}-{where.end_line} are "
+                f"{field_prefix}[{index}]: lines {where.start_line}-{where.end_line} are "
                 f"outside {where.path}, which has {len(lines)} lines"
             )
             continue
         excerpt = "\n".join(lines[where.start_line - 1 : where.end_line])
-        copied += utf8_size(excerpt)
-        if copied > _LARGEST_PROMPT_FILE:
+        counters[1] += utf8_size(excerpt)
+        if counters[1] > _LARGEST_PROMPT_FILE:
             problems.append(
-                f"system_prompt_from[{index}]: the lines named so far come to more than 1 MiB; "
+                f"{field_prefix}[{index}]: the lines named so far come to more than 1 MiB; "
                 "name only the prompt's own lines, once each"
             )
             break
         parts.append(excerpt)
+    return parts, problems
+
+
+def _copy_prompt(contract: AgentContract, source_root: Path) -> list[str]:
+    """Replace the quoted excerpt with the lines `system_prompt_from` names, as written,
+    and copy each worker's `prompt_from` into `worker.instructions`."""
+    root = source_root.resolve()
+    lines_of: dict[Path, list[str]] = {}
+    # A file past the limit is read once too, and what was read of it counts.
+    too_large: set[Path] = set()
+    # Each path named is resolved once, however many entries name it.
+    found_at: dict[str, Path | None] = {}
+    counters = [0, 0]  # [read_bytes, copied_bytes]
+    parts, problems = _copy_prompt_sources(
+        contract.system_prompt_from,
+        "system_prompt_from",
+        root,
+        lines_of,
+        too_large,
+        found_at,
+        counters,
+    )
     if parts and not problems:
         contract.system_prompt_excerpt = "\n\n".join(parts)
         contract.system_prompt_copied = True
+        keep_parts = len(parts) > 1 or any(
+            where.label or where.worker_id for where in contract.system_prompt_from
+        )
+        if keep_parts:
+            for where, excerpt in zip(contract.system_prompt_from, parts):
+                where.text = excerpt
+
+    for w_index, worker in enumerate(contract.workers):
+        if not worker.prompt_from:
+            continue
+        w_parts, w_problems = _copy_prompt_sources(
+            worker.prompt_from,
+            f"workers[{w_index}].prompt_from",
+            root,
+            lines_of,
+            too_large,
+            found_at,
+            counters,
+        )
+        problems.extend(w_problems)
+        if w_parts and not w_problems:
+            worker.instructions = "\n\n".join(w_parts)
     return problems
 
 
@@ -1222,13 +1266,17 @@ def contract_tools(
                             "path": {"type": "string"},
                             "start_line": {"type": "integer"},
                             "end_line": {"type": "integer"},
+                            "label": {"type": "string"},
+                            "worker_id": {"type": "string"},
                         },
                         "required": ["path", "start_line", "end_line"],
                     },
                     "description": "Where the agent's whole prompt is written: every part it is "
                     "assembled from, in order, as a path relative to the source root and the first "
-                    "and last line of each. Once they are checked against your quote in "
-                    "system_prompt_excerpt, these lines replace it as written: keep the quote too.",
+                    "and last line of each (with an optional label for each step in a prompt chain, "
+                    "or worker_id when a part belongs to a declared worker). Once they are checked "
+                    "against your quote in system_prompt_excerpt, these lines replace it as written: "
+                    "keep the quote too.",
                 },
                 # Nothing required inside it either: a model sent without its line reaches the
                 # save, which says what is missing, instead of failing the whole call here.
@@ -1416,6 +1464,21 @@ def contract_tools(
                             "binding": {"type": "string", "enum": ["separate", "shared"]},
                             "address_env": {"type": "string"},
                             "process": {"type": "string"},
+                            "instructions": {"type": "string"},
+                            "prompt_from": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "start_line": {"type": "integer"},
+                                        "end_line": {"type": "integer"},
+                                    },
+                                    "required": ["path", "start_line", "end_line"],
+                                },
+                            },
+                            "parent": {"type": "string"},
+                            "transitions": {"type": "array", "items": {"type": "string"}},
                         },
                         "required": ["id"],
                     },
@@ -1423,8 +1486,11 @@ def contract_tools(
                     "gives the agent (its spans carry it), the names of the tools above that it holds, "
                     "separate when its tools run through code of their own, with address_env naming the "
                     "environment variable that code reads for its tools' base address, allowed_tools when it "
-                    "may use fewer tools than its code holds, and process naming the environment process that runs "
-                    "it alone when the app serves it as its own service. Leave out for an agent that hands no work on.",
+                    "may use fewer tools than its code holds, process naming the environment process that runs "
+                    "it alone when the app serves it as its own service, prompt_from (file and line range where "
+                    "its prompt is written) or instructions (if built dynamically), parent (the parent worker id "
+                    "for nested sub-agents; omit for direct children of the coordinator), and transitions (ids of "
+                    "downstream workers it delegates or hands off to). Leave out for an agent that hands no work on.",
                 },
                 "data_schema": {
                     "type": "object",

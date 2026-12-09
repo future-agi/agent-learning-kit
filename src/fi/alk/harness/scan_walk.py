@@ -231,6 +231,24 @@ _PROVIDER_MODULES = (
 )
 _TOOL_DECORATORS = frozenset({"tool", "function_tool"})
 _SETTING_CALLS = (["os", "getenv"], ["os", "environ", "get"])
+# Test files, and every file in a test folder: never promoted as a plain coordinator.
+_TEST_FOLDERS = frozenset({"tests", "test"})
+# Subfolders that hold child/sub-agents belonging to a parent coordinator in the same project.
+_SUB_AGENT_FOLDERS = frozenset({"sub_agents", "subagents", "workers", "crews", "sub_crews"})
+# Plain coordinator/entrypoint filenames that can unite multiple same-project child agents.
+_COORDINATOR_NAMES = frozenset(
+    {
+        "main.py",
+        "app.py",
+        "server.py",
+        "orchestrator.py",
+        "supervisor.py",
+        "coordinator.py",
+        "router.py",
+        "workflow.py",
+        "flow.py",
+    }
+)
 _STRING_PREFIXES = frozenset({"", "r", "u"})
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -299,6 +317,8 @@ class _Facts:
     env: tuple[str, ...]
     tools: int
     imports: tuple[tuple[int, tuple[str, ...]], ...]
+    # `graph_id` references (e.g. DeepAgents AsyncSubAgent specs) to sibling langgraph.json graphs.
+    graph_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -307,6 +327,7 @@ class _Agent:
     sign: Sign
     side: bool
     subfolder: str
+    absorbed_builds: tuple[tuple[str, str, int], ...] = ()
 
 
 class _Unread(Exception):
@@ -397,7 +418,7 @@ def _package_dirs(data: bytes) -> tuple[tuple[tuple[str, ...], str], ...]:
 def _joined(path: str, facts: _Facts) -> bool:
     """Whether the file counts against `_MAX_JOINED`: it imports something or carries its own
     sign. A graph target isn't known yet when its facts are kept, so it doesn't count."""
-    return bool(facts.imports) or _sign(path, facts, {}) is not None
+    return bool(facts.imports) or bool(facts.graph_refs) or _sign(path, facts, {}) is not None
 
 
 def _join_share(path: str) -> int:
@@ -407,7 +428,7 @@ def _join_share(path: str) -> int:
 def _held_for_join(path: str, facts: _Facts) -> int:
     """What the join will hold for one kept file: its import list, its place in the sorted
     paths and one search's seen set, and, for a file with its own sign, its share."""
-    size = _ENTRY + _tuple(len(facts.imports)) + _JOIN_PER_FILE
+    size = _ENTRY + _tuple(len(facts.imports) + len(facts.graph_refs)) + _JOIN_PER_FILE
     if _sign(path, facts, {}) is not None:
         size += _join_share(path)
     return size
@@ -428,7 +449,8 @@ def _held_facts(path: str, facts: _Facts) -> int:
         )
         if level > _SMALL_INT:
             size += _INT
-    size += _tuple(len(facts.env)) + sum(_text(name) for name in facts.env)
+    for names in (facts.env, facts.graph_refs):
+        size += _tuple(len(names)) + sum(_text(name) for name in names)
     for pairs in (facts.builds, facts.models, facts.clients):
         size += _tuple(len(pairs))
         for name, line in pairs:
@@ -547,6 +569,21 @@ def _is_side_path(path: str) -> bool:
     return any(_is_side_part(part) for part in parts[:-1]) or _is_side_file(parts[-1])
 
 
+def _is_test_path(path: str) -> bool:
+    parts = path.split("/")
+    name = parts[-1]
+    return (
+        any(part.lower() in _TEST_FOLDERS for part in parts[:-1])
+        or name == "conftest.py"
+        or (name.startswith("test_") and name.endswith(".py"))
+        or name.endswith("_test.py")
+    )
+
+
+def _in_sub_agent_folder(path: str) -> bool:
+    return any(part.lower() in _SUB_AGENT_FOLDERS for part in path.split("/")[:-1])
+
+
 def _is_written_script(path: str) -> bool:
     """A TypeScript or JavaScript file someone wrote, so one an agent may be written in."""
     parts = path.split("/")
@@ -618,6 +655,7 @@ class _OwnReader:
         self.clients: dict[str, int] = {}
         self.env: set[str] = set()
         self.tools = 0
+        self.graph_refs: dict[str, None] = {}
 
     def read(self, tokens: Iterator[tokenize.TokenInfo]) -> None:
         prev = ""
@@ -638,6 +676,22 @@ class _OwnReader:
                     token = self._call(parts, token, tokens, line)
                     prev, at_start = parts[-1], False
                     continue
+            if token.type == tokenize.STRING and _string_value(text) == "graph_id":
+                nxt = next(tokens, None)
+                while nxt is not None and nxt.type == tokenize.NL:
+                    nxt = next(tokens, None)
+                if nxt is not None and nxt.string == ":":
+                    val = next(tokens, None)
+                    while val is not None and val.type == tokenize.NL:
+                        val = next(tokens, None)
+                    if val is not None and val.type == tokenize.STRING:
+                        ref = _string_value(val.string)
+                        if ref and len(self.graph_refs) < _NAMES_PER_FILE:
+                            self.graph_refs[ref] = None
+                    token, prev, at_start = next(tokens, None), "", False
+                    continue
+                token, prev, at_start = nxt, ":", False
+                continue
             if text == "@" and at_start:
                 parts, token = _chain(next(tokens, None), tokens)
                 if parts and parts[-1] in _TOOL_DECORATORS:
@@ -666,6 +720,15 @@ class _OwnReader:
                 return self._setting(tokens, (",", ")"))
         elif following == "[" and parts == ["os", "environ"]:
             return self._setting(tokens, ("]",))
+        elif following == "=" and parts == ["graph_id"]:
+            val = next(tokens, None)
+            while val is not None and val.type == tokenize.NL:
+                val = next(tokens, None)
+            if val is not None and val.type == tokenize.STRING:
+                ref = _string_value(val.string)
+                if ref and len(self.graph_refs) < _NAMES_PER_FILE:
+                    self.graph_refs[ref] = None
+            return val
         return token
 
     def _setting(
@@ -792,6 +855,7 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
         env=tuple(sorted(own.env)),
         tools=own.tools,
         imports=tuple(own.imports),
+        graph_refs=tuple(own.graph_refs),
     )
 
 
@@ -1012,10 +1076,13 @@ def _evidence(
     agent_py: bool,
     project: tuple[str, str] | None,
     model: bool = False,
+    absorbed_builds: tuple[tuple[str, str, int], ...] = (),
 ) -> tuple[tuple[str, str, int], ...]:
     found: list[tuple[str, str, int]] = []
     if facts is not None:
         found += [(f"builds {name}", entry, line) for name, line in facts.builds]
+    if not found and absorbed_builds:
+        found += [(f"builds {name}", path, line) for name, path, line in absorbed_builds[:3]]
     if graph is not None:
         found.append(("graph", graph, 0))
     if agent_py:
@@ -1170,6 +1237,7 @@ class _Walk:
         self.hazards: dict[str, Hazard] = {} if hazards is None else hazards
         self.facts: dict[str, _Facts] = {}
         self.graphs: dict[str, str] = {}
+        self.graph_by_id: dict[str, str] = {}
         self.templates: dict[str, set[str]] = {}
         self.prompt_paths: list[str] = []
         self.unread = 0
@@ -1268,11 +1336,22 @@ class _Walk:
         self._keys[path] = path
         self.joined += joined
 
-    def _keep_graphs(self, path: str, targets: list[str]) -> None:
+    def _keep_graphs(self, path: str, entries: list[tuple[str, str]]) -> None:
+        targets = [target for _, target in entries]
         new = [target for target in dict.fromkeys(targets) if target not in self.graphs]
-        self.reader.charge(sum(_ENTRY + _text(target) + _join_share(target) for target in new))
+        new_ids = [
+            (graph_id, target)
+            for graph_id, target in entries
+            if graph_id and graph_id not in self.graph_by_id
+        ]
+        self.reader.charge(
+            sum(_ENTRY + _text(target) + _join_share(target) for target in new)
+            + sum(_ENTRY + _text(graph_id) for graph_id, _ in new_ids)
+        )
         for target in new:
             self.graphs[target] = path
+        for graph_id, target in new_ids:
+            self.graph_by_id.setdefault(graph_id, target)
 
     def _keep_package_dirs(self, folder: str, full: str) -> None:
         try:
@@ -1293,14 +1372,14 @@ class _Walk:
         self.templates.setdefault(folder, set()).update(names)
 
     @staticmethod
-    def _graph_targets(folder: str, data: bytes) -> list[str]:
-        """The files a langgraph.json in ``folder`` declares graphs in."""
+    def _graph_targets(folder: str, data: bytes) -> list[tuple[str, str]]:
+        """The (graph_id, file_path) pairs a langgraph.json in ``folder`` declares."""
         document = json.loads(data.decode("utf-8"))
         graphs = document.get("graphs") if isinstance(document, dict) else None
         if not isinstance(graphs, dict):
             return []
-        targets = []
-        for declaration in list(graphs.values())[:_NAMES_PER_FILE]:
+        targets: list[tuple[str, str]] = []
+        for graph_id, declaration in list(graphs.items())[:_NAMES_PER_FILE]:
             if not isinstance(declaration, str) or ":" not in declaration:
                 continue
             file_name = declaration.rsplit(":", 1)[0]
@@ -1308,7 +1387,7 @@ class _Walk:
                 file_name = file_name[2:]
             target = posixpath.normpath(_join(folder, file_name))
             if target not in (".", "..") and not target.startswith(("../", "/")):
-                targets.append(target)
+                targets.append((str(graph_id), target))
         return targets
 
     def _import_roots(self, folder: str) -> list[tuple[tuple[str, ...], str]]:
@@ -1365,6 +1444,10 @@ class _Walk:
                         target = self._module_file(base, parts)
                 if target is not None and target != path:
                     found[target] = None
+            for graph_id in self.facts[path].graph_refs:
+                target = self.graph_by_id.get(graph_id)
+                if target is not None and target != path and target in self.facts:
+                    found[self._keys[target]] = None
             self._edges[path] = tuple(found)
         return self._edges[path]
 
@@ -1394,18 +1477,156 @@ class _Walk:
                 break
         return sorted(reached)
 
-    def _absorbs(self, importer: str, imported: str, signs: dict[str, Sign]) -> bool:
-        return _STRENGTH[signs[importer]] >= _STRENGTH[signs[imported]] and not (
-            _is_side_path(importer) and not _is_side_path(imported)
-        )
+    def _absorbs(
+        self,
+        importer: str,
+        imported: str,
+        signs: dict[str, Sign],
+        *,
+        coordinators: set[str] | None = None,
+        project_of: Callable[[str], str] | None = None,
+    ) -> bool:
+        if _is_side_path(importer) and not _is_side_path(imported):
+            return False
+        if _STRENGTH[signs[importer]] >= _STRENGTH[signs[imported]]:
+            return True
+        if signs[importer] == "graph":
+            return True
+        if (
+            coordinators
+            and importer in coordinators
+            and not _is_side_path(imported)
+            and (project_of or self._project_of)(importer)
+            == (project_of or self._project_of)(imported)
+        ):
+            return True
+        return False
+
+    def _absorbed_builds(
+        self, entry: str, edges: dict[str, list[str]]
+    ) -> tuple[tuple[str, str, int], ...]:
+        facts = self.facts.get(entry)
+        if facts is not None and facts.builds:
+            return ()
+        seen: set[str] = {entry}
+        frontier = list(edges.get(entry, ()))
+        builds: list[tuple[str, str, int]] = []
+        seen_names: set[str] = set()
+        while frontier and len(builds) < 5:
+            next_frontier: list[str] = []
+            for target in frontier:
+                if target in seen:
+                    continue
+                seen.add(target)
+                target_facts = self.facts.get(target)
+                if target_facts is not None:
+                    for name, line in target_facts.builds:
+                        if name not in seen_names:
+                            seen_names.add(name)
+                            builds.append((name, target, line))
+                next_frontier.extend(edges.get(target, ()))
+            frontier = next_frontier
+        return tuple(builds)
 
     def agents(self, signs: dict[str, Sign]) -> list[_Agent]:
-        nodes = sorted(signs)
+        work_signs = dict(signs)
+        coordinators: set[str] = set()
+        reached_map: dict[str, list[str]] = {}
+        side_cache: dict[str, bool] = {}
+        project_cache: dict[str, str] = {}
+
+        def is_side(path: str) -> bool:
+            cached = side_cache.get(path)
+            if cached is None:
+                cached = _is_side_path(path)
+                side_cache[path] = cached
+            return cached
+
+        def project_of(path: str) -> str:
+            cached = project_cache.get(path)
+            if cached is None:
+                cached = self._project_of(path)
+                project_cache[path] = cached
+            return cached
+
+        non_side_strong_per_project: dict[str, int] = {}
+        for path, sign in work_signs.items():
+            if sign not in _WEAKEST and not is_side(path):
+                proj = project_of(path)
+                non_side_strong_per_project[proj] = (
+                    non_side_strong_per_project.get(proj, 0) + 1
+                )
+
+        # Promote plain Python coordinator entrypoints (e.g. main.py, orchestrator.py)
+        # that unite 2+ non-side agents within the same project.
+        multi_projects = {
+            proj for proj, count in non_side_strong_per_project.items() if count >= 2
+        }
+        if multi_projects:
+            for path in sorted(self.facts):
+                if (
+                    path in work_signs
+                    or posixpath.basename(path) not in _COORDINATOR_NAMES
+                    or _is_test_path(path)
+                    or is_side(path)
+                ):
+                    continue
+                facts = self.facts[path]
+                if not facts.imports:
+                    continue
+                proj = project_of(path)
+                if proj not in multi_projects:
+                    continue
+                reached = self._reached(path, work_signs)
+                same_strong = [
+                    target
+                    for target in reached
+                    if not is_side(target)
+                    and project_of(target) == proj
+                    and work_signs[target] not in _WEAKEST
+                ]
+                if len(same_strong) >= 2:
+                    work_signs[path] = "agent_py"
+                    coordinators.add(path)
+                    reached_map[path] = reached
+
+        nodes = sorted(work_signs)
+        for node in nodes:
+            if node not in reached_map:
+                reached_map[node] = self._reached(node, work_signs)
+            if (
+                reached_map[node]
+                and work_signs[node] in ("agent_py", "client", "model")
+                and not is_side(node)
+            ):
+                proj = project_of(node)
+                same_strong = [
+                    target
+                    for target in reached_map[node]
+                    if not is_side(target)
+                    and _STRENGTH[work_signs[target]] > _STRENGTH[work_signs[node]]
+                    and project_of(target) == proj
+                ]
+                if (
+                    (work_signs[node] == "agent_py" and len(same_strong) >= 1)
+                    or len(same_strong) >= 2
+                    or any(_in_sub_agent_folder(target) for target in same_strong)
+                ):
+                    coordinators.add(node)
+
         edges: dict[str, list[str]] = {}
         held = 0
         for node in nodes:
             edges[node] = [
-                target for target in self._reached(node, signs) if self._absorbs(node, target, signs)
+                target
+                for target in reached_map[node]
+                if self._absorbs(
+                    node,
+                    target,
+                    work_signs,
+                    coordinators=coordinators,
+                    project_of=project_of,
+                )
             ]
             held += len(edges[node])
             if held > _MAX_EDGES:
@@ -1422,36 +1643,52 @@ class _Walk:
             if component_of[target] != component_of[node]
         }
         entries = [
-            min(members, key=lambda path: (-_STRENGTH[signs[path]], len(path), path))
+            min(
+                members,
+                key=lambda path: (
+                    path not in coordinators,
+                    -_STRENGTH[work_signs[path]],
+                    len(path),
+                    path,
+                ),
+            )
             for number, members in enumerate(components)
             if number not in taken
         ]
         stronger_any: set[str] = set()
         stronger_own: set[str] = set()
-        for path, sign in signs.items():
+        for path, sign in work_signs.items():
             if sign not in _WEAKEST:
-                project = self._project_of(path)
+                project = project_of(path)
                 stronger_any.add(project)
-                if not _is_side_path(path):
+                if not is_side(path):
                     stronger_own.add(project)
         kept = []
         for entry in sorted(entries):
             self._in_time()
-            side = _is_side_path(entry)
-            if signs[entry] in _WEAKEST:
-                project = self._project_of(entry)
+            side = is_side(entry)
+            if work_signs[entry] in _WEAKEST and entry not in coordinators:
+                project = project_of(entry)
                 if project in (stronger_any if side else stronger_own):
                     continue
             kept.append((entry, side))
         sharing: dict[str, int] = {}
         for other, other_side in kept:
             if not other_side:
-                key = self._project_of(other)
+                key = project_of(other)
                 sharing[key] = sharing.get(key, 0) + 1
         agents = []
         for entry, side in kept:
             self._in_time()
-            agents.append(_Agent(entry, signs[entry], side, self._subfolder(entry, side, sharing)))
+            agents.append(
+                _Agent(
+                    entry,
+                    work_signs[entry],
+                    side,
+                    self._subfolder(entry, side, sharing),
+                    self._absorbed_builds(entry, edges),
+                )
+            )
         return agents
 
     def _project_of(self, path: str) -> str:
@@ -1499,7 +1736,11 @@ class _Walk:
             # The subfolder is always the entry's folder or one above it, so the
             # entry's path holds every part of it.
             side=agent.side,
-            builds=tuple(name for name, _ in facts.builds) if facts else (),
+            builds=(
+                tuple(name for name, _ in facts.builds)
+                if facts and facts.builds
+                else tuple(name for name, _, _ in agent.absorbed_builds)
+            ),
             build_may_stop=build_hazard(
                 self.source,
                 subfolder,
@@ -1515,9 +1756,11 @@ class _Walk:
                 agent.entry,
                 facts,
                 graph=self.graphs.get(agent.entry),
-                agent_py=agent.sign == "agent_py",
+                agent_py=agent.sign == "agent_py"
+                and posixpath.basename(agent.entry) == "agent.py",
                 model=agent.sign == "model",
                 project=(subfolder, project_file) if project_file else None,
+                absorbed_builds=agent.absorbed_builds,
             ),
         )
 
@@ -1670,6 +1913,7 @@ def walk_repo(
         # Only finished rows survive a memory error, and the walk has none yet.
         walk.facts.clear()
         walk.graphs.clear()
+        walk.graph_by_id.clear()
         walk.templates.clear()
         walk.prompt_paths.clear()
         logger.warning("agent walk: stopped=memory unread=%d", walk.unread)

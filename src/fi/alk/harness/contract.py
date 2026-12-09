@@ -368,6 +368,28 @@ class AmendmentRecord(BaseModel):
     text: str = ""
 
 
+class PromptSource(BaseModel):
+    """Lines of the agent's source that hold part of its prompt."""
+
+    path: str
+    start_line: int
+    end_line: int
+    # Optional role/step label (e.g. "coordinator", "billing", "greeting") for prompt chains.
+    label: str = ""
+    # Optional worker id this prompt slice belongs to in a multi-agent contract.
+    worker_id: str = ""
+    # Populated by the save when a prompt is split across multiple named parts.
+    text: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for field in ("label", "worker_id", "text"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
+
+
 class DeclaredWorker(BaseModel):
     """An agent the app hands work to, as its source declares it.
 
@@ -387,14 +409,21 @@ class DeclaredWorker(BaseModel):
     address_env: str = ""
     # The process that serves this worker alone, which the harness ends past its deadline; empty inside the app's one.
     process: str = ""
+    # Optional prompt/instructions for this child agent (copied from `prompt_from` when named).
+    instructions: str = ""
+    prompt_from: list[PromptSource] = Field(default_factory=list)
+    # Optional parent worker id (empty or "main" for a direct child of the coordinator).
+    parent: str = ""
+    # Optional downstream worker ids this worker delegates or transfers control to.
+    transitions: list[str] = Field(default_factory=list)
 
-
-class PromptSource(BaseModel):
-    """Lines of the agent's source that hold part of its prompt."""
-
-    path: str
-    start_line: int
-    end_line: int
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for field in ("instructions", "prompt_from", "parent", "transitions"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
 
 
 class RuleSource(BaseModel):

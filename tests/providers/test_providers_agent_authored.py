@@ -415,3 +415,178 @@ def test_the_document_and_the_save_share_one_setting_rule() -> None:
     from fi.alk.providers import agent
 
     assert model_citation.is_a_setting_name is agent.is_a_setting_name
+
+
+def test_python_prompt_assignment_wrapper_is_stripped() -> None:
+    raw = 'SYSTEM_PROMPT = """You are the Order Support Agent.\n\nKeep replies concise.\n"""'
+    agent = build_authored_agent(_contract(system_prompt_excerpt=raw))
+
+    assert agent["behaviour"] == [
+        {
+            "id": "main",
+            "shape": "external",
+            "instructions": "You are the Order Support Agent.\n\nKeep replies concise.",
+            "tools": [],
+            "transitions": [],
+        }
+    ]
+    assert agent["setup_hash"] == compute_setup_hash(agent)
+
+    kwarg_raw = '    instructions="""You are a flight modification agent.""",'
+    kwarg_agent = build_authored_agent(_contract(system_prompt_excerpt=kwarg_raw))
+    assert kwarg_agent["behaviour"][0]["instructions"] == (
+        "You are a flight modification agent."
+    )
+
+    fstr_raw = 'PROMPT = f"""Today is {today}. Help the user."""'
+    fstr_agent = build_authored_agent(_contract(system_prompt_excerpt=fstr_raw))
+    assert fstr_agent["behaviour"][0]["instructions"] == "Today is {today}. Help the user."
+
+    truncated_raw = 'PLANNING_AGENT_INSTR = """\nYou are a planning agent.\nHelp with flights.'
+    truncated_agent = build_authored_agent(_contract(system_prompt_excerpt=truncated_raw))
+    assert truncated_agent["behaviour"][0]["instructions"] == (
+        "You are a planning agent.\nHelp with flights."
+    )
+
+
+def test_multi_agent_workers_emit_ordered_behaviour_chain() -> None:
+    contract = _contract(
+        system_prompt_excerpt='COORDINATOR = """Route customer requests to specialists."""',
+        tools=[
+            {"name": "lookup_order"},
+            {"name": "issue_refund"},
+            {"name": "escalate_ticket"},
+        ],
+        workers=[
+            {
+                "id": "order_lookup",
+                "name": "Order Lookup",
+                "tools": ["lookup_order"],
+                "instructions": 'PROMPT = """Look up orders by ID."""',
+                "transitions": ["refund"],
+            },
+            {
+                "id": "refund",
+                "name": "Refund Specialist",
+                "tools": ["issue_refund"],
+                "instructions": "Process eligible refunds.",
+            },
+            {
+                "id": "refund_escalation",
+                "name": "Refund Escalation",
+                "parent": "refund",
+                "tools": ["escalate_ticket"],
+                "instructions": "Escalate disputed refunds.",
+            },
+        ],
+    )
+
+    agent = build_authored_agent(contract)
+
+    assert agent["gaps"] == []
+    assert agent["behaviour"] == [
+        {
+            "id": "main",
+            "shape": "flow_node",
+            "instructions": "Route customer requests to specialists.",
+            "tools": [],
+            "transitions": ["order_lookup", "refund"],
+        },
+        {
+            "id": "order_lookup",
+            "shape": "flow_node",
+            "instructions": "Look up orders by ID.",
+            "tools": ["lookup_order"],
+            "transitions": ["refund"],
+        },
+        {
+            "id": "refund",
+            "shape": "flow_node",
+            "instructions": "Process eligible refunds.",
+            "tools": ["issue_refund"],
+            "transitions": ["refund_escalation"],
+        },
+        {
+            "id": "refund_escalation",
+            "shape": "flow_node",
+            "instructions": "Escalate disputed refunds.",
+            "tools": ["escalate_ticket"],
+            "transitions": [],
+        },
+    ]
+    assert agent["setup_hash"] == compute_setup_hash(agent)
+
+
+def test_multi_part_system_prompt_from_emits_prompt_chain(tmp_path: Path) -> None:
+    from fi.alk.harness.tools import _copy_prompt
+
+    (tmp_path / "prompts.py").write_text(
+        'GREETING = """Greet the caller warmly."""\n'
+        'POLICY = """Verify the order ID before refunding."""\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "worker.py").write_text(
+        'WORKER_PROMPT = """Handle refund approvals."""\n',
+        encoding="utf-8",
+    )
+
+    # 1. Single agent with multi-part prompt chain (no workers).
+    single = AgentContract.model_validate(
+        {
+            "agent": "chained-agent",
+            "tools": [{"name": "lookup_order"}],
+            "system_prompt_from": [
+                {"path": "prompts.py", "start_line": 1, "end_line": 1, "label": "greeting"},
+                {"path": "prompts.py", "start_line": 2, "end_line": 2, "label": "policy"},
+            ],
+        }
+    )
+    assert _copy_prompt(single, tmp_path) == []
+    single_agent = build_authored_agent(single.model_dump(mode="json"))
+
+    assert single_agent["gaps"] == []
+    assert single_agent["behaviour"] == [
+        {
+            "id": "greeting",
+            "shape": "flow_node",
+            "instructions": "Greet the caller warmly.",
+            "tools": ["lookup_order"],
+            "transitions": ["policy"],
+        },
+        {
+            "id": "policy",
+            "shape": "flow_node",
+            "instructions": "Verify the order ID before refunding.",
+            "tools": [],
+            "transitions": [],
+        },
+    ]
+
+    # 2. Multi-agent with worker.prompt_from copied automatically from source.
+    multi = AgentContract.model_validate(
+        {
+            "agent": "parent-agent",
+            "tools": [{"name": "issue_refund"}],
+            "system_prompt_from": [
+                {"path": "prompts.py", "start_line": 1, "end_line": 1},
+            ],
+            "workers": [
+                {
+                    "id": "refund",
+                    "name": "Refund Worker",
+                    "tools": ["issue_refund"],
+                    "prompt_from": [
+                        {"path": "worker.py", "start_line": 1, "end_line": 1}
+                    ],
+                }
+            ],
+        }
+    )
+    assert _copy_prompt(multi, tmp_path) == []
+    multi_agent = build_authored_agent(multi.model_dump(mode="json"))
+
+    assert [u["id"] for u in multi_agent["behaviour"]] == ["main", "refund"]
+    assert multi_agent["behaviour"][0]["instructions"] == "Greet the caller warmly."
+    assert multi_agent["behaviour"][0]["transitions"] == ["refund"]
+    assert multi_agent["behaviour"][1]["instructions"] == "Handle refund approvals."
+    assert multi_agent["behaviour"][1]["tools"] == ["issue_refund"]

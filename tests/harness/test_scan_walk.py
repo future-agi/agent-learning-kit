@@ -3039,3 +3039,100 @@ def test_pyproject_inspection_respects_per_file_and_total_byte_caps(
     # Per-file cap also fails open when checked with a fresh budget.
     fresh = scan_walk._Projects(os.fspath(tmp_path), scan_walk._PROJECT_FILES)
     assert fresh.file_in("big") == "pyproject.toml"
+
+
+def test_multi_agent_parent_absorbs_children_across_coordinator_shapes(
+    tmp_path: Path,
+) -> None:
+    # 1. langgraph.json declared supervisor absorbs framework workers it imports.
+    lg = tmp_path / "lg"
+    _write(
+        lg,
+        {
+            "langgraph.json": json.dumps(
+                {"graphs": {"supervisor": "./src/supervisor.py:graph"}}
+            ),
+            "src/supervisor.py": (
+                "from src.workers.researcher import research_agent\n"
+                "from src.workers.coder import coder_agent\n"
+                "graph = research_agent\n"
+            ),
+            "src/workers/researcher.py": GRAPH,
+            "src/workers/coder.py": GRAPH,
+        },
+    )
+    lg_result = _walk(lg)
+    assert _entries(lg_result) == ["src/supervisor.py"]
+    assert lg_result.agents[0].builds == ("langgraph",)
+
+    # 2. Thin client orchestrator in the same project absorbs framework sub-agents.
+    thin = tmp_path / "thin"
+    _write(
+        thin,
+        {
+            "requirements.txt": "langgraph\nopenai\n",
+            "orchestrator.py": (
+                CLIENT
+                + "from sub_agents.billing import billing\n"
+                + "from sub_agents.shipping import shipping\n"
+            ),
+            "sub_agents/__init__.py": "",
+            "sub_agents/billing.py": GRAPH,
+            "sub_agents/shipping.py": GRAPH,
+        },
+    )
+    thin_result = _walk(thin)
+    assert _entries(thin_result) == ["orchestrator.py"]
+    assert thin_result.agents[0].subfolder == ""
+    assert thin_result.agents[0].builds == ("langgraph",)
+
+    # 3. Plain Python coordinator entrypoint in the same project unites 2+ sub-agents.
+    plain = tmp_path / "plain"
+    _write(
+        plain,
+        {
+            "requirements.txt": "langgraph\n",
+            "main.py": (
+                "from agents.triage import triage\n"
+                "from agents.refund import refund\n"
+            ),
+            "agents/triage.py": GRAPH,
+            "agents/refund.py": GRAPH,
+        },
+    )
+    plain_result = _walk(plain)
+    assert _entries(plain_result) == ["main.py"]
+    assert plain_result.agents[0].subfolder == ""
+    assert plain_result.agents[0].builds == ("langgraph",)
+    assert not any(
+        kind == "agent_py" for kind, _, _ in plain_result.agents[0].evidence
+    )
+
+    # 4. langgraph.json async subagents referenced by graph_id (no Python import).
+    deep = tmp_path / "deep"
+    _write(
+        deep,
+        {
+            "langgraph.json": json.dumps(
+                {
+                    "graphs": {
+                        "agent": "./graphs/python/src/agent.py:graph",
+                        "researcher": "./graphs/python/src/researcher.py:graph",
+                        "coder": "./graphs/python/src/coder.py:graph",
+                    }
+                }
+            ),
+            "graphs/python/pyproject.toml": "",
+            "graphs/python/src/agent.py": (
+                "from deepagents import create_deep_agent\n"
+                'SUBAGENTS = [{"name": "researcher", "graph_id": "researcher"},'
+                ' {"name": "coder", "graph_id": "coder"}]\n'
+                "graph = create_deep_agent(subagents=SUBAGENTS)\n"
+            ),
+            "graphs/python/src/researcher.py": GRAPH,
+            "graphs/python/src/coder.py": GRAPH,
+        },
+    )
+    deep_result = _walk(deep)
+    assert _entries(deep_result) == ["graphs/python/src/agent.py"]
+    assert deep_result.agents[0].subfolder == "graphs/python"

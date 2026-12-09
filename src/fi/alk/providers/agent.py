@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ast
 import logging
 import re
+import textwrap
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -169,28 +171,21 @@ def build_authored_agent(
         _authored_tool(spec, contract.get("tool_entrypoints") or [])
         for spec in tool_specs
     ]
+    behaviour, gaps = _authored_behaviour(contract, tools)
     agent = {
         "schema_version": AGENT_SCHEMA_VERSION,
         "type": modality,
         "kind": "source",
         "name": str(contract.get("agent") or "").strip()[:_NAME_MAX],
         "provider_ref": None,
-        "behaviour": [
-            {
-                "id": MAIN_UNIT_ID,
-                "shape": "external",
-                "instructions": contract.get("system_prompt_excerpt") or None,
-                "tools": [tool["name"] for tool in tools],
-                "transitions": [],
-            }
-        ],
+        "behaviour": behaviour,
         "tools": tools,
         "model": _authored_model(contract.get("model")),
         "voice": None,
         "telephony": [],
         "supports": [],
         "direction_answer": None,
-        "gaps": ["flow_not_described"],
+        "gaps": gaps,
         "instrumentation": contract.get("instrumentation") or "none",
         "extension": {
             "contract": contract,
@@ -210,6 +205,221 @@ def build_authored_agent(
         return Agent.model_validate(agent).model_dump(mode="json")
     except ValidationError as error:
         raise AgentBuildError("agent_invalid", _error_path(error)) from None
+
+
+_UNIT_ID_CLEAN = re.compile(r"[^a-z0-9_.:-]+")
+_OPEN_TRIPLE_ASSIGN = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\s*:\s*[^=\n]+)?\s*=\s*"
+    r"(?:[rRbBuUfF]{0,2})(\"\"\"|''')(?:\\\r?\n|\r?\n)?"
+)
+
+
+def _string_literal_value(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Tuple) and len(node.elts) == 1:
+        node = node.elts[0]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+            elif isinstance(part, ast.FormattedValue):
+                parts.append("{" + ast.unparse(part.value) + "}")
+        return "".join(parts)
+    return None
+
+
+def _clean_prompt_text(raw: Any) -> str | None:
+    """Strip Python string-assignment wrapper syntax (e.g. ``SYSTEM_PROMPT = \"\"\"...\"\"\"``)
+    when copied directly from Python source lines, leaving plain prose untouched."""
+    if not isinstance(raw, str):
+        return None
+    if not raw.strip():
+        return None
+    stripped = textwrap.dedent(raw).strip()
+    try:
+        tree = ast.parse(stripped)
+    except SyntaxError:
+        match = _OPEN_TRIPLE_ASSIGN.match(stripped)
+        if match is not None and match.group(1) not in stripped[match.end() :]:
+            cleaned = textwrap.dedent(stripped[match.end() :]).strip()
+            return cleaned or None
+        return raw
+    if len(tree.body) != 1:
+        return raw
+    stmt = tree.body[0]
+    value: ast.AST | None = None
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        value = stmt.value
+    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        value = stmt.value
+    elif isinstance(stmt, ast.Expr):
+        value = stmt.value
+    extracted = _string_literal_value(value)
+    if extracted is not None:
+        cleaned = textwrap.dedent(extracted).strip()
+        return cleaned or None
+    return raw
+
+
+def _behaviour_unit_id(raw: str, seen: set[str], fallback: str = "step") -> str:
+    base = _UNIT_ID_CLEAN.sub("_", str(raw or "").strip().lower()).strip("_.:-")
+    if not base or not base[0].isalnum():
+        base = fallback
+    base = base[:128]
+    candidate = base
+    suffix = 2
+    while candidate in seen:
+        tag = f"_{suffix}"
+        candidate = f"{base[: 128 - len(tag)]}{tag}"
+        suffix += 1
+    seen.add(candidate)
+    return candidate
+
+
+def _authored_behaviour(
+    contract: Mapping[str, Any], tools: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    tool_names = [tool["name"] for tool in tools]
+    tool_set = set(tool_names)
+    workers = [
+        one
+        for one in (contract.get("workers") or [])
+        if isinstance(one, Mapping) and str(one.get("id") or "").strip()
+    ]
+    prompt_parts = [
+        one
+        for one in (contract.get("system_prompt_from") or [])
+        if isinstance(one, Mapping) and isinstance(one.get("text"), str) and one.get("text").strip()
+    ]
+
+    if workers:
+        seen: set[str] = {MAIN_UNIT_ID}
+        id_map: dict[str, str] = {}
+        name_to_id: dict[str, str] = {}
+        for index, worker in enumerate(workers, 1):
+            raw_id = str(worker["id"]).strip()
+            unit_id = _behaviour_unit_id(raw_id, seen, fallback=f"worker_{index}")
+            id_map[raw_id] = unit_id
+            worker_name = str(worker.get("name") or "").strip()
+            if worker_name:
+                name_to_id[worker_name] = unit_id
+
+        # Prompt slices explicitly tagged with a worker_id feed that worker if it has no instructions.
+        worker_prompt_parts: dict[str, list[str]] = {}
+        coord_parts: list[str] = []
+        for part in prompt_parts:
+            target = str(part.get("worker_id") or "").strip()
+            cleaned_part = _clean_prompt_text(part.get("text"))
+            if not cleaned_part:
+                continue
+            resolved_worker = id_map.get(target) or name_to_id.get(target)
+            if resolved_worker:
+                worker_prompt_parts.setdefault(resolved_worker, []).append(cleaned_part)
+            else:
+                coord_parts.append(cleaned_part)
+
+        coord_instructions = (
+            "\n\n".join(coord_parts)
+            if coord_parts
+            else _clean_prompt_text(contract.get("system_prompt_excerpt"))
+        )
+        worker_owned_tools: set[str] = set()
+        for worker in workers:
+            for tool_name in worker.get("tools") or ():
+                if tool_name in tool_set:
+                    worker_owned_tools.add(tool_name)
+        coord_tools = [name for name in tool_names if name not in worker_owned_tools]
+
+        children_by_parent: dict[str, list[str]] = {}
+        top_level: list[str] = []
+        for worker in workers:
+            raw_id = str(worker["id"]).strip()
+            unit_id = id_map[raw_id]
+            raw_parent = str(worker.get("parent") or "").strip()
+            parent_unit = id_map.get(raw_parent) or name_to_id.get(raw_parent)
+            if parent_unit and parent_unit != unit_id:
+                children_by_parent.setdefault(parent_unit, []).append(unit_id)
+            else:
+                top_level.append(unit_id)
+
+        units: list[dict[str, Any]] = [
+            {
+                "id": MAIN_UNIT_ID,
+                "shape": "flow_node",
+                "instructions": coord_instructions,
+                "tools": coord_tools,
+                "transitions": top_level,
+            }
+        ]
+        for worker in workers:
+            raw_id = str(worker["id"]).strip()
+            unit_id = id_map[raw_id]
+            w_instructions = _clean_prompt_text(worker.get("instructions"))
+            if not w_instructions and unit_id in worker_prompt_parts:
+                w_instructions = "\n\n".join(worker_prompt_parts[unit_id])
+            w_tools = [
+                name
+                for name in dict.fromkeys(worker.get("tools") or ())
+                if name in tool_set
+            ]
+            explicit_transitions = [
+                id_map.get(str(t).strip()) or name_to_id.get(str(t).strip())
+                for t in (worker.get("transitions") or ())
+            ]
+            w_transitions = [
+                target
+                for target in dict.fromkeys(
+                    [*children_by_parent.get(unit_id, ()), *explicit_transitions]
+                )
+                if target and target != unit_id
+            ]
+            units.append(
+                {
+                    "id": unit_id,
+                    "shape": "flow_node",
+                    "instructions": w_instructions,
+                    "tools": w_tools,
+                    "transitions": w_transitions,
+                }
+            )
+        has_flow = any(unit["transitions"] for unit in units)
+        return units, ([] if has_flow else ["flow_not_described"])
+
+    if len(prompt_parts) > 1:
+        seen = set()
+        part_ids: list[str] = []
+        cleaned_parts: list[str | None] = []
+        for index, part in enumerate(prompt_parts):
+            label = str(part.get("label") or "").strip()
+            default_id = MAIN_UNIT_ID if index == 0 else f"prompt_{index + 1}"
+            part_ids.append(_behaviour_unit_id(label or default_id, seen, fallback=default_id))
+            cleaned_parts.append(_clean_prompt_text(part.get("text")))
+        units = [
+            {
+                "id": part_ids[index],
+                "shape": "flow_node",
+                "instructions": cleaned_parts[index],
+                "tools": tool_names if index == 0 else [],
+                "transitions": [part_ids[index + 1]] if index + 1 < len(part_ids) else [],
+            }
+            for index in range(len(part_ids))
+        ]
+        return units, []
+
+    return (
+        [
+            {
+                "id": MAIN_UNIT_ID,
+                "shape": "external",
+                "instructions": _clean_prompt_text(contract.get("system_prompt_excerpt")),
+                "tools": tool_names,
+                "transitions": [],
+            }
+        ],
+        ["flow_not_described"],
+    )
 
 
 def _parameter(values: Any, bound: Any) -> dict[str, Any]:
