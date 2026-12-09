@@ -1371,6 +1371,31 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
 
 # Runtime connections reached with supplied credentials; no seam inside the sandbox to configure.
 RUNTIME_CONNECTION_KINDS = frozenset({"transport", "inference"})
+# Fields on Reached that satisfy the runtime-dependency compiler connection seam check.
+RUNTIME_DEPENDENCY_SEAM_FIELDS = ("dsn_env", "host", "config_key", "loader_module")
+
+
+def is_runtime_connection_kind(kind: Any) -> bool:
+    return str(kind or "").strip().lower() in RUNTIME_CONNECTION_KINDS
+
+
+def dependency_needs_connection_seam(
+    dependency: Dependency | collections.abc.Mapping[str, Any],
+) -> bool:
+    """Whether a runtime dependency declares an engine requiring a local connection seam."""
+    if isinstance(dependency, Dependency):
+        engine = dependency.engine
+        kind = dependency.kind
+        reached = dependency.reached
+        has_seam = any(
+            getattr(reached, field) for field in RUNTIME_DEPENDENCY_SEAM_FIELDS
+        )
+    else:
+        engine = dependency.get("engine")
+        kind = dependency.get("kind")
+        reached = dependency.get("reached") or {}
+        has_seam = any(reached.get(field) for field in RUNTIME_DEPENDENCY_SEAM_FIELDS)
+    return bool(engine) and not is_runtime_connection_kind(kind) and not has_seam
 
 
 class Dependency(BaseModel):
@@ -1395,6 +1420,12 @@ class Dependency(BaseModel):
 
     def provisionable(self) -> bool:
         return bool(self.engine) and self.reached.has_seam()
+
+    def is_runtime_connection(self) -> bool:
+        return is_runtime_connection_kind(self.kind)
+
+    def needs_connection_seam(self) -> bool:
+        return dependency_needs_connection_seam(self)
 
 
 def _sampled(environment: Any, keep: int) -> tuple[Any, str]:
@@ -1421,7 +1452,8 @@ def _reached(one: Dependency) -> str:
     if not one.engine and not one.reached.has_seam():
         return ""
     said: list[str] = []
-    if one.engine:
+    runtime_connection = one.is_runtime_connection()
+    if one.engine and not runtime_connection:
         said.append(f"stand up {one.engine}{' ' + one.version if one.version else ''}")
     where = one.reached
     if where.loader_module or where.loader_function:
@@ -1447,7 +1479,7 @@ def _reached(one: Dependency) -> str:
     ]
     if expected:
         said.append("build it to match " + ", ".join(expected))
-    if one.engine and not where.has_seam():
+    if one.engine and not runtime_connection and not where.has_seam():
         said.append("NO CONFIGURATION SEAM RECORDED")
     return "; ".join(said)
 
@@ -1823,7 +1855,8 @@ class AgentContract(BaseModel):
             parts.append(
                 "RUNTIME CONNECTIONS (not business-world state; do not rebuild):\n"
                 + "\n".join(
-                    f"  {one.name}: {one.what} {_reached(one)}"
+                    f"  {one.name}: {one.what}"
+                    + (f" {_reached(one)}" if _reached(one) else "")
                     for one in self.runtime_dependencies
                 )
             )

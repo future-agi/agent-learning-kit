@@ -458,3 +458,22 @@ def test_inference_runtime_dependency_does_not_require_loader_module_in_repair(
     assert "runtime_dependencies" not in observed["schema_properties"]
     assert observed["result"].get("is_error") is not True
     assert returned.runtime_dependencies is None
+
+
+@pytest.mark.parametrize("kind", ["inference", "transport"])
+def test_runtime_connection_dependency_cannot_be_patched_with_loader(repair_case, kind):
+    _, path, contract, patch = repair_case
+    contract.runtime_dependencies[0].kind = kind
+    path.write_text(contract.model_dump_json())
+    dependencies = contract.model_copy(deep=True).runtime_dependencies
+    dependencies[0].reached.loader_module = "client.config"
+    patch = patch.model_copy(
+        update={
+            "base_contract_hash": _contract_hash(contract),
+            "runtime_dependencies": dependencies,
+        }
+    )
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="dependency_seam_already_configured"):
+        apply(repair_case, patch)
+    assert path.read_bytes() == before

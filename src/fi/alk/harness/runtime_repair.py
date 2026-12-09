@@ -1413,10 +1413,7 @@ def validate_runtime_plan_patch(
                 exclude={"reached": {"loader_module"}}
             ) != replacement.model_dump(exclude={"reached": {"loader_module"}}):
                 raise ValueError("runtime_repair_dependency_identity_changed")
-            if not original.engine or any(
-                getattr(original.reached, field)
-                for field in ("dsn_env", "host", "config_key", "loader_module")
-            ):
+            if not original.needs_connection_seam():
                 raise ValueError("runtime_repair_dependency_seam_already_configured")
             module = replacement.reached.loader_module
             parts = module.split(".")
@@ -1987,15 +1984,8 @@ async def request_runtime_plan_patch(
     submission_schema = _RuntimeSubmission.model_json_schema()
     if not allow_ingress_repair or allowed != {"chat_ingress_failed"}:
         submission_schema["properties"].pop("mode")
-    from .contract import RUNTIME_CONNECTION_KINDS
-
     missing_loader = any(
-        dependency.engine
-        and dependency.kind.strip().lower() not in RUNTIME_CONNECTION_KINDS
-        and not any(
-            getattr(dependency.reached, field)
-            for field in ("dsn_env", "host", "config_key", "loader_module")
-        )
+        dependency.needs_connection_seam()
         for dependency in contract.runtime_dependencies
     )
     if allowed != {"generated_runtime_plan_invalid"} or not missing_loader:
