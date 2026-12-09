@@ -333,3 +333,13 @@ CASES += [
         ANSWER,
     ),
 ]
+
+CASES += [
+    ("lone-tool-message", NS(type="tool", content="TOOL-OUT"), ""),
+    ("lone-human-message", {"type": "human", "content": "CALLER"}, ""),
+    ("lone-system-message", NS(type="system", content="SYSTEM"), ""),
+    ("lone-user-role", {"role": "user", "content": "CALLER"}, ""),
+    ("lone-tool-role", NS(role="tool", content="TOOL-OUT"), ""),
+    ("lone-assistant-role", {"role": "assistant", "content": ANSWER}, ANSWER),
+    ("lone-ai-message", NS(type="ai", content=ANSWER), ANSWER),
+]

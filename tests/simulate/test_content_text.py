@@ -276,7 +276,7 @@ def test_cleaning_an_agent_responses_content_keeps_every_other_field():
     assert reply.content == _blocks()
 
 
-def _generic_reply(reply):
+def _generic_reply(reply, **options):
     """What a raw agent's reply becomes after ``wrap_agent(...).call(...)``."""
 
     class Agent:
@@ -289,7 +289,7 @@ def _generic_reply(reply):
         messages=[{"role": "user", "content": "hi"}],
         new_message={"role": "user", "content": "hi"},
     )
-    result = asyncio.run(wrap_agent(Agent()).call(agent_input))
+    result = asyncio.run(wrap_agent(Agent(), **options).call(agent_input))
     return result.content if isinstance(result, AgentResponse) else result
 
 
@@ -2201,3 +2201,116 @@ def test_a_stream_record_names_at_most_fifty_types_of_sixty_four_characters():
     assert len(record["chunk_types"]) == 50
     assert all(len(name) <= 64 for name in record["chunk_types"])
     assert len(record["keys"]) <= 50
+
+
+# --- A named reply field is read first; one message is read only when the agent said it. ---
+
+
+@pytest.mark.parametrize(
+    "reply, key",
+    [
+        ({"type": "message", "text": _SHIPPED}, "text"),
+        ({"role": "assistant", "content": None, "answer": _SHIPPED}, "answer"),
+        ({"type": "AIMessageChunk", "content": "no", "answer": _SHIPPED}, "answer"),
+    ],
+    ids=["typed-reply", "assistant-reply", "chunk-reply"],
+)
+def test_a_named_reply_field_is_read_whatever_the_reply_looks_like(reply, key):
+    assert _generic_reply(reply, output_key=key) == _SHIPPED
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [
+        ({"output": NS(type="tool", content="TOOL_OUT")}, ""),
+        ({"output": {"role": "user", "content": "CALLER"}}, ""),
+        ({"result": {"role": "tool", "content": "TOOL_OUT"}}, ""),
+        ({"output": NS(type="human", content="CALLER")}, ""),
+        ({"type": "tool", "content": "TOOL_OUT"}, ""),
+        ({"role": "user", "content": "CALLER"}, ""),
+        (NS(type="system", content="SYSTEM_PROMPT"), ""),
+        (_Said("assistant", "TOOL_OUT", "ToolCallSummaryMessage"), ""),
+        (_Said("assistant", "ROUTING", "HandoffMessage"), ""),
+        (_Said("assistant", {"status": "ok"}, "StructuredMessage"), ""),
+        ({"type": "ToolMessage", "content": "TOOL_OUT"}, ""),
+        ({"type": "HumanMessage", "content": "CALLER"}, ""),
+        ({"type": "thought", "content": "PRIVATE-T"}, ""),
+        ({"output": _Said("assistant", "TOOL_OUT", "ToolCallSummaryMessage")}, ""),
+        ({"role": "assistant", "content": _SHIPPED}, _SHIPPED),
+        ({"type": "ai", "content": _SHIPPED}, _SHIPPED),
+        ({"output": {"role": "assistant", "content": _SHIPPED}}, _SHIPPED),
+        ({"output": _Said("reviewer", _SHIPPED)}, _SHIPPED),
+    ],
+    ids=[
+        "tool-under-a-reply-key",
+        "caller-under-a-reply-key",
+        "tool-record-under-a-reply-key",
+        "human-under-a-reply-key",
+        "bare-tool",
+        "bare-caller",
+        "bare-system",
+        "bare-tool-call-summary",
+        "bare-handoff",
+        "bare-structured",
+        "bare-tool-message-class",
+        "bare-human-message-class",
+        "bare-thought",
+        "summary-under-a-reply-key",
+        "assistant-kept",
+        "ai-kept",
+        "assistant-under-a-key-kept",
+        "agents-message-under-a-key-kept",
+    ],
+)
+def test_one_message_is_read_only_when_the_agent_said_it(reply, expected):
+    assert _generic_reply(reply) == expected
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [
+        (
+            NS(
+                parts=[NS(text="Your order "), NS(text="shipped.")],
+                candidates=[NS()],
+            ),
+            "Your order shipped.",
+        ),
+        (
+            NS(
+                parts=[NS(text="Hmm.", thought=True), NS(text=_SHIPPED)],
+                candidates=[NS()],
+            ),
+            _SHIPPED,
+        ),
+        (NS(role="model", parts=[NS(text="Hel"), NS(text="lo")]), "Hel lo"),
+    ],
+    ids=["response-parts-join-as-one-string", "response-thought-dropped", "content-parts"],
+)
+def test_the_text_parts_of_a_gemini_response_join_as_the_sdk_joins_them(reply, expected):
+    assert _generic_reply(reply) == expected
+
+
+def _chain(depth, leaf="LEAF"):
+    node = leaf
+    for _ in range(depth):
+        node = {"role": "assistant", "content": node}
+    return node
+
+
+def _record_chain(depth):
+    node = {"id": 1}
+    for _ in range(depth):
+        node = {"next": node}
+    return node
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [_chain(900), _chain(3000), {"result": _record_chain(3000)}],
+    ids=["messages-900", "messages-3000", "record-3000"],
+)
+def test_a_reply_nested_past_the_interpreter_limit_is_an_empty_marked_turn(reply):
+    response = _generic_response(reply)
+    assert response.content == ""
+    assert "reply_unreadable" in response.metadata
