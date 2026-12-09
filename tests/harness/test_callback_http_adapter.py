@@ -235,7 +235,7 @@ def test_the_adapter_runs_against_an_fi_simulate_without_agent_content(tmp_path)
         next(served, None)
 
 
-def test_a_callback_that_returns_graph_state_keeps_the_last_message_text(state_adapter):
+def test_a_callback_that_returns_graph_state_keeps_the_last_agent_turn(state_adapter):
     content = _ask(state_adapter)
     assert content == "The status is complete."
 
@@ -349,3 +349,98 @@ def test_a_model_whose_dump_is_a_graph_state_gets_the_graph_state_answer(
 def test_a_model_whose_dump_has_content_is_sent_as_it_is(adapter_module):
     body = adapter_module._json_body(_Model({"content": "Hi", "state": {"a": 1}}))
     assert body == {"content": "Hi", "state": {"a": 1}}
+
+
+# --- A graph state gives its last agent turn, never a tool's output or the caller's words. ---
+
+
+def _state(*messages, **fields):
+    return {"messages": list(messages), **fields}
+
+
+@pytest.mark.parametrize(
+    "state, content",
+    [
+        (
+            _state(
+                {"role": "assistant", "content": "Let me check."},
+                {"role": "tool", "content": "TOOL-OUTPUT status=shipped"},
+                order_id="A1",
+            ),
+            "Let me check.",
+        ),
+        (
+            _state({"role": "user", "content": "CALLER-WORDS"}, order_id="A1"),
+            "",
+        ),
+        (
+            _state(
+                {"role": "assistant", "content": "Let me check."},
+                {"role": "user", "content": "CALLER-WORDS"},
+            ),
+            "Let me check.",
+        ),
+        (
+            _state(
+                {"role": "assistant", "content": "Let me check."},
+                {"type": "tool", "content": [{"type": "text", "text": "TOOL-OUTPUT"}]},
+            ),
+            "Let me check.",
+        ),
+        (
+            {
+                "messages": (
+                    {"role": "assistant", "content": "Let me check."},
+                    {"role": "tool", "content": "TOOL-OUTPUT"},
+                )
+            },
+            "Let me check.",
+        ),
+    ],
+    ids=[
+        "ends-on-a-tool-message",
+        "only-the-callers-words",
+        "ends-on-the-callers-message",
+        "ends-on-a-tool-block-list",
+        "a-tuple-of-messages",
+    ],
+)
+def test_a_graph_state_sends_its_last_agent_turn(adapter_module, state, content):
+    assert adapter_module._json_body(state)["content"] == content
+
+
+def test_a_graph_state_ending_on_a_tool_object_sends_the_agents_text(adapter_module):
+    from types import SimpleNamespace as NS
+
+    state = _state(
+        NS(type="ai", content="Let me check."),
+        NS(type="tool", content="TOOL-OUTPUT"),
+    )
+    assert adapter_module._json_body(state)["content"] == "Let me check."
+
+
+def test_a_reply_with_no_text_and_a_message_field_sends_no_message_record(
+    adapter_module,
+):
+    body = adapter_module._json_body(
+        {
+            "content": [BLOCK_THINKING],
+            "message": {"role": "assistant", "content": [BLOCK_THINKING]},
+        }
+    )
+    assert body["content"] == ""
+    assert not isinstance(body.get("message"), dict)
+
+
+def test_a_message_field_sent_beside_the_content_is_its_text(adapter_module):
+    body = adapter_module._json_body(
+        {
+            "content": [BLOCK_THINKING],
+            "message": {
+                "role": "assistant",
+                "content": [BLOCK_THINKING, {"type": "text", "text": "Done."}],
+            },
+        }
+    )
+    assert body["content"] == ""
+    assert body["message"] == "Done."

@@ -385,12 +385,9 @@ def _response_text(state: Any) -> str:
             return report
         messages = state.get("messages")
         if isinstance(messages, list) and messages:
-            last = messages[-1]
-            content = last.get("content") if isinstance(last, dict) else getattr(last, "content", None)
-            if isinstance(content, str):
-                return content
-            if isinstance(content, (list, tuple)):
-                return _text_of(content)
+            # The shared rule reads the whole history: the agent's last turn, never a tool's
+            # output or the caller's words.
+            return _text_of({"messages": messages})
     raise ValueError("declared LangGraph graph returned no assistant content")
 
 

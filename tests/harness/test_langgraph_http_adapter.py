@@ -808,3 +808,65 @@ def test_an_ainvoke_that_takes_no_config_is_called_with_the_state_alone(
         "content": "ok"
     }
     assert sys.modules["plain_graph.graph"].SEEN == [receives]
+
+
+@pytest.mark.parametrize(
+    "state, text",
+    [
+        (
+            {
+                "messages": [
+                    {"role": "assistant", "content": "Let me check."},
+                    {"role": "tool", "content": "TOOL-OUTPUT status=shipped"},
+                ]
+            },
+            "Let me check.",
+        ),
+        ({"messages": [{"role": "user", "content": "CALLER-WORDS"}]}, ""),
+        (
+            {
+                "messages": [
+                    {"role": "assistant", "content": "Let me check."},
+                    {"role": "user", "content": "CALLER-WORDS"},
+                ]
+            },
+            "Let me check.",
+        ),
+        (
+            {
+                "messages": [
+                    {"role": "assistant", "content": "Let me check."},
+                    {"type": "tool", "content": [{"type": "text", "text": "TOOL-OUT"}]},
+                ]
+            },
+            "Let me check.",
+        ),
+        (
+            {
+                "final_report": "The report.",
+                "messages": [{"role": "tool", "content": "TOOL-OUTPUT"}],
+            },
+            "The report.",
+        ),
+    ],
+    ids=[
+        "ends-on-a-tool-message",
+        "only-the-callers-words",
+        "ends-on-the-callers-message",
+        "ends-on-a-tool-block-list",
+        "final-report-first",
+    ],
+)
+def test_a_graph_state_gives_its_last_agent_turn(load, state, text) -> None:
+    adapter = load(
+        "class Graph:\n    async def ainvoke(self, state):\n        return {}\ngraph = Graph()\n"
+        , name="state_graph")
+    assert adapter._response_text(state) == text
+
+
+def test_a_graph_state_with_no_messages_is_still_refused(load) -> None:
+    adapter = load(
+        "class Graph:\n    async def ainvoke(self, state):\n        return {}\ngraph = Graph()\n"
+        , name="empty_state_graph")
+    with pytest.raises(ValueError):
+        adapter._response_text({"messages": []})

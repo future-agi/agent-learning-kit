@@ -333,19 +333,22 @@ def _json_body(value: Any) -> dict[str, Any]:
             body = dict(value)
         else:
             # Graph state: the answer is its last message; the other fields travel with it.
+            # The shared rule reads the whole history: the agent's last turn, never a tool's
+            # output or the caller's words.
             messages = value["messages"]
-            last = (
-                messages[-1]
-                if isinstance(messages, (list, tuple)) and messages
-                else None
-            )
-            body = {**_json_fields(value), "content": _text_of(last)}
+            turns = list(messages) if isinstance(messages, (list, tuple)) else []
+            body = {
+                **_json_fields(value),
+                "content": _text_of({"messages": turns}) if turns else "",
+            }
     else:
         body = {"content": _text_of(value)}
     if "content" in body and not isinstance(body["content"], str):
         body["content"] = _text_of(body["content"])
     if "content" not in body and "message" in body:
         body["content"] = _text_of(body.pop("message"))
+    elif "message" in body and not isinstance(body["message"], str):
+        body["message"] = _text_of(body["message"])  # a record of blocks goes out as its text
     body.setdefault("content", "")
     return body
 
