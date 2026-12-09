@@ -18,7 +18,7 @@ import shutil
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -803,6 +803,15 @@ _SCENARIO_REPAIRABLE_CUA_CERT_CODES = frozenset(
         "cua_certification_failed:cheat_spoof_probe",
     }
 )
+_ENVIRONMENT_REPAIRABLE_CUA_CERT_CODES = frozenset(
+    {
+        "cua_certification_failed:clone_integrity",
+        "cua_certification_failed:reset_idempotency",
+    }
+)
+_KNOWN_CUA_CERT_FAILURE_CODES = (
+    _SCENARIO_REPAIRABLE_CUA_CERT_CODES | _ENVIRONMENT_REPAIRABLE_CUA_CERT_CODES
+)
 
 
 def _is_cua_certification_soft_error(exc: RuntimeValidationError) -> bool:
@@ -816,17 +825,25 @@ def _is_cua_certification_soft_error(exc: RuntimeValidationError) -> bool:
 
 
 def _cua_certification_repair_phase(
-    problems: Sequence[RepairProblem],
+    problems: Sequence[RepairProblem | str] | RepairProblem | str,
 ) -> Literal["scenarios", "environment"]:
     """Route scenario-fixable CUA certification failures away from environment/WorldIR repair."""
-    if not problems:
+    if isinstance(problems, (str, RepairProblem)):
+        items: Sequence[RepairProblem | str] = (problems,)
+    else:
+        items = problems
+    if not items:
         return "environment"
-    for problem in problems:
-        if problem.code in _SCENARIO_REPAIRABLE_CUA_CERT_CODES:
+    for problem in items:
+        code = problem if isinstance(problem, str) else problem.code
+        detail = "" if isinstance(problem, str) else problem.detail
+        if code == "cua_certification_failed:clone_integrity":
+            return "environment"
+        if code in _SCENARIO_REPAIRABLE_CUA_CERT_CODES:
             continue
         if (
-            problem.code == "cua_certification_failed:reset_idempotency"
-            and "world state digest did not change" in problem.detail.lower()
+            code == "cua_certification_failed:reset_idempotency"
+            and "world state digest did not change" in detail.lower()
         ):
             continue
         return "environment"
@@ -1104,6 +1121,20 @@ def _bind_certification_world_tools(
                 world.bind_site_tools(site_addr, site_key, sorted(site_tool_names))
 
 
+def _extract_url_gym_metadata(job: Any, manifest: Any) -> Mapping[str, Any] | None:
+    """Return URL-to-Gym metadata dict from ``job`` or ``manifest`` when present."""
+    for holder in (job, manifest):
+        meta = getattr(holder, "metadata", None)
+        raw = (
+            meta.get("url_gym")
+            if isinstance(meta, Mapping)
+            else getattr(meta, "url_gym", None)
+        )
+        if isinstance(raw, Mapping) and raw:
+            return raw
+    return None
+
+
 async def _certify_surface(
     *,
     job: Any,
@@ -1117,7 +1148,7 @@ async def _certify_surface(
     work: Path,
     seed: int,
 ) -> tuple[bool, str | None, tuple[RepairProblem, ...]]:
-    """Run the 4-check CUA surface certification inside ``validate_once``.
+    """Run the CUA surface certification (with ``clone_integrity`` pre-check for URL-to-Gym) inside ``validate_once``.
 
     Returns ``(rl_eligible, rl_blocked_reason, soft_problems)``.
     No-op for voice/chat bundles (empty ``environment_needs``).
@@ -1188,6 +1219,39 @@ async def _certify_surface(
             surface_executor.browser = live_browser
             surface_executor.desktop = live_desktop
 
+    pre_checks: tuple[Callable[..., Any], ...] = ()
+    url_gym_meta = _extract_url_gym_metadata(job, manifest)
+    if url_gym_meta is not None:
+        from .url_gym.clone_integrity import (
+            CloneIntegrityContext,
+            check_clone_integrity,
+        )
+
+        track = str(
+            url_gym_meta.get("track")
+            or url_gym_meta.get("resolved_track")
+            or "replay"
+        ).strip().lower()
+        bp_candidate = authoring / "generic-harness" / "blueprint"
+        blueprint_root = bp_candidate if bp_candidate.is_dir() else None
+        raw_secrets = url_gym_meta.get("secret_values") or ()
+        secret_values = (
+            (raw_secrets,)
+            if isinstance(raw_secrets, str) and raw_secrets
+            else tuple(str(s) for s in raw_secrets if s)
+        )
+        clone_ctx = CloneIntegrityContext(
+            bundle_root=bundle,
+            track=track,
+            world=world,
+            executor=surface_executor,
+            scenarios=authored,
+            blueprint_root=blueprint_root,
+            secret_values=secret_values,
+            metadata=dict(url_gym_meta),
+        )
+        pre_checks = (lambda: check_clone_integrity(clone_ctx),)
+
     report = await certify_surface(
         authored,
         world=world,
@@ -1196,17 +1260,28 @@ async def _certify_surface(
         output=cert_output,
         environment=manifest.name,
         surface=surface_kind,
+        pre_checks=pre_checks,
     )
     if report.certified:
         return True, None, ()
+    failing_checks = [
+        check
+        for check in report.checks
+        if not check.passed
+        and not (
+            check.status is CheckStatus.NOT_RUN
+            and check.detail == "pre_check_failed"
+        )
+    ]
+    if not failing_checks:
+        failing_checks = [check for check in report.checks if not check.passed]
     soft_problems = tuple(
         RepairProblem(
             code=f"cua_certification_failed:{check.name}",
             detail=check.detail,
             severity="soft",
         )
-        for check in report.checks
-        if not check.passed
+        for check in failing_checks
     )
     return False, "cua_certification_failed", soft_problems
 

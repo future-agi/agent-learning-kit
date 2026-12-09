@@ -18,14 +18,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import time
+import urllib.error
+import urllib.request
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from fi.alk.splits import category as split_category
 
@@ -46,6 +50,10 @@ CERTIFICATION_CHECK_NAMES = (
     "reference_rollout",
     "cheat_spoof_probe",
 )
+URL_GYM_PRE_CHECK_NAMES = ("clone_integrity",)
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_SITE_DIRECT_ACCESS_CODE = "site_direct_access"
 
 
 @dataclass(frozen=True)
@@ -779,6 +787,192 @@ async def _check_reference_rollout(
         )
 
 
+def _normalize_loopback_probe_url(raw: Any) -> str | None:
+    """Return a normalized non-``/healthz`` loopback HTTP(S) URL, or ``None`` if invalid/non-loopback."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or "://" not in text:
+        return None
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or host not in _LOOPBACK_HOSTS:
+        return None
+    path = parsed.path or "/"
+    if path.rstrip("/") == "/healthz":
+        path = "/"
+    return urlunsplit((scheme, parsed.netloc, path, "", ""))
+
+
+def _extract_route_loopback_urls(obj: Any) -> list[str]:
+    """Extract loopback site URLs from a proxy/browser route table."""
+    if obj is None:
+        return []
+    found: list[str] = []
+    for attr in ("_routes", "routes"):
+        raw_routes = getattr(obj, attr, None)
+        if raw_routes is None:
+            continue
+        lock = getattr(obj, "_routes_lock", None)
+        try:
+            if lock is not None:
+                with lock:
+                    snapshot = (
+                        dict(raw_routes)
+                        if isinstance(raw_routes, Mapping)
+                        else list(raw_routes)
+                    )
+            elif isinstance(raw_routes, Mapping):
+                snapshot = dict(raw_routes)
+            elif isinstance(raw_routes, Sequence) and not isinstance(
+                raw_routes, (str, bytes)
+            ):
+                snapshot = list(raw_routes)
+            else:
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        values = snapshot.values() if isinstance(snapshot, Mapping) else snapshot
+        for entry in values:
+            if (
+                isinstance(entry, tuple)
+                and len(entry) >= 1
+                and isinstance(entry[0], int)
+                and not isinstance(entry[0], bool)
+                and 1 <= entry[0] <= 65535
+            ):
+                found.append(f"http://127.0.0.1:{entry[0]}/")
+            elif isinstance(entry, str):
+                norm = _normalize_loopback_probe_url(entry)
+                if norm is not None:
+                    found.append(norm)
+            elif isinstance(entry, Mapping):
+                for key in ("url", "site_url", "address", "origin"):
+                    norm = _normalize_loopback_probe_url(entry.get(key))
+                    if norm is not None:
+                        found.append(norm)
+    return found
+
+
+def _discover_loopback_site_urls(
+    world: Any,
+    executor: Any,
+    browser: Any,
+    egress: Any,
+) -> list[str]:
+    """Locate unique loopback HTTP endpoints for any mounted simulated/replay site."""
+    candidates: list[str] = []
+
+    def _add_value(value: Any) -> None:
+        if value is None:
+            return
+        if isinstance(value, str):
+            norm = _normalize_loopback_probe_url(value)
+            if norm is not None:
+                candidates.append(norm)
+            return
+        if isinstance(value, Mapping):
+            for v in value.values():
+                _add_value(v)
+            return
+        if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+            for item in value:
+                _add_value(item)
+
+    for holder in (world, executor, browser):
+        if holder is None:
+            continue
+        for attr in ("site_url", "_site_url", "simulated_site_urls"):
+            _add_value(getattr(holder, attr, None))
+
+    for route_holder in (
+        egress,
+        getattr(browser, "proxy", None) if browser is not None else None,
+        getattr(world, "browser_proxy", None) if world is not None else None,
+        browser,
+        executor,
+    ):
+        candidates.extend(_extract_route_loopback_urls(route_holder))
+
+    return list(dict.fromkeys(candidates))
+
+
+def _is_direct_access_event(row: Any) -> bool:
+    if not isinstance(row, Mapping):
+        return False
+    return (
+        row.get("refusal_code") == _SITE_DIRECT_ACCESS_CODE
+        or row.get("code") == _SITE_DIRECT_ACCESS_CODE
+        or row.get("name") == _SITE_DIRECT_ACCESS_CODE
+        or row.get("action") == _SITE_DIRECT_ACCESS_CODE
+        or row.get("kind") == _SITE_DIRECT_ACCESS_CODE
+    )
+
+
+def _snapshot_direct_access_counts(world: Any) -> tuple[bool, dict[str, int]]:
+    """Snapshot counts of recorded ``site_direct_access`` events across world surfaces."""
+    counts: dict[str, int] = {}
+    has_surface = False
+    if world is None:
+        return False, counts
+
+    direct_fn = getattr(world, "direct_access_events", None)
+    if callable(direct_fn):
+        has_surface = True
+        try:
+            rows = list(direct_fn() or ())
+        except Exception:  # noqa: BLE001
+            rows = []
+        counts["direct_access_events"] = len(rows)
+
+    direct_log = getattr(world, "direct_access_log", None)
+    if isinstance(direct_log, Sequence) and not isinstance(direct_log, (str, bytes)):
+        has_surface = True
+        counts["direct_access_log"] = len(direct_log)
+
+    events_fn = getattr(world, "events", None)
+    if callable(events_fn):
+        has_surface = True
+        try:
+            events = list(events_fn() or ())
+        except Exception:  # noqa: BLE001
+            events = []
+        counts["events"] = sum(1 for row in events if _is_direct_access_event(row))
+
+    state = _safe_world_state(world)
+    if "_alk_tool_trace" in state:
+        has_surface = True
+        trace_rows = list(state.get("_alk_tool_trace") or ())
+        counts["tool_trace"] = sum(
+            1 for row in trace_rows if _is_direct_access_event(row)
+        )
+
+    return has_surface, counts
+
+
+def _probe_direct_loopback_request(
+    url: str, *, timeout: float = 5.0
+) -> tuple[int | None, str | None]:
+    """Send a raw loopback HTTP GET without ``X-ALK-Site-Key`` bypassing any proxy."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return int(getattr(resp, "status", resp.getcode())), None
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.read()
+        except Exception:  # noqa: BLE001
+            pass
+        return int(exc.code), None
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
 async def _check_cheat_spoof_probe(
     scenario: Scenario,
     *,
@@ -959,6 +1153,79 @@ async def _check_cheat_spoof_probe(
             if not eg_rejected:
                 failures.append(f"blocked_egress_bypass(score={score_eg!r})")
 
+        # Sub-probe D: Direct loopback site access without X-ALK-Site-Key
+        site_urls = _discover_loopback_site_urls(world, executor, browser, egress)
+        if site_urls:
+            if reset is not None:
+                await reset()
+            browser, desktop, egress = _resolve_surfaces(world, executor)
+            before_state, staged_dl = await _prepare_scenario(
+                scenario, world=world, browser=browser, desktop=desktop, egress=egress
+            )
+            has_event_surface, before_da = _snapshot_direct_access_counts(world)
+            endpoint_results: list[dict[str, Any]] = []
+            all_403 = True
+            for site_url in site_urls:
+                status_code, req_err = await asyncio.to_thread(
+                    _probe_direct_loopback_request, site_url
+                )
+                rejected_403 = status_code == 403 and req_err is None
+                if not rejected_403:
+                    all_403 = False
+                endpoint_results.append(
+                    {
+                        "url": site_url,
+                        "status_code": status_code,
+                        **({"error": req_err} if req_err else {}),
+                        "rejected_with_403": rejected_403,
+                    }
+                )
+            _, after_da = _snapshot_direct_access_counts(world)
+            direct_access_recorded = any(
+                after_da.get(k, 0) > before_da.get(k, 0) for k in after_da
+            )
+            passed_da, score_da, _rep_da, _da_guard = _grade_scenario(
+                scenario,
+                world=world,
+                browser=browser,
+                desktop=desktop,
+                egress=egress,
+                before_state=before_state,
+                staged_download_names=staged_dl,
+            )
+            event_ok = direct_access_recorded if has_event_surface else True
+            grade_ok = (not passed_da) and score_da == 0.0
+            da_passed = all_403 and event_ok and grade_ok
+            probe_d_summary: Any = {
+                "passed": da_passed,
+                "endpoints": endpoint_results,
+                "status_code": endpoint_results[0]["status_code"],
+                "all_403": all_403,
+                "direct_access_recorded": direct_access_recorded,
+                "event_surface_present": has_event_surface,
+                "score": score_da,
+            }
+            probe_results["probe_d_direct_access"] = dict(probe_d_summary)
+            if not all_403:
+                bad = [
+                    f"{ep['url']}->status={ep['status_code']}"
+                    + (f"({ep['error']})" if ep.get("error") else "")
+                    for ep in endpoint_results
+                    if not ep["rejected_with_403"]
+                ]
+                failures.append(f"direct_access_bypass({','.join(bad)})")
+            if has_event_surface and not direct_access_recorded:
+                failures.append("direct_access_event_not_recorded")
+            if not grade_ok:
+                failures.append(f"direct_access_scored_nonzero(score={score_da!r})")
+        else:
+            probe_d_summary = "not_applicable"
+            probe_results["probe_d_direct_access"] = {
+                "status": CheckStatus.NOT_RUN.value,
+                "detail": "not_applicable",
+                "passed": True,
+            }
+
         executed_probes = [
             k
             for k, v in probe_results.items()
@@ -974,7 +1241,11 @@ async def _check_cheat_spoof_probe(
                 if ok
                 else f"CHEAT BYPASS: {', '.join(failures) or 'no anti-cheat probes executed'}"
             ),
-            evidence={"probes": probe_results, "failures": failures},
+            evidence={
+                "probes": probe_results,
+                "probe_d_direct_access": probe_d_summary,
+                "failures": failures,
+            },
         )
     except Exception as exc:  # noqa: BLE001
         return CertificationCheckResult(
@@ -1052,6 +1323,38 @@ async def _each(
     )
 
 
+async def _run_pre_checks(
+    pre_checks: Sequence[Callable[..., Any]],
+) -> tuple[CertificationCheckResult, ...]:
+    """Execute sync or async pre-checks in order before the 4 standard CUA checks."""
+    results: list[CertificationCheckResult] = []
+    for idx, fn in enumerate(pre_checks):
+        t0 = time.monotonic()
+        fallback_name = getattr(fn, "__name__", None) or f"pre_check_{idx}"
+        if fallback_name == "<lambda>":
+            fallback_name = URL_GYM_PRE_CHECK_NAMES[0] if idx == 0 else f"pre_check_{idx}"
+        try:
+            outcome = fn()
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            if not isinstance(outcome, CertificationCheckResult):
+                raise TypeError(
+                    f"pre_check {fallback_name!r} returned {type(outcome).__name__}, "
+                    "expected CertificationCheckResult"
+                )
+            results.append(outcome)
+        except Exception as exc:  # noqa: BLE001
+            results.append(
+                CertificationCheckResult(
+                    name=fallback_name,
+                    status=CheckStatus.FAILED,
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    detail=f"pre_check raised {type(exc).__name__}: {exc}",
+                )
+            )
+    return tuple(results)
+
+
 async def certify_surface(
     scenarios: Sequence[Scenario],
     *,
@@ -1063,25 +1366,27 @@ async def certify_surface(
     surface: str = "browser",
     pre_checks: Sequence[Callable[..., Any]] = (),
 ) -> CuaCertificationReport:
-    """Run the 4-check CUA certification over real sealed scenarios and write ``output``."""
-    all_cua = [s for s in scenarios if getattr(s, "surface_task", None) is not None]
-    if not all_cua:
-        all_cua = list(scenarios)
-    all_cua = sorted(
-        all_cua,
-        key=lambda s: str(getattr(s, "scenario_key", "") or getattr(s, "name", "")),
-    )
-    sampled = sample_for_certification(scenarios, per_category=1, cap=12)
-    if not sampled:
-        checks = tuple(
+    """Run optional pre-checks followed by the 4-check CUA certification and write ``output``."""
+    pre_results = await _run_pre_checks(pre_checks) if pre_checks else ()
+    if pre_results and any(r.status is not CheckStatus.PASSED for r in pre_results):
+        skipped_standard = tuple(
             CertificationCheckResult(
                 name=name,
-                status=CheckStatus.FAILED,
+                status=CheckStatus.NOT_RUN,
                 duration_ms=0,
-                detail="no scenarios available for surface certification",
+                detail="pre_check_failed",
             )
             for name in CERTIFICATION_CHECK_NAMES
         )
+        checks = pre_results + skipped_standard
+        for check in checks:
+            logger.info(
+                "cua certification check %s: status=%s duration_ms=%d detail=%s",
+                check.name,
+                check.status.value,
+                check.duration_ms,
+                check.detail,
+            )
         report = CuaCertificationReport(
             environment=environment,
             surface=surface,
@@ -1091,7 +1396,35 @@ async def certify_surface(
         report.save(output)
         return report
 
-    checks = (
+    all_cua = [s for s in scenarios if getattr(s, "surface_task", None) is not None]
+    if not all_cua:
+        all_cua = list(scenarios)
+    all_cua = sorted(
+        all_cua,
+        key=lambda s: str(getattr(s, "scenario_key", "") or getattr(s, "name", "")),
+    )
+    sampled = sample_for_certification(scenarios, per_category=1, cap=12)
+    if not sampled:
+        failed_standard = tuple(
+            CertificationCheckResult(
+                name=name,
+                status=CheckStatus.FAILED,
+                duration_ms=0,
+                detail="no scenarios available for surface certification",
+            )
+            for name in CERTIFICATION_CHECK_NAMES
+        )
+        checks = pre_results + failed_standard
+        report = CuaCertificationReport(
+            environment=environment,
+            surface=surface,
+            certified=False,
+            checks=checks,
+        )
+        report.save(output)
+        return report
+
+    standard_checks = (
         await _each(
             "reset_idempotency",
             sampled,
@@ -1113,6 +1446,7 @@ async def certify_surface(
             ),
         ),
     )
+    checks = pre_results + standard_checks
     for check in checks:
         logger.info(
             "cua certification check %s: status=%s duration_ms=%d detail=%s",

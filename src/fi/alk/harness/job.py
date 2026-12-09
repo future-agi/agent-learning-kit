@@ -37,7 +37,60 @@ from .secrets import process_secret_environment_names
 
 HARNESS_JOB_SCHEMA_VERSION = "futureagi.harness-job.v1"
 MAX_HOSTED_SCENARIO_COUNT = 5000
+MAX_WEBSITE_EXTRA_ORIGINS = 10
+MIN_WEBSITE_MAX_STATES = 5
+MAX_WEBSITE_MAX_STATES = 50
+MAX_WEBSITE_OPENAPI_BYTES = 1_048_576
 _E164_PHONE = re.compile(r"^\+[1-9]\d{1,14}$")
+_WEBSITE_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.ASCII)
+_WEBSITE_NUMERIC_LABEL = re.compile(
+    r"^(?:[0-9]+|0x[0-9a-f]*)$", re.IGNORECASE | re.ASCII
+)
+_WEBSITE_NON_PUBLIC_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+_WEBSITE_FORBIDDEN_HOSTS = frozenset(
+    {"localhost", "metadata.google.internal", "metadata.azure.internal"}
+)
+
+
+def _has_whitespace_or_control(value: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _validate_public_website_host(raw_host: str, *, error_prefix: str) -> str:
+    if (
+        not isinstance(raw_host, str)
+        or not raw_host
+        or _has_whitespace_or_control(raw_host)
+        or any(ch in raw_host for ch in ("/", "@", "*", "?"))
+    ):
+        raise ValueError(f"{error_prefix}_host_invalid")
+    host = raw_host.strip("[]").lower().rstrip(".")
+    if not host or len(host) > 253:
+        raise ValueError(f"{error_prefix}_host_invalid")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        from .egress_proxy import is_forbidden_ip
+
+        if is_forbidden_ip(host):
+            raise ValueError(f"{error_prefix}_host_not_public")
+        return host
+    if ":" in host:
+        raise ValueError(f"{error_prefix}_host_invalid")
+    if host in _WEBSITE_FORBIDDEN_HOSTS or any(
+        host.endswith(suffix) for suffix in _WEBSITE_NON_PUBLIC_SUFFIXES
+    ):
+        raise ValueError(f"{error_prefix}_host_not_public")
+    labels = host.split(".")
+    if len(labels) < 2:
+        raise ValueError(f"{error_prefix}_host_not_public")
+    if _WEBSITE_NUMERIC_LABEL.fullmatch(labels[-1]):
+        raise ValueError(f"{error_prefix}_host_invalid")
+    if not all(_WEBSITE_DNS_LABEL.fullmatch(label) is not None for label in labels):
+        raise ValueError(f"{error_prefix}_host_invalid")
+    return host
 
 
 class ExecutionMode(str, Enum):
@@ -65,10 +118,113 @@ class WebsiteSource(BaseModel):
     auth_secret_alias: str | None = None
     openapi_spec: str | None = None
     extra_origins: list[str] = Field(default_factory=list)
-    max_states: int = Field(default=50, ge=5, le=50)
+    max_states: int = Field(
+        default=MAX_WEBSITE_MAX_STATES,
+        ge=MIN_WEBSITE_MAX_STATES,
+        le=MAX_WEBSITE_MAX_STATES,
+    )
     capture_write_policy: Literal["block", "sandbox_tenant"] = "block"
     authorization_attested: bool = False
     target_is_test_tenant: bool = False
+
+    @field_validator("max_states", mode="before")
+    @classmethod
+    def _reject_bool_max_states(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("website_max_states_invalid")
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: str) -> str:
+        if not value or _has_whitespace_or_control(value):
+            raise ValueError("website_url_invalid")
+        parsed = urlsplit(value)
+        if parsed.scheme.lower() != "https":
+            raise ValueError("website_url_must_be_https")
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+        ):
+            raise ValueError("website_url_userinfo_forbidden")
+        try:
+            port = parsed.port
+        except ValueError:
+            raise ValueError("website_url_port_invalid") from None
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError("website_url_port_invalid")
+        if not parsed.hostname:
+            raise ValueError("website_url_host_missing")
+        _validate_public_website_host(parsed.hostname, error_prefix="website_url")
+        return value
+
+    @field_validator("extra_origins")
+    @classmethod
+    def _validate_extra_origins(cls, value: list[str]) -> list[str]:
+        if len(value) > MAX_WEBSITE_EXTRA_ORIGINS:
+            raise ValueError("website_extra_origins_too_many")
+        for item in value:
+            if not item or _has_whitespace_or_control(item):
+                raise ValueError("website_extra_origin_invalid")
+            if "@" in item:
+                raise ValueError("website_extra_origin_userinfo_forbidden")
+            if "://" in item:
+                parsed = urlsplit(item)
+                if parsed.scheme.lower() != "https":
+                    raise ValueError("website_extra_origin_must_be_https")
+                if (
+                    parsed.username is not None
+                    or parsed.password is not None
+                    or "@" in parsed.netloc
+                ):
+                    raise ValueError("website_extra_origin_userinfo_forbidden")
+                if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+                    raise ValueError("website_extra_origin_invalid")
+            else:
+                if any(ch in item for ch in ("/", "?", "#")):
+                    raise ValueError("website_extra_origin_invalid")
+                parsed = urlsplit(f"https://{item}")
+            try:
+                port = parsed.port
+            except ValueError:
+                raise ValueError("website_extra_origin_port_invalid") from None
+            if port is not None and not (1 <= port <= 65535):
+                raise ValueError("website_extra_origin_port_invalid")
+            if not parsed.hostname:
+                raise ValueError("website_extra_origin_host_missing")
+            _validate_public_website_host(
+                parsed.hostname, error_prefix="website_extra_origin"
+            )
+        return value
+
+    @field_validator("openapi_spec")
+    @classmethod
+    def _validate_openapi_spec(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if len(value.encode("utf-8")) > MAX_WEBSITE_OPENAPI_BYTES:
+            raise ValueError("website_openapi_spec_too_large")
+        return value
+
+    @field_validator("auth_secret_alias")
+    @classmethod
+    def _validate_auth_secret_alias(cls, value: str | None) -> str | None:
+        if value is None or value == "":
+            return None
+        if _has_whitespace_or_control(value):
+            raise ValueError("website_auth_secret_alias_invalid")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_website_policy(self) -> "WebsiteSource":
+        if self.authorization_attested is not True:
+            raise ValueError("website_authorization_not_attested")
+        if self.capture_write_policy == "sandbox_tenant" and (
+            not self.auth_secret_alias or self.target_is_test_tenant is not True
+        ):
+            raise ValueError("website_sandbox_tenant_requires_auth_and_attestation")
+        return self
 
 
 class SourceVisibility(str, Enum):
@@ -111,6 +267,8 @@ class RepositorySource(BaseModel):
     def _required_locator(self) -> "RepositorySource":
         if self.subfolder and self.kind is not SourceKind.GITHUB:
             raise ValueError("subfolder_requires_github_source")
+        if self.website is not None and self.kind is not SourceKind.WEBSITE:
+            raise ValueError("website_requires_website_source")
         # A connected provider agent is itself the source of truth. Its ID lives
         # in AgentConnection.config and its definition is fetched with the
         # run-scoped provider credential during authoring, so no repository
@@ -130,6 +288,7 @@ class RepositorySource(BaseModel):
             SourceKind.ARCHIVE: self.archive_artifact_id,
             SourceKind.IMAGE: self.image,
             SourceKind.REMOTE: self.endpoint,
+            SourceKind.WEBSITE: self.website,
         }[self.kind]
         if not required:
             raise ValueError(f"source_locator_missing: {self.kind.value}")
@@ -782,6 +941,19 @@ class HarnessJob(BaseModel):
                 )
                 if reference.manager not in allowed_managers:
                     raise ValueError(f"hosted_secret_manager_unsupported: {alias}")
+            if (
+                self.source.kind is SourceKind.WEBSITE
+                and self.source.website is not None
+                and self.source.website.auth_secret_alias
+            ):
+                alias = self.source.website.auth_secret_alias
+                ref = self.agent.secret_refs.get(alias)
+                if ref is None:
+                    raise ValueError(f"website_auth_secret_ref_missing: {alias}")
+                if ref.purpose != "target_site_login":
+                    raise ValueError(
+                        f"website_auth_secret_ref_purpose_invalid: {alias}"
+                    )
             if self.security.allow_privileged:
                 raise ValueError("hosted_privileged_execution_forbidden")
             if self.security.allow_host_runtime_control:
@@ -795,6 +967,9 @@ class HarnessJob(BaseModel):
 class HarnessStage(str, Enum):
     QUEUED = "queued"
     ACQUIRING_SOURCE = "acquiring_source"
+    CAPTURING_SITE = "capturing_site"
+    CLASSIFYING_SITE = "classifying_site"
+    COMPILING_REPLAY = "compiling_replay"
     UNDERSTANDING_AGENT = "understanding_agent"
     GENERATING_ENVIRONMENT = "generating_environment"
     BUILDING_ENVIRONMENT = "building_environment"
@@ -970,4 +1145,5 @@ __all__ = [
     "SandboxSecurityPolicy",
     "SourceKind",
     "SourceVisibility",
+    "WebsiteSource",
 ]
