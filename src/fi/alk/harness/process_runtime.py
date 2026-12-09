@@ -58,6 +58,7 @@ from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
 
 from .bundle import CapabilityProtocol
 from .bundle_v2 import (
+    DOOR_PROCESSES,
     BaselineStrategy,
     CapabilityV2,
     EnvironmentBundleV2,
@@ -99,7 +100,7 @@ from .browser_door import BrowserSession
 from .browser_environment import SurfaceConfig
 from .desktop_door import DesktopSession
 from .egress_proxy import EgressProxy
-from .policy_relay import PolicyRelay
+from .policy_relay import PolicyRelay, strip_non_policy_llm_env
 from .world_door import (
     HARNESS_TABLES_COMPLETE,
     HARNESS_TABLES_DDL,
@@ -5890,17 +5891,45 @@ def spawn_world(
                 )
             else:
                 agent_environment = None
-                if process.user == ProcessUser.SVC_AGENT:
-                    if browser_environment is None:
-                        browser_environment = world_browser_environment(
-                            context, world_index, endpoints
-                        )
+                effective_process = process
+                effective_secret_values = context.secret_values
+                effective_customer_env = context.customer_code_environment
+                is_agent_owned = (
+                    process.user in (ProcessUser.SVC_AGENT, ProcessUser.SVC_TOOLS)
+                    and process.name not in DOOR_PROCESSES
+                )
+                policy_env: dict[str, str] = {}
+                if context.policy_endpoint is not None and is_agent_owned:
                     agent_env_names = (
                         *(context.secret_values or {}).keys(),
                         *(process.build_environment or {}).keys(),
                         *(process.environment or {}).keys(),
                         *(context.customer_code_environment or {}).keys(),
                     )
+                    policy_env = _policy_environment(
+                        context, world_index, agent_env_names
+                    )
+                    effective_secret_values = strip_non_policy_llm_env(
+                        context.secret_values
+                    )
+                    effective_customer_env = strip_non_policy_llm_env(
+                        context.customer_code_environment
+                    )
+                    effective_process = process.model_copy(
+                        update={
+                            "build_environment": strip_non_policy_llm_env(
+                                process.build_environment
+                            ),
+                            "environment": strip_non_policy_llm_env(
+                                process.environment
+                            ),
+                        }
+                    )
+                if process.user == ProcessUser.SVC_AGENT:
+                    if browser_environment is None:
+                        browser_environment = world_browser_environment(
+                            context, world_index, endpoints
+                        )
                     agent_environment = {
                         **(
                             _egress_environment(
@@ -5911,10 +5940,12 @@ def spawn_world(
                         **browser_environment,
                         # Applied last, over the agent's own settings: on a path-B run, its model
                         # endpoint is its world's relay to the trainer.
-                        **_policy_environment(context, world_index, agent_env_names),
+                        **policy_env,
                     }
+                elif policy_env:
+                    agent_environment = dict(policy_env)
                 handle = spawn_source_process(
-                    process,
+                    effective_process,
                     build_dir=build_tree_dir(context.work_directory, name),
                     world_dir=world_scratch_dir(
                         context.work_directory, world_index, name
@@ -5923,14 +5954,14 @@ def spawn_world(
                     job_id=context.dispatch_id or context.job_id,
                     port_plan=context.port_plan,
                     configuration_addresses=configuration_addresses,
-                    secret_values=context.secret_values,
+                    secret_values=effective_secret_values,
                     secret_purposes=context.secret_purposes,
                     local_auth_values=local_auth_values if process.local_auth else None,
                     runner=context.runner,
                     user_resolver=context.user_resolver,
                     require_declared_user=context.require_declared_user,
                     chown=context.chown,
-                    customer_code_environment=context.customer_code_environment,
+                    customer_code_environment=effective_customer_env,
                     egress_environment=agent_environment or None,
                     site_key=world_site_key
                     if process.user is ProcessUser.SVC_TOOLS

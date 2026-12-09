@@ -6,18 +6,25 @@ import http.client
 import json
 import re
 import threading
+import time
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Mapping
+from pathlib import Path
+from typing import Any
 from urllib.parse import unquote, urlsplit
+
+from .. import trainer as sdk
 
 EPISODE_HEADER = "X-FI-Episode-Id"
 ATTEMPT_HEADER = "X-FI-Attempt-Number"
+CALL_SEQ_HEADER = "X-FI-Call-Seq"
 
 _PREFIX = "/v1"
 _MAX_REQUEST_BYTES = 32 * 1024 * 1024
 _MAX_CHUNK_LINE = 65537
 _HEX_SIZE = re.compile(rb"[0-9a-fA-F]+")
-_PATH_MODE_RE = re.compile(r"^(?:/v1)?/fi/([^/]+)/(\d+)(/v1(?:/.*)?)$")
+_PATH_MODE_RE = re.compile(r"^(?:/v1)?/(?:fi|policy)/([^/]+)/(\d+)(/v1(?:/.*)?)$")
 
 _DROPPED_REQUEST_HEADERS = frozenset(
     {
@@ -289,6 +296,8 @@ class PolicyCaptureProxy:
         self,
         upstream_base_url: str,
         *,
+        served_model: str | None = None,
+        log_path: str | Path | None = None,
         api_key: str | None = None,
         timeout: float = 60.0,
         max_request_bytes: int = _MAX_REQUEST_BYTES,
@@ -299,11 +308,14 @@ class PolicyCaptureProxy:
         if max_request_bytes < 1:
             raise ValueError("max_request_bytes must be positive")
         self._target = target
+        self._served_model = served_model
+        self._log_path = Path(log_path) if log_path is not None else None
         self._api_key = api_key
         self._timeout = timeout
         self._max_request_bytes = max_request_bytes
         self._lock = threading.Lock()
         self._records: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self._flat_records: list[dict[str, Any]] = []
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.start()
@@ -362,6 +374,8 @@ class PolicyCaptureProxy:
         attempt: int,
         resp: Mapping[str, Any],
         request_payload: Mapping[str, Any],
+        *,
+        call_seq: int | None = None,
     ) -> None:
         key = (episode_id, attempt)
         with self._lock:
@@ -373,6 +387,25 @@ class PolicyCaptureProxy:
                 call_index=len(bucket),
             )
             bucket.append(record)
+            flat_row = {
+                "episode_id": episode_id,
+                "attempt": attempt,
+                "call_seq": call_seq if call_seq is not None else len(bucket),
+                "prompt_token_ids": record["prompt_token_ids"],
+                "completion_token_ids": record["completion_token_ids"],
+                "logprobs": record["logprobs"],
+                "model": record["model"],
+            }
+            self._flat_records.append(flat_row)
+            if self._log_path is not None:
+                self._log_path.parent.mkdir(parents=True, exist_ok=True)
+                with self._log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(flat_row) + "\n")
+
+    def records(self) -> list[dict[str, Any]]:
+        """Return all captured call rows as flat dicts."""
+        with self._lock:
+            return [dict(row) for row in self._flat_records]
 
     def calls(self, episode_id: str, attempt: int = 1) -> list[dict[str, Any]]:
         """Return captured call records for ``(episode_id, attempt)``."""
@@ -388,6 +421,7 @@ class PolicyCaptureProxy:
         """Clear all captured call records."""
         with self._lock:
             self._records.clear()
+            self._flat_records.clear()
 
 
 def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
@@ -432,9 +466,17 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if proxy._served_model is not None:
+                payload["model"] = proxy._served_model
             payload["logprobs"] = True
             payload["return_token_ids"] = True
+            payload.setdefault("return_tokens_as_token_ids", True)
             forwarded_body = json.dumps(payload).encode("utf-8")
+            call_seq_raw = (self.headers.get(CALL_SEQ_HEADER) or "").strip()
+            try:
+                call_seq = int(call_seq_raw) if call_seq_raw else None
+            except ValueError:
+                call_seq = None
 
             headers = {
                 key: value
@@ -479,7 +521,13 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                     resp_json = json.loads(resp_bytes.decode("utf-8"))
                     if not isinstance(resp_json, Mapping):
                         raise ValueError("upstream response JSON must be an object")
-                    proxy._record(episode_id, attempt, resp_json, payload)
+                    proxy._record(
+                        episode_id,
+                        attempt,
+                        resp_json,
+                        payload,
+                        call_seq=call_seq,
+                    )
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                     self._send_error_json(
                         502,
@@ -503,4 +551,187 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-__all__ = ["ATTEMPT_HEADER", "EPISODE_HEADER", "PolicyCaptureProxy"]
+def _load_capture_rows(
+    capture_rows: Iterable[Mapping[str, Any]] | str | Path,
+) -> list[dict[str, Any]]:
+    if isinstance(capture_rows, (str, Path)):
+        path = Path(capture_rows)
+        rows: list[dict[str, Any]] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped:
+                rows.append(dict(json.loads(stripped)))
+        return rows
+    return [dict(row) for row in capture_rows]
+
+
+def _extract_episodes(
+    run_episodes: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+) -> Sequence[Mapping[str, Any]]:
+    if isinstance(run_episodes, Mapping):
+        episodes = run_episodes.get("episodes", [])
+        return list(episodes) if isinstance(episodes, Sequence) else []
+    return run_episodes
+
+
+def build_grpo_batch(
+    run_episodes: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+    capture_rows: Iterable[Mapping[str, Any]] | str | Path,
+) -> dict[str, list[dict[str, Any]]]:
+    """Join Path B episode outcomes with captured token IDs and log-probs, grouped by ``task_spec``.
+
+    * Joins on ``(episode_id, attempt)``, keeping only the winning attempt reported by the episode
+      and ignoring earlier failed/retried attempts.
+    * Drops episodes whose ``reward is None`` (never turns ungraded episodes into ``0.0``) or that
+      have no captured calls.
+    * Sorts each episode's calls by ``call_seq`` and groups aligned samples by ``task_spec``.
+    """
+    calls_by_key: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+    for row in _load_capture_rows(capture_rows):
+        episode_id = row.get("episode_id")
+        if not episode_id:
+            continue
+        attempt = int(row.get("attempt") or row.get("attempt_number") or 1)
+        calls_by_key[(str(episode_id), attempt)].append(row)
+
+    for key in calls_by_key:
+        calls_by_key[key].sort(
+            key=lambda item: int(item.get("call_seq") or item.get("call_index") or 0)
+        )
+
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ep in _extract_episodes(run_episodes):
+        reward = ep.get("reward")
+        if reward is None:
+            continue
+        episode_id = ep.get("episode_id") or ep.get("id")
+        if not episode_id:
+            continue
+        attempt = int(
+            ep.get("attempt_number")
+            or ep.get("attempt")
+            or ep.get("scenario_attempt")
+            or 1
+        )
+        calls = calls_by_key.get((str(episode_id), attempt), [])
+        if not calls:
+            continue
+
+        task_spec = str(
+            ep.get("task_spec")
+            or ep.get("task")
+            or ep.get("scenario_key")
+            or ep.get("task_id")
+            or "default"
+        )
+        first_prompt = calls[0].get("prompt_token_ids")
+        flat_completion: list[int] = []
+        flat_logprobs: list[float] = []
+        has_completion = False
+        has_logprobs = True
+        for call in calls:
+            c_ids = call.get("completion_token_ids")
+            lps = call.get("logprobs")
+            if isinstance(c_ids, list):
+                has_completion = True
+                flat_completion.extend(int(t) for t in c_ids)
+            if isinstance(lps, list):
+                flat_logprobs.extend(float(lp) for lp in lps)
+            else:
+                has_logprobs = False
+
+        grouped[task_spec].append(
+            {
+                "episode_id": str(episode_id),
+                "attempt": attempt,
+                "task_spec": task_spec,
+                "reward": float(reward),
+                "calls": calls,
+                "prompt_token_ids": list(first_prompt)
+                if isinstance(first_prompt, list)
+                else None,
+                "completion_token_ids": flat_completion if has_completion else None,
+                "logprobs": flat_logprobs
+                if (has_completion and has_logprobs)
+                else None,
+            }
+        )
+
+    return dict(grouped)
+
+
+def make_path_b_rollout_func(
+    environment: str,
+    *,
+    proxy: PolicyCaptureProxy,
+    policy_base_url: str,
+    policy_api_key: str = "local-policy-token",
+    trials: int = 4,
+    poll_interval: float = 5.0,
+    timeout: float = 3600.0,
+    sdk_options: Mapping[str, Any] | None = None,
+) -> Callable[[list[str], Any], dict[str, list[Any]]]:
+    """Build a TRL-compatible ``rollout_func(prompts, trainer)`` for Path B hosted-agent runs."""
+    options = dict(sdk_options or {})
+
+    def rollout_func(prompts: list[str], trainer: Any = None) -> dict[str, list[Any]]:
+        del trainer
+        proxy.clear()
+        task_specs = list(dict.fromkeys(str(p) for p in prompts))
+        run = sdk.start_run(
+            environment,
+            policy_base_url=policy_base_url,
+            policy_api_key=policy_api_key,
+            tasks=task_specs,
+            trials=trials,
+            **options,
+        )
+        run_id = str(run["run_id"])
+        deadline = time.monotonic() + timeout
+        episodes_payload: dict[str, Any] = run
+        while True:
+            episodes_payload = sdk.run_episodes(run_id, **options)
+            state = str(episodes_payload.get("state") or "")
+            if state in {"completed", "failed", "canceled", "cancelled"}:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Path B run {run_id} did not finish within {timeout}s"
+                )
+            time.sleep(poll_interval)
+
+        batch = build_grpo_batch(episodes_payload, proxy.records())
+        prompt_ids: list[list[int]] = []
+        completion_ids: list[list[int]] = []
+        logprobs: list[list[float]] = []
+        rewards: list[float] = []
+        for task_spec in task_specs:
+            for sample in batch.get(task_spec, []):
+                if (
+                    sample["prompt_token_ids"] is None
+                    or sample["completion_token_ids"] is None
+                    or sample["logprobs"] is None
+                ):
+                    continue
+                prompt_ids.append(sample["prompt_token_ids"])
+                completion_ids.append(sample["completion_token_ids"])
+                logprobs.append(sample["logprobs"])
+                rewards.append(sample["reward"])
+        return {
+            "prompt_ids": prompt_ids,
+            "completion_ids": completion_ids,
+            "logprobs": logprobs,
+            "rewards": rewards,
+        }
+
+    return rollout_func
+
+
+__all__ = [
+    "ATTEMPT_HEADER",
+    "CALL_SEQ_HEADER",
+    "EPISODE_HEADER",
+    "PolicyCaptureProxy",
+    "build_grpo_batch",
+    "make_path_b_rollout_func",
+]

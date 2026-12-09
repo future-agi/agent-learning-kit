@@ -705,6 +705,7 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     # retirement (C3 §7 decision 2).
     "voice_dispatch_unacknowledged": FailureDomain.INFRASTRUCTURE,
     "target_agent_failed": FailureDomain.AGENT,
+    "policy_bypassed": FailureDomain.AGENT,
     "target_agent_stalled": FailureDomain.AGENT,
     "target_agent_tool_failed": FailureDomain.AGENT,
     "simulator_stalled": FailureDomain.SIMULATOR,
@@ -2172,6 +2173,33 @@ def _takes_keyword(fn: Any, keyword: str) -> bool:
     )
 
 
+def _resolve_attempt_offset(attempt_offset: int | None) -> int:
+    if attempt_offset is not None:
+        if (
+            isinstance(attempt_offset, bool)
+            or not isinstance(attempt_offset, int)
+            or attempt_offset < 0
+        ):
+            raise ValueError(
+                f"attempt_offset must be a non-negative integer, got {attempt_offset!r}"
+            )
+        return attempt_offset
+    raw = os.environ.get("FI_HARNESS_ATTEMPT_OFFSET", "").strip()
+    if not raw:
+        return 0
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"FI_HARNESS_ATTEMPT_OFFSET must be a non-negative integer, got {raw!r}"
+        ) from exc
+    if parsed < 0:
+        raise ValueError(
+            f"FI_HARNESS_ATTEMPT_OFFSET must be a non-negative integer, got {raw!r}"
+        )
+    return parsed
+
+
 class HostedScheduler:
     """Drains a job's scenario list across a `WorldPool`, one asyncio task per scenario — lease()
     blocking when the pool is saturated is what caps concurrency at W, so nothing here re-derives
@@ -2199,7 +2227,9 @@ class HostedScheduler:
         benchmark_agent_driver: Callable[..., Any] | None = None,
         benchmark_user_simulator_driver: Callable[..., Any] | None = None,
         simulated_sites: Sequence[Mapping[str, Any]] | None = None,
+        attempt_offset: int | None = None,
     ) -> None:
+        self._attempt_offset = _resolve_attempt_offset(attempt_offset)
         self._pool = pool
         self._simulated_sites = (
             [dict(item) for item in simulated_sites]
@@ -2855,11 +2885,12 @@ class HostedScheduler:
                     ),
                     what="scenario_retried",
                 )
+            external_attempt = self._attempt_offset + attempt
             await self._emit(
                 self._outbound.scenario_started(
                     scenario_key=scenario.scenario_key,
                     world_index=world_index,
-                    scenario_attempt=attempt,
+                    scenario_attempt=external_attempt,
                 ),
                 what="scenario_started",
             )
@@ -2870,7 +2901,7 @@ class HostedScheduler:
             # A retry reuses the call execution, so the relay's count still holds the attempts before this one.
             policy_calls_before = self._pool.policy_calls(episode) if episode else None
             call_file = _write_call_file(
-                self._pool.call_file(world_index), episode, attempt=attempt
+                self._pool.call_file(world_index), episode, attempt=external_attempt
             )
             try:
                 try:
@@ -2894,7 +2925,7 @@ class HostedScheduler:
                         world,
                         runtime,
                         world_index,
-                        attempt=attempt,
+                        attempt=external_attempt,
                         context=context,
                     )
             finally:
@@ -2918,7 +2949,7 @@ class HostedScheduler:
                     receipt = ResultReceipt(
                         scenario_key=scenario.scenario_key,
                         scenario_id=scenario.scenario_id,
-                        scenario_attempt=attempt,
+                        scenario_attempt=external_attempt,
                         world_index=world_index,
                         status="errored",
                         sub_goals=outcome.sub_goals,
@@ -2933,7 +2964,7 @@ class HostedScheduler:
                 # R3: attempt 1's outcome, carried forward so either exit below that never gets to
                 # start attempt 2 can still report it instead of losing it to skipped-synthesis.
                 pending = _PendingRetryReceipt(
-                    world_index=world_index, attempt=attempt, outcome=outcome
+                    world_index=world_index, attempt=external_attempt, outcome=outcome
                 )
                 # A retry normally moves to another world.  With an effective one-world pool,
                 # excluding the only world makes the promised retry impossible: lease() raises
@@ -3865,7 +3896,21 @@ class HostedScheduler:
         calls = self._pool.policy_calls(episode)
         if calls is None:
             return outcome
-        return replace(outcome, call=replace(outcome.call, policy_calls=calls - before))
+        attempt_calls = calls - before
+        updated_call = replace(outcome.call, policy_calls=attempt_calls)
+        if attempt_calls == 0 and outcome.failure is None:
+            return replace(
+                outcome,
+                status="errored",
+                evaluations=(),
+                call=updated_call,
+                failure=_failure(
+                    "policy_bypassed",
+                    "Agent replied in policy mode with 0 calls to the policy relay; "
+                    "configure the agent's OpenAI-compatible client to use OPENAI_BASE_URL and OPENAI_API_KEY.",
+                ),
+            )
+        return replace(outcome, call=updated_call)
 
     @staticmethod
     def _call_summary(outcome: CallOutcome | None) -> CallSummary | None:

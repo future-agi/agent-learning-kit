@@ -19,7 +19,7 @@ import re
 import secrets
 import threading
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -34,14 +34,76 @@ _PIECE = 65536
 _MAX_REQUEST_BYTES = 32 * 1024 * 1024
 _MAX_CHUNK_LINE = 65537
 _HEX_SIZE = re.compile(rb"[0-9a-fA-F]+")
-_MODEL_PROVIDERS = (
-    r"OPENAI|AZURE_OPENAI|ANTHROPIC|LLM|MODEL|GATEWAY|AGENTCC|GEMINI|GOOGLE_GENAI|MISTRAL"
-    r"|GROQ|COHERE|DEEPSEEK|OPENROUTER|LITELLM|TOGETHER|FIREWORKS|XAI|PERPLEXITY"
+_OPENAI_COMPAT_PROVIDERS = (
+    r"OPENAI|AZURE_OPENAI|LITELLM|LITELLM_PROXY|OPENROUTER|DEEPSEEK|GROQ"
+    r"|TOGETHER|TOGETHERAI|FIREWORKS|MISTRAL|XAI|PERPLEXITY"
 )
+_EXACT_GATEWAY_PREFIXES = r"GATEWAY|AGENTCC|LLM|MODEL"
 _MODEL_BASE_URL_ALIAS = re.compile(
-    rf"(?:[A-Z0-9]+_)*(?:{_MODEL_PROVIDERS})_(?:API_)?(?:BASE_URL|BASE|ENDPOINT|URL|HOST)"
+    rf"(?:(?:{_OPENAI_COMPAT_PROVIDERS})_(?:API_)?(?:BASE_URL|BASE|ENDPOINT))"
+    rf"|(?:(?:{_EXACT_GATEWAY_PREFIXES})_(?:BASE_URL|API_BASE))"
 )
-_MODEL_API_KEY_ALIAS = re.compile(rf"(?:[A-Z0-9]+_)*(?:{_MODEL_PROVIDERS})_API_KEY")
+_MODEL_API_KEY_ALIAS = re.compile(
+    rf"(?:(?:{_OPENAI_COMPAT_PROVIDERS})|{_EXACT_GATEWAY_PREFIXES})_API_KEY"
+)
+_NON_POLICY_LLM_ENV_EXACT = frozenset(
+    {
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "VERTEX_AI_PROJECT",
+        "VERTEX_AI_LOCATION",
+        "VERTEXAI_PROJECT",
+        "VERTEXAI_LOCATION",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "BEDROCK_API_KEY",
+        "COHERE_API_KEY",
+        "CO_API_KEY",
+        "HUGGINGFACEHUB_API_TOKEN",
+        "HF_TOKEN",
+        "REPLICATE_API_TOKEN",
+        "AI21_API_KEY",
+        "VOYAGE_API_KEY",
+        "AZURE_API_KEY",
+        "AZURE_API_BASE",
+        "OPENAI_ORG_ID",
+        "OPENAI_ORGANIZATION",
+        "OPENAI_PROJECT",
+    }
+)
+
+
+def is_non_policy_llm_env(name: str) -> bool:
+    """Whether ``name`` is a non-policy LLM credential or provider base URL to strip in policy mode."""
+    upper = name.upper()
+    return (
+        upper in _NON_POLICY_LLM_ENV_EXACT
+        or bool(_MODEL_BASE_URL_ALIAS.fullmatch(upper))
+        or bool(_MODEL_API_KEY_ALIAS.fullmatch(upper))
+    )
+
+
+def strip_non_policy_llm_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    """Return a copy of ``env`` with non-policy LLM credentials and provider base URLs removed."""
+    if not env:
+        return {}
+    return {
+        key: value for key, value in env.items() if not is_non_policy_llm_env(str(key))
+    }
+
+
 # Never forwarded: the hop to this relay, the agent's local token, a label the agent tried to set itself, and the
 # body's framing, which is sent again for the body as read.
 _DROPPED_REQUEST = frozenset(
@@ -157,6 +219,15 @@ class PolicyRelay:
             "OPENAI_BASE_URL": self.url,
             "OPENAI_API_BASE": self.url,
             "OPENAI_API_KEY": self._token,
+            "LITELLM_PROXY_API_BASE": self.url,
+            "LITELLM_PROXY_API_KEY": self._token,
+            "LITELLM_API_BASE": self.url,
+            "LITELLM_API_KEY": self._token,
+            "LLM_BASE_URL": self.url,
+            "LLM_API_BASE": self.url,
+            "LLM_API_KEY": self._token,
+            "OPENROUTER_BASE_URL": self.url,
+            "OPENROUTER_API_KEY": self._token,
         }
         for raw_name in agent_env_names:
             name = str(raw_name)
@@ -403,4 +474,11 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-__all__ = ["ATTEMPT_HEADER", "CALL_SEQ_HEADER", "EPISODE_HEADER", "PolicyRelay"]
+__all__ = [
+    "ATTEMPT_HEADER",
+    "CALL_SEQ_HEADER",
+    "EPISODE_HEADER",
+    "PolicyRelay",
+    "is_non_policy_llm_env",
+    "strip_non_policy_llm_env",
+]

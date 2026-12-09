@@ -786,10 +786,222 @@ def test_policy_relay_url_mode_path_and_header(trainer, call_file: Path) -> None
         assert answer.status == 200
         connection.close()
         seen = trainer.seen[-1]
-        assert seen["path"] == "/trainer/v1/fi/ep-99%2Fsub/2/v1/chat/completions?stream=false"
+        assert (
+            seen["path"]
+            == "/trainer/v1/fi/ep-99%2Fsub/2/v1/chat/completions?stream=false"
+        )
         lower_headers = {k.lower(): v for k, v in seen["headers"].items()}
         assert lower_headers[EPISODE_HEADER.lower()] == "ep-99/sub"
         assert lower_headers[ATTEMPT_HEADER.lower()] == "2"
         assert lower_headers[CALL_SEQ_HEADER.lower()] == "1"
     finally:
         path_relay.close()
+
+
+def test_b1a_policy_mode_strips_non_policy_llm_env_and_protects_non_model_urls(
+    relay,
+) -> None:
+    from fi.alk.harness.policy_relay import (
+        is_non_policy_llm_env,
+        strip_non_policy_llm_env,
+    )
+
+    raw_env = {
+        "GEMINI_API_KEY": "gem-secret",
+        "ANTHROPIC_API_KEY": "ant-secret",
+        "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/adc.json",
+        "AWS_SECRET_ACCESS_KEY": "aws-secret",
+        "OPENAI_API_KEY": "sk-real",
+        "LITELLM_API_BASE": "https://litellm.example/v1",
+        "GATEWAY_BASE_URL": "https://gateway.example/v1",
+        "PAYMENT_GATEWAY_URL": "https://pay.example/v1",
+        "TOOLS_GATEWAY_URL": "https://tools.example/v1",
+        "EMBEDDING_MODEL_URL": "https://embed.example/v1",
+        "MODEL_HOST": "gpu:8000",
+        "PAYMENT_GATEWAY_API_KEY": "pay-key",
+        "SMS_GATEWAY_API_KEY": "sms-key",
+        "DATABASE_URL": "postgres://db/app",
+        "FI_BASE_URL": "https://api.futureagi.com",
+        "FI_API_KEY": "fi-key",
+    }
+    assert is_non_policy_llm_env("GEMINI_API_KEY")
+    assert not is_non_policy_llm_env("PAYMENT_GATEWAY_URL")
+    assert not is_non_policy_llm_env("TOOLS_GATEWAY_URL")
+    assert not is_non_policy_llm_env("EMBEDDING_MODEL_URL")
+    assert not is_non_policy_llm_env("MODEL_HOST")
+
+    stripped = strip_non_policy_llm_env(raw_env)
+    for gone in (
+        "GEMINI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "AWS_SECRET_ACCESS_KEY",
+        "OPENAI_API_KEY",
+        "LITELLM_API_BASE",
+        "GATEWAY_BASE_URL",
+    ):
+        assert gone not in stripped
+    for kept in (
+        "PAYMENT_GATEWAY_URL",
+        "TOOLS_GATEWAY_URL",
+        "EMBEDDING_MODEL_URL",
+        "MODEL_HOST",
+        "PAYMENT_GATEWAY_API_KEY",
+        "SMS_GATEWAY_API_KEY",
+        "DATABASE_URL",
+        "FI_BASE_URL",
+        "FI_API_KEY",
+    ):
+        assert stripped[kept] == raw_env[kept]
+
+    env = relay.environment(raw_env.keys())
+    for key in (
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "LITELLM_PROXY_API_BASE",
+        "LITELLM_API_BASE",
+        "LLM_BASE_URL",
+        "LLM_API_BASE",
+        "OPENROUTER_BASE_URL",
+        "GATEWAY_BASE_URL",
+    ):
+        assert env[key] == relay.url
+    for key in (
+        "OPENAI_API_KEY",
+        "LITELLM_PROXY_API_KEY",
+        "LITELLM_API_KEY",
+        "LLM_API_KEY",
+        "OPENROUTER_API_KEY",
+    ):
+        assert env[key] == relay._token
+    for untouched in (
+        "PAYMENT_GATEWAY_URL",
+        "TOOLS_GATEWAY_URL",
+        "EMBEDDING_MODEL_URL",
+        "MODEL_HOST",
+        "PAYMENT_GATEWAY_API_KEY",
+        "SMS_GATEWAY_API_KEY",
+        "DATABASE_URL",
+        "FI_BASE_URL",
+        "FI_API_KEY",
+    ):
+        assert untouched not in env
+
+
+def test_b1a_spawn_world_processes_strips_and_redirects_all_agent_owned_processes(
+    monkeypatch, tmp_path: Path, trainer
+) -> None:
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+
+    captured_calls: list[dict[str, object]] = []
+
+    def fake_spawn(process, **kwargs):
+        captured_calls.append(
+            {
+                "name": process.name,
+                "user": process.user,
+                "build_environment": dict(process.build_environment or {}),
+                "environment": dict(process.environment or {}),
+                "secret_values": dict(kwargs.get("secret_values") or {}),
+                "customer_code_environment": dict(
+                    kwargs.get("customer_code_environment") or {}
+                ),
+                "egress_environment": dict(kwargs.get("egress_environment") or {}),
+            }
+        )
+        return SimpleNamespace(name=process.name)
+
+    monkeypatch.setattr(pr, "spawn_source_process", fake_spawn)
+    monkeypatch.setattr(pr, "world_browser_environment", lambda *args, **kwargs: {})
+    monkeypatch.setattr(pr, "_egress_environment", lambda *args, **kwargs: {})
+
+    agent_proc = SourceProcess(
+        name="agent",
+        user=ProcessUser.SVC_AGENT,
+        working_directory=".",
+        run_command=["python", "app.py"],
+        build_environment={"GEMINI_API_KEY": "build-gem", "APP_ENV": "prod"},
+        environment={
+            "ANTHROPIC_API_KEY": "env-ant",
+            "PAYMENT_GATEWAY_URL": "https://pay.test",
+        },
+    )
+    tools_proc = SourceProcess(
+        name="agent-tools",
+        user=ProcessUser.SVC_TOOLS,
+        working_directory=".",
+        run_command=["python", "tools.py"],
+        environment={"OPENAI_API_KEY": "sk-tools", "TOOLS_FLAG": "1"},
+    )
+    door_proc = SourceProcess(
+        name="world-door",
+        user=ProcessUser.SVC_DOOR,
+        working_directory=".",
+        run_command=["python", "door.py"],
+        environment={"OPENAI_API_KEY": "sk-door"},
+    )
+    manifest = SimpleNamespace(
+        processes=[agent_proc, tools_proc, door_proc],
+        metadata={},
+    )
+    context = SimpleNamespace(
+        work_directory=tmp_path,
+        job_id="job-1",
+        dispatch_id="disp-1",
+        port_plan=SimpleNamespace(
+            is_job_shared=lambda _n: False, port_for=lambda _n, _w: 9000
+        ),
+        secret_values={"GEMINI_API_KEY": "sec-gem", "OTHER_SECRET": "keep"},
+        secret_purposes={},
+        customer_code_environment={"GOOGLE_API_KEY": "cust-goog", "CUSTOM_FLAG": "yes"},
+        policy_endpoint=(trainer.url, TRAINER_KEY),
+        policy_episode_path_routing=False,
+        policy_relays={},
+        local_auth_values={},
+        local_auth_redactions={},
+        site_keys={},
+        credentials={},
+        runner=None,
+        user_resolver=None,
+        require_declared_user=False,
+        chown=None,
+        prober=None,
+    )
+    monkeypatch.setattr(pr, "build_endpoints", lambda *args, **kwargs: {})
+    monkeypatch.setattr(pr, "configuration_addresses_from_endpoints", lambda _e: {})
+    monkeypatch.setattr(
+        pr, "_topological_order", lambda _m: ["agent", "agent-tools", "world-door"]
+    )
+    try:
+        pr.spawn_world(
+            manifest,
+            world_index=0,
+            context=context,
+        )
+        by_name = {entry["name"]: entry for entry in captured_calls}
+        for agent_name in ("agent", "agent-tools"):
+            entry = by_name[agent_name]
+            assert "GEMINI_API_KEY" not in entry["secret_values"]
+            assert entry["secret_values"]["OTHER_SECRET"] == "keep"
+            assert "GOOGLE_API_KEY" not in entry["customer_code_environment"]
+            assert entry["customer_code_environment"]["CUSTOM_FLAG"] == "yes"
+            assert "GEMINI_API_KEY" not in entry["build_environment"]
+            assert "ANTHROPIC_API_KEY" not in entry["environment"]
+            assert "OPENAI_API_KEY" not in entry["environment"]
+            assert (
+                entry["egress_environment"]["OPENAI_BASE_URL"]
+                == context.policy_relays[0].url
+            )
+            assert (
+                entry["egress_environment"]["LITELLM_PROXY_API_BASE"]
+                == context.policy_relays[0].url
+            )
+        assert (
+            by_name["agent"]["environment"]["PAYMENT_GATEWAY_URL"] == "https://pay.test"
+        )
+        assert by_name["agent-tools"]["environment"]["TOOLS_FLAG"] == "1"
+        assert by_name["world-door"]["environment"]["OPENAI_API_KEY"] == "sk-door"
+        assert "OPENAI_BASE_URL" not in by_name["world-door"]["egress_environment"]
+    finally:
+        for one in context.policy_relays.values():
+            one.close()

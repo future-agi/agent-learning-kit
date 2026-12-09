@@ -6255,3 +6255,133 @@ def test_non_site_job_still_runs_when_start_differs() -> None:
         await pool.close()
 
     asyncio.run(scenario())
+
+
+def test_b1c_policy_bypassed_when_zero_relay_calls_in_policy_mode() -> None:
+    counts = {"call-bypass": 0, "call-ok": 0}
+
+    class Provisioner(FakeProvisioner):
+        def policy_calls(self, episode: str) -> int:
+            return counts.get(episode, 0)
+
+    class Runner(FakeCallRunner):
+        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+            if scenario.call_execution_id == "call-ok":
+                counts["call-ok"] += 2
+            return await super().run(scenario, runtime)
+
+    async def scenario() -> hs.RunResult:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, provisioner=Provisioner(1), outbound=outbound)
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(
+                {
+                    "s-bypass": _call_outcome(turns=1),
+                    "s-ok": _call_outcome(turns=1),
+                }
+            ),
+            outbound=outbound,
+            job_seed=1,
+        )
+        scenarios = [
+            FakeScenario(
+                "s-bypass",
+                "id-bypass",
+                sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                call_execution_id="call-bypass",
+                requires_tool_evidence=False,
+            ),
+            FakeScenario(
+                "s-ok",
+                "id-ok",
+                sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                call_execution_id="call-ok",
+                requires_tool_evidence=False,
+            ),
+        ]
+        result = await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
+        await pool.close()
+        return result
+
+    result = asyncio.run(scenario())
+    by_key = {receipt.scenario_key: receipt for receipt in result.receipts}
+    bypassed = by_key["s-bypass"]
+    assert bypassed.status == "errored"
+    assert bypassed.failure is not None
+    assert bypassed.failure.code == "policy_bypassed"
+    assert "OPENAI_BASE_URL" in bypassed.failure.message
+    assert bypassed.call is not None
+    assert bypassed.call.policy_calls == 0
+
+    ok = by_key["s-ok"]
+    assert ok.status == "passed"
+    assert ok.failure is None
+    assert ok.call is not None
+    assert ok.call.policy_calls == 2
+
+
+def test_b3_attempt_offset_writes_offset_to_call_file_and_receipt(
+    monkeypatch, tmp_path: Path
+) -> None:
+    seen_call_files: list[str] = []
+
+    class Runner(FakeCallRunner):
+        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+            call_file = tmp_path / "worlds" / f"w{runtime.world_index}" / "simulation_call_execution_id"
+            seen_call_files.append(call_file.read_text(encoding="utf-8"))
+            return await super().run(scenario, runtime)
+
+    async def scenario(offset: int | None) -> hs.RunResult:
+        (tmp_path / "worlds" / "w0").mkdir(parents=True, exist_ok=True)
+        outbound = FakeOutbound()
+        pool = hs.WorldPool(
+            FakeProvisioner(1),
+            bundle=object(),
+            source=tmp_path / "source",
+            bundle_dir=tmp_path / "bundle",
+            work_directory=tmp_path,
+            instances=1,
+            outbound=outbound,
+        )
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner({"s1": _call_outcome(turns=1)}),
+            outbound=outbound,
+            job_seed=1,
+            attempt_offset=offset,
+        )
+        result = await asyncio.wait_for(
+            scheduler.run(
+                [
+                    FakeScenario(
+                        "s1",
+                        "id-1",
+                        sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                        call_execution_id="ep-replay-1",
+                        requires_tool_evidence=False,
+                    )
+                ]
+            ),
+            timeout=5.0,
+        )
+        await pool.close()
+        return result
+
+    res_explicit = asyncio.run(scenario(2))
+    assert seen_call_files[-1] == "ep-replay-1\n3"
+    assert res_explicit.receipts[0].scenario_attempt == 3
+
+    monkeypatch.setenv("FI_HARNESS_ATTEMPT_OFFSET", "4")
+    res_env = asyncio.run(scenario(None))
+    assert seen_call_files[-1] == "ep-replay-1\n5"
+    assert res_env.receipts[0].scenario_attempt == 5
+
+    monkeypatch.delenv("FI_HARNESS_ATTEMPT_OFFSET", raising=False)
+    res_default = asyncio.run(scenario(None))
+    assert seen_call_files[-1] == "ep-replay-1\n1"
+    assert res_default.receipts[0].scenario_attempt == 1

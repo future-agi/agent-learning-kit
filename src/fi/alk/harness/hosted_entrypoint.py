@@ -3289,6 +3289,13 @@ async def run_job(
             benchmark_expected_suite_digest=benchmark_expected_suite_digest,
             benchmark_agent_driver=benchmark_agent_driver,
             benchmark_user_simulator_driver=benchmark_user_simulator_driver,
+            attempt_offset=(
+                job.metadata.get("attempt_offset")
+                if isinstance(getattr(job, "metadata", None), dict)
+                and isinstance(job.metadata.get("attempt_offset"), int)
+                and not isinstance(job.metadata.get("attempt_offset"), bool)
+                else None
+            ),
         )
         result: RunResult = await scheduler.run(scenarios)
 
