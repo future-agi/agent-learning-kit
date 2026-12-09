@@ -70,6 +70,7 @@ dependencies = [
   "typer>=0.9.0,<1.0.0",
   "jmespath>=1.1.0",
   "jinja2>=3.1.6",
+  "wcmatch>=10,<11",
 ]
 
 [project.optional-dependencies]

@@ -30,6 +30,8 @@ from urllib.parse import urlsplit
 import yaml
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import Version
+from wcmatch import glob
+from wcmatch._wcparse import PatternLimitException
 
 from .actors import (
     ACTOR_RULES_FILE,
@@ -1810,6 +1812,40 @@ def _node_startup_files(root: Path, command: Sequence[str]) -> list[str]:
     return files
 
 
+def _npm_workspace_member(manifest: dict[str, Any], directory: Path) -> bool:
+    """Check the launch directory against npm workspace globs without walking or running source."""
+    patterns = manifest.get("workspaces", [])
+    if isinstance(patterns, dict):
+        patterns = patterns.get("packages")
+    if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+        raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+    if "node_modules" in directory.parts:
+        return False
+
+    flags = glob.GLOBSTAR | glob.BRACE | glob.EXTGLOB | glob.FORCEUNIX
+    path = directory.as_posix() + "/"
+    included = False
+    excluded: list[str] = []
+    try:
+        for raw in patterns:
+            positive = raw.lstrip("!")
+            pattern = re.sub(r"^\.?/+", "", positive.replace("\\", "/"))
+            if (len(raw) - len(positive)) % 2:
+                excluded.append(pattern)
+            else:
+                # npm drops a prior exclusion when a later positive pattern matches it.
+                excluded = [
+                    p for p in excluded if not glob.globmatch(pattern, p, flags=flags)
+                ]
+                included |= glob.globmatch(path, pattern, flags=flags)
+        return included and not any(
+            glob.globmatch(path, p, flags=flags) for p in excluded
+        )
+    except (PatternLimitException, RecursionError) as exc:
+        # Don't admit a package when we cannot resolve its ancestor's workspace declaration.
+        raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED) from exc
+
+
 def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     """v1 Node: one npm package at the launch folder, installed from its own package-lock.json."""
     command = list(kwargs.get("run_override") or [])
@@ -1848,8 +1884,8 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
             not has_lock and any((parent / name).exists() for name in _NODE_PARENT_LOCKS)
         ):
             raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
-        if (parent / "package.json").is_file() and "workspaces" in _node_manifest(
-            parent / "package.json"
+        if (parent / "package.json").is_file() and _npm_workspace_member(
+            _node_manifest(parent / "package.json"), root.relative_to(parent)
         ):
             raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
     if "packageManager" not in manifest:
