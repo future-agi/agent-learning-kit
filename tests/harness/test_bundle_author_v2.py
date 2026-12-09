@@ -11246,3 +11246,119 @@ def test_a_native_agent_reaches_its_tools_server_through_the_proxy_whatever_is_s
     got = spawning._spawned_environment(agent, tmp_path, values)
 
     assert got["LEDGER_URL"] == "http://localhost:15101"
+
+
+_ALEMBIC_INIT_REVISION = (
+    'revision = "r1"\n'
+    "down_revision = None\n"
+    "def upgrade():\n"
+    '    op.create_table("user", sa.Column("id", sa.Integer(), primary_key=True), sa.Column("email", sa.String(), nullable=False))\n'
+)
+
+_ALEMBIC_JSONB_REVISION = (
+    'revision = "r2"\n'
+    'down_revision = "r1"\n'
+    "def upgrade():\n"
+    '    op.add_column("user", sa.Column("prefs", postgresql.JSONB(), nullable=True))\n'
+)
+
+
+def _write_alembic_repo(root: Path, *, prefix: str = "", include_r2: bool = False) -> Path:
+    versions = root / prefix / "alembic" / "versions" if prefix else root / "alembic" / "versions"
+    versions.mkdir(parents=True, exist_ok=True)
+    (versions / "001_init.py").write_text(_ALEMBIC_INIT_REVISION, encoding="utf-8")
+    if include_r2:
+        (versions / "002_prefs.py").write_text(_ALEMBIC_JSONB_REVISION, encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize(
+    "schema_from",
+    ["alembic/versions/001_init.py", "alembic/", "alembic/versions", ""],
+)
+def test_alembic_source_schema_discovery_forms(tmp_path: Path, schema_from: str) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
+
+    repo = _write_alembic_repo(tmp_path / "repo", include_r2=True)
+    contract = {"data_store": {"kind": "postgres", "schema_from": schema_from}}
+    artifacts = _source_schema_artifacts(repo, contract=contract)
+    assert [a.relative_path for a in artifacts] == [
+        "alembic/versions/001_init.py",
+        "alembic/versions/002_prefs.py",
+    ]
+    assert 'CREATE TABLE "user"' in artifacts[0].sql
+    assert 'ALTER TABLE "user" ADD COLUMN "prefs" JSONB;' in artifacts[1].sql
+
+
+def test_alembic_discovery_respects_subfolder_precedence_and_sqlite_gate(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
+
+    repo = _write_alembic_repo(tmp_path / "repo")
+    _write_alembic_repo(repo, prefix="agents/a")
+    sub_artifacts = _source_schema_artifacts(
+        repo,
+        contract={"data_store": {"kind": "postgres"}, "runtime": {"source_subfolder": "agents/a"}},
+    )
+    assert [a.relative_path for a in sub_artifacts] == ["agents/a/alembic/versions/001_init.py"]
+
+    # SQLite-kind store skips Alembic.
+    assert _source_schema_artifacts(repo, contract={"data_store": {"kind": "sqlite"}}) == []
+
+    # Alembic outranks README fenced SQL; .sql outranks Alembic.
+    (repo / "README.md").write_text("```sql\nCREATE TABLE readme_only (id INT);\n```\n", encoding="utf-8")
+    alembic_over_readme = _source_schema_artifacts(repo, contract={"data_store": {"kind": "postgres"}})
+    assert alembic_over_readme[0].relative_path == "alembic/versions/001_init.py"
+
+    (repo / "schema.sql").write_text("CREATE TABLE sql_wins (id INT);\n", encoding="utf-8")
+    sql_over_alembic = _source_schema_artifacts(repo, contract={"data_store": {"kind": "postgres"}})
+    assert [a.relative_path for a in sql_over_alembic] == ["schema.sql"]
+
+
+def test_alembic_missing_declared_and_unsupported_fail_closed(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("```sql\nCREATE TABLE fallback (id INT);\n```\n", encoding="utf-8")
+    with pytest.raises(BundleAuthorError, match="source_schema_missing"):
+        _source_schema_artifacts(
+            repo, contract={"data_store": {"kind": "postgres", "schema_from": "alembic/versions/missing.py"}}
+        )
+
+    versions = repo / "alembic" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "001_bad.py").write_text(
+        'revision = "r1"\ndown_revision = None\ndef upgrade():\n    if True:\n        pass\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="source_schema_alembic_unsupported"):
+        _source_schema_artifacts(repo, contract={"data_store": {"kind": "postgres"}})
+
+
+def test_alembic_satisfies_generic_postgres_seed_and_declared_json_columns(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _generic_postgres_seed_artifacts, declared_json_columns
+
+    repo = _write_alembic_repo(tmp_path / "repo", include_r2=True)
+    authoring = tmp_path / "authoring"
+    staging = tmp_path / "staging"
+    (staging / "seed").mkdir(parents=True)
+    authoring.mkdir()
+    with sqlite3.connect(authoring / "world.sqlite") as conn:
+        conn.execute('CREATE TABLE "user" (id INTEGER PRIMARY KEY, email TEXT NOT NULL, prefs TEXT)')
+        conn.execute("INSERT INTO \"user\" VALUES (1, 'a@example.com', '{}')")
+    contract = {
+        "data_store": {"kind": "postgres", "schema_from": "alembic/versions/001_init.py"},
+        "tools": [{"name": "lookup_user", "args": ["email"]}],
+    }
+
+    seed_files, world_files, adopted = _generic_postgres_seed_artifacts(
+        authoring, staging, source=repo, contract=contract, prefix=""
+    )
+    assert seed_files == ["seed/source-schema.sql"]
+    assert world_files == ["seed/world.sqlite"]
+    assert "source/alembic/versions/001_init.py" in adopted
+    assert "source/alembic/versions/002_prefs.py" in adopted
+    ddl = (staging / "seed" / "source-schema.sql").read_text(encoding="utf-8")
+    assert 'CREATE TABLE "user"' in ddl
+    assert 'ALTER TABLE "user" ADD COLUMN "prefs" JSONB;' in ddl
+    assert declared_json_columns(repo, contract=contract) == {("user", "prefs")}
