@@ -174,6 +174,7 @@ def preflight_bundle(
     secret_refs: dict[str, str],
     allow_compose: bool = False,
     for_authoring: bool = False,
+    policy_endpoint: bool = False,
 ) -> None:
     """Run the complete §2e checklist against a sealed v2 bundle directory, in the contract's own
     numbered order. Raises ``PreflightError`` on the first violation; returns ``None`` when clean.
@@ -252,7 +253,9 @@ def preflight_bundle(
     if manifest.runtime.kind in {RuntimeKindV2.PROCESS, RuntimeKindV2.SCENARIOS_ONLY}:
         _verify_placeholder_vocabulary(manifest)  # 5
         _verify_no_root_build_commands(manifest)  # 5 (§2a)
-        _verify_secret_purposes(manifest, secret_refs)  # 5
+        _verify_secret_purposes(
+            manifest, secret_refs, policy_endpoint=policy_endpoint
+        )  # 5
         _verify_provider_lifecycle(manifest)  # 5
         _verify_provider_import(manifest)  # 5
         _verify_depends_on(manifest)  # 5
@@ -537,7 +540,10 @@ def _verify_no_root_build_commands(manifest: EnvironmentBundleV2) -> None:
 
 
 def _verify_secret_purposes(
-    manifest: EnvironmentBundleV2, secret_refs: dict[str, str]
+    manifest: EnvironmentBundleV2,
+    secret_refs: dict[str, str],
+    *,
+    policy_endpoint: bool = False,
 ) -> None:
     """§2b: both directions, scoped to `target_provider` only — `source_checkout` and any other
     gateway-only purpose never crosses into the guest (§0 step 3) and has nothing to claim here."""
@@ -601,8 +607,29 @@ def _verify_secret_purposes(
     connect_only_claims_target_provider = isinstance(connect_only, dict) and str(
         connect_only.get("connector") or ""
     ).lower() in {"vapi", "retell", "retell_chat", "livekit"}
+    has_policy_endpoint = policy_endpoint or (
+        SecretPurpose.POLICY_ENDPOINT.value in secret_refs.values()
+    )
+    non_agent_process_claims_target_provider = any(
+        SecretPurpose.TARGET_PROVIDER in process.secret_purposes
+        and process.user is not ProcessUser.SVC_AGENT
+        for process in manifest.processes
+        if isinstance(process, SourceProcess)
+    )
     guest_claims_target_provider = (
         process_claims_target_provider
+        or lifecycle_claims_target_provider
+        or provider_import_claims_target_provider
+        or connect_only_claims_target_provider
+    )
+    # On RL Path B, the platform omits the agent's model target_provider key so PolicyRelay supplies
+    # the loopback token instead; non-agent processes (e.g. svc-tools) still require theirs.
+    requires_target_provider_ref = (
+        (
+            non_agent_process_claims_target_provider
+            if has_policy_endpoint
+            else process_claims_target_provider
+        )
         or lifecycle_claims_target_provider
         or provider_import_claims_target_provider
         or connect_only_claims_target_provider
@@ -612,7 +639,7 @@ def _verify_secret_purposes(
             "secret_unclaimed",
             "a target_provider secret ref is not listed by any process",
         )
-    if guest_claims_target_provider and not ref_has_target_provider:
+    if requires_target_provider_ref and not ref_has_target_provider:
         raise PreflightError(
             "secret_missing",
             "a process or provider lifecycle requires target_provider secrets but the job "

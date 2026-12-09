@@ -2930,6 +2930,7 @@ async def run_job(
                 parallelism=parallelism,
                 secret_refs=secret_purposes,
                 allow_compose=broker_socket is not None,
+                policy_endpoint=bool((job.metadata or {}).get("policy_endpoint")),
             )
         except PreflightError as exc:
             return await _fail(

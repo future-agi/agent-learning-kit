@@ -1723,3 +1723,63 @@ def test_a_worker_channel_placeholder_is_accepted_beside_a_tool_proxy(tmp_path: 
 
     manifest = _build_bundle(tmp_path, body_overrides=mutate)
     assert preflight_bundle(tmp_path, manifest, parallelism=1, secret_refs=TARGET_PROVIDER_REFS) is None
+
+
+def test_path_b_allows_omitted_target_provider_secret_for_agent_process(
+    tmp_path: Path,
+) -> None:
+    manifest = _build_bundle(tmp_path)
+    assert (
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={"FI_POLICY_API_KEY": "policy_endpoint"},
+            policy_endpoint=True,
+        )
+        is None
+    )
+
+
+def test_path_b_still_requires_target_provider_secret_for_non_model_tool_process(
+    tmp_path: Path,
+) -> None:
+    def add_tool_process(body: dict[str, Any]) -> dict[str, Any]:
+        body["processes"].append(
+            {
+                "name": "tools-api",
+                "kind": "source",
+                "working_directory": ".",
+                "build_commands": [["pip", "install", "-r", "requirements.txt"]],
+                "run_command": ["python", "tools.py"],
+                "environment": {},
+                "secret_purposes": ["target_provider"],
+                "user": "svc-tools",
+                "depends_on": [],
+            }
+        )
+        return body
+
+    manifest = _build_bundle(tmp_path, body_overrides=add_tool_process)
+    with pytest.raises(PreflightError, match="secret_missing"):
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={"FI_POLICY_API_KEY": "policy_endpoint"},
+            policy_endpoint=True,
+        )
+
+
+def test_non_path_b_still_requires_target_provider_secret_for_agent_process(
+    tmp_path: Path,
+) -> None:
+    manifest = _build_bundle(tmp_path)
+    with pytest.raises(PreflightError, match="secret_missing"):
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={},
+            policy_endpoint=False,
+        )
