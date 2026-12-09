@@ -756,6 +756,7 @@ class FailureDomain(str, Enum):
     GRADING = "grading"
     ARTIFACT = "artifact"
     PLATFORM_SYNC = "platform_sync"
+    TRAINER = "trainer"
 
 
 class FailureCause(str, Enum):

@@ -3285,8 +3285,6 @@ async def run_job(
             )
             if isinstance(raw_rl_attempt, int) and not isinstance(raw_rl_attempt, bool) and raw_rl_attempt >= 1:
                 rl_attempt = raw_rl_attempt
-            elif raw_pe is not None:
-                rl_attempt = 1
         scheduler = HostedScheduler(
             pool=pool,
             world_factory=world_factory,

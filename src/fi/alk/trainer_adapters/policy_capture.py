@@ -804,8 +804,8 @@ def join_path_b_rollouts(
       ``completion_ids`` with ``0`` in ``env_mask`` and ``0.0`` in ``logprobs``, while model
       completion tokens carry ``1`` in ``env_mask`` and their captured ``logprobs``.
     * When ``expected_tasks`` is given (e.g. from ``rollout_func``), ungraded or missing episodes
-      are emitted as empty sequences with ``reward=0.0`` so sample count stays aligned with
-      ``expected_tasks`` and ``trials``.
+      are emitted as empty sequences with ``reward=None`` so sample count stays aligned with
+      ``expected_tasks`` and ``trials`` and TRL masks the pad rows via ``unscorable_mask``.
     """
     episode_list = list(
         episodes.get("episodes") or () if isinstance(episodes, Mapping) else episodes
@@ -814,7 +814,7 @@ def join_path_b_rollouts(
     completion_ids: list[list[int]] = []
     logprobs: list[list[float]] = []
     env_mask: list[list[int]] = []
-    rewards: list[float] = []
+    rewards: list[float | None] = []
 
     def _emit_episode(ep: Mapping[str, Any]) -> bool:
         if not _is_graded_episode(ep):
@@ -892,7 +892,7 @@ def join_path_b_rollouts(
                     completion_ids.append([])
                     logprobs.append([])
                     env_mask.append([])
-                    rewards.append(0.0)
+                    rewards.append(None)
     else:
         for ep in episode_list:
             _emit_episode(ep)

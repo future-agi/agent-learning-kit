@@ -12641,30 +12641,23 @@ def test_a_path_b_world_overrides_agent_owned_model_service_and_fails_fast_on_no
                 {
                     **body["processes"][1],
                     "secret_purposes": ["target_provider"],
-                    "environment": {"GATEWAY_BASE_URL": "https://old.example"},
+                    "environment": {
+                        "GATEWAY_BASE_URL": "https://tool-model.example",
+                    },
                 },
                 {
                     **body["processes"][2],
-                    "depends_on": ["postgres", "tools-api", "agent-worker"],
+                    "secret_purposes": ["target_provider"],
+                    "environment": {
+                        **body["processes"][2]["environment"],
+                        "GATEWAY_BASE_URL": "https://old-agent.example",
+                    },
                 },
             ],
         }
     )
-    # Rename the second process to agent-worker and fix depends_on
-    procs = list(manifest.processes)
-    procs[1] = procs[1].model_copy(update={"name": "agent-worker", "run_command": ["python3", "worker.py"]})
-    procs[2] = procs[2].model_copy(update={"depends_on": ["postgres", "agent-worker"]})
-    manifest = manifest.model_copy(
-        update={
-            "processes": procs,
-            "capabilities": {
-                "database": manifest.capabilities["database"],
-                "tools": manifest.capabilities["tools"].model_copy(update={"service": "agent-worker"}),
-            },
-        }
-    )
     plan = pr.plan_ports(manifest, instances=1)
-    for name in ("agent-worker", "agent"):
+    for name in ("tools-api", "agent"):
         pr.build_tree_dir(tmp_path, name).mkdir(parents=True)
     envs: dict[str, dict[str, str]] = {}
 
@@ -12689,10 +12682,45 @@ def test_a_path_b_world_overrides_agent_owned_model_service_and_fails_fast_on_no
         for one in context.policy_relays.values():
             one.close()
 
-    assert envs["worker.py"]["OPENAI_BASE_URL"] == relay.url
-    assert envs["worker.py"]["GATEWAY_BASE_URL"] == relay.url
+    # SVC_TOOLS must NEVER be routed to PolicyRelay or have its model creds stripped.
+    assert envs["server.js"]["GATEWAY_BASE_URL"] == "https://tool-model.example"
+    assert envs["server.js"]["OPENAI_API_KEY"] == "customer-key"
+    assert "OPENAI_BASE_URL" not in envs["server.js"]
+    # SVC_AGENT IS routed to PolicyRelay and its gateway/model vars are overridden.
     assert envs["agent.py"]["OPENAI_BASE_URL"] == relay.url
+    assert envs["agent.py"]["GATEWAY_BASE_URL"] == relay.url
+    assert envs["agent.py"]["OPENAI_API_KEY"] != "customer-key"
 
+    # Non-OpenAI SDK secret owned by SVC_TOOLS only (SVC_AGENT does not claim target_provider)
+    # must NOT fail the Path B run.
+    tools_only_manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [],
+            "processes": [
+                body["processes"][0],
+                {**body["processes"][1], "secret_purposes": ["target_provider"]},
+                {**body["processes"][2], "secret_purposes": []},
+            ],
+        }
+    )
+    tools_only_context = pr.SpawnContext(
+        work_directory=tmp_path,
+        port_plan=plan,
+        credentials=pr.generate_engine_credentials(tools_only_manifest, token=lambda: "PW"),
+        secret_values={"ANTHROPIC_API_KEY": "sk-ant-123", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"ANTHROPIC_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
+        runner=fake_runner,
+        sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    try:
+        pr.spawn_world(tools_only_manifest, world_index=0, context=tools_only_context)
+    finally:
+        for one in tools_only_context.policy_relays.values():
+            one.close()
+
+    # Non-OpenAI SDK secret claimed by SVC_AGENT fails fast with policy_unsupported_sdk.
     bad_context = pr.SpawnContext(
         work_directory=tmp_path,
         port_plan=plan,

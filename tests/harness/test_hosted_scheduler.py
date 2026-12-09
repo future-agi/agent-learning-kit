@@ -6391,10 +6391,10 @@ def test_b3_rl_attempt_writes_attempt_id_and_keeps_scenario_attempt_bounded(
     assert res_explicit.receipts[0].call.attempt_id == "2.1"
 
     res_default_policy = asyncio.run(scenario(None, policy_mode=True))
-    assert seen_call_files[-1] == "ep-replay-1\n1.1"
+    assert seen_call_files[-1] == "ep-replay-1\n1"
     assert res_default_policy.receipts[0].scenario_attempt == 1
     assert res_default_policy.receipts[0].call is not None
-    assert res_default_policy.receipts[0].call.attempt_id == "1.1"
+    assert res_default_policy.receipts[0].call.attempt_id is None
 
     res_non_policy = asyncio.run(scenario(None, policy_mode=False))
     assert seen_call_files[-1] == "ep-replay-1\n1"
@@ -6479,7 +6479,8 @@ def test_b5_n7_trainer_policy_unreachable_and_zero_turns_not_bypassed() -> None:
     assert unreach.status == "errored"
     assert unreach.failure is not None
     assert unreach.failure.code == "trainer_policy_unreachable"
-    assert unreach.failure.domain != hs.FailureDomain.AGENT.value
+    assert unreach.failure.domain == hs.FailureDomain.TRAINER.value
+    assert not hs._is_retryable("trainer_policy_unreachable")
     assert unreach.call is not None
     assert unreach.call.policy_calls == 0
     assert unreach.call.policy_attempted_calls == 2

@@ -351,6 +351,45 @@ def test_join_path_b_rollouts_filters_ungraded_and_isolates_attempts(
         }
 
 
+def test_join_path_b_rollouts_pad_rows_use_none_reward_not_zero() -> None:
+    episodes = [
+        {
+            "episode_id": "ep-graded",
+            "attempt_number": 1,
+            "task_spec": "t1",
+            "reward": 0.0,
+            "grading": {"graded": True},
+            "model_calls": [
+                {
+                    "prompt_token_ids": [1, 2],
+                    "completion_token_ids": [3],
+                    "logprobs": [-0.1],
+                }
+            ],
+        },
+        {
+            "episode_id": "ep-ungraded",
+            "attempt_number": 1,
+            "task_spec": "t1",
+            "reward": 0.0,
+            "grading": {"graded": False},
+            "model_calls": [
+                {
+                    "prompt_token_ids": [1, 2],
+                    "completion_token_ids": [4],
+                    "logprobs": [-0.2],
+                }
+            ],
+        },
+    ]
+    batch = join_path_b_rollouts(episodes, expected_tasks=["t1", "t2"], trials=2)
+    assert batch["rewards"] == [0.0, None, None, None]
+    assert batch["env_mask"] == [[1], [], [], []]
+    assert batch["prompt_ids"] == [[1, 2], [], [], []]
+    assert batch["completion_ids"] == [[3], [], [], []]
+    assert batch["logprobs"] == [[-0.1], [], [], []]
+
+
 def test_path_b_rollout_func_polls_and_joins_with_proxy(
     mock_vllm: _MockVLLMServer,
 ) -> None:

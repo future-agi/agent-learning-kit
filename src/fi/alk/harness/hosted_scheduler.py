@@ -708,7 +708,7 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     "voice_dispatch_unacknowledged": FailureDomain.INFRASTRUCTURE,
     "target_agent_failed": FailureDomain.AGENT,
     "policy_bypassed": FailureDomain.AGENT,
-    "trainer_policy_unreachable": FailureDomain.INFRASTRUCTURE,
+    "trainer_policy_unreachable": FailureDomain.TRAINER,
     "target_agent_stalled": FailureDomain.AGENT,
     "target_agent_tool_failed": FailureDomain.AGENT,
     "simulator_stalled": FailureDomain.SIMULATOR,
@@ -2908,8 +2908,8 @@ class HostedScheduler:
                 attempted_fn(episode) if (episode and attempted_fn is not None) else None
             )
             attempt_id: str | None = (
-                f"{self._rl_attempt if self._rl_attempt is not None else 1}.{attempt}"
-                if (self._rl_attempt is not None or policy_calls_before is not None)
+                f"{self._rl_attempt}.{attempt}"
+                if self._rl_attempt is not None
                 else None
             )
             call_file = _write_call_file(
@@ -3932,9 +3932,10 @@ class HostedScheduler:
             if attempted_total is not None
             else attempt_calls
         )
-        resolved_attempt_id = (
-            attempt_id
-            or f"{self._rl_attempt if self._rl_attempt is not None else 1}.{outcome.scenario_attempt}"
+        resolved_attempt_id = attempt_id or (
+            f"{self._rl_attempt}.{outcome.scenario_attempt}"
+            if self._rl_attempt is not None
+            else None
         )
         updated_call = replace(
             outcome.call,

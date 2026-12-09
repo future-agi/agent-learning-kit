@@ -996,27 +996,33 @@ def test_b1a_spawn_world_processes_strips_and_redirects_all_agent_owned_processe
             context=context,
         )
         by_name = {entry["name"]: entry for entry in captured_calls}
-        for agent_name in ("agent", "agent-tools"):
-            entry = by_name[agent_name]
-            assert "GEMINI_API_KEY" not in entry["secret_values"]
-            assert entry["secret_values"]["OTHER_SECRET"] == "keep"
-            assert "GOOGLE_API_KEY" not in entry["customer_code_environment"]
-            assert entry["customer_code_environment"]["CUSTOM_FLAG"] == "yes"
-            assert "GEMINI_API_KEY" not in entry["build_environment"]
-            assert "ANTHROPIC_API_KEY" not in entry["environment"]
-            assert "OPENAI_API_KEY" not in entry["environment"]
-            assert (
-                entry["egress_environment"]["OPENAI_BASE_URL"]
-                == context.policy_relays[0].url
-            )
-            assert (
-                entry["egress_environment"]["LITELLM_PROXY_API_BASE"]
-                == context.policy_relays[0].url
-            )
+        agent_entry = by_name["agent"]
+        assert "GEMINI_API_KEY" not in agent_entry["secret_values"]
+        assert agent_entry["secret_values"]["OTHER_SECRET"] == "keep"
+        assert "GOOGLE_API_KEY" not in agent_entry["customer_code_environment"]
+        assert agent_entry["customer_code_environment"]["CUSTOM_FLAG"] == "yes"
+        assert "GEMINI_API_KEY" not in agent_entry["build_environment"]
+        assert "ANTHROPIC_API_KEY" not in agent_entry["environment"]
         assert (
-            by_name["agent"]["environment"]["PAYMENT_GATEWAY_URL"] == "https://pay.test"
+            agent_entry["egress_environment"]["OPENAI_BASE_URL"]
+            == context.policy_relays[0].url
         )
-        assert by_name["agent-tools"]["environment"]["TOOLS_FLAG"] == "1"
+        assert (
+            agent_entry["egress_environment"]["LITELLM_PROXY_API_BASE"]
+            == context.policy_relays[0].url
+        )
+        assert (
+            agent_entry["environment"]["PAYMENT_GATEWAY_URL"] == "https://pay.test"
+        )
+
+        # SVC_TOOLS must NEVER be routed to PolicyRelay or have its creds stripped.
+        tools_entry = by_name["agent-tools"]
+        assert tools_entry["secret_values"]["GEMINI_API_KEY"] == "sec-gem"
+        assert tools_entry["customer_code_environment"]["GOOGLE_API_KEY"] == "cust-goog"
+        assert tools_entry["environment"]["OPENAI_API_KEY"] == "sk-tools"
+        assert tools_entry["environment"]["TOOLS_FLAG"] == "1"
+        assert "OPENAI_BASE_URL" not in tools_entry["egress_environment"]
+
         assert by_name["world-door"]["environment"]["OPENAI_API_KEY"] == "sk-door"
         assert "OPENAI_BASE_URL" not in by_name["world-door"]["egress_environment"]
     finally:
@@ -1061,7 +1067,7 @@ def test_dotted_attempt_id_headers_path_and_attempted_calls(call_file, trainer) 
             == "/trainer/v1/fi/ep-dotted/2.1/v1/chat/completions"
         )
         assert trainer.seen[-1]["headers"][ATTEMPT_ID_HEADER] == "2.1"
-        assert trainer.seen[-1]["headers"][ATTEMPT_HEADER] == "2.1"
+        assert trainer.seen[-1]["headers"][ATTEMPT_HEADER] == "1"
         assert trainer.seen[-1]["headers"][ORIGINAL_MODEL_HEADER] == "gpt-4o"
         assert json.loads(trainer.seen[-1]["body"])["model"] == "qwen-served"
         assert relay.calls("ep-dotted", "2.1") == 1
@@ -1092,5 +1098,25 @@ def test_dotted_attempt_id_headers_path_and_attempted_calls(call_file, trainer) 
         assert trainer.seen[-1]["headers"][ORIGINAL_MODEL_HEADER] == "gpt-4o"
         assert relay.calls("ep-dotted", "2.1") == 3
         assert relay.attempted_calls("ep-dotted", "2.1") == 3
+    finally:
+        relay.close()
+
+
+def test_integer_attempt_omits_attempt_id_header(call_file, trainer) -> None:
+    from fi.alk.harness.policy_relay import ATTEMPT_ID_HEADER
+
+    call_file.write_text("ep-plain\n2", encoding="utf-8")
+    relay = PolicyRelay(trainer.url, TRAINER_KEY, call_file, timeout=5)
+    try:
+        conn, ans = _post(
+            relay,
+            {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            path="/v1/chat/completions",
+        )
+        ans.read()
+        conn.close()
+        assert ans.status == 200
+        assert trainer.seen[-1]["headers"][ATTEMPT_HEADER] == "2"
+        assert ATTEMPT_ID_HEADER not in trainer.seen[-1]["headers"]
     finally:
         relay.close()

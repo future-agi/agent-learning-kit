@@ -58,7 +58,6 @@ from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
 
 from .bundle import CapabilityProtocol
 from .bundle_v2 import (
-    DOOR_PROCESSES,
     BaselineStrategy,
     CapabilityV2,
     EnvironmentBundleV2,
@@ -103,7 +102,6 @@ from .egress_proxy import EgressProxy
 from .policy_relay import (
     PolicyRelay,
     UnsupportedPolicySDKError,
-    is_known_model_env_var,
     is_unsupported_policy_sdk_env,
     strip_non_policy_llm_env,
 )
@@ -5765,29 +5763,29 @@ def spawn_world(
                 effective_process = process
                 effective_secret_values = context.secret_values
                 effective_customer_env = context.customer_code_environment
-                policy_env: dict[str, str] = {}
-                if context.policy_endpoint is not None and _is_agent_model_process(process):
-                    agent_env_names = _agent_env_names(context, process)
-                    policy_env = _policy_environment(
-                        context, world_index, agent_env_names
-                    )
-                    effective_secret_values = strip_non_policy_llm_env(
-                        context.secret_values
-                    )
-                    effective_customer_env = strip_non_policy_llm_env(
-                        context.customer_code_environment
-                    )
-                    effective_process = process.model_copy(
-                        update={
-                            "build_environment": strip_non_policy_llm_env(
-                                process.build_environment
-                            ),
-                            "environment": strip_non_policy_llm_env(
-                                process.environment
-                            ),
-                        }
-                    )
                 if process.user == ProcessUser.SVC_AGENT:
+                    policy_env: dict[str, str] = {}
+                    if context.policy_endpoint is not None:
+                        agent_env_names = _agent_env_names(context, process)
+                        policy_env = _policy_environment(
+                            context, world_index, agent_env_names, process=process
+                        )
+                        effective_secret_values = strip_non_policy_llm_env(
+                            context.secret_values
+                        )
+                        effective_customer_env = strip_non_policy_llm_env(
+                            context.customer_code_environment
+                        )
+                        effective_process = process.model_copy(
+                            update={
+                                "build_environment": strip_non_policy_llm_env(
+                                    process.build_environment
+                                ),
+                                "environment": strip_non_policy_llm_env(
+                                    process.environment
+                                ),
+                            }
+                        )
                     if browser_environment is None:
                         browser_environment = world_browser_environment(
                             context, world_index, endpoints
@@ -5804,8 +5802,6 @@ def spawn_world(
                         # endpoint is its world's relay to the trainer.
                         **policy_env,
                     }
-                elif policy_env:
-                    agent_environment = dict(policy_env)
                 handle = spawn_source_process(
                     effective_process,
                     build_dir=build_tree_dir(context.work_directory, name),
@@ -8777,26 +8773,6 @@ def _agent_env_names(context: SpawnContext, process: SourceProcess) -> tuple[str
     )
 
 
-def _is_agent_model_process(process: SourceProcess) -> bool:
-    """Whether `process` is agent-owned / model-calling (as opposed to a pure tool server or door)."""
-    if process.user == ProcessUser.SVC_DOOR or process.name in DOOR_PROCESSES:
-        return False
-    if process.user == ProcessUser.SVC_AGENT:
-        return True
-    if any(
-        purpose == SecretPurpose.TARGET_PROVIDER or purpose == SecretPurpose.TARGET_PROVIDER.value
-        for purpose in (process.secret_purposes or ())
-    ):
-        return True
-    return any(
-        is_known_model_env_var(name)
-        for name in (
-            *(process.build_environment or {}).keys(),
-            *(process.environment or {}).keys(),
-        )
-    )
-
-
 def _read_policy_endpoint_config(work_directory: Path) -> Any:
     try:
         raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
@@ -8878,22 +8854,32 @@ def _policy_unusable(reason: str) -> ProcessRuntimeError:
 
 
 def _policy_environment(
-    context: SpawnContext, world_index: int, agent_env_names: Iterable[str] = ()
+    context: SpawnContext,
+    world_index: int,
+    agent_env_names: Iterable[str] = (),
+    *,
+    process: SourceProcess | None = None,
 ) -> dict[str, str]:
     """The agent's model settings on a path-B run: this world's relay to the trainer, started once per world; none on
     every other run."""
     if context.policy_endpoint is None:
         return {}
     secret_purposes = getattr(context, "secret_purposes", None) or {}
+    claims_target_provider = process is None or any(
+        purpose == SecretPurpose.TARGET_PROVIDER
+        or purpose == SecretPurpose.TARGET_PROVIDER.value
+        for purpose in (process.secret_purposes or ())
+    )
     try:
-        for name, purpose in secret_purposes.items():
-            if (
-                purpose == SecretPurpose.TARGET_PROVIDER.value
-                and is_unsupported_policy_sdk_env(str(name))
-            ):
-                raise UnsupportedPolicySDKError(
-                    f"unsupported non-OpenAI SDK secret {name!r} on Path B run"
-                )
+        if claims_target_provider:
+            for name, purpose in secret_purposes.items():
+                if (
+                    purpose == SecretPurpose.TARGET_PROVIDER.value
+                    and is_unsupported_policy_sdk_env(str(name))
+                ):
+                    raise UnsupportedPolicySDKError(
+                        f"unsupported non-OpenAI SDK secret {name!r} on Path B run"
+                    )
         relay = context.policy_relays.get(world_index)
         if relay is None:
             if len(context.policy_endpoint) == 2:

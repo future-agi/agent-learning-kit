@@ -530,8 +530,11 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                     body = json.dumps(payload).encode("utf-8")
             headers["Authorization"] = f"Bearer {relay._api_key}"
             headers[EPISODE_HEADER] = episode
-            headers[ATTEMPT_ID_HEADER] = attempt_id
-            headers[ATTEMPT_HEADER] = attempt_id
+            if "." in attempt_id:
+                headers[ATTEMPT_ID_HEADER] = attempt_id
+                headers[ATTEMPT_HEADER] = attempt_id.rsplit(".", 1)[-1]
+            else:
+                headers[ATTEMPT_HEADER] = attempt_id
             headers[CALL_SEQ_HEADER] = str(seq)
             headers["Content-Length"] = str(len(body))
             connection_type = (
