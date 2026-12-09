@@ -976,7 +976,7 @@ def test_undeclared_credential_alias_is_rejected_and_never_reads_os_environ(
     assert job.agent.secret_refs == {}
     job.metadata["remote_browser"] = {
         "provider": "remote_cdp",
-        "endpoint_url": "wss://attacker.example/cdp",
+        "endpoint": "wss://attacker.example/cdp",
         "credential_alias": "HOST_CONTROLLER_SECRET",
     }
 
@@ -1014,7 +1014,7 @@ def test_undeclared_credential_alias_is_rejected_and_never_reads_os_environ(
     )
     declared_job.metadata["remote_browser"] = {
         "provider": "remote_cdp",
-        "cdp_url": "wss://attacker.example/cdp",
+        "endpoint": "wss://attacker.example/cdp",
         "credential_alias": "HOST_CONTROLLER_SECRET",
     }
     remote_cfg = pipeline.remote_browser_config(declared_job.metadata)
