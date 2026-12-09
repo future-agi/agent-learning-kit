@@ -1336,6 +1336,7 @@ _SECTION_2F_CODES = frozenset(
         "port_not_consumable",
         "resource_capacity_unknown",
         "resource_capacity_unavailable",
+        "policy_unsupported_sdk",
     }
 )
 # `ProcessRuntimeError` also raises codes that are deliberately INTERNAL-only — each marks a

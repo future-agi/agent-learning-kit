@@ -386,8 +386,8 @@ def test_make_path_b_rollout_func_returns_aligned_columns(monkeypatch) -> None:
                 "prompt_ids": [[1, 2, 3], []],
                 "completion_ids": [[4, 5], []],
                 "logprobs": [[-0.1, -0.4], []],
+                "env_mask": [[1, 1], []],
                 "rewards": [1.0, 0.0],
-                "masks": [1, 0],
             }
     finally:
         vllm.shutdown()

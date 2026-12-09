@@ -346,8 +346,8 @@ def test_join_path_b_rollouts_filters_ungraded_and_isolates_attempts(
             "prompt_ids": [[1, 2, 3], [1, 2, 3], [7, 8]],
             "completion_ids": [[101, 102], [101, 102], [11]],
             "logprobs": [[-0.1, -0.2], [-0.1, -0.2], [-0.25]],
+            "env_mask": [[1, 1], [1, 1], [1]],
             "rewards": [0.0, 1.0, 0.5],
-            "masks": [1, 1, 1],
         }
 
 
@@ -430,8 +430,8 @@ def test_path_b_rollout_func_polls_and_joins_with_proxy(
         "prompt_ids": [[1, 2, 3]],
         "completion_ids": [[101, 102]],
         "logprobs": [[-0.1, -0.2]],
+        "env_mask": [[1, 1]],
         "rewards": [1.0],
-        "masks": [1],
     }
 
 
@@ -505,7 +505,7 @@ def test_path_b_rollout_func_with_sdk_transport(mock_vllm: _MockVLLMServer) -> N
     )
     assert batch["rewards"] == [1.0]
     assert batch["completion_ids"] == [[101, 102]]
-    assert batch["masks"] == [1]
+    assert batch["env_mask"] == [[1, 1]]
 
 
 def test_path_b_rollout_requires_https_and_bounds_records(
@@ -531,3 +531,181 @@ def test_path_b_rollout_requires_https_and_bounds_records(
             )
         assert len(proxy.records()) == 2
         assert proxy.records()[0]["attempt_id"] == "2.1"
+
+
+def test_join_path_b_rollouts_multiturn_env_mask_one_sample_per_episode() -> None:
+    episodes = [
+        {
+            "episode_id": "ep-mt-exact",
+            "attempt_number": 1,
+            "reward": 1.0,
+            "grading": {"graded": True},
+            "model_calls": [
+                {
+                    "call_seq": 1,
+                    "prompt_token_ids": [1, 2, 3],
+                    "completion_token_ids": [10, 11],
+                    "logprobs": [-0.1, -0.2],
+                },
+                {
+                    "call_seq": 2,
+                    # Exact prefix [1, 2, 3, 10, 11] + env obs [20, 21, 22]
+                    "prompt_token_ids": [1, 2, 3, 10, 11, 20, 21, 22],
+                    "completion_token_ids": [30, 31],
+                    "logprobs": [-0.3, -0.4],
+                },
+            ],
+        },
+        {
+            "episode_id": "ep-mt-nonprefix",
+            "attempt_number": 1,
+            "reward": 0.25,
+            "grading": {"graded": True},
+            "model_calls": [
+                {
+                    "call_seq": 1,
+                    "prompt_ids": [4, 5],
+                    "completion_ids": [40],
+                    "logprobs": [-0.5],
+                },
+                {
+                    "call_seq": 2,
+                    # Diverges at index 2 (40 -> 99) + obs [50]
+                    "prompt_ids": [4, 5, 99, 50],
+                    "completion_ids": [60, 61],
+                    "logprobs": [-0.6, -0.7],
+                },
+            ],
+        },
+    ]
+
+    batch = join_path_b_rollouts(episodes)
+    assert len(batch["prompt_ids"]) == 2
+    assert batch == {
+        "prompt_ids": [[1, 2, 3], [4, 5]],
+        "completion_ids": [
+            [10, 11, 20, 21, 22, 30, 31],
+            [40, 99, 50, 60, 61],
+        ],
+        "logprobs": [
+            [-0.1, -0.2, 0.0, 0.0, 0.0, -0.3, -0.4],
+            [-0.5, 0.0, 0.0, -0.6, -0.7],
+        ],
+        "env_mask": [
+            [1, 1, 0, 0, 0, 1, 1],
+            [1, 0, 0, 1, 1],
+        ],
+        "rewards": [1.0, 0.25],
+    }
+    for c_ids, lps, mask in zip(
+        batch["completion_ids"], batch["logprobs"], batch["env_mask"], strict=True
+    ):
+        assert len(c_ids) == len(lps) == len(mask)
+
+
+def test_path_b_rollout_func_uses_trainer_num_generations_and_repeated_prompts(
+    mock_vllm: _MockVLLMServer,
+) -> None:
+    from types import SimpleNamespace
+
+    started: list[dict[str, Any]] = []
+
+    with PolicyCaptureProxy(
+        mock_vllm.url, public_url="https://tunnel.example"
+    ) as proxy:
+
+        def fake_start_run(
+            environment: str,
+            *,
+            policy: Mapping[str, Any],
+            tasks: list[str] | None = None,
+            trials: int = 1,
+        ) -> dict[str, Any]:
+            started.append({"tasks": tasks, "trials": trials})
+            return {"run_id": f"run-{len(started)}", "state": "running"}
+
+        def fake_run_episodes(run_id: str) -> dict[str, Any]:
+            del run_id
+            # Intentionally out of prompt order to verify task_spec ordering
+            return {
+                "state": "completed",
+                "episodes": [
+                    {
+                        "episode_id": "ep-t2-0",
+                        "task_spec": "t2",
+                        "reward": 0.2,
+                        "grading": {"graded": True},
+                        "model_calls": [
+                            {
+                                "prompt_token_ids": [2],
+                                "completion_token_ids": [20],
+                                "logprobs": [-0.2],
+                            }
+                        ],
+                    },
+                    {
+                        "episode_id": "ep-t1-0",
+                        "task_spec": "t1",
+                        "reward": 0.1,
+                        "grading": {"graded": True},
+                        "model_calls": [
+                            {
+                                "prompt_token_ids": [1],
+                                "completion_token_ids": [10],
+                                "logprobs": [-0.1],
+                            }
+                        ],
+                    },
+                    {
+                        "episode_id": "ep-t2-1",
+                        "task_spec": "t2",
+                        "reward": 0.4,
+                        "grading": {"graded": True},
+                        "model_calls": [
+                            {
+                                "prompt_token_ids": [2],
+                                "completion_token_ids": [21],
+                                "logprobs": [-0.4],
+                            }
+                        ],
+                    },
+                    {
+                        "episode_id": "ep-t1-1",
+                        "task_spec": "t1",
+                        "reward": 0.3,
+                        "grading": {"graded": True},
+                        "model_calls": [
+                            {
+                                "prompt_token_ids": [1],
+                                "completion_token_ids": [11],
+                                "logprobs": [-0.3],
+                            }
+                        ],
+                    },
+                ],
+            }
+
+        rollout_fn = path_b_rollout_func(
+            "retail@retail_base",
+            proxy,
+            poll_interval=0.0,
+            start_run_fn=fake_start_run,
+            run_episodes_fn=fake_run_episodes,
+        )
+
+        # Case 1: trainer.args.num_generations overrides trials and deduplicates prompts
+        trainer = SimpleNamespace(args=SimpleNamespace(num_generations=2))
+        batch_trainer = rollout_fn(
+            [{"task": "t1"}, {"task": "t1"}, {"task": "t2"}, {"task": "t2"}],
+            trainer=trainer,
+        )
+        assert started[-1] == {"tasks": ["t1", "t2"], "trials": 2}
+        assert batch_trainer["rewards"] == [0.1, 0.3, 0.2, 0.4]
+        assert batch_trainer["completion_ids"] == [[10], [11], [20], [21]]
+        assert batch_trainer["env_mask"] == [[1], [1], [1], [1]]
+
+        # Case 2: repeated prompts without trainer infers effective_trials = len(prompts) // len(tasks)
+        batch_inferred = rollout_fn(["t1", "t1", "t2", "t2"], trainer=None)
+        assert started[-1] == {"tasks": ["t1", "t2"], "trials": 2}
+        assert batch_inferred["rewards"] == [0.1, 0.3, 0.2, 0.4]
+        assert batch_inferred["completion_ids"] == [[10], [11], [20], [21]]

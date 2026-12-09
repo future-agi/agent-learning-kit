@@ -7,7 +7,7 @@ import json
 import re
 import threading
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -746,6 +746,50 @@ def _extract_tasks(prompts: Sequence[Any]) -> list[str]:
     return tasks
 
 
+def _call_tokens_and_logprobs(
+    call: Mapping[str, Any],
+) -> tuple[list[int], list[int], list[float]]:
+    raw_p = (
+        call["prompt_token_ids"]
+        if "prompt_token_ids" in call
+        else call.get("prompt_ids", [])
+    )
+    raw_c = (
+        call["completion_token_ids"]
+        if "completion_token_ids" in call
+        else call.get("completion_ids", [])
+    )
+    raw_lps = call.get("logprobs", [])
+    p_ids = [int(x) for x in raw_p]
+    c_ids = [int(x) for x in raw_c]
+    lps = [float(x) for x in raw_lps]
+    if len(c_ids) != len(lps):
+        raise ValueError(
+            f"completion_token_ids length ({len(c_ids)}) != logprobs length ({len(lps)})"
+        )
+    return p_ids, c_ids, lps
+
+
+def _env_observation_tokens(
+    prev_prompt_ids: list[int],
+    prev_completion_ids: list[int],
+    cur_prompt_ids: list[int],
+) -> list[int]:
+    prev_prefix = prev_prompt_ids + prev_completion_ids
+    if (
+        len(cur_prompt_ids) >= len(prev_prefix)
+        and cur_prompt_ids[: len(prev_prefix)] == prev_prefix
+    ):
+        return cur_prompt_ids[len(prev_prefix) :]
+    # Fallback when chat templates or tokenization slightly alter the shared prefix:
+    # strip only the longest common prefix so we do not duplicate earlier turns.
+    lcp = 0
+    limit = min(len(prev_prefix), len(cur_prompt_ids))
+    while lcp < limit and prev_prefix[lcp] == cur_prompt_ids[lcp]:
+        lcp += 1
+    return cur_prompt_ids[lcp:]
+
+
 def join_path_b_rollouts(
     episodes: Mapping[str, Any] | Iterable[Mapping[str, Any]],
     proxy: PolicyCaptureProxy | None = None,
@@ -755,10 +799,13 @@ def join_path_b_rollouts(
 ) -> dict[str, list[Any]]:
     """Join Path B episode rewards with captured ``PolicyCaptureProxy`` token/logprob calls.
 
-    * Each turn of a multi-turn episode emits its own ``(prompt_ids, completion_ids, logprobs)``
-      in ``call_seq`` order (never concatenated onto the first prompt).
+    * Emits ONE sample per graded episode. For multi-turn episodes, turn 0's prompt is kept as
+      ``prompt_ids`` and subsequent inter-turn environment observation tokens are spliced into
+      ``completion_ids`` with ``0`` in ``env_mask`` and ``0.0`` in ``logprobs``, while model
+      completion tokens carry ``1`` in ``env_mask`` and their captured ``logprobs``.
     * When ``expected_tasks`` is given (e.g. from ``rollout_func``), ungraded or missing episodes
-      are emitted with ``reward=0.0`` and ``mask=0`` so sample count equals ``len(prompts) * trials``.
+      are emitted as empty sequences with ``reward=0.0`` so sample count stays aligned with
+      ``expected_tasks`` and ``trials``.
     """
     episode_list = list(
         episodes.get("episodes") or () if isinstance(episodes, Mapping) else episodes
@@ -766,8 +813,8 @@ def join_path_b_rollouts(
     prompt_ids: list[list[int]] = []
     completion_ids: list[list[int]] = []
     logprobs: list[list[float]] = []
+    env_mask: list[list[int]] = []
     rewards: list[float] = []
-    masks: list[int] = []
 
     def _emit_episode(ep: Mapping[str, Any]) -> bool:
         if not _is_graded_episode(ep):
@@ -782,46 +829,70 @@ def join_path_b_rollouts(
             calls,
             key=lambda item: int(item.get("call_seq") or item.get("call_index") or 0),
         )
-        for call in sorted_calls:
-            p_ids = (
-                call["prompt_token_ids"]
-                if "prompt_token_ids" in call
-                else call.get("prompt_ids", [])
+        p0_ids, c0_ids, c0_lps = _call_tokens_and_logprobs(sorted_calls[0])
+        ep_completion_ids: list[int] = list(c0_ids)
+        ep_logprobs: list[float] = list(c0_lps)
+        ep_env_mask: list[int] = [1] * len(c0_ids)
+        prev_p_ids, prev_c_ids = p0_ids, c0_ids
+
+        for call in sorted_calls[1:]:
+            pi_ids, ci_ids, ci_lps = _call_tokens_and_logprobs(call)
+            obs_ids = _env_observation_tokens(prev_p_ids, prev_c_ids, pi_ids)
+            if obs_ids:
+                ep_completion_ids.extend(obs_ids)
+                ep_logprobs.extend([0.0] * len(obs_ids))
+                ep_env_mask.extend([0] * len(obs_ids))
+            ep_completion_ids.extend(ci_ids)
+            ep_logprobs.extend(ci_lps)
+            ep_env_mask.extend([1] * len(ci_ids))
+            prev_p_ids, prev_c_ids = pi_ids, ci_ids
+
+        if not (len(ep_completion_ids) == len(ep_logprobs) == len(ep_env_mask)):
+            raise ValueError(
+                "joined episode length mismatch: "
+                f"completion_ids={len(ep_completion_ids)}, "
+                f"logprobs={len(ep_logprobs)}, env_mask={len(ep_env_mask)}"
             )
-            c_ids = (
-                call["completion_token_ids"]
-                if "completion_token_ids" in call
-                else call.get("completion_ids", [])
-            )
-            lps = call.get("logprobs", [])
-            prompt_ids.append([int(x) for x in p_ids])
-            completion_ids.append([int(x) for x in c_ids])
-            logprobs.append([float(x) for x in lps])
-            rewards.append(reward)
-            masks.append(1)
+        prompt_ids.append(p0_ids)
+        completion_ids.append(ep_completion_ids)
+        logprobs.append(ep_logprobs)
+        env_mask.append(ep_env_mask)
+        rewards.append(reward)
         return True
 
     if expected_tasks is not None:
         by_task: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
         unkeyed: list[Mapping[str, Any]] = []
         for ep in episode_list:
-            task = ep.get("task_spec") or ep.get("task") or ep.get("scenario_key") or ep.get("task_id")
+            task = (
+                ep.get("task_spec")
+                or ep.get("task")
+                or ep.get("scenario_key")
+                or ep.get("task_id")
+            )
             if task is not None:
                 by_task[str(task)].append(ep)
             else:
                 unkeyed.append(ep)
+        task_cursors: Counter[str] = Counter()
+        unkeyed_cursor = 0
         for task in expected_tasks:
             task_eps = by_task.get(task)
-            if task_eps is None:
-                task_eps = unkeyed
-            for idx in range(trials):
-                ep = task_eps[idx] if idx < len(task_eps) else None
+            for _ in range(trials):
+                if task_eps is not None:
+                    idx = task_cursors[task]
+                    task_cursors[task] = idx + 1
+                    ep = task_eps[idx] if idx < len(task_eps) else None
+                else:
+                    idx = unkeyed_cursor
+                    unkeyed_cursor += 1
+                    ep = unkeyed[idx] if idx < len(unkeyed) else None
                 if ep is None or not _emit_episode(ep):
                     prompt_ids.append([])
                     completion_ids.append([])
                     logprobs.append([])
+                    env_mask.append([])
                     rewards.append(0.0)
-                    masks.append(0)
     else:
         for ep in episode_list:
             _emit_episode(ep)
@@ -830,8 +901,8 @@ def join_path_b_rollouts(
         "prompt_ids": prompt_ids,
         "completion_ids": completion_ids,
         "logprobs": logprobs,
+        "env_mask": env_mask,
         "rewards": rewards,
-        "masks": masks,
     }
 
 
@@ -882,11 +953,27 @@ def make_path_b_rollout_func(
     def rollout_func(
         prompts: Sequence[Any] = (), trainer: Any = None, **_: Any
     ) -> dict[str, list[Any]]:
-        del trainer
         if proxy is not None:
             proxy.clear()
         prompt_tasks = _extract_tasks(prompts)
-        unique_tasks = list(dict.fromkeys(prompt_tasks)) or None
+        tasks = list(dict.fromkeys(prompt_tasks))
+        unique_tasks = tasks or None
+        num_generations = getattr(getattr(trainer, "args", None), "num_generations", None)
+        if num_generations is not None:
+            effective_trials = int(num_generations)
+        elif (
+            tasks
+            and len(prompt_tasks) > len(tasks)
+            and len(prompt_tasks) % len(tasks) == 0
+        ):
+            per_task = len(prompt_tasks) // len(tasks)
+            counts = Counter(prompt_tasks)
+            effective_trials = (
+                per_task if all(counts[t] == per_task for t in tasks) else trials
+            )
+        else:
+            effective_trials = trials
+
         if start_run_fn is not None:
             run = start_run_fn(
                 environment,
@@ -896,7 +983,7 @@ def make_path_b_rollout_func(
                     "url_mode": url_mode,
                 },
                 tasks=unique_tasks,
-                trials=trials,
+                trials=effective_trials,
             )
         else:
             run = sdk.start_run(
@@ -905,7 +992,7 @@ def make_path_b_rollout_func(
                 policy_api_key=policy_api_key,
                 policy_url_mode=url_mode,
                 tasks=unique_tasks,
-                trials=trials,
+                trials=effective_trials,
                 base_url=base_url,
                 api_key=api_key,
                 secret_key=secret_key,
@@ -928,11 +1015,20 @@ def make_path_b_rollout_func(
                 )
             state = str(resp.get("state") or resp.get("status") or "").lower()
             if state in _TERMINAL_RUN_STATES or resp.get("done") is True:
+                join_trials = (
+                    1
+                    if (
+                        prompt_tasks
+                        and effective_trials > 1
+                        and len(prompt_tasks) == len(tasks) * effective_trials
+                    )
+                    else effective_trials
+                )
                 return join_path_b_rollouts(
                     resp,
                     proxy,
                     expected_tasks=prompt_tasks if prompt_tasks else None,
-                    trials=trials,
+                    trials=join_trials,
                 )
             if time.monotonic() >= deadline:
                 raise TimeoutError(

@@ -157,6 +157,34 @@ _NON_POLICY_LLM_ENV_EXACT = frozenset(
 )
 
 
+_UNSUPPORTED_SDK_PREFIXES = (
+    "ANTHROPIC_",
+    "GEMINI_",
+    "GOOGLE_GENAI_",
+    "COHERE_",
+)
+
+
+class UnsupportedPolicySDKError(ValueError):
+    """Raised when an agent on Path B declares a non-OpenAI model SDK secret."""
+
+
+def is_unsupported_policy_sdk_env(name: str) -> bool:
+    """Whether ``name`` belongs to a non-OpenAI model SDK unsupported on Path B."""
+    return name.upper().startswith(_UNSUPPORTED_SDK_PREFIXES)
+
+
+def is_known_model_env_var(name: str) -> bool:
+    """Whether ``name`` is a known OpenAI-compatible or unsupported model SDK env var."""
+    upper = name.upper()
+    return (
+        upper in _MODEL_BASE_URL_ENVS
+        or upper in _MODEL_API_KEY_ENVS
+        or upper in _NON_POLICY_LLM_ENV_EXACT
+        or upper.startswith(_UNSUPPORTED_SDK_PREFIXES)
+    )
+
+
 def is_non_policy_llm_env(name: str) -> bool:
     """Whether ``name`` is a non-policy LLM credential or provider base URL to strip in policy mode."""
     upper = name.upper()
@@ -580,6 +608,9 @@ __all__ = [
     "EPISODE_HEADER",
     "ORIGINAL_MODEL_HEADER",
     "PolicyRelay",
+    "UnsupportedPolicySDKError",
+    "is_known_model_env_var",
     "is_non_policy_llm_env",
+    "is_unsupported_policy_sdk_env",
     "strip_non_policy_llm_env",
 ]

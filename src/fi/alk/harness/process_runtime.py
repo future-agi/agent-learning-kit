@@ -100,7 +100,13 @@ from .browser_door import BrowserSession
 from .browser_environment import SurfaceConfig
 from .desktop_door import DesktopSession
 from .egress_proxy import EgressProxy
-from .policy_relay import PolicyRelay, strip_non_policy_llm_env
+from .policy_relay import (
+    PolicyRelay,
+    UnsupportedPolicySDKError,
+    is_known_model_env_var,
+    is_unsupported_policy_sdk_env,
+    strip_non_policy_llm_env,
+)
 from .world_door import (
     HARNESS_TABLES_COMPLETE,
     HARNESS_TABLES_DDL,
@@ -224,6 +230,7 @@ SECTION_2F_DOMAIN: dict[str, FailureDomain] = {
     "port_not_consumable": FailureDomain.AGENT,
     "resource_capacity_unknown": FailureDomain.INFRASTRUCTURE,
     "resource_capacity_unavailable": FailureDomain.INFRASTRUCTURE,
+    "policy_unsupported_sdk": FailureDomain.AGENT,
 }
 
 
@@ -5603,11 +5610,13 @@ class SpawnContext:
     # The hosts a controlled run allows (job.json `metadata`); None when egress is not controlled.
     egress_allowed_hosts: tuple[str, ...] | None = None
     egress_proxies: dict[int, EgressProxy] = field(default_factory=dict, repr=False)
-    # RL path B: the outside trainer's (base URL, key) the agent's model calls go to; None on every other run.
+    # RL path B: the outside trainer's (base URL, key[, url_mode]) the agent's model calls go to; None on every other run.
     policy_endpoint: tuple[str, str] | tuple[str, str, str] | None = field(
         default=None, repr=False
     )
     policy_episode_path_routing: bool = False
+    policy_model: str | None = None
+    policy_attempt_id: str | None = None
     policy_relays: dict[int, PolicyRelay] = field(default_factory=dict, repr=False)
     # The sites the environment's browser may open (job.json `metadata.browser_allowed_sites` and/or
     # bundle `metadata.simulated_sites`); None when the environment has no browser. A browser is started
@@ -5756,18 +5765,9 @@ def spawn_world(
                 effective_process = process
                 effective_secret_values = context.secret_values
                 effective_customer_env = context.customer_code_environment
-                is_agent_owned = (
-                    process.user in (ProcessUser.SVC_AGENT, ProcessUser.SVC_TOOLS)
-                    and process.name not in DOOR_PROCESSES
-                )
                 policy_env: dict[str, str] = {}
-                if context.policy_endpoint is not None and is_agent_owned:
-                    agent_env_names = (
-                        *(context.secret_values or {}).keys(),
-                        *(process.build_environment or {}).keys(),
-                        *(process.environment or {}).keys(),
-                        *(context.customer_code_environment or {}).keys(),
-                    )
+                if context.policy_endpoint is not None and _is_agent_model_process(process):
+                    agent_env_names = _agent_env_names(context, process)
                     policy_env = _policy_environment(
                         context, world_index, agent_env_names
                     )
@@ -8768,12 +8768,36 @@ def _egress_environment(
     return proxy.environment(sorted(hosts))
 
 
-def _read_policy_endpoint(
-    work_directory: Path, secret_values: dict[str, str], secret_purposes: dict[str, str]
-) -> tuple[str, str, str] | None:
-    """RL path B: the trainer's base URL (`job.json` `metadata.policy_endpoint`) and its key, the one secret with the
-    `policy_endpoint` purpose; None on every other run. A run that names an endpoint the spawn cannot use fails it:
-    the agent never falls back to its own model while a trainer waits on its calls."""
+def _agent_env_names(context: SpawnContext, process: SourceProcess) -> tuple[str, ...]:
+    return (
+        *(context.secret_values or {}).keys(),
+        *(process.build_environment or {}).keys(),
+        *(process.environment or {}).keys(),
+        *(context.customer_code_environment or {}).keys(),
+    )
+
+
+def _is_agent_model_process(process: SourceProcess) -> bool:
+    """Whether `process` is agent-owned / model-calling (as opposed to a pure tool server or door)."""
+    if process.user == ProcessUser.SVC_DOOR or process.name in DOOR_PROCESSES:
+        return False
+    if process.user == ProcessUser.SVC_AGENT:
+        return True
+    if any(
+        purpose == SecretPurpose.TARGET_PROVIDER or purpose == SecretPurpose.TARGET_PROVIDER.value
+        for purpose in (process.secret_purposes or ())
+    ):
+        return True
+    return any(
+        is_known_model_env_var(name)
+        for name in (
+            *(process.build_environment or {}).keys(),
+            *(process.environment or {}).keys(),
+        )
+    )
+
+
+def _read_policy_endpoint_config(work_directory: Path) -> Any:
     try:
         raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -8784,19 +8808,30 @@ def _read_policy_endpoint(
     if not isinstance(metadata, dict) or metadata.get("policy_endpoint") is None:
         return None
     try:
-        endpoint = HarnessJobMetadata.model_validate(
+        return HarnessJobMetadata.model_validate(
             {"policy_endpoint": metadata["policy_endpoint"]}
         ).policy_endpoint
     except ValidationError as exc:
         raise _policy_unusable(
-            "job.json metadata.policy_endpoint is not {base_url, url_mode?}"
+            "job.json metadata.policy_endpoint is not {base_url, url_mode?, model?, attempt_id?, platform_attempt?}"
         ) from exc
+
+
+def _read_policy_endpoint(
+    work_directory: Path, secret_values: dict[str, str], secret_purposes: dict[str, str]
+) -> tuple[str, str, str] | None:
+    """RL path B: the trainer's base URL (`job.json` `metadata.policy_endpoint`) and its key, the one secret with the
+    `policy_endpoint` purpose; None on every other run. A run that names an endpoint the spawn cannot use fails it:
+    the agent never falls back to its own model while a trainer waits on its calls."""
+    endpoint = _read_policy_endpoint_config(work_directory)
+    if endpoint is None:
+        return None
     keys = [
         value
         for alias, value in secret_values.items()
         if secret_purposes.get(alias) == SecretPurpose.POLICY_ENDPOINT.value
     ]
-    if endpoint is None or len(keys) != 1:
+    if len(keys) != 1:
         raise _policy_unusable("a policy endpoint needs exactly one policy_endpoint secret")
     if isolation_mode() is not IsolationMode.PER_USER:
         # The trainer's agent runs here, beside the suite's hidden checks and reference answers; only its own OS
@@ -8807,20 +8842,33 @@ def _read_policy_endpoint(
     return endpoint.base_url, keys[0], endpoint.url_mode
 
 
+def _read_policy_model(work_directory: Path) -> str | None:
+    try:
+        endpoint = _read_policy_endpoint_config(work_directory)
+    except ProcessRuntimeError:
+        return None
+    return endpoint.model if endpoint is not None else None
+
+
+def _read_policy_attempt_id(work_directory: Path) -> str | None:
+    try:
+        endpoint = _read_policy_endpoint_config(work_directory)
+    except ProcessRuntimeError:
+        return None
+    if endpoint is None:
+        return None
+    if endpoint.attempt_id:
+        return endpoint.attempt_id
+    if endpoint.platform_attempt is not None:
+        return str(endpoint.platform_attempt)
+    return None
+
+
 def _read_policy_episode_path_routing(work_directory: Path) -> bool:
     """Whether `job.json` `metadata.policy_endpoint.episode_path_routing` is enabled for this run."""
     try:
-        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    metadata = raw.get("metadata") if isinstance(raw, dict) else None
-    if not isinstance(metadata, dict) or metadata.get("policy_endpoint") is None:
-        return False
-    try:
-        endpoint = HarnessJobMetadata.model_validate(
-            {"policy_endpoint": metadata["policy_endpoint"]}
-        ).policy_endpoint
-    except ValidationError:
+        endpoint = _read_policy_endpoint_config(work_directory)
+    except ProcessRuntimeError:
         return False
     return bool(endpoint.episode_path_routing) if endpoint is not None else False
 
@@ -8836,24 +8884,39 @@ def _policy_environment(
     every other run."""
     if context.policy_endpoint is None:
         return {}
-    relay = context.policy_relays.get(world_index)
-    if relay is None:
-        if len(context.policy_endpoint) == 2:
-            base_url, key = context.policy_endpoint
-            url_mode = "header"
-        else:
-            base_url, key, url_mode = context.policy_endpoint
-        relay = PolicyRelay(
-            base_url,
-            key,
-            simulation_call_file(context.work_directory, world_index),
-            episode_path_routing=bool(
-                getattr(context, "policy_episode_path_routing", False)
-            ),
-            url_mode=url_mode,
-        )
-        context.policy_relays[world_index] = relay
-    return relay.environment(agent_env_names)
+    secret_purposes = getattr(context, "secret_purposes", None) or {}
+    try:
+        for name, purpose in secret_purposes.items():
+            if (
+                purpose == SecretPurpose.TARGET_PROVIDER.value
+                and is_unsupported_policy_sdk_env(str(name))
+            ):
+                raise UnsupportedPolicySDKError(
+                    f"unsupported non-OpenAI SDK secret {name!r} on Path B run"
+                )
+        relay = context.policy_relays.get(world_index)
+        if relay is None:
+            if len(context.policy_endpoint) == 2:
+                base_url, key = context.policy_endpoint
+                url_mode = "header"
+            else:
+                base_url, key, url_mode = context.policy_endpoint[:3]
+            relay = PolicyRelay(
+                base_url,
+                key,
+                simulation_call_file(context.work_directory, world_index),
+                episode_path_routing=bool(
+                    getattr(context, "policy_episode_path_routing", False)
+                ),
+                url_mode=url_mode,
+                served_model=getattr(context, "policy_model", None),
+            )
+            context.policy_relays[world_index] = relay
+        return relay.environment(agent_env_names)
+    except UnsupportedPolicySDKError as exc:
+        raise ProcessRuntimeError(
+            "spawn", "policy_unsupported_sdk", str(exc), domain=FailureDomain.AGENT
+        ) from exc
 
 
 def _read_job_secret_purposes(work_directory: Path) -> dict[str, str]:
@@ -9664,6 +9727,8 @@ class ProcessRuntimeProvider:
                 policy_episode_path_routing=_read_policy_episode_path_routing(
                     work_directory
                 ),
+                policy_model=_read_policy_model(work_directory),
+                policy_attempt_id=_read_policy_attempt_id(work_directory),
                 browser_allowed_sites=browser_sites,
                 simulated_sites=simulated_sites,
                 surface_config=surface_cfg,
@@ -11025,6 +11090,15 @@ class ProcessRuntimeProvider:
         return sum(
             relay.attempted_calls(episode, attempt)
             for relay in self._context.policy_relays.values()
+        )
+
+    def policy_attempt_id(self) -> str | None:
+        if self._context is None or self._context.policy_endpoint is None:
+            return None
+        return (
+            self._context.policy_attempt_id
+            or getattr(self, "_provider_attempt_id", None)
+            or None
         )
 
     async def close(self, *, work_directory: Path) -> None:
