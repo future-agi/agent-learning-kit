@@ -77,15 +77,25 @@ def materialize_config_resources(root, config_files, directories, secrets, addre
         if relative in config_files and path.exists():
             raise OSError("runtime config would overwrite a source file")
     for relative, resource in config_files.items():
+        # A value the user saved under the key beats the builder's literal, as for
+        # process.environment; the world's address beats both.
+        supplied = {
+            name: name
+            for name, value in resource.values.items()
+            if value != "{{WORLD_DATABASE_URL}}"
+            and name not in addresses
+            and secrets.get(name)
+        }
         values = {
             name: addresses.get(name, value)
             if value == "{{WORLD_DATABASE_URL}}"
             else value
             for name, value in resource.values.items()
+            if name not in supplied
         }
         if "{{WORLD_DATABASE_URL}}" in values.values():
             raise OSError("runtime config database address missing")
-        for name, alias in resource.secret_aliases.items():
+        for name, alias in {**supplied, **resource.secret_aliases}.items():
             value = secrets.get(alias)
             if (
                 not value
