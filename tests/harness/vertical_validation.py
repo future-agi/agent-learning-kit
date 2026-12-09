@@ -74,9 +74,9 @@ class Vertical:
         return names[0]
 
     def data_quality(self) -> dict:
-        """What Rishav measured on #493 against dev's ready worlds: how varied the simulated customers
-        are, whether every scenario has a coverage coordinate, how large the goal catalogue is and how
-        much of the suite its most common reference-match goal covers."""
+        """The suite's data quality, measured the way the ready worlds on dev are compared: how varied
+        the simulated customers are, whether every scenario has a coverage coordinate, how large the
+        goal catalogue is and how much of the suite its most common reference-match goal covers."""
         docs = [
             json.loads(
                 (self.suite / "scenarios" / n / "scenario.json").read_text(
