@@ -4,6 +4,12 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Tool certification (`fi.alk.harness.tool_certification`) and buildability checks (`fi.alk.harness.build`)
+  now certify Google ADK `AgentTool` sub-agents as `RUNTIME_ONLY` framework tools (with or without
+  `tool_entrypoints` or `workers`), based on positive static AST evidence in
+  `fi.alk.harness.source_tool_evidence.adk_agent_tool_names` / `exposes_adk_agent_tool`: unshadowed
+  `google.adk` imports, a literal sub-agent `name=`, unique exposure across agent modules, no `def <tool>(`,
+  no `tables_read`/`tables_changed`, and no local `google/adk` package shipped in the submitted source.
 - In-place world resets (`fi.alk.harness.process_runtime._clone_or_reset_world`) now preserve kept per-world
   handles in `partial_handles` when `_seal_world_store` fails, so the subsequent full-respawn retry terminates
   the still-running world processes instead of colliding on their ports. Template-database resets

@@ -532,6 +532,8 @@ def test_adk_sub_agents_exposed_through_agent_tool_are_the_framework_s_coordinat
         assert item.probe_mode is ToolProbeMode.RUNTIME_ONLY
         assert item.implementation_validated is False
         assert "google.adk" in item.reason
+        assert "sub-agent tool" in item.reason
+        assert "workers" not in item.reason
     assert report.serves_external_driver is False
 
 
@@ -563,6 +565,8 @@ def test_adk_agent_tools_certify_without_entrypoints_or_workers(tmp_path: Path) 
         assert item.implementation_validated is False
         assert item.entrypoint_mode == "framework"
         assert "google.adk" in item.reason
+        assert "sub-agent tool" in item.reason
+        assert "workers" not in item.reason
     # Listed only in sub_agents=[...], never wrapped in AgentTool -> still rejected.
     assert by_tool["trip_monitor_agent"].availability is ToolAvailability.REJECTED
     assert by_tool["trip_monitor_agent"].entrypoint_mode == "missing"
@@ -786,6 +790,61 @@ def test_adk_agent_tool_rejects_duplicate_modules_non_agent_dirs_symlinks_and_am
     # 5. source=None with no entry -> stays missing / rejected.
     row_no_src = certify_tool_inventory(base_contract, tmp_path, external_provider=False, source=None).tools[0]
     assert (row_no_src.availability, row_no_src.entrypoint_mode) == (ToolAvailability.REJECTED, "missing")
+
+
+def test_adk_source_scan_runs_once_per_certification_and_build_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import tool_certification as mod
+    from fi.alk.harness.build import blockers
+
+    source = _adk_travel_source(tmp_path)
+    contract = AgentContract.model_validate(
+        {
+            "agent": "travel_concierge",
+            "real_use_cases": ["plan trips"],
+            "tools": [
+                {"name": "place_agent", "args": ["q"]},
+                {"name": "poi_agent", "args": ["q"]},
+                {"name": "create_reservation", "args": ["q"]},
+                {"name": "google_search_grounding", "args": ["q"]},
+            ],
+            "tool_entrypoints": [],
+        }
+    )
+
+    scan_calls = 0
+    ships_calls = 0
+    real_scan = mod.adk_agent_tool_names
+    real_ships = mod._ships_google_adk
+
+    def counting_scan(root: Path) -> frozenset[str]:
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_scan(root)
+
+    def counting_ships(root: Path) -> bool:
+        nonlocal ships_calls
+        ships_calls += 1
+        return real_ships(root)
+
+    monkeypatch.setattr(mod, "adk_agent_tool_names", counting_scan)
+    monkeypatch.setattr(mod, "_ships_google_adk", counting_ships)
+
+    report = certify_tool_inventory(contract, tmp_path, external_provider=False, source=source)
+    assert all(item.availability is ToolAvailability.RUNTIME_ONLY for item in report.tools)
+    assert (scan_calls, ships_calls) == (1, 1)
+
+    assert blockers(contract, str(source)) == []
+    assert (scan_calls, ships_calls) == (2, 2)
+
+    # Modifying the source between calls is observed immediately (no stale global cache).
+    (source / "travel_concierge" / "tools" / "search.py").unlink()
+    updated = certify_tool_inventory(contract, tmp_path, external_provider=False, source=source)
+    by_tool = {item.tool: item for item in updated.tools}
+    assert by_tool["google_search_grounding"].availability is ToolAvailability.REJECTED
+    assert by_tool["place_agent"].availability is ToolAvailability.RUNTIME_ONLY
+    assert (scan_calls, ships_calls) == (3, 3)
 
 
 @pytest.mark.parametrize("with_entries", [True, False], ids=["with_entries", "no_entries_no_workers"])

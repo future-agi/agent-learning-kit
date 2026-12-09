@@ -329,61 +329,91 @@ def _rebound_in_compound_stmt(stmt: ast.stmt) -> set[str]:
     return names
 
 
-def _discard_binding(name: str, aliases: dict[str, str], bare_modules: set[str]) -> None:
-    aliases.pop(name, None)
-    if name == "google":
-        bare_modules.clear()
+_DEF_NAME = re.compile(r"\bdef[ \t]+([^\W\d]\w*)[ \t]*\(")
 
 
-def _adk_imports(tree: ast.Module) -> tuple[dict[str, str], set[str]]:
-    """Top-level ``google.adk`` import bindings in ``tree`` (excluding names shadowed or rebound at module level)."""
+def _module_adk_bindings(
+    tree: ast.Module,
+) -> tuple[dict[str, str], set[str], dict[str, ast.expr | None]]:
+    """Collect unshadowed top-level ``google.adk`` imports and single-assignment bindings in one pass.
+
+    A binding maps to ``None`` once it is defined by anything other than a single top-level ``Name = expr``
+    (or annotated ``Name: T = expr``), or whenever it is rebound anywhere in module scope.
+    """
     aliases: dict[str, str] = {}
     bare_modules: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom):
+    bindings: dict[str, ast.expr | None] = {}
+
+    def invalidate(name: str) -> None:
+        aliases.pop(name, None)
+        if name == "google":
+            bare_modules.clear()
+        bindings[name] = None
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom):
             is_adk = (
-                node.level == 0
-                and bool(node.module)
-                and (node.module == "google.adk" or node.module.startswith("google.adk."))
+                stmt.level == 0
+                and bool(stmt.module)
+                and (stmt.module == "google.adk" or stmt.module.startswith("google.adk."))
             )
-            for alias in node.names:
+            for alias in stmt.names:
                 if alias.name == "*":
                     continue
                 bound = alias.asname or alias.name
-                _discard_binding(bound, aliases, bare_modules)
+                invalidate(bound)
                 if is_adk:
-                    aliases[bound] = f"{node.module}.{alias.name}"
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
+                    aliases[bound] = f"{stmt.module}.{alias.name}"
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
                 bound = alias.asname or alias.name.split(".")[0]
                 is_adk = alias.name == "google.adk" or alias.name.startswith("google.adk.")
                 if alias.asname:
-                    _discard_binding(bound, aliases, bare_modules)
+                    invalidate(bound)
                     if is_adk:
                         aliases[bound] = alias.name
                 elif is_adk:
                     aliases.pop("google", None)
+                    bindings[bound] = None
                     bare_modules.add(alias.name)
                 elif not (alias.name == "google" or alias.name.startswith("google.")):
-                    _discard_binding(bound, aliases, bare_modules)
-        elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            _discard_binding(node.name, aliases, bare_modules)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
+                    invalidate(bound)
+                else:
+                    bindings[bound] = None
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
                 for name in _bound_names_in_target(target):
-                    _discard_binding(name, aliases, bare_modules)
-        elif isinstance(node, ast.AnnAssign):
-            for name in _bound_names_in_target(node.target):
-                _discard_binding(name, aliases, bare_modules)
+                    aliases.pop(name, None)
+                    if name == "google":
+                        bare_modules.clear()
+                    if isinstance(target, ast.Name) and name not in bindings:
+                        bindings[name] = stmt.value
+                    else:
+                        bindings[name] = None
+        elif isinstance(stmt, ast.AnnAssign):
+            for name in _bound_names_in_target(stmt.target):
+                aliases.pop(name, None)
+                if name == "google":
+                    bare_modules.clear()
+                if (
+                    isinstance(stmt.target, ast.Name)
+                    and stmt.value is not None
+                    and name not in bindings
+                ):
+                    bindings[name] = stmt.value
+                else:
+                    bindings[name] = None
+        elif isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            invalidate(stmt.name)
         else:
-            for name in _rebound_in_compound_stmt(node):
-                _discard_binding(name, aliases, bare_modules)
+            for name in _rebound_in_compound_stmt(stmt):
+                invalidate(name)
     for node in _module_scope_nodes(tree):
         if isinstance(node, ast.NamedExpr):
-            _discard_binding(node.target.id, aliases, bare_modules)
+            invalidate(node.target.id)
         elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            _discard_binding(node.target.id, aliases, bare_modules)
-    return aliases, bare_modules
+            invalidate(node.target.id)
+    return aliases, bare_modules, bindings
 
 
 def _module_scope_nodes(tree: ast.Module) -> Iterator[ast.AST]:
@@ -454,46 +484,16 @@ def _adk_agent_tool_names(tree: ast.Module) -> set[str]:
     Only resolves top-level bindings assigned once (rebound names are discarded) or inline ``Agent(...)`` calls.
     shortcut: an ``AgentTool`` wrapping an agent imported from another module is rejected until a real source needs it.
     """
-    aliases, bare_modules = _adk_imports(tree)
+    aliases, bare_modules, bindings = _module_adk_bindings(tree)
     if not aliases and not bare_modules:
         return set()
-
-    top_level: dict[str, ast.expr | None] = {}
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Assign):
-            for target in stmt.targets:
-                for name in _bound_names_in_target(target):
-                    if isinstance(target, ast.Name) and name not in top_level:
-                        top_level[name] = stmt.value
-                    else:
-                        top_level[name] = None
-        elif isinstance(stmt, ast.AnnAssign):
-            for name in _bound_names_in_target(stmt.target):
-                if (
-                    isinstance(stmt.target, ast.Name)
-                    and stmt.value is not None
-                    and name not in top_level
-                ):
-                    top_level[name] = stmt.value
-                else:
-                    top_level[name] = None
-        elif isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            top_level[stmt.name] = None
-        else:
-            for name in _rebound_in_compound_stmt(stmt):
-                top_level[name] = None
-    for node in _module_scope_nodes(tree):
-        if isinstance(node, ast.NamedExpr):
-            top_level[node.target.id] = None
-        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            top_level[node.target.id] = None
 
     exposed: set[str] = set()
     for node in _module_scope_nodes(tree):
         target = _adk_agent_tool_target(node, aliases, bare_modules)
         if target is None:
             continue
-        expr = top_level.get(target.id) if isinstance(target, ast.Name) else target
+        expr = bindings.get(target.id) if isinstance(target, ast.Name) else target
         if expr is None:
             continue
         agent_name = _adk_agent_name(expr, aliases, bare_modules)
@@ -502,27 +502,37 @@ def _adk_agent_tool_names(tree: ast.Module) -> set[str]:
     return exposed
 
 
-def exposes_adk_agent_tool(source: Path, tool: str) -> bool:
-    """Whether ``source`` uniquely exposes an ADK sub-agent named ``tool`` through ``AgentTool`` and defines no
-    Python function with that name."""
-    if not tool.isidentifier():
-        return False
+def adk_agent_tool_names(source: Path) -> frozenset[str]:
+    """Tool names uniquely exposed in ``source`` as a ``google.adk`` ``AgentTool`` sub-agent and
+    not defined as a Python function anywhere in ``source``."""
     root = source.resolve()
-    fn_pattern = re.compile(rf"\bdef[ \t]+{re.escape(tool)}[ \t]*\(")
-    matches = 0
+    defined_defs: set[str] = set()
+    counts: dict[str, int] = {}
     for path in _agent_code(root):
         text = read_module(path, _LARGEST_TOOL_MODULE)
         if text is None:
-            return False
-        if fn_pattern.search(text):
-            return False
+            # shortcut: fail closed when any agent Python file cannot be read or exceeds
+            # _LARGEST_TOOL_MODULE, because we cannot prove it contains neither a `def <tool>(`
+            # nor a duplicate AgentTool exposure for the same tool name.
+            return frozenset()
+        defined_defs.update(_DEF_NAME.findall(text))
         if "AgentTool" not in text:
             continue
         tree = parsed(text)
         if tree is None:
             continue
-        if tool in _adk_agent_tool_names(tree):
-            matches += 1
-            if matches > 1:
-                return False
-    return matches == 1
+        for name in _adk_agent_tool_names(tree):
+            counts[name] = counts.get(name, 0) + 1
+    return frozenset(
+        name
+        for name, count in counts.items()
+        if count == 1 and name.isidentifier() and name not in defined_defs
+    )
+
+
+def exposes_adk_agent_tool(source: Path, tool: str) -> bool:
+    """Whether ``source`` uniquely exposes an ADK sub-agent named ``tool`` through ``AgentTool`` and defines no
+    Python function with that name."""
+    if not tool.isidentifier():
+        return False
+    return tool in adk_agent_tool_names(source)

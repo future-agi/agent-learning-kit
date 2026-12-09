@@ -1274,3 +1274,27 @@ def test_exposes_adk_agent_tool_rejects_two_modules_and_unreadable_files(tmp_pat
     (oversized / "pkg" / "agent.py").write_text(code, encoding="utf-8")
     (oversized / "pkg" / "huge.py").write_text("#" * (_LARGEST_TOOL_MODULE + 10) + "\ndef helper(): pass\n", encoding="utf-8")
     assert exposes_adk_agent_tool(oversized, "helper") is False
+
+
+def test_adk_agent_tool_names_returns_unique_non_function_names(tmp_path):
+    from fi.alk.harness.source_tool_evidence import adk_agent_tool_names
+
+    source = tmp_path / "source"
+    (source / "pkg").mkdir(parents=True)
+    (source / "pkg" / "one.py").write_text(
+        "from google.adk import Agent\nfrom google.adk.tools import AgentTool\n"
+        "alpha = Agent(name='alpha')\n"
+        "dup = Agent(name='dup')\n"
+        "shadowed = Agent(name='shadowed')\n"
+        "root = Agent(name='root', tools=[AgentTool(agent=alpha), AgentTool(agent=dup), AgentTool(agent=shadowed)])\n",
+        encoding="utf-8",
+    )
+    (source / "pkg" / "two.py").write_text(
+        "from google.adk import Agent\nfrom google.adk.tools import AgentTool\n"
+        "dup = Agent(name='dup')\n"
+        "beta = AgentTool(agent=Agent(name='beta'))\n"
+        "root = Agent(name='root', tools=[AgentTool(agent=dup)])\n"
+        "def shadowed():\n    return None\n",
+        encoding="utf-8",
+    )
+    assert adk_agent_tool_names(source) == frozenset({"alpha", "beta"})
