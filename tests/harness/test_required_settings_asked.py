@@ -252,7 +252,11 @@ def test_a_native_runtime_beside_a_compose_file_still_runs_as_agent(tmp_path, so
     )
 
     asked = submitter(tmp_path / "out", source)(
-        payload(execution="native", required_environment={"web": ["OPENAI_API_KEY"]})
+        payload(
+            execution="native",
+            command=["python", "agent.py"],
+            required_environment={"web": ["OPENAI_API_KEY"]},
+        )
     )
 
     assert 'under "agent"' in text_of(asked)
