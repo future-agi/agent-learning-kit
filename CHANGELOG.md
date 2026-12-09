@@ -4,6 +4,10 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- LangGraph.js repositories whose `langgraph.json` declares JS/TS graphs (`.js`, `.cjs`, `.mjs`, `.jsx`,
+  `.ts`, `.cts`, `.mts`, `.tsx`) no longer fail bundle authoring with `langgraph_graph_invalid`, and
+  `langgraphjs dev` / `@langchain/langgraph-cli dev` commands are now recognized as LangGraph dev servers
+  and served through the threads and runs API.
 - In-place world resets (`fi.alk.harness.process_runtime._clone_or_reset_world`) now preserve kept per-world
   handles in `partial_handles` when `_seal_world_store` fails, so the subsequent full-respawn retry terminates
   the still-running world processes instead of colliding on their ports. Template-database resets

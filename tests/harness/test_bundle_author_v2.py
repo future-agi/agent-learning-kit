@@ -10094,7 +10094,7 @@ def test_langgraph_dev_runs_without_its_file_watcher_and_other_commands_are_kept
 _LANGGRAPHJS_DEV = [
     ["langgraphjs", "dev"],
     ["npx", "@langchain/langgraph-cli", "dev"],
-    ["npx", "-y", "@langchain/langgraph-cli@0.0.40", "dev", "--no-browser"],
+    ["npx", "-y", "@langchain/langgraph-cli@1.9.0", "dev", "--no-browser"],
     ["pnpm", "exec", "langgraphjs", "dev"],
     ["pnpm", "dlx", "@langchain/langgraph-cli", "dev"],
     ["yarn", "langgraphjs", "dev"],

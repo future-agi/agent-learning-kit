@@ -287,28 +287,22 @@ def _adk_interface_for(command: list[str], app_name: str) -> dict[str, Any]:
     }
 
 
-def _langgraph_cli(command: list[str]) -> str | None:
-    """Which LangGraph CLI's ``dev`` server argv starts, by any path to it: ``langgraph`` (Python) or
-    ``langgraphjs`` (LangGraph.js, also run as its npm package ``@langchain/langgraph-cli[@version]``); else None.
-    Both serve the same threads and runs API and support ``--port`` and ``--no-reload``. ``langgraph up`` builds and
-    runs a Docker image of the app, which a sandbox does not run."""
+def _is_langgraph_server_command(command: list[str]) -> bool:
+    """Return whether argv starts the Python or JS LangGraph ``dev`` server, by any path to the CLI:
+    ``langgraph`` (Python) or ``langgraphjs`` (LangGraph.js, also run as its npm package
+    ``@langchain/langgraph-cli[@version]``). Both serve the same threads and runs API and support ``--port``
+    (recent versions also support ``--no-reload``). ``langgraph up`` builds and runs a Docker image of the app,
+    which a sandbox does not run."""
     normalized = [str(item).strip() for item in command]
     for token, following in zip(normalized, normalized[1:]):
         if following != "dev":
             continue
-        if Path(token).name == "langgraph":
-            return "langgraph"
-        if Path(token).name == "langgraphjs" or token.split("@")[:2] == [
+        if Path(token).name in {"langgraph", "langgraphjs"} or token.split("@")[:2] == [
             "",
             "langchain/langgraph-cli",
         ]:
-            return "langgraphjs"
-    return None
-
-
-def _is_langgraph_server_command(command: list[str]) -> bool:
-    """Return whether argv starts the Python or JS LangGraph development server."""
-    return _langgraph_cli(command) is not None
+            return True
+    return False
 
 
 def _langgraph_config_argument(command: list[str]) -> str | None:
