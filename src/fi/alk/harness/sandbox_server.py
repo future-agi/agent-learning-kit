@@ -2915,11 +2915,14 @@ class _ServedReleases:
         base = os.path.normpath(os.path.realpath(str(root)))
         norm_bundle = os.path.normpath(os.path.realpath(request.bundle_root))
         # Platform names a path inside this sandbox; nothing outside the sandbox root is loadable.
-        if norm_bundle != base and not norm_bundle.startswith(base + os.sep):
+        if norm_bundle == base:
+            bundle = Path(base)
+        elif norm_bundle.startswith(base + os.sep):
+            bundle = Path(norm_bundle)
+        else:
             raise HTTPException(
                 status_code=400, detail="bundle_root is outside the sandbox root"
             )
-        bundle = Path(norm_bundle)
         try:
             customer_timeout()  # a malformed limit fails here, not as a 400 on a trainer's first create
         except ValueError as exc:
@@ -2952,7 +2955,7 @@ class _ServedReleases:
                 )
             try:
                 loaded = (
-                    self._lane_releases(bundle, request)
+                    self._lane_releases(bundle, Path(base), request)
                     if built
                     else self._bundle_releases(bundle, request)
                 )
@@ -3033,7 +3036,7 @@ class _ServedReleases:
         )
 
     @staticmethod
-    def _lane_releases(bundle: Path, request: ServeRequest) -> Any:
+    def _lane_releases(bundle: Path, sandbox_root: Path, request: ServeRequest) -> Any:
         import asyncio
         import tempfile
 
@@ -3049,7 +3052,7 @@ class _ServedReleases:
                 "source_missing",
                 "a built environment needs the agent's source in source/",
             )
-        work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=bundle.parent))
+        work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=sandbox_root))
         # Passed only when given, so a request without secrets starts lanes exactly as before.
         secrets = {
             alias: (one.purpose.value, one.value.get_secret_value())
