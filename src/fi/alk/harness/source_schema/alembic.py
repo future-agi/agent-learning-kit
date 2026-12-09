@@ -17,7 +17,10 @@ from ..python_source import LARGEST_PARSED_MODULE, parsed, read_module
 from .ddl import documented_ddl_statements
 
 _MAX_REVISION_FILES = 1000
+_MAX_LOOP_STEPS_PER_REVISION = 5000
+_MAX_EVAL_DEPTH = 32
 _INDEX_USING_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DOLLAR_QUOTE_RE = re.compile(r"\$[A-Za-z0-9_]*\$")
 _INDEX_PG_KWARGS = frozenset({"postgresql_where", "postgresql_using", "postgresql_include"})
 _INDEX_IGNORED_DIALECT_KWARGS = frozenset(
     {
@@ -87,8 +90,23 @@ def _quote_string(value: str, *, where: str) -> str:
 def _sql_fragment(text: str, label: str, *, where: str) -> str:
     if "\x00" in text:
         raise AlembicSchemaError(f"{where}: NUL byte in {label}")
-    if ";" in text or "--" in text or "/*" in text:
+    if ";" in text or "--" in text or "/*" in text or _DOLLAR_QUOTE_RE.search(text):
         raise AlembicSchemaError(f"{where}: unsafe SQL token in {label}")
+    quote: str | None = None
+    index = 0
+    while index < len(text):
+        ch = text[index]
+        if quote is not None:
+            if ch == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    index += 1
+                else:
+                    quote = None
+        elif ch in {"'", '"'}:
+            quote = ch
+        index += 1
+    if quote is not None:
+        raise AlembicSchemaError(f"{where}: unbalanced quote in {label}")
     return text
 
 
@@ -141,14 +159,82 @@ def _unwrap_op_f(node: ast.AST, env: dict[str, ast.AST], *, where: str) -> ast.A
     return current
 
 
-def _eval_literal(node: ast.AST, env: dict[str, ast.AST], *, where: str) -> Any:
+def _snapshot_expr(node: ast.AST, env: dict[str, ast.AST], *, depth: int = 0) -> ast.AST:
+    if depth > _MAX_EVAL_DEPTH:
+        return node
+    if isinstance(node, ast.Name):
+        return _resolve_var(node, env) if node.id in env else node
+    if isinstance(node, ast.JoinedStr):
+        snapped = ast.copy_location(
+            ast.JoinedStr(
+                values=[_snapshot_expr(v, env, depth=depth + 1) for v in node.values]
+            ),
+            node,
+        )
+        try:
+            folded = _eval_str(snapped, env, where="<snapshot>")
+        except AlembicSchemaError:
+            return snapped
+        return ast.copy_location(ast.Constant(value=folded), node)
+    if isinstance(node, ast.FormattedValue):
+        return ast.copy_location(
+            ast.FormattedValue(
+                value=_snapshot_expr(node.value, env, depth=depth + 1),
+                conversion=node.conversion,
+                format_spec=(
+                    _snapshot_expr(node.format_spec, env, depth=depth + 1)
+                    if node.format_spec is not None
+                    else None
+                ),
+            ),
+            node,
+        )
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return ast.copy_location(
+            type(node)(
+                elts=[_snapshot_expr(e, env, depth=depth + 1) for e in node.elts],
+                ctx=node.ctx,
+            ),
+            node,
+        )
+    if isinstance(node, ast.Set):
+        return ast.copy_location(
+            ast.Set(elts=[_snapshot_expr(e, env, depth=depth + 1) for e in node.elts]),
+            node,
+        )
+    if isinstance(node, ast.Attribute):
+        return ast.copy_location(
+            ast.Attribute(
+                value=_snapshot_expr(node.value, env, depth=depth + 1),
+                attr=node.attr,
+                ctx=node.ctx,
+            ),
+            node,
+        )
+    if isinstance(node, ast.Compare):
+        return ast.copy_location(
+            ast.Compare(
+                left=_snapshot_expr(node.left, env, depth=depth + 1),
+                ops=node.ops,
+                comparators=[
+                    _snapshot_expr(c, env, depth=depth + 1) for c in node.comparators
+                ],
+            ),
+            node,
+        )
+    return node
+
+
+def _eval_literal(node: ast.AST, env: dict[str, ast.AST], *, where: str, _depth: int = 0) -> Any:
+    if _depth > _MAX_EVAL_DEPTH:
+        raise AlembicSchemaError(f"{where}: expression nesting exceeds limit")
     resolved = _unwrap_op_f(node, env, where=where)
     if isinstance(resolved, (ast.List, ast.Tuple)):
-        items = [_eval_literal(elt, env, where=where) for elt in resolved.elts]
+        items = [_eval_literal(elt, env, where=where, _depth=_depth + 1) for elt in resolved.elts]
         return tuple(items) if isinstance(resolved, ast.Tuple) else items
     try:
         return ast.literal_eval(resolved)
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         raise AlembicSchemaError(f"{where}: expected a literal value") from exc
 
 
@@ -341,6 +427,7 @@ class _RevisionTranslator:
         self.relpath = relpath
         self.created_enums = created_enums
         self.statements: list[str] = []
+        self._loop_steps = 0
 
     def _where(self, node: ast.AST) -> str:
         return f"{self.relpath}:{getattr(node, 'lineno', 1)}"
@@ -895,7 +982,7 @@ class _RevisionTranslator:
             using_node = _resolve_var(kwargs["postgresql_using"], env)
             if not (isinstance(using_node, ast.Constant) and using_node.value is None):
                 using = _eval_str(using_node, env, where=where)
-                if not _INDEX_USING_RE.match(using):
+                if not _INDEX_USING_RE.fullmatch(using):
                     raise AlembicSchemaError(
                         f"{where}: invalid {label} postgresql_using method {using!r}"
                     )
@@ -1419,11 +1506,11 @@ class _RevisionTranslator:
         if isinstance(stmt, ast.Assign):
             if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
                 raise AlembicSchemaError(f"{where}: only simple name assignments are supported in upgrade()")
-            env[stmt.targets[0].id] = _resolve_var(stmt.value, env)
+            env[stmt.targets[0].id] = _snapshot_expr(stmt.value, env)
             return
 
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-            env[stmt.target.id] = _resolve_var(stmt.value, env)
+            env[stmt.target.id] = _snapshot_expr(stmt.value, env)
             return
 
         if isinstance(stmt, ast.If):
@@ -1457,6 +1544,11 @@ class _RevisionTranslator:
                     elts.append(ast.Constant(value=val))
                 if valid:
                     for const_elt in elts:
+                        self._loop_steps += 1
+                        if self._loop_steps > _MAX_LOOP_STEPS_PER_REVISION:
+                            raise AlembicSchemaError(
+                                f"{where}: migration exceeds loop iteration limit ({_MAX_LOOP_STEPS_PER_REVISION})"
+                            )
                         env[stmt.target.id] = const_elt
                         for inner in stmt.body:
                             self._translate_stmt(

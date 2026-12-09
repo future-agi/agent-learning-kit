@@ -605,6 +605,7 @@ def test_index_ignored_dialect_kwargs(tmp_path: Path, kw: str, val: str) -> None
         'postgresql_nulls_not_distinct=True',
         'postgresql_using="gin; drop"',
         'postgresql_using="btr ee"',
+        'postgresql_using="gin\\n"',
         'postgresql_include=[1]',
         'postgresql_concurrently="yes"',
         'postgresql_where=sa.column("c") > 1',
@@ -625,7 +626,10 @@ def test_index_invalid_dialect_kwargs_fail_closed(tmp_path: Path, kw_expr: str) 
         alembic_revision_sql(versions, root=tmp_path)
 
 
-@pytest.mark.parametrize("token", ["; DROP TABLE t", "-- comment", "/* comment */", "\\x00"])
+@pytest.mark.parametrize(
+    "token",
+    ["; DROP TABLE t", "-- comment", "/* comment */", "\\x00", "'unbalanced", '\\"unbalanced', "$$x$$", "$tag$x$tag$"],
+)
 @pytest.mark.parametrize(
     "template",
     [
@@ -824,3 +828,94 @@ def test_a29_partial_index_executes_in_real_postgres(tmp_path: Path) -> None:
             "SELECT indexdef FROM pg_indexes WHERE indexname = 'ix_a29_one_active'"
         ).fetchone()
     assert row is not None and "WHERE" in row[0]
+
+
+def test_batch_and_inline_index_pg_kwargs_none_and_typos(tmp_path: Path) -> None:
+    versions = _write_versions(
+        tmp_path,
+        {
+            "001.py": (
+                'revision = "001"\ndown_revision = None\n'
+                "def upgrade():\n"
+                '    with op.batch_alter_table("users") as batch_op:\n'
+                '        batch_op.create_index("ix_b", ["email"], unique=True, '
+                'postgresql_where=sa.text("active = true"), sqlite_where=sa.text("active = 1"))\n'
+                '        batch_op.create_index("ix_none", ["email"], postgresql_where=None, '
+                'postgresql_using=None, postgresql_include=None)\n'
+            )
+        },
+    )
+    [(_, sql)] = alembic_revision_sql(versions, root=tmp_path)
+    assert 'CREATE UNIQUE INDEX "ix_b" ON "users" ("email") WHERE (active = true);' in sql
+    assert 'CREATE INDEX "ix_none" ON "users" ("email");' in sql
+
+    for bad_body in (
+        'with op.batch_alter_table("users") as batch_op:\n        batch_op.create_index("ix", ["a"], postgresql_wher="a > 0")\n',
+        'op.create_table("u", sa.Column("a", sa.Integer()), sa.Index("ix", "a", postgresql_wher="a > 0"))\n',
+        'op.create_table("u", sa.Column("a", sa.Integer()), sa.Index("ix", "a", postgresql_ops={"a": "varchar_pattern_ops"}))\n',
+    ):
+        bad_dir = _write_versions(
+            tmp_path / f"bad_{abs(hash(bad_body))}",
+            {"001.py": f'revision = "001"\ndown_revision = None\ndef upgrade():\n    {bad_body}'},
+        )
+        with pytest.raises(AlembicSchemaError, match="unsupported"):
+            alembic_revision_sql(bad_dir, root=bad_dir.parent.parent)
+
+
+def test_fstring_snapshot_and_self_referential_rebind_and_loop_cap(tmp_path: Path) -> None:
+    # Finding 1: f-string assignment captures value at assignment time, not later rebind
+    v1 = _write_versions(
+        tmp_path / "r1",
+        {
+            "001.py": (
+                'revision = "001"\ndown_revision = None\n'
+                "def upgrade():\n"
+                '    name = "a"\n'
+                '    idx = f"ix_{name}"\n'
+                '    name = "b"\n'
+                '    op.create_index(idx, "t", ["c"])\n'
+                '    t = "first"\n'
+                '    prefix = f"ix_{t}"\n'
+                '    for t in ("x", "y"):\n'
+                '        op.create_index(f"{prefix}_{t}", t, ["c"])\n'
+            )
+        },
+    )
+    [(_, sql1)] = alembic_revision_sql(v1, root=tmp_path / "r1")
+    assert 'CREATE INDEX "ix_a" ON "t" ("c");' in sql1
+    assert 'CREATE INDEX "ix_first_x" ON "x" ("c");' in sql1
+    assert 'CREATE INDEX "ix_first_y" ON "y" ("c");' in sql1
+
+    # Finding 3: self-referential assignment t = [t] does not raise RecursionError
+    v2 = _write_versions(
+        tmp_path / "r2",
+        {
+            "001.py": (
+                'revision = "001"\ndown_revision = None\n'
+                "def upgrade():\n"
+                '    for t in ("a",):\n'
+                "        t = [t]\n"
+                '        op.create_index("ix_self", "x", t)\n'
+            )
+        },
+    )
+    [(_, sql2)] = alembic_revision_sql(v2, root=tmp_path / "r2")
+    assert 'CREATE INDEX "ix_self" ON "x" ("a");' in sql2
+
+    # Finding 2: nested literal loops are capped with AlembicSchemaError
+    items = ", ".join(f'"{i}"' for i in range(40))
+    v3 = _write_versions(
+        tmp_path / "r3",
+        {
+            "001.py": (
+                'revision = "001"\ndown_revision = None\n'
+                "def upgrade():\n"
+                f"    for a in ({items}):\n"
+                f"        for b in ({items}):\n"
+                f"            for c in ({items}):\n"
+                '                op.drop_table(f"t_{a}_{b}_{c}")\n'
+            )
+        },
+    )
+    with pytest.raises(AlembicSchemaError, match="loop iteration limit"):
+        alembic_revision_sql(v3, root=tmp_path / "r3")

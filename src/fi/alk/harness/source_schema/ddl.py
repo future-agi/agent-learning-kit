@@ -9,13 +9,13 @@ DOCUMENTED_DDL = re.compile(
     re.IGNORECASE,
 )
 
-_SQL_IDENT = r'(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)'
+_SQL_IDENT = r'(?:"(?:[^"]|"")+"|[^\W\d][\w$]*)'
 # Shortcut: matches sole-action ALTER TABLE statements only; a multi-action
 # ALTER TABLE mixing schema DDL (e.g. ADD COLUMN) with ENABLE ROW LEVEL SECURITY
 # passes through unchanged (producing a deny-all world, not a security bypass).
 # Revisit if a real repository emits multi-action RLS ALTER TABLE statements.
 _UNSAFE_WORLD_ALTER_TABLE = re.compile(
-    rf"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?{_SQL_IDENT}(?:\.{_SQL_IDENT})?\s+"
+    rf"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:{_SQL_IDENT}\.){{0,2}}{_SQL_IDENT}(?:\s*\*)?\s+"
     r"(?:(?:ENABLE|DISABLE|NO\s+FORCE|FORCE)\s+ROW\s+LEVEL\s+SECURITY\b|OWNER\s+TO\b)",
     re.IGNORECASE,
 )
