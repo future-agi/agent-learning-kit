@@ -91,7 +91,13 @@ def load_registry(
         headers["X-Secret-Key"] = secret_key
 
     try:
-        resp = requests.get(url, headers=headers, timeout=30)
+        # The load does not follow redirects; a redirect fails it like any HTTP error.
+        resp = requests.get(url, headers=headers, timeout=30, allow_redirects=False)
+        if 300 <= resp.status_code < 400:
+            raise requests.HTTPError(
+                f"status {resp.status_code}; the registry load does not follow redirects",
+                response=resp,
+            )
         resp.raise_for_status()
         body = resp.json()
     except Exception as exc:
