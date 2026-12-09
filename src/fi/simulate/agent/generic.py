@@ -28,6 +28,7 @@ from fi.simulate.agent.content import (
     is_single_reply as _is_single_reply,
     list_text as _list_text,
     looks_like_parts as _looks_like_parts,
+    agents_message_content as _agents_message_content,
     message_content as _message_content,
     object_mapping as _object_mapping,
     plain_value as _plain_value,
@@ -496,7 +497,7 @@ class GenericAgentWrapper(AgentWrapper):
             # The reply is itself a message or a block: only its own text rules apply, never
             # the reply keys of a record.
             mapped = _object_mapping(raw)
-            return _message_content(raw if mapped is None else mapped)
+            return _agents_message_content(raw if mapped is None else mapped)
 
         raw_mapping = _object_mapping(raw)
         if raw_mapping is not None:
@@ -519,7 +520,7 @@ class GenericAgentWrapper(AgentWrapper):
                             return block_text
                     return _reply_text(raw_mapping[key])
             if "message" in raw_mapping:
-                return _message_content(raw_mapping["message"])
+                return _agents_message_content(raw_mapping["message"])
             if "messages" in raw_mapping:
                 return _last_message_content(raw_mapping["messages"])
             if "choices" in raw_mapping:
@@ -538,7 +539,7 @@ class GenericAgentWrapper(AgentWrapper):
                     return _reply_text(value)
 
         if hasattr(raw, "message"):
-            return _message_content(getattr(raw, "message"))
+            return _agents_message_content(getattr(raw, "message"))
         if hasattr(raw, "messages"):
             return _last_message_content(getattr(raw, "messages"))
         if isinstance(raw, (list, tuple)):
@@ -7803,7 +7804,7 @@ def _stream_chunk_text(chunk: Any) -> str:
         return _langchain_event_text(chunk)
     if _is_single_reply(chunk):
         # A message or block gives its answer text, never its JSON.
-        return _message_content(chunk)
+        return _agents_message_content(chunk)
     if isinstance(chunk, dict):
         for key in (
             "content",

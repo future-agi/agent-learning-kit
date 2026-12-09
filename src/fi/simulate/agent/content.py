@@ -505,7 +505,7 @@ def _read_reply(value: Any) -> Optional[str]:
         and (_has_field(message, "role") or _has_field(message, "content"))
         and is_block_or_message(message)
     ):
-        return _message_content(message)
+        return _agents_message_content(message)
     if isinstance(value, (list, tuple)):
         return _list_text(value)
     if _is_single_reply(value):
@@ -556,7 +556,7 @@ def _stream_message_text(message: Any) -> str:
     if isinstance(message, str):
         return message
     if _is_single_reply(message):
-        return _message_content(message)
+        return _agents_message_content(message)
     return _stream_delta_text(message)
 
 
@@ -574,14 +574,20 @@ def _stream_choices_text(choices: Any) -> str:
     return _stream_delta_text(first)
 
 
+def _agents_message_content(message: Any) -> str:
+    """The text of one message of a reply, and nothing when the caller, the system or a tool said it."""
+    kind = _field(message, "type")
+    if kind in ("human", "tool", "system", "user") or _said_by_another(message):
+        return ""
+    return _message_content(message)
+
+
 def _message_content(message: Any) -> str:
     if message is None:
         return ""
     if isinstance(message, str):
         return message
     kind = _field(message, "type")
-    if kind in ("human", "tool", "system", "user") or _said_by_another(message):
-        return ""
     if isinstance(kind, str):
         return _answer_text(
             message
@@ -894,6 +900,7 @@ looks_like_parts = _looks_like_parts
 reply_text = _reply_text
 choices_content = _choices_content
 message_content = _message_content
+agents_message_content = _agents_message_content
 is_empty_reply = _is_empty_reply
 unreadable_record = _unreadable_record
 unreadable_stream_record = _unreadable_stream_record

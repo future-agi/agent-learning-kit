@@ -2518,3 +2518,28 @@ def test_a_copy_binds_each_guarded_name_exactly_once_anywhere_in_the_file():
                 f"{name} binds {helper} {names.count(helper)} times"
             )
         assert "globals(" not in path.read_text(encoding="utf-8"), name
+
+
+# --- Reading the caller's own message for its input stays as it was. ---
+
+
+@pytest.mark.parametrize("mode", ["text", "auto"])
+def test_the_agent_is_handed_the_callers_text_as_its_input(mode):
+    seen = []
+
+    class Agent:
+        def run(self, text):
+            seen.append(text)
+            return {"content": ANSWER}
+
+    agent_input = AgentInput(
+        thread_id="t",
+        execution_id="t",
+        messages=[{"role": "user", "content": "where is my order"}],
+        new_message={"role": "user", "content": "where is my order"},
+    )
+    result = asyncio.run(
+        wrap_agent(Agent(), method="run", input_mode=mode).call(agent_input)
+    )
+    assert seen and "where is my order" in str(seen[0])
+    assert (result.content if isinstance(result, AgentResponse) else result) == ANSWER
