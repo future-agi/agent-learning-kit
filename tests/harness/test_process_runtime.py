@@ -2303,10 +2303,10 @@ def test_spawn_managed_process_bootstraps_postgres_once_via_sync_run(
         sync_run=fake_sync_run,
     )
     assert len(bootstrap_calls) == 1
-    assert bootstrap_calls[0][0] == "initdb"
+    assert Path(bootstrap_calls[0][0]).name == "initdb"
     assert "--encoding=UTF8" in bootstrap_calls[0]
     assert "--locale=C" in bootstrap_calls[0]
-    assert run_calls[0][0] == "postgres"
+    assert Path(run_calls[0][0]).name == "postgres"
     # No pwfile left behind after bootstrap.
     assert not any(p.name.endswith(".pwfile") for p in data_dir.parent.glob(".*"))
 
@@ -2866,10 +2866,11 @@ def test_spawn_world_spawns_in_dependency_order_and_waits_between(
     result = pr.spawn_world(manifest, world_index=0, context=context)
     assert set(result.handles) == {"postgres", "tools-api", "agent"}
     # postgres has no dependency; tools-api depends on postgres; agent depends on both.
-    assert spawn_order.index("postgres") < spawn_order.index(
+    spawn_names = [Path(cmd).name for cmd in spawn_order]
+    assert spawn_names.index("postgres") < spawn_names.index(
         "node"
     )  # tools-api's run_command[0]
-    assert spawn_order.index("node") < spawn_order.index(
+    assert spawn_names.index("node") < spawn_names.index(
         "python3"
     )  # agent's run_command[0]
 

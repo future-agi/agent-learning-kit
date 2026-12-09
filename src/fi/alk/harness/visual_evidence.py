@@ -6,6 +6,7 @@ seals frames, ``timeline.json``, and ``recording.webm`` alongside transcripts an
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
@@ -15,19 +16,110 @@ import shutil
 import signal
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import zlib
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
+
+
+def _strip_url_secrets(url: str) -> str:
+    """Strip userinfo, query string, and fragment from HTTP(S) URLs before storing in evidence."""
+    if not url or url.startswith("about:"):
+        return url
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except ValueError:
+        return "<invalid-url>"
+
+RLDS_SCHEMA_VERSION = "alk.rlds-verl.v1"
 
 # Default Hamming distance threshold (out of 64 dHash bits) above which two frames are considered
 # visually distinct. Ignores minor cursor blinks, clock ticks, and antialiasing jitter while
 # immediately flagging real UI state changes.
 DEFAULT_DHASH_THRESHOLD = 2
+DEFAULT_DESKTOP_SAMPLE_INTERVAL_SECONDS = 1.5
+
+
+def _capture_x11_frame(
+    display: str,
+    *,
+    width: int = 1280,
+    height: int = 800,
+    xauthority: str | None = None,
+) -> bytes | None:
+    """Capture one PNG frame from an X11 display via ``scrot`` or ``ffmpeg -f x11grab``."""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "DISPLAY": display,
+    }
+    if xauthority:
+        env["XAUTHORITY"] = xauthority
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        scrot = shutil.which("scrot")
+        if scrot:
+            done = subprocess.run(
+                [scrot, "--overwrite", str(tmp_path)],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if (
+                done.returncode == 0
+                and tmp_path.is_file()
+                and tmp_path.stat().st_size > 0
+            ):
+                return tmp_path.read_bytes()
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            done = subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "x11grab",
+                    "-video_size",
+                    f"{width}x{height}",
+                    "-i",
+                    display,
+                    "-frames:v",
+                    "1",
+                    str(tmp_path),
+                ],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if (
+                done.returncode == 0
+                and tmp_path.is_file()
+                and tmp_path.stat().st_size > 0
+            ):
+                return tmp_path.read_bytes()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return None
 
 
 def _paeth_predictor(a: int, b: int, c: int) -> int:
@@ -66,8 +158,8 @@ def _decode_png_grayscale_pure(png_bytes: bytes) -> tuple[int, int, bytearray] |
         chunk = png_bytes[data_start:data_end]
         pos = data_end + 4
         if ctype == b"IHDR" and length == 13:
-            width, height, bit_depth, color_type, compression, filt, interlace = struct.unpack(
-                ">IIBBBBB", chunk
+            width, height, bit_depth, color_type, compression, filt, interlace = (
+                struct.unpack(">IIBBBBB", chunk)
             )
             if compression != 0 or filt != 0 or interlace != 0 or bit_depth != 8:
                 return None
@@ -149,7 +241,9 @@ def _decode_png_grayscale_pure(png_bytes: bytes) -> tuple[int, int, bytearray] |
                 pidx = row[x] * 3
                 if pidx + 2 < plen:
                     gray[row_offset + x] = (
-                        palette[pidx] * 77 + palette[pidx + 1] * 150 + palette[pidx + 2] * 29
+                        palette[pidx] * 77
+                        + palette[pidx + 1] * 150
+                        + palette[pidx + 2] * 29
                     ) >> 8
     return width, height, gray
 
@@ -173,8 +267,7 @@ def compute_dhash(png_bytes: bytes | None, *, hash_size: int = 8) -> str | None:
             small = img.convert("L").resize((cols, rows))
             pixels = small.tobytes()
             grid = [
-                [float(pixels[r * cols + c]) for c in range(cols)]
-                for r in range(rows)
+                [float(pixels[r * cols + c]) for c in range(cols)] for r in range(rows)
             ]
     except Exception:  # noqa: BLE001
         decoded = _decode_png_grayscale_pure(png_bytes)
@@ -253,6 +346,8 @@ class TimelineEntry:
     before_dhash: str | None = None
     after_dhash: str | None = None
     visual_distance: int | None = None
+    url: str | None = None
+    frame_kind: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -261,14 +356,24 @@ class TimelineEntry:
             "surface": self.surface,
             "action": self.action,
             "detail": self.detail,
-            **({"x": self.x, "y": self.y} if self.x is not None and self.y is not None else {}),
+            "url": self.url,
+            **(
+                {"x": self.x, "y": self.y}
+                if self.x is not None and self.y is not None
+                else {}
+            ),
             **({"selector": self.selector} if self.selector else {}),
+            **({"frame_kind": self.frame_kind} if self.frame_kind is not None else {}),
             "before_frame": self.before_frame,
             "after_frame": self.after_frame,
             "changed": self.changed,
             **({"before_dhash": self.before_dhash} if self.before_dhash else {}),
             **({"after_dhash": self.after_dhash} if self.after_dhash else {}),
-            **({"visual_distance": self.visual_distance} if self.visual_distance is not None else {}),
+            **(
+                {"visual_distance": self.visual_distance}
+                if self.visual_distance is not None
+                else {}
+            ),
         }
 
 
@@ -283,6 +388,8 @@ class VisualRecorder:
         surface: str | None = None,
         viewport: dict[str, int] | None = None,
         scenario_key: str | None = None,
+        task: str | None = None,
+        persona: Any = None,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.frames_dir = self.output_dir / "frames"
@@ -292,14 +399,40 @@ class VisualRecorder:
         self._surface = surface
         self._viewport = dict(viewport) if isinstance(viewport, dict) else None
         self._scenario_key = scenario_key
+        self._task = str(task).strip() if isinstance(task, str) and task.strip() else None
+        self._persona: Any = None
+        if persona is not None:
+            raw_persona = (
+                persona.model_dump() if hasattr(persona, "model_dump") else persona
+            )
+            if isinstance(raw_persona, Mapping) and raw_persona:
+                self._persona = dict(raw_persona)
+            elif isinstance(raw_persona, str) and raw_persona.strip():
+                self._persona = raw_persona.strip()
         self._lock = threading.Lock()
         self._entries: list[TimelineEntry] = []
         self._saved_hashes: dict[str, str] = {}
+        self._frame_sha256: dict[str, str] = {}
         self._frame_dhashes: dict[str, str | None] = {}
         self._ordered_frames: list[Path] = []
         self._video_proc: subprocess.Popen[bytes] | None = None
         self._video_path: Path | None = None
         self._dhash_threshold = DEFAULT_DHASH_THRESHOLD
+        self._desktop_capture_fn: Callable[[], bytes | None] | None = None
+        self._sampler_stop = threading.Event()
+        self._sampler_thread: threading.Thread | None = None
+        self._sampler_capture_fn: Callable[[], bytes | None] | None = None
+        self._sampler_interval: float = DEFAULT_DESKTOP_SAMPLE_INTERVAL_SECONDS
+        self._sampler_last_png: bytes | None = None
+        self._sampler_last_at: float = 0.0
+        self._last_non_sample_at: float = 0.0
+
+    def set_desktop_capture(
+        self, capture_fn: Callable[[], bytes | None] | None
+    ) -> None:
+        """Bind or clear a live desktop screenshot callable used by timed desktop frame sampling."""
+        with self._lock:
+            self._desktop_capture_fn = capture_fn
 
     @property
     def timeline_path(self) -> Path:
@@ -307,14 +440,19 @@ class VisualRecorder:
 
     @property
     def video_path(self) -> Path | None:
-        if self._video_path is not None and self._video_path.is_file() and self._video_path.stat().st_size > 0:
+        if (
+            self._video_path is not None
+            and self._video_path.is_file()
+            and self._video_path.stat().st_size > 0
+        ):
             return self._video_path
         return None
 
     def _store_frame(self, png_bytes: bytes | None) -> tuple[str | None, str | None]:
         if not png_bytes:
             return None, None
-        digest = hashlib.sha256(png_bytes).hexdigest()[:16]
+        full_sha = hashlib.sha256(png_bytes).hexdigest()
+        digest = full_sha[:16]
         existing = self._saved_hashes.get(digest)
         if existing is not None:
             return existing, self._frame_dhashes.get(existing)
@@ -325,6 +463,7 @@ class VisualRecorder:
         target.write_bytes(png_bytes)
         dhash = compute_dhash(png_bytes)
         self._saved_hashes[digest] = rel
+        self._frame_sha256[rel] = full_sha
         self._frame_dhashes[rel] = dhash
         self._ordered_frames.append(target)
         return rel, dhash
@@ -340,7 +479,15 @@ class VisualRecorder:
         x: int | None = None,
         y: int | None = None,
         selector: str = "",
+        url: str | None = None,
+        frame_kind: str | None = None,
     ) -> dict[str, Any]:
+        clean_url = _strip_url_secrets(str(url)) if url else None
+        resolved_frame_kind = (
+            frame_kind
+            if frame_kind is not None
+            else ("viewport" if surface == "browser" else "desktop_full")
+        )
         with self._lock:
             before_rel, before_dhash = self._store_frame(before_png)
             after_rel, after_dhash = self._store_frame(after_png)
@@ -366,8 +513,12 @@ class VisualRecorder:
                 before_dhash=before_dhash,
                 after_dhash=after_dhash,
                 visual_distance=visual_distance,
+                url=clean_url,
+                frame_kind=resolved_frame_kind,
             )
             self._entries.append(entry)
+            if action != "sample":
+                self._last_non_sample_at = time.monotonic()
             self._flush_timeline_unlocked()
             return entry.to_dict()
 
@@ -379,17 +530,20 @@ class VisualRecorder:
             idx = step - 1
             if idx < 0 or idx >= len(self._entries):
                 return None
+            entry = self._entries[idx]
             prev_rel: str | None = None
             prev_dhash: str | None = None
             for earlier in reversed(self._entries[:idx]):
-                if earlier.after_frame is not None:
+                if (
+                    earlier.after_frame is not None
+                    and earlier.frame_kind == entry.frame_kind
+                ):
                     prev_rel = earlier.after_frame
                     prev_dhash = earlier.after_dhash
                     break
             rel, dhash = self._store_frame(after_png)
             if rel is None:
                 return None
-            entry = self._entries[idx]
             if entry.before_frame is None and prev_rel is not None:
                 entry.before_frame = prev_rel
                 entry.before_dhash = prev_dhash
@@ -409,6 +563,8 @@ class VisualRecorder:
         payload: dict[str, Any] = {
             "schema_version": "alk.visual-timeline.v1",
             **({"scenario_key": self._scenario_key} if self._scenario_key else {}),
+            **({"task": self._task} if self._task else {}),
+            **({"persona": self._persona} if self._persona is not None else {}),
             **({"surface": self._surface} if self._surface else {}),
             **({"viewport": self._viewport} if self._viewport else {}),
             "step_count": len(self._entries),
@@ -420,6 +576,122 @@ class VisualRecorder:
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         tmp.replace(self.timeline_path)
 
+    def _sample_desktop_once(
+        self,
+        capture_fn: Callable[[], bytes | None],
+        *,
+        interval: float,
+        phase: str = "periodic",
+        force: bool = False,
+    ) -> bool:
+        try:
+            png = capture_fn()
+        except Exception:  # noqa: BLE001
+            return False
+        if not png:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            prev_png = self._sampler_last_png
+            recent_non_sample = (now - self._last_non_sample_at) < (interval * 0.5)
+        if not force and prev_png is not None and png == prev_png:
+            return False
+        if not force and recent_non_sample and prev_png is not None:
+            prev_dhash = compute_dhash(prev_png)
+            curr_dhash = compute_dhash(png)
+            changed, _ = perceptually_changed(
+                prev_dhash,
+                curr_dhash,
+                before_frame=hashlib.sha256(prev_png).hexdigest()[:16],
+                after_frame=hashlib.sha256(png).hexdigest()[:16],
+                threshold=self._dhash_threshold,
+            )
+            if changed is False:
+                return False
+        self.record_step(
+            surface="desktop",
+            action="sample",
+            detail={
+                "source": "desktop_sampler",
+                "phase": phase,
+                "interval_seconds": round(interval, 3),
+            },
+            before_png=prev_png,
+            after_png=png,
+        )
+        with self._lock:
+            self._sampler_last_png = png
+            self._sampler_last_at = now
+        return True
+
+    def start_desktop_sampling(
+        self,
+        *,
+        display: str | None = None,
+        width: int = 1280,
+        height: int = 800,
+        xauthority: str | None = None,
+        interval_seconds: float = DEFAULT_DESKTOP_SAMPLE_INTERVAL_SECONDS,
+        capture_fn: Callable[[], bytes | None] | None = None,
+    ) -> bool:
+        """Start periodic desktop frame sampling so direct pyautogui/xdotool runs produce multi-frame timelines."""
+        interval = float(interval_seconds)
+        if interval <= 0:
+            return False
+        with self._lock:
+            if self._sampler_thread is not None and self._sampler_thread.is_alive():
+                return True
+            effective_capture = capture_fn or self._desktop_capture_fn
+            if effective_capture is None and display:
+                disp = str(display)
+                xauth = xauthority
+
+                def _x11_cap() -> bytes | None:
+                    return _capture_x11_frame(
+                        disp, width=width, height=height, xauthority=xauth
+                    )
+
+                effective_capture = _x11_cap
+            if effective_capture is None:
+                return False
+            self._sampler_stop.clear()
+            self._sampler_capture_fn = effective_capture
+            self._sampler_interval = interval
+
+            def _loop() -> None:
+                # Take an opening sample immediately, then sample periodically until stopped.
+                self._sample_desktop_once(
+                    effective_capture, interval=interval, phase="initial", force=True
+                )
+                while not self._sampler_stop.wait(interval):
+                    self._sample_desktop_once(
+                        effective_capture, interval=interval, phase="periodic"
+                    )
+
+            self._sampler_thread = threading.Thread(
+                target=_loop,
+                name="alk-desktop-frame-sampler",
+                daemon=True,
+            )
+            self._sampler_thread.start()
+            return True
+
+    def stop_desktop_sampling(self, *, capture_final: bool = True) -> None:
+        """Stop periodic desktop frame sampling and optionally capture a closing frame."""
+        self._sampler_stop.set()
+        with self._lock:
+            thread = self._sampler_thread
+            capture_fn = self._sampler_capture_fn
+            interval = self._sampler_interval
+            self._sampler_thread = None
+            self._sampler_capture_fn = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+        if capture_final and capture_fn is not None:
+            self._sample_desktop_once(
+                capture_fn, interval=interval, phase="final", force=True
+            )
+
     def start_desktop_video(
         self,
         *,
@@ -428,8 +700,17 @@ class VisualRecorder:
         height: int = 800,
         fps: int = 4,
         xauthority: str | None = None,
+        sample_interval: float | None = DEFAULT_DESKTOP_SAMPLE_INTERVAL_SECONDS,
     ) -> bool:
-        """Start live X11 screen recording into ``recording.webm`` via ffmpeg."""
+        """Start live X11 screen recording into ``recording.webm`` via ffmpeg, plus timed frame sampling."""
+        if sample_interval is not None and sample_interval > 0:
+            self.start_desktop_sampling(
+                display=display,
+                width=width,
+                height=height,
+                xauthority=xauthority,
+                interval_seconds=sample_interval,
+            )
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             logger.warning("ffmpeg not found; skipping desktop video recording")
@@ -484,8 +765,93 @@ class VisualRecorder:
                 self._video_proc = None
                 return False
 
+    def _extract_video_keyframes_unlocked(
+        self, *, interval_seconds: float = 1.5
+    ) -> None:
+        """Fallback: extract periodic keyframes from ``recording.webm`` when live sampling yielded <= 2 entries."""
+        ffmpeg = shutil.which("ffmpeg")
+        video = self.video_path
+        if not ffmpeg or video is None:
+            return
+        fps_expr = f"1/{max(0.25, float(interval_seconds)):.3f}"
+        with tempfile.TemporaryDirectory(prefix="alk-keyframes-") as tmp_dir:
+            pattern = str(Path(tmp_dir) / "kf_%04d.png")
+            try:
+                done = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(video),
+                        "-vf",
+                        f"fps={fps_expr}",
+                        "-frames:v",
+                        "32",
+                        pattern,
+                    ],
+                    check=False,
+                    timeout=15.0,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if done.returncode != 0:
+                    return
+                extracted = sorted(Path(tmp_dir).glob("kf_*.png"))
+                prev_rel: str | None = (
+                    self._entries[-1].after_frame if self._entries else None
+                )
+                prev_dhash: str | None = (
+                    self._entries[-1].after_dhash if self._entries else None
+                )
+                prev_raw: bytes | None = None
+                kf_surface = self._surface or "desktop"
+                kf_frame_kind = "viewport" if kf_surface == "browser" else "desktop_full"
+                for idx, kf_path in enumerate(extracted):
+                    raw = kf_path.read_bytes()
+                    if prev_raw is not None and raw == prev_raw:
+                        continue
+                    after_rel, after_dhash = self._store_frame(raw)
+                    if after_rel is None:
+                        continue
+                    if prev_rel is not None and after_rel == prev_rel:
+                        prev_raw = raw
+                        continue
+                    changed, visual_distance = perceptually_changed(
+                        prev_dhash,
+                        after_dhash,
+                        before_frame=prev_rel,
+                        after_frame=after_rel,
+                        threshold=self._dhash_threshold,
+                    )
+                    self._entries.append(
+                        TimelineEntry(
+                            step=len(self._entries) + 1,
+                            at=time.time(),
+                            surface=kf_surface,
+                            action="sample",
+                            detail={
+                                "source": "video_keyframe",
+                                "frame_index": idx,
+                                "interval_seconds": round(interval_seconds, 3),
+                            },
+                            before_frame=prev_rel,
+                            after_frame=after_rel,
+                            changed=changed,
+                            before_dhash=prev_dhash,
+                            after_dhash=after_dhash,
+                            visual_distance=visual_distance,
+                            frame_kind=kf_frame_kind,
+                        )
+                    )
+                    prev_rel, prev_dhash, prev_raw = after_rel, after_dhash, raw
+            except (OSError, subprocess.TimeoutExpired):
+                return
+
     def stop_and_finalize(self) -> dict[str, Any]:
         """Stop live recording (or assemble keyframe WebM for browser-only runs) and write timeline."""
+        self.stop_desktop_sampling(capture_final=True)
         with self._lock:
             proc = self._video_proc
             self._video_proc = None
@@ -507,13 +873,23 @@ class VisualRecorder:
                     proc.wait(timeout=2.0)
 
         with self._lock:
+            if (
+                self._surface == "desktop"
+                and len(self._entries) <= 2
+                and self.video_path is not None
+            ):
+                self._extract_video_keyframes_unlocked(
+                    interval_seconds=self._sampler_interval
+                )
             # For headless browser-only runs without x11grab, assemble a compact WebM from keyframes.
             if self.video_path is None and self._ordered_frames:
                 self._assemble_keyframe_video_unlocked()
             self._flush_timeline_unlocked()
             return {
                 "timeline_path": str(self.timeline_path),
-                "video_path": str(self.video_path) if self.video_path is not None else None,
+                "video_path": str(self.video_path)
+                if self.video_path is not None
+                else None,
                 "step_count": len(self._entries),
                 "unique_frames": len(self._saved_hashes),
             }
@@ -524,6 +900,7 @@ class VisualRecorder:
             return
         concat_file = self.output_dir / ".frames.txt"
         lines: list[str] = []
+
         def _q(p: Path) -> str:
             return p.as_posix().replace("'", "'\\''")
 
@@ -576,15 +953,260 @@ class VisualRecorder:
         with self._lock:
             return list(self._ordered_frames)
 
+    def rlds_steps(
+        self,
+        *,
+        score: float | None = None,
+        episode_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build compact content-addressed RLDS transitions from the recorded timeline.
+
+        Screenshots are referenced by digest/frame_ref only (never raw PNG bytes). Every step
+        carries ``reward = 0.0`` except the final step, which carries ``score`` when provided.
+        """
+        with self._lock:
+            entries = list(self._entries)
+            sha_by_ref = dict(self._frame_sha256)
+            surface_default = self._surface
+            scenario_key = self._scenario_key or ""
+        total = len(entries)
+        steps: list[dict[str, Any]] = []
+        for idx, entry in enumerate(entries):
+            is_last = idx == total - 1
+            frame_ref = entry.after_frame or entry.before_frame
+            frame_sha = sha_by_ref.get(frame_ref) if frame_ref else None
+            if frame_sha is None and frame_ref:
+                frame_sha = Path(frame_ref).stem
+            dhash = entry.after_dhash or entry.before_dhash
+            detail = dict(entry.detail) if isinstance(entry.detail, Mapping) else {}
+            url = detail.get("url")
+            action_payload: dict[str, Any] = {
+                "surface": entry.surface,
+                "action": entry.action,
+                "detail": detail,
+            }
+            if entry.x is not None and entry.y is not None:
+                action_payload["x"] = entry.x
+                action_payload["y"] = entry.y
+            if entry.selector:
+                action_payload["selector"] = entry.selector
+            terminal_reward = float(score) if (is_last and score is not None) else None
+            step_reward = float(score) if (is_last and score is not None) else 0.0
+            steps.append(
+                {
+                    "schema_version": RLDS_SCHEMA_VERSION,
+                    "episode_id": episode_id or scenario_key,
+                    "task_id": scenario_key,
+                    "step": entry.step,
+                    "at": round(entry.at, 4),
+                    "mode": surface_default or entry.surface,
+                    "observation": {
+                        "url": url,
+                        "frame_ref": frame_ref,
+                        "frame_sha256": frame_sha,
+                        "dhash": dhash,
+                    },
+                    "action": action_payload,
+                    "reward": step_reward,
+                    "step_reward": 0.0,
+                    "terminal_reward": terminal_reward,
+                    "done": is_last,
+                    "terminated": is_last,
+                    "truncated": False,
+                }
+            )
+        return steps
+
     def reset(self) -> None:
         self.stop_and_finalize()
         with self._lock:
             self._entries.clear()
             self._saved_hashes.clear()
+            self._frame_sha256.clear()
             self._frame_dhashes.clear()
             self._ordered_frames.clear()
             self._video_path = None
+            self._sampler_last_png = None
+            self._sampler_last_at = 0.0
+            self._last_non_sample_at = 0.0
             for child in self.frames_dir.glob("*"):
                 child.unlink(missing_ok=True)
             for name in ("timeline.json", "recording.webm"):
                 (self.output_dir / name).unlink(missing_ok=True)
+
+
+def export_rlds_jsonl(steps: Sequence[Mapping[str, Any]]) -> bytes:
+    """Serialize RLDS step dicts into compact UTF-8 JSONL bytes (digests only, no raw PNGs)."""
+    if not steps:
+        return b""
+    lines = [json.dumps(dict(step), default=str) for step in steps]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def export_rlds_parquet(steps: Sequence[Mapping[str, Any]], path: str | Path) -> Path:
+    """Write RLDS step dicts to a flat Parquet table compatible with VERL / RLDS trainers."""
+    try:
+        import pyarrow as pa  # type: ignore[import-not-found]
+        import pyarrow.parquet as pq  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError("export_parquet requires 'pyarrow' to be installed") from exc
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {
+            "schema_version": r.get("schema_version") or RLDS_SCHEMA_VERSION,
+            "episode_id": r.get("episode_id") or "",
+            "task_id": r.get("task_id") or "",
+            "step": int(r.get("step") or 0),
+            "at": float(r.get("at") or 0.0),
+            "mode": r.get("mode") or "",
+            "frame_ref": (r.get("observation") or {}).get("frame_ref") or "",
+            "frame_sha256": (r.get("observation") or {}).get("frame_sha256") or "",
+            "dhash": (r.get("observation") or {}).get("dhash") or "",
+            "observation_json": json.dumps(r.get("observation") or {}, default=str),
+            "action_json": json.dumps(r.get("action") or {}, default=str),
+            "step_reward": float(r.get("step_reward") or 0.0),
+            "terminal_reward": (
+                float(r["terminal_reward"])
+                if r.get("terminal_reward") is not None
+                else None
+            ),
+            "done": bool(r.get("done")),
+            "terminated": bool(r.get("terminated")),
+            "truncated": bool(r.get("truncated")),
+            "milestones_json": json.dumps(r.get("milestones_achieved") or []),
+            "cua_guards_json": json.dumps(r.get("cua_guards") or {}, default=str),
+        }
+        for r in steps
+    ]
+    table = pa.Table.from_pylist(rows)
+    pq.write_table(table, dest)
+    return dest
+
+
+class ContentAddressedTrajectoryWriter:
+    """Stores deduplicated PNG frames on disk by SHA-256 and exports compact RLDS/VERL trajectories.
+
+    Avoids gigabyte JSONL files caused by inlining raw base64 PNGs on every step: each unique frame
+    is written once to ``frames/<sha256>.png`` and referenced via ``frame_ref`` + ``frame_sha256``.
+    """
+
+    def __init__(self, output_dir: Path | None = None) -> None:
+        self.output_dir = Path(output_dir) if output_dir is not None else None
+        self._frames_dir = (
+            (self.output_dir / "frames") if self.output_dir is not None else None
+        )
+        if self._frames_dir is not None:
+            self._frames_dir.mkdir(parents=True, exist_ok=True)
+        self._saved: dict[str, str] = {}
+        self._frame_bytes: dict[str, bytes] = {}
+        self._records: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+
+    def store_frame(
+        self, png_bytes: bytes | None
+    ) -> tuple[str | None, str | None, str | None]:
+        """Store ``png_bytes`` once by full SHA-256 and return ``(frame_ref, sha256, dhash)``."""
+        if not png_bytes:
+            return None, None, None
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        dhash = compute_dhash(png_bytes)
+        rel = f"frames/{digest}.png"
+        with self._lock:
+            if digest not in self._saved:
+                if self._frames_dir is not None:
+                    target = self._frames_dir / f"{digest}.png"
+                    if not target.exists():
+                        target.write_bytes(png_bytes)
+                else:
+                    self._frame_bytes[digest] = png_bytes
+                self._saved[digest] = rel
+        return rel, digest, dhash
+
+    def append_transition(
+        self,
+        *,
+        episode_id: str,
+        task_id: str,
+        step: int,
+        mode: str,
+        observation_summary: Mapping[str, Any],
+        frame_ref: str | None,
+        frame_sha256: str | None,
+        dhash: str | None,
+        action: Mapping[str, Any],
+        step_reward: float,
+        terminal_reward: float | None,
+        done: bool,
+        terminated: bool,
+        truncated: bool,
+        milestones_achieved: Sequence[str] = (),
+        cua_guards: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "schema_version": RLDS_SCHEMA_VERSION,
+            "episode_id": episode_id,
+            "task_id": task_id,
+            "step": int(step),
+            "at": round(time.time(), 4),
+            "mode": mode,
+            "observation": {
+                **dict(observation_summary),
+                "frame_ref": frame_ref,
+                "frame_sha256": frame_sha256,
+                "dhash": dhash,
+            },
+            "action": dict(action),
+            "step_reward": float(step_reward),
+            "terminal_reward": (
+                float(terminal_reward) if terminal_reward is not None else None
+            ),
+            "done": bool(done),
+            "terminated": bool(terminated),
+            "truncated": bool(truncated),
+            "milestones_achieved": list(milestones_achieved),
+            "cua_guards": dict(cua_guards or {}),
+        }
+        with self._lock:
+            self._records.append(rec)
+        return rec
+
+    def records(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._records)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._records.clear()
+            if self._frames_dir is None:
+                # Prevent unbounded RAM growth across episodes when writing in-memory only.
+                self._frame_bytes.clear()
+                self._saved.clear()
+
+    def _materialize_frames(self, target_dir: Path) -> None:
+        frames_dir = target_dir / "frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            items = list(self._frame_bytes.items())
+        for digest, raw in items:
+            dest = frames_dir / f"{digest}.png"
+            if not dest.exists():
+                dest.write_bytes(raw)
+
+    def export_jsonl(
+        self, path: str | Path, *, materialize_frames: bool = True
+    ) -> Path:
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if materialize_frames:
+            self._materialize_frames(dest.parent)
+        dest.write_bytes(export_rlds_jsonl(self.records()))
+        return dest
+
+    def export_parquet(
+        self, path: str | Path, *, materialize_frames: bool = True
+    ) -> Path:
+        dest = Path(path)
+        if materialize_frames:
+            self._materialize_frames(dest.parent)
+        return export_rlds_parquet(self.records(), dest)

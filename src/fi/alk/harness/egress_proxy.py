@@ -11,18 +11,23 @@ import os
 import re
 import select
 import socket
+import ssl
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from .world_door import AGENT, ActionLog, Executed, ToolCall, WorldDoor
 
+if TYPE_CHECKING:
+    from .site_tls import SiteTls
+
 REFUSAL_CODE = "egress_blocked"
 WRITE_BLOCKED_CODE = "write_blocked"
+SITE_HOST_ALIASES_ENV = "ALK_SITE_HOST_ALIASES"
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 # How long a client may go silent while sending a request before its connection is dropped, unless
@@ -58,7 +63,11 @@ def no_proxy_entry(domain: str) -> str:
 
 def no_proxy(allowed: Iterable[str], hosts: Iterable[str] = ()) -> str:
     """`NO_PROXY` for a controlled run: loopback, the environment's own hosts and every allowed domain."""
-    entries = [*LOOPBACK, *(host.strip().lower() for host in hosts), *(no_proxy_entry(one) for one in allowed)]
+    entries = [
+        *LOOPBACK,
+        *(host.strip().lower() for host in hosts),
+        *(no_proxy_entry(one) for one in allowed),
+    ]
     return ",".join(dict.fromkeys(one for one in entries if one))
 
 
@@ -84,13 +93,95 @@ def entry_admits(entry: str, host: str) -> bool:
     return bool(entry) and host == entry
 
 
+def _normalize_alias_host(raw: Any, *, label: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"invalid host_aliases {label}: {raw!r}")
+    host = raw.strip().lower().rstrip(".")
+    if (
+        not host
+        or host.startswith("*.")
+        or "://" in host
+        or "/" in host
+        or ":" in host
+        or any(ch.isspace() for ch in host)
+    ):
+        raise ValueError(f"invalid host_aliases {label}: {raw!r}")
+    return host
+
+
+def parse_host_aliases(
+    raw: Mapping[str, str] | str | None = None,
+    *,
+    include_env: bool = False,
+) -> dict[str, str]:
+    """Parse and validate a ``{external_host: simulated_site_host}`` alias map.
+
+    Accepts a mapping or a string (JSON object or comma/semicolon-separated ``src=dst`` pairs).
+    When ``include_env=True``, reads ``ALK_SITE_HOST_ALIASES`` first and merges ``raw`` on top.
+    """
+    aliases: dict[str, str] = {}
+
+    def _ingest_text(text: str) -> None:
+        stripped = text.strip()
+        if not stripped:
+            return
+        if stripped.startswith("{"):
+            try:
+                loaded = json.loads(stripped)
+            except ValueError as exc:
+                raise ValueError(f"invalid host_aliases JSON: {exc}") from exc
+            if not isinstance(loaded, Mapping):
+                raise ValueError(
+                    "host_aliases JSON must be an object mapping host to target host"
+                )
+            for k, v in loaded.items():
+                aliases[_normalize_alias_host(k, label="key")] = _normalize_alias_host(
+                    v, label="target"
+                )
+            return
+        for item in re.split(r"[,;]+", stripped):
+            part = item.strip()
+            if not part:
+                continue
+            if "=" not in part:
+                raise ValueError(
+                    f"invalid host_aliases entry (expected host=target): {part!r}"
+                )
+            k, v = part.split("=", 1)
+            aliases[_normalize_alias_host(k, label="key")] = _normalize_alias_host(
+                v, label="target"
+            )
+
+    if include_env:
+        env_raw = os.environ.get(SITE_HOST_ALIASES_ENV, "")
+        if env_raw.strip():
+            _ingest_text(env_raw)
+
+    if raw is None:
+        return aliases
+    if isinstance(raw, str):
+        _ingest_text(raw)
+        return aliases
+    if isinstance(raw, Mapping):
+        for k, v in raw.items():
+            aliases[_normalize_alias_host(k, label="key")] = _normalize_alias_host(
+                v, label="target"
+            )
+        return aliases
+    raise ValueError(
+        f"host_aliases must be a mapping or string, got {type(raw).__name__}"
+    )
+
+
 class _Refused:
     """Neither runs nor knows an actor: the proxy only ever refuses through the door."""
 
     def run(self, call: ToolCall) -> Executed:  # pragma: no cover - never called
         return Executed(403, error="outside the test world")
 
-    def actor(self, actor_id: str) -> Mapping[str, Any] | None:  # pragma: no cover - never called
+    def actor(
+        self, actor_id: str
+    ) -> Mapping[str, Any] | None:  # pragma: no cover - never called
         return None
 
 
@@ -128,22 +219,22 @@ def _max_clients() -> int:
 
 
 _FORBIDDEN_IPV4_NETS = (
-    ipaddress.ip_network("0.0.0.0/8"),       # "this network" / unspecified
-    ipaddress.ip_network("10.0.0.0/8"),      # RFC1918
-    ipaddress.ip_network("100.64.0.0/10"),   # CGNAT (RFC6598)
+    ipaddress.ip_network("0.0.0.0/8"),  # "this network" / unspecified
+    ipaddress.ip_network("10.0.0.0/8"),  # RFC1918
+    ipaddress.ip_network("100.64.0.0/10"),  # CGNAT (RFC6598)
     ipaddress.ip_network("169.254.0.0/16"),  # link-local & cloud IMDS (169.254.169.254)
-    ipaddress.ip_network("172.16.0.0/12"),   # RFC1918
+    ipaddress.ip_network("172.16.0.0/12"),  # RFC1918
     ipaddress.ip_network("192.168.0.0/16"),  # RFC1918
-    ipaddress.ip_network("224.0.0.0/4"),     # multicast
-    ipaddress.ip_network("240.0.0.0/4"),     # reserved / broadcast
+    ipaddress.ip_network("224.0.0.0/4"),  # multicast
+    ipaddress.ip_network("240.0.0.0/4"),  # reserved / broadcast
 )
 _FORBIDDEN_IPV6_NETS = (
-    ipaddress.ip_network("::/128"),          # unspecified
-    ipaddress.ip_network("64:ff9b::/96"),    # NAT64 well-known prefix (RFC6052)
-    ipaddress.ip_network("2002::/16"),       # 6to4 (can embed RFC1918/loopback IPv4)
-    ipaddress.ip_network("fc00::/7"),        # ULA private
-    ipaddress.ip_network("fe80::/10"),       # link-local
-    ipaddress.ip_network("ff00::/8"),        # multicast
+    ipaddress.ip_network("::/128"),  # unspecified
+    ipaddress.ip_network("64:ff9b::/96"),  # NAT64 well-known prefix (RFC6052)
+    ipaddress.ip_network("2002::/16"),  # 6to4 (can embed RFC1918/loopback IPv4)
+    ipaddress.ip_network("fc00::/7"),  # ULA private
+    ipaddress.ip_network("fe80::/10"),  # link-local
+    ipaddress.ip_network("ff00::/8"),  # multicast
 )
 _CONNECT_SECONDS = 30.0
 
@@ -216,7 +307,9 @@ class _Server(ThreadingHTTPServer):
 
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler]) -> None:
+    def __init__(
+        self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler]
+    ) -> None:
         super().__init__(address, handler)
         self.slots = threading.BoundedSemaphore(_max_clients())
 
@@ -273,12 +366,18 @@ class EgressProxy:
         tools_by_host: Mapping[str, str] | None = None,
         *,
         host_overrides: Mapping[str, str] | None = None,
+        host_aliases: Mapping[str, str] | str | None = None,
+        routes: Mapping[str, tuple[int, str]] | None = None,
         read_only_writes: bool = False,
         resolve: Callable[[str], list[str]] = resolve_addresses,
+        site_tls: SiteTls | None = None,
     ) -> None:
         from .browser_environment import parse_loopback_target
 
         self._resolve = resolve
+        self._site_tls: SiteTls | None = site_tls
+        if not hasattr(self, "_routes_lock"):
+            self._routes_lock = threading.RLock()
 
         self.host_overrides: dict[str, tuple[str, int]] = {}
         for raw_host, raw_target in (host_overrides or {}).items():
@@ -295,6 +394,15 @@ class EgressProxy:
             else:
                 target_host, port_s = normalized.rsplit(":", 1)
             self.host_overrides[h] = (target_host, int(port_s))
+        self.host_aliases: dict[str, str] = parse_host_aliases(
+            host_aliases, include_env=False
+        )
+        if routes is not None:
+            self._routes: dict[str, tuple[int, str]] = self._validate_egress_routes(
+                routes
+            )
+        elif not hasattr(self, "_routes"):
+            self._routes = {}
         # Never merge host_overrides into self.allowed: override hosts match EXACTLY only, so
         # overriding example.com never admits *.example.com to the public internet.
         self.allowed = tuple(allowed)
@@ -304,7 +412,9 @@ class EgressProxy:
         self._fault_rules: list[HttpFaultRule] = []
         self._fired_faults: list[dict[str, Any]] = []
         self.door = WorldDoor(_Refused(), log, _Refused()) if log is not None else None
-        self.tools_by_host = {key.lower(): value for key, value in (tools_by_host or {}).items()}
+        self.tools_by_host = {
+            key.lower(): value for key, value in (tools_by_host or {}).items()
+        }
         self.server = _Server(("127.0.0.1", 0), _handler(self))
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -357,7 +467,13 @@ class EgressProxy:
                 remaining=max(1, int(count)),
                 path_contains=str(path_contains or ""),
                 methods=tuple(m.strip().upper() for m in methods if str(m).strip()),
-                body=json.dumps({"error": "internal_server_error", "fault": "transient_500", "retryable": True}),
+                body=json.dumps(
+                    {
+                        "error": "internal_server_error",
+                        "fault": "transient_500",
+                        "retryable": True,
+                    }
+                ),
             )
         elif norm == "session_expiry":
             rule = HttpFaultRule(
@@ -366,7 +482,13 @@ class EgressProxy:
                 remaining=max(1, int(count)),
                 path_contains=str(path_contains or ""),
                 methods=tuple(m.strip().upper() for m in methods if str(m).strip()),
-                body=json.dumps({"error": "session_expired", "fault": "session_expiry", "reauth_required": True}),
+                body=json.dumps(
+                    {
+                        "error": "session_expired",
+                        "fault": "session_expiry",
+                        "reauth_required": True,
+                    }
+                ),
                 extra_headers=(("Set-Cookie", "session=; Max-Age=0; Path=/"),),
             )
         else:
@@ -390,7 +512,9 @@ class EgressProxy:
         with self._log_lock:
             return list(self._fired_faults)
 
-    def consume_http_fault(self, method: str, host: str, path: str) -> HttpFaultRule | None:
+    def consume_http_fault(
+        self, method: str, host: str, path: str
+    ) -> HttpFaultRule | None:
         """Pop one matching fault shot for ``(method, path)``, logging the injection."""
         with self._log_lock:
             for rule in self._fault_rules:
@@ -410,20 +534,144 @@ class EgressProxy:
                     return rule
         return None
 
+    @staticmethod
+    def _validate_egress_routes(
+        routes: Mapping[str, tuple[int, str]] | None,
+    ) -> dict[str, tuple[int, str]]:
+        from .releases import ReleaseError, validate_site_host
+
+        if not routes:
+            return {}
+        validated: dict[str, tuple[int, str]] = {}
+        for raw_host, target in routes.items():
+            try:
+                host = validate_site_host(raw_host)
+            except ReleaseError as exc:
+                raise ValueError(str(exc)) from exc
+            if not isinstance(target, tuple) or len(target) != 2:
+                raise ValueError(
+                    f"simulated site route for {host!r} must be a (port, site_key) tuple"
+                )
+            port, site_key = target
+            if (
+                not isinstance(port, int)
+                or isinstance(port, bool)
+                or not 1 <= port <= 65535
+            ):
+                raise ValueError(
+                    f"simulated site route for {host!r} has invalid port {port!r}"
+                )
+            if (
+                not isinstance(site_key, str)
+                or not site_key
+                or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in site_key)
+            ):
+                raise ValueError(
+                    f"simulated site route for {host!r} has invalid site key"
+                )
+            existing = validated.get(host)
+            if existing is not None and existing != (port, site_key):
+                raise ValueError(f"conflicting simulated site routes for {host!r}")
+            validated[host] = (port, site_key)
+        return validated
+
+    def set_routes(
+        self,
+        routes: Mapping[str, tuple[int, str]] | None,
+        *,
+        host_aliases: Mapping[str, str] | str | None = None,
+    ) -> None:
+        """Atomically validate and replace simulated-site routes (and optional host aliases)."""
+        validated_routes = self._validate_egress_routes(routes)
+        validated_aliases = (
+            parse_host_aliases(host_aliases, include_env=False)
+            if host_aliases is not None
+            else None
+        )
+        with self._routes_lock:
+            self._routes = validated_routes
+            if validated_aliases is not None:
+                self.host_aliases = validated_aliases
+
+    def set_host_aliases(self, host_aliases: Mapping[str, str] | str | None) -> None:
+        """Atomically validate and replace host -> simulated-site alias mappings."""
+        validated = parse_host_aliases(host_aliases, include_env=False)
+        with self._routes_lock:
+            self.host_aliases = validated
+
+    def resolve_alias(self, host: str) -> str:
+        """Return the aliased target host for ``host``, or normalized ``host`` if unaliased."""
+        norm = host.strip().strip("[]").lower().rstrip(".")
+        with self._routes_lock:
+            return self.host_aliases.get(norm, norm)
+
+    def is_aliased(self, host: str) -> bool:
+        norm = host.strip().strip("[]").lower().rstrip(".")
+        with self._routes_lock:
+            return norm in self.host_aliases
+
+    def _route_for(self, host: str) -> tuple[int, str] | None:
+        norm = host.strip().strip("[]").lower().rstrip(".")
+        with self._routes_lock:
+            direct = self._routes.get(norm)
+            if direct is not None:
+                return direct
+            aliased = self.host_aliases.get(norm)
+            if aliased is not None:
+                return self._routes.get(aliased)
+        return None
+
+    @property
+    def site_tls(self) -> SiteTls | None:
+        return self._site_tls
+
+    def should_terminate_tls(self, host: str, port: int) -> bool:
+        """Terminate HTTPS CONNECT on port 443 ONLY when ``host`` resolves to a simulated route.
+
+        Aliases pointing at live external hosts return False so live sites retain end-to-end TLS.
+        """
+        if self._site_tls is None or port != 443:
+            return False
+        return self._route_for(host) is not None
+
+    def on_tls_connect(self, host: str) -> None:
+        """Hook called when a CONNECT tunnel is terminated for TLS (overridden by ``BrowserProxy``)."""
+        return None
+
     def is_overridden(self, host: str) -> bool:
-        return host.strip().lower().rstrip(".") in self.host_overrides
+        norm = host.strip().lower().rstrip(".")
+        if norm in self.host_overrides:
+            return True
+        aliased = self.host_aliases.get(norm)
+        return bool(aliased and aliased in self.host_overrides)
 
     def is_host_permitted(self, host: str) -> bool:
-        return self.is_overridden(host) or host_allowed(host, self.allowed)
+        return self.allows(host)
 
     def resolve_override(self, host: str, default_port: int) -> tuple[str, int, str]:
-        override = self.host_overrides.get(host.strip().lower().rstrip("."))
-        if override is None:
-            return host, default_port, ""
-        return override[0], override[1], f"{override[0]}:{override[1]}"
+        norm = host.strip().lower().rstrip(".")
+        override = self.host_overrides.get(norm)
+        if override is not None:
+            return override[0], override[1], f"{override[0]}:{override[1]}"
+        aliased = self.host_aliases.get(norm)
+        if aliased is not None:
+            aliased_override = self.host_overrides.get(aliased)
+            if aliased_override is not None:
+                return (
+                    aliased_override[0],
+                    aliased_override[1],
+                    f"{aliased}->{aliased_override[0]}:{aliased_override[1]}",
+                )
+            route = self._routes.get(aliased)
+            if route is not None:
+                return "127.0.0.1", route[0], f"{aliased}->127.0.0.1:{route[0]}"
+            return aliased, default_port, aliased
+        return host, default_port, ""
 
     def refuse_write(self, host: str, method: str, path: str) -> None:
-        self.record_request(method=method, host=host, path=path, status=403, blocked=WRITE_BLOCKED_CODE)
+        self.record_request(
+            method=method, host=host, path=path, status=403, blocked=WRITE_BLOCKED_CODE
+        )
         if self.door is None:
             return
         self.door.refuse(
@@ -444,8 +692,13 @@ class EgressProxy:
 
     def environment(self, hosts: Iterable[str] = ()) -> dict[str, str]:
         """The proxy variables for the agent's process, in both cases, since clients read one or the other."""
-        # Overridden hosts MUST stay routed through the proxy so host_overrides take effect.
-        passthrough = [one for one in self.allowed if one.lower() not in self.host_overrides]
+        # Overridden and aliased hosts MUST stay routed through the proxy so rewrites take effect.
+        passthrough = [
+            one
+            for one in self.allowed
+            if one.lower() not in self.host_overrides
+            and one.lower() not in self.host_aliases
+        ]
         excluded = no_proxy(passthrough, hosts)
         return {
             "HTTP_PROXY": self.url,
@@ -474,40 +727,88 @@ class EgressProxy:
     )
 
     def allows(self, host: str) -> bool:
-        return self.is_overridden(host) or host_allowed(host, self.allowed)
+        if self._route_for(host) is not None or self.is_overridden(host):
+            return True
+        if self.is_aliased(host):
+            target = self.resolve_alias(host)
+            return (
+                self._route_for(target) is not None
+                or self.is_overridden(target)
+                or host_allowed(target, self.allowed)
+            )
+        return host_allowed(host, self.allowed)
 
     def allows_connect(self, host: str) -> bool:
         """Whether `CONNECT` tunnelling is permitted for `host` (default: same as `allows`)."""
+        if self._route_for(host) is not None:
+            return False
         return self.allows(host)
 
     def stripped_request_headers(self) -> Iterable[str]:
         """Header names always stripped from client requests before forwarding upstream."""
+        if self._routes:
+            from .releases import SITE_KEY_HEADER
+
+            return (SITE_KEY_HEADER,)
         return ()
 
     def request_headers(self, host: str) -> Mapping[str, str]:
         """Extra request headers injected by this proxy for a plain-HTTP request to `host`."""
-        del host
+        route = self._route_for(host)
+        if route is not None:
+            from .releases import SITE_KEY_HEADER
+
+            return {SITE_KEY_HEADER: route[1]}
         return {}
 
     def open(self, host: str, port: int) -> socket.socket:
         """A connection to an allowed host. Raises OSError when it can't be reached, `RefusedAddress` when it must
         not be. Resolves DNS once and validates every IP before connecting (DNS-rebinding/SSRF guard)."""
-        override = self.host_overrides.get(host.strip().lower().rstrip("."))
+        route = self._route_for(host)
+        if route is not None:
+            return socket.create_connection(
+                ("127.0.0.1", route[0]), timeout=_CONNECT_SECONDS
+            )
+        norm = host.strip().lower().rstrip(".")
+        override = self.host_overrides.get(norm)
+        if override is None and norm in self.host_aliases:
+            override = self.host_overrides.get(self.host_aliases[norm])
         if override is not None:
-            return socket.create_connection((override[0], override[1]), timeout=_CONNECT_SECONDS)
-        normalized = host.strip().strip("[]").lower().rstrip(".")
+            return socket.create_connection(
+                (override[0], override[1]), timeout=_CONNECT_SECONDS
+            )
+        effective = self.resolve_alias(host) if norm in self.host_aliases else host
+        normalized = effective.strip().strip("[]").lower().rstrip(".")
         if normalized in LOOPBACK:
-            return socket.create_connection((normalized, port), timeout=_CONNECT_SECONDS)
-        return connect_validated(host, port, allow_loopback=False, resolve=self._resolve)
+            return socket.create_connection(
+                (normalized, port), timeout=_CONNECT_SECONDS
+            )
+        return connect_validated(
+            effective, port, allow_loopback=False, resolve=self._resolve
+        )
 
-    def open_http(self, host: str, port: int) -> tuple[socket.socket, Mapping[str, str]]:
+    def open_http(
+        self, host: str, port: int
+    ) -> tuple[socket.socket, Mapping[str, str]]:
         """Open a plain-HTTP upstream connection together with any proxy-injected headers for `host`."""
+        route = self._route_for(host)
+        if route is not None:
+            from .releases import SITE_KEY_HEADER
+
+            return socket.create_connection(
+                ("127.0.0.1", route[0]), timeout=_CONNECT_SECONDS
+            ), {SITE_KEY_HEADER: route[1]}
         return self.open(host, port), self.request_headers(host)
 
     def refuse(self, host: str, method: str) -> None:
         normalized = host.strip().lower().rstrip(".")
         if normalized in self._BROWSER_INTERNAL_TELEMETRY_HOSTS:
-            self.record_request(method=method, host=host, status=403, blocked="browser_telemetry_blocked")
+            self.record_request(
+                method=method,
+                host=host,
+                status=403,
+                blocked="browser_telemetry_blocked",
+            )
             return
         self.record_request(method=method, host=host, status=403, blocked=REFUSAL_CODE)
         if self.door is None:
@@ -520,7 +821,13 @@ class EgressProxy:
             **({"via": self.via} if self.via else {}),
         }
         self.door.refuse(
-            ToolCall(action=f"egress.{host}", name=host, arguments=arguments, actor=AGENT, method=method),
+            ToolCall(
+                action=f"egress.{host}",
+                name=host,
+                arguments=arguments,
+                actor=AGENT,
+                method=method,
+            ),
             REFUSAL_CODE,
             f"{host} is outside the test world",
         )
@@ -556,6 +863,9 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 proxy.refuse(host, "CONNECT")
                 self._refuse(host)
                 return
+            if proxy.should_terminate_tls(host, port):
+                self._terminate_tls_connect(host, port)
+                return
             if not proxy.allows_connect(host):
                 self._refuse(host, f"{host} is reached over http only")
                 return
@@ -567,13 +877,19 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 and not proxy.is_overridden(host)
             ):
                 proxy.refuse_write(host, "CONNECT", "")
-                self.send_error(403, f"HTTPS CONNECT to {host} blocked by read_only_writes")
+                self.send_error(
+                    403, f"HTTPS CONNECT to {host} blocked by read_only_writes"
+                )
                 return
             _, _, override_label = proxy.resolve_override(host, port)
-            upstream = self._upstream(host, port, "CONNECT", override_label=override_label)
+            upstream = self._upstream(
+                host, port, "CONNECT", override_label=override_label
+            )
             if upstream is None:
                 return
-            proxy.record_request(method="CONNECT", host=host, status=200, overridden_to=override_label)
+            proxy.record_request(
+                method="CONNECT", host=host, status=200, overridden_to=override_label
+            )
             self.send_response(200, "Connection established")
             self.end_headers()
             # What the client sent right behind its CONNECT already sits in the read buffer, never seen by `_pipe`.
@@ -613,13 +929,21 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 self._refuse(host, str(refused))
                 return None
             except (OSError, ValueError):
-                proxy.record_request(method=method, host=host, status=502, overridden_to=override_label)
+                proxy.record_request(
+                    method=method, host=host, status=502, overridden_to=override_label
+                )
                 self.send_error(502)
                 return None
             return self._finalize_upstream(upstream)
 
         def _upstream_http(
-            self, host: str, port: int | str, method: str, *, path: str = "", override_label: str = ""
+            self,
+            host: str,
+            port: int | str,
+            method: str,
+            *,
+            path: str = "",
+            override_label: str = "",
         ) -> tuple[socket.socket, Mapping[str, str]] | None:
             """Open a plain-HTTP upstream socket together with any proxy-injected headers for `host`."""
             try:
@@ -630,7 +954,11 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 return None
             except (OSError, ValueError):
                 proxy.record_request(
-                    method=method, host=host, path=path, status=502, overridden_to=override_label
+                    method=method,
+                    host=host,
+                    path=path,
+                    status=502,
+                    overridden_to=override_label,
                 )
                 self.send_error(502)
                 return None
@@ -646,19 +974,114 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 return None
             return finalized, extra_headers
 
+        def _terminate_tls_connect(self, host: str, port: int) -> None:
+            """Terminate TLS for a simulated or aliased host on port 443 and forward the inner
+            HTTP request through ``_forward`` (preserving ``X-ALK-Site-Key`` injection and
+            ``Host`` rewriting)."""
+            site_tls = proxy.site_tls
+            if site_tls is None:
+                self._refuse(host, f"{host} is reached over http only")
+                return
+            proxy.on_tls_connect(host)
+            _, _, override_label = proxy.resolve_override(host, port)
+            proxy.record_request(
+                method="CONNECT",
+                host=host,
+                status=200,
+                overridden_to=override_label or "tls_terminated",
+            )
+            self.send_response(200, "Connection established")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                tls_ctx = site_tls.context_for(host)
+                tls_sock = tls_ctx.wrap_socket(self.connection, server_side=True)
+                tls_sock.settimeout(self.timeout)
+            except (OSError, ssl.SSLError, ValueError):
+                return
+
+            orig_conn = self.connection
+            orig_rfile = self.rfile
+            orig_wfile = self.wfile
+            tls_rfile = None
+            tls_wfile = None
+            try:
+                tls_rfile = tls_sock.makefile("rb", 0)
+                tls_wfile = tls_sock.makefile("wb", 0)
+                self.connection = tls_sock
+                self.rfile = tls_rfile
+                self.wfile = tls_wfile
+                self.raw_requestline = self.rfile.readline(65537)
+                if len(self.raw_requestline) > 65536:
+                    self.send_error(414, "Request-URI Too Long")
+                    return
+                if not self.raw_requestline or not self.parse_request():
+                    return
+                if self.command.upper() == "CONNECT":
+                    self.send_error(400, "Nested CONNECT is not supported")
+                    return
+                norm_connect_host = host.strip().strip("[]").lower().rstrip(".")
+                if self.path.startswith(("http://", "https://")):
+                    inner_target = urlsplit(self.path)
+                    inner_host = (
+                        (inner_target.hostname or "").strip().strip("[]").lower().rstrip(".")
+                    )
+                    if inner_host != norm_connect_host:
+                        self.send_error(
+                            421,
+                            "Inner request host does not match CONNECT host",
+                        )
+                        return
+                    origin_path = inner_target.path or "/"
+                    if inner_target.query:
+                        origin_path += "?" + inner_target.query
+                elif self.path.startswith("/"):
+                    origin_path = self.path
+                else:
+                    self.send_error(400, "Invalid inner HTTPS request target")
+                    return
+                host_authority = f"[{host}]" if ":" in host else host
+                self.path = f"http://{host_authority}{origin_path}"
+                self._forward()
+            except (OSError, ssl.SSLError):
+                return
+            finally:
+                for stream in (tls_wfile, tls_rfile):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                try:
+                    tls_sock.close()
+                except OSError:
+                    pass
+                self.connection = orig_conn
+                self.rfile = orig_rfile
+                self.wfile = orig_wfile
+                self.close_connection = True
+
         def _pipe(self, upstream: socket.socket) -> None:
             sockets = [self.connection, upstream]
             try:
                 while True:
-                    ready, _, _ = select.select(sockets, [], [], self.tunnel)
+                    if (
+                        isinstance(self.connection, ssl.SSLSocket)
+                        and self.connection.pending() > 0
+                    ):
+                        ready = [self.connection]
+                    else:
+                        ready, _, _ = select.select(sockets, [], [], self.tunnel)
                     if not ready:
                         return
                     for one in ready:
                         data = one.recv(65536)
                         if not data:
                             return
-                        (upstream if one is self.connection else self.connection).sendall(data)
-            except OSError:
+                        (
+                            upstream if one is self.connection else self.connection
+                        ).sendall(data)
+            except (OSError, ssl.SSLError):
                 return
             finally:
                 upstream.close()
@@ -683,9 +1106,12 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 and self.command.upper() not in _SAFE_METHODS
                 and host.lower() not in LOOPBACK
                 and not proxy.is_overridden(host)
+                and proxy._route_for(host) is None
             ):
                 proxy.refuse_write(host, self.command.upper(), target.path or "/")
-                self.send_error(403, f"{self.command.upper()} to {host} blocked by read_only_writes")
+                self.send_error(
+                    403, f"{self.command.upper()} to {host} blocked by read_only_writes"
+                )
                 return
             path = target.path or "/"
             if target.query:
@@ -707,7 +1133,9 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                     status=fault.status,
                     blocked=f"fault_{fault.kind}",
                 )
-                reason = "Internal Server Error" if fault.status == 500 else "Unauthorized"
+                reason = (
+                    "Internal Server Error" if fault.status == 500 else "Unauthorized"
+                )
                 self.send_response(fault.status, reason)
                 self.send_header("content-type", "application/json")
                 self.send_header("content-length", str(len(payload)))
@@ -722,10 +1150,24 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
             if framing is None:
                 self.send_error(400, "The request body's length cannot be told")
                 return
-            authority = (f"[{host}]" if ":" in host else host) + (f":{target.port}" if target.port else "")
+            effective_host = (
+                proxy.resolve_alias(host) if proxy.is_aliased(host) else host
+            )
+            if proxy._route_for(host) is not None:
+                authority = (
+                    f"[{effective_host}]" if ":" in effective_host else effective_host
+                )
+            else:
+                authority = (
+                    f"[{effective_host}]" if ":" in effective_host else effective_host
+                ) + (f":{target.port}" if target.port else "")
             _, _, override_label = proxy.resolve_override(host, port)
             opened = self._upstream_http(
-                host, port, self.command.upper(), path=path, override_label=override_label
+                host,
+                port,
+                self.command.upper(),
+                path=path,
+                override_label=override_label,
             )
             if opened is None:
                 return
@@ -739,7 +1181,9 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
             )
             # Connection names more hop-by-hop headers of its own.
             named = {
-                one.strip().lower() for value in self.headers.get_all("connection") or [] for one in value.split(",")
+                one.strip().lower()
+                for value in self.headers.get_all("connection") or []
+                for one in value.split(",")
             }
             dropped = (
                 _HOP_BY_HOP
@@ -750,12 +1194,20 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
             # Relayed as bytes, as a CONNECT tunnel is: the answer goes back exactly as the host sent it.
             head = (
                 [f"{self.command} {path} {self.request_version}", f"host: {authority}"]
-                + [f"{key}: {value}" for key, value in self.headers.items() if key.lower() not in dropped]
+                + [
+                    f"{key}: {value}"
+                    for key, value in self.headers.items()
+                    if key.lower() not in dropped
+                ]
                 + [f"{key}: {value}" for key, value in extra_headers.items()]
             )
             self.close_connection = True
             try:
-                upstream.sendall(("\r\n".join([*head, "connection: close"]) + "\r\n\r\n").encode("latin-1"))
+                upstream.sendall(
+                    ("\r\n".join([*head, "connection: close"]) + "\r\n\r\n").encode(
+                        "latin-1"
+                    )
+                )
                 if framing == "chunked":
                     self._relay_chunks(upstream)
                 else:
@@ -776,10 +1228,14 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 for value in self.headers.get_all("transfer-encoding") or []
                 for one in value.split(",")
             ]
-            lengths = {value.strip() for value in self.headers.get_all("content-length") or []}
+            lengths = {
+                value.strip() for value in self.headers.get_all("content-length") or []
+            }
             if codings:
                 return "chunked" if codings[-1] == "chunked" and not lengths else None
-            if len(lengths) > 1 or not all(re.fullmatch(r"[0-9]+", value) for value in lengths):
+            if len(lengths) > 1 or not all(
+                re.fullmatch(r"[0-9]+", value) for value in lengths
+            ):
                 return None
             return int(lengths.pop()) if lengths else 0
 
