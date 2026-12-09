@@ -1577,14 +1577,19 @@ def validate_runtime_plan_patch(
             python_workspace_root,
         )
 
+        ingress_hint = (
+            ": correcting command/kind/protocol/port/path/request_template requires mode=chat_ingress"
+            if allow_ingress_repair and allowed_diagnostic_codes == {"chat_ingress_failed"}
+            else ""
+        )
         original = contract.runtime
         mutable = {"extras", "requirements_files", "config_files", "interface"}
         if original is None or runtime.model_dump(
             exclude=mutable
         ) != original.model_dump(exclude=mutable):
-            raise ValueError("runtime_repair_readiness_only_setup_allowed")
+            raise ValueError("runtime_repair_readiness_only_setup_allowed" + ingress_hint)
         if (runtime.interface is None) != (original.interface is None):
-            raise ValueError("runtime_repair_readiness_interface_changed")
+            raise ValueError("runtime_repair_readiness_interface_changed" + ingress_hint)
         if runtime.interface is not None and original.interface is not None:
             mutable_interface = {
                 "setup_requests", "setup_secrets", "local_auth", "headers_template",
@@ -1600,7 +1605,7 @@ def validate_runtime_plan_patch(
             ) != original.interface.model_dump(
                 exclude=mutable_interface
             ):
-                raise ValueError("runtime_repair_readiness_interface_changed")
+                raise ValueError("runtime_repair_readiness_interface_changed" + ingress_hint)
             original_setup = original.interface.setup_requests
             repaired_setup = runtime.interface.setup_requests
             added_setup = repaired_setup[len(original_setup):]
