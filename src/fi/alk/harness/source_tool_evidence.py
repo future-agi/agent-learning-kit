@@ -264,11 +264,14 @@ _JS_MODULE_PART = re.compile(r"^[\w$@-]+$")
 def _strip_js_comments(text: str) -> str:
     """Remove // and /* */ comments while preserving string literals and newlines.
 
-    Single- and double-quoted strings terminate on unescaped newlines (JS does not allow
-    unescaped multiline '...'/"..." strings), so a stray apostrophe in JSX text or a quote
-    inside a regex literal cannot swallow later comments. Multiline template-literal lines
-    are indented after newlines so embedded text cannot forge column-0 declarations.
+    Line endings are normalized to LF first so CRLF continuations cannot split across lines.
+    Single- and double-quoted strings that hit an unescaped newline or EOF without closing
+    rewind to the character after the opening quote so a stray apostrophe in JSX text or a
+    quote in a regex literal never swallows same-line ``/*`` or ``//`` comments. Multiline
+    template-literal and escaped-continuation lines are indented after newlines so embedded
+    text cannot forge column-0 declarations.
     """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     out: list[str] = []
     i = 0
     n = len(text)
@@ -276,24 +279,30 @@ def _strip_js_comments(text: str) -> str:
         ch = text[i]
         if ch in ("'", '"'):
             quote = ch
-            out.append(ch)
-            i += 1
-            while i < n:
-                cur = text[i]
+            buf = [ch]
+            j = i + 1
+            closed = False
+            while j < n:
+                cur = text[j]
                 if cur == "\n":
-                    out.append("\n")
-                    i += 1
                     break
-                out.append(cur)
-                i += 1
-                if cur == "\\" and i < n:
-                    escaped = text[i]
-                    out.append(escaped)
+                buf.append(cur)
+                j += 1
+                if cur == "\\" and j < n:
+                    escaped = text[j]
+                    buf.append(escaped)
                     if escaped == "\n":
-                        out.append(" ")
-                    i += 1
+                        buf.append(" ")
+                    j += 1
                 elif cur == quote:
+                    closed = True
                     break
+            if closed:
+                out.extend(buf)
+                i = j
+            else:
+                out.append(quote)
+                i += 1
             continue
         if ch == "`":
             out.append(ch)
