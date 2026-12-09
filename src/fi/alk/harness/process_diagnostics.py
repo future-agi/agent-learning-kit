@@ -332,10 +332,14 @@ def source_secret_masks(root: Path) -> frozenset[str]:
                 fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             except FileNotFoundError:
                 continue  # a dangling link: nothing to read
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                os.close(fd)
+                if stat.S_ISDIR(info.st_mode):
+                    # Walk through the link's path so files inside a listed folder name (e.g. .aws -> config/aws) stay masked.
+                    stack.append(Path(entry.path))
+                continue  # a folder link, FIFO, or device
             with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode):
-                    continue
                 rest = _public_listed_file(entry.name, resolved.name, stream, info.st_size)
                 if rest is not None:
                     # Only what isn't public is masked, and only it counts against the bounds.
