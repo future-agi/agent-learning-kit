@@ -58,9 +58,12 @@ def test_authoring_receives_actual_execution_capabilities(
     for prompt in prompts:
         assert "Available execution capabilities" in prompt
         assert "supports Python, source-declared pinned Bun" in prompt
-        assert "or one npm package started with a node command" in prompt
+        assert "or a single Node package" in prompt
+        assert "package-lock.json, pnpm-lock.yaml, or yarn.lock" in prompt
+        assert "packageManager is optional except for Yarn 2+" in prompt
+        assert "a package.json script run through npm, pnpm, or yarn, or a local package binary" in prompt
         assert "It runs on the image's Node" in prompt
-        assert "npm or pnpm workspaces, pnpm and yarn are not supported yet" in prompt
+        assert "npm, pnpm, and yarn workspaces are not supported yet" in prompt
         assert "Read a Node.js project as runtime.language=node" in prompt
         assert "do not translate it to Bun without source evidence" in prompt
         assert "/private/control/runtime.sock" not in prompt
@@ -91,4 +94,4 @@ def test_other_understanding_flows_keep_their_runtime_profile(tmp_path, monkeypa
         source, out=tmp_path / "output", require_setup_contract=provider,
     )
     assert "Available execution capabilities" not in stage._spec.system_prompt
-    assert "one npm package started with a node command" not in stage._spec.system_prompt
+    assert "or a single Node package" not in stage._spec.system_prompt

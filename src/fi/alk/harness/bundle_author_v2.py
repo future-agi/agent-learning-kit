@@ -1631,6 +1631,8 @@ _COREPACK_ENV = (
 # Pinned npm keeps the byte-identical v1 argv so already-sealed bundles stay recognized.
 _NPM_INSTALL = ["env", "COREPACK_ENV_FILE=0", "corepack", "npm", "ci", "--ignore-scripts"]
 _NPM_INSTALL_UNPINNED = [*_COREPACK_ENV, "corepack", "npm", "ci", "--ignore-scripts"]
+# Unpinned pnpm installs use the image's bundled Corepack pnpm version; repos with older lockfile
+# formats (e.g. pnpm 8 lockfile v6) should pin an exact packageManager in package.json.
 _PNPM_INSTALL = [
     *_COREPACK_ENV,
     "corepack",
@@ -1689,23 +1691,16 @@ _NODE_SUPPORTED_LOCK_MANAGERS = {
 _NODE_PARENT_LOCKS = (*_NODE_ALL_LOCKS, "pnpm-workspace.yaml")
 _NODE_BIN_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 _NODE_BIN_PREFIX = "./node_modules/.bin/"
+# Reject shells, interpreters, and package-manager/downloader wrappers early at plan time so
+# non-bin commands fail with runtime_node_command_required instead of rewriting to .bin/<name>.
 _NODE_BIN_DENYLIST = frozenset(
     {"node", "npm", "pnpm", "yarn", "npx", "corepack", "env", "sh", "bash", "dlx", "bunx"}
 )
+_NODE_LAUNCHER_HEADS = frozenset({"node", "npm", "pnpm", "yarn", "npx"})
 _NODE_PIN_RE = re.compile(
     r"^(npm|pnpm|yarn)@([0-9]+)\.[0-9]+\.[0-9]+(?:\+sha(?:1|224|256|384|512)\.[0-9a-f]+)?$"
 )
 
-
-def _node_install_step(process: Any) -> str | None:
-    """Lockfile name when ``process`` carries an admitted Node install step, else None."""
-    if not isinstance(process, SourceProcess):
-        return None
-    for step in process.build_commands:
-        lockfile = _NODE_INSTALLS.get(tuple(step))
-        if lockfile is not None:
-            return lockfile
-    return None
 # The only Node options v1 runs, from Node 22.11 `node --help` (V8's for the three `joined` ones), by how
 # each takes its value: `flag` none, `value` the next argument or `=`, `joined` only `=`, `preload` a module
 # loaded before the entry script. A relative or absolute preload is a file in the package that sealing
@@ -1748,10 +1743,23 @@ _NODE_OPTION_HINT = (
 _NODE_EXTENSIONS = ("", ".js", ".json", ".node")
 
 
+def _node_install_step(process: Any) -> str | None:
+    """Lockfile name when ``process`` carries an admitted Node install step, else None."""
+    if not isinstance(process, SourceProcess):
+        return None
+    for step in process.build_commands:
+        lockfile = _NODE_INSTALLS.get(tuple(step))
+        if lockfile is not None:
+            return lockfile
+    return None
+
+
 def _is_node(language: str, command: Sequence[str]) -> bool:
-    """Whether a native process declares Node: by its language, or with none by a ``node`` command."""
+    """Whether a native process declares Node: by its language, or with none by a Node launcher."""
     language = language.lower()
-    return language in _NODE_LANGUAGES or (not language and list(command[:1]) == ["node"])
+    return language in _NODE_LANGUAGES or (
+        not language and bool(command) and command[0] in _NODE_LAUNCHER_HEADS
+    )
 
 
 def _node_manifest(path: Path) -> dict[str, Any]:
@@ -2048,6 +2056,9 @@ def _node_run_command(
     if head.startswith(_NODE_BIN_PREFIX) and _is_valid_node_bin(head.removeprefix(_NODE_BIN_PREFIX)):
         return list(command)
 
+    # node_modules/.bin is populated during the install build step (lockfiles do not carry full bin
+    # maps), so bare lowercase names are pinned strictly to ./node_modules/.bin/<name>: they can
+    # never resolve a system PATH binary, and a mistyped or absent binary fails at spawn.
     if _is_valid_node_bin(head):
         return _node_local_bin_argv(command)
 
@@ -2075,21 +2086,31 @@ def _load_node_yaml_mapping(path: Path) -> dict[str, Any]:
 
 
 def _check_yarnrc_plugins(root: Path, source: Path) -> None:
-    """Reject .yarnrc.yml plugins (run arbitrary JS at install) or symlinks in launch folder or parents."""
+    """Reject .yarnrc.yml plugins/injectEnvironmentFiles, .env.yarn, or symlinks in launch folder or parents."""
     for folder in (root, *root.parents):
         if not folder.is_relative_to(source):
             break
         yarnrc = folder / ".yarnrc.yml"
-        if not yarnrc.exists() and not yarnrc.is_symlink():
-            continue
-        if yarnrc.is_symlink() or not yarnrc.resolve().is_relative_to(source):
-            raise BundleAuthorError("runtime_node_manifest_unsafe")
-        if yarnrc.is_file():
-            doc = _load_node_yaml_mapping(yarnrc)
-            if "plugins" in doc:
-                raise BundleAuthorError(
-                    "runtime_node_yarn_plugins_unsupported: .yarnrc.yml plugins execute code at install time"
-                )
+        if yarnrc.exists() or yarnrc.is_symlink():
+            if yarnrc.is_symlink() or not yarnrc.resolve().is_relative_to(source):
+                raise BundleAuthorError("runtime_node_manifest_unsafe")
+            if yarnrc.is_file():
+                doc = _load_node_yaml_mapping(yarnrc)
+                if "plugins" in doc:
+                    raise BundleAuthorError(
+                        "runtime_node_yarn_plugins_unsupported: .yarnrc.yml plugins execute code at install time"
+                    )
+                if "injectEnvironmentFiles" in doc and doc.get("injectEnvironmentFiles") != []:
+                    raise BundleAuthorError(
+                        "runtime_node_yarn_env_files_unsupported: .yarnrc.yml injectEnvironmentFiles injects unchecked environment variables"
+                    )
+        env_yarn = folder / ".env.yarn"
+        if env_yarn.exists() or env_yarn.is_symlink():
+            if env_yarn.is_symlink() or not env_yarn.resolve().is_relative_to(source):
+                raise BundleAuthorError("runtime_node_manifest_unsafe")
+            raise BundleAuthorError(
+                "runtime_node_yarn_env_files_unsupported: .env.yarn injects unchecked environment variables into Yarn"
+            )
 
 
 def _yarn_lock_is_berry(lock_path: Path) -> bool:
@@ -2121,7 +2142,8 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         )
     manifest = _node_manifest(manifest_path)
 
-    # Check workspaces and parent layout before lockfiles so parent-workspace tests keep layout_unsupported.
+    # Reject workspaces and parent-owned layouts before lockfile validation so a package inside a
+    # monorepo reports layout_unsupported rather than a misleading missing-lockfile error.
     if "workspaces" in manifest:
         raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
     has_supported_lock = any((root / name).is_file() for name in _NODE_SUPPORTED_LOCK_MANAGERS)
@@ -2461,7 +2483,7 @@ def _dockerfile_run(root: Path, project: Path | None = None) -> list[str] | None
 
 
 def _undeclared_node_dockerfile_run(root: Path, workdir: str) -> list[str] | None:
-    """The ``node`` CMD of the Dockerfile in runtime.workdir, for a process that declares no language.
+    """The Node launcher CMD of the Dockerfile in runtime.workdir, for a process that declares no language.
 
     That CMD can be the only sign of a Node agent. It is read only when the root Dockerfile has no
     CMD; any other CMD, or one that does not parse, is not read.

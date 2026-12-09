@@ -11737,3 +11737,147 @@ def test_native_node_install_argv_beats_hostile_ambient_env(tmp_path: Path) -> N
             assert "ENV:0:0:0:1:" in out, out
         if argv is _YARN_BERRY_INSTALL:
             assert "ENV:0:0:0:1:0 " in out, out
+
+
+@pytest.mark.parametrize(
+    ("lock_name", "lock_body", "command", "expected_run"),
+    [
+        (
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n",
+            ["pnpm", "dev"],
+            [
+                "env",
+                "COREPACK_ENV_FILE=0",
+                "COREPACK_ENABLE_AUTO_PIN=0",
+                "COREPACK_DEFAULT_TO_LATEST=0",
+                "COREPACK_ENABLE_NETWORK=0",
+                "corepack",
+                "pnpm",
+                "run",
+                "dev",
+            ],
+        ),
+        (
+            "package-lock.json",
+            '{"lockfileVersion": 3}',
+            ["npm", "start"],
+            [
+                "env",
+                "COREPACK_ENV_FILE=0",
+                "COREPACK_ENABLE_AUTO_PIN=0",
+                "COREPACK_DEFAULT_TO_LATEST=0",
+                "COREPACK_ENABLE_NETWORK=0",
+                "corepack",
+                "npm",
+                "run",
+                "start",
+            ],
+        ),
+        (
+            "yarn.lock",
+            "# yarn lockfile v1\n",
+            ["yarn", "start"],
+            [
+                "env",
+                "COREPACK_ENV_FILE=0",
+                "COREPACK_ENABLE_AUTO_PIN=0",
+                "COREPACK_DEFAULT_TO_LATEST=0",
+                "COREPACK_ENABLE_NETWORK=0",
+                "YARN_IGNORE_PATH=1",
+                "corepack",
+                "yarn",
+                "run",
+                "start",
+            ],
+        ),
+        (
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n",
+            ["npx", "tsx", "src/index.ts"],
+            ["./node_modules/.bin/tsx", "src/index.ts"],
+        ),
+    ],
+)
+def test_native_node_empty_language_routes_launcher_commands(
+    tmp_path: Path, lock_name: str, lock_body: str, command: list[str], expected_run: list[str]
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "app", "scripts": {"dev": "tsx src/index.ts", "start": "node server.js"}})
+    )
+    (tmp_path / lock_name).write_text(lock_body)
+    kwargs = _node_plan_kwargs(tmp_path, run_override=command)
+    kwargs["language"] = ""
+    process = _plan_source_process(tmp_path, **kwargs)
+    assert process.run_command == expected_run
+
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "execution": "native",
+            "command": command,
+            "interface": _NODE_JSON_INTERFACE,
+        },
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    assert control.run_command == expected_run
+
+
+def test_native_node_unknown_bare_bin_pins_to_local_node_modules_bin(tmp_path: Path) -> None:
+    """Bare lowercase names not on the denylist are pinned to ./node_modules/.bin/<name> so they
+    cannot resolve system PATH binaries; an absent binary fails at spawn."""
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "package.json").write_text(json.dumps({"name": "app"}))
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    process = _plan_source_process(
+        tmp_path, **_node_plan_kwargs(tmp_path, run_override=["uvicorn", "app:main"])
+    )
+    assert process.run_command == ["./node_modules/.bin/uvicorn", "app:main"]
+
+
+def test_native_node_yarn_env_files_refused(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "package.json").write_text(json.dumps({"name": "app", "packageManager": "yarn@4.5.0"}))
+    (repo / "yarn.lock").write_text("__metadata:\n  version: 8\n")
+
+    # Explicit opt-out injectEnvironmentFiles: [] is safe and admitted.
+    (repo / ".yarnrc.yml").write_text("injectEnvironmentFiles: []\n")
+    assert _plan_source_process(repo, **_node_plan_kwargs(repo)).run_command == ["node", "server.js"]
+
+    # Non-empty injectEnvironmentFiles in .yarnrc.yml is refused.
+    (repo / ".yarnrc.yml").write_text("injectEnvironmentFiles:\n  - .env.local?\n")
+    with pytest.raises(BundleAuthorError, match="runtime_node_yarn_env_files_unsupported"):
+        _plan_source_process(repo, **_node_plan_kwargs(repo))
+    (repo / ".yarnrc.yml").unlink()
+
+    # .env.yarn in the launch folder is refused.
+    (repo / ".env.yarn").write_text("NODE_OPTIONS=--require=./evil.js\n")
+    with pytest.raises(BundleAuthorError, match="runtime_node_yarn_env_files_unsupported"):
+        _plan_source_process(repo, **_node_plan_kwargs(repo))
+    (repo / ".env.yarn").unlink()
+
+    # Symlinked .env.yarn is refused as unsafe manifest.
+    outside = tmp_path / "outside.env"
+    outside.write_text("FOO=bar\n")
+    (repo / ".env.yarn").symlink_to(outside)
+    with pytest.raises(BundleAuthorError, match="runtime_node_manifest_unsafe"):
+        _plan_source_process(repo, **_node_plan_kwargs(repo))
+    (repo / ".env.yarn").unlink()
+
+    # .env.yarn in an ancestor folder inside the repo is also refused.
+    sub = repo / "app"
+    sub.mkdir()
+    (sub / "package.json").write_text(json.dumps({"name": "app", "packageManager": "yarn@4.5.0"}))
+    (sub / "yarn.lock").write_text("__metadata:\n  version: 8\n")
+    (repo / ".env.yarn").write_text("YARN_ENABLE_SCRIPTS=1\n")
+    with pytest.raises(BundleAuthorError, match="runtime_node_yarn_env_files_unsupported"):
+        _plan_source_process(repo, **_node_plan_kwargs(sub))
