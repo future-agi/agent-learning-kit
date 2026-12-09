@@ -2285,9 +2285,15 @@ def test_one_message_is_read_only_when_the_agent_said_it(reply, expected):
         ),
         (NS(role="model", parts=[NS(text="Hel"), NS(text="lo")]), "Hel lo"),
     ],
-    ids=["response-parts-join-as-one-string", "response-thought-dropped", "content-parts"],
+    ids=[
+        "response-parts-join-as-one-string",
+        "response-thought-dropped",
+        "content-parts",
+    ],
 )
-def test_the_text_parts_of_a_gemini_response_join_as_the_sdk_joins_them(reply, expected):
+def test_the_text_parts_of_a_gemini_response_join_as_the_sdk_joins_them(
+    reply, expected
+):
     assert _generic_reply(reply) == expected
 
 

@@ -348,7 +348,9 @@ def _json_body(value: Any) -> dict[str, Any]:
     if "content" not in body and "message" in body:
         body["content"] = _text_of(body.pop("message"))
     elif "message" in body and not isinstance(body["message"], str):
-        body["message"] = _text_of(body["message"])  # a record of blocks goes out as its text
+        body["message"] = _text_of(
+            body["message"]
+        )  # a record of blocks goes out as its text
     body.setdefault("content", "")
     return body
 

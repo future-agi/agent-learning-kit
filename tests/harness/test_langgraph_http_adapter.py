@@ -859,14 +859,16 @@ def test_an_ainvoke_that_takes_no_config_is_called_with_the_state_alone(
 )
 def test_a_graph_state_gives_its_last_agent_turn(load, state, text) -> None:
     adapter = load(
-        "class Graph:\n    async def ainvoke(self, state):\n        return {}\ngraph = Graph()\n"
-        , name="state_graph")
+        "class Graph:\n    async def ainvoke(self, state):\n        return {}\ngraph = Graph()\n",
+        name="state_graph",
+    )
     assert adapter._response_text(state) == text
 
 
 def test_a_graph_state_with_no_messages_is_still_refused(load) -> None:
     adapter = load(
-        "class Graph:\n    async def ainvoke(self, state):\n        return {}\ngraph = Graph()\n"
-        , name="empty_state_graph")
+        "class Graph:\n    async def ainvoke(self, state):\n        return {}\ngraph = Graph()\n",
+        name="empty_state_graph",
+    )
     with pytest.raises(ValueError):
         adapter._response_text({"messages": []})
