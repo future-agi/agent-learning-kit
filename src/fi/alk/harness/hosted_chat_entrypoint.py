@@ -105,7 +105,7 @@ _FINISH_REFUSALS_BEFORE_STOP = 3
 _HOOK_ERROR = re.compile(r"PreToolUse:\w+ hook error:\s*")
 _TOOL_ERROR_TAGS = re.compile(r"</?tool_use_error>")
 _INTERNAL_PATH = re.compile(
-    r"(?:/opt/alk-venv|/work/alk-src|/home/svc-control|/usr/local/bin/e2b-)[^\s'\"`)\]]*"
+    r"(?:/opt/alk-venv|/work/alk-src|/work/alk-chat-src|/home/svc-control|/usr/local/bin/e2b-)[^\s'\"`)\]]*"
 )
 _SKILL_NAME = re.compile(r"^name:\s*(\S+)", re.MULTILINE)
 

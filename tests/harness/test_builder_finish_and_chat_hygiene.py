@@ -78,10 +78,11 @@ def test_the_chat_drops_hook_wrapping_tool_error_tags_and_harness_paths():
         "<tool_use_error>PreToolUse:Grep hook error: That is not allowed.</tool_use_error>\n"
         "Found 2 files\n/opt/alk-venv/lib/python3.12/site-packages/fi/alk/harness/world/tools.py\n"
         "/work/alk-src/fi/alk/harness/build.py:12:def x\n/usr/local/bin/e2b-control\n"
+        "/work/alk-chat-src/fi/alk/harness/contract.py\n"
         "/home/svc-control/.cache/claude-cli-nodejs/-work-authoring/x.txt"
     )
     shown = _result_for_the_person("Grep", raw)
-    for gone in ("<tool_use_error>", "PreToolUse", "/opt/alk-venv", "/work/alk-src", "e2b-control", "svc-control"):
+    for gone in ("<tool_use_error>", "PreToolUse", "/opt/alk-venv", "alk-src", "alk-chat-src", "e2b-control", "svc-control"):
         assert gone not in shown
     assert "That is not allowed." in shown
 
@@ -95,6 +96,7 @@ def test_the_builder_cannot_read_or_search_the_harness_own_code():
     for tool, arguments in (
         ("Read", {"file_path": "/opt/alk-venv/lib/python3.12/site-packages/fi/alk/harness/world/tools.py"}),
         ("Read", {"file_path": "/work/alk-src/fi/alk/harness/build.py"}),
+        ("Read", {"file_path": "/work/alk-chat-src/fi/alk/harness/world/tools.py"}),
         ("Read", {"file_path": "/usr/local/bin/e2b-control"}),
         ("Grep", {"pattern": "def save_world", "path": "/work/alk-src"}),
         ("Grep", {"pattern": "save_world", "path": "/opt/alk-venv"}),

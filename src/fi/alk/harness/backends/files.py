@@ -210,10 +210,15 @@ def secret_read_rules() -> list[str]:
 # The test harness's own code in a sandbox: its installed package, the source overlay a deployment may run it from,
 # and the sandbox's control programs. None of it is the agent under test, and reading it only teaches a builder to
 # argue with its gates (TH-13978). The agent's code, its dependencies and the build's workspace stay readable.
-INTERNAL_GLOBS: tuple[str, ...] = ("**/site-packages/fi/alk", "**/alk-src/fi", "**/usr/local/bin/e2b-*")
+INTERNAL_GLOBS: tuple[str, ...] = (
+    "**/site-packages/fi/alk",
+    "**/alk-src/fi",
+    "**/alk-chat-src/fi",
+    "**/usr/local/bin/e2b-*",
+)
 _INTERNAL_PATHS = re.compile("|".join(_glob_pattern(glob) for glob in INTERNAL_GLOBS))
 # The folders whose search would walk into that code.
-_INTERNAL_ROOTS = re.compile(r"^/(opt|opt/alk-venv|work/alk-src|usr|usr/local|usr/local/bin)/?$")
+_INTERNAL_ROOTS = re.compile(r"^/(opt|opt/alk-venv|work/alk-src|work/alk-chat-src|usr|usr/local|usr/local/bin)/?$")
 INTERNAL_REFUSAL = (
     "That is the test harness's own code, not the agent's, and it is not part of this build. Work from the "
     "agent's source and your tools' messages; when a tool keeps refusing something you cannot change, stop and "
