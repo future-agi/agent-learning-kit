@@ -737,50 +737,68 @@ class GeneratedWorld(EnvironmentAdapter):
         refused = record_refusal(self, name, args)
         if refused is not None:
             return self._record(refused)
+        from .handler_child import (
+            AUTHORED_EXCEPTIONS,
+            HANDLER_ALLOWED_IMPORTS,
+            guarded_builtins,
+            should_propagate_authored_exception,
+            track_interrupt,
+        )
         from .handler_host import isolation_mode, run_handler
 
-        try:
-            mode = isolation_mode() if self.isolated else None
-            if mode is not None:
-                value = run_handler(
-                    self.handlers[name],
-                    name,
-                    args,
-                    Db(self.store, self.state_object),
-                    mode=mode,
-                )
-            else:
-                namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
-                exec(
-                    compile(self.handlers[name], f"<handler:{name}>", "exec"), namespace
-                )
-                handle = namespace.get("handle")
-                if not callable(handle):
-                    raise RuntimeError("handler defines no handle(args, db)")
-                value = handle(args, Db(self.store, self.state_object))
-        except Exception as raised:
-            self._kept = bool(getattr(raised, "keep_writes", False))
-            if _is_refusal(raised, self.refusal_signature):
+        with track_interrupt() as interrupted:
+            try:
+                mode = isolation_mode() if self.isolated else None
+                if mode is not None:
+                    value = run_handler(
+                        self.handlers[name],
+                        name,
+                        args,
+                        Db(self.store, self.state_object),
+                        mode=mode,
+                    )
+                else:
+                    namespace: dict[str, Any] = {
+                        "__builtins__": guarded_builtins(allowed=HANDLER_ALLOWED_IMPORTS),
+                        "ToolError": ToolError,
+                        "json": json,
+                    }
+                    exec(
+                        compile(self.handlers[name], f"<handler:{name}>", "exec"), namespace
+                    )
+                    handle = namespace.get("handle")
+                    if not callable(handle):
+                        raise RuntimeError("handler defines no handle(args, db)")
+                    value = handle(args, Db(self.store, self.state_object))
+            except AUTHORED_EXCEPTIONS as raised:
+                if should_propagate_authored_exception(
+                    raised, interrupted=interrupted()
+                ):
+                    raise
+                self._kept = bool(getattr(raised, "keep_writes", False))
+                if isinstance(raised, Exception) and _is_refusal(
+                    raised, self.refusal_signature
+                ):
+                    return self._record(
+                        Call(
+                            name=name,
+                            arguments=args,
+                            ok=False,
+                            refused=True,
+                            refusal_code="world_rule",
+                            error=str(raised),
+                        )
+                    )
+                # Our bug, not the agent's. Labelled differently so a run is never scored
+                # against a world that fell over.
                 return self._record(
                     Call(
                         name=name,
                         arguments=args,
                         ok=False,
-                        refused=True,
-                        refusal_code="world_rule",
-                        error=str(raised),
+                        error=f"{type(raised).__name__}: {raised}",
                     )
                 )
-            # Our bug, not the agent's. Labelled differently so a run is never scored
-            # against a world that fell over.
-            return self._record(
-                Call(
-                    name=name,
-                    arguments=args,
-                    ok=False,
-                    error=f"{type(raised).__name__}: {raised}",
-                )
-            )
         # A tool of the agent's own may refuse by returning rather than by raising, which is
         # ordinary in code that was never written to be tested. Recording that as a success
         # would hide exactly the behaviour worth measuring, so the agent's own convention

@@ -39,6 +39,7 @@ import logging
 import os
 import random
 import re
+import sys
 import threading
 import tempfile
 import time
@@ -793,7 +794,12 @@ async def _invoke(
 
     def _run() -> object:
         started_flag.set()
-        return fn(*args)
+        try:
+            return fn(*args)
+        except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+            if sys.is_finalizing():
+                raise
+            raise _PhaseCrashed(phase, exc) from exc
 
     async def _call() -> object:
         from .isolated_process import run_json_worker
@@ -880,7 +886,20 @@ async def _invoke(
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(executor, _run)
         if inspect.isawaitable(result):
-            result = await result
+            from .world.handler_child import (
+                should_propagate_authored_exception,
+                track_interrupt,
+            )
+
+            with track_interrupt() as interrupted:
+                try:
+                    result = await result
+                except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+                    if should_propagate_authored_exception(
+                        exc, interrupted=interrupted()
+                    ):
+                        raise
+                    raise _PhaseCrashed(phase, exc) from exc
         return result
 
     loop = asyncio.get_running_loop()
@@ -920,6 +939,8 @@ async def _invoke(
         # naming all six") — a future seventh subclass lands here instead of silently falling into
         # the generic crash classification below.
         raise _PhaseMisuse(phase, exc) from exc
+    except _PhaseCrashed:
+        raise
     except Exception as exc:
         raise _PhaseCrashed(phase, exc) from exc
 
