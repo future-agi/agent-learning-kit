@@ -1387,3 +1387,221 @@ def test_adk_describes_a_tool_behind_the_door_whose_context_is_a_postponed_annot
 
     built = build_function_declaration(func=held, ignore_params=["tool_context"])
     assert built.name == "memorize" and "tool_context" not in str(built)
+
+
+def _fake_door_post(monkeypatch):
+    sent = []
+
+    def post(path, body):
+        sent.append((path, body))
+        if path == "/begin":
+            return {"run": True, "id": "c1"}
+        return {"lost": False}
+
+    monkeypatch.setattr(bootstrap, "_post", post)
+    return sent
+
+
+def test_pydantic_model_method_tool_wraps_through_real_import(tmp_path, monkeypatch):
+    (tmp_path / "pydantic_agent_tools.py").write_text(
+        "from pydantic import BaseModel\n\n"
+        "class Search(BaseModel):\n"
+        "    name: str = 'web_search'\n"
+        "    def invoke(self, query: str) -> str:\n"
+        "        return f'results:{query}'\n\n"
+        "web_search = Search()\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps([{"name": "web_search", "module": "pydantic_agent_tools", "callable": "web_search.invoke"}]),
+    )
+    before = list(sys.meta_path)
+    try:
+        assert bootstrap.install() is True
+        import pydantic_agent_tools
+
+        assert getattr(pydantic_agent_tools.web_search.invoke, "__alk_world_door__", False)
+    finally:
+        sys.meta_path[:] = before
+        sys.modules.pop("pydantic_agent_tools", None)
+
+
+def test_patch_attributes_wraps_pydantic_model_method_without_mutating_schema(monkeypatch):
+    import types
+    from pydantic import BaseModel
+
+    class Search(BaseModel):
+        name: str = "web_search"
+
+        def invoke(self, query: str) -> str:
+            return f"results:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.web_search = Search()
+    bootstrap._patch_attributes(mod, {"web_search.invoke": "web_search"})
+
+    assert mod.web_search.invoke("q") == "results:q"
+    assert sent[0] == ("/begin", {"name": "web_search", "arguments": {"query": "q"}})
+    assert mod.web_search.model_dump() == {"name": "web_search"}
+    assert json.loads(mod.web_search.model_dump_json()) == {"name": "web_search"}
+    assert "invoke" not in repr(mod.web_search)
+    assert mod.web_search == Search()
+    assert not getattr(Search().invoke, "__alk_world_door__", False)
+
+    # Re-patching is idempotent: one /begin per call, never double-wrapped.
+    bootstrap._patch_attributes(mod, {"web_search.invoke": "web_search"})
+    sent.clear()
+    assert mod.web_search.invoke("q2") == "results:q2"
+    assert [path for path, _ in sent] == ["/begin", "/end"]
+
+
+def test_patch_attributes_wraps_frozen_pydantic_model_and_preserves_hash(monkeypatch):
+    import types
+    from pydantic import BaseModel, ConfigDict
+
+    class FrozenSearch(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        name: str = "web_search"
+
+        def invoke(self, query: str) -> str:
+            return f"frozen:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.web_search = FrozenSearch()
+    bootstrap._patch_attributes(mod, {"web_search.invoke": "web_search"})
+
+    assert mod.web_search.invoke("q") == "frozen:q"
+    assert sent[0] == ("/begin", {"name": "web_search", "arguments": {"query": "q"}})
+    assert hash(mod.web_search) == hash(FrozenSearch())
+
+
+def test_patch_attributes_wraps_async_method_on_pydantic_model(monkeypatch):
+    import asyncio
+    import inspect
+    import types
+    from pydantic import BaseModel
+
+    class AsyncSearch(BaseModel):
+        name: str = "web_search"
+
+        async def ainvoke(self, query: str) -> str:
+            return f"async:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.web_search = AsyncSearch()
+    bootstrap._patch_attributes(mod, {"web_search.ainvoke": "web_search"})
+
+    assert inspect.iscoroutinefunction(mod.web_search.ainvoke)
+    assert asyncio.run(mod.web_search.ainvoke("q")) == "async:q"
+    assert sent[0] == ("/begin", {"name": "web_search", "arguments": {"query": "q"}})
+
+
+def test_patch_attributes_wraps_frozen_dataclass_method(monkeypatch):
+    import types
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class FrozenTool:
+        name: str = "calc"
+
+        def invoke(self, expr: str) -> str:
+            return f"val:{expr}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.calc = FrozenTool()
+    bootstrap._patch_attributes(mod, {"calc.invoke": "calc"})
+
+    assert mod.calc.invoke("1+1") == "val:1+1"
+    assert sent[0] == ("/begin", {"name": "calc", "arguments": {"expr": "1+1"}})
+
+
+def test_patch_attributes_handles_refusing_and_custom_setattr_objects(monkeypatch):
+    import types
+
+    class SlottedRefuser:
+        __slots__ = ()
+
+        def __setattr__(self, name, value):
+            raise ValueError(f"cannot set {name}")
+
+        def run(self, x: str) -> str:
+            return f"slot:{x}"
+
+    class DictCustomSetattr:
+        def __setattr__(self, name, value):
+            raise ValueError(f"cannot set {name}")
+
+        def run(self, x: str) -> str:
+            return f"dict:{x}"
+
+    class Plain:
+        def run(self, x: str) -> str:
+            return f"plain:{x}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.slotted = SlottedRefuser()
+    mod.custom = DictCustomSetattr()
+    mod.plain = Plain()
+    bootstrap._patch_attributes(
+        mod,
+        {
+            "slotted.run": "slotted_tool",
+            "custom.run": "custom_tool",
+            "plain.run": "plain_tool",
+        },
+    )
+
+    assert not getattr(mod.slotted.run, "__alk_world_door__", False)
+    assert mod.slotted.run("a") == "slot:a"
+    assert getattr(mod.custom.run, "__alk_world_door__", False)
+    assert mod.custom.run("b") == "dict:b"
+    assert getattr(mod.plain.run, "__alk_world_door__", False)
+    assert mod.plain.run("c") == "plain:c"
+    begin_names = [body["name"] for path, body in sent if path == "/begin"]
+    assert begin_names == ["custom_tool", "plain_tool"]
+
+
+def test_patch_attributes_wraps_langchain_basetool_invoke_and_run(monkeypatch):
+    import asyncio
+    import types
+
+    lc_tools = pytest.importorskip("langchain_core.tools")
+
+    class DemoSearch(lc_tools.BaseTool):
+        name: str = "web_search"
+        description: str = "Demo search"
+
+        def _run(self, query: str) -> str:
+            return f"found:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.search_invoke = DemoSearch()
+    mod.search_run = DemoSearch()
+    bootstrap._patch_attributes(
+        mod,
+        {
+            "search_invoke.invoke": "web_search_invoke",
+            "search_run._run": "web_search_run",
+        },
+    )
+
+    assert mod.search_invoke.invoke({"query": "q"}) == "found:q"
+    assert any(
+        path == "/begin" and body["name"] == "web_search_invoke" for path, body in sent
+    )
+
+    sent.clear()
+    assert mod.search_run.invoke({"query": "sync"}) == "found:sync"
+    assert asyncio.run(mod.search_run.ainvoke({"query": "async"})) == "found:async"
+    run_begins = [
+        body["name"] for path, body in sent if path == "/begin"
+    ]
+    assert run_begins == ["web_search_run", "web_search_run"]

@@ -371,9 +371,15 @@ def _patch_attributes(module: Any, targets: dict[str, str]) -> None:
             continue
         if getattr(current, "__alk_world_door__", False):
             continue
+        wrapped = door(tool)(current)
         try:
-            setattr(owner, parts[-1], door(tool)(current))
-        except (AttributeError, TypeError):
+            try:
+                setattr(owner, parts[-1], wrapped)
+            except (AttributeError, ValueError):
+                # A Pydantic model (a LangChain tool) refuses a name that is not a field, a frozen model or
+                # dataclass refuses any: on an instance the wrapper goes in its __dict__, as on a plain object.
+                object.__setattr__(owner, parts[-1], wrapped)
+        except (AttributeError, TypeError, ValueError):
             continue
 
 
