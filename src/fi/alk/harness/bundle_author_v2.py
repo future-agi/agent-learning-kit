@@ -6141,6 +6141,7 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = (), reviewe
         bundle.rename(previous)
         staging.rename(bundle)
         shutil.rmtree(previous)
+        (authoring_root / "rl-serve.json").unlink(missing_ok=True)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise

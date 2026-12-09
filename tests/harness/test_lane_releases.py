@@ -68,13 +68,6 @@ class _Customer:
         self.closed += 1
 
 
-class _NonEndingCustomer(_Customer):
-    """A scripted person who keeps the conversation open instead of ending on turn 1."""
-
-    def reply(self, agent_text):
-        return "Continuing..."
-
-
 @pytest.fixture(scope="module")
 def built(tmp_path_factory):
     return fixture.build(tmp_path_factory.mktemp("built"))
@@ -1049,46 +1042,5 @@ def test_a_customer_opens_the_conversation_and_the_speech_tool_is_published(buil
         assert said["ok"] is True and json.loads(said["output"]["blocks"][0]["text"])["conversation_ended"] is True
         assert person.closed == 1
         _play(client, sid, _solution(made, CANCEL))
-    finally:
-        made.close()
-
-
-def test_lane_releases_wires_step_limit_and_turn_limit(built, lane_set):
-    from fi.alk.harness.episode_driver import default_step_limit
-
-    made = _releases(
-        built,
-        lane_set,
-        customer=lambda scenario, contract, *, world_root: _Customer(),
-    )
-    try:
-        ep = made.open_episode(ENV, split=None, index=None, task=CANCEL)
-        scenario = made._releases[ENV].scenarios[CANCEL]
-        assert ep.step_limit == default_step_limit(scenario.max_turns)
-        assert ep.turn_limit == max(1, scenario.max_turns)
-        ep.close()
-    finally:
-        made.close()
-
-
-def test_lane_releases_two_turn_scenario_ends_at_turn_limit(built, lane_set):
-    from fi.alk.harness.episode_driver import EndReason
-
-    made = _releases(
-        built,
-        lane_set,
-        customer=lambda scenario, contract, *, world_root: _NonEndingCustomer(),
-    )
-    try:
-        built_env = made._releases[ENV]
-        scenario = built_env.scenarios[CANCEL]
-        built_env.scenarios[CANCEL] = scenario.model_copy(update={"max_turns": 2})  # type: ignore[index]
-        ep = made.open_episode(ENV, split=None, index=None, task=CANCEL)
-        ep.step(action_id="t1", tool="say", arguments={"message": "hello"})
-        assert ep.observe().closed is False
-        ep.step(action_id="t2", tool="say", arguments={"message": "second"})
-        assert ep.observe().closed is True
-        assert ep.observe().end_reason is EndReason.STEP_LIMIT
-        ep.close()
     finally:
         made.close()

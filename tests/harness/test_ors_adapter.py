@@ -778,3 +778,45 @@ def test_ors_step_limit_grades_even_on_final_tool_refusal() -> None:
     assert second["metadata"][GRADING_FIELD]["ended"] == "step_limit"
     assert second["reward"] == 1.0
     assert session.finished is True
+
+
+def test_ors_step_limit_door_episode_closed_finishes_and_retries_cleanly() -> None:
+    from fi.alk.harness.episode_driver import EndReason, EpisodeClosed
+
+    class _ClosingDoor(_Door):
+        def __init__(self) -> None:
+            super().__init__()
+            self.episode: Episode | None = None
+
+        def enter(self, call: ToolCall) -> Outcome:
+            self.calls.append(call)
+            if len(self.calls) == 2:
+                assert self.episode is not None
+                self.episode._stop(EndReason.STEP_LIMIT)
+                raise EpisodeClosed("episode reached step limit inside door")
+            return self.outcome
+
+    door = _ClosingDoor()
+    store = SessionStore()
+    session = _new(store)
+    episode = Episode(
+        episode_id="ep-door-closed",
+        prompt="Refund.",
+        door=door,  # type: ignore[arg-type]
+        catalogue=_Catalogue(),
+        step_limit=2,
+    )
+    door.episode = episode
+    create_episode(session, episode)
+
+    first = _result(_call(session, name="look_up_order", arguments={"order_id": "o1"}, task_id="a1"))["output"]
+    assert first["finished"] is False
+
+    second = _result(_call(session, name="refund", arguments={"order_id": "o1"}, task_id="a2"))["output"]
+    assert second["finished"] is True
+    assert second["metadata"][GRADING_FIELD]["ended"] == "step_limit"
+    assert second["reward"] == 1.0
+    assert session.finished is True
+
+    retried = _result(_call(session, name="refund", arguments={"order_id": "o1"}, task_id="a2"))["output"]
+    assert retried == second

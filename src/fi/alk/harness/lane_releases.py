@@ -842,11 +842,29 @@ def classify_unserved(root: Path, endpoints: Mapping[str, RuntimeEndpoint]) -> d
     return _classify_unserved_from(scenarios, proofs, drivable)
 
 
-def published_tools_spec(root: Path, endpoints: Mapping[str, RuntimeEndpoint]) -> dict[str, Any]:
-    """Return the pre-session ORS tool specs and speech tool name for ``root`` and ``endpoints``."""
-    contract, drivable = _load_contract_and_drivable(root, endpoints)
+def _published_tools_from(contract: AgentContract, drivable: Mapping[str, str | None]) -> dict[str, Any]:
     catalogue = _LaneCatalogue(contract, drivable, speaks=False)
     return {
         "tools": ors_tools_response(catalogue.published())["tools"],
         "speech_tool": speech_tool_name(contract.tool_names()),
+    }
+
+
+def published_tools_spec(root: Path, endpoints: Mapping[str, RuntimeEndpoint]) -> dict[str, Any]:
+    """Return the pre-session ORS tool specs and speech tool name for ``root`` and ``endpoints``."""
+    contract, drivable = _load_contract_and_drivable(root, endpoints)
+    return _published_tools_from(contract, drivable)
+
+
+def rl_serve_payload(root: Path, drivable: Mapping[str, str | None]) -> dict[str, Any]:
+    """Build the pre-session ``rl-serve.json`` payload from ``root`` and a live ``drivable`` map."""
+    manifest = load_bundle_v2(root / BUNDLE)
+    contract = AgentContract.model_validate_json((root / BUNDLE / "contract.json").read_text(encoding="utf-8"))
+    scenarios = {proof_key(one): one for one in load_scenarios(root)}
+    proofs = load_shown_proofs(root)
+    return {
+        "version": 1,
+        "bundle_digest": manifest.digest,
+        "unserved": _classify_unserved_from(scenarios, proofs, drivable),
+        "published_tools": _published_tools_from(contract, drivable),
     }

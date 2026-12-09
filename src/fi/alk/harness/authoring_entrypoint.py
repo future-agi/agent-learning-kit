@@ -12,6 +12,7 @@ import argparse
 import asyncio
 from functools import partial
 import json
+import logging
 import os
 import sys
 import shutil
@@ -76,34 +77,44 @@ def _persist_authored_scenario_count(
 CERTIFY_REPORT = "certify-report.json"
 RL_SERVE_FILE = "rl-serve.json"
 
+logger = logging.getLogger(__name__)
+
 
 def _rl_serve_inputs_ready(output: Path) -> bool:
-    """Return True when both contract.json and tool-certification.json exist under output."""
+    """Return True when bundle manifest, contract, and tool certification exist under output."""
+    from .bundle_v2 import BUNDLE_V2_MANIFEST
     from .certification import GenericHarnessArtifactStore
     from .lane_releases import BUNDLE, CERTIFICATIONS
 
-    return (output / BUNDLE / "contract.json").is_file() and (
-        output / CERTIFICATIONS / GenericHarnessArtifactStore.TOOL_CERTIFICATION
-    ).is_file()
+    return (
+        (output / BUNDLE / BUNDLE_V2_MANIFEST).is_file()
+        and (output / BUNDLE / "contract.json").is_file()
+        and (output / CERTIFICATIONS / GenericHarnessArtifactStore.TOOL_CERTIFICATION).is_file()
+    )
 
 
-def _write_rl_serve_data(output: Path, endpoints: Mapping[str, Any]) -> None:
-    """Write pre-session unserved and tool metadata for Platform to seal at build/certify time."""
-    from .lane_releases import classify_unserved, published_tools_spec
+def _write_rl_serve_data(output: Path, drivable: Mapping[str, str | None] | None) -> None:
+    """Write advisory pre-session rl-serve.json atomically; warn and unlink on failure."""
+    from .bundle_v2 import BundleV2Error
+    from .lane_releases import rl_serve_payload
 
     rl_serve_path = output / RL_SERVE_FILE
-    if not _rl_serve_inputs_ready(output):
+    if drivable is None or not _rl_serve_inputs_ready(output):
         rl_serve_path.unlink(missing_ok=True)
         return
 
-    payload = {
-        "unserved": classify_unserved(output, endpoints),
-        "published_tools": published_tools_spec(output, endpoints),
-    }
-    rl_serve_path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    tmp_path = output / f".{RL_SERVE_FILE}.tmp-{os.getpid()}"
+    try:
+        payload = rl_serve_payload(output, drivable)
+        tmp_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, rl_serve_path)
+    except (OSError, ValueError, BundleV2Error) as exc:
+        logger.warning("Could not write %s: %s", RL_SERVE_FILE, _one_line(exc))
+        tmp_path.unlink(missing_ok=True)
+        rl_serve_path.unlink(missing_ok=True)
 
 
 def _job_document(path: Path) -> dict[str, Any]:
@@ -491,9 +502,8 @@ def _certify_only(args: argparse.Namespace) -> int:
     async def refuse_repair(phase: str, guidance: str) -> int:
         raise RuntimeValidationError(phase, "Certify-only does not repair")
 
-    certify_endpoints: dict[str, Any] = {}
     try:
-        asyncio.run(
+        drivable = asyncio.run(
             validate_and_repair(
                 runtime_job,
                 source,
@@ -501,7 +511,6 @@ def _certify_only(args: argparse.Namespace) -> int:
                 validate=partial(
                     validate_once,
                     reuse_invariants_only=True,
-                    endpoints_out=certify_endpoints,
                 ),
                 repair=refuse_repair,
                 controller=RepairController(
@@ -521,15 +530,7 @@ def _certify_only(args: argparse.Namespace) -> int:
         ) from exc
     if getattr(args, "prove_scenarios", False):
         _prove_scenarios(output, getattr(args, "deadline_at", None), agent_document=getattr(args, "agent_document", None))
-    try:
-        _write_rl_serve_data(output, certify_endpoints)
-    except (OSError, ValueError) as exc:
-        rl_serve_path.unlink(missing_ok=True)
-        _discard_certify_report(report_path)
-        raise RuntimeValidationError(
-            "environment",
-            f"Certify-only could not write {RL_SERVE_FILE}: {_one_line(exc)}",
-        ) from exc
+    _write_rl_serve_data(output, drivable)
     try:
         # Written before sealing: the platform's fill gate keys on the sealed certificate.
         report_path.write_text(
@@ -1094,19 +1095,17 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                     (args.output / "provider-import-profile.json").write_text(
                         json.dumps(profile) + "\n", encoding="utf-8"
                     )
-                build_endpoints: dict[str, Any] = {}
-                asyncio.run(
+                drivable = asyncio.run(
                     validate_and_repair(
                         runtime_job,
                         args.source.resolve(),
                         args.output.resolve(),
                         deadline_at=build_deadline(args, started),
-                        endpoints_out=build_endpoints,
                     )
                 )
                 # A fresh build shows each case's verdict from the live runtime it was just played on.
                 _prove_scenarios(args.output.resolve(), None, stage="build")
-                _write_rl_serve_data(args.output.resolve(), build_endpoints)
+                _write_rl_serve_data(args.output.resolve(), drivable)
         finally:
             if previous_profile_path is None:
                 os.environ.pop(PROVIDER_IMPORT_PROFILE_PATH_ENV, None)

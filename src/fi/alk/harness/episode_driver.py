@@ -255,9 +255,17 @@ class Customer(Protocol):
         ...
 
 
+_MIN_DEFAULT_STEP_LIMIT = 25
+_STEPS_PER_TURN = 6
+
+
 def default_step_limit(max_turns: int) -> int:
-    """Default per-episode step cap when a scenario only declares max_turns."""
-    return max(25, max_turns * 6)
+    """Default per-episode step cap when a scenario only declares ``max_turns``.
+
+    Scales ``max_turns`` by ``_STEPS_PER_TURN`` with a floor of ``_MIN_DEFAULT_STEP_LIMIT`` so
+    multi-tool turns have headroom while runaway tool loops still terminate.
+    """
+    return max(_MIN_DEFAULT_STEP_LIMIT, max_turns * _STEPS_PER_TURN)
 
 
 @dataclass
