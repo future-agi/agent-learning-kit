@@ -24,6 +24,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from pydantic import BaseModel, Field
@@ -2157,7 +2158,11 @@ def test_prompt_text_copied_into_the_contract_is_cleaned_on_save(tmp_path: Path)
     write(contract, tmp_path)
     saved = (tmp_path / "contract.json").read_text(encoding="utf-8")
     assert "hunter2pass" not in saved
-    assert "api.example.com" in saved
+    body = json.loads(saved)
+    for text in (body["system_prompt_from"][0]["text"], body["workers"][0]["instructions"]):
+        url = re.search(r"https?://\S+", text)
+        assert url is not None
+        assert urlsplit(url.group(0)).hostname == "api.example.com"
 
 
 
