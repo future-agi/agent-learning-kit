@@ -516,9 +516,38 @@ def test_static_csp_scan_fails_closed_on_missing_or_truncated_html_and_js_bodies
     with pytest.raises(ValueError, match="url_gym_mode_infeasible:replay_csp_violations"):
         classify_track(bp_missing_file, requested="replay", blueprint_root=tmp_path)
 
-    # 3. Truncated capture (bp.truncated=True) on HTML/JS exchange -> fail closed
+    # 3. Oversized/truncated HTML or JS body (> _MAX_CSP_SCAN_BODY_BYTES) -> fail closed
+    from fi.alk.harness.url_gym.classify import _MAX_CSP_SCAN_BODY_BYTES
+
+    oversized_js_ref = _store_body(
+        tmp_path,
+        b"const x = 1;\n" + (b" " * _MAX_CSP_SCAN_BODY_BYTES) + b"eval('1');",
+    )
+    bp_truncated_body = _bp(
+        self_check=None,
+        exchanges=(
+            Exchange(
+                id=0,
+                method="GET",
+                url="https://shop.acme.com/huge.js",
+                origin="https://shop.acme.com",
+                path="/huge.js",
+                status=200,
+                mime="application/javascript",
+                resp_body_ref=oversized_js_ref,
+            ),
+        ),
+    )
+    dec_trunc = classify_track(bp_truncated_body, blueprint_root=tmp_path)
+    assert dec_trunc.csp_violations >= 1
+    assert dec_trunc.track is UrlGymTrack.CLONE
+    assert dec_trunc.reasons == ("replay_csp_violations",)
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:replay_csp_violations"):
+        classify_track(bp_truncated_body, requested="replay", blueprint_root=tmp_path)
+
+    # 3b. Frontier truncation (bp.truncated=True when max_states reached) with intact bodies still replays
     clean_html_ref = _store_body(tmp_path, b"<html><body><p>Clean</p></body></html>")
-    bp_truncated = _bp(
+    bp_frontier_capped = _bp(
         self_check=None,
         truncated=True,
         exchanges=(
@@ -534,12 +563,9 @@ def test_static_csp_scan_fails_closed_on_missing_or_truncated_html_and_js_bodies
             ),
         ),
     )
-    dec_trunc = classify_track(bp_truncated, blueprint_root=tmp_path)
-    assert dec_trunc.csp_violations >= 1
-    assert dec_trunc.track is UrlGymTrack.CLONE
-    assert dec_trunc.reasons == ("replay_csp_violations",)
-    with pytest.raises(ValueError, match="url_gym_mode_infeasible:replay_csp_violations"):
-        classify_track(bp_truncated, requested="replay", blueprint_root=tmp_path)
+    dec_frontier = classify_track(bp_frontier_capped, blueprint_root=tmp_path)
+    assert dec_frontier.csp_violations == 0
+    assert dec_frontier.track is UrlGymTrack.REPLAY
 
     # 4. Non-body responses (304/204/302/HEAD) with resp_body_ref=None do NOT fail closed
     bp_no_body_ok = _bp(

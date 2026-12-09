@@ -418,9 +418,6 @@ def _scan_static_csp_violations(
             scannable.append((exchange, is_html, is_js))
 
     violations = 0
-    if bp.truncated and scannable:
-        violations += 1
-
     if blueprint_root is None:
         return violations
 
