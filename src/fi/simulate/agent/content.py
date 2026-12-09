@@ -881,3 +881,22 @@ def _plain_value(value: Any) -> Any:
     if mapping is not None:
         return mapping
     return value
+
+
+# Public names for the readers other modules of the kit use.
+answer_text = _answer_text
+content_blocks_text = _content_blocks_text
+is_single_reply = _is_single_reply
+stream_choices_text = _stream_choices_text
+stream_message_text = _stream_message_text
+list_text = _list_text
+looks_like_parts = _looks_like_parts
+reply_text = _reply_text
+choices_content = _choices_content
+message_content = _message_content
+is_empty_reply = _is_empty_reply
+unreadable_record = _unreadable_record
+unreadable_stream_record = _unreadable_stream_record
+stringify = _stringify
+object_mapping = _object_mapping
+plain_value = _plain_value
