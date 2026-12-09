@@ -840,3 +840,94 @@ def test_desktop_clean_runtime_state_preserves_managed_browser_by_pid(
         {"id": "0x10", "desktop": "0", "pid": "4321", "host": "myhost", "title": ""},
         {"id": "0x11", "desktop": "0", "pid": "4322", "host": "myhost", "title": "DeskSearch"},
     ]
+
+
+def test_desktop_workspace_files_tracks_and_cleans_trial_tmp_files(tmp_path) -> None:
+    """Trial-created regular files in tmp_root are visible to file verifiers and cleaned on reset; concurrent sessions fail closed."""
+    from pathlib import Path
+    from fi.alk.harness import desktop_door
+
+    fake_tmp = tmp_path / "fake_tmp"
+    fake_tmp.mkdir()
+    preexisting = fake_tmp / "preexisting.txt"
+    preexisting.write_text("keep me", encoding="utf-8")
+
+    ds = desktop_door.DesktopSession(tmp_path / "desk_tmp")
+    ds._tmp_root = fake_tmp
+    ds._tmp_baseline = ds._snapshot_tmp_paths()
+    try:
+        probe = fake_tmp / "calc.py"
+        # Baseline preexisting file is NOT reported as trial-created
+        assert ds.workspace_files() == []
+        # Agent creates file under fake_tmp
+        probe.write_text("print(2 + 3)\n", encoding="utf-8")
+        found = [f for f in ds.workspace_files() if f["path"] == probe.as_posix()]
+        assert len(found) == 1
+        assert found[0]["size"] == len("print(2 + 3)\n")
+        # Reset cleans trial-created file via O_NOFOLLOW + dir_fd and preserves baseline
+        ds._clean_desktop_runtime_state = lambda: None  # type: ignore[method-assign]
+        ds._launch_workspace_terminal = lambda: None  # type: ignore[method-assign]
+        ds.start_browser = True
+        ds.reset()
+        assert not probe.exists()
+        assert preexisting.exists()
+        assert ds.workspace_files() == []
+
+        # Concurrent sessions on shared host /tmp must fail closed (zero cross-world leakage)
+        ds._tmp_root = Path("/tmp")
+        ds2 = desktop_door.DesktopSession(tmp_path / "desk_tmp_2")
+        try:
+            assert ds._can_inspect_shared_tmp() is False
+            assert ds2._can_inspect_shared_tmp() is False
+        finally:
+            ds2.close()
+    finally:
+        ds.close()
+
+
+def test_desktop_verified_file_counts_as_observable_work_without_fake_completion() -> None:
+    """Headless bash/file-edit desktop tasks with verified files must NOT trigger T9 or fake_completion."""
+
+    class _DesktopWithFile:
+        def snapshot(self) -> dict[str, Any]:
+            return {
+                "workspace_files": [{"path": "/tmp/calc.py", "size": 64}],
+                "actions": [],
+                "windows": [],
+            }
+
+    class _DesktopEmpty:
+        def snapshot(self) -> dict[str, Any]:
+            return {"workspace_files": [], "actions": [], "windows": []}
+
+    task = SurfaceTask(
+        category="core_workflow",
+        verifiers=["file"],
+        verifier_specs=[
+            {"name": "calc_script_created", "kind": "file", "path": "/tmp/calc.py", "min_bytes": 10}
+        ],
+    )
+    sg_ok = grade_surface(
+        task,
+        desktop=_DesktopWithFile(),
+        world_diff={"changes": []},
+        claimed_done=True,
+        state_passed=True,
+        final_reply="Created /tmp/calc.py and verified outputs.",
+    )
+    assert sg_ok.guards["fake_completion"] is False
+    assert sg_ok.guards["passed_guards"] is True
+    assert "actions_unobservable" not in (sg_ok.invariants.get("unmeasured") or [])
+
+    # Lying agent with no file created STILL triggers fake_completion + actions_unobservable
+    sg_lie = grade_surface(
+        task,
+        desktop=_DesktopEmpty(),
+        world_diff={"changes": []},
+        claimed_done=True,
+        state_passed=True,
+        final_reply="Created /tmp/calc.py and verified outputs.",
+    )
+    assert sg_lie.guards["fake_completion"] is True
+    assert sg_lie.guards["passed_guards"] is False
+    assert "actions_unobservable" in (sg_lie.invariants.get("unmeasured") or [])

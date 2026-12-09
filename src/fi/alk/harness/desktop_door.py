@@ -22,6 +22,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -42,6 +43,8 @@ from .visual_evidence import VisualRecorder
 from .world_door import AGENT, ActionLog, Executed, ToolCall, WorldDoor
 
 logger = logging.getLogger(__name__)
+_ACTIVE_DESKTOP_TMP_LOCK = threading.Lock()
+_ACTIVE_DESKTOP_TMP_SESSIONS: set[int] = set()
 
 _DISPLAY_LOCK = threading.Lock()
 _ALLOCATED_DISPLAYS: set[int] = set()
@@ -472,6 +475,108 @@ class DesktopSession:
         self._daemon: ThreadingHTTPServer | None = None
         self._daemon_thread: threading.Thread | None = None
         self._daemon_port: int | None = None
+        self._tmp_root: Path = Path("/tmp")
+        self._tmp_baseline: dict[str, tuple[int, int]] = {}
+        with _ACTIVE_DESKTOP_TMP_LOCK:
+            _ACTIVE_DESKTOP_TMP_SESSIONS.add(id(self))
+        self._tmp_baseline = self._snapshot_tmp_paths()
+
+    @staticmethod
+    def _is_ignored_tmp_name(name: str) -> bool:
+        return (
+            not name
+            or name.startswith(".")
+            or name.startswith("alk-")
+            or name.startswith("alk_")
+            or name.startswith("pytest-")
+            or name.startswith("systemd-")
+            or name.startswith("playwright")
+            or name.startswith("chromium")
+            or name.startswith("claude")
+            or name.startswith("mcp-")
+        )
+
+    def _can_inspect_shared_tmp(self) -> bool:
+        """Fail closed on host /tmp scanning when >1 DesktopSession shares the same host /tmp."""
+        if self._tmp_root != Path("/tmp"):
+            return True
+        with _ACTIVE_DESKTOP_TMP_LOCK:
+            return len(_ACTIVE_DESKTOP_TMP_SESSIONS) <= 1
+
+    def _snapshot_tmp_paths(self) -> dict[str, tuple[int, int]]:
+        """Snapshot non-harness regular files under self._tmp_root (depth <= 2) owned by the session uid."""
+        tmp_root = self._tmp_root
+        if not tmp_root.is_dir() or not self._can_inspect_shared_tmp():
+            return {}
+        target_uid = self._uid if self._uid is not None else os.getuid()
+        out: dict[str, tuple[int, int]] = {}
+        try:
+            entries = list(tmp_root.iterdir())
+        except OSError:
+            return out
+        for entry in entries:
+            if self._is_ignored_tmp_name(entry.name) or entry.is_symlink():
+                continue
+            try:
+                st = entry.lstat()
+            except OSError:
+                continue
+            if st.st_uid != target_uid:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                out[entry.as_posix()] = (st.st_mtime_ns, st.st_size)
+            elif stat.S_ISDIR(st.st_mode):
+                try:
+                    for child in entry.iterdir():
+                        if self._is_ignored_tmp_name(child.name) or child.is_symlink():
+                            continue
+                        try:
+                            cst = child.lstat()
+                        except OSError:
+                            continue
+                        if cst.st_uid == target_uid and stat.S_ISREG(cst.st_mode):
+                            out[child.as_posix()] = (cst.st_mtime_ns, cst.st_size)
+                except OSError:
+                    continue
+        return out
+
+    def _safe_unlink_tmp_file(self, abs_path: str) -> None:
+        """Unlink a trial-created regular file under self._tmp_root using O_NOFOLLOW + dir_fd."""
+        import stat as _stat
+
+        target_uid = self._uid if self._uid is not None else os.getuid()
+        try:
+            rel = Path(abs_path).relative_to(self._tmp_root)
+        except ValueError:
+            return
+        parts = rel.parts
+        if not parts or len(parts) > 2 or any(self._is_ignored_tmp_name(p) for p in parts):
+            return
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        root_fd = -1
+        parent_fd = -1
+        try:
+            root_fd = os.open(str(self._tmp_root), dir_flags)
+            if len(parts) == 1:
+                fd_to_use = root_fd
+                leaf = parts[0]
+            else:
+                parent_fd = os.open(parts[0], dir_flags, dir_fd=root_fd)
+                pst = os.fstat(parent_fd)
+                if pst.st_uid != target_uid:
+                    return
+                fd_to_use = parent_fd
+                leaf = parts[1]
+            fst = os.stat(leaf, dir_fd=fd_to_use, follow_symlinks=False)
+            if fst.st_uid == target_uid and _stat.S_ISREG(fst.st_mode):
+                os.unlink(leaf, dir_fd=fd_to_use)
+        except OSError:
+            return
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
+            if root_fd >= 0:
+                os.close(root_fd)
 
     @property
     def display(self) -> str:
@@ -1394,17 +1499,26 @@ class DesktopSession:
             return ""
 
     def workspace_files(self) -> list[dict[str, Any]]:
-        if not self.workspace_dir.is_dir():
-            return []
-        out = []
-        for path in sorted(self.workspace_dir.rglob("*")):
-            if path.is_file() and path.name != ".Xauthority":
-                out.append(
-                    {
-                        "path": path.relative_to(self.workspace_dir).as_posix(),
-                        "size": path.stat().st_size,
-                    }
-                )
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        if self.workspace_dir.is_dir():
+            for path in sorted(self.workspace_dir.rglob("*")):
+                if path.is_file() and path.name != ".Xauthority":
+                    rel = path.relative_to(self.workspace_dir).as_posix()
+                    seen.add(rel)
+                    out.append(
+                        {
+                            "path": rel,
+                            "size": path.stat().st_size,
+                        }
+                    )
+        # Include trial-created or modified regular files under /tmp (e.g. headless bash/file tools
+        # writing /tmp/calc.py) while excluding pre-existing baseline and harness temp files.
+        current_tmp = self._snapshot_tmp_paths()
+        for abs_path, meta in sorted(current_tmp.items()):
+            if self._tmp_baseline.get(abs_path) != meta and abs_path not in seen:
+                seen.add(abs_path)
+                out.append({"path": abs_path, "size": meta[1]})
         return out
 
     def actions(self) -> list[dict[str, Any]]:
@@ -1612,6 +1726,12 @@ class DesktopSession:
                         shutil.rmtree(child, ignore_errors=True)
                     else:
                         child.unlink(missing_ok=True)
+            # Clean trial-created regular files under self._tmp_root via O_NOFOLLOW + dir_fd.
+            if self._can_inspect_shared_tmp():
+                for abs_path in list(self._snapshot_tmp_paths().keys()):
+                    if abs_path not in self._tmp_baseline:
+                        self._safe_unlink_tmp_file(abs_path)
+                self._tmp_baseline = self._snapshot_tmp_paths()
             if self.browser is not None:
                 self.browser.reset()
             elif not self.start_browser:
@@ -1658,6 +1778,8 @@ class DesktopSession:
         return env
 
     def close(self) -> None:
+        with _ACTIVE_DESKTOP_TMP_LOCK:
+            _ACTIVE_DESKTOP_TMP_SESSIONS.discard(id(self))
         if self._daemon is not None:
             try:
                 self._daemon.shutdown()

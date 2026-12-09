@@ -2667,6 +2667,11 @@ def grade_surface(
         if isinstance(s, Mapping) and s.get("action") not in _PASSIVE_STEP_ACTIONS
     ]
     agent_input_counts = cua_guards.get("agent_input") or {}
+    passed_file_verifiers = sum(
+        1
+        for ver in (sv_report.get("verifiers") or ())
+        if str(ver.get("kind") or "").lower() == "file" and ver.get("passed") is True
+    )
     observable_count = max(
         len(surface_action_rows),
         int(agent_input_counts.get("typed", 0))
@@ -2674,6 +2679,7 @@ def grade_surface(
         + int(agent_input_counts.get("navigated", 0))
         + int(agent_input_counts.get("scrolled", 0)),
         len(non_passive_timeline),
+        passed_file_verifiers,
     )
 
     invariants = cua_invariants(
