@@ -129,6 +129,31 @@ class EvidenceUnavailable(Exception):
     """The trial's action log could not be read: a check that needs it is unmeasured, never passed on an empty log."""
 
 
+# What MCP's Streamable HTTP transport needs to cross the door besides the body; never credentials, cookies or hop headers.
+MCP_REQUEST_HEADERS = ("accept", "mcp-session-id", "mcp-protocol-version")
+MCP_RESPONSE_HEADERS = ("mcp-session-id",)
+
+
+def forwarded(headers: Any, names: Iterable[str]) -> dict[str, str]:
+    """The named headers whose value is printable ASCII, so none can split or inject a header."""
+    if headers is None:
+        return {}
+    wanted = {name.lower() for name in names}
+    out: dict[str, str] = {}
+    for raw_name, value in headers.items():
+        key = str(raw_name).lower()
+        if (
+            key in wanted
+            and key not in out
+            and isinstance(value, str)
+            and value
+            and value.isascii()
+            and value.isprintable()
+        ):
+            out[key] = value
+    return out
+
+
 @dataclass(frozen=True)
 class ToolCall:
     """One attempt to act in the world, as every surface describes it."""
@@ -165,6 +190,8 @@ class ToolCall:
     tool: str = ""
     # `read` or `write` as the tool's contract declares it; empty reads the HTTP method (see `call_effect`).
     effect: str = ""
+    # Allowlisted transport headers forwarded upstream by HttpExecutor; never logged.
+    headers: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -176,6 +203,7 @@ class Executed:
     body: bytes | None = None
     content_type: str | None = "application/json"
     error: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 # What the agent hears when the door answers for the world: a plain word by status. Why stays in the log row, which
@@ -205,6 +233,8 @@ class Outcome:
     action_id: str = ""
     # The world's own answer when a fault replaced what the agent hears (a lost answer): what a keyed retry replays.
     original: Response | None = None
+    # Allowlisted upstream response headers to pass back to the agent (e.g. Mcp-Session-Id).
+    headers: dict[str, str] = field(default_factory=dict)
 
     @property
     def delay_seconds(self) -> float:
@@ -1330,7 +1360,7 @@ class WorldDoor:
             return Outcome("faulted", 502, reason=f"{type(exc).__name__}: unavailable", refusal_code=WORLD_UNREACHABLE)
         if ran.status < 400:
             return Outcome(
-                "committed", ran.status, ran.result, ran.body, ran.content_type
+                "committed", ran.status, ran.result, ran.body, ran.content_type, headers=ran.headers
             )
         # The request's own fault is the world refusing it; the server's is a world fault.
         refused = ran.status < 500
@@ -1342,6 +1372,7 @@ class WorldDoor:
             ran.content_type,
             reason=ran.error[:2000],
             refusal_code="world_rule" if refused else None,
+            headers=ran.headers,
         )
 
     def _run(
@@ -1457,15 +1488,19 @@ class HttpExecutor:
             data=body if call.method != "GET" else None,
             method=call.method,
             headers={
+                **call.headers,
                 "content-type": call.content_type or "application/json",
                 **({IDENTITY_HEADER: call.identity} if call.identity and call.actor != AGENT else {}),
             },
         )
+        # shortcut: buffers the entire HTTP response before replying (including SSE POST answers from MCP);
+        # server-initiated mid-call requests would block until timeout and progress notifications arrive together.
         try:
             with request.urlopen(outgoing, timeout=self.timeout) as response:
                 content = response.read()
                 status = int(response.status)
                 kind = response.headers.get("content-type", "application/json")
+                response_headers = forwarded(response.headers, MCP_RESPONSE_HEADERS)
         except error.HTTPError as exc:
             content = exc.read()
             return Executed(
@@ -1474,6 +1509,7 @@ class HttpExecutor:
                 content,
                 None,
                 content.decode("utf-8", errors="replace")[:2000],
+                headers=forwarded(exc.headers, MCP_RESPONSE_HEADERS),
             )
         except (OSError, error.URLError) as exc:
             # A timeout, a refused or reset connection: the agent's tools server, never the door.
@@ -1482,7 +1518,7 @@ class HttpExecutor:
             result = json.loads(content) if content else None
         except ValueError:
             result = content.decode("utf-8", errors="replace")
-        return Executed(status, result, content, kind)
+        return Executed(status, result, content, kind, headers=response_headers)
 
 
 class RecordExecutor:
