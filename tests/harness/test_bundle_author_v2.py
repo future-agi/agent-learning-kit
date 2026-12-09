@@ -12344,3 +12344,39 @@ def test_native_node_workspace_compose_member_inside_and_outside_context(tmp_pat
         author_bundle_v2(
             source=outside, authoring=authoring2, job=_job(connector="auto"), output=tmp_path / "b2"
         )
+
+
+def test_native_node_workspace_bundle_refuses_symlinked_member_dir(tmp_path: Path) -> None:
+    """author_bundle_v2 must refuse a symlinked workdir even when target is inside source and listed."""
+    source = tmp_path / "source"
+    real_server = source / "packages" / "real_server"
+    (real_server / "src").mkdir(parents=True)
+    (source / "apps").mkdir(parents=True)
+    (source / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
+    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (real_server / "package.json").write_text(json.dumps({"name": "@mono/server"}))
+    (real_server / "src" / "index.ts").write_text("console.log('ok')\n")
+    (source / "apps" / "server").symlink_to(real_server)
+
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "node",
+                    "execution": "native",
+                    "workdir": "apps/server",
+                    "command": ["tsx", "src/index.ts"],
+                    "interface": _NODE_JSON_INTERFACE,
+                },
+                "data_store": {"kind": "none"},
+                "tools": [{"name": "lookup_order", "args": ["order_id"]}],
+            }
+        )
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_node_manifest_unsafe"):
+        author_bundle_v2(
+            source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+        )

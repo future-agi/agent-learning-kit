@@ -2240,6 +2240,22 @@ def _node_workspace_root(
     return member, member_manifest, None, False
 
 
+def _reject_node_workdir_symlinks(root: Path, configured_workdir: str) -> None:
+    """Refuse any symlink component in a Node workdir before _runtime_component resolves it."""
+    configured = configured_workdir.strip()
+    if configured in {"", ".", "/"}:
+        return
+    current = root
+    for part in Path(configured).parts:
+        if part in {"", "."}:
+            continue
+        if part == ".." or Path(part).is_absolute():
+            return  # _runtime_component rejects paths escaping root
+        current = current / part
+        if current.is_symlink():
+            raise BundleAuthorError("runtime_node_manifest_unsafe")
+
+
 def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     """Native Node: single package or listed npm/pnpm/yarn workspace member installed from its root lockfile."""
     from .instrumentation_evidence import names_workspace_member
@@ -2256,7 +2272,13 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     source, member = source.resolve(), kwargs["root"].resolve()
     if not member.is_relative_to(source):
         raise BundleAuthorError("runtime_node_workdir_outside_source")
-    if raw_root.is_relative_to(raw_source) and raw_root.relative_to(raw_source) != member.relative_to(source):
+    if raw_root.is_relative_to(raw_source):
+        if raw_root.relative_to(raw_source) != member.relative_to(source):
+            raise BundleAuthorError("runtime_node_manifest_unsafe")
+    elif raw_root.is_relative_to(source):
+        if raw_root.relative_to(source) != member.relative_to(source):
+            raise BundleAuthorError("runtime_node_manifest_unsafe")
+    else:
         raise BundleAuthorError("runtime_node_manifest_unsafe")
     member_manifest_path = member / "package.json"
     if not member_manifest_path.is_file():
@@ -3143,6 +3165,8 @@ def _behind_tool_proxy(
 def _tool_service_process(source: Path, service: RuntimeToolService) -> SourceProcess:
     """The source's own tools server as the `tools-api` process, listening on its world's port where its command
     names one."""
+    if _is_node("", list(service.command)):
+        _reject_node_workdir_symlinks(source, service.workdir)
     component = _runtime_component(source, service.workdir)
     process = _plan_source_process(
         source,
@@ -4802,6 +4826,8 @@ def resolve_environment_plan(
                 raise BundleAuthorError("runtime_node_http_interface_required")
             # A Node control service, declared or inferred, starts in runtime.workdir when that folder
             # is inside its build context; else in the context, as every Compose service does on dev.
+            if service_node and service_name == control_name and runtime_workdir.strip():
+                _reject_node_workdir_symlinks(root, runtime_workdir)
             start = (
                 _runtime_component(root, runtime_workdir, python_project=False)
                 if service_node and service_name == control_name and runtime_workdir.strip()
@@ -4981,6 +5007,8 @@ def resolve_environment_plan(
         )
         entry = "agent.py"
         if is_declared_runtime or is_graph:
+            if js_runtime == "node" and runtime_workdir.strip():
+                _reject_node_workdir_symlinks(root, runtime_workdir)
             component = server_start_folder(
                 root,
                 contract_runtime,
