@@ -80,6 +80,7 @@ from .contract import (
     RuntimeConfigFile,
     RuntimeToolService,
     ToolEntry,
+    dependency_needs_connection_seam,
     runtime_public_environment,
 )
 from .framework_servers import (
@@ -4093,10 +4094,7 @@ def resolve_environment_plan(
                 raise BundleAuthorError(
                     f"runtime_dependency_unsupported: {dependency.get('name')} ({dependency.get('engine') or 'undeclared engine'}) requires a local engine declaration"
                 )
-            if dependency.get("engine") and not any(
-                reached.get(key)
-                for key in ("dsn_env", "host", "config_key", "loader_module")
-            ):
+            if dependency_needs_connection_seam(dependency):
                 raise BundleAuthorError(
                     f"runtime_dependency_unsupported: {dependency.get('name')} has no configured connection seam"
                 )
