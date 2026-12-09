@@ -4,6 +4,45 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- `fi.alk.harness.process_diagnostics.source_secret_masks` no longer fails with `IsADirectoryError` (and no longer
+  leaks the open file descriptor) on a listed name that links to a folder. It now walks into the linked folder
+  under the link's name, so files such as `.aws -> config/aws` -> `.aws/credentials` stay masked and
+  runtime-repair diagnostics are no longer withheld.
+- In-place world resets (`fi.alk.harness.process_runtime._clone_or_reset_world`) now preserve kept per-world
+  handles in `partial_handles` when `_seal_world_store` fails, so the subsequent full-respawn retry terminates
+  the still-running world processes instead of colliding on their ports. Template-database resets
+  (`_reset_template_database`) are now serialized per `(host, port)` to prevent concurrent PostgreSQL catalog
+  updates (`tuple concurrently updated` on `REVOKE SET ON PARAMETER`) across parallel validation lanes.
+- `validate_scenario` and `accept_scenario` now reject scenarios that have only `worker:<id>` sub-goals and 0 `task`
+  sub-goals (sharing `task_sub_goal_problems`), while still allowing `as_it_was=True` restores of previously saved
+  scenarios. `SubGoal.worker` strips whitespace around the worker id, and `worker_subjects_note` and the build/scenario
+  skills guide writers to add `worker:<id>` sub-goals only for `separate` workers and grade in-process (`shared`)
+  workers with a `task` sub-goal.
+- Agent discovery (`fi.alk.harness.scan_walk`) now reports a multi-agent app as one parent agent. A
+  `langgraph.json` graph, a thin client or router coordinator, or a coordinator file (`orchestrator.py`,
+  `supervisor.py`, `coordinator.py`, `router.py`, `workflow.py`, `flow.py`) that reaches two or more agents in
+  the same project absorbs them, as does one that reaches agents in `sub_agents/`, `subagents/`, `workers/`,
+  `crews/` or `sub_crews/` folders. A plain `main.py`, `app.py` or `server.py` absorbs them only when it calls
+  into delegation: `create_supervisor`, `create_swarm`, `create_handoff_tool`, `handoff`, `as_tool`,
+  `AgentTool`, `AsyncSubAgent`, `CompiledSubAgent`, `Crew`, an AutoGen group chat or `Swarm`, a `transfer_to_*`
+  function, or a `handoffs=`, `sub_agents=`, `subagents=` or `async_subagents=` argument. Words in docstrings,
+  comments, log strings or variable names do not count. Sub-agents named by `graph_id` in a delegating file
+  (for example Deep Agents `AsyncSubAgent` specs) resolve to their `langgraph.json` graphs and are absorbed too.
+- Agent contracts can describe prompt chains. `PromptSource` takes optional `label`, `worker_id` and `text`,
+  and `DeclaredWorker` takes optional `instructions`, `prompt_from`, `parent` and `transitions`; unset fields
+  are left out of the saved contract. A contract names at most 100 workers and 100 prompt parts, and a worker's
+  `instructions` hold at most 64 KiB. The authored agent definition (`fi.alk.providers.agent`) now emits ordered
+  `behaviour` units per worker with its tools, transitions and unwrapped Python or YAML prompt text.
+
+- Agent discovery (`fi.alk.harness.scan_walk`) and credential discovery (`fi.alk.harness.credentials`)
+  now exclude test files and folders (`tests/`, `test/`, `conftest.py`, `test_*.py`, `*_test.py`) from
+  agent candidates, drop client-only helpers inside side folders when the same project has a candidate
+  outside side folders, ignore 34 operating-system, shell and runtime environment variables (such as
+  `USER`, `HOME`, `PATH`, `SHELL` and `VIRTUAL_ENV`) instead of asking for them as credentials, infer
+  default provider API keys for unkeyed SDK clients, chat models (`ChatOpenAI`, `ChatAnthropic`) and
+  frameworks (`openai_agents`, `claude_agent_sdk`) unless an explicit `api_key=` or Vertex AI mode is
+  configured, and count distinct tool names across `@tool`/`@function_tool` decorators, module-level
+  `TOOLS`/`tools` lists and `tools=[...]` call arguments.
 - Hosted authoring tools (`finish_build`, `check_health`, `prove_scenarios`, `submit_scenario`, `edit_scenario`,
   `add_sub_goal`, `report_update`, composition/environment sealing) now run blocking proof and health checks in worker
   threads via `fi.alk.harness.progress.run_blocking_with_progress` with bounded per-call budgets and periodic

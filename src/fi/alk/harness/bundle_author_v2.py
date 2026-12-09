@@ -3885,6 +3885,27 @@ def _on_the_world(process: SourceProcess, name: str) -> SourceProcess:
     )
 
 
+def _unwired_environment_message(
+    topology: Any, required: dict[str, list[str]]
+) -> str:
+    """Which required settings each Compose service is not given, and where to add them. Names only."""
+    compose = topology.compose_file.name
+    parts = []
+    for process, names in required.items():
+        given = _compose_environment(topology.services.get(process, {}))
+        missing = [name for name in names if name not in given]
+        if missing:
+            entries = ", ".join(f"{name}: ${{{name}}}" for name in missing)
+            parts.append(
+                f"add {entries} under services.{process}.environment in {compose}"
+            )
+    return (
+        "runtime_environment_unwired: the selected Dockerfile runs only through "
+        f"{compose}, whose services are not given the settings the agent requires; "
+        + "; ".join(parts)
+    )
+
+
 def resolve_environment_plan(
     source: str | Path,
     job: HarnessJob,
@@ -4014,6 +4035,12 @@ def resolve_environment_plan(
                 )
                 if requirements_are_wired:
                     selected = topology
+                elif runtime_model.dockerfile:
+                    # The process lane cannot run the selected Dockerfile, so Compose is the only lane:
+                    # name the settings its service misses rather than the lane it cannot fall back to.
+                    raise BundleAuthorError(
+                        _unwired_environment_message(topology, required)
+                    )
     except ValueError as exc:
         raise BundleAuthorError(str(exc)) from exc
     compose = selected.compose_file if isinstance(selected, ComposeSelection) else None
@@ -4165,7 +4192,9 @@ def resolve_environment_plan(
             if image_name == "postgres" and not service.get("build"):
                 if service_name != "postgres":
                     raise BundleAuthorError(
-                        f"managed_name_unsupported: postgres service must be named postgres, got {service_name}"
+                        f"managed_name_unsupported: postgres service must be named postgres, got {service_name}; "
+                        f"rename the Compose service {service_name!r} to 'postgres' and point what reaches it "
+                        "(depends_on, database host) at postgres"
                     )
                 managed_names.add(service_name)
                 continue
