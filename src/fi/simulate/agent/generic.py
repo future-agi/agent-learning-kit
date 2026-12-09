@@ -24,6 +24,7 @@ from fi.simulate.agent.content import (
     stream_event_text,
     _answer_text,
     _content_blocks_text,
+    _is_single_reply,
     _list_text,
     _looks_like_parts,
     _reply_text,
@@ -7739,6 +7740,8 @@ def _stream_chunk_text(chunk: Any) -> str:
     event_text = stream_event_text(chunk)
     if event_text is not None:
         return event_text
+    if _is_single_reply(chunk):
+        return _message_content(chunk)  # a message or block: its answer text, never its JSON
     if isinstance(chunk, dict):
         for key in (
             "content",

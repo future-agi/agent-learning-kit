@@ -300,12 +300,13 @@ SPOKEN_KINDS = _SPOKEN_KINDS
 
 
 def is_agent_event(value: Any) -> bool:
-    """An AutoGen event (a thought, a tool call): its type ends in ``Event`` and it names a source."""
+    """An AutoGen event (a thought, a tool call): a type ending in ``Event``, a source, a content."""
     kind = _field(value, "type")
     return (
         isinstance(kind, str)
         and kind.endswith("Event")
         and isinstance(_field(value, "source"), str)
+        and _has_field(value, "content")
     )
 
 
