@@ -1284,7 +1284,8 @@ def load_cua_lane_releases(
             )
         )
 
-    work = Path(work_root or tempfile.mkdtemp(prefix=f"rl-cua-{mode}-"))
+    safe_mode = "desktop" if mode == "desktop" else "browser"
+    work = Path(work_root) if work_root is not None else Path(tempfile.mkdtemp(prefix=f"rl-cua-{safe_mode}-"))
     allowed = tuple(browser_sites or ())
     desktop_cfg = desktop_environment if isinstance(desktop_environment, Mapping) else {}
     width = int(desktop_cfg.get("width", 1280))
@@ -1298,7 +1299,7 @@ def load_cua_lane_releases(
             lane_dir.mkdir(parents=True, exist_ok=True)
             proxy = EgressProxy(allowed=allowed)
             proxies.append(proxy)
-            if mode == "desktop":
+            if safe_mode == "desktop":
                 surface: BrowserSession | DesktopSession = DesktopSession(
                     lane_dir,
                     width=width,

@@ -2882,10 +2882,12 @@ class _ServedReleases:
         from .lane_releases import BUNDLE
         from .releases import ReleaseError
 
-        bundle = Path(request.bundle_root).resolve()
+        base = os.path.normpath(os.path.realpath(str(root)))
+        norm_bundle = os.path.normpath(os.path.realpath(request.bundle_root))
         # Platform names a path inside this sandbox; nothing outside the sandbox root is loadable.
-        if not bundle.is_relative_to(Path(root).resolve()):
+        if norm_bundle != base and not norm_bundle.startswith(base + os.sep):
             raise HTTPException(status_code=400, detail="bundle_root is outside the sandbox root")
+        bundle = Path(norm_bundle)
         try:
             customer_timeout()  # a malformed limit fails here, not as a 400 on a trainer's first create
         except ValueError as exc:
@@ -2903,7 +2905,7 @@ class _ServedReleases:
             try:
                 cua_mode = self._detect_cua_mode(bundle, request)
                 if cua_mode is not None:
-                    loaded = self._cua_lane_releases(bundle, request, cua_mode)
+                    loaded = self._cua_lane_releases(bundle, Path(base), request, cua_mode)
                 else:
                     loaded = self._lane_releases(bundle, request) if built else self._bundle_releases(bundle, request)
             except ReleaseError as exc:
@@ -2927,8 +2929,10 @@ class _ServedReleases:
     def _detect_cua_mode(bundle: Path, request: ServeRequest) -> str | None:
         """Route to ``CuaLaneReleases`` only when explicitly requested on ``ServeRequest`` (never hijacks existing chat/tool bundles)."""
         del bundle
-        if request.surface in ("browser", "desktop"):
-            return request.surface
+        if request.surface == "desktop":
+            return "desktop"
+        if request.surface == "browser":
+            return "browser"
         if request.desktop_environment:
             return "desktop"
         if request.browser_sites:
@@ -2936,16 +2940,17 @@ class _ServedReleases:
         return None
 
     @staticmethod
-    def _cua_lane_releases(bundle: Path, request: ServeRequest, mode: str) -> Any:
+    def _cua_lane_releases(bundle: Path, sandbox_root: Path, request: ServeRequest, mode: str) -> Any:
         import tempfile
 
         from .cua_rl_lane import load_cua_lane_releases
 
-        work = Path(tempfile.mkdtemp(prefix=f"rl-cua-{mode}-", dir=bundle.parent))
+        safe_mode = "desktop" if mode == "desktop" else "browser"
+        work = Path(tempfile.mkdtemp(prefix=f"rl-cua-{safe_mode}-", dir=sandbox_root))
         return load_cua_lane_releases(
             bundle,
             environment=request.environment,
-            mode=mode,
+            mode=safe_mode,
             roster=request.roster,
             lanes=request.lanes,
             browser_sites=request.browser_sites,
