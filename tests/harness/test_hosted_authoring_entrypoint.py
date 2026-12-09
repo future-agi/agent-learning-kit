@@ -144,7 +144,11 @@ def test_exhausted_runtime_repair_returns_nonretryable_exit(tmp_path, monkeypatc
 
 @pytest.mark.parametrize(
     "cause",
-    ["agent_exited_before_ready", "dependency_not_ready_in_time"],
+    [
+        "agent_exited_before_ready",
+        "dependency_not_ready_in_time",
+        "chat_ingress_unsupported",
+    ],
 )
 def test_runtime_validation_exit_records_only_the_closed_cause(
     tmp_path, monkeypatch, cause
@@ -695,3 +699,43 @@ def test_a_job_malformed_otherwise_too_still_raises_in_authoring(tmp_path, monke
         )
     assert not (tmp_path / "authoring" / "failure.json").exists()
     assert calls == []
+
+
+def test_unsupported_chat_ingress_exits_78_with_closed_cause_and_no_refusal_file(
+    tmp_path, monkeypatch
+):
+    from platform_failure_rules import SHOWN_CODE
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import FailureCause, HarnessStage
+
+    monkeypatch.setattr(entrypoint, "_load_values", lambda path: {})
+    monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+    cause_path = tmp_path / "cause.json"
+    monkeypatch.setattr(entrypoint, "_FAILURE_CAUSE_PATH", cause_path)
+    output = tmp_path / "authoring"
+    output.mkdir()
+
+    def failed(argv, *, validate_runtime):
+        diagnostic = HarnessDiagnostic.create(
+            stage=HarnessStage.CONNECTING_AGENT,
+            component="chat_ingress",
+            code="unsupported_chat_ingress",
+            message="Interactive console REPL detected in repl.py",
+        )
+        raise RuntimeValidationError(
+            "environment",
+            f"unsupported_chat_ingress: {diagnostic.redacted_message}",
+            diagnostics=(diagnostic,),
+            cause=FailureCause.CHAT_INGRESS_UNSUPPORTED,
+        )
+
+    monkeypatch.setattr(entrypoint, "authoring_main", failed)
+
+    assert entrypoint.main([]) == 78
+    assert json.loads(cause_path.read_text(encoding="utf-8")) == {
+        "cause": "chat_ingress_unsupported"
+    }
+    assert not (output / "failure.json").exists()
+    assert SHOWN_CODE.fullmatch("unsupported_chat_ingress")
+    assert SHOWN_CODE.fullmatch(FailureCause.CHAT_INGRESS_UNSUPPORTED.value)
