@@ -8596,6 +8596,40 @@ def test_a_worker_served_by_its_own_process_reads_its_channel_there(tmp_path):
     assert "LOOKUP_API_URL" not in wired["refund-worker"]
 
 
+def test_a_separate_worker_on_the_tool_service_env_keeps_declared_url_path():
+    from fi.alk.harness.bundle_author_v2 import EnvironmentPlanV2, _tool_proxy_process, _with_worker_channels
+
+    agent = _tool_proxy_process().model_copy(
+        update={"name": "agent", "environment": {"MCP_SERVER_URL": "{{TOOLS_API_URL}}/mcp"}, "depends_on": []}
+    )
+    worker = agent.model_copy(update={"name": "mcp-worker", "environment": {"PORT": "8081"}})
+    plan = EnvironmentPlanV2(
+        packaging="process",
+        control_service="agent",
+        processes=(agent, worker, _tool_proxy_process().model_copy(update={"depends_on": []})),
+        capabilities={},
+        readiness=(),
+    )
+    contract = {
+        "runtime": {
+            "tool_service": {
+                "command": ["python", "-m", "mcp_server.server"],
+                "port": 8001,
+                "url_environment": "MCP_SERVER_URL",
+                "url_path": "/mcp",
+            }
+        },
+        "workers": [
+            {"id": "mcp_client", "binding": "separate", "address_env": "MCP_SERVER_URL", "process": "mcp-worker"},
+            {"id": "other", "binding": "separate", "address_env": "OTHER_API_URL"},
+        ],
+    }
+    wired = {p.name: p.environment for p in _with_worker_channels(plan, contract).processes}
+    assert wired["agent"]["MCP_SERVER_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_mcp_client}}/mcp"
+    assert wired["mcp-worker"]["MCP_SERVER_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_mcp_client}}/mcp"
+    assert wired["agent"]["OTHER_API_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_other}}"
+
+
 def test_workers_sharing_an_address_or_with_an_id_no_channel_can_carry_get_no_channel(tmp_path):
     from fi.alk.harness.bundle_author_v2 import EnvironmentPlanV2, _tool_proxy_process, _with_worker_channels
 

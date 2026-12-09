@@ -1189,6 +1189,8 @@ class RuntimeToolService(BaseModel):
     )
     url_path: str = Field(
         default="",
+        max_length=256,
+        pattern=r"^((/[A-Za-z0-9._~-]+)+/?)?$",
         description="The path the source's own default value of url_environment carries after its origin, "
         'copied from that default (e.g. MCP_SERVER_URL=http://localhost:8001/mcp -> "/mcp"). Empty when the '
         "default is a bare origin or the client appends its own path.",
@@ -1197,10 +1199,8 @@ class RuntimeToolService(BaseModel):
     @field_validator("url_path")
     @classmethod
     def _validate_url_path(cls, value: str) -> str:
-        if value == "":
+        if not value:
             return value
-        if len(value) > 256 or not re.fullmatch(r"(/[A-Za-z0-9._~-]+)+/?", value):
-            raise ValueError("runtime_tool_service_url_path_invalid")
         segments = [seg for seg in value.split("/") if seg]
         if any(seg in {".", ".."} for seg in segments) or segments[0] == "w":
             raise ValueError("runtime_tool_service_url_path_invalid")

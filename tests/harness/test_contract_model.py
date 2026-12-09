@@ -9369,28 +9369,38 @@ def test_runtime_tool_service_accepts_valid_url_path(url_path):
         assert dumped["url_path"] == url_path
 
 
-@pytest.mark.parametrize(
-    "bad_path",
-    [
-        "mcp",
-        "/",
-        "//mcp",
-        "/a/../b",
-        "/./mcp",
-        "/mcp?x=1",
-        "/mcp#f",
-        "/m cp",
-        "/%2e%2e",
-        "/{{WORLD_DATABASE_URL}}",
-        "/w/tok",
-        "/w",
-        "/" + "a" * 256,
-    ],
-)
-def test_runtime_tool_service_rejects_invalid_url_path(bad_path):
+def test_runtime_tool_service_url_path_schema_exposes_pattern_and_max_length():
     from fi.alk.harness.contract import RuntimeToolService
 
-    with pytest.raises(ValueError, match="runtime_tool_service_url_path_invalid"):
+    schema = RuntimeToolService.model_json_schema()["properties"]["url_path"]
+    assert schema["maxLength"] == 256
+    assert schema["pattern"] == r"^((/[A-Za-z0-9._~-]+)+/?)?$"
+
+
+@pytest.mark.parametrize(
+    ("bad_path", "expected_match"),
+    [
+        ("mcp", None),
+        ("/", None),
+        ("//mcp", None),
+        ("/a/../b", "runtime_tool_service_url_path_invalid"),
+        ("/./mcp", "runtime_tool_service_url_path_invalid"),
+        ("/mcp?x=1", None),
+        ("/mcp#f", None),
+        ("/m cp", None),
+        ("/%2e%2e", None),
+        ("/{{WORLD_DATABASE_URL}}", None),
+        ("/w/tok", "runtime_tool_service_url_path_invalid"),
+        ("/w", "runtime_tool_service_url_path_invalid"),
+        ("/" + "a" * 256, None),
+    ],
+)
+def test_runtime_tool_service_rejects_invalid_url_path(bad_path, expected_match):
+    from pydantic import ValidationError
+
+    from fi.alk.harness.contract import RuntimeToolService
+
+    with pytest.raises(ValidationError, match=expected_match):
         RuntimeToolService(
             command=["python", "-m", "mcp_server.server"],
             port=8001,
