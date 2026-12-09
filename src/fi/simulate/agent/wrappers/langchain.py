@@ -1,6 +1,5 @@
 from typing import Any, Union
 from fi.simulate.agent.wrapper import AgentWrapper, AgentInput, AgentResponse
-from fi.simulate.agent.content import text_of
 
 try:
     from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
@@ -72,11 +71,6 @@ class LangChainAgentWrapper(AgentWrapper):
             response = self.agent.invoke(inputs)
             
         # Parse response
-        if isinstance(response, str):
-            return response
-        elif hasattr(response, "content"):
-            return text_of(response.content)
-        elif isinstance(response, dict) and "output" in response:
-            return text_of(response["output"])
+        from fi.simulate.agent.generic import reply_content
 
-        return text_of(response)
+        return reply_content(response)

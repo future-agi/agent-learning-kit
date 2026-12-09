@@ -2334,29 +2334,36 @@ _RETRIEVAL = {
 
 @pytest.mark.parametrize(
     "reply, expected",
-    [(_RAW_AND_PARSED, ""), (_RETRIEVAL, ANSWER)],
+    [(_RAW_AND_PARSED, ANSWER), (_RETRIEVAL, ANSWER)],
     ids=["structured-output-with-raw", "retrieval-chain"],
 )
 def test_the_langchain_wrapper_reads_a_dict_reply_by_the_shared_rule(reply, expected):
     out = _langchain_reply(reply)
     assert out == expected
-    assert "sig-abc" not in out and "CALLER-QUESTION" not in out and "DOCUMENT-TEXT" not in out
+    assert (
+        "sig-abc" not in out
+        and "CALLER-QUESTION" not in out
+        and "DOCUMENT-TEXT" not in out
+    )
 
 
 @pytest.mark.parametrize(
     "reply, expected",
-    [(_RAW_AND_PARSED, ""), (_RETRIEVAL, ANSWER)],
+    [(_RAW_AND_PARSED, ANSWER), (_RETRIEVAL, ANSWER)],
     ids=["structured-output-with-raw", "retrieval-chain"],
 )
 def test_a_custom_wrapper_returning_a_dict_is_read_by_the_shared_rule(reply, expected):
     result = _run_chat(reply)
     assert _assistant_contents(result) == [expected]
-    assert "sig-abc" not in result.transcript and "CALLER-QUESTION" not in result.transcript
+    assert (
+        "sig-abc" not in result.transcript
+        and "CALLER-QUESTION" not in result.transcript
+    )
 
 
 @pytest.mark.parametrize(
     "reply, expected",
-    [(_RAW_AND_PARSED, ""), (_RETRIEVAL, ANSWER)],
+    [(_RAW_AND_PARSED, ANSWER), (_RETRIEVAL, ANSWER)],
     ids=["structured-output-with-raw", "retrieval-chain"],
 )
 def test_the_frameworks_probe_reads_a_dict_reply_by_the_shared_rule(reply, expected):

@@ -156,6 +156,16 @@ _METHOD_INPUT_MODES: dict[str, InputMode] = {
 }
 
 
+def reply_content(raw: Any) -> str:
+    """The text of a reply an agent or a wrapper handed back: the one rule every route shares."""
+    if isinstance(raw, str):
+        return raw
+    try:
+        return GenericAgentWrapper(None)._extract_content(raw)
+    except RecursionError:
+        return ""  # nested past what the interpreter allows: no text, never a crash
+
+
 class GenericAgentWrapper(AgentWrapper):
     """
     Framework-neutral adapter for agent objects, callables, and orchestration SDKs.

@@ -5,7 +5,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from fi.simulate._logging import redacted_exc_info
-from fi.simulate.agent.content import text_of
+from fi.simulate.agent.generic import reply_content
 from fi.simulate.agent.generic import wrap_agent
 from fi.simulate.agent.wrapper import AgentInput, AgentResponse, AgentWrapper, SimulationArtifact, SimulationEvent
 from fi.simulate.environment import (
@@ -227,10 +227,10 @@ class ChatEnvironment:
                 response = raw_response
                 if not isinstance(response.content, str):
                     response = response.model_copy(
-                        update={"content": text_of(response.content)}
+                        update={"content": reply_content(response.content)}
                     )
             else:
-                response = AgentResponse(content=text_of(raw_response))
+                response = AgentResponse(content=reply_content(raw_response))
             # Per-turn agent latency (wall-clock around the target call) so the
             # platform's avg_latency_ms populates for every target type.
             assistant_message = {"role": "assistant", "content": response.content, "latency_ms": _agent_latency_ms}
