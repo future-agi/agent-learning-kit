@@ -119,6 +119,13 @@ def _result_for_the_person(tool: str, said: str) -> str:
     return _INTERNAL_PATH.sub("[harness internals]", shown)
 
 
+# A failed turn (model, gateway, or tool error) is retried after these waits, then the build fails.
+_FAILED_TURN_BACKOFF_SECONDS = (5, 10, 20, 40, 60, 60)
+# A turn that changed the workspace before failing doesn't count against the zero-progress
+# failure streak, but only this many are allowed between successes.
+_PARTIAL_TURN_LIMIT = 10
+
+
 def _sealed_v2(manifest: Path) -> bool:
     """Whether the workspace's bundle is the build's sealed v2 bundle. A session export over it would be sealed beside
     its certificate, and runs and edits refuse a v1 bundle; a later world change reaches it by resealing instead."""
@@ -992,6 +999,10 @@ class HostedChatRuntime:
         # finish_build's last refusal (the environment it saw and what it said was missing) and how often in a row.
         self._finish_refused: tuple[str, tuple[str, ...]] | None = None
         self._finish_refusals = 0
+        self._failed_turns = 0
+        self._partial_turns = 0
+        self._retry_at = 0.0
+        self._last_failure_error = ""
         self._after_saved_guard = StepGuard("environment seal")
         self._reseal_guard = StepGuard("scenario reseal")
         self._composition_seal_guard = StepGuard("composition seal")
@@ -2659,6 +2670,30 @@ class HostedChatRuntime:
                 self._view_proof.close()
             self._design_cluster.close()
 
+    def _write_build_failure(
+        self,
+        domain: FailureDomain,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+    ) -> HarnessStage:
+        try:
+            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
+        except ValueError:
+            stage = HarnessStage.GENERATING_ENVIRONMENT
+        write_failure_file(
+            HarnessFailure(
+                domain=domain,
+                stage=stage,
+                code=code,
+                message=message,
+                retryable=retryable,
+            ),
+            self.workspace,
+        )
+        return stage
+
     def _leave_build_with_lost_lease(self, ended: ConversationLeaseEnded) -> None:
         """A build whose lease the platform says has expired can never report again: no one in the sandbox
         can renew it. Its failure is written where the waiting build reads it, so the build exits now
@@ -2671,25 +2706,18 @@ class HostedChatRuntime:
             or "expired" not in str(ended)
         ):
             return
-        try:
-            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
-        except ValueError:
-            stage = HarnessStage.GENERATING_ENVIRONMENT
-        write_failure_file(
-            HarnessFailure(
-                domain=FailureDomain.PLATFORM_SYNC,
-                stage=stage,
-                code="conversation_lease_lost",
-                message="The build's conversation lease expired, so it could no longer report to the platform",
-            ),
-            self.workspace,
+        self._write_build_failure(
+            FailureDomain.PLATFORM_SYNC,
+            "conversation_lease_lost",
+            "The build's conversation lease expired, so it could no longer report to the platform",
         )
 
     async def _carry_on(self) -> bool:
         """While the environment is being built, keep the harness at it until it calls
         finish_build: when it has saved something that opens more tools, it is reopened with
         them and resumes; otherwise it is told the build is not finished. Waits on the person
-        while a question is open, and gives up after a few turns that change nothing."""
+        while a question is open, backs off on failed turns, and stops with a build failure
+        if turns keep failing or three turns make no progress."""
         if self._build_is_over():
             return False
         if (
@@ -2702,6 +2730,29 @@ class HostedChatRuntime:
             return await self._carry_on_designing()
         if (self.workspace / _PENDING_QUESTION).is_file():
             return False
+        if (
+            self._failed_turns > len(_FAILED_TURN_BACKOFF_SECONDS)
+            or self._partial_turns > _PARTIAL_TURN_LIMIT
+        ):
+            last_error = getattr(self, "_last_failure_error", "")
+            detail = f" (last error: {last_error})" if last_error else ""
+            message = f"Build turns kept failing{detail}, so the build could not go on"
+            stage = self._write_build_failure(
+                FailureDomain.INFRASTRUCTURE,
+                "model_unavailable",
+                message,
+                retryable=True,
+            )
+            await self.client.emit(
+                "assistant_message",
+                message_id=str(uuid.uuid4()),
+                stage=getattr(self.conversation, "stage_name", stage.value),
+                payload={"text": message, "error": "model_unavailable"},
+            )
+            return False
+        if time.monotonic() < self._retry_at:
+            # Returning False lets run() keep polling every 0.5s so a user message is still answered immediately.
+            return False
         exists = self._what_exists()
         progress = (
             (self.workbench.fingerprint() if self.workbench is not None else "")
@@ -2711,8 +2762,22 @@ class HostedChatRuntime:
         if progress != self._last_progress:
             self._last_progress, self._idle_turns = progress, 0
         elif self._idle_turns >= 3:
+            message = "The build made no progress in three turns, so it stopped"
+            stage = self._write_build_failure(
+                FailureDomain.ARTIFACT,
+                "build_stalled",
+                message,
+                retryable=False,
+            )
+            await self.client.emit(
+                "assistant_message",
+                message_id=str(uuid.uuid4()),
+                stage=getattr(self.conversation, "stage_name", stage.value),
+                payload={"text": message, "error": "build_stalled"},
+            )
             return False
-        self._idle_turns += 1
+        if not (self._failed_turns or self._partial_turns):
+            self._idle_turns += 1
         if self._adapting():
             missing = self.workbench.unfinished() if self.workbench is not None else []
             said = (
@@ -3314,6 +3379,7 @@ class HostedChatRuntime:
         emitted_text: list[str] = []
         turn_failures: list[str] = []
         finished_before = self._build_finished_stamp()
+        progress_before = await asyncio.to_thread(self._progress_mark)
         queue: asyncio.Queue[Event | None] = asyncio.Queue()
 
         def receive(event: Event) -> None:
@@ -3379,6 +3445,7 @@ class HostedChatRuntime:
             traceback.print_exc()
             await queue.put(None)
             await pump
+            progress_after = await asyncio.to_thread(self._progress_mark)
             await self._fail_turn(
                 journal,
                 message_id,
@@ -3386,6 +3453,11 @@ class HostedChatRuntime:
                 invocation_id,
                 f"I couldn't complete that turn: {type(exc).__name__}.",
                 type(exc).__name__,
+                progressed=(
+                    progress_before is not None
+                    and progress_after is not None
+                    and progress_after != progress_before
+                ),
             )
             return
 
@@ -3437,6 +3509,7 @@ class HostedChatRuntime:
             detail = turn_failures[-1] or "the model turn failed"
             # Cleaned whole, stripped as the reply is, before the cut: a cut first could end a URL right
             # after a password, and leading whitespace would stop a lone URL being read as one.
+            progress_after = await asyncio.to_thread(self._progress_mark)
             await self._fail_turn(
                 journal,
                 message_id,
@@ -3444,6 +3517,11 @@ class HostedChatRuntime:
                 invocation_id,
                 f"I couldn't complete that turn: {_redact(detail.strip())[:400]}",
                 "stage_failed",
+                progressed=(
+                    progress_before is not None
+                    and progress_after is not None
+                    and progress_after != progress_before
+                ),
             )
             return
         # The model's text is cleaned alone, as the stream cleaned it, and only then are the notes
@@ -3486,6 +3564,8 @@ class HostedChatRuntime:
                 payload={"text": final_text},
             )
         ending = self._end_turn(message_id, "success")
+        self._failed_turns = self._partial_turns = 0
+        self._last_failure_error = ""
         journal[message_id] = "completed"
         self._write_journal(journal)
         checkpoint = await self._checkpoint()
@@ -3504,6 +3584,16 @@ class HostedChatRuntime:
         )
         if self._restart_after_turn:
             self.stopping.set()
+
+    def _progress_mark(self) -> tuple[str, str | None] | None:
+        """Published workspace bytes (and workbench state when adapting), or None if a file moved mid-read."""
+        try:
+            env_fp = self._environment_fingerprint()
+            workbench = getattr(self, "workbench", None)
+            wb_fp = workbench.fingerprint() if self._adapting() and workbench is not None else None
+            return (env_fp, wb_fp)
+        except OSError:
+            return None
 
     def _build_finished_stamp(self) -> int | None:
         """When the build-finished file was last written, or None when there is none."""
@@ -3533,11 +3623,21 @@ class HostedChatRuntime:
         invocation_id: str,
         text: str,
         error: str,
+        *,
+        progressed: bool = False,
     ) -> None:
         """Say why and end the turn failed: its checkpoint is not promoted.
 
         ``text`` is sent as given, so each caller cleans the model's or the provider's part of it
         before composing it."""
+        waits = _FAILED_TURN_BACKOFF_SECONDS
+        self._last_failure_error = error
+        if progressed:
+            self._partial_turns += 1
+            self._retry_at = time.monotonic() + waits[0]
+        else:
+            self._failed_turns += 1
+            self._retry_at = time.monotonic() + waits[min(self._failed_turns, len(waits)) - 1]
         await self.client.emit(
             "assistant_message",
             message_id=assistant_message_id,

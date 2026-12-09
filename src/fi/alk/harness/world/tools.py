@@ -57,6 +57,8 @@ from ..catalogue import (
     save_catalogue,
     compares_to_a_value,
     judged_wording_advisory,
+    normalize_covers_rules,
+    sub_goal_covers_rule,
     weak_check_advisory,
     without_delivery_overlay,
 )
@@ -67,7 +69,13 @@ from ..call_actor import (
     scenarios_using,
 )
 from ..checks import reference_of, run_check, run_world_check
-from ..contract import AgentContract, holds_no_business_state
+from ..contract import (
+    AgentContract,
+    amended_rules,
+    holds_no_business_state,
+    resolve_contract_rule,
+    rule_id,
+)
 from ..seed_rows import only_seed_rows, primary_key
 from ..source_folder import agent_scope, contract_folder, in_agent_scope
 from ..simulator import (
@@ -82,7 +90,15 @@ from .mutate import UNDAMAGED, blind, unnoticed, unnoticed_in_place
 from .probe import ProbeReport, dirty_state, handler_crashes, probe
 from ..scenario import Step
 from .runtime import Call, GeneratedWorld
-from .snapshot import MANIFEST, read_manifest, restore, save
+from .snapshot import (
+    MANIFEST,
+    clear_covered_untestable_rules,
+    load_untestable_rules,
+    read_manifest,
+    restore,
+    save,
+    save_untestable_rules,
+)
 from .stores.written import API as OPS_API
 
 WORLD_SERVER = "world"
@@ -1401,6 +1417,10 @@ def world_tools(
         if existing
         else list(draft.get("sequences") or [])
     )
+    untestable_rules: dict[str, dict[str, str]] = {
+        (entry.get("rule_id") or entry.get("rule")): dict(entry)
+        for entry in load_untestable_rules(destination)
+    }
 
     def _keep_draft() -> None:
         destination.mkdir(parents=True, exist_ok=True)
@@ -2144,6 +2164,10 @@ def world_tools(
             " `actor` names the actor this sub-goal depends on, by id, when it grades how the agent dealt with that "
             "actor (it always grades the agent, never the actor): it reads not applicable on a call the actor never "
             "came into. Leave it empty for a sub-goal about the person's task."
+        )
+        + (
+            " `covers_rules` lists the contract rules (by rule_id or exact rule text) this sub-goal grades, "
+            "required for every edited or added contract rule that is testable on this channel."
         ),
         schema(
             {
@@ -2155,6 +2179,7 @@ def world_tools(
                 "overlay": str,
                 "subject": str,
                 "actor": str,
+                "covers_rules": list,
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],
@@ -2173,6 +2198,11 @@ def world_tools(
             )
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")
+        if sub_goal.covers_rules:
+            normalized_rules, rules_err = normalize_covers_rules(contract, sub_goal.covers_rules)
+            if rules_err:
+                return _err(rules_err)
+            sub_goal.covers_rules = normalized_rules
         if native_runtime and sub_goal.deterministic():
             from ..prove import native_source_problem
 
@@ -2200,6 +2230,10 @@ def world_tools(
         ]
         catalogue.sub_goals.append(sub_goal)
         save_catalogue(catalogue, destination)
+        if sub_goal.covers_rules:
+            for rid in sub_goal.covers_rules:
+                untestable_rules.pop(rid, None)
+            clear_covered_untestable_rules(destination, sub_goal.covers_rules)
         # Said on acceptance rather than as a refusal: a truthiness check is weak, not unusable,
         # and a gate the authoring loop cannot satisfy fails the run instead of improving it.
         advisory = "; ".join(
@@ -2557,6 +2591,26 @@ def world_tools(
                 "names the ones it needs — that is what makes results add up across the suite. "
                 "Add them with add_sub_goal."
             )
+        required_rules = amended_rules(contract)
+        if required_rules:
+            uncovered_rules = [
+                rule
+                for rule in required_rules
+                if not any(sub_goal_covers_rule(sg, rule) for sg in catalogue.sub_goals)
+                and not (
+                    (entry := untestable_rules.get(rule_id(rule)) or untestable_rules.get(rule.strip()))
+                    and str(entry.get("reason") or "").strip()
+                )
+            ]
+            if uncovered_rules:
+                listed = "\n  - ".join(f"{rule_id(rule)}: {rule}" for rule in uncovered_rules)
+                return _err(
+                    "Not saved. These edited or added contract rules have no grading sub-goal yet:\n"
+                    f"  - {listed}\n"
+                    "Add a grading sub-goal for each with add_sub_goal(..., covers_rules=[\"rule-...\"]), "
+                    "or if a rule genuinely cannot be tested on this agent's channel/tools, record why "
+                    "with mark_rule_untestable(rule=\"rule-...\", reason=\"...\")."
+                )
         if contract.conversational and not load_simulator_prompt(destination):
             return _err(
                 "Not saved. This agent is conversational, so it needs a simulator prompt for "
@@ -2619,6 +2673,20 @@ def world_tools(
         # World checks run against the live store; validate the rows actually saved.
         if world_checks and (refusal := json_refusal()):
             return refusal
+        active_rule_ids = {rule_id(r) for r in contract.hard_constraints}
+        covered_rule_ids = {
+            rule_id(r)
+            for r in contract.hard_constraints
+            if any(sub_goal_covers_rule(sg, r) for sg in catalogue.sub_goals)
+        }
+        active_untestable = [
+            entry
+            for entry in untestable_rules.values()
+            if (entry.get("rule_id") in active_rule_ids or entry.get("rule") in contract.hard_constraints)
+            and entry.get("rule_id") not in covered_rule_ids
+            and str(entry.get("reason") or "").strip()
+        ]
+        save_untestable_rules(destination, active_untestable)
         path = save(
             world,
             destination,
@@ -2628,6 +2696,7 @@ def world_tools(
             # without them would have to have them rewritten before it could be saved again.
             world_checks=world_checks,
             implementation=implementation,
+            untestable_rules=active_untestable,
         )
         draft_path.unlink(missing_ok=True)
         tables = world.state()
@@ -2645,6 +2714,13 @@ def world_tools(
             "rest only test that an argument was present, which an agent acting on a misheard "
             "detail would pass.\n"
             + (
+                f"Untestable rules recorded ({len(active_untestable)}): "
+                + ", ".join(entry.get("rule_id") or entry.get("rule") or "" for entry in active_untestable)
+                + ".\n"
+                if active_untestable
+                else ""
+            )
+            + (
                 "DEFERRED: live fixture readiness and native response checks remain required."
                 if native_runtime
                 else "Tool/data probes not applicable; conversational runtime proof remains required."
@@ -2652,6 +2728,30 @@ def world_tools(
                 else f"score {report.score:.2f}"
             )
         )
+
+    @tool(
+        "mark_rule_untestable",
+        "Record that a contract rule genuinely cannot be tested on this agent's channel or tools, "
+        "with a clear reason. Use only when no sub-goal can observe or judge the rule here.",
+        schema({"rule": str, "reason": str}, ["rule", "reason"]),
+    )
+    async def mark_rule_untestable(args: dict[str, Any]) -> dict[str, Any]:
+        reason = str(args.get("reason") or "").strip()
+        if not reason:
+            return _err("Not recorded: provide a clear reason why this rule cannot be tested.")
+        matched = resolve_contract_rule(contract, str(args.get("rule") or ""))
+        if matched is None:
+            available = "\n  - ".join(
+                f"{rule_id(r)}: {r}" for r in contract.hard_constraints
+            )
+            return _err(
+                f"Not recorded: unknown contract rule {args.get('rule')!r}."
+                + (f"\nContract rules:\n  - {available}" if available else "")
+            )
+        rid = rule_id(matched)
+        untestable_rules[rid] = {"rule_id": rid, "rule": matched, "reason": reason}
+        save_untestable_rules(destination, list(untestable_rules.values()))
+        return _ok(f"Recorded {rid} as untestable: {reason}")
 
     server = tool_server(
         name=WORLD_SERVER,
@@ -2672,6 +2772,7 @@ def world_tools(
             inspect_world,
             write_simulator_prompt,
             add_sub_goal,
+            mark_rule_untestable,
             adopt_state,
             adopt_store,
             adopt_tool,
@@ -2714,6 +2815,7 @@ TOOL_NAMES = (
     "drop_actor",
     "note_unresolved",
     "add_sub_goal",
+    "mark_rule_untestable",
     "write_store_ops",
     "add_world_check",
     "write_env_file",

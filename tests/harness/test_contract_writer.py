@@ -1437,7 +1437,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("fi.alk.harness.releases", "_compose_benchmark_bundle", "shutil.copytree"): (
         3, "copies the sealed benchmark world, suite scenarios and restricted verifier/simulator dirs"),
     ("fi.alk.harness.releases", "_compose_benchmark_bundle", "shutil.copyfile"): (
-        4, "copies release.json, world_init.json, benchmark env metadata docs and suite proofs/provision"),
+        5, "copies release.json, world_init.json, benchmark env metadata docs, suite proofs/provision and binding.json"),
     ("fi.alk.harness.releases", "_compose_benchmark_bundle", "write_text"): (
         2, "writes the generated contract.json and the bundle manifest"),
     ("fi.alk.harness.releases", "_compose_benchmark_bundle", "Path.rename"): (
@@ -1593,8 +1593,6 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         2, "writes generic-harness/yield.json, the build's runnable and held counts; writes no contract"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair", "mark_replay"): (
         1, "writes generic-harness/live-replay.json, which cases the next live pass proves again; writes no contract"),
-    ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair", "validate"): (
-        2, "calls its nested validate, which runs validate_once (listed above)"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair", "write_scenarios"): (
         1, "writes the scenario folders (folder.write_folder and write_index)"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair.repair", "_build"): (
