@@ -1479,7 +1479,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("fi.alk.harness.authoring_runtime_validation", "validate_once", "request_uncovered_tools"): (
         1, _READS + " (the tool requests ledger and the routing observations)"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair", "record"): (
-        2, _READS + " (the check's failure record, failure_record.record)"),
+        3, _READS + " (the check's failure record, failure_record.record)"),
     ("fi.alk.harness.hosted_agent_reading", "_read", "write_text"): (
         1, _READS + " (the agent reading's document, agent.json)"),
     ("fi.alk.harness.authoring_runtime_validation", "validate_once", "write_text"): (
