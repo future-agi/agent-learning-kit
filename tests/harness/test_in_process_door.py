@@ -1631,3 +1631,42 @@ def test_patch_attributes_wraps_langchain_basetool_invoke_and_run(monkeypatch):
         body["name"] for path, body in sent if path == "/begin"
     ]
     assert run_begins == ["web_search_run", "web_search_run"]
+
+
+def test_patch_attributes_skips_pydantic_v1_model_without_leaking_into_fields(monkeypatch):
+    import types
+
+    pydantic_v1 = pytest.importorskip("pydantic.v1")
+
+    class LegacySearch(pydantic_v1.BaseModel):
+        name: str = "web_search"
+
+        def run(self, query: str) -> str:
+            return f"v1:{query}"
+
+    class Plain:
+        def run(self, query: str) -> str:
+            return f"plain:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.legacy = LegacySearch()
+    mod.plain = Plain()
+    bootstrap._patch_attributes(
+        mod,
+        {
+            "legacy.run": "legacy_tool",
+            "plain.run": "plain_tool",
+        },
+    )
+
+    assert not getattr(mod.legacy.run, "__alk_world_door__", False)
+    assert mod.legacy.run("q") == "v1:q"
+    assert mod.legacy.dict() == {"name": "web_search"}
+    assert json.loads(mod.legacy.json()) == {"name": "web_search"}
+    assert "run" not in repr(mod.legacy)
+    assert mod.legacy == LegacySearch()
+
+    assert getattr(mod.plain.run, "__alk_world_door__", False)
+    assert mod.plain.run("q") == "plain:q"
+    assert [body["name"] for path, body in sent if path == "/begin"] == ["plain_tool"]

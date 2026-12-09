@@ -376,8 +376,11 @@ def _patch_attributes(module: Any, targets: dict[str, str]) -> None:
             try:
                 setattr(owner, parts[-1], wrapped)
             except (AttributeError, ValueError):
-                # A Pydantic model (a LangChain tool) refuses a name that is not a field, a frozen model or
-                # dataclass refuses any: on an instance the wrapper goes in its __dict__, as on a plain object.
+                # Pydantic v1 builds dict()/json()/repr/== from __dict__; skip rather than leak the wrapper into fields.
+                if not hasattr(type(owner), "model_fields") and hasattr(type(owner), "__fields__"):
+                    continue
+                # Pydantic v2 models refuse non-field names and frozen models/dataclasses refuse all assignment;
+                # on an instance, store the wrapper in __dict__ like a plain object.
                 object.__setattr__(owner, parts[-1], wrapped)
         except (AttributeError, TypeError, ValueError):
             continue
