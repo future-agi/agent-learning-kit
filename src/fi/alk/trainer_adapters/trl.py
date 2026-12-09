@@ -27,9 +27,10 @@ from __future__ import annotations
 import inspect
 import keyword
 import re
+import time
 import warnings
 from contextlib import ExitStack
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
 
 from .. import trainer as sdk
 from ._core import (
@@ -44,6 +45,9 @@ from ._core import (
     label,
     observation,
 )
+
+if TYPE_CHECKING:
+    from .policy_capture import PolicyCaptureProxy
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _JSON_TYPES: Mapping[str, type] = {
@@ -280,3 +284,166 @@ def train_dataset(environment: str, *, split: str = "train", **sdk_options: Any)
             for handle in handles
         ]
     )
+
+
+_TERMINAL_RUN_STATES = frozenset(
+    {"completed", "complete", "failed", "cancelled", "canceled", "stopped", "error"}
+)
+
+
+def _is_graded_episode(episode: Mapping[str, Any]) -> bool:
+    if episode.get("reward") is None:
+        return False
+    grading = episode.get("grading")
+    if not isinstance(grading, Mapping):
+        return False
+    return grading.get("graded") is True or grading.get("status") == "graded"
+
+
+def join_path_b_rollouts(
+    episodes: Mapping[str, Any] | Iterable[Mapping[str, Any]],
+    proxy: PolicyCaptureProxy | None = None,
+) -> dict[str, list[Any]]:
+    """Join graded Path B episode rewards with captured ``PolicyCaptureProxy`` token/logprob calls.
+
+    Ungraded episodes or episodes with ``reward is None`` are skipped (never turned into ``0.0``).
+    Returns TRL's ``rollout_func`` batch dict: ``prompt_ids``, ``completion_ids``, ``logprobs``, ``rewards``.
+    """
+    episode_list = (
+        episodes.get("episodes") or () if isinstance(episodes, Mapping) else episodes
+    )
+    prompt_ids: list[list[int]] = []
+    completion_ids: list[list[int]] = []
+    logprobs: list[list[float]] = []
+    rewards: list[float] = []
+
+    for ep in episode_list:
+        if not _is_graded_episode(ep):
+            continue
+        reward = float(ep["reward"])
+        calls = ep.get("model_calls")
+        if not calls and proxy is not None and ep.get("episode_id"):
+            attempt = int(ep.get("attempt_number") or 1)
+            calls = proxy.calls(str(ep["episode_id"]), attempt)
+        if not calls:
+            continue
+        for call in calls:
+            p_ids = (
+                call["prompt_token_ids"]
+                if "prompt_token_ids" in call
+                else call.get("prompt_ids", [])
+            )
+            c_ids = (
+                call["completion_token_ids"]
+                if "completion_token_ids" in call
+                else call.get("completion_ids", [])
+            )
+            lps = call.get("logprobs", [])
+            prompt_ids.append([int(x) for x in p_ids])
+            completion_ids.append([int(x) for x in c_ids])
+            logprobs.append([float(x) for x in lps])
+            rewards.append(reward)
+
+    return {
+        "prompt_ids": prompt_ids,
+        "completion_ids": completion_ids,
+        "logprobs": logprobs,
+        "rewards": rewards,
+    }
+
+
+def _extract_tasks(prompts: Sequence[Any]) -> list[str] | None:
+    tasks: list[str] = []
+    for item in prompts:
+        if isinstance(item, Mapping):
+            task = item.get("task")
+            if task is not None and str(task):
+                tasks.append(str(task))
+        elif isinstance(item, str) and item:
+            tasks.append(item)
+    return tasks or None
+
+
+def path_b_rollout_func(
+    environment: str,
+    proxy: PolicyCaptureProxy | None = None,
+    *,
+    policy_base_url: str | None = None,
+    policy_api_key: str = "fi-path-b",
+    url_mode: str = "path",
+    trials: int = 1,
+    poll_interval: float = 2.0,
+    timeout: float = 1800.0,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Any = None,
+    start_run_fn: Callable[..., Mapping[str, Any]] | None = None,
+    run_episodes_fn: Callable[[str], Mapping[str, Any]] | None = None,
+) -> Callable[..., dict[str, list[Any]]]:
+    """Build a TRL ``rollout_func`` for Path B runs via ``POST /simulate/api/rl/v1/runs``.
+
+    Starts a Path B run pointing at ``proxy`` (or ``policy_base_url``), polls ``/runs/{run_id}/episodes``
+    until the run reaches a terminal state, and joins graded episodes with ``proxy.calls(...)``.
+    """
+    if url_mode not in ("path", "header"):
+        raise ValueError("url_mode must be 'path' or 'header'")
+    if policy_base_url is not None:
+        effective_policy_url = policy_base_url
+    elif proxy is not None:
+        effective_policy_url = proxy.path_url if url_mode == "path" else proxy.url
+    else:
+        raise ValueError("either proxy or policy_base_url must be provided")
+
+    def rollout_func(
+        prompts: Sequence[Any] = (), trainer: Any = None, **_: Any
+    ) -> dict[str, list[Any]]:
+        del trainer
+        tasks = _extract_tasks(prompts)
+        if start_run_fn is not None:
+            run = start_run_fn(
+                environment,
+                policy={
+                    "base_url": effective_policy_url,
+                    "api_key": policy_api_key,
+                    "url_mode": url_mode,
+                },
+                tasks=tasks,
+                trials=trials,
+            )
+        else:
+            run = sdk.start_run(
+                environment,
+                policy_base_url=effective_policy_url,
+                policy_api_key=policy_api_key,
+                policy_url_mode=url_mode,
+                tasks=tasks,
+                trials=trials,
+                base_url=base_url,
+                api_key=api_key,
+                secret_key=secret_key,
+                transport=transport,
+            )
+        run_id = str(run["run_id"])
+        deadline = time.monotonic() + timeout
+        while True:
+            if run_episodes_fn is not None:
+                resp = run_episodes_fn(run_id)
+            else:
+                resp = sdk.run_episodes(
+                    run_id,
+                    base_url=base_url,
+                    api_key=api_key,
+                    secret_key=secret_key,
+                    transport=transport,
+                )
+            state = str(resp.get("state") or resp.get("status") or "").lower()
+            if state in _TERMINAL_RUN_STATES or resp.get("done") is True:
+                return join_path_b_rollouts(resp, proxy)
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Path B run {run_id!r} did not finish within {timeout}s"
+                )
+            time.sleep(poll_interval)
+
+    return rollout_func

@@ -1294,6 +1294,7 @@ def start_run(
     *,
     policy_base_url: str,
     policy_api_key: str,
+    policy_url_mode: str | None = None,
     tasks: list[str] | None = None,
     trials: int = 1,
     idempotency_key: str | None = None,
@@ -1309,10 +1310,16 @@ def start_run(
     headers = _headers(api_key, secret_key)
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
+    policy: dict[str, Any] = {
+        "base_url": policy_base_url,
+        "api_key": policy_api_key,
+    }
+    if policy_url_mode is not None:
+        policy["url_mode"] = policy_url_mode
     body: dict[str, Any] = {
         "env_name": environment,
         "trials": trials,
-        "policy": {"base_url": policy_base_url, "api_key": policy_api_key},
+        "policy": policy,
     }
     if tasks is not None:
         body["task_specs"] = list(tasks)

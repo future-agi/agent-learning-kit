@@ -30,6 +30,7 @@ from ._core import (
     classify,
 )
 from .difficulty import TaskDifficulty, difficulty_report
+from .policy_capture import PolicyCaptureProxy
 from .rewards import subgoal_mean
 from .tito import TokenTrace
 
@@ -37,6 +38,7 @@ __all__ = [
     "DEFAULT_MAX_CONCURRENT_SESSIONS",
     "ORG_SESSION_LIMIT",
     "Dropped",
+    "PolicyCaptureProxy",
     "RunStopped",
     "SessionGate",
     "TaskDifficulty",
