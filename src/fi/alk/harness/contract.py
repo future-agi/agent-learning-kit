@@ -20,6 +20,7 @@ import re
 import shlex
 import threading
 import typing
+from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
@@ -367,6 +368,28 @@ class AmendmentRecord(BaseModel):
     text: str = ""
 
 
+class PromptSource(BaseModel):
+    """Lines of the agent's source that hold part of its prompt."""
+
+    path: str
+    start_line: int
+    end_line: int
+    # Optional role/step label (e.g. "coordinator", "billing", "greeting") for prompt chains.
+    label: str = ""
+    # Optional worker id this prompt slice belongs to in a multi-agent contract.
+    worker_id: str = ""
+    # Populated by the save when a prompt is split across multiple named parts.
+    text: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for field in ("label", "worker_id", "text"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
+
+
 class DeclaredWorker(BaseModel):
     """An agent the app hands work to, as its source declares it.
 
@@ -386,14 +409,21 @@ class DeclaredWorker(BaseModel):
     address_env: str = ""
     # The process that serves this worker alone, which the harness ends past its deadline; empty inside the app's one.
     process: str = ""
+    # Optional prompt/instructions for this child agent (copied from `prompt_from` when named).
+    instructions: str = ""
+    prompt_from: list[PromptSource] = Field(default_factory=list)
+    # Optional parent worker id (empty or "main" for a direct child of the coordinator).
+    parent: str = ""
+    # Optional downstream worker ids this worker delegates or transfers control to.
+    transitions: list[str] = Field(default_factory=list)
 
-
-class PromptSource(BaseModel):
-    """Lines of the agent's source that hold part of its prompt."""
-
-    path: str
-    start_line: int
-    end_line: int
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for field in ("instructions", "prompt_from", "parent", "transitions"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
 
 
 class RuleSource(BaseModel):
@@ -659,6 +689,51 @@ class LocalHttpAuth(BaseModel):
             raise ValueError("runtime_local_auth_name_collision")
 
 
+COMMAND_INPUT_FILE_PLACEHOLDER = "{{input_file}}"
+COMMAND_MESSAGE_PLACEHOLDER = "{{new_message_content}}"
+COMMAND_INPUT_FILENAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+_COMMAND_INPUT_FILENAME = re.compile(COMMAND_INPUT_FILENAME_PATTERN)
+_COMMAND_TEMPLATE_PATTERN = re.compile(
+    r"\{\{\s*(?:messages|new_message(?:_content)?|input_file)\s*\}\}"
+)
+
+
+class CommandInputMode(str, Enum):
+    STDIN_JSON = "stdin_json"
+    STDIN_TEXT = "stdin_text"
+    ARGV = "argv"
+    TEMP_FILE = "temp_file"
+
+
+class CommandInput(BaseModel):
+    """How ``subprocess_http_adapter`` delivers one turn's message to a ``kind='command'`` CLI."""
+
+    model_config = {"extra": "forbid"}
+    mode: CommandInputMode = Field(
+        default=CommandInputMode.STDIN_JSON,
+        description="How each turn is passed to the command: stdin_json (default ALK JSON on stdin), "
+        "stdin_text (raw user message on stdin), argv (replaces exact {{new_message_content}} argv token), "
+        "or temp_file (writes message to a private temp file and replaces exact {{input_file}} argv token).",
+    )
+    filename: str | None = Field(
+        default=None,
+        description="For temp_file mode only: basename for the per-turn input file (default 'input.txt').",
+    )
+
+    @property
+    def resolved_filename(self) -> str:
+        return self.filename or "input.txt"
+
+    @model_validator(mode="after")
+    def _validate_filename(self) -> "CommandInput":
+        if self.filename is not None:
+            if self.mode is not CommandInputMode.TEMP_FILE:
+                raise ValueError("runtime_command_input_filename_requires_temp_file")
+            if not _COMMAND_INPUT_FILENAME.fullmatch(self.filename):
+                raise ValueError("runtime_command_input_filename_invalid")
+        return self
+
+
 class RuntimeInterface(BaseModel):
     """The submitted runtime's existing conversational ingress.
 
@@ -671,15 +746,17 @@ class RuntimeInterface(BaseModel):
         default="",
         description="Generated chat supports http, callable, or command. Use callable only "
         "for a source-exported agent_callback. Use command only for a noninteractive "
-        "entrypoint consuming JSON stdin, ALK_USER_MESSAGE, or ALK_MESSAGES_JSON and "
-        "returning the chat response on stdout. Interactive CLIs, startup commands, ACP, "
-        "and WebSocket are not supported generated chat ingress.",
+        "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
+        "({{new_message_content}}), a file path argument ({{input_file}}), or "
+        "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the response on stdout. Interactive "
+        "CLIs, startup commands, ACP, and WebSocket are not supported generated chat ingress.",
     )
     protocol: str = Field(
         default="fi.alk",
         description="HTTP supports fi.alk, openai_chat, or json_template. Callable and "
-        "command bridges require fi.alk; they do not translate arbitrary stdin protocols. "
-        "Use json_template only for a source-owned HTTP JSON API, not ACP or WebSocket.",
+        "command bridges require fi.alk. Use command_input to declare stdin_json, stdin_text, "
+        "argv, or temp_file delivery for command bridges. Use json_template only for a "
+        "source-owned HTTP JSON API, not ACP or WebSocket.",
     )
     model: str | None = Field(
         default=None,
@@ -726,6 +803,11 @@ class RuntimeInterface(BaseModel):
     failure_rule: RuntimeHttpFailureRule | None = None
     setup_requests: list[RuntimeHttpSetupRequest] = Field(
         default_factory=list, max_length=8
+    )
+    command_input: CommandInput | None = Field(
+        default=None,
+        description="For kind='command' only: how each turn's input is passed to the command "
+        "(stdin_json default, stdin_text, argv with {{new_message_content}}, or temp_file with {{input_file}}).",
     )
 
     @field_validator("headers_template")
@@ -777,6 +859,8 @@ class RuntimeInterface(BaseModel):
 
     @model_validator(mode="after")
     def _complete(self) -> "RuntimeInterface":
+        if self.command_input is not None and self.kind != "command":
+            raise ValueError("runtime_command_input_requires_command_interface")
         if self.local_auth:
             if len(self.setup_secrets) >= 16:
                 raise ValueError("runtime_local_auth_setup_secret_limit")
@@ -887,6 +971,13 @@ class RuntimeInterface(BaseModel):
         if self.sse is not None and self.kind != "http":
             raise ValueError("runtime_sse_requires_http")
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_command_input(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if data.get("command_input") is None:
+            data.pop("command_input", None)
+        return data
 
 
 class RuntimeSecretFile(BaseModel):
@@ -1186,15 +1277,40 @@ class Runtime(BaseModel):
                 )
             ):
                 raise ValueError("runtime_additional_services_invalid")
-        if self.interface and self.interface.kind == "command" and any(
-            re.search(r"\{\{\s*(?:messages|new_message(?:_content)?)\s*\}\}", argument)
-            for argument in self.command
-        ):
-            raise ValueError(
-                "runtime_command_message_template_unsupported: command argv is literal. "
-                "Use a source-owned HTTP interface or a noninteractive command that reads "
-                "JSON stdin, ALK_USER_MESSAGE, or ALK_MESSAGES_JSON."
+        if self.interface and self.interface.kind == "command":
+            input_mode = (
+                self.interface.command_input.mode
+                if self.interface.command_input is not None
+                else CommandInputMode.STDIN_JSON
             )
+            expected_placeholder = (
+                COMMAND_INPUT_FILE_PLACEHOLDER
+                if input_mode is CommandInputMode.TEMP_FILE
+                else COMMAND_MESSAGE_PLACEHOLDER
+                if input_mode is CommandInputMode.ARGV
+                else None
+            )
+            matched_indices: list[int] = []
+            for index, argument in enumerate(self.command):
+                if expected_placeholder is not None and argument == expected_placeholder:
+                    if index == 0:
+                        raise ValueError(
+                            "runtime_command_template_launcher_forbidden: "
+                            "input placeholder cannot be command[0]"
+                        )
+                    matched_indices.append(index)
+                elif _COMMAND_TEMPLATE_PATTERN.search(argument):
+                    raise ValueError(
+                        "runtime_command_message_template_unsupported: command argv only "
+                        "supports an exact whole-token {{new_message_content}} (mode='argv') "
+                        "or {{input_file}} (mode='temp_file') argument, never substring "
+                        "interpolation or unconfigured templates."
+                    )
+            if expected_placeholder is not None and len(matched_indices) != 1:
+                raise ValueError(
+                    f"runtime_command_input_placeholder_required: command_input.mode="
+                    f"{input_mode.value} requires {expected_placeholder} as exactly one argv element"
+                )
         if self.execution == "native" and (self.compose_file or self.service):
             raise ValueError("runtime_selection_conflict: native cannot select Compose")
         if self.execution == "native" and not self.command:
@@ -1273,8 +1389,10 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
         "supports http with fi.alk, openai_chat, or json_template, and callable or command "
         "with fi.alk. Callable requires a source-exported agent_callback. Declare command "
-        "only for a proven noninteractive entrypoint consuming JSON stdin, ALK_USER_MESSAGE, "
-        "or ALK_MESSAGES_JSON and returning the chat response on stdout. An interactive CLI, "
+        "only for a proven noninteractive entrypoint consuming JSON/text stdin, an argv "
+        "prompt ({{new_message_content}} with command_input.mode='argv'), a file path "
+        "argument ({{input_file}} with command_input.mode='temp_file'), or ALK_USER_MESSAGE/"
+        "ALK_MESSAGES_JSON and returning the response on stdout. An interactive CLI, "
         "startup command, ACP, or WebSocket is not supported generated chat ingress. "
         "The declared interface must still pass a real chat readiness check."
     )
@@ -1816,6 +1934,8 @@ FREE_TEXT = (
     "ToolSpec.returns",
     "ToolEntry.notes",
     "Dependency.what",
+    "PromptSource.text",
+    "DeclaredWorker.instructions",
 )
 # A field that holds models is kept for itself, and its models' fields are classified in their
 # own right. A name without a dot is a whole technical model, every field of it kept.
@@ -1866,6 +1986,9 @@ KEPT_AS_WRITTEN = (
     "DeclaredWorker.binding",
     "DeclaredWorker.address_env",
     "DeclaredWorker.process",
+    "DeclaredWorker.prompt_from",
+    "DeclaredWorker.parent",
+    "DeclaredWorker.transitions",
     "ToolSpec.name",
     "ToolSpec.args",
     "ToolSpec.arg_types",
@@ -1916,7 +2039,11 @@ KEPT_AS_WRITTEN = (
     "Dependency.engine",
     "Dependency.version",
     "Dependency.reached",
-    "PromptSource",
+    "PromptSource.path",
+    "PromptSource.start_line",
+    "PromptSource.end_line",
+    "PromptSource.label",
+    "PromptSource.worker_id",
     "ModelSource",
     "Reached",
     "DataStore",
@@ -1930,6 +2057,7 @@ KEPT_AS_WRITTEN = (
     "CompletedToolFailureEvent",
     "CompletedToolRows",
     "LocalHttpAuth",
+    "CommandInput",
     "RuntimeHttpFailureRule",
     "RuntimeHttpSetupRequest",
     # The source's own tools server: an argv, a directory, a port and an environment variable's name, all
@@ -2205,6 +2333,11 @@ def validate_tool_workflow(contract: AgentContract) -> None:
     )
 
 
+MOST_WORKERS = 100
+MOST_PROMPT_PARTS = 100
+LARGEST_WORKER_INSTRUCTIONS = 64 * 1024
+
+
 def validate_contract(contract: AgentContract) -> list[str]:
     """Structural problems that make a contract unusable downstream.
 
@@ -2355,4 +2488,33 @@ def validate_contract(contract: AgentContract) -> list[str]:
             f"duplicate-worker-ids:{','.join(repeated)}: each worker is one agent of the app: "
             "merge the entries that are the same agent, or give each its own id."
         )
+    if len(contract.workers) > MOST_WORKERS:
+        problems.append(
+            f"too-many-workers:{len(contract.workers)}: name at most {MOST_WORKERS} workers, "
+            "the agents the app really hands work to."
+        )
+    if len(contract.system_prompt_from) > MOST_PROMPT_PARTS:
+        problems.append(
+            f"too-many-prompt-parts:{len(contract.system_prompt_from)}: name at most "
+            f"{MOST_PROMPT_PARTS} parts of the prompt."
+        )
+    referable = {"main"} | {
+        name.strip()
+        for worker in contract.workers
+        for name in (worker.id, worker.name)
+        if name.strip()
+    }
+    for index, worker in enumerate(contract.workers):
+        named = [one.strip() for one in (worker.parent, *worker.transitions) if one.strip()]
+        unknown = sorted({one for one in named if one not in referable})
+        if unknown:
+            problems.append(
+                f"worker[{index}]:unknown-workers:{','.join(unknown)}: parent and transitions name "
+                "another worker's id, or main for the agent that hands work out."
+            )
+        if len(worker.instructions.encode("utf-8")) > LARGEST_WORKER_INSTRUCTIONS:
+            problems.append(
+                f"worker[{index}]:instructions-too-long: name the lines its prompt is written in "
+                "with prompt_from instead."
+            )
     return problems

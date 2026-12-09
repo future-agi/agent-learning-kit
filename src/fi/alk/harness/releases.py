@@ -58,6 +58,7 @@ from .mcp_stdio_plan import (
     plan_stdio_servers,
     server_only_environment,
 )
+from .provider_import import ProfileCleaningRule
 
 ENVIRONMENT_RELEASE_SCHEMA = "futureagi.environment-release.v1"
 SUITE_RELEASE_SCHEMA = "futureagi.suite-release.v1"
@@ -751,6 +752,7 @@ class SuiteReleaseV1(_Strict):
 Connector = Literal[
     "livekit", "vapi", "retell", "retell_chat", "phone", "hosted_agent", "mcp_client"
 ]
+_PROVIDER_IMPORT_CONNECTORS = frozenset({"vapi", "retell", "retell_chat"})
 
 
 class AgentRef(_Strict):
@@ -766,6 +768,33 @@ class AgentRef(_Strict):
     provider_target_id: str = Field(min_length=1)
     # `provider_profile_digest` of the inspected, redacted provider agent.
     provider_digest: str = Field(pattern=_DIGEST_PATTERN)
+    provider_cleaning_rule: ProfileCleaningRule | None = None
+
+    @model_validator(mode="after")
+    def _provider_cleaning_rule_valid(self) -> "AgentRef":
+        if (
+            "provider_cleaning_rule" in self.model_fields_set
+            and self.provider_cleaning_rule is None
+        ):
+            raise ValueError(
+                "provider_cleaning_rule must not be null; omit it when unrecorded"
+            )
+        if (
+            self.provider_cleaning_rule is not None
+            and self.connector not in _PROVIDER_IMPORT_CONNECTORS
+        ):
+            raise ValueError(
+                f"provider_cleaning_rule applies only to provider connectors, not {self.connector}"
+            )
+        return self
+
+    @model_serializer(mode="wrap")
+    def _as_written(self, dump: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """A binding or manifest written without the rule stays without it, so it keeps its digest."""
+        core = dump(self)
+        if "provider_cleaning_rule" not in self.model_fields_set:
+            core.pop("provider_cleaning_rule", None)
+        return core
 
 
 class BindingMode(str, Enum):
@@ -3143,6 +3172,7 @@ def _compose_benchmark_bundle(
                             admission="per_tool",
                             request_binding=True,
                             profile_digest=binding.agent.provider_digest,
+                            profile_cleaning_rule=binding.agent.provider_cleaning_rule,
                         ).model_dump(mode="json")
                     }
                 ),
@@ -3615,6 +3645,7 @@ def compose_bundle(
                             admission="per_tool",
                             request_binding=True,
                             profile_digest=binding.agent.provider_digest,
+                            profile_cleaning_rule=binding.agent.provider_cleaning_rule,
                         ).model_dump(mode="json")
                     }
                 ),

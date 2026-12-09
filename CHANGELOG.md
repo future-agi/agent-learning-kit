@@ -4,6 +4,39 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Agent discovery (`fi.alk.harness.scan_walk`) now reports a multi-agent app as one parent agent. A
+  `langgraph.json` graph, a thin client or router coordinator, or a coordinator file (`orchestrator.py`,
+  `supervisor.py`, `coordinator.py`, `router.py`, `workflow.py`, `flow.py`) that reaches two or more agents in
+  the same project absorbs them, as does one that reaches agents in `sub_agents/`, `subagents/`, `workers/`,
+  `crews/` or `sub_crews/` folders. A plain `main.py`, `app.py` or `server.py` absorbs them only when it calls
+  into delegation: `create_supervisor`, `create_swarm`, `create_handoff_tool`, `handoff`, `as_tool`,
+  `AgentTool`, `AsyncSubAgent`, `CompiledSubAgent`, `Crew`, an AutoGen group chat or `Swarm`, a `transfer_to_*`
+  function, or a `handoffs=`, `sub_agents=`, `subagents=` or `async_subagents=` argument. Words in docstrings,
+  comments, log strings or variable names do not count. Sub-agents named by `graph_id` in a delegating file
+  (for example Deep Agents `AsyncSubAgent` specs) resolve to their `langgraph.json` graphs and are absorbed too.
+- Agent contracts can describe prompt chains. `PromptSource` takes optional `label`, `worker_id` and `text`,
+  and `DeclaredWorker` takes optional `instructions`, `prompt_from`, `parent` and `transitions`; unset fields
+  are left out of the saved contract. A contract names at most 100 workers and 100 prompt parts, and a worker's
+  `instructions` hold at most 64 KiB. The authored agent definition (`fi.alk.providers.agent`) now emits ordered
+  `behaviour` units per worker with its tools, transitions and unwrapped Python or YAML prompt text.
+
+- Agent discovery (`fi.alk.harness.scan_walk`) and credential discovery (`fi.alk.harness.credentials`)
+  now exclude test files and folders (`tests/`, `test/`, `conftest.py`, `test_*.py`, `*_test.py`) from
+  agent candidates, drop client-only helpers inside side folders when the same project has a candidate
+  outside side folders, ignore 34 operating-system, shell and runtime environment variables (such as
+  `USER`, `HOME`, `PATH`, `SHELL` and `VIRTUAL_ENV`) instead of asking for them as credentials, infer
+  default provider API keys for unkeyed SDK clients, chat models (`ChatOpenAI`, `ChatAnthropic`) and
+  frameworks (`openai_agents`, `claude_agent_sdk`) unless an explicit `api_key=` or Vertex AI mode is
+  configured, and count distinct tool names across `@tool`/`@function_tool` decorators, module-level
+  `TOOLS`/`tools` lists and `tools=[...]` call arguments.
+- Hosted authoring tools (`finish_build`, `check_health`, `prove_scenarios`, `submit_scenario`, `edit_scenario`,
+  `add_sub_goal`, `report_update`, composition/environment sealing) now run blocking proof and health checks in worker
+  threads via `fi.alk.harness.progress.run_blocking_with_progress` with bounded per-call budgets and periodic
+  keepalives so long builds (>600 s) stay responsive and refresh the stage idle timer without hiding hung steps.
+  Concurrent `proofs.json` and `written.jsonl` writes across parallel slice writers are now serialized with locks.
+- `set_modality` now refuses in a build that started from the agent's reading (the seeded contract), so the
+  build cannot switch between voice and chat after the platform read the agent. Read the agent again to change
+  its type. Asking for the type the contract already has still says so.
 - New async trainer SDK (`fi.alk.trainer_async`) and trainer adapters for TRL 1.19, veRL 0.9 and the Tinker cookbook
   0.8 (`fi.alk.trainer_adapters`, extras `trainer-trl`, `trainer-verl`, `trainer-tinker`). An ungraded or lost
   episode never moves an update. Each adapter caps its live sessions per process. The organisation's 20 live sessions
@@ -703,6 +736,11 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   id, `list_drafts` applies `to:`/`cc:`/`bcc:`/`subject:` and refuses other
   operators, and the Slack timeout criteria accept the channel read-back route
   (`tests/harness/test_mcp_capability_handlers.py`).
+- Agent discovery no longer takes a `pyproject.toml` that holds only tool settings (such as `[tool.pyright]`,
+  `[tool.ruff]` or a `[tool.uv.workspace]` root with no `[project]`) as a project. A subfolder agent with no project
+  file of its own now stays in its folder instead of claiming the repository root and the environment variables
+  of unrelated projects. A `pyproject.toml` with `[project]`, `[build-system]` or a packaging backend's `[tool.*]`
+  table still counts, as does one that is empty, unreadable or too large to inspect.
 
 ## v1.0.0-rc.1 — 2026-06-10
 
