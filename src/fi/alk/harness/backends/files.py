@@ -228,8 +228,8 @@ INTERNAL_REFUSAL = (
 
 def internal_read_rules() -> list[str]:
     """Claude Code's Read deny rules for the harness's own code, anchored like `secret_read_rules`, so its Grep and
-    Glob skip it wherever a search starts."""
-    return [f"Read(//{glob})" for glob in INTERNAL_GLOBS]
+    Glob skip it wherever a search starts: each folder, and everything inside it (`/**`)."""
+    return [rule for glob in INTERNAL_GLOBS for rule in (f"Read(//{glob})", f"Read(//{glob}/**)")]
 
 
 def internal_path(raw: str, cwd: Path | None = None) -> bool:

@@ -120,8 +120,9 @@ def test_the_agent_source_its_dependencies_and_the_workspace_stay_readable(tmp_p
 def test_claude_sessions_carry_the_harness_code_as_read_deny_rules():
     from fi.alk.harness.backends.files import internal_read_rules
 
-    assert "Read(//**/site-packages/fi/alk)" in internal_read_rules()
-    assert "Read(//**/alk-src/fi)" in internal_read_rules()
+    rules = internal_read_rules()
+    for folder in ("**/site-packages/fi/alk", "**/alk-src/fi", "**/alk-chat-src/fi"):
+        assert f"Read(//{folder})" in rules and f"Read(//{folder}/**)" in rules
 
 
 def test_an_empty_world_saves_for_a_tool_free_agent_that_does_not_converse(tmp_path):
@@ -176,3 +177,24 @@ def test_save_changes_while_building_points_at_finish_build_instead_of_resealing
     assert not said.get("is_error")
     assert "finish_build" in _said(said)
     assert resealed == []
+
+
+def test_a_real_re_prove_leaves_the_fingerprint_alone_so_the_stop_fires(tmp_path, monkeypatch):
+    """No stub of suite_health: every finish_build re-proves the real suite against its world.sqlite. A re-prove that
+    touched the fingerprinted files would reset the count on every call and the stop would never fire."""
+    from test_nudge_turn import _break_scenario
+
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=3)
+    _break_scenario(runtime.workspace, "case-1")
+    finish = _finish(runtime)
+    before = runtime._environment_fingerprint()
+
+    said = asyncio.run(finish.handler({}))
+
+    assert said["is_error"] and "case-1" in _said(said)
+    assert runtime._environment_fingerprint() == before
+    asyncio.run(finish.handler({}))
+    said = asyncio.run(finish.handler({}))
+    assert "the build has now stopped" in _said(said)
+    failure = json.loads((runtime.workspace / FAILURE_FILE).read_text(encoding="utf-8"))
+    assert failure["code"] == "build_finish_blocked"

@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from .backends import SessionSpec, tool, tool_server
 from .backends.files import secret_text
 from .config import chosen_model
-from .contract import AgentContract, is_data_free_conversation
+from .contract import AgentContract, holds_no_business_state
 from .session import Stage
 from .source_folder import agent_scope, in_agent_scope, saved_folder
 from .source_model import is_harness_table
@@ -342,7 +342,7 @@ async def author_invariants(
             contract.data_store.kind.strip().lower() if contract.data_store else ""
         )
         non_relational_store = store_kind in {"in_process", "none", "filesystem"}
-        if is_data_free_conversation(contract) or non_relational_store:
+        if holds_no_business_state(contract) or non_relational_store:
             state = await asyncio.to_thread(world.state)
             business_tables = {name for name in state if not is_harness_table(name)}
             if not business_tables:

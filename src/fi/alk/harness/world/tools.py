@@ -2405,7 +2405,7 @@ def world_tools(
                 )
         else:
             own = (
-                "\nWorld-data checks are not applicable to this empty conversational world."
+                "\nWorld-data checks are not applicable to this empty world: the agent holds no business data."
                 if holds_no_business_state(contract)
                 and not world.state()
                 and not world.handlers
