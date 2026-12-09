@@ -90,20 +90,39 @@ def _quote_string(value: str, *, where: str) -> str:
 def _sql_fragment(text: str, label: str, *, where: str) -> str:
     if "\x00" in text:
         raise AlembicSchemaError(f"{where}: NUL byte in {label}")
-    if ";" in text or "--" in text or "/*" in text or _DOLLAR_QUOTE_RE.search(text):
+    if _DOLLAR_QUOTE_RE.search(text):
         raise AlembicSchemaError(f"{where}: unsafe SQL token in {label}")
     quote: str | None = None
+    escape_string = False
     index = 0
     while index < len(text):
         ch = text[index]
         if quote is not None:
-            if ch == quote:
+            if escape_string and ch == "\\":
+                index += 1
+            elif ch == quote:
                 if index + 1 < len(text) and text[index + 1] == quote:
                     index += 1
                 else:
                     quote = None
+                    escape_string = False
+        elif (
+            ch in {"e", "E"}
+            and index + 1 < len(text)
+            and text[index + 1] == "'"
+            and (index == 0 or not (text[index - 1].isalnum() or text[index - 1] in {"_", "$"}))
+        ):
+            quote = "'"
+            escape_string = True
+            index += 1
         elif ch in {"'", '"'}:
             quote = ch
+        elif (
+            ch == ";"
+            or (ch == "-" and index + 1 < len(text) and text[index + 1] == "-")
+            or (ch == "/" and index + 1 < len(text) and text[index + 1] == "*")
+        ):
+            raise AlembicSchemaError(f"{where}: unsafe SQL token in {label}")
         index += 1
     if quote is not None:
         raise AlembicSchemaError(f"{where}: unbalanced quote in {label}")
@@ -1019,15 +1038,22 @@ class _RevisionTranslator:
         if "postgresql_where" in kwargs:
             w_node = _resolve_var(kwargs["postgresql_where"], env)
             if not (isinstance(w_node, ast.Constant) and w_node.value is None):
-                if (
-                    isinstance(w_node, ast.Call)
-                    and _call_tail(w_node) == "text"
-                    and len(w_node.args) == 1
-                    and not w_node.keywords
-                ):
-                    w_expr = _eval_str(w_node.args[0], env, where=where)
-                else:
-                    w_expr = _eval_str(w_node, env, where=where)
+                w_target = (
+                    w_node.args[0]
+                    if (
+                        isinstance(w_node, ast.Call)
+                        and _call_tail(w_node) == "text"
+                        and len(w_node.args) == 1
+                        and not w_node.keywords
+                    )
+                    else w_node
+                )
+                try:
+                    w_expr = _eval_str(w_target, env, where=where)
+                except AlembicSchemaError as exc:
+                    raise AlembicSchemaError(
+                        f"{where}: {label} postgresql_where only supports sa.text(...) or a string literal"
+                    ) from exc
                 w_expr = _sql_fragment(w_expr, f"{label} postgresql_where", where=where).strip()
                 if not w_expr:
                     raise AlembicSchemaError(f"{where}: empty {label} postgresql_where")

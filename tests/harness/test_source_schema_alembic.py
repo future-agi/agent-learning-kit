@@ -801,7 +801,7 @@ def test_unsupported_for_loops_fail_closed(tmp_path: Path, body: str) -> None:
 
 
 @pytest.mark.skipif(not os.environ.get("ALK_TEST_POSTGRES_DSN"), reason="ALK_TEST_POSTGRES_DSN not set")
-def test_a29_partial_index_executes_in_real_postgres(tmp_path: Path) -> None:
+def test_partial_index_executes_in_real_postgres(tmp_path: Path) -> None:
     import psycopg
 
     versions = _write_versions(
@@ -810,10 +810,10 @@ def test_a29_partial_index_executes_in_real_postgres(tmp_path: Path) -> None:
             "0001_trips.py": (
                 'revision = "0001"\ndown_revision = None\n'
                 "def upgrade():\n"
-                '    op.create_table("a29_trips", sa.Column("id", sa.String(36), primary_key=True), '
+                '    op.create_table("partial_idx_trips", sa.Column("id", sa.String(36), primary_key=True), '
                 'sa.Column("user_id", sa.String(36), nullable=False), '
                 'sa.Column("status", sa.String(24), nullable=False))\n'
-                '    op.create_index("ix_a29_one_active", "a29_trips", ["user_id"], unique=True, '
+                '    op.create_index("ix_partial_idx_one_active", "partial_idx_trips", ["user_id"], unique=True, '
                 'postgresql_where=sa.text("status IN (\'queued\', \'running\')"), '
                 'sqlite_where=sa.text("status IN (\'queued\', \'running\')"))\n'
             )
@@ -822,10 +822,10 @@ def test_a29_partial_index_executes_in_real_postgres(tmp_path: Path) -> None:
     [(_, sql)] = alembic_revision_sql(versions, root=tmp_path)
     dsn = os.environ["ALK_TEST_POSTGRES_DSN"]
     with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute('DROP TABLE IF EXISTS "a29_trips" CASCADE')
+        conn.execute('DROP TABLE IF EXISTS "partial_idx_trips" CASCADE')
         conn.execute(sql)
         row = conn.execute(
-            "SELECT indexdef FROM pg_indexes WHERE indexname = 'ix_a29_one_active'"
+            "SELECT indexdef FROM pg_indexes WHERE indexname = 'ix_partial_idx_one_active'"
         ).fetchone()
     assert row is not None and "WHERE" in row[0]
 
@@ -952,3 +952,69 @@ def test_fstring_snapshot_and_self_referential_rebind_and_loop_cap(tmp_path: Pat
     )
     with pytest.raises(AlembicSchemaError, match="loop iteration limit"):
         alembic_revision_sql(v3, root=tmp_path / "r3")
+
+
+def test_sql_fragment_allows_quoted_tokens_and_rejects_escape_smuggling(tmp_path: Path) -> None:
+    versions = _write_versions(
+        tmp_path / "quoted_ok",
+        {
+            "001.py": (
+                'revision = "001"\ndown_revision = None\n'
+                "def upgrade():\n"
+                '    op.create_table(\n'
+                '        "notes",\n'
+                '        sa.Column("a", sa.Text(), server_default=sa.text("\'a;b\'")),\n'
+                '        sa.Column("b", sa.Text(), server_default=sa.text("\'a--b/*c*/\'")),\n'
+                '        sa.Column("c", sa.Text(), server_default=sa.text("E\'it\\\\\'s;ok\'")),\n'
+                '        sa.CheckConstraint("a <> \'x;y\'"),\n'
+                "    )\n"
+                '    op.create_index(\n'
+                '        "ix_notes_a", "notes", ["a"],\n'
+                '        postgresql_where=sa.text("a <> \'a;b\' AND \\"a\\" <> \'c--d\'"),\n'
+                "    )\n"
+            )
+        },
+    )
+    [(_, sql)] = alembic_revision_sql(versions, root=tmp_path / "quoted_ok")
+    assert "DEFAULT 'a;b'" in sql
+    assert "DEFAULT 'a--b/*c*/'" in sql
+    assert "DEFAULT E'it\\'s;ok'" in sql
+    assert "CHECK (a <> 'x;y')" in sql
+    assert "WHERE (a <> 'a;b' AND \"a\" <> 'c--d')" in sql
+
+    smuggle = _write_versions(
+        tmp_path / "escape_smuggle",
+        {
+            "001.py": (
+                'revision = "001"\ndown_revision = None\n'
+                "def upgrade():\n"
+                '    op.create_table(\n'
+                '        "t",\n'
+                '        sa.Column("c", sa.Text(), server_default=sa.text("E\'a\\\\\'\'; DROP TABLE t --\'")),\n'
+                "    )\n"
+            )
+        },
+    )
+    with pytest.raises(AlembicSchemaError, match="unsafe SQL token"):
+        alembic_revision_sql(smuggle, root=tmp_path / "escape_smuggle")
+
+
+def test_postgresql_where_non_text_expression_has_clear_error(tmp_path: Path) -> None:
+    versions = _write_versions(
+        tmp_path,
+        {
+            "001.py": (
+                'revision = "001"\ndown_revision = None\n'
+                "def upgrade():\n"
+                '    op.create_index(\n'
+                '        "ix_t", "t", ["c"],\n'
+                '        postgresql_where=sa.column("deleted_at").is_(None),\n'
+                "    )\n"
+            )
+        },
+    )
+    with pytest.raises(
+        AlembicSchemaError,
+        match=r"postgresql_where only supports sa\.text\(\.\.\.\) or a string literal",
+    ):
+        alembic_revision_sql(versions, root=tmp_path)
