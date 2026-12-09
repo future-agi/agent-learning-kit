@@ -261,15 +261,50 @@ _JS_IDENT = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 _JS_MODULE_PART = re.compile(r"^[\w$@-]+$")
 
 
+_REGEX_PREDECESSORS = frozenset("=([{,:!&|?;}\n")
+
+
+def _prev_non_ws_char(text: str, pos: int) -> str:
+    k = pos - 1
+    while k >= 0 and text[k] in " \t":
+        k -= 1
+    return "" if k < 0 else text[k]
+
+
+def _scan_regex_literal(text: str, start: int) -> int | None:
+    """If ``text[start]`` begins a single-line JS regex literal ``/.../``, return index past closing ``/``."""
+    n = len(text)
+    j = start + 1
+    in_class = False
+    while j < n:
+        cur = text[j]
+        if cur == "\n":
+            return None
+        if cur == "\\" and j + 1 < n:
+            if text[j + 1] == "\n":
+                return None
+            j += 2
+            continue
+        if cur == "[":
+            in_class = True
+        elif cur == "]":
+            in_class = False
+        elif cur == "/" and not in_class:
+            return j + 1
+        j += 1
+    return None
+
+
 def _strip_js_comments(text: str) -> str:
     """Remove // and /* */ comments while preserving string literals and newlines.
 
     Line endings are normalized to LF first so CRLF continuations cannot split across lines.
-    Single- and double-quoted strings that hit an unescaped newline or EOF without closing
-    rewind to the character after the opening quote so a stray apostrophe in JSX text or a
-    quote in a regex literal never swallows same-line ``/*`` or ``//`` comments. Multiline
-    template-literal and escaped-continuation lines are indented after newlines so embedded
-    text cannot forge column-0 declarations.
+    Regex literals (``/.../``) are skipped so quotes inside them never open strings; quotes
+    immediately following an identifier character (e.g. JSX apostrophes like ``Don't``) are
+    treated as plain text; and unclosed single/double-quoted strings rewind so stray quotes
+    never swallow same-line ``/*`` or ``//`` comments. Multiline template-literal and
+    escaped-continuation lines are indented after newlines so embedded text cannot forge
+    column-0 declarations.
     """
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     out: list[str] = []
@@ -278,6 +313,10 @@ def _strip_js_comments(text: str) -> str:
     while i < n:
         ch = text[i]
         if ch in ("'", '"'):
+            if i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_$"):
+                out.append(ch)
+                i += 1
+                continue
             quote = ch
             buf = [ch]
             j = i + 1
@@ -338,6 +377,14 @@ def _strip_js_comments(text: str) -> str:
                     out.append("\n")
                 i += 1
             continue
+        if ch == "/":
+            prev = _prev_non_ws_char(text, i)
+            if prev == "" or prev in _REGEX_PREDECESSORS:
+                end = _scan_regex_literal(text, i)
+                if end is not None:
+                    out.append(text[i:end])
+                    i = end
+                    continue
         out.append(ch)
         i += 1
     return "".join(out)

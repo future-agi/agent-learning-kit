@@ -217,12 +217,14 @@ def test_double_slash_inside_string_does_not_hide_later_declaration(tmp_path: Pa
         ("src/tools.ts", "// export function makeTools() { return 'lookup_item'; }\n", "tools", "makeTools", "lookup_item"),
         # Callable only in /* */ comment
         ("src/tools.ts", "/* export function makeTools() { return 'lookup_item'; } */\n", "tools", "makeTools", "lookup_item"),
-        # Stray apostrophe in JSX text followed by commented-out declaration (next line & same line)
+        # Stray apostrophe in JSX text followed by commented-out declaration (next line, same line, and quote inside comment)
         ("src/tools.tsx", "const X = () => <p>Don't</p>;\n/*\nexport function makeTools() {}\nlookup_item\n*/\n", "tools", "makeTools", "lookup_item"),
         ("src/tools.tsx", "const X = () => <p>Don't</p>; /*\nexport function makeTools() {}\nlookup_item\n*/\n", "tools", "makeTools", "lookup_item"),
-        # Quote inside regex literal followed by commented-out declaration (next line & same line)
+        ("src/tools.tsx", "const X = () => <p>Don't</p>; /* don't use\nexport function makeTools() {}\nlookup_item\n*/\n", "tools", "makeTools", "lookup_item"),
+        # Quote inside regex literal followed by commented-out declaration (next line, same line, and quote inside comment)
         ("src/tools.ts", 'const re = /"/;\n/*\nexport function makeTools() {}\nlookup_item\n*/\n', "tools", "makeTools", "lookup_item"),
         ("src/tools.ts", 'const re = /"/; /*\nexport function makeTools() {}\nlookup_item\n*/\n', "tools", "makeTools", "lookup_item"),
+        ("src/tools.ts", 'const re = /"/; /* see "x"\nexport function makeTools() {}\nlookup_item\n*/\n', "tools", "makeTools", "lookup_item"),
         # Fake declaration inside a multiline template literal or LF/CRLF escaped string continuations
         ("src/tools.ts", "const s = `\nexport function makeTools() {}\nlookup_item`;\n", "tools", "makeTools", "lookup_item"),
         ("src/tools.ts", 'const s = "\\\nexport function makeTools() {} lookup_item";\n', "tools", "makeTools", "lookup_item"),
