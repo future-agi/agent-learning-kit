@@ -2579,6 +2579,9 @@ class BrowserSession:
         enable_accessibility: bool = False,
         egress_proxy: Any = None,
         spki_pin: str | None = None,
+        transport_factory: Callable[[], CdpTransport] | None = None,
+        on_reset: Callable[[], CdpTransport] | None = None,
+        isolated_context_supported: bool = True,
     ) -> None:
         self.work_dir = Path(work_dir)
         self.browser_dir = self.work_dir / "browser"
@@ -2598,6 +2601,10 @@ class BrowserSession:
         self._enable_accessibility = bool(enable_accessibility)
         self._egress_proxy = egress_proxy
         self._spki_pin = str(spki_pin or "").strip() or None
+        self._transport_factory = transport_factory
+        self._on_reset = on_reset
+        self._isolated_context_supported = bool(isolated_context_supported)
+        self._context_mode: str = "isolated"
         self.headless = headless
         self.display = display
         self.xauthority = xauthority
@@ -2653,6 +2660,14 @@ class BrowserSession:
         self._fired_fetch_faults: list[dict[str, Any]] = []
         self._fetch_listener_attached = False
         self._read_only_writes_override: bool | None = None
+
+    @property
+    def is_remote(self) -> bool:
+        return self._transport_factory is not None
+
+    @property
+    def context_mode(self) -> str:
+        return self._context_mode
 
     @property
     def proxy(self) -> CdpProxy:

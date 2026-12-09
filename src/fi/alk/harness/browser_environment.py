@@ -28,8 +28,9 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from .contract import AgentContract, how_it_runs
@@ -54,6 +55,13 @@ BROWSER_SITE_NOT_IN_EGRESS = "browser_site_not_in_egress"
 DESKTOP_CONFIG_INVALID = "desktop_environment_invalid"
 BROWSER_HOST_OVERRIDES_INVALID = "browser_host_overrides_invalid"
 BROWSER_FLAGS_INVALID = "browser_flags_invalid"
+REMOTE_BROWSER = "remote_browser"
+BROWSER_EGRESS_POLICY = "browser_egress_policy"
+BROWSER_ALLOWED_WRITE_PATTERNS = "browser_allowed_write_patterns"
+BROWSER_REMOTE_INVALID = "browser_remote_invalid"
+BROWSER_REMOTE_PROVIDER_UNKNOWN = "browser_remote_provider_unknown"
+BROWSER_REMOTE_CONFLICT = "browser_remote_conflict"
+HARD_SESSION_CEILING_S = 1800
 
 DEFAULT_VIEWPORT_WIDTH = 1280
 DEFAULT_VIEWPORT_HEIGHT = 800
@@ -68,6 +76,37 @@ _HOST = re.compile(rf"(?:\*\.)?{_LABEL}(?:\.{_LABEL})*", re.IGNORECASE | re.ASCI
 # A browser reads a host as an IPv4 address when its last label is a number (decimal, octal or
 # `0x` hex), as the URL standard does: `0x7f000001` is 127.0.0.1. Such a host is never a site.
 _NUMBER_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*", re.IGNORECASE | re.ASCII)
+
+
+class BrowserEgressPolicy(str, Enum):
+    STRICT = "strict"
+    TOP_LEVEL_AND_SUBRESOURCES = "top_level_and_subresources"
+    OPEN_READ_ONLY = "open_read_only"
+
+
+class ProxyMode(str, Enum):
+    NONE = "none"
+    PROVIDER_RESIDENTIAL = "provider_residential"
+    BYO = "byo"
+
+
+@dataclass(frozen=True)
+class RemoteBrowserConfig:
+    """Resolved cloud/remote browser configuration (PNG capture only per K2)."""
+
+    provider: str
+    credential_alias: str
+    project_id: str | None = None
+    endpoint: str | None = None
+    session_timeout_s: int = 600
+    stealth: Literal["off", "basic", "advanced"] = "basic"
+    verified: bool = False
+    proxy_mode: ProxyMode = ProxyMode.NONE
+    proxy_country: str | None = None
+    proxy_url_alias: str | None = None
+    solve_captcha: bool = False
+    record_session: bool = True
+    block_heavy_media: bool = True
 
 
 @dataclass(frozen=True)
@@ -93,14 +132,29 @@ class SurfaceConfig:
     viewport_width: int = DEFAULT_VIEWPORT_WIDTH
     viewport_height: int = DEFAULT_VIEWPORT_HEIGHT
     first_page: str | None = None
+    remote: RemoteBrowserConfig | None = None
+    egress_policy: BrowserEgressPolicy = BrowserEgressPolicy.STRICT
+    allowed_write_patterns: tuple[str, ...] = ()
 
     @property
     def has_browser(self) -> bool:
-        return bool(self.allowed_sites) or self.local_world or self.desktop.enabled
+        return (
+            bool(self.allowed_sites)
+            or self.local_world
+            or self.desktop.enabled
+            or self.remote is not None
+        )
 
     @property
     def has_desktop(self) -> bool:
         return self.desktop.enabled
+
+
+def remote_browser_config(
+    metadata: Mapping[str, Any] | None,
+) -> RemoteBrowserConfig | None:
+    """Parse and validate ``metadata.remote_browser`` (implemented by W2-2)."""
+    raise NotImplementedError
 
 
 class SitesProblem(ValueError):

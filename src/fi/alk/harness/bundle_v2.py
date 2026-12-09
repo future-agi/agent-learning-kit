@@ -129,6 +129,9 @@ class SecretPurpose(str, Enum):
     OBSERVABILITY_EXPORT = "observability_export"
     # The outside trainer's key (RL path B): read only by the policy relay, never by a customer process.
     POLICY_ENDPOINT = "policy_endpoint"
+    # Harness-only credentials for remote browser providers and URL-to-Gym capture login; never exposed to agents.
+    BROWSER_PROVIDER = "browser_provider"
+    TARGET_SITE_LOGIN = "target_site_login"
 
 
 # §0 (v1.8): a process `name` is path-joined into `/work/build/<name>/` and
