@@ -8722,11 +8722,17 @@ def _clone_or_reset_world(
 
     store_by_process = _store_by_process_name(manifest)
     baseline_by_process = {record.process_name: record for record in baseline.stores}
-    # When `in_place` is True, existing per-world processes were kept alive, so any failure
-    # during `_seal_world_store` must still report them in `partial_handles` rather than
-    # dropping them from `_world_handles` and orphaning their listening ports.
+    # When `in_place` is True, kept per-world processes (excluding any `agent_process_names`
+    # already terminated above) stay alive, so any failure during `_seal_world_store` must still
+    # report them in `partial_handles` rather than dropping them from `_world_handles` and
+    # orphaning their listening ports — while never re-injecting terminated agent handles.
+    kept_existing = {
+        name: handle
+        for name, handle in existing_handles.items()
+        if name not in agent_process_names
+    }
     new_handles: dict[str, SpawnedWorldProcess] = (
-        {**existing_handles, **job_shared_handles}
+        {**kept_existing, **job_shared_handles}
         if in_place
         else dict(job_shared_handles)
     )
