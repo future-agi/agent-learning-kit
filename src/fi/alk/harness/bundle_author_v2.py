@@ -1101,16 +1101,22 @@ def _alembic_source_schemas(
     # shortcut: SQLite-targeted Alembic not adopted, upgrade when a SQLite+Alembic repo needs it
     if "sqlite" in kind.lower():
         return []
+    first_error: AlembicSchemaError | None = None
     for versions in _alembic_versions_candidates(source, contract):
         try:
             translated = alembic_revision_sql(versions, root=source)
         except AlembicSchemaError as exc:
-            raise BundleAuthorError(f"source_schema_alembic_unsupported: {exc}") from exc
+            first_error = first_error or exc
+            continue
         if translated:
             return [
                 _SourceSchemaArtifact(relative_path=relpath, sql=sql)
                 for relpath, sql in translated
             ]
+    if first_error is not None:
+        raise BundleAuthorError(
+            f"source_schema_alembic_unsupported: {first_error}"
+        ) from first_error
     return []
 
 

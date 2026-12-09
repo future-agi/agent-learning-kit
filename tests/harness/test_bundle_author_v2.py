@@ -11292,6 +11292,10 @@ def test_alembic_source_schema_discovery_forms(tmp_path: Path, schema_from: str)
     (repo / "alembic" / "env.py").write_text("# alembic env\n", encoding="utf-8")
     (repo / "app").mkdir(parents=True, exist_ok=True)
     (repo / "app" / "models.py").write_text("class User:\n    pass\n", encoding="utf-8")
+    (repo / "app" / "big_generated.py").write_text(
+        ("# " + "x" * 100 + "\n") * 2000, encoding="utf-8"
+    )
+    (repo / "app" / "version.py").write_text("revision = get_rev()\n", encoding="utf-8")
     (repo / "README.md").write_text("```sql\nCREATE TABLE readme_only (id INT);\n```\n", encoding="utf-8")
     contract = {"data_store": {"kind": "postgres", "schema_from": schema_from}}
     artifacts = _source_schema_artifacts(repo, contract=contract)
