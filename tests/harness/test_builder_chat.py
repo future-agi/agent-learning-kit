@@ -6698,41 +6698,23 @@ def test_async_progress_bridge_requires_running_loop_unless_explicit():
         loop.close()
 
 
-def test_journal_scenario_concurrent_writers_do_not_interleave(tmp_path, monkeypatch):
+def test_journal_scenario_concurrent_writers_do_not_interleave(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
-    import threading
 
-    from fi.alk.harness import scenario_tools
     from fi.alk.harness.scenario import Scenario
     from fi.alk.harness.scenario_tools import JOURNAL, journal_scenario, journalled
-
-    real_lock = scenario_tools._JOURNAL_LOCK
-    lock_entries = 0
-    counter_lock = threading.Lock()
-
-    class _CountingLock:
-        def __enter__(self):
-            nonlocal lock_entries
-            real_lock.acquire()
-            with counter_lock:
-                lock_entries += 1
-
-        def __exit__(self, *exc):
-            real_lock.release()
-
-    monkeypatch.setattr(scenario_tools, "_JOURNAL_LOCK", _CountingLock())
 
     def _make_scenario(idx: int) -> Scenario:
         return Scenario.model_validate(
             {
                 "name": f"case-{idx}",
                 "kind": "happy_path",
-                "persona": {"name": f"User {idx}", "goal": f"Goal {idx} " + ("x" * 16000), "tone": "calm"},
-                "opening": f"Hello from scenario {idx}",
-                "setup": [],
-                "ready_check": "return True",
+                "persona": {"name": f"User {idx}", "personality": "calm"},
+                "instruction": f"Hello from scenario {idx} " + ("x" * 16000),
+                "setup_code": "",
+                "ready_code": "return True",
                 "solution": [],
-                "check": "return True",
+                "tests": "",
                 "sub_goals": [],
                 "negative_controls": [],
             }
@@ -6747,12 +6729,33 @@ def test_journal_scenario_concurrent_writers_do_not_interleave(tmp_path, monkeyp
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(_write_one, range(total)))
 
-    assert lock_entries == total
     raw_lines = (tmp_path / JOURNAL).read_text(encoding="utf-8").splitlines()
     expected_lines = total + sum(1 for idx in range(total) if idx % 5 == 0)
     assert len(raw_lines) == expected_lines
+
     parsed = [json.loads(line) for line in raw_lines]
-    assert len(parsed) == expected_lines
+    dropped_by_name: dict[str, dict] = {}
+    scenarios_by_name: dict[str, dict] = {}
+    for pos, entry in enumerate(parsed):
+        if "dropped" in entry:
+            dropped_by_name[entry["dropped"]] = entry
+            # A rename writes its dropped line and replacement scenario in one locked write.
+            assert pos + 1 < len(parsed)
+            assert "name" in parsed[pos + 1]
+        else:
+            scenarios_by_name[entry["name"]] = entry
+
+    assert set(dropped_by_name) == {f"case-{idx + 1000}" for idx in range(0, total, 5)}
+    for idx in range(0, total, 5):
+        was = dropped_by_name[f"case-{idx + 1000}"]["was"]
+        assert was["name"] == f"case-{idx + 1000}"
+        assert was["instruction"] == f"Hello from scenario {idx + 1000} " + ("x" * 16000)
+
+    assert set(scenarios_by_name) == {f"case-{idx}" for idx in range(total)}
+    for idx in range(total):
+        entry = scenarios_by_name[f"case-{idx}"]
+        assert entry["instruction"] == f"Hello from scenario {idx} " + ("x" * 16000)
+        assert Scenario.model_validate(entry).name == f"case-{idx}"
 
     recovered = {one.name for one in journalled(tmp_path)}
     assert recovered == {f"case-{idx}" for idx in range(total)}
@@ -7256,7 +7259,7 @@ def test_step_guard_healthy_in_flight_call_is_never_abandoned_on_late_reruns():
         assert guard.is_running()
 
         # Two late reruns > grace_seconds apart: neither may start the abandonment clock.
-        with pytest.raises(StepInFlightError, match="still running") as exc_info_1:
+        with pytest.raises(StepInFlightError, match="still running"):
             await run_blocking_with_progress(
                 slow_healthy,
                 "second",
@@ -7264,10 +7267,9 @@ def test_step_guard_healthy_in_flight_call_is_never_abandoned_on_late_reruns():
                 keepalive_interval=0.0,
                 guard=guard,
             )
-        assert exc_info_1.value.abandoned is False
 
         await asyncio.sleep(0.08)
-        with pytest.raises(StepInFlightError, match="still running") as exc_info_2:
+        with pytest.raises(StepInFlightError, match="still running"):
             await run_blocking_with_progress(
                 slow_healthy,
                 "third",
@@ -7275,7 +7277,6 @@ def test_step_guard_healthy_in_flight_call_is_never_abandoned_on_late_reruns():
                 keepalive_interval=0.0,
                 guard=guard,
             )
-        assert exc_info_2.value.abandoned is False
 
         release.set()
         assert await task == "ok:first"
@@ -7331,14 +7332,13 @@ def test_step_guard_cancelled_hung_call_is_marked_abandoned_after_budget_and_gra
         events_at_cancel = len(events)
         assert guard.is_running()
 
-        with pytest.raises(StepInFlightError, match="still running") as exc_info:
+        with pytest.raises(StepInFlightError, match="still running"):
             await run_blocking_with_progress(
                 hung_seal,
                 max_duration_seconds=1.0,
                 keepalive_interval=0.0,
                 guard=guard,
             )
-        assert exc_info.value.abandoned is False
 
         await asyncio.sleep(0.18)
         assert len(events) == events_at_cancel
@@ -7420,7 +7420,57 @@ def test_step_guard_cancelled_healthy_call_finishing_before_deadline_is_never_ab
     finally:
         release.set()
 
-    try:
-        asyncio.run(exercise())
-    finally:
-        release.set()
+
+def test_stage_open_seal_abandon_writes_failure_file_and_exits_cleanly(tmp_path, monkeypatch, capsys):
+    from fi.alk.harness import hosted_chat_entrypoint
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.progress import StepAbandonedError
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, False))
+    monkeypatch.setattr(hosted_chat_entrypoint, "load_contract", lambda _ws: object())
+    queued = [
+        {
+            "sequence": 1,
+            "message_id": "cmd-open-abandon",
+            "kind": "continue",
+            "payload": {"content": "start"},
+        }
+    ]
+
+    async def fake_commands():
+        return queued
+
+    async def fake_status():
+        return {"state": "running"}
+
+    monkeypatch.setattr(client, "commands", fake_commands, raising=False)
+    monkeypatch.setattr(client, "status", fake_status, raising=False)
+
+    async def always_abandoned(*args, **kwargs):
+        raise StepAbandonedError("Previous environment seal is stuck and cannot be stopped; retry the build.")
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", always_abandoned)
+
+    asyncio.run(runtime.run())
+
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "Traceback" not in captured.out
+    assert runtime.stopping.is_set()
+
+    failure_path = runtime.workspace / FAILURE_FILE
+    assert failure_path.is_file()
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    assert failure["code"] == "step_abandoned"
+    assert failure["retryable"] is True
+
+    chat_errors = [
+        ev for ev in client.events
+        if ev.get("kind") == "assistant_message"
+    ]
+    assert len(chat_errors) == 1
+    assert (chat_errors[0].get("payload") or {}).get("error") == "step_abandoned"
+    completed = [ev for ev in client.events if ev.get("kind") == "turn_completed"]
+    assert len(completed) == 1
+    assert (completed[0].get("payload") or {}).get("outcome") == "failed"

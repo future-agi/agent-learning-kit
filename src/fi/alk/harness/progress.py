@@ -157,10 +157,6 @@ async def active_progress(
 class StepInFlightError(RuntimeError):
     """Raised when a worker thread for a mutating step is still alive."""
 
-    def __init__(self, message: str, *, abandoned: bool = False) -> None:
-        super().__init__(message)
-        self.abandoned = abandoned
-
 
 class StepAbandonedError(RuntimeError):
     """Raised when an abandoned worker thread remains stuck past the grace period."""
@@ -206,16 +202,14 @@ class StepGuard:
             if self._active_done is not None and not self._active_done.is_set():
                 if self._abandoned_at is None:
                     raise StepInFlightError(
-                        f"Previous {self._label} is still running; wait a moment and try again.",
-                        abandoned=False,
+                        f"Previous {self._label} is still running; wait a moment and try again."
                     )
                 if time.monotonic() - self._abandoned_at >= self._grace_seconds:
                     raise StepAbandonedError(
                         f"Previous {self._label} is stuck and cannot be stopped; retry the build."
                     )
                 raise StepInFlightError(
-                    f"Previous {self._label} is still stopping; wait a moment and try again.",
-                    abandoned=True,
+                    f"Previous {self._label} is still stopping; wait a moment and try again."
                 )
             self._abandoned_at = None
             done = threading.Event()
@@ -255,9 +249,8 @@ def suite_budget_seconds(
     """Scale a whole-suite timeout budget with scenario count, capped below stage/platform limits."""
     count = max(0, int(item_count))
     cap = suite_budget_cap_seconds(min_seconds=min_seconds) if max_seconds is None else max_seconds
-    floor = min(min_seconds, cap)
     scaled = base_seconds + count * per_item_seconds
-    return min(cap, max(floor, scaled))
+    return min(cap, max(min_seconds, scaled))
 
 
 def tool_error_result(message: str) -> dict[str, Any]:

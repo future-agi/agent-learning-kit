@@ -1044,7 +1044,8 @@ class HostedChatRuntime:
                         )
                     except StepAbandonedError as exc:
                         await self._fail_on_seal_timeout(exc, code="step_abandoned")
-                        raise RuntimeError(str(exc)) from exc
+                        self.stopping.set()
+                        raise
                     except Exception as exc:  # noqa: BLE001 - the world stage opens without it; it is tried again after a turn, at finish_build and at the next opening
                         from .seed_contract import print_trace
 
@@ -3293,6 +3294,20 @@ class HostedChatRuntime:
                     turn,
                     command_sequence=sequence,
                 )
+        except StepAbandonedError:
+            await queue.put(None)
+            await pump
+            ending = self._end_turn(message_id, "failed")
+            self._journal_unsuccessful(journal, message_id)
+            await self._checkpoint()
+            await self.client.emit(
+                "turn_completed",
+                stage=self.conversation.stage_name,
+                invocation_id=invocation_id,
+                payload=ending,
+                acknowledge_through=sequence,
+            )
+            return
         except Exception as exc:  # noqa: BLE001 - turn boundary reports provider/tool failures.
             traceback.print_exc()
             await queue.put(None)
