@@ -42,7 +42,11 @@ from .episode_driver import (
 from .folder import apply_setup, check_ready
 from .hosted_scheduler import SubGoalResult, apply_surface_task_setup
 from .judge import UNMEASURED
-from .run.grade import evaluate_surface_verifiers, grade_surface
+from .run.grade import (
+    evaluate_surface_verifiers,
+    grade_surface,
+    pre_agent_dom_snapshot,
+)
 from .scenario import Scenario
 from .scenario_source import _CompiledScenario
 from .terminal_verdict import Decision, Status, decide, reward_for
@@ -207,6 +211,7 @@ class CuaEpisode:
         self._checkpoints: dict[str, dict[str, Any]] = {}
         self._writer = ContentAddressedTrajectoryWriter(trajectory_dir)
         self._baseline_snapshot: world_snapshot.Snapshot | None = None
+        self._pre_dom_snap: dict[str, Any] | None = None
 
         self._bootstrap_episode()
 
@@ -280,6 +285,13 @@ class CuaEpisode:
                         world=self.world,
                     )
                 )
+
+        if self.surface_task is not None:
+            self._pre_dom_snap = pre_agent_dom_snapshot(
+                self.surface_task,
+                browser=self._browser_session() if self.mode == "browser" else None,
+                desktop=self._desktop_session() if self.mode == "desktop" else None,
+            )
 
         if hasattr(self.world, "state"):
             try:
@@ -744,6 +756,7 @@ class CuaEpisode:
                 timeline_steps=self._timeline_steps,
                 transcript="",
                 visual_evaluator=self._visual_evaluator,
+                pre_browser_snap=self._pre_dom_snap,
             )
             self._last_guards = dict(surface_grade.guards)
 
@@ -769,6 +782,17 @@ class CuaEpisode:
                     "no measurable verifiers or deterministic scenario sub-goals configured",
                     self.provenance,
                 )
+
+            # Propagate failed / unmeasured deterministic CUA invariants (T3, T4, T5, T6, T9)
+            # so RL reward reflects invariant violations just like hosted_scheduler.
+            for inv_sg in surface_grade.sub_goals:
+                if (
+                    inv_sg.name.startswith("surface_verifier:")
+                    or inv_sg.name == "cua_safety_guards"
+                ):
+                    continue
+                if inv_sg.held is not True:
+                    sub_goals.append(inv_sg)
 
             if not surface_grade.guards.get("passed_guards", True):
                 sub_goals.append(

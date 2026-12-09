@@ -400,3 +400,143 @@ def test_compose_bundle_wires_surface_workspaces_identically_to_author_bundle_v2
         "desktop": "desktop",
         "downloads": "downloads",
     }
+
+
+def _make_schema_validated_world():
+    from fi.alk.harness.bindings import BoundResult, operation_problems
+    from fi.alk.harness.releases import ToolDefinition
+
+    tools = [
+        ToolDefinition(
+            name="accept_review",
+            description="Accept a review by integer id.",
+            mutates_state=True,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "review_id": {"type": "integer"},
+                    "score": {"type": "number"},
+                    "notify": {"type": "boolean"},
+                    "note": {"type": "string"},
+                },
+                "required": ["review_id"],
+                "additionalProperties": False,
+            },
+        )
+    ]
+
+    class _FakeWorld:
+        database_url = "postgresql://unused"
+        environment_tools = tools
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        def call(self, tool_name: str, arguments: dict[str, object]) -> BoundResult:
+            self.calls.append((tool_name, dict(arguments)))
+            tool_def = next(t for t in self.environment_tools if t.name == tool_name)
+            problems = operation_problems(tool_def, arguments)
+            if problems:
+                err = f"{tool_name} does not take these arguments: {'; '.join(problems)}"
+                return BoundResult(status="refused", content=err, error=err)
+            payload = {"accepted": arguments}
+            return BoundResult(status="ok", content=json.dumps(payload), result=payload)
+
+        def close(self) -> None:
+            return None
+
+    return _FakeWorld()
+
+
+def test_form_string_ids_are_coerced_to_schema_integers(tmp_path: Path) -> None:
+    from starlette.testclient import TestClient
+
+    from fi.alk.harness.releases import SITE_KEY_HEADER
+    from fi.alk.harness.site_server import build_app
+
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    (site_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    world = _make_schema_validated_world()
+    app = build_app(
+        world,  # type: ignore[arg-type]
+        site_dir=site_dir,
+        site_key="test-key",
+        on_direct_access=lambda *_a: None,
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/accept_review",
+            headers={SITE_KEY_HEADER: "test-key"},
+            json={
+                "review_id": "0",
+                "score": "4.5",
+                "notify": "true",
+                "note": "123",
+            },
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["result"]["accepted"] == {
+        "review_id": 0,
+        "score": 4.5,
+        "notify": True,
+        "note": "123",
+    }
+    assert type(body["result"]["accepted"]["review_id"]) is int
+    assert type(body["result"]["accepted"]["score"]) is float
+    assert body["result"]["accepted"]["notify"] is True
+    assert type(body["result"]["accepted"]["note"]) is str
+
+
+def test_non_numeric_string_for_integer_is_still_refused(tmp_path: Path) -> None:
+    from starlette.testclient import TestClient
+
+    from fi.alk.harness.releases import SITE_KEY_HEADER
+    from fi.alk.harness.site_server import build_app
+
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    (site_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    world = _make_schema_validated_world()
+    app = build_app(
+        world,  # type: ignore[arg-type]
+        site_dir=site_dir,
+        site_key="test-key",
+        on_direct_access=lambda *_a: None,
+    )
+    with TestClient(app) as client:
+        for bad in ("abc", "0.5", "true", ""):
+            resp = client.post(
+                "/api/accept_review",
+                headers={SITE_KEY_HEADER: "test-key"},
+                json={"review_id": bad},
+            )
+            assert resp.status_code == 422
+            assert resp.json()["ok"] is False
+
+
+def test_scaffold_site_emits_number_inputs_for_numeric_schema_fields() -> None:
+    from fi.alk.harness.cua_site_builder import scaffold_site
+
+    files = scaffold_site(
+        {
+            "accept_review": {
+                "description": "Accept a review",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "review_id": {"type": "integer"},
+                        "amount": {"type": "number"},
+                        "reason": {"type": "string"},
+                    },
+                },
+            }
+        },
+        {"reviews": ["id", "status"]},
+        host="acme.test",
+        name="Acme",
+    )
+    html_src = files["index.html"]
+    assert 'name="review_id" type="number" step="1"' in html_src
+    assert 'name="amount" type="number" step="any"' in html_src
+    assert 'name="reason" type="text"' in html_src

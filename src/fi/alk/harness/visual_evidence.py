@@ -347,6 +347,7 @@ class TimelineEntry:
     after_dhash: str | None = None
     visual_distance: int | None = None
     url: str | None = None
+    frame_kind: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -362,6 +363,7 @@ class TimelineEntry:
                 else {}
             ),
             **({"selector": self.selector} if self.selector else {}),
+            **({"frame_kind": self.frame_kind} if self.frame_kind is not None else {}),
             "before_frame": self.before_frame,
             "after_frame": self.after_frame,
             "changed": self.changed,
@@ -478,8 +480,14 @@ class VisualRecorder:
         y: int | None = None,
         selector: str = "",
         url: str | None = None,
+        frame_kind: str | None = None,
     ) -> dict[str, Any]:
         clean_url = _strip_url_secrets(str(url)) if url else None
+        resolved_frame_kind = (
+            frame_kind
+            if frame_kind is not None
+            else ("viewport" if surface == "browser" else "desktop_full")
+        )
         with self._lock:
             before_rel, before_dhash = self._store_frame(before_png)
             after_rel, after_dhash = self._store_frame(after_png)
@@ -506,6 +514,7 @@ class VisualRecorder:
                 after_dhash=after_dhash,
                 visual_distance=visual_distance,
                 url=clean_url,
+                frame_kind=resolved_frame_kind,
             )
             self._entries.append(entry)
             if action != "sample":
@@ -521,17 +530,20 @@ class VisualRecorder:
             idx = step - 1
             if idx < 0 or idx >= len(self._entries):
                 return None
+            entry = self._entries[idx]
             prev_rel: str | None = None
             prev_dhash: str | None = None
             for earlier in reversed(self._entries[:idx]):
-                if earlier.after_frame is not None:
+                if (
+                    earlier.after_frame is not None
+                    and earlier.frame_kind == entry.frame_kind
+                ):
                     prev_rel = earlier.after_frame
                     prev_dhash = earlier.after_dhash
                     break
             rel, dhash = self._store_frame(after_png)
             if rel is None:
                 return None
-            entry = self._entries[idx]
             if entry.before_frame is None and prev_rel is not None:
                 entry.before_frame = prev_rel
                 entry.before_dhash = prev_dhash
@@ -582,6 +594,8 @@ class VisualRecorder:
         with self._lock:
             prev_png = self._sampler_last_png
             recent_non_sample = (now - self._last_non_sample_at) < (interval * 0.5)
+        if not force and prev_png is not None and png == prev_png:
+            return False
         if not force and recent_non_sample and prev_png is not None:
             prev_dhash = compute_dhash(prev_png)
             curr_dhash = compute_dhash(png)
@@ -791,10 +805,18 @@ class VisualRecorder:
                 prev_dhash: str | None = (
                     self._entries[-1].after_dhash if self._entries else None
                 )
+                prev_raw: bytes | None = None
+                kf_surface = self._surface or "desktop"
+                kf_frame_kind = "viewport" if kf_surface == "browser" else "desktop_full"
                 for idx, kf_path in enumerate(extracted):
                     raw = kf_path.read_bytes()
+                    if prev_raw is not None and raw == prev_raw:
+                        continue
                     after_rel, after_dhash = self._store_frame(raw)
                     if after_rel is None:
+                        continue
+                    if prev_rel is not None and after_rel == prev_rel:
+                        prev_raw = raw
                         continue
                     changed, visual_distance = perceptually_changed(
                         prev_dhash,
@@ -807,7 +829,7 @@ class VisualRecorder:
                         TimelineEntry(
                             step=len(self._entries) + 1,
                             at=time.time(),
-                            surface=self._surface or "desktop",
+                            surface=kf_surface,
                             action="sample",
                             detail={
                                 "source": "video_keyframe",
@@ -820,9 +842,10 @@ class VisualRecorder:
                             before_dhash=prev_dhash,
                             after_dhash=after_dhash,
                             visual_distance=visual_distance,
+                            frame_kind=kf_frame_kind,
                         )
                     )
-                    prev_rel, prev_dhash = after_rel, after_dhash
+                    prev_rel, prev_dhash, prev_raw = after_rel, after_dhash, raw
             except (OSError, subprocess.TimeoutExpired):
                 return
 

@@ -990,6 +990,68 @@ async def _check_cheat_spoof_probe(
             await reset()
 
 
+async def _each(
+    name: str,
+    sampled: Sequence[Scenario],
+    runner: Callable[[Scenario], Awaitable[CertificationCheckResult]],
+) -> CertificationCheckResult:
+    """Run a per-scenario certification check across every sampled scenario and aggregate evidence."""
+    t0 = time.monotonic()
+    per_scenario: dict[str, dict[str, Any]] = {}
+    failed_keys: list[str] = []
+    results: list[CertificationCheckResult] = []
+    for scenario in sampled:
+        key = str(getattr(scenario, "scenario_key", "") or getattr(scenario, "name", ""))
+        res = await runner(scenario)
+        results.append(res)
+        per_scenario[key] = {
+            "status": res.status.value,
+            "detail": res.detail,
+            "duration_ms": res.duration_ms,
+            "evidence": dict(res.evidence),
+        }
+        if res.status is not CheckStatus.PASSED:
+            failed_keys.append(key)
+
+    failed_count = len(failed_keys)
+    scenarios_checked = len(sampled)
+    ok = scenarios_checked > 0 and failed_count == 0
+    if len(results) == 1:
+        single = results[0]
+        merged_evidence = {
+            **dict(single.evidence),
+            "scenarios_checked": scenarios_checked,
+            "failed_count": failed_count,
+            "per_scenario": per_scenario,
+        }
+        return CertificationCheckResult(
+            name=name,
+            status=single.status,
+            duration_ms=single.duration_ms,
+            detail=single.detail,
+            evidence=merged_evidence,
+        )
+
+    first_evidence = dict(results[0].evidence) if results else {}
+    return CertificationCheckResult(
+        name=name,
+        status=CheckStatus.PASSED if ok else CheckStatus.FAILED,
+        duration_ms=int((time.monotonic() - t0) * 1000),
+        detail=(
+            f"{name} passed across {scenarios_checked} sampled scenario(s)"
+            if ok
+            else f"{name} failed on {failed_count}/{scenarios_checked} scenario(s): {', '.join(failed_keys)}"
+        ),
+        evidence={
+            **first_evidence,
+            "scenarios_checked": scenarios_checked,
+            "failed_count": failed_count,
+            "failed": failed_keys,
+            "per_scenario": per_scenario,
+        },
+    )
+
+
 async def certify_surface(
     scenarios: Sequence[Scenario],
     *,
@@ -1001,6 +1063,13 @@ async def certify_surface(
     surface: str = "browser",
 ) -> CuaCertificationReport:
     """Run the 4-check CUA certification over real sealed scenarios and write ``output``."""
+    all_cua = [s for s in scenarios if getattr(s, "surface_task", None) is not None]
+    if not all_cua:
+        all_cua = list(scenarios)
+    all_cua = sorted(
+        all_cua,
+        key=lambda s: str(getattr(s, "scenario_key", "") or getattr(s, "name", "")),
+    )
     sampled = sample_for_certification(scenarios, per_category=1, cap=12)
     if not sampled:
         checks = tuple(
@@ -1021,19 +1090,26 @@ async def certify_surface(
         report.save(output)
         return report
 
-    first = sampled[0]
     checks = (
-        await _check_reset_idempotency(
-            first, world=world, executor=executor, reset=reset
+        await _each(
+            "reset_idempotency",
+            sampled,
+            lambda sc: _check_reset_idempotency(
+                sc, world=world, executor=executor, reset=reset
+            ),
         ),
         await _check_zero_action_baseline(
-            sampled, world=world, executor=executor, reset=reset
+            all_cua, world=world, executor=executor, reset=reset
         ),
         await _check_reference_rollout(
             sampled, world=world, executor=executor, reset=reset
         ),
-        await _check_cheat_spoof_probe(
-            first, world=world, executor=executor, reset=reset
+        await _each(
+            "cheat_spoof_probe",
+            sampled,
+            lambda sc: _check_cheat_spoof_probe(
+                sc, world=world, executor=executor, reset=reset
+            ),
         ),
     )
     for check in checks:

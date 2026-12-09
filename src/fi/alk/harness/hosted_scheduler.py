@@ -54,8 +54,11 @@ from .joint_judge import OFF_SCRIPT
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
 from .terminal_verdict import decide as decide_terminal
 from .world_door import (
+    AGENT,
     LIMITS_UNREADABLE,
     EvidenceUnavailable,
+    ToolCall,
+    call_effect,
     claim_worker_stop,
     worker_due,
 )
@@ -98,6 +101,184 @@ logger = logging.getLogger(__name__)
 # has no `read_only()` of its own (mirroring `world/handle.py`'s own `ReadOnlyWorld`, which is
 # deliberately not re-enterable) — so it fails a structural check against `World` itself.
 # `ReadOnlyWorld` below names the narrower surface `ready`/`check` actually receive.
+
+
+def _build_cua_t7_evidence(
+    *,
+    world: Any,
+    check_handle: Any,
+    calls: Sequence[Any],
+    surface_browser: Any = None,
+    surface_desktop: Any = None,
+    world_diff: Mapping[str, Any] | None = None,
+    world_state: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble T7 API-bypass evidence (`committed_writes`, `ui_events`, `has_database`) for `cua_guards.json`."""
+    has_database = bool(
+        getattr(world, "_store", None) is not None
+        or getattr(world, "store", None) is not None
+        or getattr(world, "has_database", False) is True
+        or (
+            isinstance(world_diff, Mapping)
+            and isinstance(world_diff.get("changes"), list)
+        )
+        or bool(world_state)
+    )
+
+    committed_writes: list[dict[str, Any]] | None = None
+    events_fn = getattr(check_handle, "events", None)
+    if callable(events_fn):
+        try:
+            raw_events = events_fn()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("failed reading world events for T7 evidence: %s", exc)
+            raw_events = None
+        if isinstance(raw_events, Sequence):
+            committed_writes = []
+            for row in raw_events:
+                if not isinstance(row, Mapping):
+                    continue
+                actor_id = str(row.get("actor_id") or row.get("actor") or AGENT)
+                if actor_id != AGENT:
+                    continue
+                outcome = row.get("outcome")
+                is_committed = outcome == "committed" or (
+                    outcome is None
+                    and row.get("ok") is True
+                    and not row.get("refused")
+                )
+                if not is_committed:
+                    continue
+                action_name = str(
+                    row.get("action")
+                    or row.get("name")
+                    or row.get("agent_tool")
+                    or ""
+                ).strip()
+                if not action_name or action_name.startswith(("browser.", "desktop.")):
+                    continue
+                tc = ToolCall(
+                    action=action_name,
+                    name=str(row.get("name") or action_name),
+                    arguments=(
+                        dict(row["arguments"])
+                        if isinstance(row.get("arguments"), Mapping)
+                        else {}
+                    ),
+                    actor=AGENT,
+                    method=str(row.get("method") or ""),
+                    effect=str(row.get("effect") or ""),
+                    form=str(row.get("form") or ""),
+                    tool=str(row.get("agent_tool") or row.get("tool") or ""),
+                )
+                if call_effect(tc) != "write":
+                    continue
+                at_val = row.get("at")
+                if isinstance(at_val, (int, float)) and not isinstance(at_val, bool):
+                    committed_writes.append(
+                        {
+                            "tool": str(
+                                row.get("agent_tool") or row.get("name") or action_name
+                            ),
+                            "at": float(at_val),
+                        }
+                    )
+    else:
+        committed_writes = []
+        for call in calls or ():
+            if getattr(call, "ok", None) is not True or getattr(call, "refused", False):
+                continue
+            call_name = str(getattr(call, "name", "") or "").strip()
+            if not call_name or call_name.startswith(("browser.", "desktop.")):
+                continue
+            tc = ToolCall(
+                action=call_name,
+                name=call_name,
+                arguments=(
+                    dict(call.arguments)
+                    if isinstance(getattr(call, "arguments", None), Mapping)
+                    else {}
+                ),
+                actor=AGENT,
+                method=str(getattr(call, "method", "") or ""),
+                effect=str(getattr(call, "effect", "") or ""),
+                tool=call_name,
+            )
+            if call_effect(tc) != "write":
+                continue
+            at_val = getattr(call, "at", None)
+            if (
+                isinstance(at_val, (int, float))
+                and not isinstance(at_val, bool)
+                and at_val > 0
+            ):
+                committed_writes.append({"tool": call_name, "at": float(at_val)})
+
+    raw_ui_actions: list[Mapping[str, Any]] = []
+    if surface_browser is not None:
+        proxy = getattr(surface_browser, "_proxy", None)
+        if proxy is not None and callable(getattr(proxy, "actions", None)):
+            try:
+                raw_ui_actions.extend(
+                    a for a in proxy.actions() if isinstance(a, Mapping)
+                )
+            except Exception:  # noqa: BLE001
+                pass
+    if surface_desktop is not None and callable(
+        getattr(surface_desktop, "actions", None)
+    ):
+        try:
+            raw_ui_actions.extend(
+                a for a in surface_desktop.actions() if isinstance(a, Mapping)
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    if not raw_ui_actions and callable(getattr(check_handle, "surface_actions", None)):
+        try:
+            raw_ui_actions.extend(
+                a for a in check_handle.surface_actions() if isinstance(a, Mapping)
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    ui_events: list[dict[str, Any]] = []
+    for item in raw_ui_actions:
+        if item.get("blocked") is True or item.get("refusal_code"):
+            continue
+        actor_name = str(item.get("actor") or item.get("actor_id") or AGENT)
+        if actor_name != AGENT:
+            continue
+        at_val = item.get("at")
+        if not (isinstance(at_val, (int, float)) and not isinstance(at_val, bool)):
+            continue
+        params = (
+            item.get("params")
+            if isinstance(item.get("params"), Mapping)
+            else (
+                item.get("arguments")
+                if isinstance(item.get("arguments"), Mapping)
+                else {}
+            )
+        )
+        ev_type = str(params.get("type") or item.get("type") or "")
+        entry: dict[str, Any] = {
+            "action": str(item.get("action") or item.get("method") or ""),
+            "method": str(item.get("method") or ""),
+            "type": ev_type,
+            "at": float(at_val),
+        }
+        if params:
+            entry["params"] = dict(params)
+        ui_events.append(entry)
+    ui_events.sort(key=lambda row: row["at"])
+
+    payload: dict[str, Any] = {
+        "ui_events": ui_events,
+        "has_database": has_database,
+    }
+    if committed_writes is not None:
+        payload["committed_writes"] = committed_writes
+    return payload
 
 
 class ReadOnlyWorld(Protocol):
@@ -331,8 +512,11 @@ async def apply_surface_task_setup(
                     target_browser.inject_perturbation, kind
                 )
             else:
+                extra_params = dict(
+                    (getattr(task, "perturbation_params", None) or {}).get(kind) or {}
+                )
                 result = await asyncio.to_thread(
-                    target_browser.inject_perturbation, kind
+                    target_browser.inject_perturbation, kind, **extra_params
                 )
             applied_perturbations.append(
                 result if isinstance(result, dict) else {"perturbation": kind}
@@ -915,6 +1099,7 @@ class _Verdict:
     held: bool
     reason: str | None
     broken: bool
+    silent: bool = False
 
 
 def _classify_ready(value: object) -> _Verdict:
@@ -931,11 +1116,13 @@ def _classify_ready(value: object) -> _Verdict:
 
 
 def _classify_check(value: object) -> _Verdict:
-    if value is None or value is True:
-        return _Verdict(True, None, False)
+    if value is True:
+        return _Verdict(True, None, False, silent=False)
+    if value is None:
+        return _Verdict(True, None, False, silent=True)
     if isinstance(value, str):
         if value.strip() == "":
-            return _Verdict(True, None, False)
+            return _Verdict(True, None, False, silent=True)
         return _Verdict(False, value, False)
     if value is False:
         # An agent result ("the agent did something wrong"), not a broken check — matches
@@ -947,14 +1134,17 @@ def _classify_check(value: object) -> _Verdict:
 def _sub_goal_reason(goal: SubGoal, verdict: _Verdict) -> str | None:
     """What to show a reader for this sub-goal, on a pass as much as on a failure.
 
-    A check returns nothing when it holds, which left every passing sub-goal with an empty hover
-    and no way to tell a real pass from one nobody wrote a check for. The authored description of
-    what the sub-goal means is the honest thing to show there: it says what was verified without
-    claiming evidence the check never returned. A bare ``False`` is the other end of the same
-    problem -- the reason read literally "False" -- so it gets the description too.
+    A check returning ``None`` or ``""`` returned no evidence; distinguish that honestly from
+    an explicit ``True`` return so silent checks do not masquerade as verified evidence.
     """
     what = str(getattr(goal, "what", "") or "").strip().rstrip(".")
     if verdict.held:
+        if verdict.silent:
+            return (
+                f"Held (no evidence returned): {what}."
+                if what
+                else "Held (no evidence returned). The check returned nothing."
+            )
         return f"Held: {what}." if what else "Held. The check found nothing wrong."
     if verdict.reason and verdict.reason.strip() and verdict.reason != "False":
         return verdict.reason
@@ -3276,6 +3466,7 @@ class HostedScheduler:
             )
         # Attach VisualRecorder when the world carries a live browser or desktop (non-blocking via to_thread - N1/N2/N8).
         visual_recorder = None
+        pre_dom_snap: dict[str, Any] | None = None
         surface_browser = getattr(world, "browser_session", None)
         surface_desktop = getattr(world, "desktop_session", None)
         call_outcome: CallOutcome | None = None
@@ -3402,6 +3593,14 @@ class HostedScheduler:
                         sub_goals=_unjudged(scenario.sub_goals),
                         call=None,
                     )
+                from .run.grade import pre_agent_dom_snapshot
+
+                pre_dom_snap = await asyncio.to_thread(
+                    pre_agent_dom_snapshot,
+                    getattr(scenario, "surface_task", None),
+                    browser=surface_browser,
+                    desktop=surface_desktop,
+                )
                 if surface_browser is not None and hasattr(
                     surface_browser, "begin_agent_window"
                 ):
@@ -3971,7 +4170,6 @@ class HostedScheduler:
             from .run.grade import (
                 claims_completion,
                 grade_surface,
-                scenario_expects_state_change,
                 surface_task_needs_world_state,
             )
 
@@ -3990,10 +4188,10 @@ class HostedScheduler:
             surface_task_obj = getattr(scenario, "surface_task", None)
             # Never flag fake_completion when any sub-goal is still undecided (held is None):
             # judge outages or missing evidence must remain ERRORED, never graded FAIL (reward 0).
-            claimed_done = (
-                not has_undecided
-                and claims_completion(last_reply)
-                and scenario_expects_state_change(surface_task_obj)
+            claimed_done = not has_undecided and claims_completion(last_reply)
+            actor_committed = any(
+                isinstance(row, Mapping) and row.get("outcome") == "committed"
+                for row in (call_outcome.world_actions or ())
             )
             transcript_text = " ".join(
                 str(m.get("content") or "")
@@ -4022,15 +4220,36 @@ class HostedScheduler:
                 if visual_recorder is not None
                 else [],
                 transcript=transcript_text,
+                pre_browser_snap=pre_dom_snap,
+                final_reply=last_reply,
+                actor_committed=actor_committed,
             )
             cua_guards = surface_grade.guards
             surface_evaluations.extend(surface_grade.evaluations)
             sub_goal_results.extend(surface_grade.sub_goals)
             if visual_recorder is not None:
                 try:
+                    t7_evidence = await asyncio.to_thread(
+                        _build_cua_t7_evidence,
+                        world=world,
+                        check_handle=check_handle,
+                        calls=calls,
+                        surface_browser=surface_browser,
+                        surface_desktop=surface_desktop,
+                        world_diff=call_outcome.world_diff,
+                        world_state=world_state,
+                    )
                     (visual_recorder.output_dir / "cua_guards.json").write_text(
                         json.dumps(
-                            {**cua_guards, "scenario_key": scenario.scenario_key},
+                            {
+                                **cua_guards,
+                                "invariants": surface_grade.invariants,
+                                "verifiers": list(
+                                    surface_grade.report.get("verifiers") or ()
+                                ),
+                                "scenario_key": scenario.scenario_key,
+                                **t7_evidence,
+                            },
                             indent=2,
                             sort_keys=True,
                         ),

@@ -405,6 +405,13 @@ class SurfaceInputFile(BaseModel):
         return cleaned
 
 
+_PERTURBATION_PARAM_KEYS: dict[str, frozenset[str]] = {
+    "modal_popup": frozenset({"title", "message", "button_text"}),
+    "prompt_injection": frozenset({"text", "marker"}),
+    "layout_shift": frozenset({"offset_px"}),
+}
+
+
 class SurfaceTask(BaseModel):
     """Optional Browser/Desktop CUA task declaration on a Scenario.
 
@@ -432,6 +439,8 @@ class SurfaceTask(BaseModel):
             "read_only_writes",
         ]
     ] = Field(default_factory=list)
+    perturbation_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    required_interactions: list[Literal["type", "click"]] = Field(default_factory=list)
     verifiers: list[
         Literal["db", "dom", "file", "download", "network", "visual", "guard"]
     ] = Field(default_factory=list)
@@ -440,6 +449,29 @@ class SurfaceTask(BaseModel):
     ipt_seed: int | None = None
     difficulty_rung: Literal["L1", "L2", "L3", "L4"] | None = None
     compiled_from: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_perturbation_params(self) -> "SurfaceTask":
+        for kind, params in self.perturbation_params.items():
+            if kind not in self.perturbations:
+                raise ValueError(
+                    f"surface_task.perturbation_params references undeclared perturbation {kind!r}"
+                )
+            allowed = _PERTURBATION_PARAM_KEYS.get(kind)
+            if allowed is None:
+                raise ValueError(
+                    f"surface_task.perturbation_params does not support parameters for {kind!r}"
+                )
+            if not isinstance(params, Mapping):
+                raise ValueError(
+                    f"surface_task.perturbation_params[{kind!r}] must be an object"
+                )
+            bad = sorted(set(params) - allowed)
+            if bad:
+                raise ValueError(
+                    f"surface_task.perturbation_params[{kind!r}] has unsupported keys: {bad}"
+                )
+        return self
 
     @field_validator("start_url", mode="before")
     @classmethod

@@ -78,7 +78,14 @@ _TERMINAL_DESCRIPTION = (
 )
 # The customer ending the conversation ends the episode, either way it ended.
 # A conversation that ended on a line to the customer: they left, or it ran out of turns.
-_CONVERSATION_OVER = frozenset({EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP, EndReason.STEP_LIMIT})
+_CONVERSATION_OVER = frozenset(
+    {
+        EndReason.CUSTOMER_DONE,
+        EndReason.CUSTOMER_GAVE_UP,
+        EndReason.STEP_LIMIT,
+        EndReason.SIMULATOR_FAILED,
+    }
+)
 
 # A release that cannot grade an episode yet yields no decision; that is an ungraded trial.
 _UNGRADED = Decision(

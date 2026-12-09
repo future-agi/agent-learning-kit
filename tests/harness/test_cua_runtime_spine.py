@@ -152,6 +152,8 @@ def test_scheduler_reads_world_state_only_when_db_verifier_needs_it(
 
         def __init__(self) -> None:
             self.recorder: VisualRecorder | None = None
+            self.url = "https://portal.acme.test/"
+            self.actions: list[dict[str, Any]] = []
 
         def set_recorder(self, rec: VisualRecorder | None) -> None:
             self.recorder = rec
@@ -161,8 +163,9 @@ def test_scheduler_reads_world_state_only_when_db_verifier_needs_it(
 
         def snapshot(self) -> dict[str, Any]:
             return {
-                "url": "https://portal.acme.test/orders",
+                "url": self.url,
                 "dom_text": "Order ORD-1 approved",
+                "actions": list(self.actions),
             }
 
     class _FakeWorld:
@@ -185,7 +188,7 @@ def test_scheduler_reads_world_state_only_when_db_verifier_needs_it(
             return self.browser_session.snapshot()
 
         def surface_actions(self) -> list[dict[str, Any]]:
-            return []
+            return list(self.browser_session.actions)
 
     @dataclass(frozen=True)
     class _Goal:
@@ -252,10 +255,21 @@ def test_scheduler_reads_world_state_only_when_db_verifier_needs_it(
             return None
 
     class _Runner:
-        def __init__(self, browser: _FakeBrowser) -> None:
+        def __init__(
+            self, browser: _FakeBrowser, *, emit_db_change: bool = True
+        ) -> None:
             self._browser = browser
+            self._emit_db_change = emit_db_change
 
         async def run(self, _sc: Any, _rt: Any, world: Any) -> CallOutcome:
+            self._browser.url = "https://portal.acme.test/orders"
+            self._browser.actions.append(
+                {
+                    "surface": "browser",
+                    "method": "Input.dispatchMouseEvent",
+                    "params": {"type": "mousePressed", "x": 100, "y": 100},
+                }
+            )
             if self._browser.recorder is not None:
                 self._browser.recorder.record_step(
                     surface="browser",
@@ -271,11 +285,17 @@ def test_scheduler_reads_world_state_only_when_db_verifier_needs_it(
                 turns=1,
                 calls=(Call(name="browser_click", arguments={}, ok=True),),
                 messages=({"role": "assistant", "content": "Approved ORD-1."},),
-                world_diff={"changes": [{"table": "orders", "actor": "agent"}]},
+                world_diff=(
+                    {"changes": [{"table": "orders", "actor": "agent"}]}
+                    if self._emit_db_change
+                    else {"changes": []}
+                ),
             )
 
     def _run_case(
         surface_task: dict[str, Any],
+        *,
+        emit_db_change: bool = True,
     ) -> tuple[_FakeWorld, ResultReceipt, _Outbound]:
         browser = _FakeBrowser()
         world = _FakeWorld(browser)
@@ -305,7 +325,7 @@ def test_scheduler_reads_world_state_only_when_db_verifier_needs_it(
         scheduler = HostedScheduler(
             pool=pool,
             world_factory=_Factory(),
-            call_runner=_Runner(browser),
+            call_runner=_Runner(browser, emit_db_change=emit_db_change),
             outbound=outbound,
             job_seed=1,
         )
@@ -364,7 +384,8 @@ def test_scheduler_reads_world_state_only_when_db_verifier_needs_it(
             "verifier_specs": [
                 {"name": "on_orders", "kind": "dom", "url_contains": "/orders"}
             ],
-        }
+        },
+        emit_db_change=False,
     )
     assert world_url.state_reads == 0
     assert receipt_url.status == "passed"
@@ -652,3 +673,355 @@ def test_surface_episode_lease_timeout_never_leaks_world(tmp_path: Path) -> None
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2.0)
         loop.close()
+
+
+# --- W1.2 (G1, G2, T2): Strict DOM verifier & pre-agent delta ----------------------------------
+
+
+def test_dom_contains_ignores_attribute_and_hidden_strings() -> None:
+    """`contains` matches visible `dom_text` only — never `dom_snapshot.text_excerpt` (placeholders/hidden attrs)."""
+
+    class _Browser:
+        def snapshot(self) -> dict[str, Any]:
+            return {
+                "url": "https://portal.acme.test/login",
+                "dom_text": "Sign in to portal",
+                "dom_snapshot": {"text_excerpt": 'placeholder="Alice Johnson" hidden'},
+            }
+
+    report = evaluate_surface_verifiers(
+        {
+            "verifier_specs": [
+                {"name": "login_dom", "kind": "dom", "contains": "Alice Johnson"}
+            ]
+        },
+        browser=_Browser(),
+    )
+    ver = report["verifiers"][0]
+    assert ver["passed"] is False
+    assert ver.get("measured", True) is True
+
+
+@pytest.mark.parametrize(
+    ("visible_map", "expected_passed", "expected_measured"),
+    [
+        ({"#banner": True}, True, True),
+        ({"#banner": False}, False, True),
+        ({}, False, False),
+    ],
+    ids=["visible", "hidden", "missing_unmeasured"],
+)
+def test_dom_selector_requires_a_visible_element(
+    visible_map: dict[str, bool],
+    expected_passed: bool,
+    expected_measured: bool,
+) -> None:
+    class _Browser:
+        def snapshot(self) -> dict[str, Any]:
+            return {
+                "url": "https://portal.acme.test/orders",
+                "dom_text": "Order confirmed",
+                "visible_selectors": visible_map,
+            }
+
+    report = evaluate_surface_verifiers(
+        {
+            "verifier_specs": [
+                {
+                    "name": "banner_visible",
+                    "kind": "dom",
+                    "contains": "Order confirmed",
+                    "selector": "#banner",
+                }
+            ]
+        },
+        browser=_Browser(),
+    )
+    ver = report["verifiers"][0]
+    assert ver["passed"] is expected_passed
+    assert ver.get("measured", True) is expected_measured
+
+
+def test_dom_spec_without_predicate_fails() -> None:
+    class _Browser:
+        def snapshot(self) -> dict[str, Any]:
+            return {"url": "https://portal.acme.test/", "dom_text": "Anything"}
+
+    report = evaluate_surface_verifiers(
+        {"verifier_specs": [{"name": "empty_dom", "kind": "dom"}]},
+        browser=_Browser(),
+    )
+    ver = report["verifiers"][0]
+    assert ver["passed"] is False
+    assert ver.get("measured", True) is True
+
+
+def test_dom_verifier_already_true_before_agent_is_vacuous() -> None:
+    from fi.alk.harness.terminal_verdict import Status, decide
+
+    class _Browser:
+        def snapshot(self) -> dict[str, Any]:
+            return {
+                "url": "https://portal.acme.test/orders",
+                "dom_text": "Welcome Alice Johnson",
+            }
+
+    surface_task = {
+        "verifiers": ["dom"],
+        "verifier_specs": [
+            {"name": "welcome_dom", "kind": "dom", "contains": "Alice Johnson"}
+        ],
+    }
+    pre = {"url": "https://portal.acme.test/orders", "dom_text": "Welcome Alice Johnson"}
+    grade = grade_surface(
+        surface_task,
+        browser=_Browser(),
+        world_diff={"changes": []},
+        pre_browser_snap=pre,
+    )
+    ver = grade.report["verifiers"][0]
+    assert ver["passed"] is False
+    assert ver["measured"] is False
+    assert ver["vacuous"] is True
+    assert any(
+        g.name == "surface_verifier:welcome_dom" and g.held is None
+        for g in grade.sub_goals
+    )
+    decision = decide(grade.sub_goals)
+    assert decision.status is Status.ERRORED
+
+
+def test_dom_verifier_that_changed_passes() -> None:
+    class _Browser:
+        def snapshot(self) -> dict[str, Any]:
+            return {
+                "url": "https://portal.acme.test/orders/42",
+                "dom_text": "Order 42 approved",
+            }
+
+    pre = {"url": "https://portal.acme.test/orders", "dom_text": "Order 42 pending"}
+    report = evaluate_surface_verifiers(
+        {
+            "verifier_specs": [
+                {"name": "approved_dom", "kind": "dom", "contains": "Order 42 approved"}
+            ]
+        },
+        browser=_Browser(),
+        pre_browser_snap=pre,
+    )
+    ver = report["verifiers"][0]
+    assert ver["passed"] is True
+    assert ver["measured"] is True
+    assert ver.get("vacuous") is not True
+
+
+def test_unreadable_pre_snapshot_leaves_dom_unmeasured() -> None:
+    class _Browser:
+        def snapshot(self) -> dict[str, Any]:
+            return {"url": "https://portal.acme.test/done", "dom_text": "Saved"}
+
+    report = evaluate_surface_verifiers(
+        {"verifier_specs": [{"name": "saved_dom", "kind": "dom", "contains": "Saved"}]},
+        browser=_Browser(),
+        pre_browser_snap={"unreadable": True},
+    )
+    ver = report["verifiers"][0]
+    assert ver["passed"] is False
+    assert ver["measured"] is False
+
+
+def test_pre_agent_dom_snapshot_is_skipped_without_dom_specs() -> None:
+    from fi.alk.harness.run.grade import pre_agent_dom_snapshot
+
+    called = {"n": 0}
+
+    class _Browser:
+        def snapshot(self) -> dict[str, Any]:
+            called["n"] += 1
+            return {"url": "https://portal.acme.test/", "dom_text": "Hi"}
+
+    snap = pre_agent_dom_snapshot(
+        {"verifier_specs": [{"name": "db_only", "kind": "db", "table": "orders"}]},
+        browser=_Browser(),
+    )
+    assert snap is None
+    assert called["n"] == 0
+
+
+def test_scheduler_marks_static_dom_verifier_vacuous(tmp_path: Path) -> None:
+    """When a DOM verifier already holds before the agent acts, HostedScheduler marks the trial errored (vacuous)."""
+
+    class _StaticBrowser:
+        width = 1280
+        height = 800
+
+        def __init__(self) -> None:
+            self.recorder: VisualRecorder | None = None
+
+        def set_recorder(self, rec: VisualRecorder | None) -> None:
+            self.recorder = rec
+
+        def screenshot(self) -> bytes:
+            return _PNG_1X1
+
+        def snapshot(self) -> dict[str, Any]:
+            return {
+                "url": "https://portal.acme.test/static",
+                "dom_text": "Order Console",
+                "actions": [
+                    {
+                        "surface": "browser",
+                        "method": "Input.dispatchMouseEvent",
+                        "params": {"type": "mousePressed", "x": 10, "y": 10},
+                    }
+                ],
+            }
+
+    class _World:
+        def __init__(self, browser: _StaticBrowser) -> None:
+            self.browser_session = browser
+            self.desktop_session = None
+
+        def read_only(self) -> "_World":
+            return self
+
+        def events(self) -> list[dict[str, Any]]:
+            return []
+
+        def browser_state(self) -> dict[str, Any]:
+            return self.browser_session.snapshot()
+
+        def surface_actions(self) -> list[dict[str, Any]]:
+            return list(self.browser_session.snapshot()["actions"])
+
+    @dataclass(frozen=True)
+    class _Goal:
+        name: str = "ok"
+        judged: str = ""
+        subject: str = "task"
+        check: Any = lambda _w, _c: True  # noqa: E731
+
+    class _Provisioner:
+        async def provision(self, *_a: Any, **_k: Any) -> list[EnvironmentRuntime]:
+            return [
+                EnvironmentRuntime(
+                    runtime_id="rt-static",
+                    bundle_digest="sha256:" + "0" * 64,
+                    world_index=0,
+                    state=RuntimeState.READY,
+                    endpoints={},
+                )
+            ]
+
+        async def reset(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        async def healthy(self, *_a: Any, **_k: Any) -> bool:
+            return True
+
+        async def close(self, **_k: Any) -> None:
+            return None
+
+    class _Outbound:
+        async def scenario_started(self, **_k: Any) -> None:
+            return None
+
+        async def scenario_retried(self, **_k: Any) -> None:
+            return None
+
+        async def world_unhealthy(self, **_k: Any) -> None:
+            return None
+
+        async def log(self, **_k: Any) -> None:
+            return None
+
+        async def upload_artifact(self, *_a: Any, **_k: Any) -> str:
+            return "sha256:x"
+
+        async def receipt(self, _r: ResultReceipt) -> None:
+            return None
+
+    class _Runner:
+        async def run(self, *_a: Any, **_k: Any) -> CallOutcome:
+            return CallOutcome(
+                started_at="2026-12-07T00:00:00Z",
+                ended_at="2026-12-07T00:00:01Z",
+                duration_ms=1000,
+                turns=1,
+                calls=(Call(name="browser_click", arguments={}, ok=True),),
+                messages=({"role": "assistant", "content": "Checked console."},),
+                world_diff={"changes": []},
+            )
+
+    browser = _StaticBrowser()
+    world = _World(browser)
+    outbound = _Outbound()
+    pool = WorldPool(
+        _Provisioner(),
+        bundle=SimpleNamespace(metadata={"environment_needs": ["browser"]}),
+        source=tmp_path,
+        bundle_dir=tmp_path,
+        work_directory=tmp_path,
+        instances=1,
+        outbound=outbound,
+    )
+
+    class _Factory:
+        async def create(self, _rt: Any, *, rng: Any) -> _World:
+            return world
+
+    scenario = SimpleNamespace(
+        scenario_key="sc-vacuous",
+        scenario_id="id-vacuous",
+        sub_goals=(_Goal(),),
+        surface_task={
+            "category": "core_workflow",
+            "verifiers": ["dom"],
+            "verifier_specs": [
+                {"name": "static_heading", "kind": "dom", "contains": "Order Console"}
+            ],
+        },
+        setup=lambda _w: None,
+        ready=lambda _w: None,
+    )
+    scheduler = HostedScheduler(
+        pool=pool,
+        world_factory=_Factory(),
+        call_runner=_Runner(),
+        outbound=outbound,
+        job_seed=1,
+        require_tool_workflow=False,
+    )
+
+    async def _go() -> ResultReceipt:
+        await pool.start()
+        res = await scheduler.run([scenario])
+        await pool.close()
+        return res.receipts[0]
+
+    receipt = asyncio.run(_go())
+    assert receipt.status == "errored"
+    assert any(
+        g.name == "surface_verifier:static_heading" and g.held is None
+        for g in receipt.sub_goals
+    )
+
+
+def test_visible_selectors_coerces_missing_to_false() -> None:
+    from fi.alk.harness.run.grade import _add_visible_selectors
+
+    class _Target:
+        def visible_selectors(self, selectors: list[str]) -> dict[str, bool]:
+            # Only reports `#present`; omits `#absent`.
+            return {"#present": True}
+
+    snap: dict[str, Any] = {"url": "https://portal.acme.test/", "dom_text": "ok"}
+    _add_visible_selectors(
+        snap,
+        _Target(),
+        [
+            {"kind": "dom", "selector": "#present"},
+            {"kind": "dom", "selector": "#absent"},
+        ],
+    )
+    assert snap["visible_selectors"] == {"#present": True, "#absent": False}

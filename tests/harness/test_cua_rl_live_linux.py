@@ -373,7 +373,9 @@ def test_live_desktop_atspi_and_ors_cua_lane(tmp_path: Path) -> None:
             headers={"X-Session-ID": sid},
             json={"name": "end_conversation", "input": {}},
         ).text
-        assert '"reward":1.0' in end_sse or '"reward": 1.0' in end_sse
+        # W1.2 (T2): static <h1> "Order Console" already held before agent acted -> vacuous/unmeasured, never reward 1.0.
+        assert '"reward":1.0' not in end_sse and '"reward": 1.0' not in end_sse
+        assert '"errored"' in end_sse.lower() or '"reward":null' in end_sse or '"reward": null' in end_sse
     finally:
         desk.close()
         srv.shutdown()

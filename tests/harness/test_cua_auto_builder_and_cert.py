@@ -649,3 +649,75 @@ def test_replay_solution_preserves_final_url_for_pure_browser_steps(
     # Pure browser_* trajectory must stay on the final navigated URL rather than resetting to start_url
     assert world.browser_session is not None
     assert world.browser_session.current_url() == "http://portal.acme.test/orders/ORD-1"
+
+
+def test_zero_action_covers_every_scenario_in_one_category(tmp_path: Path) -> None:
+    """W1.8: zero_action_baseline must run on 100% of CUA scenarios even when all share one category."""
+    world = _FakeWorld(
+        base_rows=[{"id": "ORD-1", "status": "pending"}],
+        downloads_dir=tmp_path / "dl_za",
+    )
+    executor = SurfaceExecutor(browser=world.browser_session, world=world)
+    scenarios = [
+        _make_scenario(name="sc_same_cat_1", use_case="orders / approve"),
+        _make_scenario(name="sc_same_cat_2", use_case="orders / approve"),
+        _make_scenario(name="sc_same_cat_3", use_case="orders / approve"),
+    ]
+    out = tmp_path / "cua-certification.json"
+
+    report = asyncio.run(
+        cua_certification.certify_surface(
+            scenarios,
+            world=world,
+            executor=executor,
+            reset=world.reset,
+            output=out,
+            environment="acme",
+            surface="browser",
+        )
+    )
+    zero_check = next(c for c in report.checks if c.name == "zero_action_baseline")
+    assert zero_check.status is CheckStatus.PASSED
+    assert sorted(zero_check.evidence["scenarios"].keys()) == [
+        "sc-same-cat-1",
+        "sc-same-cat-2",
+        "sc-same-cat-3",
+    ]
+
+
+def test_reset_probe_runs_per_category(tmp_path: Path) -> None:
+    """W1.8: reset_idempotency and cheat_spoof_probe run once per sampled category and record counts."""
+    world = _FakeWorld(
+        base_rows=[{"id": "ORD-1", "status": "pending"}],
+        downloads_dir=tmp_path / "dl_rp",
+    )
+    executor = SurfaceExecutor(browser=world.browser_session, world=world)
+    scenarios = [
+        _make_scenario(name="cat_a_1", use_case="orders / approve"),
+        _make_scenario(name="cat_b_1", use_case="billing / refund"),
+    ]
+    out = tmp_path / "cua-certification.json"
+
+    report = asyncio.run(
+        cua_certification.certify_surface(
+            scenarios,
+            world=world,
+            executor=executor,
+            reset=world.reset,
+            output=out,
+            environment="acme",
+            surface="browser",
+        )
+    )
+    reset_check = next(c for c in report.checks if c.name == "reset_idempotency")
+    cheat_check = next(c for c in report.checks if c.name == "cheat_spoof_probe")
+    assert reset_check.status is CheckStatus.PASSED
+    assert reset_check.evidence["scenarios_checked"] == 2
+    assert reset_check.evidence["failed_count"] == 0
+    assert sorted(reset_check.evidence["per_scenario"].keys()) == [
+        "cat-a-1",
+        "cat-b-1",
+    ]
+    assert cheat_check.status is CheckStatus.PASSED
+    assert cheat_check.evidence["scenarios_checked"] == 2
+    assert cheat_check.evidence["failed_count"] == 0

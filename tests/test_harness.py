@@ -7918,6 +7918,136 @@ def test_an_opening_the_person_wrote_reaches_them_without_a_note(monkeypatch):
     assert caller_saw[-1] == "Let me check."
 
 
+def _run_converse_with_turns(monkeypatch, turns, replies=("Sure, checking.",)):
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.run import conversation
+    from fi.alk.harness.scenario import Scenario
+
+    turn_iter = iter(turns)
+    reply_iter = iter(replies)
+    agent_heard = []
+
+    async def noop(*_args):
+        return None
+
+    async def caller_says(_prompt):
+        return next(turn_iter)
+
+    customer = SimpleNamespace(
+        __aenter__=noop,
+        __aexit__=noop,
+        say=caller_says,
+        spent_usd=0.02,
+        simulator_tokens=(120, 35),
+    )
+    monkeypatch.setattr(conversation, "Stage", lambda *_a, **_k: customer)
+
+    async def agent_hears(text):
+        agent_heard.append(text)
+        reply = next(reply_iter, None)
+        if reply is None:
+            raise conversation.TargetConversationEnded("Done.")
+        return reply
+
+    target = SimpleNamespace(open=noop, say=agent_hears, close=noop, spent_usd=0.01)
+    scenario = Scenario(name="s", instruction=ECHOED, max_turns=4)
+    transcript = asyncio.run(conversation.converse(target, scenario, AgentContract()))
+    return transcript, agent_heard
+
+
+def test_flagged_failed_opening_never_reaches_agent_and_ends_simulator_failed(monkeypatch):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED
+
+    transcript, agent_heard = _run_converse_with_turns(
+        monkeypatch,
+        [SimpleNamespace(text="API Error: 403 Forbidden", error="api_error: 403")],
+    )
+    assert agent_heard == []
+    assert transcript.ended == SIMULATOR_FAILED
+    assert any(n.get("code") == "simulator_failed" for n in transcript.notices)
+    assert transcript.spent_usd == pytest.approx(0.03)
+    assert transcript.simulator_input_tokens == 120
+    assert transcript.simulator_output_tokens == 35
+
+
+def test_flagged_mid_conversation_simulator_failure_ends_simulator_failed(monkeypatch):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED
+
+    transcript, agent_heard = _run_converse_with_turns(
+        monkeypatch,
+        [
+            SimpleNamespace(text="Hi, where is my order?", error=""),
+            SimpleNamespace(text="", error="api_error: 500"),
+        ],
+        replies=("Checking order now.",),
+    )
+    assert agent_heard == ["Hi, where is my order?"]
+    assert transcript.ended == SIMULATOR_FAILED
+    assert any(n.get("code") == "simulator_failed" for n in transcript.notices)
+    assert transcript.simulator_input_tokens == 120
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "API Error: 403 Forbidden",
+        "API Error (429): Too Many Requests",
+        "Failed to authenticate. API Error: 401 unauthorized",
+        "Invalid API key · Please run /login",
+        "Credit balance is too low to access the Anthropic API.",
+    ],
+)
+def test_unflagged_provider_error_text_is_caught_as_simulator_failed(
+    monkeypatch, error_text
+):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED
+
+    transcript, agent_heard = _run_converse_with_turns(
+        monkeypatch,
+        [SimpleNamespace(text=error_text, error="")],
+    )
+    assert agent_heard == []
+    assert transcript.ended == SIMULATOR_FAILED
+    assert any(n.get("code") == "simulator_failed" for n in transcript.notices)
+
+
+@pytest.mark.parametrize(
+    "persona_line",
+    [
+        "Hi, I keep hitting a rate limit on your API when checking my order.",
+        "Hello, my dashboard shows an Invalid API key message when I try to connect.",
+        "Hey support, I got an API Error: 403 on the checkout page.",
+    ],
+)
+def test_customer_talking_about_an_api_error_is_still_sent_to_agent(
+    monkeypatch, persona_line
+):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.run.conversation import FINISHED
+
+    transcript, agent_heard = _run_converse_with_turns(
+        monkeypatch,
+        [
+            SimpleNamespace(text=persona_line, error=""),
+            SimpleNamespace(text="Thanks for fixing it. [DONE]", error=""),
+        ],
+        replies=("I'll reset your token.",),
+    )
+    assert agent_heard == [persona_line]
+    assert transcript.ended == FINISHED
+    assert not any(n.get("code") == "simulator_failed" for n in transcript.notices)
+
+
 def test_a_refusal_scenario_is_not_vacuous_because_its_evidence_is_what_was_said():
     """Where the right behaviour is to decline and touch nothing, every check about the world holds
     with nothing done, and the explanation is the only real evidence.

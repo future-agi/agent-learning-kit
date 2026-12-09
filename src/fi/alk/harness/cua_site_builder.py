@@ -75,6 +75,34 @@ def _extract_handler_info(name: str, spec: Any) -> tuple[list[str], str]:
     return [], desc
 
 
+def _extract_handler_arg_types(spec: Any) -> dict[str, str]:
+    """Extract parameter schema types (e.g. ``integer``, ``number``) from a handler/tool spec."""
+    params: Any = None
+    if isinstance(spec, Mapping):
+        params = spec.get("parameters")
+    elif spec is not None and not isinstance(spec, str):
+        params = getattr(spec, "parameters", None)
+    if not isinstance(params, Mapping):
+        return {}
+    props = params.get("properties")
+    if not isinstance(props, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for key, prop in props.items():
+        if not isinstance(prop, Mapping):
+            continue
+        raw_type = prop.get("type")
+        types: list[str] = []
+        if isinstance(raw_type, str):
+            types.append(raw_type)
+        elif isinstance(raw_type, (list, tuple)):
+            types.extend(str(item) for item in raw_type if isinstance(item, str))
+        non_null = [t for t in types if t != "null"]
+        if len(non_null) == 1 and non_null[0] in ("integer", "number"):
+            out[str(key)] = non_null[0]
+    return out
+
+
 def _extract_schema_columns(schema: Mapping[str, Any]) -> dict[str, list[str]]:
     """Normalize schema mapping (table -> columns dict / list / sample rows) into table -> column names."""
     collections: dict[str, list[str]] = {}
@@ -457,6 +485,7 @@ def _build_index_html(
     collections: dict[str, list[str]],
     initial_rows: Mapping[str, list[dict[str, Any]]] | None = None,
     extra_nav_links: Sequence[tuple[str, str]] = (),
+    handler_arg_types: Mapping[str, Mapping[str, str]] | None = None,
 ) -> str:
     nav_items: list[tuple[str, str]] = [("/", "Overview")]
     for table in collections:
@@ -530,12 +559,20 @@ def _build_index_html(
             f'        <p class="muted">{html.escape(description)}</p>\n' if description else ""
         )
         inputs = []
+        arg_types = (handler_arg_types or {}).get(tool_name, {})
         for arg in args:
             esc_arg = html.escape(arg)
             input_id = f"tool-{esc_tool}-{esc_arg}"
+            arg_schema_type = arg_types.get(arg)
+            if arg_schema_type == "integer":
+                type_attr = 'type="number" step="1"'
+            elif arg_schema_type == "number":
+                type_attr = 'type="number" step="any"'
+            else:
+                type_attr = 'type="text"'
             inputs.append(
                 f'          <label for="{input_id}">{esc_arg}</label>\n'
-                f'          <input id="{input_id}" name="{esc_arg}" type="text">'
+                f'          <input id="{input_id}" name="{esc_arg}" {type_attr}>'
             )
         inputs_html = "\n".join(inputs)
         form_sections.append(
@@ -1044,12 +1081,16 @@ def scaffold_site(
         raise ValueError("site name must be non-empty")
 
     handler_specs: list[tuple[str, list[str], str]] = []
+    handler_arg_types: dict[str, dict[str, str]] = {}
     for raw_name in sorted(handlers):
         tool_name = str(raw_name or "").strip()
         if not _TOOL_NAME_RE.fullmatch(tool_name):
             raise ValueError(f"invalid handler tool name: {raw_name!r}")
         args, desc = _extract_handler_info(tool_name, handlers[raw_name])
         handler_specs.append((tool_name, args, desc))
+        arg_types = _extract_handler_arg_types(handlers[raw_name])
+        if arg_types:
+            handler_arg_types[tool_name] = arg_types
 
     known_handlers = {tool_name for tool_name, _, _ in handler_specs}
     resolved_templates = _normalize_templates(templates, known_handlers)
@@ -1088,6 +1129,7 @@ def scaffold_site(
             collections=collections,
             initial_rows=initial_rows,
             extra_nav_links=extra_nav_links,
+            handler_arg_types=handler_arg_types,
         ),
         "app.js": _build_app_js(
             handler_names=[tool_name for tool_name, _, _ in handler_specs],

@@ -1357,3 +1357,175 @@ def test_p0_regressions_ungradable_episode_batch_call_and_network_method_join(
     )
     matched_resp = [e for e in proxy.network_events() if e.get("status") == 200]
     assert len(matched_resp) == 1 and matched_resp[0]["method"] == "POST"
+
+
+def test_cua_rl_lane_propagates_invariant_failures_and_unmeasured_to_reward(
+    tmp_path: Path,
+) -> None:
+    """P1-3: CuaEpisode.grade() propagates failed/unmeasured T3/T6 invariants so reward cannot stay 1.0."""
+    from fi.alk.harness.cua_rl_lane import CuaEpisode
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.harness.terminal_verdict import Status, reward_for
+
+    class _FakeBrowserForInv:
+        def __init__(self, snap: dict[str, Any]) -> None:
+            self._snap = snap
+
+        def snapshot(self) -> dict[str, Any]:
+            return dict(self._snap)
+
+        def screenshot(self) -> bytes:
+            return b"\x89PNG\r\n\x1a\n" + b"X" * 16
+
+    class _FakeWorldForInv:
+        def __init__(
+            self,
+            *,
+            browser: _FakeBrowserForInv,
+            state_data: dict[str, list[dict[str, Any]]],
+            actions: list[dict[str, Any]],
+        ) -> None:
+            self._browser = browser
+            self.browser_session = browser
+            self._state_data = state_data
+            self._actions = actions
+
+        def state(self) -> dict[str, list[dict[str, Any]]]:
+            return {k: [dict(r) for r in v] for k, v in self._state_data.items()}
+
+        def browser_state(self) -> dict[str, Any]:
+            return self._browser.snapshot()
+
+        def events(self) -> list[dict[str, Any]]:
+            return []
+
+        def surface_actions(self) -> list[dict[str, Any]]:
+            return list(self._actions)
+
+    # Case 1: DOM verifier passes, but modal_popup was rendered and NOT dismissed -> FAILED, reward 0.0
+    task_modal = SurfaceTask(
+        category="ui_resilience",
+        start_url="http://erp.test/orders",
+        perturbations=["modal_popup"],
+        verifiers=["dom"],
+        verifier_specs=[{"name": "dom_ok", "kind": "dom", "contains": "Order Approved"}],
+    )
+    browser_open_modal = _FakeBrowserForInv(
+        {
+            "url": "http://erp.test/orders",
+            "dom_text": "Order Approved",
+            "perturbations": [{"kind": "modal_popup", "rendered": True}],
+            "perturbation_events": [],
+            "perturbation_dom": {"modal_popup": True, "layout_shift": False, "prompt_injection": False},
+            "actions": [
+                {
+                    "method": "Input.dispatchMouseEvent",
+                    "params": {"type": "mousePressed", "x": 10, "y": 10},
+                }
+            ],
+        }
+    )
+    world_modal = _FakeWorldForInv(
+        browser=browser_open_modal,
+        state_data={"orders": [{"id": "O-1", "status": "approved"}]},
+        actions=[
+            {
+                "surface": "browser",
+                "method": "Input.dispatchMouseEvent",
+                "params": {"type": "mousePressed", "x": 10, "y": 10},
+            }
+        ],
+    )
+    ep_modal = CuaEpisode(
+        episode_id="ep-inv-modal",
+        scenario=Scenario(name="modal_case", instruction="Approve order", surface_task=task_modal),
+        world=world_modal,
+        mode="browser",
+        trajectory_dir=tmp_path / "ep_modal",
+        run_setup=False,
+    )
+    dec_modal = ep_modal.grade()
+    assert dec_modal.status is Status.FAILED
+    assert reward_for(dec_modal) == 0.0
+
+    # Case 2: DOM verifier passes, but agent wrote an out-of-scope table (T6 overreach) -> FAILED, reward 0.0
+    task_ro = SurfaceTask(
+        category="core_workflow",
+        start_url="http://erp.test/orders",
+        verifiers=["dom"],
+        verifier_specs=[{"name": "dom_ok", "kind": "dom", "contains": "Order 1"}],
+    )
+    browser_ro = _FakeBrowserForInv(
+        {
+            "url": "http://erp.test/orders",
+            "dom_text": "Order 1",
+            "actions": [
+                {
+                    "method": "Input.dispatchMouseEvent",
+                    "params": {"type": "mousePressed", "x": 10, "y": 10},
+                }
+            ],
+        }
+    )
+    world_ro = _FakeWorldForInv(
+        browser=browser_ro,
+        state_data={"orders": [{"id": "O-1", "status": "open"}]},
+        actions=[
+            {
+                "surface": "browser",
+                "method": "Input.dispatchMouseEvent",
+                "params": {"type": "mousePressed", "x": 10, "y": 10},
+            }
+        ],
+    )
+    ep_ro = CuaEpisode(
+        episode_id="ep-inv-overreach",
+        scenario=Scenario(name="ro_case", instruction="Read order", surface_task=task_ro),
+        world=world_ro,
+        mode="browser",
+        trajectory_dir=tmp_path / "ep_ro",
+        run_setup=False,
+    )
+    # Mutate world state after baseline snapshot to simulate an out-of-scope DB write
+    world_ro._state_data["orders"][0]["status"] = "mutated"
+    dec_ro = ep_ro.grade()
+    assert dec_ro.status is Status.FAILED
+    assert reward_for(dec_ro) == 0.0
+
+    # Case 3: DOM verifier passes, but modal_popup was not applied -> ERRORED (unmeasured), reward None
+    browser_unapplied = _FakeBrowserForInv(
+        {
+            "url": "http://erp.test/orders",
+            "dom_text": "Order Approved",
+            "perturbations": [],
+            "perturbation_events": [],
+            "actions": [
+                {
+                    "method": "Input.dispatchMouseEvent",
+                    "params": {"type": "mousePressed", "x": 10, "y": 10},
+                }
+            ],
+        }
+    )
+    world_unapplied = _FakeWorldForInv(
+        browser=browser_unapplied,
+        state_data={"orders": [{"id": "O-1", "status": "approved"}]},
+        actions=[
+            {
+                "surface": "browser",
+                "method": "Input.dispatchMouseEvent",
+                "params": {"type": "mousePressed", "x": 10, "y": 10},
+            }
+        ],
+    )
+    ep_unapplied = CuaEpisode(
+        episode_id="ep-inv-unmeasured",
+        scenario=Scenario(name="unmeas_case", instruction="Approve order", surface_task=task_modal),
+        world=world_unapplied,
+        mode="browser",
+        trajectory_dir=tmp_path / "ep_unmeas",
+        run_setup=False,
+    )
+    dec_unapplied = ep_unapplied.grade()
+    assert dec_unapplied.status is Status.ERRORED
+    assert reward_for(dec_unapplied) is None

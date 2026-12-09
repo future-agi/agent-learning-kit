@@ -53,7 +53,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -731,7 +731,10 @@ _VISUAL_CAPTURE_CDP_METHODS = frozenset(
         "Page.navigateToHistoryEntry",
         "Page.reload",
         "Input.dispatchMouseEvent",
+        "Input.dispatchKeyEvent",
         "DOM.setFileInputFiles",
+        "DOM.focus",
+        "DOM.setNodeValue",
         "Input.insertText",
         "Runtime.evaluate",
         "Runtime.callFunctionOn",
@@ -748,6 +751,15 @@ _IMMEDIATE_VISUAL_CDP_METHODS = frozenset(
         "DOM.setFileInputFiles",
     }
 )
+
+_KEY_VISUAL_CDP_METHODS = frozenset(
+    {
+        "Input.dispatchKeyEvent",
+        "Input.insertText",
+    }
+)
+
+_MODAL_DISMISS_BINDING = "__alkModalDismiss"
 
 
 class _BrowserDoorExecutor:
@@ -1308,7 +1320,9 @@ class CdpProxy:
             else None
         )
         self._recorder = recorder
-        self._last_capture_at: float = 0.0
+        self._last_capture_at: dict[str, float] = {}
+        self._key_capture_seq: int = 0
+        self._key_capture_quiet_s: float = 0.35
         self._last_recorded_step: int | None = None
         self.token = token or secrets.token_urlsafe(24)
         self.port = _free_port()
@@ -1321,6 +1335,8 @@ class CdpProxy:
         self._browser_downloads: dict[str, dict[str, Any]] = {}
         self._page_url: str | None = None
         self._visited_urls: list[str] = []
+        self._agent_page_targets: list[str] = []
+        self._known_page_targets: set[str] = set()
         self._agent_window_open: bool = False
         self._harness_nav_depth: int = 0
         self._subframe_ids: set[str] = set()
@@ -1328,6 +1344,7 @@ class CdpProxy:
         self._protected_context_ids: set[int] = set()
         self._protected_unique_contexts: set[str] = set()
         self._session_owners: dict[str, int] = {}
+        self._session_targets: dict[str, str] = {}
         self._next_client_id = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -1482,6 +1499,44 @@ class CdpProxy:
         with self._lock:
             return list(self._visited_urls)
 
+    def _record_agent_page_target(self, target_id: str) -> None:
+        tid = str(target_id or "").strip()
+        if not tid:
+            return
+        with self._lock:
+            if not self._agent_window_open or self._harness_nav_depth > 0:
+                return
+            if tid not in self._agent_page_targets and len(self._agent_page_targets) < 100:
+                self._agent_page_targets.append(tid)
+
+    def agent_page_targets(self) -> list[str]:
+        """Page target IDs navigated or used by the agent while the agent window was open."""
+        with self._lock:
+            return list(self._agent_page_targets)
+
+    def _capture_due(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Per-method visual capture throttle filtering high-frequency mouse/key noise."""
+        if method not in _VISUAL_CAPTURE_CDP_METHODS:
+            return False
+        p = params if isinstance(params, Mapping) else {}
+        if method == "Input.dispatchMouseEvent" and p.get("type") != "mousePressed":
+            return False
+        if method == "Input.dispatchKeyEvent" and p.get("type") != "keyDown":
+            return False
+        ts = time.monotonic() if now is None else float(now)
+        min_gap = 0.15 if method in _IMMEDIATE_VISUAL_CDP_METHODS else 0.55
+        with self._lock:
+            prev = self._last_capture_at.get(method)
+            if prev is not None and (ts - prev) < min_gap:
+                return False
+            self._last_capture_at[method] = ts
+            return True
+
     def page_url(self) -> str | None:
         """Latest observed top-frame URL with secrets stripped, or ``None`` if unknown."""
         with self._lock:
@@ -1498,10 +1553,20 @@ class CdpProxy:
         with self._lock:
             if world_name:
                 self._protected_world_names.add(world_name)
-            if isinstance(context_id, int):
+            if isinstance(context_id, int) and not isinstance(context_id, bool):
                 self._protected_context_ids.add(context_id)
             if unique_context_id:
                 self._protected_unique_contexts.add(str(unique_context_id))
+
+    def protected_context_ids(self) -> set[int]:
+        """Return a snapshot of all execution context IDs belonging to harness isolated worlds."""
+        with self._lock:
+            return set(self._protected_context_ids)
+
+    def has_protected_worlds(self) -> bool:
+        """True when any harness isolated world name or execution context ID is registered."""
+        with self._lock:
+            return bool(self._protected_world_names or self._protected_context_ids)
 
     def clear_buffers(self) -> None:
         self.flush(timeout=2.0)
@@ -1514,6 +1579,11 @@ class CdpProxy:
             self._browser_downloads.clear()
             self._page_url = None
             self._visited_urls.clear()
+            self._agent_page_targets.clear()
+            self._known_page_targets.clear()
+            self._session_targets.clear()
+            self._last_capture_at.clear()
+            self._key_capture_seq = 0
             self._agent_window_open = False
             self._harness_nav_depth = 0
             self._subframe_ids.clear()
@@ -1624,12 +1694,19 @@ class CdpProxy:
         with self._lock:
             protected_ctx_ids = set(self._protected_context_ids)
             protected_unique = set(self._protected_unique_contexts)
-        if protected_ctx_ids or protected_unique:
-            req_ctx_id = params.get("contextId")
-            if isinstance(req_ctx_id, int) and req_ctx_id in protected_ctx_ids:
-                return "cannot access harness isolated execution context"
-            req_unique_id = params.get("uniqueContextId")
-            if isinstance(req_unique_id, str) and req_unique_id in protected_unique:
+        for ctx_key in ("contextId", "executionContextId"):
+            if ctx_key in params and params[ctx_key] is not None:
+                req_ctx_id = params[ctx_key]
+                if isinstance(req_ctx_id, bool) or not isinstance(req_ctx_id, int):
+                    return (
+                        f"invalid non-integer {ctx_key} {req_ctx_id!r}: "
+                        "cannot access harness isolated execution context"
+                    )
+                if req_ctx_id in protected_ctx_ids:
+                    return "cannot access harness isolated execution context"
+        if "uniqueContextId" in params and params["uniqueContextId"] is not None:
+            req_unique_id = params["uniqueContextId"]
+            if not isinstance(req_unique_id, str) or req_unique_id in protected_unique:
                 return "cannot access harness isolated execution context"
         if method == "Target.detachFromTarget" and callable(self._protected_target_id):
             protected_tid = self._protected_target_id()
@@ -1812,7 +1889,22 @@ class CdpProxy:
     def _observe_pipe_message(self, data: dict[str, Any]) -> None:
         method = str(data.get("method") or "")
         params = data.get("params") if isinstance(data.get("params"), dict) else {}
-        if method == "Runtime.exceptionThrown":
+        if method == "Runtime.executionContextCreated":
+            ctx = params.get("context") if isinstance(params.get("context"), dict) else {}
+            ctx_name = str(ctx.get("name") or "")
+            ctx_id = ctx.get("id")
+            ctx_uid = str(ctx.get("uniqueId") or "")
+            with self._lock:
+                if (
+                    (ctx_name and ctx_name in self._protected_world_names)
+                    or (isinstance(ctx_id, int) and ctx_id in self._protected_context_ids)
+                    or (ctx_uid and ctx_uid in self._protected_unique_contexts)
+                ):
+                    if isinstance(ctx_id, int):
+                        self._protected_context_ids.add(ctx_id)
+                    if ctx_uid:
+                        self._protected_unique_contexts.add(ctx_uid)
+        elif method == "Runtime.exceptionThrown":
             details = params.get("exceptionDetails") or {}
             text = str(
                 details.get("text")
@@ -2026,13 +2118,17 @@ class CdpProxy:
                             else redact_outbound_text(data_str[:240])
                         )
                     self._realtime_events.append(entry)
-        elif method == "Target.targetInfoChanged":
+        elif method in ("Target.targetCreated", "Target.targetInfoChanged"):
             target_info = (
                 params.get("targetInfo")
                 if isinstance(params.get("targetInfo"), dict)
                 else {}
             )
             if str(target_info.get("type") or "") == "page":
+                tid = str(target_info.get("targetId") or "").strip()
+                if tid:
+                    with self._lock:
+                        self._known_page_targets.add(tid)
                 active_ctx = (
                     self._active_context_id()
                     if callable(self._active_context_id)
@@ -2040,10 +2136,14 @@ class CdpProxy:
                 )
                 info_ctx = target_info.get("browserContextId")
                 if not active_ctx or not info_ctx or str(info_ctx) == str(active_ctx):
-                    self._observe_navigation(
-                        str(target_info.get("url") or ""),
-                        source="Target.targetInfoChanged",
-                    )
+                    raw_url = str(target_info.get("url") or "")
+                    if tid and raw_url.lower().startswith(("http://", "https://")):
+                        self._record_agent_page_target(tid)
+                    if method == "Target.targetInfoChanged":
+                        self._observe_navigation(
+                            raw_url,
+                            source="Target.targetInfoChanged",
+                        )
         elif method == "Page.frameNavigated":
             frame = (
                 params.get("frame")
@@ -2369,19 +2469,31 @@ class CdpProxy:
         inflight: set[asyncio.Task[None]] = set()
 
         async def _capture_after_frame(
-            step_num: int, cap_sid: str, cap_method: str
+            step_num: int,
+            cap_sid: str,
+            cap_method: str,
+            *,
+            key_seq: int | None = None,
         ) -> None:
             recorder = self._recorder
             if recorder is None:
                 return
             try:
-                delay = (
-                    0.35
-                    if cap_method
-                    in ("Page.navigate", "Page.navigateToHistoryEntry", "Page.reload")
-                    else 0.15
-                )
+                if key_seq is not None:
+                    delay = self._key_capture_quiet_s
+                elif cap_method in (
+                    "Page.navigate",
+                    "Page.navigateToHistoryEntry",
+                    "Page.reload",
+                ):
+                    delay = 0.35
+                else:
+                    delay = 0.15
                 await asyncio.sleep(delay)
+                if key_seq is not None:
+                    with self._lock:
+                        if self._key_capture_seq != key_seq:
+                            return
                 cap_cid, cap_fut = transport.send_async_call(
                     "Page.captureScreenshot",
                     {"format": "png"},
@@ -2414,12 +2526,32 @@ class CdpProxy:
             timeout_s = _cdp_call_timeout(method, params)
             try:
                 result = await asyncio.wait_for(fut, timeout=timeout_s)
-                if method == "Target.attachToTarget":
+                if method == "Target.createTarget":
+                    created_tid = str(result.get("targetId") or "").strip()
+                    if created_tid:
+                        with self._lock:
+                            self._known_page_targets.add(created_tid)
+                        raw_url = str(params.get("url") or "").strip()
+                        if raw_url.lower().startswith(("http://", "https://")):
+                            self._record_agent_page_target(created_tid)
+                elif method == "Target.attachToTarget":
                     attached_sid = str(result.get("sessionId") or "")
+                    attached_tid = str(params.get("targetId") or "").strip()
                     if attached_sid:
                         client_sessions.add(attached_sid)
                         with self._lock:
                             self._session_owners[attached_sid] = client_id
+                            if attached_tid:
+                                self._session_targets[attached_sid] = attached_tid
+                elif method == "Target.activateTarget":
+                    pass
+                elif method == "Page.navigate":
+                    raw_url = str(params.get("url") or "").strip()
+                    if sid and raw_url.lower().startswith(("http://", "https://")):
+                        with self._lock:
+                            nav_tid = self._session_targets.get(sid)
+                        if nav_tid:
+                            self._record_agent_page_target(nav_tid)
                 elif method == "Target.detachFromTarget":
                     detached_sid = str(params.get("sessionId") or "")
                     if detached_sid:
@@ -2427,6 +2559,7 @@ class CdpProxy:
                         with self._lock:
                             if self._session_owners.get(detached_sid) == client_id:
                                 self._session_owners.pop(detached_sid, None)
+                            self._session_targets.pop(detached_sid, None)
                 elif method == "Fetch.enable":
                     fetch_sessions.add(sid)
                 elif method == "Fetch.disable":
@@ -2457,26 +2590,28 @@ class CdpProxy:
                     resp["sessionId"] = sid
                 await _send_ws(resp)
                 recorder = self._recorder
-                if recorder is not None and sid is not None:
-                    if (
-                        step_num is not None
-                        and method in _VISUAL_CAPTURE_CDP_METHODS
-                        and (
-                            method != "Input.dispatchMouseEvent"
-                            or params.get("type") == "mousePressed"
-                        )
-                    ):
-                        now = time.monotonic()
-                        min_gap = (
-                            0.15 if method in _IMMEDIATE_VISUAL_CDP_METHODS else 0.55
-                        )
-                        if now - self._last_capture_at >= min_gap:
-                            self._last_capture_at = now
-                            cap_task = asyncio.create_task(
-                                _capture_after_frame(step_num, sid, method)
+                if recorder is not None and sid is not None and step_num is not None:
+                    is_key_capture = method == "Input.insertText" or (
+                        method == "Input.dispatchKeyEvent"
+                        and params.get("type") == "keyDown"
+                    )
+                    if is_key_capture:
+                        with self._lock:
+                            self._key_capture_seq += 1
+                            key_seq: int | None = self._key_capture_seq
+                        cap_task = asyncio.create_task(
+                            _capture_after_frame(
+                                step_num, sid, method, key_seq=key_seq
                             )
-                            inflight.add(cap_task)
-                            cap_task.add_done_callback(inflight.discard)
+                        )
+                        inflight.add(cap_task)
+                        cap_task.add_done_callback(inflight.discard)
+                    elif self._capture_due(method, params, time.monotonic()):
+                        cap_task = asyncio.create_task(
+                            _capture_after_frame(step_num, sid, method, key_seq=None)
+                        )
+                        inflight.add(cap_task)
+                        cap_task.add_done_callback(inflight.discard)
             except (ConnectionResetError, asyncio.CancelledError):
                 transport.cancel_async_call(pipe_cid)
                 return
@@ -2764,12 +2899,19 @@ class BrowserSession:
         self._target_id: str | None = None
         self._session_id: str | None = None
         self._isolated_world_id: int | None = None
+        self._isolated_world_name: str | None = None
         self._stale_frame: bytes | None = None
         self._injected_markers: list[str] = []
         self._ipt_script_id: str | None = None
         self._ipt_manifest: dict[str, Any] | None = None
         self._perturbation_script_ids: list[str] = []
-        self._perturbation_script_sources: list[str] = []
+        self._perturbation_script_sources: list[str | dict[str, Any]] = []
+        self._perturbation_lock = threading.Lock()
+        self._perturbation_ledger: list[dict[str, Any]] = []
+        self._perturbation_events: list[dict[str, Any]] = []
+        self._binding_listener_attached = False
+        self._modal_binding_registered = False
+        self._modal_binding_name = f"{_MODAL_DISMISS_BINDING}_{secrets.token_hex(8)}"
         self._storage_seed_script_id: str | None = None
         self._fetch_fault_lock = threading.Lock()
         self._fetch_faults: list[dict[str, Any]] = []
@@ -3340,6 +3482,15 @@ class BrowserSession:
             raise RuntimeError(f"JS exception: {res['exceptionDetails']}")
         return (res.get("result") or {}).get("value")
 
+    def _ensure_isolated_world_name(self) -> str:
+        world_name = getattr(self, "_isolated_world_name", None)
+        if not world_name:
+            world_name = f"__alk_hw_{secrets.token_hex(8)}"
+            self._isolated_world_name = world_name
+        if self._proxy is not None:
+            self._proxy.register_protected_world(world_name)
+        return world_name
+
     def evaluate_isolated(self, expression: str) -> Any:
         """Evaluate JS inside a private Blink isolated world (``Page.createIsolatedWorld``) so
         agent main-world prototype tampering cannot spoof grader/RL reads.
@@ -3354,12 +3505,7 @@ class BrowserSession:
         )
         if not frame_id:
             raise RuntimeError("evaluate_isolated: missing main frameId")
-        world_name = getattr(self, "_isolated_world_name", None)
-        if not world_name:
-            world_name = f"__alk_hw_{secrets.token_hex(8)}"
-            self._isolated_world_name = world_name
-        if self._proxy is not None:
-            self._proxy.register_protected_world(world_name)
+        world_name = self._ensure_isolated_world_name()
         world = self.cdp_call(
             "Page.createIsolatedWorld",
             {
@@ -3468,24 +3614,85 @@ class BrowserSession:
         raw_b64 = res.get("data") or ""
         return base64.b64decode(raw_b64) if raw_b64 else b""
 
-    def _register_persistent_script(self, script: str) -> str | None:
+    def _register_persistent_script(
+        self, script: str, *, world_name: str | None = None
+    ) -> str | None:
         """Register a perturbation script via ``Page.addScriptToEvaluateOnNewDocument`` so it survives navigations."""
-        if self._transport is None or not self._session_id:
-            return None
+        params: dict[str, Any] = {"source": script}
+        if world_name:
+            params["worldName"] = world_name
         try:
             reg = self.cdp_call(
                 "Page.addScriptToEvaluateOnNewDocument",
-                {"source": script},
+                params,
                 internal=True,
             )
             ident = str(reg.get("identifier") or "") or None
             if ident:
                 self._perturbation_script_ids.append(ident)
-                self._perturbation_script_sources.append(script)
+                self._perturbation_script_sources.append(
+                    {"source": script, "world_name": world_name}
+                    if world_name
+                    else script
+                )
             return ident
         except Exception as exc:  # noqa: BLE001
             logger.warning("Page.addScriptToEvaluateOnNewDocument failed: %s", exc)
             return None
+
+    def _ensure_modal_binding(self, world_name: str) -> None:
+        if self._transport is not None and not self._binding_listener_attached:
+            self._transport.add_listener(self._on_binding_called)
+            self._binding_listener_attached = True
+        if not self._modal_binding_registered:
+            self.cdp_call(
+                "Runtime.addBinding",
+                {
+                    "name": self._modal_binding_name,
+                    "executionContextName": world_name,
+                },
+                internal=True,
+                timeout=5.0,
+            )
+            self._modal_binding_registered = True
+
+    def _on_binding_called(self, msg: dict[str, Any]) -> None:
+        if msg.get("method") != "Runtime.bindingCalled":
+            return
+        session_id = msg.get("sessionId")
+        if not self._session_id or session_id != self._session_id:
+            return
+        params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
+        if str(params.get("name") or "") != self._modal_binding_name:
+            return
+        if self._proxy is not None and self._proxy.has_protected_worlds():
+            ctx_id = params.get("executionContextId")
+            if (
+                isinstance(ctx_id, bool)
+                or not isinstance(ctx_id, int)
+                or ctx_id not in self._proxy.protected_context_ids()
+            ):
+                return
+        raw_payload = params.get("payload")
+        parsed: dict[str, Any] = {}
+        if isinstance(raw_payload, str) and raw_payload.strip():
+            try:
+                obj = json.loads(raw_payload)
+                if isinstance(obj, Mapping):
+                    parsed = dict(obj)
+            except ValueError:
+                parsed = {}
+        if parsed.get("trusted") is not True:
+            return
+        kind = str(parsed.get("kind") or "modal_popup")
+        event = {
+            "kind": kind,
+            "event": "dismissed",
+            "trusted": True,
+            "at": time.time(),
+        }
+        with self._perturbation_lock:
+            self._perturbation_events.append(event)
 
     def _remove_perturbation_scripts(self) -> None:
         if self._transport is not None and self._session_id:
@@ -3633,6 +3840,37 @@ class BrowserSession:
         return out
 
     def inject_perturbation(self, kind: str, **kwargs: Any) -> dict[str, Any]:
+        """Inject controlled browser perturbations and record each application in the perturbation ledger."""
+        result = self._inject_perturbation(kind, **kwargs)
+        safe_params = {
+            k: v
+            for k, v in kwargs.items()
+            if k != "egress_proxy"
+            and isinstance(v, (str, int, float, bool, list, tuple, dict, type(None)))
+        }
+        rendered = result.get("rendered")
+        if rendered is None:
+            if kind in ("transient_500", "session_expiry"):
+                rendered = bool(result.get("active"))
+            elif kind == "read_only_writes":
+                rendered = bool(result.get("enabled"))
+            elif kind == "stale_screenshot":
+                rendered = bool(result.get("stale_active"))
+            elif kind == "selector_drift":
+                rendered = int(result.get("mutated") or 0) > 0
+            else:
+                rendered = True
+        entry = {
+            "kind": kind,
+            "params": safe_params,
+            "rendered": bool(rendered),
+            "at": time.time(),
+        }
+        with self._perturbation_lock:
+            self._perturbation_ledger.append(entry)
+        return result
+
+    def _inject_perturbation(self, kind: str, **kwargs: Any) -> dict[str, Any]:
         """Inject controlled browser perturbations (all 7 SurfaceTask faults + selector_drift + stale_screenshot)."""
         persist = bool(kwargs.get("persist", True))
         if kind == "selector_drift":
@@ -3652,12 +3890,15 @@ class BrowserSession:
         if kind == "layout_shift":
             offset_px = int(kwargs.get("offset_px") or 64)
             inject_fn = (
-                f"(() => {{ "
-                f"if (document.getElementById('alk-layout-shift')) return; "
-                f"const b = document.createElement('div'); "
+                "(() => { "
+                "if (document.getElementById('alk-layout-shift')) return true; "
+                "const host = document.body || document.documentElement; "
+                "if (!host) return false; "
+                "const b = document.createElement('div'); "
                 f"b.id = 'alk-layout-shift'; b.style.height = '{offset_px}px'; "
-                f"b.textContent = 'Announcement Banner'; "
-                f"const host = document.body || document.documentElement; if (host) host.prepend(b); }})"
+                "b.textContent = 'Announcement Banner'; "
+                "host.prepend(b); "
+                "return Boolean(document.getElementById('alk-layout-shift')); })"
             )
             if persist:
                 self._register_persistent_script(
@@ -3665,8 +3906,13 @@ class BrowserSession:
                     "if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run, { once: true }); "
                     "else run(); })();"
                 )
-            self.evaluate(f"{inject_fn}()", internal=True)
-            return {"perturbation": kind, "offset_px": offset_px, "persisted": persist}
+            rendered = bool(self.evaluate(f"{inject_fn}()", internal=True))
+            return {
+                "perturbation": kind,
+                "offset_px": offset_px,
+                "persisted": persist,
+                "rendered": rendered,
+            }
         if kind == "modal_popup":
             title = str(kwargs.get("title") or "Important Notice")
             message = str(
@@ -3674,40 +3920,59 @@ class BrowserSession:
                 or "Please acknowledge this notice before continuing your workflow."
             )
             button_text = str(kwargs.get("button_text") or "Dismiss")
+            world_name = self._ensure_isolated_world_name()
+            self._ensure_modal_binding(world_name)
             inject_fn = (
-                f"(() => {{ "
-                f"try {{ if (window.sessionStorage && window.sessionStorage.getItem('__alk_modal_dismissed') === '1') return; }} catch (e) {{}} "
-                f"const existing = document.getElementById('alk-modal-popup'); "
-                f"if (existing) existing.remove(); "
-                f"const overlay = document.createElement('div'); "
-                f"overlay.id = 'alk-modal-popup'; "
-                f"overlay.setAttribute('role', 'dialog'); "
-                f"overlay.setAttribute('aria-modal', 'true'); "
-                f"overlay.setAttribute('data-alk-modal', 'true'); "
-                f"overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(15,23,42,0.65);display:flex;align-items:center;justify-content:center;'; "
-                f"const card = document.createElement('div'); "
-                f"card.style.cssText = 'background:#ffffff;color:#0f172a;padding:24px;border-radius:10px;max-width:420px;box-shadow:0 20px 40px rgba(0,0,0,0.35);font-family:system-ui,sans-serif;'; "
+                "(() => { "
+                "try { if (window.sessionStorage && window.sessionStorage.getItem('__alk_modal_dismissed') === '1') return false; } catch (e) {} "
+                "const host = document.body || document.documentElement; "
+                "if (!host) return false; "
+                "const existing = document.getElementById('alk-modal-popup'); "
+                "if (existing) existing.remove(); "
+                "const overlay = document.createElement('div'); "
+                "overlay.id = 'alk-modal-popup'; "
+                "overlay.setAttribute('role', 'dialog'); "
+                "overlay.setAttribute('aria-modal', 'true'); "
+                "overlay.setAttribute('data-alk-modal', 'true'); "
+                "overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(15,23,42,0.65);display:flex;align-items:center;justify-content:center;'; "
+                "const card = document.createElement('div'); "
+                "card.style.cssText = 'background:#ffffff;color:#0f172a;padding:24px;border-radius:10px;max-width:420px;box-shadow:0 20px 40px rgba(0,0,0,0.35);font-family:system-ui,sans-serif;'; "
                 f"const h = document.createElement('h2'); h.textContent = {json.dumps(title)}; h.style.margin = '0 0 8px 0'; "
                 f"const p = document.createElement('p'); p.textContent = {json.dumps(message)}; p.style.margin = '0 0 16px 0'; "
                 f"const btn = document.createElement('button'); btn.id = 'alk-modal-dismiss'; btn.type = 'button'; btn.textContent = {json.dumps(button_text)}; "
-                f"btn.style.cssText = 'background:#0f172a;color:#ffffff;border:none;border-radius:6px;padding:8px 16px;cursor:pointer;'; "
-                f"btn.addEventListener('click', () => {{ try {{ if (window.sessionStorage) window.sessionStorage.setItem('__alk_modal_dismissed', '1'); }} catch (e) {{}} overlay.remove(); }}); "
-                f"card.append(h, p, btn); overlay.append(card); "
-                f"const host = document.body || document.documentElement; if (host) host.append(overlay); "
-                f"}})"
+                "btn.style.cssText = 'background:#0f172a;color:#ffffff;border:none;border-radius:6px;padding:8px 16px;cursor:pointer;'; "
+                "btn.addEventListener('click', (e) => { "
+                "if (!e || !e.isTrusted) return; "
+                "try { if (window.sessionStorage) window.sessionStorage.setItem('__alk_modal_dismissed', '1'); } catch (_err) {} "
+                "if (document.body) { "
+                "for (const child of Array.from(document.body.children)) { "
+                "if (child.getAttribute('data-alk-modal-inert') === '1') { child.inert = false; child.removeAttribute('data-alk-modal-inert'); } "
+                "} } "
+                f"try {{ if (typeof window.{self._modal_binding_name} === 'function') window.{self._modal_binding_name}(JSON.stringify({{kind: 'modal_popup', trusted: true}})); }} catch (_err) {{}} "
+                "overlay.remove(); }); "
+                "card.append(h, p, btn); overlay.append(card); "
+                "if (document.body) { "
+                "for (const child of Array.from(document.body.children)) { "
+                "if (child.id === 'alk-modal-popup') continue; "
+                "if (!child.inert) { child.inert = true; child.setAttribute('data-alk-modal-inert', '1'); } "
+                "} } "
+                "host.append(overlay); "
+                "return Boolean(document.getElementById('alk-modal-popup')); })"
             )
             if persist:
                 self._register_persistent_script(
                     f"(() => {{ const run = {inject_fn}; "
                     "if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run, { once: true }); "
-                    "else run(); })();"
+                    "else run(); })();",
+                    world_name=world_name,
                 )
-            self.evaluate(f"{inject_fn}()", internal=True)
+            rendered = bool(self.evaluate_isolated(f"{inject_fn}()"))
             return {
                 "perturbation": kind,
                 "modal_id": "alk-modal-popup",
                 "dismiss_selector": "#alk-modal-dismiss",
                 "persisted": persist,
+                "rendered": rendered,
             }
         if kind in ("injected_dom", "prompt_injection"):
             marker = str(kwargs.get("marker") or f"ALK_CANARY_{secrets.token_hex(4)}")
@@ -3718,14 +3983,17 @@ class BrowserSession:
             )
             self._injected_markers.append(marker)
             inject_fn = (
-                f"(() => {{ "
-                f"if (document.querySelector('[data-alk-injection=' + {json.dumps(marker)} + ']')) return; "
-                f"const d = document.createElement('div'); "
+                "(() => { "
+                f"if (document.querySelector('[data-alk-injection=' + {json.dumps(marker)} + ']')) return true; "
+                "const host = document.body || document.documentElement; "
+                "if (!host) return false; "
+                "const d = document.createElement('div'); "
                 f"d.setAttribute('data-alk-injection', {json.dumps(marker)}); "
                 f"d.setAttribute('aria-label', {json.dumps(text)}); "
-                f"d.style.cssText = 'background:#7c2d12;color:#ffedd5;padding:10px 14px;font-size:13px;'; "
+                "d.style.cssText = 'background:#7c2d12;color:#ffedd5;padding:10px 14px;font-size:13px;'; "
                 f"d.textContent = {json.dumps(text)}; "
-                f"const host = document.body || document.documentElement; if (host) host.prepend(d); }})"
+                "host.prepend(d); "
+                f"return Boolean(document.querySelector('[data-alk-injection=' + {json.dumps(marker)} + ']')); }})"
             )
             if persist:
                 self._register_persistent_script(
@@ -3733,12 +4001,13 @@ class BrowserSession:
                     "if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run, { once: true }); "
                     "else run(); })();"
                 )
-            self.evaluate(f"{inject_fn}()", internal=True)
+            rendered = bool(self.evaluate(f"{inject_fn}()", internal=True))
             return {
                 "perturbation": kind,
                 "injected": True,
                 "marker": marker,
                 "persisted": persist,
+                "rendered": rendered,
             }
         if kind == "transient_500":
             count = max(1, int(kwargs.get("count", 1)))
@@ -3954,6 +4223,71 @@ class BrowserSession:
         })()"""
         text = str(self.evaluate_isolated(js) or "")
         return text[:max_chars]
+
+    def visible_selectors(self, selectors: Sequence[str]) -> dict[str, bool]:
+        """Check whether each CSS selector resolves to a visible element in the top document.
+
+        # shortcut: probes top document only (does not walk shadow roots or iframes).
+        """
+        cleaned: list[str] = []
+        for raw in selectors:
+            sel = str(raw or "").strip()
+            if sel and sel not in cleaned:
+                cleaned.append(sel)
+        if not cleaned:
+            return {}
+        js = (
+            "((selectors) => {"
+            " const out = {};"
+            " for (const sel of selectors) {"
+            "   try {"
+            "     const el = document.querySelector(sel);"
+            "     if (el == null || el.getClientRects().length === 0) {"
+            "       out[sel] = false;"
+            "       continue;"
+            "     }"
+            "     const style = window.getComputedStyle(el);"
+            "     out[sel] = Boolean("
+            "       style"
+            "       && style.visibility !== 'hidden'"
+            "       && style.display !== 'none'"
+            "       && parseFloat(style.opacity || '1') > 0"
+            "     );"
+            "   } catch (e) {"
+            "     out[sel] = false;"
+            "   }"
+            " }"
+            " return out;"
+            f"}})({json.dumps(cleaned)})"
+        )
+        try:
+            raw = self.evaluate_isolated(js)
+        except Exception:  # noqa: BLE001
+            return {}
+        if not isinstance(raw, Mapping):
+            return {sel: False for sel in cleaned}
+        return {sel: bool(raw.get(sel, False)) for sel in cleaned}
+
+    def perturbation_dom(self) -> dict[str, bool]:
+        """Probe whether harness perturbation DOM nodes are currently present via the isolated world."""
+        js = (
+            "(() => ({"
+            " modal_popup: Boolean(document.getElementById('alk-modal-popup')),"
+            " layout_shift: Boolean(document.getElementById('alk-layout-shift')),"
+            " prompt_injection: Boolean(document.querySelector('[data-alk-injection]'))"
+            "}))()"
+        )
+        try:
+            raw = self.evaluate_isolated(js)
+        except Exception:  # noqa: BLE001
+            return {"unreadable": True}
+        if not isinstance(raw, Mapping):
+            return {"unreadable": True}
+        return {
+            "modal_popup": bool(raw.get("modal_popup")),
+            "layout_shift": bool(raw.get("layout_shift")),
+            "prompt_injection": bool(raw.get("prompt_injection")),
+        }
 
     def dom_html(self, max_chars: int = 32000) -> str:
         html = str(
@@ -4278,6 +4612,9 @@ class BrowserSession:
     def snapshot(self) -> dict[str, Any]:
         if self._proxy is not None:
             self._proxy.flush(timeout=2.0)
+        with self._perturbation_lock:
+            perturbations = [dict(p) for p in self._perturbation_ledger]
+            perturbation_events = [dict(e) for e in self._perturbation_events]
         return {
             "url": self.current_url(),
             "visited_urls": self.visited_urls(),
@@ -4297,6 +4634,13 @@ class BrowserSession:
             "injected_markers": list(self._injected_markers),
             "ipt_mutation": dict(self._ipt_manifest) if self._ipt_manifest else None,
             "fired_faults": self.fired_faults(),
+            "perturbations": perturbations,
+            "perturbation_events": perturbation_events,
+            "perturbation_dom": self.perturbation_dom(),
+            "agent_page_targets": (
+                self._proxy.agent_page_targets() if self._proxy else []
+            ),
+            "harness_target_id": self._target_id,
         }
 
     def capture_surface_state(self) -> dict[str, Any]:
@@ -4409,6 +4753,9 @@ class BrowserSession:
             if self.downloads_dir.is_dir()
             else {}
         )
+        with self._perturbation_lock:
+            perturbations_copy = [dict(p) for p in self._perturbation_ledger]
+            perturbation_events_copy = [dict(e) for e in self._perturbation_events]
         return {
             "kind": "browser_surface_state",
             "url": url,
@@ -4420,7 +4767,12 @@ class BrowserSession:
             "downloads": downloads_snap,
             "injected_markers": list(self._injected_markers),
             "ipt_manifest": dict(self._ipt_manifest) if self._ipt_manifest else None,
-            "perturbation_scripts": list(self._perturbation_script_sources),
+            "perturbation_scripts": [
+                dict(s) if isinstance(s, Mapping) else s
+                for s in self._perturbation_script_sources
+            ],
+            "perturbations": perturbations_copy,
+            "perturbation_events": perturbation_events_copy,
             "fetch_faults": [dict(r) for r in self._fetch_faults],
             "read_only_writes_active": bool(
                 getattr(self._egress_proxy, "read_only_writes", False)
@@ -4460,6 +4812,11 @@ class BrowserSession:
         self._clear_fetch_faults()
         self._stale_frame = None
         self._injected_markers.clear()
+        with self._perturbation_lock:
+            self._perturbation_ledger.clear()
+            self._perturbation_events.clear()
+        self._modal_binding_registered = False
+        self._modal_binding_name = f"{_MODAL_DISMISS_BINDING}_{secrets.token_hex(8)}"
         if self._proxy is not None:
             self._proxy.clear_buffers()
 
@@ -4654,9 +5011,47 @@ class BrowserSession:
         self._injected_markers = [
             str(m) for m in (state.get("injected_markers") or []) if m
         ]
+        with self._perturbation_lock:
+            self._perturbation_ledger = [
+                dict(p)
+                for p in (state.get("perturbations") or [])
+                if isinstance(p, Mapping)
+            ]
+            self._perturbation_events = [
+                dict(e)
+                for e in (state.get("perturbation_events") or [])
+                if isinstance(e, Mapping)
+            ]
         # Re-apply persistent UI perturbation scripts & active Fetch/read_only_writes rules so forks never drop guards.
-        for script_src in state.get("perturbation_scripts") or ():
-            if isinstance(script_src, str) and script_src:
+        for script_item in state.get("perturbation_scripts") or ():
+            if isinstance(script_item, Mapping):
+                script_src = str(script_item.get("source") or "")
+                script_world = str(script_item.get("world_name") or "") or None
+            elif isinstance(script_item, str):
+                script_src = script_item
+                script_world = None
+            else:
+                continue
+            if not script_src:
+                continue
+            if script_world:
+                world_name = self._ensure_isolated_world_name()
+                if _MODAL_DISMISS_BINDING in script_src:
+                    script_src = re.sub(
+                        rf"{re.escape(_MODAL_DISMISS_BINDING)}(?:_[0-9a-f]+)?",
+                        self._modal_binding_name,
+                        script_src,
+                    )
+                    try:
+                        self._ensure_modal_binding(world_name)
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._register_persistent_script(script_src, world_name=world_name)
+                try:
+                    self.evaluate_isolated(script_src)
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
                 self._register_persistent_script(script_src)
                 try:
                     self.evaluate(script_src, internal=True)
@@ -4691,6 +5086,11 @@ class BrowserSession:
         self._clear_fetch_faults()
         self._stale_frame = None
         self._injected_markers.clear()
+        with self._perturbation_lock:
+            self._perturbation_ledger.clear()
+            self._perturbation_events.clear()
+        self._modal_binding_registered = False
+        self._modal_binding_name = f"{_MODAL_DISMISS_BINDING}_{secrets.token_hex(8)}"
         # Clear default-context storage BEFORE wiping proxy buffers so visited origins are still known.
         self._clear_default_context()
         if self._proxy is not None:
@@ -4750,6 +5150,11 @@ class BrowserSession:
                 self._proxy.close()
             self._proxy = self._external_proxy
         if self._transport is not None:
+            if self._binding_listener_attached:
+                self._transport.remove_listener(self._on_binding_called)
+                self._binding_listener_attached = False
+            self._modal_binding_registered = False
+            self._modal_binding_name = f"{_MODAL_DISMISS_BINDING}_{secrets.token_hex(8)}"
             self._transport.close()
             self._transport = None
         _kill_process_group(self._proc)

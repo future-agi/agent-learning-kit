@@ -1938,6 +1938,32 @@ async def _solvability(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _gate(args: argparse.Namespace) -> int:
+    from .launch_gate import LaunchGateMissingInputsError, audit_run
+
+    try:
+        report = audit_run(
+            Path(args.run_dir),
+            bundle_dir=Path(args.bundle) if args.bundle else None,
+        )
+    except (
+        LaunchGateMissingInputsError,
+        json.JSONDecodeError,
+        ValueError,
+        OSError,
+    ) as exc:
+        print(f"launch gate invalid or missing inputs: {exc}", file=sys.stderr, flush=True)
+        return 2
+
+    rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+    print(rendered, end="", flush=True)
+    return 0 if report.get("passed") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-harness", description=__doc__)
     # Talking to it is the way in, so that is what happens when you just start it.
@@ -2314,6 +2340,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="local MCP tools JSON fixture path for offline inspection (cannot be combined with --seal)",
     )
     inspect_image.set_defaults(run=_inspect_image)
+
+    gate = sub.add_parser(
+        "gate",
+        help="audit a CUA run against certification and launch-gate invariants (T1-T10)",
+    )
+    gate.add_argument(
+        "--run-dir",
+        required=True,
+        help="run directory containing outbound-spool/receipts or LocalCertifiedSink runs",
+    )
+    gate.add_argument(
+        "--bundle",
+        default=None,
+        help="optional bundle directory containing cua-certification.json and scenarios",
+    )
+    gate.add_argument(
+        "--out",
+        default=None,
+        help="optional path to write the alk.launch-gate.v1 JSON report",
+    )
+    gate.set_defaults(run=_gate)
     return parser
 
 

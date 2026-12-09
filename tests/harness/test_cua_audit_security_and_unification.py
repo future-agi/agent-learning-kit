@@ -998,3 +998,77 @@ def test_qg_dockerfile_hosted_provisions_svc_browser_uid() -> None:
     dockerfile = (repo / "Dockerfile.hosted").read_text(encoding="utf-8")
     assert "groupadd --gid 2005 svc-browser" in dockerfile
     assert "useradd --uid 2005 --gid 2005" in dockerfile
+
+
+def test_proxy_blocks_protected_world_by_execution_context_id() -> None:
+    proxy = CdpProxy(transport=None)
+    proxy.register_protected_world(
+        "__alk_hw_execctx", context_id=42, unique_context_id="u-execctx"
+    )
+    assert "isolated execution context" in (
+        proxy._blocked_reason(
+            {
+                "method": "Runtime.callFunctionOn",
+                "params": {
+                    "functionDeclaration": "() => 1",
+                    "executionContextId": 42,
+                },
+            }
+        )
+        or ""
+    )
+    assert "isolated execution context" in (
+        proxy._blocked_reason(
+            {
+                "method": "DOM.resolveNode",
+                "params": {"backendNodeId": 7, "executionContextId": 42},
+            }
+        )
+        or ""
+    )
+    assert (
+        proxy._blocked_reason(
+            {
+                "method": "Runtime.callFunctionOn",
+                "params": {
+                    "functionDeclaration": "() => 1",
+                    "executionContextId": 1,
+                },
+            }
+        )
+        is None
+    )
+    assert (
+        proxy._blocked_reason(
+            {
+                "method": "DOM.resolveNode",
+                "params": {"backendNodeId": 7, "executionContextId": 1},
+            }
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("bad_ctx_id", [3.0, 3e0, "3", True])
+@pytest.mark.parametrize("ctx_key", ["contextId", "executionContextId"])
+@pytest.mark.parametrize(
+    ("method", "base_params"),
+    [
+        ("Runtime.evaluate", {"expression": "1"}),
+        ("Runtime.callFunctionOn", {"functionDeclaration": "() => 1"}),
+        ("DOM.resolveNode", {"backendNodeId": 7}),
+    ],
+)
+def test_p0_proxy_refuses_non_integer_and_bool_context_ids_fail_closed(
+    bad_ctx_id: Any,
+    ctx_key: str,
+    method: str,
+    base_params: dict[str, Any],
+) -> None:
+    proxy = CdpProxy(transport=None)
+    proxy.register_protected_world("__alk_hw_float", context_id=3)
+    reason = proxy._blocked_reason(
+        {"method": method, "params": {**base_params, ctx_key: bad_ctx_id}}
+    )
+    assert reason is not None
+    assert "isolated execution context" in reason

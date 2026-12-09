@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -144,6 +145,13 @@ def _expand_command(
     return expanded, substituted
 
 
+def _kill_process_group(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
 def _invoke(
     payload: dict[str, Any], *, timeout: float | None = None
 ) -> dict[str, Any]:
@@ -175,25 +183,41 @@ def _invoke(
         if timeout is not None and math.isfinite(timeout) and timeout > 0
         else _subprocess_timeout_seconds()
     )
+    proc = subprocess.Popen(  # noqa: S603 - argv is sealed in the bundle manifest
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=environment,
+        start_new_session=True,
+    )
     try:
-        completed = subprocess.run(  # noqa: S603 - argv is sealed in the bundle manifest
-            argv,
-            input=stdin_data,
-            text=True,
-            capture_output=True,
-            env=environment,
-            timeout=effective_timeout,
-            check=False,
-        )
+        stdout, stderr = proc.communicate(input=stdin_data, timeout=effective_timeout)
     except subprocess.TimeoutExpired as exc:
-        detail = _format_streams(exc.stdout, exc.stderr)
+        _kill_process_group(proc.pid, signal.SIGTERM)
+        try:
+            rem_out, rem_err = proc.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc.pid, signal.SIGKILL)
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                rem_out, rem_err = proc.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                rem_out, rem_err = "", ""
+        out_text = _decode_stream(exc.stdout) + _decode_stream(rem_out)
+        err_text = _decode_stream(exc.stderr) + _decode_stream(rem_err)
+        detail = _format_streams(out_text, err_text)
         raise RuntimeError(
             f"submitted command timed out after {effective_timeout:.0f}s: {detail}"
         ) from exc
-    if completed.returncode:
-        detail = _format_streams(completed.stdout, completed.stderr)
-        raise RuntimeError(f"submitted command exited {completed.returncode}: {detail}")
-    return {"content": _response_text(completed.stdout, completed.stderr)}
+    if proc.returncode:
+        detail = _format_streams(stdout, stderr)
+        raise RuntimeError(f"submitted command exited {proc.returncode}: {detail}")
+    return {"content": _response_text(stdout, stderr)}
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -4192,10 +4192,14 @@ def with_in_process_door(
     plan: EnvironmentPlanV2,
     tool_entrypoints: list[dict[str, Any]] | None,
     language: str = "python",
+    environment_needs: Sequence[str] = (),
 ) -> EnvironmentPlanV2:
     """The plan with the world's door in front of the tools the agent runs in its own process: a door process on the
     world's database, its address and the bound tools in the agent's environment, and the agent started after it. A
-    plan whose tools sit behind the tool proxy, with no world database or nothing to bind, is returned as it is."""
+    plan whose tools sit behind the tool proxy, with no world database, a desktop surface, or nothing to bind, is
+    returned as it is."""
+    if any(str(need).strip().lower() == "desktop" for need in (environment_needs or ())):
+        return plan
     names = {process.name for process in plan.processes}
     bound = in_process_door_bindings(tool_entrypoints, language)
     if (
@@ -6838,6 +6842,7 @@ def author_bundle_v2(
         else str(
             (runtime if isinstance(runtime, dict) else {}).get("language") or "python"
         ),
+        environment_needs=contract_body.get("environment_needs") or (),
     )
     plan = with_in_process_workers(plan, contract_body)
     if contract_body:

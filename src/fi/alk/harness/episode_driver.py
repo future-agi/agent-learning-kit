@@ -41,8 +41,18 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from fi._diagnostics import sanitize_diagnostic
 
+from .actor_model import ActorModelFailed
 from .json_schemas import value_problems
-from .run.conversation import DONE, FINISHED, GAVE_UP, RAN_OUT, STUCK, Exchange, Transcript
+from .run.conversation import (
+    DONE,
+    FINISHED,
+    GAVE_UP,
+    RAN_OUT,
+    SIMULATOR_FAILED,
+    STUCK,
+    Exchange,
+    Transcript,
+)
 from .world.runtime import WORLD_RULE
 from .world_door import AGENT, Outcome, ToolCall, WorldDoor
 
@@ -67,6 +77,7 @@ class EndReason(str, Enum):
     # two (`finished`, `gave-up`), and a person who left satisfied is not one who gave up.
     CUSTOMER_DONE = "customer_done"
     CUSTOMER_GAVE_UP = "customer_gave_up"
+    SIMULATOR_FAILED = "simulator_failed"
 
 
 def _public_end(reason: "EndReason | None") -> str:
@@ -82,6 +93,7 @@ _TRANSCRIPT_ENDED = {
     EndReason.CUSTOMER_DONE: FINISHED,
     EndReason.CUSTOMER_GAVE_UP: GAVE_UP,
     EndReason.STEP_LIMIT: RAN_OUT,
+    EndReason.SIMULATOR_FAILED: SIMULATOR_FAILED,
 }
 
 
@@ -288,6 +300,9 @@ class Episode:
         self._transcript = Transcript()
         try:
             opening = self.customer.opening()
+        except ActorModelFailed as exc:
+            self._record_simulator_failed(exc)
+            return
         except BaseException:
             self._close_customer()
             raise
@@ -406,6 +421,21 @@ class Episode:
         assert self._transcript is not None
         self._transcript.exchanges.append(Exchange(speaker, text, time.time()))
 
+    def _record_simulator_failed(self, exc: ActorModelFailed) -> None:
+        """Map a simulator-provider failure to an unmeasured SIMULATOR_FAILED ending. Caller holds the lock (or is in __post_init__)."""
+        self._stop(EndReason.SIMULATOR_FAILED)
+        if self._transcript is not None:
+            self._transcript.ended = SIMULATOR_FAILED
+            self._transcript.notices.append(
+                {
+                    "code": "simulator_failed",
+                    "message": (
+                        f"The simulated customer's model failed ({exc}), "
+                        "so this trial cannot be graded."
+                    ),
+                }
+            )
+
     def _customer_replies(self, receipt: StepReceipt, said: str) -> StepReceipt:
         """The customer answers one delivered line, and their words join the action's result.
 
@@ -418,6 +448,15 @@ class Episode:
         self._record("agent", said or "(said nothing)")
         try:
             raw = self.customer.reply(said or "(no response)")  # type: ignore[union-attr]
+        except ActorModelFailed as exc:
+            self._record_simulator_failed(exc)
+            output = {
+                "result": public.output,
+                "customer": "",
+                "conversation_ended": True,
+            }
+            self._heard[public.action_id] = output
+            return replace(receipt, public=replace(public, output=output))
         except BaseException:
             # A person who cannot answer is an infrastructure failure, not a trainer mistake:
             # stop, so the trial is refused grading rather than scored on half a conversation.

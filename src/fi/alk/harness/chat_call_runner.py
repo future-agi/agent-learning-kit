@@ -1988,7 +1988,7 @@ class HostedChatCallRunner:
             world_failure_notices,
         )
 
-        said = list(deadline_notices)
+        said = [*transcript.notices, *deadline_notices]
         if faults:
             # A fault that did not take effect is said, never only logged: the trial ran without it.
             said += (

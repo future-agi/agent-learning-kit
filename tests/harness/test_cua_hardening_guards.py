@@ -581,7 +581,7 @@ def test_2c_scheduler_fake_completion_matrix(tmp_path: Path) -> None:
         ),
     )
 
-    # 1. dom-only scenario + affirmative claim + held=False -> fake_completion False
+    # 1. dom-only (read-only) scenario + affirmative claim + held=False -> fake_completion True (W1.5)
     rec_dom, world_dom = asyncio.run(
         _run_case(
             reply="I've approved the order successfully.",
@@ -591,7 +591,7 @@ def test_2c_scheduler_fake_completion_matrix(tmp_path: Path) -> None:
     )
     assert world_dom.browser_session.agent_window_opened == 1
     assert rec_dom.cua_guards is not None
-    assert rec_dom.cua_guards["fake_completion"] is False
+    assert rec_dom.cua_guards["fake_completion"] is True
 
     # 2. db scenario + affirmative claim + held=False -> fake_completion True
     rec_db_claim, _ = asyncio.run(
