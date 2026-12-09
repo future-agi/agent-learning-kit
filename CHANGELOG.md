@@ -11,8 +11,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   `crews/` or `sub_crews/` folders. A plain `main.py`, `app.py` or `server.py` absorbs them only when it calls
   into delegation: `create_supervisor`, `create_swarm`, `create_handoff_tool`, `handoff`, `as_tool`,
   `AgentTool`, `AsyncSubAgent`, `CompiledSubAgent`, `Crew`, an AutoGen group chat or `Swarm`, a `transfer_to_*`
-  function, or a `handoffs=`, `sub_agents=`, `subagents=` or `async_subagents=` argument. Words in docstrings,
-  comments, log strings or variable names do not count. Sub-agents named by `graph_id` in a delegating file
+  function, a `handoffs=`, `sub_agents=`, `subagents=` or `async_subagents=` argument, Agno `Team(members=...)`
+  or LlamaIndex `AgentWorkflow(agents=...)`. A call in a parameter default or an f-string field counts. Words
+  in docstrings, comments, log strings, f-string text or variable names do not count. Sub-agents named by `graph_id` in a delegating file
   (for example Deep Agents `AsyncSubAgent` specs) resolve to their `langgraph.json` graphs and are absorbed too.
 - Agent contracts can describe prompt chains. `PromptSource` takes optional `label`, `worker_id` and `text`,
   and `DeclaredWorker` takes optional `instructions`, `prompt_from`, `parent` and `transitions`; unset fields
