@@ -13,7 +13,6 @@ from fi.alk.harness.contract import AgentContract, RuntimeConfigFile
 from fi.alk.harness.diagnostics import HarnessDiagnostic
 from fi.alk.harness.job import HarnessStage
 
-
 # 1. chat_readiness._failure_code classification
 
 
@@ -184,154 +183,200 @@ def test_strands_with_non_safe_uvicorn_launcher_still_passes_validation(
     [
         # Ambiguous: both OpenAI and Anthropic keys supplied while source declares both
         (
-            "from typing import Literal\n"
-            "from pydantic_settings import BaseSettings\n"
-            "class Settings(BaseSettings):\n"
-            "    model_provider: Literal['bedrock', 'openai', 'anthropic'] = 'bedrock'\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic_settings import BaseSettings\n"
+                "class Settings(BaseSettings):\n"
+                "    model_provider: Literal['bedrock', 'openai', 'anthropic'] = 'bedrock'\n"
+            ),
             frozenset({"OPENAI_API_KEY", "ANTHROPIC_API_KEY"}),
             None,
             None,
         ),
         # Only AWS keys supplied (bedrock is excluded as failing)
         (None, frozenset({"AWS_ACCESS_KEY_ID"}), None, None),
+        # Both default-provider (AWS) and fallback (OpenAI) keys supplied -> do not abandon default
+        (
+            None,
+            frozenset({"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY"}),
+            None,
+            None,
+        ),
         # No alias supplied
         (None, frozenset(), None, None),
         # Alias-backed provider equals the default
         (
-            "from typing import Literal\n"
-            "from pydantic_settings import BaseSettings\n"
-            "class Settings(BaseSettings):\n"
-            "    model_provider: Literal['openai', 'bedrock'] = 'openai'\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic_settings import BaseSettings\n"
+                "class Settings(BaseSettings):\n"
+                "    model_provider: Literal['openai', 'bedrock'] = 'openai'\n"
+            ),
             frozenset({"OPENAI_API_KEY"}),
             None,
             None,
         ),
-        # Selector already present in config_files
+        # Selector already equals chosen provider in config_files -> no-op
         (
             None,
             frozenset({"OPENAI_API_KEY"}),
             None,
-            {".env": {"format": "dotenv", "values": {"MODEL_PROVIDER": "bedrock"}, "secret_aliases": {}}},
+            {".env": {"format": "dotenv", "values": {"MODEL_PROVIDER": "openai"}, "secret_aliases": {}}},
+        ),
+        # Selector bound as a secret alias in config_files -> refuse
+        (
+            None,
+            frozenset({"OPENAI_API_KEY"}),
+            None,
+            {
+                ".env": {
+                    "format": "dotenv",
+                    "values": {},
+                    "secret_aliases": {"MODEL_PROVIDER": "MODEL_PROVIDER"},
+                }
+            },
         ),
         # Selector name itself is in aliases (user supplies it)
         (None, frozenset({"OPENAI_API_KEY", "MODEL_PROVIDER"}), None, None),
         # GOOGLE_API_KEY tie when source declares both google and gemini
         (
-            "from typing import Literal\n"
-            "from pydantic_settings import BaseSettings\n"
-            "class Settings(BaseSettings):\n"
-            "    model_provider: Literal['bedrock', 'google', 'gemini'] = 'bedrock'\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic_settings import BaseSettings\n"
+                "class Settings(BaseSettings):\n"
+                "    model_provider: Literal['bedrock', 'google', 'gemini'] = 'bedrock'\n"
+            ),
             frozenset({"GOOGLE_API_KEY"}),
             None,
             None,
         ),
         # Field(alias=...) skipped fail-closed
         (
-            "from typing import Literal\n"
-            "from pydantic import Field\n"
-            "from pydantic_settings import BaseSettings\n"
-            "class Settings(BaseSettings):\n"
-            "    model_provider: Literal['bedrock', 'openai'] = Field(default='bedrock', alias='PROVIDER_X')\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic import Field\n"
+                "from pydantic_settings import BaseSettings\n"
+                "class Settings(BaseSettings):\n"
+                "    model_provider: Literal['bedrock', 'openai'] = Field(default='bedrock', alias='PROVIDER_X')\n"
+            ),
             frozenset({"OPENAI_API_KEY"}),
             None,
             None,
         ),
         # case_sensitive=True skipped fail-closed
         (
-            "from typing import Literal\n"
-            "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
-            "class Settings(BaseSettings):\n"
-            "    model_config = SettingsConfigDict(case_sensitive=True)\n"
-            "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
+                "class Settings(BaseSettings):\n"
+                "    model_config = SettingsConfigDict(case_sensitive=True)\n"
+                "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n"
+            ),
             frozenset({"OPENAI_API_KEY"}),
             None,
             None,
         ),
         # Non-constant env_prefix skipped fail-closed
         (
-            "from typing import Literal\n"
-            "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
-            "PREFIX = 'APP_'\n"
-            "class Settings(BaseSettings):\n"
-            "    model_config = SettingsConfigDict(env_prefix=PREFIX)\n"
-            "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
+                "PREFIX = 'APP_'\n"
+                "class Settings(BaseSettings):\n"
+                "    model_config = SettingsConfigDict(env_prefix=PREFIX)\n"
+                "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n"
+            ),
             frozenset({"OPENAI_API_KEY"}),
             None,
             None,
         ),
         # Annotated model_config with case_sensitive=True fails closed
         (
-            "from typing import Literal\n"
-            "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
-            "class Settings(BaseSettings):\n"
-            "    model_config: SettingsConfigDict = SettingsConfigDict(case_sensitive=True)\n"
-            "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
+                "class Settings(BaseSettings):\n"
+                "    model_config: SettingsConfigDict = SettingsConfigDict(case_sensitive=True)\n"
+                "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n"
+            ),
             frozenset({"OPENAI_API_KEY"}),
             None,
             None,
         ),
         # Class keyword args with dynamic env_prefix fail closed
         (
-            "from typing import Literal\n"
-            "from pydantic_settings import BaseSettings\n"
-            "P = 'X_'\n"
-            "class Settings(BaseSettings, env_prefix=P):\n"
-            "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic_settings import BaseSettings\n"
+                "P = 'X_'\n"
+                "class Settings(BaseSettings, env_prefix=P):\n"
+                "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n"
+            ),
             frozenset({"OPENAI_API_KEY"}),
             None,
             None,
         ),
         # Unpacked SettingsConfigDict(**BASE) fails closed
         (
-            "from typing import Literal\n"
-            "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
-            "BASE = {'env_prefix': 'X_'}\n"
-            "class Settings(BaseSettings):\n"
-            "    model_config = SettingsConfigDict(**BASE)\n"
-            "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
+                "BASE = {'env_prefix': 'X_'}\n"
+                "class Settings(BaseSettings):\n"
+                "    model_config = SettingsConfigDict(**BASE)\n"
+                "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n"
+            ),
             frozenset({"OPENAI_API_KEY"}),
             None,
             None,
         ),
         # Positional SettingsConfigDict(BASE) or helper call build_config() fail closed
         (
-            "from typing import Literal\n"
-            "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
-            "BASE = {'env_prefix': 'X_'}\n"
-            "class Settings(BaseSettings):\n"
-            "    model_config = SettingsConfigDict(BASE)\n"
-            "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
+                "BASE = {'env_prefix': 'X_'}\n"
+                "class Settings(BaseSettings):\n"
+                "    model_config = SettingsConfigDict(BASE)\n"
+                "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n"
+            ),
             frozenset({"OPENAI_API_KEY"}),
             None,
             None,
         ),
         (
-            "from typing import Literal\n"
-            "from pydantic_settings import BaseSettings\n"
-            "class Settings(BaseSettings):\n"
-            "    model_config = build_config()\n"
-            "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic_settings import BaseSettings\n"
+                "class Settings(BaseSettings):\n"
+                "    model_config = build_config()\n"
+                "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n"
+            ),
             frozenset({"OPENAI_API_KEY"}),
             None,
             None,
         ),
         # alias_generator fails closed
         (
-            "from typing import Literal\n"
-            "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
-            "class Settings(BaseSettings):\n"
-            "    model_config = SettingsConfigDict(alias_generator=str.upper)\n"
-            "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
+                "class Settings(BaseSettings):\n"
+                "    model_config = SettingsConfigDict(alias_generator=str.upper)\n"
+                "    model_provider: Literal['bedrock', 'openai'] = 'bedrock'\n"
+            ),
             frozenset({"OPENAI_API_KEY"}),
             None,
             None,
         ),
         # interface.model names a different declared option (anthropic vs openai)
         (
-            "from typing import Literal\n"
-            "from pydantic_settings import BaseSettings\n"
-            "class Settings(BaseSettings):\n"
-            "    model_provider: Literal['bedrock', 'openai', 'anthropic'] = 'bedrock'\n",
+            (
+                "from typing import Literal\n"
+                "from pydantic_settings import BaseSettings\n"
+                "class Settings(BaseSettings):\n"
+                "    model_provider: Literal['bedrock', 'openai', 'anthropic'] = 'bedrock'\n"
+            ),
             frozenset({"OPENAI_API_KEY"}),
             "anthropic/claude-sonnet-4",
             None,
@@ -549,3 +594,248 @@ def test_validator_accepts_pydantic_selector_and_rejects_default_or_unknown(
                 allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
                 available_secret_aliases=frozenset({"OPENAI_API_KEY", "AWS_ACCESS_KEY_ID"}),
             )
+
+
+def test_provider_selector_overwrites_existing_planner_config_value(tmp_path: Path) -> None:
+    # 1. Planner copied source default MODEL_PROVIDER=bedrock into .env -> overwrite in place
+    p1 = tmp_path / "strands"
+    _write_strands_repo(p1)
+    for diag_code in ("chat_ingress_failed", "chat_tool_evidence_unverified"):
+        contract = _strands_contract(
+            config_files={
+                ".env": {
+                    "format": "dotenv",
+                    "values": {"MODEL_PROVIDER": "bedrock", "KEEP": "1"},
+                    "secret_aliases": {},
+                }
+            }
+        )
+        patch = rr._provider_selector_candidate(
+            p1,
+            contract,
+            "",
+            _strands_diag(),
+            available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
+            diagnostic_code=diag_code,
+        )
+        assert patch is not None
+        assert patch.runtime.config_files[".env"].values == {
+            "MODEL_PROVIDER": "openai",
+            "KEEP": "1",
+        }
+
+    # 2. Existing planner value in a nested config file updates that same file
+    contract_nested = _strands_contract(
+        config_files={
+            "app/.env": {
+                "format": "dotenv",
+                "values": {"MODEL_PROVIDER": "bedrock"},
+                "secret_aliases": {},
+            }
+        }
+    )
+    patch_nested = rr._provider_selector_candidate(
+        p1,
+        contract_nested,
+        "",
+        _strands_diag(),
+        available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
+        diagnostic_code="chat_tool_evidence_unverified",
+    )
+    assert patch_nested is not None
+    assert list(patch_nested.runtime.config_files) == ["app/.env"]
+    assert patch_nested.runtime.config_files["app/.env"].values == {"MODEL_PROVIDER": "openai"}
+
+    # 3. Regression for existing `unconfigured` repair when .env already holds AGENT_INFERENCE_PROVIDER=auto
+    p2 = tmp_path / "unconfigured"
+    (p2 / "app").mkdir(parents=True)
+    (p2 / "app" / "provider.py").write_text(
+        (
+            "import os\n"
+            "PROVIDERS = ('vertex', 'openai')\n"
+            "provider = os.getenv('AGENT_INFERENCE_PROVIDER', 'auto')\n"
+        ),
+        encoding="utf-8",
+    )
+    guidance = (
+        "<untrusted_current_target_process_logs>\n"
+        f'  File "{p2 / "app" / "provider.py"}", line 3, in <module>\n'
+        "RuntimeError: provider is not configured\n"
+        "</untrusted_current_target_process_logs>"
+    )
+    for diag_code in ("chat_ingress_failed", "chat_tool_evidence_unverified"):
+        contract_unconf = AgentContract.model_validate(
+            {
+                "agent": "unconf_agent",
+                "runtime": {
+                    "language": "python",
+                    "execution": "native",
+                    "command": ["python", "-m", "uvicorn", "app.main:app", "--port", "8080"],
+                    "extras": ["vertex"],
+                    "config_files": {
+                        ".env": {
+                            "format": "dotenv",
+                            "values": {"AGENT_INFERENCE_PROVIDER": "auto"},
+                            "secret_aliases": {},
+                        }
+                    },
+                    "interface": {
+                        "kind": "http",
+                        "protocol": "json_template",
+                        "port": 8080,
+                        "path": "/chat",
+                        "health_path": "/health",
+                        "request_template": {"message": "{{new_message}}"},
+                        "response_path": "response",
+                    },
+                },
+            }
+        )
+        patch_unconf = rr._provider_selector_candidate(
+            p2,
+            contract_unconf,
+            guidance,
+            diagnostic_code=diag_code,
+        )
+        assert patch_unconf is not None
+        assert patch_unconf.runtime.config_files[".env"].values == {
+            "AGENT_INFERENCE_PROVIDER": "vertex"
+        }
+
+    # 4. Duplicate selector across multiple config_files fails closed
+    contract_dup = _strands_contract(
+        config_files={
+            ".env": {"format": "dotenv", "values": {"MODEL_PROVIDER": "bedrock"}, "secret_aliases": {}},
+            ".alk-runtime.env": {
+                "format": "dotenv",
+                "values": {"MODEL_PROVIDER": "bedrock"},
+                "secret_aliases": {},
+            },
+        }
+    )
+    assert (
+        rr._provider_selector_candidate(
+            p1,
+            contract_dup,
+            "",
+            _strands_diag(),
+            available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
+        )
+        is None
+    )
+
+
+def test_credentials_missing_refuses_when_default_or_failing_provider_has_credentials(
+    tmp_path: Path,
+) -> None:
+    # 1. Generic NoCredentialsError (no provider named in message) + default=bedrock + AWS & OpenAI keys -> None
+    p1 = tmp_path / "generic_diag"
+    _write_strands_repo(p1)
+    generic_diag = (
+        HarnessDiagnostic.create(
+            stage=HarnessStage.CONNECTING_AGENT,
+            component="chat_ingress",
+            code="chat_ingress_failed",
+            message="NoCredentialsError: Unable to locate credentials",
+        ),
+    )
+    assert (
+        rr._provider_selector_candidate(
+            p1,
+            _strands_contract(),
+            "",
+            generic_diag,
+            available_secret_aliases=frozenset(
+                {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY"}
+            ),
+        )
+        is None
+    )
+
+    # 2. JS/TS selector (default=None) where failing provider is bedrock + AWS & OpenAI keys -> None
+    p2 = tmp_path / "ts_agent"
+    (p2 / "src").mkdir(parents=True)
+    (p2 / "dist").mkdir(parents=True)
+    (p2 / "dist" / "index.js").write_text("console.log('ok')\n", encoding="utf-8")
+    (p2 / "src" / "config.ts").write_text(
+        "const p = process.env.MODEL_PROVIDER || 'bedrock';\n"
+        "export const SUPPORTED = ['bedrock', 'openai'];\n",
+        encoding="utf-8",
+    )
+    assert (
+        rr._provider_selector_candidate(
+            p2,
+            _strands_contract(language="node", command=["node", "dist/index.js"]),
+            "",
+            _strands_diag(),
+            available_secret_aliases=frozenset({"AWS_ACCESS_KEY_ID", "OPENAI_API_KEY"}),
+        )
+        is None
+    )
+
+
+def test_case_insensitive_default_comparison_prevents_noop_patch(tmp_path: Path) -> None:
+    (tmp_path / "app").mkdir(parents=True)
+    (tmp_path / "app" / "config.py").write_text(
+        (
+            "import os\n"
+            "SUPPORTED = ('openai', 'bedrock')\n"
+            "provider = os.getenv('MODEL_PROVIDER', 'OpenAI')\n"
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. credentials_missing with OPENAI_API_KEY -> canonical default is already openai -> None
+    assert (
+        rr._provider_selector_candidate(
+            tmp_path,
+            _strands_contract(),
+            "",
+            _strands_diag(),
+            available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
+        )
+        is None
+    )
+
+    # 2. unconfigured with interface.model="openai/gpt-4o" -> canonical default is already openai -> None
+    unconf_diag = (
+        HarnessDiagnostic.create(
+            stage=HarnessStage.CONNECTING_AGENT,
+            component="chat_ingress",
+            code="chat_ingress_failed",
+            message="no_provider_configured",
+        ),
+    )
+    assert (
+        rr._provider_selector_candidate(
+            tmp_path,
+            _strands_contract(model="openai/gpt-4o"),
+            "",
+            unconf_diag,
+        )
+        is None
+    )
+
+    # 3. Validator rejects writing "openai" when default is "OpenAI"
+    contract = _strands_contract()
+    noop_patch = rr.RuntimePlanPatch(
+        base_contract_hash=rr._contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={
+                "config_files": {
+                    ".env": RuntimeConfigFile(values={"MODEL_PROVIDER": "openai"})
+                }
+            }
+        ),
+        evidence_paths=("app/config.py",),
+        diagnostic_codes=("chat_tool_evidence_unverified",),
+        summary="No-op case difference",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_only_tool_observation_allowed"):
+        rr.validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            noop_patch,
+            allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
+            available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
+        )

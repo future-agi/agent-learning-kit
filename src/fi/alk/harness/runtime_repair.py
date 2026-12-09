@@ -454,17 +454,24 @@ def _process_error_clues(guidance: str) -> str:
     return "\n".join(clues)[:2000]
 
 
+def _process_logs(guidance: str) -> str | None:
+    """Extract the latest target process log block from repair guidance, if present."""
+    marker = "<untrusted_current_target_process_logs>"
+    closing = "</untrusted_current_target_process_logs>"
+    if marker not in guidance or closing not in guidance:
+        return None
+    return guidance.rsplit(marker, 1)[1].split(closing, 1)[0]
+
+
 def _explicit_dependency_candidate(
     source_root: Path, contract: AgentContract, guidance: str
 ) -> RuntimePlanPatch | None:
     """Try one source-backed extra named explicitly by the failing target process."""
     from packaging.utils import canonicalize_name
 
-    marker = "<untrusted_current_target_process_logs>"
-    closing = "</untrusted_current_target_process_logs>"
-    if marker not in guidance or closing not in guidance or contract.runtime is None:
+    logs = _process_logs(guidance)
+    if logs is None or contract.runtime is None:
         return None
-    logs = guidance.rsplit(marker, 1)[1].split(closing, 1)[0]
     hints = {
         (canonicalize_name(package), canonicalize_name(extra))
         for package, extra in re.findall(
@@ -520,7 +527,7 @@ _PROVIDER_SCAN_FILE_CAP = 2000
 _PROVIDER_QUOTED_LITERALS = re.compile(r"""["']([A-Za-z0-9][A-Za-z0-9_.-]{0,47})["']""")
 _PROVIDER_FAILING_RE = re.compile(
     r"""(?:against\s+the\s+["']?(\w[\w-]*)["']?\s+provider|\bprovider\s+["'](\w[\w-]*)["'])""",
-    re.I,
+    re.IGNORECASE,
 )
 _PROVIDER_ENV_GET_RE = re.compile(
     r"""(?:getenv|get_secret_str|environ\.get|env::var)\(\s*["']([A-Z][A-Z0-9_]*)["'](?:\s*,\s*["']([^"']*)["'])?"""
@@ -554,11 +561,10 @@ def _canon_provider(value: str) -> str:
 def _provider_failure(
     guidance: str, diagnostics: tuple[HarnessDiagnostic, ...] = ()
 ) -> _ProviderFailure | None:
-    marker = "<untrusted_current_target_process_logs>"
-    closing = "</untrusted_current_target_process_logs>"
     parts: list[str] = []
-    if marker in guidance and closing in guidance:
-        parts.append(guidance.rsplit(marker, 1)[1].split(closing, 1)[0])
+    logs = _process_logs(guidance)
+    if logs is not None:
+        parts.append(logs)
     for item in diagnostics:
         if item.redacted_message:
             parts.append(item.redacted_message)
@@ -632,9 +638,7 @@ def _extract_settings_config(node: ast.ClassDef) -> tuple[bool, str]:
             and len(stmt.targets) == 1
             and isinstance(stmt.targets[0], ast.Name)
             and stmt.targets[0].id == "model_config"
-        ):
-            config_value = stmt.value
-        elif (
+        ) or (
             isinstance(stmt, ast.AnnAssign)
             and isinstance(stmt.target, ast.Name)
             and stmt.target.id == "model_config"
@@ -752,9 +756,9 @@ def _field_default_or_skip(value: ast.expr | None) -> tuple[bool, str | None]:
             first = value.args[0]
             if isinstance(first, ast.Constant) and isinstance(first.value, str):
                 default = first.value
-            elif isinstance(first, ast.Constant) and first.value is Ellipsis:
-                default = None
-            elif isinstance(first, ast.Constant) and first.value is None:
+            elif isinstance(first, ast.Constant) and (
+                first.value is Ellipsis or first.value is None
+            ):
                 default = None
             else:
                 return (False, None)
@@ -810,7 +814,7 @@ def _provider_selectors(path: Path, text: str) -> list[_ProviderSelector]:
                 if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
                     continue
                 field_name = stmt.target.id
-                if not re.search(r"(?:^|_)provider$", field_name, re.I):
+                if not re.search(r"(?:^|_)provider$", field_name, re.IGNORECASE):
                     continue
                 kind, lit_options = _annotation_literal_or_str(stmt.annotation)
                 if kind == "other":
@@ -826,50 +830,36 @@ def _provider_selectors(path: Path, text: str) -> list[_ProviderSelector]:
 
 
 def _selector_config_path(
-    root: Path, runtime: Runtime, name: str, aliases: frozenset[str]
+    root: Path, runtime: Runtime, name: str, provider: str, aliases: frozenset[str]
 ) -> str | None:
-    """Choose .env or .alk-runtime.env without clobbering an existing choice, user alias, or file/symlink."""
+    """Choose the config file for a provider selector without clobbering user aliases or symlinks."""
     if name in aliases:
         return None
     for resource in runtime.config_files.values():
-        if name in resource.values or name in resource.secret_aliases:
+        if name in resource.secret_aliases:
             return None
+    existing_paths = [
+        path
+        for path, resource in runtime.config_files.items()
+        if name in resource.values
+    ]
+    if len(existing_paths) > 1:
+        return None
+    if len(existing_paths) == 1:
+        existing_path = existing_paths[0]
+        if runtime.config_files[existing_path].values.get(name) == provider:
+            return None
+        return existing_path
     for candidate in (".env", ".alk-runtime.env"):
         if candidate in runtime.config_files or not os.path.lexists(root / candidate):
             return candidate
     return None
 
 
-def _provider_selector_candidate(
-    source_root: Path,
-    contract: AgentContract,
-    guidance: str,
-    diagnostics: tuple[HarnessDiagnostic, ...] = (),
-    *,
-    available_secret_aliases: frozenset[str] = frozenset(),
-    diagnostic_code: Literal[
-        "chat_ingress_failed", "chat_tool_evidence_unverified"
-    ] = "chat_ingress_failed",
-) -> RuntimePlanPatch | None:
-    """Select a source-declared provider when the target reports none is configured or default creds are missing."""
-    runtime = contract.runtime
-    interface = runtime.interface if runtime else None
-    if runtime is None or not interface:
-        return None
-    failure = _provider_failure(guidance, diagnostics)
-    if failure is None:
-        return None
-
-    root = source_root.resolve()
-    marker = "<untrusted_current_target_process_logs>"
-    closing = "</untrusted_current_target_process_logs>"
-    logs = (
-        guidance.rsplit(marker, 1)[1].split(closing, 1)[0]
-        if marker in guidance and closing in guidance
-        else ""
-    )
-
-    # 1. Inspect traceback-cited files first (existing behavior).
+def _traceback_provider_sources(
+    source_root: Path, root: Path, logs: str
+) -> tuple[list[tuple[Path, str]], list[_ProviderSelector]]:
+    """Collect provider selectors from source files cited in target tracebacks."""
     file_texts: list[tuple[Path, str]] = []
     seen_paths: set[Path] = set()
     for raw in re.findall(r'File "([^"]+)", line \d+', logs):
@@ -900,6 +890,103 @@ def _provider_selector_candidate(
     selectors: list[_ProviderSelector] = []
     for path, text in file_texts:
         selectors.extend(_provider_selectors(path, text))
+    return file_texts, selectors
+
+
+def _scan_provider_sources(
+    root: Path, runtime: Runtime, launcher_token: str
+) -> tuple[list[tuple[Path, str]], list[_ProviderSelector], str | None] | None:
+    """Walk the process's source scope for provider selectors and launcher evidence (fail closed at cap)."""
+    agent_root, _callable_folder = _chat_ingress_scope(root, runtime)
+    workdir_rel = (runtime.workdir or "").strip().strip("/")
+    scan_root = agent_root
+    if workdir_rel:
+        candidate_workdir = (root / workdir_rel).resolve()
+        if candidate_workdir.is_relative_to(agent_root) and candidate_workdir.is_dir():
+            scan_root = candidate_workdir
+    if not scan_root.is_relative_to(root) or not scan_root.is_dir():
+        return None
+
+    file_texts: list[tuple[Path, str]] = []
+    selectors: list[_ProviderSelector] = []
+    launcher_evidence: str | None = None
+    files_seen = 0
+    for dirpath, dirnames, filenames in os.walk(scan_root):
+        pruned: list[str] = []
+        for d in sorted(dirnames):
+            if d in _REPL_SKIPPED_DIRS or d.startswith("."):
+                continue
+            if (Path(dirpath) / d).is_symlink():
+                continue
+            pruned.append(d)
+        dirnames[:] = pruned
+        for filename in sorted(filenames):
+            candidate = Path(dirpath) / filename
+            if candidate.is_symlink():
+                continue
+            try:
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(root) or not resolved.is_file():
+                    continue
+                rel = resolved.relative_to(root).as_posix()
+                if secret_text(rel):
+                    continue
+                files_seen += 1
+                if files_seen > _PROVIDER_SCAN_FILE_CAP:
+                    return None
+                if resolved.stat().st_size > 1_000_000:
+                    continue
+                if (
+                    launcher_token
+                    and launcher_evidence is None
+                    and resolved.suffix not in _PROVIDER_SCAN_SUFFIXES
+                    and filename in {"pyproject.toml", "package.json", "Dockerfile", "Makefile"}
+                ):
+                    meta_text = resolved.read_text(encoding="utf-8", errors="replace")
+                    if _whole_word(launcher_token, meta_text[:100_000]):
+                        launcher_evidence = rel
+                    continue
+                if resolved.suffix not in _PROVIDER_SCAN_SUFFIXES:
+                    continue
+                text = resolved.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if (
+                launcher_token
+                and launcher_evidence is None
+                and _whole_word(launcher_token, text[:100_000])
+            ):
+                launcher_evidence = rel
+            file_texts.append((resolved, text))
+            selectors.extend(_provider_selectors(resolved, text))
+    return file_texts, selectors, launcher_evidence
+
+
+def _provider_selector_candidate(
+    source_root: Path,
+    contract: AgentContract,
+    guidance: str,
+    diagnostics: tuple[HarnessDiagnostic, ...] = (),
+    *,
+    available_secret_aliases: frozenset[str] = frozenset(),
+    diagnostic_code: Literal[
+        "chat_ingress_failed", "chat_tool_evidence_unverified"
+    ] = "chat_ingress_failed",
+) -> RuntimePlanPatch | None:
+    """Select a source-declared provider when the target reports none is configured or default creds are missing."""
+    runtime = contract.runtime
+    interface = runtime.interface if runtime else None
+    if runtime is None or not interface:
+        return None
+    failure = _provider_failure(guidance, diagnostics)
+    if failure is None:
+        return None
+
+    root = source_root.resolve()
+    logs = _process_logs(guidance) or ""
+
+    # 1. Inspect traceback-cited files first (existing behavior).
+    file_texts, selectors = _traceback_provider_sources(source_root, root, logs)
 
     # 2. If tracebacks yielded no selector, walk the process's source scope (fail closed at 2000 files).
     launcher_token = (
@@ -910,64 +997,12 @@ def _provider_selector_candidate(
     )
     launcher_evidence: str | None = None
     if not selectors:
-        agent_root, _callable_folder = _chat_ingress_scope(root, runtime)
-        workdir_rel = (runtime.workdir or "").strip().strip("/")
-        scan_root = agent_root
-        if workdir_rel:
-            candidate_workdir = (root / workdir_rel).resolve()
-            if candidate_workdir.is_relative_to(agent_root) and candidate_workdir.is_dir():
-                scan_root = candidate_workdir
-        if not scan_root.is_relative_to(root) or not scan_root.is_dir():
+        scanned = _scan_provider_sources(root, runtime, launcher_token)
+        if scanned is None:
             return None
-        files_seen = 0
-        for dirpath, dirnames, filenames in os.walk(scan_root):
-            pruned: list[str] = []
-            for d in sorted(dirnames):
-                if d in _REPL_SKIPPED_DIRS or d.startswith("."):
-                    continue
-                if (Path(dirpath) / d).is_symlink():
-                    continue
-                pruned.append(d)
-            dirnames[:] = pruned
-            for filename in sorted(filenames):
-                candidate = Path(dirpath) / filename
-                if candidate.is_symlink():
-                    continue
-                try:
-                    resolved = candidate.resolve()
-                    if not resolved.is_relative_to(root) or not resolved.is_file():
-                        continue
-                    rel = resolved.relative_to(root).as_posix()
-                    if secret_text(rel):
-                        continue
-                    files_seen += 1
-                    if files_seen > _PROVIDER_SCAN_FILE_CAP:
-                        return None
-                    if resolved.stat().st_size > 1_000_000:
-                        continue
-                    if (
-                        launcher_token
-                        and launcher_evidence is None
-                        and resolved.suffix not in _PROVIDER_SCAN_SUFFIXES
-                        and filename in {"pyproject.toml", "package.json", "Dockerfile", "Makefile"}
-                    ):
-                        meta_text = resolved.read_text(encoding="utf-8", errors="replace")
-                        if _whole_word(launcher_token, meta_text[:100_000]):
-                            launcher_evidence = rel
-                        continue
-                    if resolved.suffix not in _PROVIDER_SCAN_SUFFIXES:
-                        continue
-                    text = resolved.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                if (
-                    launcher_token
-                    and launcher_evidence is None
-                    and _whole_word(launcher_token, text[:100_000])
-                ):
-                    launcher_evidence = rel
-                file_texts.append((resolved, text))
-                selectors.extend(_provider_selectors(resolved, text))
+        scanned_texts, scanned_selectors, launcher_evidence = scanned
+        file_texts.extend(scanned_texts)
+        selectors.extend(scanned_selectors)
 
     if not selectors:
         return None
@@ -980,6 +1015,7 @@ def _provider_selector_candidate(
         evidence: list[tuple[Path, str, str, int]] = []
         for sel in selectors:
             text = text_by_path.get(sel.path, "")
+            default_canon = _canon_provider(sel.default) if sel.default is not None else None
             for provider_rank, provider in enumerate(providers):
                 if _canon_provider(provider) in failure.failing:
                     continue
@@ -987,7 +1023,9 @@ def _provider_selector_candidate(
                     (opt for opt in sel.options if opt.lower() == provider.lower()),
                     None,
                 )
-                if matched_opt is None or matched_opt == sel.default:
+                if matched_opt is None or (
+                    default_canon is not None and _canon_provider(matched_opt) == default_canon
+                ):
                     continue
                 score = (
                     (20 if sel.env_name.endswith("INFERENCE_PROVIDER") else 0)
@@ -1013,6 +1051,8 @@ def _provider_selector_candidate(
         alias_providers = _alias_providers(available_secret_aliases)
         if not alias_providers:
             return None
+        if failure.kind == "credentials_missing" and (failure.failing & alias_providers):
+            return None
         model_namespace = (
             _canon_provider(interface.model.split("/", 1)[0])
             if interface.model and "/" in interface.model
@@ -1020,12 +1060,19 @@ def _provider_selector_candidate(
         )
         candidates: dict[tuple[str, str], _ProviderSelector] = {}
         for sel in selectors:
+            default_canon = _canon_provider(sel.default) if sel.default is not None else None
+            if (
+                failure.kind == "credentials_missing"
+                and default_canon
+                and default_canon in alias_providers
+            ):
+                continue
             for opt in sel.options:
                 canon_opt = _canon_provider(opt)
                 if (
                     canon_opt in alias_providers
                     and canon_opt not in failure.failing
-                    and opt != sel.default
+                    and canon_opt != default_canon
                 ):
                     candidates.setdefault((sel.env_name, opt), sel)
         if len(candidates) != 1:
@@ -1041,7 +1088,9 @@ def _provider_selector_candidate(
         chosen = (sel.path, env_name, opt)
 
     path, name, provider = chosen
-    config_path = _selector_config_path(root, runtime, name, available_secret_aliases)
+    config_path = _selector_config_path(
+        root, runtime, name, provider, available_secret_aliases
+    )
     if config_path is None:
         return None
     resources = dict(runtime.config_files)
@@ -1053,9 +1102,12 @@ def _provider_selector_candidate(
     evidence_paths_list = [rel_selector]
     if launcher_token:
         sel_text = dict(file_texts).get(path, "")
-        if not _whole_word(launcher_token, sel_text[:100_000]) and launcher_evidence:
-            if launcher_evidence not in evidence_paths_list:
-                evidence_paths_list.append(launcher_evidence)
+        if (
+            not _whole_word(launcher_token, sel_text[:100_000])
+            and launcher_evidence
+            and launcher_evidence not in evidence_paths_list
+        ):
+            evidence_paths_list.append(launcher_evidence)
     patch = RuntimePlanPatch(
         base_contract_hash=_contract_hash(contract),
         runtime=runtime.model_copy(update={"config_files": resources}),
@@ -1147,10 +1199,11 @@ def _source_backed_provider_selector_update(
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for sel in _provider_selectors(path, text):
+            default_canon = _canon_provider(sel.default) if sel.default is not None else None
             if (
                 sel.env_name == name
                 and provider in sel.options
-                and provider != sel.default
+                and (default_canon is None or _canon_provider(provider) != default_canon)
             ):
                 return True
     return False
