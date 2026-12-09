@@ -7,6 +7,7 @@ implementation with a Kubernetes or microVM service without changing platform jo
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -2895,6 +2896,22 @@ class ServeRequest(BaseModel):
     desktop_environment: dict[str, Any] | bool | None = None
 
 
+_CUA_ENVIRONMENT_NEEDS = frozenset({"browser", "desktop"})
+
+
+def _is_cua_bundle(meta: Mapping[str, Any] | None) -> bool:
+    """Return True when bundle metadata declares a CUA (browser/desktop) surface."""
+    if not isinstance(meta, Mapping):
+        return False
+    needs = meta.get("environment_needs")
+    if isinstance(needs, (str, bytes)) or not isinstance(needs, Iterable):
+        return False
+    return any(
+        isinstance(item, str) and item.strip().lower() in _CUA_ENVIRONMENT_NEEDS
+        for item in needs
+    )
+
+
 class _ServedReleases:
     """The trainer protocol over whatever `/rl/serve` loaded: nothing until then, one after.
 
@@ -2932,7 +2949,9 @@ class _ServedReleases:
                 status_code=400,
                 detail=f"bundle_root needs environment/ and suite/, or {BUNDLE}/",
             )
-        if ineligible_reason := self._rl_ineligible_reason(bundle):
+        if ineligible_reason := self._rl_ineligible_reason(
+            bundle, surface=getattr(request, "surface", None)
+        ):
             raise HTTPException(
                 status_code=409,
                 detail=f"environment_rl_ineligible: {ineligible_reason}",
@@ -2982,8 +3001,15 @@ class _ServedReleases:
         return served
 
     @staticmethod
-    def _rl_ineligible_reason(bundle: Path) -> str | None:
-        """Return a block reason if bundle/certified-bundle metadata marks the environment RL-ineligible."""
+    def _rl_ineligible_reason(
+        bundle: Path, *, surface: str | None = None
+    ) -> str | None:
+        """Return a block reason if bundle/certified-bundle metadata marks the environment RL-ineligible.
+
+        CUA (browser/desktop) bundles fail closed: unless metadata explicitly attests
+        ``rl_eligible: True``, serving is refused with ``cua_certification_missing``.
+        Non-CUA bundles without an ``rl_eligible`` stamp remain unaffected.
+        """
         from .bundle_v2 import BUNDLE_V2_MANIFEST
         from .lane_releases import BUNDLE
 
@@ -2994,15 +3020,22 @@ class _ServedReleases:
             bundle / "environment" / BUNDLE_V2_MANIFEST,
             bundle / BUNDLE_V2_MANIFEST,
         )
+        cua_requested = isinstance(surface, str) and surface.strip().lower() in _CUA_ENVIRONMENT_NEEDS
+        cua_cert_missing = False
+        cua_attested = False
+        parsed_any = False
+        found_any = False
         for manifest_path in candidates:
             if not manifest_path.is_file():
                 continue
+            found_any = True
             try:
                 doc = json.loads(manifest_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             if not isinstance(doc, dict):
                 continue
+            parsed_any = True
             meta = doc.get("metadata")
             if not isinstance(meta, dict):
                 continue
@@ -3014,6 +3047,14 @@ class _ServedReleases:
             raw_reason = meta.get("rl_blocked_reason")
             if isinstance(raw_reason, str) and raw_reason.strip():
                 return raw_reason.strip()
+            if meta.get("rl_eligible") is True:
+                cua_attested = True
+            if _is_cua_bundle(meta) and meta.get("rl_eligible") is not True:
+                cua_cert_missing = True
+        if found_any and not parsed_any:
+            return "cua_certification_missing"
+        if (cua_cert_missing or cua_requested) and not cua_attested:
+            return "cua_certification_missing"
         return None
 
     @staticmethod

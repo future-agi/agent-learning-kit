@@ -236,6 +236,15 @@ def _desktop_checks() -> list[tuple[str, str]]:
                 "/usr/bin/python3 -c \"import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi\""
             ),
         ),
+        (
+            "desktop-app-inventory",
+            (
+                '/opt/alk-venv/bin/python -c "import shutil,sys; '
+                "from fi.alk.harness.desktop_apps import DESKTOP_APPS; "
+                "m=[a.binary for a in DESKTOP_APPS if shutil.which(a.binary) is None]; "
+                "sys.exit('missing desktop apps: '+' '.join(m)) if m else None\""
+            ),
+        ),
     ]
 
 

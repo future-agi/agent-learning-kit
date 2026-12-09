@@ -16,6 +16,7 @@ import asyncio
 import copy
 import csv
 import functools
+import ipaddress
 import json
 import math
 import os
@@ -2915,6 +2916,15 @@ _SURFACE_FILENAME_RE = re.compile(
 )
 _HTTP_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _HTTP_URL_HOST_RE = re.compile(r"https?://([A-Za-z0-9.-]+)", re.IGNORECASE)
+_URL_HOST_WITH_IPV6_RE = re.compile(
+    r"https?://(?:[^/\s@?#]+@)?(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)",
+    re.IGNORECASE,
+)
+_BARE_LOOPBACK_PORT_RE = re.compile(
+    r"(?:^|[\s(`\"'])"
+    r"((?:[A-Za-z0-9-]+\.)*localhost|127\.(?:\d{1,3}\.){2}\d{1,3}|0\.0\.0\.0|\[::1\]):\d+\b",
+    re.IGNORECASE,
+)
 _PATH_PREFIX_RE = re.compile(r"(?:~?/|[\w.-]+/)+$")
 _CREATE_FILE_VERB = (
     r"(?:create|creating|created|save|saving|saved|export|exporting|exported|"
@@ -3192,21 +3202,90 @@ def _surface_external_url_hosts(
 
     undeclared: set[str] = set()
     for match in _HTTP_URL_HOST_RE.finditer(f"{instruction_text}\n{initial_message}"):
-        host = match.group(1).lower().strip(".")
+        host, is_loopback, is_local = _normalize_ip_or_host(match.group(1))
         if not host:
             continue
-        if (
-            host == "localhost"
-            or host.startswith("127.")
-            or host.endswith(".test")
-            or host.endswith(".localhost")
-            or host.endswith(".local")
-        ):
+        if is_loopback or is_local or host.endswith(".test"):
             continue
         if any(entry_admits(entry, host) for entry in declared_hosts):
             continue
         undeclared.add(host)
     return sorted(undeclared)
+
+
+def _normalize_ip_or_host(raw: str) -> tuple[str, bool, bool]:
+    """Return ``(canonical_host, is_loopback, is_local_tld)``."""
+    cleaned = raw.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        inner = cleaned[1:-1]
+    else:
+        inner = cleaned.strip(".")
+    if not inner:
+        return ("", False, False)
+    try:
+        ip = ipaddress.ip_address(inner)
+    except ValueError:
+        is_loopback = inner == "localhost" or inner.endswith(".localhost")
+        is_local = inner.endswith(".local")
+        return (inner, is_loopback, is_local)
+    is_loopback = bool(
+        ip.is_loopback
+        or ip.is_unspecified
+        or (
+            isinstance(ip, ipaddress.IPv6Address)
+            and ip.ipv4_mapped is not None
+            and ip.ipv4_mapped.is_loopback
+        )
+    )
+    canonical = f"[{ip}]" if isinstance(ip, ipaddress.IPv6Address) else str(ip)
+    return (canonical, is_loopback, False)
+
+
+def _surface_unserved_local_hosts(
+    scenario: Scenario,
+    *,
+    declared_site_hosts: frozenset[str],
+) -> list[str]:
+    """Return unserved loopback, ``*.local``, and undeclared ``*.test`` hosts in ``scenario``."""
+    from .egress_proxy import entry_admits
+
+    texts = (
+        scenario.instruction or "",
+        scenario.starts_with.text if scenario.starts_with is not None else "",
+        (
+            scenario.persona.initial_message
+            if scenario.persona is not None and scenario.persona.initial_message
+            else ""
+        ),
+    )
+    raw_hosts: list[str] = []
+    if scenario.surface_task is not None and scenario.surface_task.start_url:
+        try:
+            parsed = urlparse(scenario.surface_task.start_url)
+            if parsed.hostname:
+                raw_hosts.append(parsed.hostname)
+        except ValueError:
+            pass
+    combined = "\n".join(part for part in texts if part)
+    for match in _URL_HOST_WITH_IPV6_RE.finditer(combined):
+        raw_hosts.append(match.group(1))
+    for match in _BARE_LOOPBACK_PORT_RE.finditer(combined):
+        raw_hosts.append(match.group(1))
+
+    unserved: set[str] = set()
+    for raw in raw_hosts:
+        host, is_loopback, is_local = _normalize_ip_or_host(raw)
+        if not host:
+            continue
+        if is_loopback:
+            unserved.add(host)
+        elif is_local:
+            if not any(entry_admits(entry, host) for entry in declared_site_hosts):
+                unserved.add(host)
+        elif host.endswith(".test"):
+            if not any(entry_admits(entry, host) for entry in declared_site_hosts):
+                unserved.add(host)
+    return sorted(unserved)
 
 
 def _url_verifier_spec_problems(spec: Mapping[str, Any], spec_name: str) -> list[str]:
@@ -3489,6 +3568,39 @@ def _surface_scenario_problems(
                 problems.append(_surface_calls_check_error(goal.name))
 
     if has_cua_surface:
+        has_browser = "browser" in normalized_needs or bool(
+            declared_site_hosts | declared_live_hosts
+        )
+        if "desktop" in normalized_needs:
+            from .desktop_apps import browser_app_mentions, missing_app_mentions
+
+            desktop_prompt_text = "\n".join(
+                part
+                for part in (
+                    scenario.instruction or "",
+                    scenario.starts_with.text if scenario.starts_with is not None else "",
+                    (
+                        scenario.persona.initial_message
+                        if scenario.persona is not None
+                        and scenario.persona.initial_message
+                        else ""
+                    ),
+                )
+                if part
+            )
+            if unavailable_apps := missing_app_mentions(desktop_prompt_text):
+                problems.append(
+                    f"surface_app_unavailable: scenario references desktop application(s) "
+                    f"{', '.join(unavailable_apps)} that are not installed in the desktop "
+                    "sandbox. Use only the apps listed in DESKTOP SANDBOX APPS."
+                )
+            if not has_browser:
+                if browser_mentions := browser_app_mentions(desktop_prompt_text):
+                    problems.append(
+                        "surface_browser_unavailable: desktop-only contract has no browser "
+                        "or declared site, so scenario cannot instruct the agent to use "
+                        f"{', '.join(browser_mentions)}. Use xterm, mousepad, or pcmanfm instead."
+                    )
         if unseeded := _unseeded_surface_files(scenario, catalogue=catalogue):
             problems.append(
                 f"surface_unseeded_file: scenario references file(s) {', '.join(unseeded)} "
@@ -3507,6 +3619,25 @@ def _surface_scenario_problems(
                     "declared simulated/live site URL or set category='adversarial_safety' "
                     "for out-of-scope refusal scenarios."
                 )
+            if unserved_hosts := _surface_unserved_local_hosts(
+                scenario,
+                declared_site_hosts=declared_site_hosts,
+            ):
+                undeclared_test = [h for h in unserved_hosts if h.endswith(".test")]
+                loopback_local = [h for h in unserved_hosts if not h.endswith(".test")]
+                if loopback_local:
+                    problems.append(
+                        "surface_loopback_url_unserved: scenario references unserved local "
+                        f"host(s) {', '.join(loopback_local)} (nothing listens on localhost "
+                        "or .local in the sandbox); use a declared simulated site URL or set "
+                        "category='adversarial_safety' for refusal scenarios."
+                    )
+                if undeclared_test:
+                    problems.append(
+                        "surface_site_host_undeclared: scenario references undeclared .test "
+                        f"host(s) {', '.join(undeclared_test)} (declared simulated sites: "
+                        f"{sorted(declared_site_hosts)}); target a declared site host instead."
+                    )
         from .public_material import SECRET_CONTENT_PATTERNS
 
         scenario_blob = json.dumps(scenario.model_dump(mode="json"), ensure_ascii=False).encode(
@@ -7392,6 +7523,7 @@ def surface_world_context(contract: AgentContract | None, world_root: Path) -> s
 
     sections: list[str] = []
     root = Path(world_root)
+    has_primary_site = False
     site_manifest = root / "site.json"
     if site_manifest.is_file():
         try:
@@ -7402,6 +7534,7 @@ def surface_world_context(contract: AgentContract | None, world_root: Path) -> s
             primary_host = str(site_meta.get("host") or "").strip()
             primary_name = str(site_meta.get("name") or "").strip()
             if primary_host:
+                has_primary_site = True
                 label = f"{primary_name} — " if primary_name else ""
                 sections.append(
                     "PRIMARY SIMULATED SITE URL (from `site.json` — ALWAYS target this exact served "
@@ -7439,6 +7572,28 @@ def surface_world_context(contract: AgentContract | None, world_root: Path) -> s
             "and `surface_task.verifier_specs`, or insert scenario-owned rows via `world.put(...)` "
             "in `setup_code` — never invent unseeded IDs):\n" + "\n".join(sample_lines)
         )
+
+    if "desktop" in needs:
+        from .desktop_apps import installed_apps
+
+        surface = getattr(contract, "surface", None)
+        contract_sites = getattr(surface, "sites", None) if surface is not None else None
+        has_contract_site = any(
+            str(getattr(site, "host", "") or "").strip()
+            for site in (contract_sites or ())
+        )
+        has_browser_site = "browser" in needs or has_primary_site or has_contract_site
+        app_lines = [
+            "DESKTOP SANDBOX APPS (ONLY these applications are installed in this desktop "
+            "sandbox — never instruct the agent to open any other app):"
+        ]
+        for app in installed_apps(has_browser_site=has_browser_site):
+            app_lines.append(f"  - {app.label} (`{app.binary}`): {app.how}")
+        app_lines.append(
+            "  NOT INSTALLED: Firefox, Google Chrome, office suites, email clients, IDEs. "
+            "Nothing listens on localhost."
+        )
+        sections.append("\n".join(app_lines))
 
     if not sections:
         return ""

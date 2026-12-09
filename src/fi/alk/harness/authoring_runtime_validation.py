@@ -930,17 +930,15 @@ def stamp_certified_bundle_rl_eligibility(
     if not certified_bundle.is_dir():
         return None
     cert_src = artifact_root / "cua-certification.json"
-    copied = False
     if cert_src.is_file():
         shutil.copyfile(cert_src, certified_bundle / "cua-certification.json")
-        copied = True
-    meta_updates: dict[str, Any] = {}
-    if not rl_eligible:
-        meta_updates["rl_eligible"] = False
+    eligible = bool(rl_eligible)
+    meta_updates: dict[str, Any] = {"rl_eligible": eligible}
+    if not eligible:
         if rl_blocked_reason:
             meta_updates["rl_blocked_reason"] = rl_blocked_reason
-    if not copied and not meta_updates:
-        return certified_bundle
+    elif "rl_blocked_reason" in bundle_v2.load_bundle_v2(certified_bundle).metadata:
+        meta_updates["rl_blocked_reason"] = None
     sealed = _reseal_bundle_manifest(certified_bundle, metadata_updates=meta_updates)
     for record_path in (
         authoring / "runtime-validation.json",
@@ -2342,7 +2340,17 @@ async def validate_once(
                 meta_updates: dict[str, Any] = {}
                 if cert_artifact.is_file():
                     shutil.copyfile(cert_artifact, bundle / "cua-certification.json")
-                if not rl_eligible:
+                    eligible = bool(rl_eligible)
+                    meta_updates["rl_eligible"] = eligible
+                    if not eligible:
+                        if rl_blocked_reason:
+                            meta_updates["rl_blocked_reason"] = rl_blocked_reason
+                    elif (
+                        isinstance(getattr(manifest, "metadata", None), Mapping)
+                        and "rl_blocked_reason" in manifest.metadata
+                    ):
+                        meta_updates["rl_blocked_reason"] = None
+                elif not rl_eligible:
                     meta_updates["rl_eligible"] = False
                     if rl_blocked_reason:
                         meta_updates["rl_blocked_reason"] = rl_blocked_reason
