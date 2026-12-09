@@ -2911,6 +2911,34 @@ def task_sub_goal_problems(kept: list[Scenario], catalogue: Catalogue) -> list[s
     return problems
 
 
+def worker_without_task_problem(
+    name: str,
+    sub_goals: Sequence[Any],
+    catalogue: Catalogue,
+) -> str:
+    """Return a refusal when a scenario names at least one ``worker:*`` sub-goal but 0 ``task`` sub-goals."""
+    names = [str(one).strip() for one in sub_goals if str(one).strip()]
+    if not names:
+        return ""
+    worker_names = {
+        sg.name
+        for sg in catalogue.sub_goals
+        if str(getattr(sg, "subject", "task") or "task").startswith("worker:")
+    }
+    if not any(sg in worker_names for sg in names):
+        return ""
+    task_names = sorted(
+        sg.name for sg in catalogue.sub_goals if (getattr(sg, "subject", "task") or "task") == "task"
+    )
+    if any(sg in task_names for sg in names):
+        return ""
+    available = ", ".join(task_names) if task_names else "(none yet; add one with add_sub_goal(subject='task'))"
+    return (
+        f"Not kept. scenario {name!r} names worker sub-goal(s) ({', '.join(names)}) but has 0 'task' sub-goals. "
+        f"Keep at least one 'task' sub-goal beside worker ones. Available 'task' sub-goals: {available}."
+    )
+
+
 def not_ready(
     kept: list[Scenario],
     wanted: int,
@@ -3875,6 +3903,14 @@ def scenario_tools(
         if external_runtime_target and args.get("solution"):
             # Nothing local can replay reference calls against a connect-only agent.
             args = {**args, "solution": []}
+        if isinstance(args.get("sub_goals"), (list, tuple)) and (
+            worker_gap := worker_without_task_problem(
+                str(args.get("name") or ""),
+                args["sub_goals"],
+                catalogue,
+            )
+        ):
+            return _refuse(worker_gap)
 
         if scenario_problem:
             # The source binding may ask the judge's model; other writers keep running meanwhile.
@@ -4063,8 +4099,6 @@ def scenario_tools(
             )
             if unmet:
                 return _refuse(unmet)
-            if task_problems := task_sub_goal_problems([candidate], catalogue):
-                return _refuse("Not kept. " + " ".join(task_problems))
         if not can_grow:
             short = _red_team_short(args, target.get("axes"), kept, cap())
             if short:

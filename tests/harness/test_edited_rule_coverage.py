@@ -471,7 +471,7 @@ def test_submit_scenario_refuses_zero_task_sub_goals_and_accepts_worker_alongsid
     )
     assert not _is_err(asyncio.run(handlers["save_world"]({})))
 
-    server, kept = scenario_tools(contract, tmp_path, tmp_path, wanted=1)
+    server, kept = scenario_tools(contract, tmp_path, tmp_path, wanted=2)
     s_handlers = _handlers(server)
 
     payload = {
@@ -490,7 +490,29 @@ def test_submit_scenario_refuses_zero_task_sub_goals_and_accepts_worker_alongsid
     refused = asyncio.run(s_handlers["submit_scenario"](payload))
     assert _is_err(refused)
     assert "0 'task' sub-goals" in _text(refused)
+    assert "Available 'task' sub-goals: order_cancelled_cleanly" in _text(refused)
     assert kept == []
+
+    # Empty sub_goals=[] and single-agent (0 worker:*) scenarios are untouched by this intake check.
+    empty_sub_goals = asyncio.run(s_handlers["submit_scenario"]({**payload, "sub_goals": []}))
+    assert _is_err(empty_sub_goals)
+    assert "0 'task' sub-goals" not in _text(empty_sub_goals)
+    assert "no sub_goals" in _text(empty_sub_goals)
+
+    single_agent = asyncio.run(
+        s_handlers["submit_scenario"](
+            {
+                **payload,
+                "name": "cancel_task_only",
+                "instruction": "Please cancel my recent order after checking its status.",
+                "tests": "Verifies standard order cancellation.",
+                "branch": "standard_path",
+                "persona": {**_persona().model_dump(), "name": "Ravi Nair"},
+                "sub_goals": ["order_cancelled_cleanly"],
+            }
+        )
+    )
+    assert not _is_err(single_agent), _text(single_agent)
 
     accepted = asyncio.run(
         s_handlers["submit_scenario"](
@@ -498,11 +520,14 @@ def test_submit_scenario_refuses_zero_task_sub_goals_and_accepts_worker_alongsid
         )
     )
     assert not _is_err(accepted), _text(accepted)
-    assert [one.name for one in kept] == ["cancel_worker_and_task"]
+    assert [one.name for one in kept] == ["cancel_task_only", "cancel_worker_and_task"]
 
     saved = asyncio.run(s_handlers["save_scenarios"]({}))
     assert not _is_err(saved), _text(saved)
-    assert [one.name for one in load_scenarios(tmp_path)] == ["cancel_worker_and_task"]
+    assert [one.name for one in load_scenarios(tmp_path)] == [
+        "cancel_task_only",
+        "cancel_worker_and_task",
+    ]
 
 
 def test_save_scenarios_persists_partial_unamended_suite_without_refusing(tmp_path):
