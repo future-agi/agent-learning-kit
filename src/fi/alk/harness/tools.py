@@ -310,16 +310,17 @@ def _build_writes_the_interface(
     runtime: Runtime | None, source_root: Path | None, subfolder: str | None
 ) -> bool:
     """Whether the build writes the chat interface this runtime leaves out, so the reading is
-    not asked for one. Today that is `adk web` serving the one app its folder holds: the
-    source holds no interface to find for it. The build decides, so the two can't disagree."""
+    not asked for one. Today that covers ADK servers (`adk web`, `adk api_server`, or `uvicorn`
+    serving `get_fast_api_app(...)`) with a resolvable single app. The build decides, so the two
+    can't disagree."""
     if source_root is None or runtime is None or not runtime.command:
         return False
     if runtime.interface is not None and runtime.interface.kind:
         return False
-    from .framework_servers import _adk_web_interface, _is_adk_web_command
+    from .framework_servers import _adk_web_interface, framework_server_command
 
-    # Asked of the command alone first, so no other command costs a lookup on disk.
-    if not _is_adk_web_command(list(runtime.command)):
+    # Narrow to framework server commands first, before binding paths and reading disk.
+    if not framework_server_command(list(runtime.command)):
         return False
     try:
         with path_lookup_budget():

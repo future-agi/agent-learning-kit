@@ -5258,6 +5258,314 @@ def test_adk_http_servers_resolve_the_app_their_agents_directory_serves(
     )
 
 
+_ADK_STARTER_PACK_FAST_API_APP = """\
+import os
+from fastapi import FastAPI
+from google.adk.cli.fast_api import get_fast_api_app
+
+AGENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+app: FastAPI = get_fast_api_app(
+    agents_dir=AGENT_DIR,
+    web=True,
+)
+app.title = "memory-bank-sample"
+
+
+@app.post("/feedback")
+def collect_feedback() -> dict[str, str]:
+    return {"status": "success"}
+"""
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["uv", "run", "uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"],
+        ["uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"],
+        ["python", "-m", "uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"],
+        ["poetry", "run", "uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"],
+        [".venv/bin/uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port=8080"],
+    ],
+)
+def test_adk_get_fast_api_app_uvicorn_servers_seal_the_adk_interface(
+    tmp_path: Path, command: list[str]
+) -> None:
+    source = tmp_path / "source"
+    app_pkg = source / "app"
+    app_pkg.mkdir(parents=True)
+    (app_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (app_pkg / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
+    (app_pkg / "fast_api_app.py").write_text(_ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8")
+    (source / "pyproject.toml").write_text(
+        "[project]\nname='adk-starter'\nversion='1'\n", encoding="utf-8"
+    )
+    authoring = _authoring(tmp_path)
+    _write_chat_contract(authoring, command=command)
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
+
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
+    )
+
+    assert manifest.metadata["adk_web_app"] == "app"
+    sealed_contract = json.loads((output / "contract.json").read_text())
+    interface = sealed_contract["runtime"]["interface"]
+    assert interface["path"] == "/run_sse"
+    assert interface["port"] == 8080
+    assert interface["request_template"]["app_name"] == "app"
+    assert interface["setup_requests"][0]["path"] == "/apps/app/users/{{thread_id}}/sessions"
+    assert not framework_servers.server_interface_rewritten(sealed_contract, manifest.metadata)
+
+
+@pytest.mark.parametrize(
+    "module_source",
+    [
+        """\
+from pathlib import Path
+from google.adk.cli import fast_api
+app = fast_api.get_fast_api_app(agents_dir=Path(__file__).resolve().parent.parent)
+""",
+        """\
+from pathlib import Path
+import google.adk.cli.fast_api as adk_fast_api
+ROOT = Path(__file__).resolve().parent.parent
+app = adk_fast_api.get_fast_api_app(agents_dir=ROOT)
+""",
+        """\
+from google.adk.cli.fast_api import get_fast_api_app as make_adk_app
+app = make_adk_app(".")
+""",
+        """\
+import os
+from google.adk.cli.fast_api import get_fast_api_app
+BASE = os.getenv("AGENT_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+app = get_fast_api_app(agents_dir=BASE)
+""",
+    ],
+)
+def test_adk_fast_api_ast_variants_resolve_app_name(tmp_path: Path, module_source: str) -> None:
+    app_pkg = tmp_path / "app"
+    app_pkg.mkdir()
+    (app_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (app_pkg / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
+    (app_pkg / "fast_api_app.py").write_text(module_source, encoding="utf-8")
+
+    runtime = {"command": ["uvicorn", "app.fast_api_app:app", "--port", "8080"], "workdir": "."}
+    assert framework_servers._adk_server_app(tmp_path, runtime) == "app"
+
+
+def test_adk_fast_api_detection_has_no_false_positives(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    app_pkg = root / "app"
+    app_pkg.mkdir(parents=True)
+    (app_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (app_pkg / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
+
+    cases = {
+        "mounted.py": (
+            "from fastapi import FastAPI\n"
+            "from google.adk.cli.fast_api import get_fast_api_app\n"
+            "app = FastAPI()\n"
+            "app.mount('/adk', get_fast_api_app(agents_dir='.'))\n"
+        ),
+        "wrapped.py": (
+            "from google.adk.cli.fast_api import get_fast_api_app\n"
+            "app = get_fast_api_app(agents_dir='.')\n"
+            "app = Wrapper(app)\n"
+        ),
+        "plain.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+    }
+    for filename, body in cases.items():
+        (app_pkg / filename).write_text(body, encoding="utf-8")
+        mod = f"app.{filename[:-3]}"
+        assert (
+            framework_servers._adk_server_app(
+                root, {"command": ["uvicorn", f"{mod}:app"], "workdir": "."}
+            )
+            is None
+        )
+
+    assert (
+        framework_servers._adk_server_app(
+            root, {"command": ["uvicorn", "app.missing:app"], "workdir": "."}
+        )
+        is None
+    )
+
+    # Real outside module via --app-dir AND symlink inside root pointing outside must both be refused.
+    outside = tmp_path / "outside" / "app"
+    outside.mkdir(parents=True)
+    (outside / "fast_api_app.py").write_text(_ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8")
+    assert (
+        framework_servers._adk_server_app(
+            root,
+            {"command": ["uvicorn", "app.fast_api_app:app", "--app-dir", "../outside"], "workdir": "."},
+        )
+        is None
+    )
+    (app_pkg / "escaped.py").symlink_to(outside / "fast_api_app.py")
+    assert (
+        framework_servers._adk_server_app(
+            root,
+            {"command": ["uvicorn", "app.escaped:app"], "workdir": "."},
+        )
+        is None
+    )
+
+    (app_pkg / "fast_api_app.py").write_text(_ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8")
+    assert (
+        framework_servers._adk_server_app(
+            root,
+            {"command": ["uvicorn", "app.fast_api_app:app", "--factory"], "workdir": "."},
+        )
+        is None
+    )
+
+
+def test_adk_fast_api_uvicorn_options_app_dir_and_header(tmp_path: Path) -> None:
+    app_pkg = tmp_path / "src" / "app"
+    app_pkg.mkdir(parents=True)
+    (app_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (app_pkg / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
+    (app_pkg / "fast_api_app.py").write_text(_ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8")
+
+    for cmd in (
+        ["uvicorn", "--app-dir", "src", "app.fast_api_app:app", "--port", "8080"],
+        ["uvicorn", "--app-dir=src", "--header", "Server:uvicorn", "app.fast_api_app:app"],
+    ):
+        assert framework_servers._uvicorn_target(cmd) == ("app.fast_api_app", "app", "src")
+        assert framework_servers._adk_server_app(tmp_path, {"command": cmd, "workdir": "."}) == "app"
+
+    header_cmd = ["uvicorn", "--header", "Server:uvicorn", "app.fast_api_app:app"]
+    assert framework_servers._uvicorn_target(header_cmd) == ("app.fast_api_app", "app", ".")
+
+
+def test_adk_fast_api_unresolved_keeps_model_interface_and_skips_older_build_flag(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    app_pkg = source / "app"
+    app_pkg.mkdir(parents=True)
+    (app_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (app_pkg / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
+    (app_pkg / "dynamic.py").write_text(
+        "from google.adk.cli.fast_api import get_fast_api_app\n"
+        "app = get_fast_api_app(agents_dir=compute_dir())\n",
+        encoding="utf-8",
+    )
+    (app_pkg / "prefixed.py").write_text(
+        "from google.adk.cli.fast_api import get_fast_api_app\n"
+        "app = get_fast_api_app(agents_dir='.', url_prefix='/v1')\n",
+        encoding="utf-8",
+    )
+    (app_pkg / "kwargs.py").write_text(
+        "from google.adk.cli.fast_api import get_fast_api_app\n"
+        "cfg = {'url_prefix': '/v1'}\n"
+        "app = get_fast_api_app(agents_dir='.', **cfg)\n",
+        encoding="utf-8",
+    )
+
+    assert (
+        framework_servers._adk_server_app(
+            source, {"command": ["uvicorn", "app.dynamic:app"], "workdir": "."}
+        )
+        == ""
+    )
+    assert (
+        framework_servers._adk_server_app(
+            source, {"command": ["uvicorn", "app.prefixed:app"], "workdir": "."}
+        )
+        == ""
+    )
+    assert (
+        framework_servers._adk_server_app(
+            source, {"command": ["uvicorn", "app.kwargs:app"], "workdir": "."}
+        )
+        == ""
+    )
+
+    # Two ADK apps in the same folder -> unresolved ("")
+    second = source / "other_app"
+    second.mkdir()
+    (second / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
+    (app_pkg / "fast_api_app.py").write_text(_ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8")
+    (source / "pyproject.toml").write_text(
+        "[project]\nname='adk-two'\nversion='1'\n", encoding="utf-8"
+    )
+    authoring = _authoring(tmp_path)
+    _write_chat_contract(
+        authoring,
+        command=["uv", "run", "uvicorn", "app.fast_api_app:app", "--port", "8080"],
+        interface={
+            "kind": "http",
+            "protocol": "json_template",
+            "port": 8080,
+            "path": "/chat",
+            "health_path": "/health",
+            "request_template": {"message": "{{new_message_content}}"},
+            "response_path": "reply",
+        },
+    )
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
+
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
+    )
+    assert manifest.metadata["adk_web_app"] == ""
+    sealed_contract = json.loads((output / "contract.json").read_text())
+    assert sealed_contract["runtime"]["interface"]["path"] == "/chat"
+    assert not framework_servers.server_interface_rewritten(sealed_contract, manifest.metadata)
+    # Plain uvicorn with no metadata key must not trigger the older-build flag either.
+    assert not framework_servers.server_interface_rewritten(sealed_contract, {})
+
+
+def test_adk_fast_api_port_rewiring_and_reading_interface_gate(tmp_path: Path) -> None:
+    from fi.alk.harness.contract import Runtime
+    from fi.alk.harness.tools import _build_writes_the_interface
+
+    source = tmp_path / "source"
+    app_pkg = source / "app"
+    app_pkg.mkdir(parents=True)
+    (app_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (app_pkg / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
+    (app_pkg / "fast_api_app.py").write_text(
+        _ADK_STARTER_PACK_FAST_API_APP + "\n_PORT = os.environ.get('PORT', '8080')\n",
+        encoding="utf-8",
+    )
+    (source / "pyproject.toml").write_text(
+        "[project]\nname='adk-port'\nversion='1'\n", encoding="utf-8"
+    )
+    command = ["uv", "run", "uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"]
+    assert _build_writes_the_interface(Runtime(command=command, workdir="."), source, None) is True
+
+    authoring = _authoring(tmp_path)
+    _write_chat_contract(authoring, command=command)
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
+
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
+    )
+    agent = next(one for one in manifest.processes if one.name == "agent")
+    assert agent.fixed_port == 8080
+    assert agent.fixed_port_consumable is True
+    assert "$PORT" in " ".join(agent.run_command)
+
+
 @pytest.mark.parametrize(
     ("command", "app_name"),
     [
