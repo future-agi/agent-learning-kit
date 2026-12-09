@@ -4,6 +4,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Hosted authoring tools (`finish_build`, `check_health`, `prove_scenarios`, `submit_scenario`, `edit_scenario`,
+  `add_sub_goal`, `report_update`, composition/environment sealing) now run blocking proof and health checks in worker
+  threads via `fi.alk.harness.progress.run_blocking_with_progress` with bounded per-call budgets and periodic
+  keepalives so long builds (>600 s) stay responsive and refresh the stage idle timer without hiding hung steps.
+  Concurrent `proofs.json` and `written.jsonl` writes across parallel slice writers are now serialized with locks.
 - `set_modality` now refuses in a build that started from the agent's reading (the seeded contract), so the
   build cannot switch between voice and chat after the platform read the agent. Read the agent again to change
   its type. Asking for the type the contract already has still says so.

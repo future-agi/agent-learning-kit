@@ -6063,3 +6063,1414 @@ def test_a_saved_world_never_overwrites_the_sealed_v2_bundle_with_a_session_expo
     runtime._after_saved(world_changed=True)
 
     assert bool(calls) is exported
+
+
+def _run_with_heartbeat(coro_factory):
+    """Run an async tool call alongside a periodic heartbeat task and return (result, tick_count)."""
+
+    async def runner():
+        ticks = 0
+        done = asyncio.Event()
+
+        async def heartbeat():
+            nonlocal ticks
+            while not done.is_set():
+                await asyncio.sleep(0.02)
+                ticks += 1
+
+        task = asyncio.create_task(heartbeat())
+        try:
+            result = await coro_factory()
+        finally:
+            done.set()
+            await task
+        return result, ticks
+
+    return asyncio.run(runner())
+
+
+def test_finish_build_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import Proof, record_proof
+
+    class LiveBuildClient(BuilderClient):
+        def __init__(self):
+            super().__init__()
+            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+
+        async def overview(self):
+            return {}
+
+    monkeypatch.setenv("ALK_HARNESS", "claude")
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    builder:\n      enabled: true\n",
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "authoring"
+    workspace.mkdir()
+    runtime = HostedChatRuntime(
+        client=LiveBuildClient(),  # type: ignore[arg-type]
+        policy=load_chat_policy(policy),
+        workspace=workspace,
+        source=tmp_path,
+        job={"metadata": {"agent_name": "demo"}, "scenario_count": 1},
+    )
+    stage = asyncio.run(runtime._open_builder())
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+    kept = [SimpleNamespace(name="case-0", scenario_key="case-0")]
+    record_proof(
+        workspace,
+        "case-0",
+        Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+        solution_steps=1,
+    )
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+    monkeypatch.setattr(runtime, "_after_saved", lambda **kwargs: None)
+    monkeypatch.setattr(scenario_tools, "load_scenarios", lambda path: kept)
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_suite_health(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.15)
+        return []
+
+    monkeypatch.setattr(builder, "suite_health", slow_suite_health)
+
+    said, ticks = _run_with_heartbeat(lambda: finish.handler({}))
+    assert not said.get("is_error")
+    assert seen_tids and seen_tids[0] != main_tid
+    assert ticks >= 3
+
+
+def test_check_health_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    root = _suite(tmp_path, "adds-a-big-mac")
+    server = builder.suite_server(root, load_scenarios(root))
+    check = next(one for one in server.tools if one.name == "check_health")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_suite_health(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.15)
+        return []
+
+    monkeypatch.setattr(builder, "suite_health", slow_suite_health)
+
+    said, ticks = _run_with_heartbeat(lambda: check.handler({"prove": True}))
+    assert "Healthy" in said["content"][0]["text"]
+    assert seen_tids and seen_tids[0] != main_tid
+    assert ticks >= 3
+
+
+def test_prove_scenarios_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    root = _suite(tmp_path, "adds-a-big-mac")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.15)
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(prove_mod, "prove", slow_prove)
+    server = builder.suite_server(root, load_scenarios(root))
+    prove_tool = next(one for one in server.tools if one.name == "prove_scenarios")
+
+    said, ticks = _run_with_heartbeat(lambda: prove_tool.handler({"names": ["adds-a-big-mac"]}))
+    assert "adds-a-big-mac: holds" in said["content"][0]["text"]
+    assert seen_tids and seen_tids[0] != main_tid
+    assert ticks >= 3
+
+
+def test_submit_scenario_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness import scenario_tools
+
+    root = _suite(tmp_path, "adds-a-big-mac")
+    contract = builder.contract_of(root)
+    assert contract is not None
+    server, _kept = scenario_tools.scenario_tools(contract, root, root, wanted=5)
+    submit = next(one for one in server.tools if one.name == "submit_scenario")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_accept(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.15)
+        return {"content": [{"type": "text", "text": "Kept."}]}
+
+    monkeypatch.setattr(scenario_tools, "accept_scenario", slow_accept)
+
+    payload = {
+        "name": "case-0",
+        "kind": "happy_path",
+        "persona": {"name": "Sam Patel", "goal": "Add a Big Mac", "tone": "calm"},
+        "opening": "Hi, can I get a Big Mac?",
+        "setup": [],
+        "ready_check": "return True",
+        "solution": [],
+        "check": "return True",
+        "sub_goals": [],
+        "negative_controls": [],
+    }
+    said, ticks = _run_with_heartbeat(lambda: submit.handler(payload))
+    assert "Kept." in said["content"][0]["text"]
+    assert seen_tids and seen_tids[0] != main_tid
+    assert ticks >= 3
+
+
+def _live_build_runtime(tmp_path, monkeypatch, *, client_cls=None, scenario_count=3):
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness.proofs import Proof, record_proof
+
+    class LiveBuildClient(BuilderClient):
+        def __init__(self):
+            super().__init__()
+            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+
+        async def overview(self):
+            return {}
+
+    monkeypatch.setenv("ALK_HARNESS", "claude")
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    builder:\n      enabled: true\n",
+        encoding="utf-8",
+    )
+    names = [f"case-{idx}" for idx in range(scenario_count)]
+    workspace = _suite(tmp_path / "authoring", *names)
+    for name in names:
+        record_proof(
+            workspace,
+            name,
+            Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+            solution_steps=1,
+        )
+    client = (client_cls or LiveBuildClient)()
+    runtime = HostedChatRuntime(
+        client=client,  # type: ignore[arg-type]
+        policy=load_chat_policy(policy),
+        workspace=workspace,
+        source=tmp_path,
+        job={"metadata": {"agent_name": "demo"}, "scenario_count": scenario_count},
+    )
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+    monkeypatch.setattr(runtime, "_after_saved", lambda **kwargs: None)
+    return runtime, client
+
+
+def test_finish_build_emits_per_scenario_progress_events(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=3)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    assert stage.tool_progress_at() == 0.0
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+    emitted_during_prove: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.05)
+        emitted_during_prove.append(
+            sum(1 for ev in client.events if ev.get("kind") == "authoring_activity")
+        )
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(prove_mod, "prove", slow_prove)
+
+    said, ticks = _run_with_heartbeat(lambda: finish.handler({}))
+    assert not said.get("is_error")
+    assert seen_tids and all(tid != main_tid for tid in seen_tids)
+    assert ticks >= 3
+    assert stage.tool_progress_at() > 0.0
+    assert emitted_during_prove[0] >= 1
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "finish_build_progress"
+    ]
+    expected = ["proving 1 of 3", "proving 2 of 3", "proving 3 of 3"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_finish_build_ignores_progress_emit_failures(tmp_path, monkeypatch):
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+
+    class FailingEmitClient(BuilderClient):
+        def __init__(self):
+            super().__init__()
+            self.emit_attempts = 0
+            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+
+        async def overview(self):
+            return {}
+
+        async def emit(self, kind, **kwargs):
+            if kind == "authoring_activity":
+                self.emit_attempts += 1
+                raise RuntimeError("transient emit failure")
+            return await super().emit(kind, **kwargs)
+
+    runtime, _client = _live_build_runtime(
+        tmp_path, monkeypatch, client_cls=FailingEmitClient, scenario_count=2
+    )
+    stage = asyncio.run(runtime._open_builder())
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+
+    monkeypatch.setattr(
+        prove_mod,
+        "prove",
+        lambda *args, **kwargs: Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+    )
+
+    said = asyncio.run(finish.handler({}))
+    assert not said.get("is_error")
+    assert _client.emit_attempts >= 1
+
+
+def test_suite_health_ignores_failing_progress_callback(tmp_path, monkeypatch):
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    workspace = _suite(tmp_path, "case-0")
+    contract = builder.contract_of(workspace)
+    kept = load_scenarios(workspace)
+    monkeypatch.setattr(
+        prove_mod,
+        "prove",
+        lambda *args, **kwargs: Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+    )
+
+    def broken_progress(_message: str) -> None:
+        raise ValueError("callback exploded")
+
+    problems = builder.suite_health(
+        contract,
+        workspace,
+        kept,
+        prove_all=True,
+        sealed=False,
+        on_progress=broken_progress,
+    )
+    assert problems == []
+
+
+def test_check_health_prove_emits_progress_events_and_updates_tool_progress_at(tmp_path, monkeypatch):
+    import time
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=3)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    assert stage.tool_progress_at() == 0.0
+    check = next(one for one in stage.spec.servers["suite"].tools if one.name == "check_health")
+
+    emitted_during_prove: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        time.sleep(0.05)
+        emitted_during_prove.append(
+            sum(1 for ev in client.events if ev.get("kind") == "authoring_activity")
+        )
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(prove_mod, "prove", slow_prove)
+
+    said, ticks = _run_with_heartbeat(lambda: check.handler({"prove": True}))
+    assert "Healthy" in said["content"][0]["text"]
+    assert ticks >= 3
+    assert stage.tool_progress_at() > 0.0
+    assert emitted_during_prove[0] >= 1
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    expected = ["proving 1 of 3", "proving 2 of 3", "proving 3 of 3"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_suite_health_prove_uses_context_progress_reporter_without_explicit_arg(tmp_path, monkeypatch):
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.progress import progress_scope
+    from fi.alk.harness.proofs import Proof
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    workspace = _suite(tmp_path, "case-0", "case-1")
+    contract = builder.contract_of(workspace)
+    kept = load_scenarios(workspace)
+    monkeypatch.setattr(
+        prove_mod,
+        "prove",
+        lambda *args, **kwargs: Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+    )
+
+    seen: list[str] = []
+    with progress_scope(seen.append):
+        problems = builder.suite_health(contract, workspace, kept, prove_all=True, sealed=False)
+
+    assert problems == []
+    assert seen == ["proving 1 of 2", "proving 2 of 2"]
+
+
+def test_prove_scenarios_emits_progress_events_and_updates_tool_progress_at(tmp_path, monkeypatch):
+    import time
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+
+    def slow_prove(*args, **kwargs):
+        time.sleep(0.08)
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(prove_mod, "prove", slow_prove)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    prove_tool = next(one for one in stage.spec.servers["suite"].tools if one.name == "prove_scenarios")
+
+    said, ticks = _run_with_heartbeat(lambda: prove_tool.handler({"names": ["case-0", "case-1"]}))
+    assert "case-0: holds" in said["content"][0]["text"]
+    assert "case-1: holds" in said["content"][0]["text"]
+    assert ticks >= 2
+    assert stage.tool_progress_at() > 0.0
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    expected = ["proving 1 of 2", "proving 2 of 2"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_add_sub_goal_reproves_with_progress_and_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    add_sub_goal = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "add_sub_goal")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.08)
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(scenario_tools, "prove", slow_prove)
+
+    said, ticks = _run_with_heartbeat(
+        lambda: add_sub_goal.handler(
+            {
+                "name": "item-added",
+                "what": "the item reached the cart",
+                "check": (
+                    "def check(world, calls):\n"
+                    "    rows = world.state()['cart']\n"
+                    "    return None if len(rows) >= 1 else 'empty cart'\n"
+                ),
+            }
+        )
+    )
+    assert not said.get("is_error")
+    assert seen_tids and all(tid != main_tid for tid in seen_tids)
+    assert ticks >= 2
+    assert stage.tool_progress_at() > 0.0
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    expected = ["re-proving 1 of 2", "re-proving 2 of 2"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_report_update_emits_progress_and_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from fi.alk.harness import nudge
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    runtime._nudge = {
+        "stage": nudge.SUITE,
+        "summary": "Check suite after agent update",
+        "from_version": "1",
+        "to_version": "2",
+    }
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    report = next(one for one in stage.spec.servers[nudge.NUDGE_SERVER].tools if one.name == "report_update")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.05)
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(nudge, "prove", slow_prove)
+
+    said, ticks = _run_with_heartbeat(
+        lambda: report.handler({"changed": False, "notes": "Checked all scenarios"})
+    )
+    assert not said.get("is_error")
+    assert seen_tids and all(tid != main_tid for tid in seen_tids)
+    assert ticks >= 2
+    assert stage.tool_progress_at() > 0.0
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    expected = ["checking 1 of 2", "checking 2 of 2"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_submit_scenario_emits_keepalive_progress_for_slow_single_call(tmp_path, monkeypatch):
+    import time
+
+    from fi.alk.harness import progress, scenario_tools
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+
+    orig_run_blocking = progress.run_blocking_with_progress
+
+    async def fast_keepalive(*args, **kwargs):
+        kwargs["keepalive_interval"] = 0.02
+        return await orig_run_blocking(*args, **kwargs)
+
+    monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", fast_keepalive)
+
+    def slow_accept(*args, **kwargs):
+        time.sleep(0.08)
+        return {"content": [{"type": "text", "text": "Kept."}]}
+
+    monkeypatch.setattr(scenario_tools, "accept_scenario", slow_accept)
+
+    payload = {
+        "name": "case-0",
+        "kind": "happy_path",
+        "persona": {"name": "Sam Patel", "goal": "Add a Big Mac", "tone": "calm"},
+        "opening": "Hi, can I get a Big Mac?",
+        "setup": [],
+        "ready_check": "return True",
+        "solution": [],
+        "check": "return True",
+        "sub_goals": [],
+        "negative_controls": [],
+    }
+    said, ticks = _run_with_heartbeat(lambda: submit.handler(payload))
+    assert "Kept." in said["content"][0]["text"]
+    assert ticks >= 2
+    assert stage.tool_progress_at() > 0.0
+
+    keepalive_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    assert keepalive_events
+    assert all(ev["text"] == "proving scenario" and ev["message"] == "proving scenario" for ev in keepalive_events)
+
+
+def test_run_blocking_with_progress_stops_keepalives_and_raises_on_budget():
+    import threading
+
+    from fi.alk.harness.progress import run_blocking_with_progress
+
+    release = threading.Event()
+    reports: list[str] = []
+
+    def never_returns():
+        release.wait(timeout=5.0)
+        return "done"
+
+    async def exercise():
+        with pytest.raises(TimeoutError, match="proving scenario exceeded its 0.1s budget"):
+            await run_blocking_with_progress(
+                never_returns,
+                max_duration_seconds=0.1,
+                on_progress=reports.append,
+                keepalive_message="proving scenario",
+                keepalive_interval=0.03,
+            )
+        count_at_timeout = len(reports)
+        await asyncio.sleep(0.08)
+        assert len(reports) == count_at_timeout
+
+    try:
+        asyncio.run(exercise())
+        assert 1 <= len(reports) <= 4
+    finally:
+        release.set()
+
+
+def test_async_progress_bridge_requires_running_loop_unless_explicit():
+    from fi.alk.harness.progress import AsyncProgressBridge
+
+    async def emit(_message: str) -> None:
+        return None
+
+    with pytest.raises(
+        RuntimeError,
+        match="AsyncProgressBridge requires a running event loop or an explicit loop argument",
+    ):
+        AsyncProgressBridge(emit)
+
+    loop = asyncio.new_event_loop()
+    try:
+        bridge = AsyncProgressBridge(emit, loop=loop)
+        assert bridge._loop is loop
+    finally:
+        loop.close()
+
+
+def test_journal_scenario_concurrent_writers_do_not_interleave(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.harness.scenario_tools import JOURNAL, journal_scenario, journalled
+
+    def _make_scenario(idx: int) -> Scenario:
+        return Scenario.model_validate(
+            {
+                "name": f"case-{idx}",
+                "kind": "happy_path",
+                "persona": {"name": f"User {idx}", "personality": "calm"},
+                "instruction": f"Hello from scenario {idx} " + ("x" * 16000),
+                "setup_code": "",
+                "ready_code": "return True",
+                "solution": [],
+                "tests": "",
+                "sub_goals": [],
+                "negative_controls": [],
+            }
+        )
+
+    total = 40
+
+    def _write_one(idx: int) -> None:
+        old = _make_scenario(idx + 1000) if idx % 5 == 0 else None
+        journal_scenario(_make_scenario(idx), tmp_path, replaces=old)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_write_one, range(total)))
+
+    raw_lines = (tmp_path / JOURNAL).read_text(encoding="utf-8").splitlines()
+    expected_lines = total + sum(1 for idx in range(total) if idx % 5 == 0)
+    assert len(raw_lines) == expected_lines
+
+    parsed = [json.loads(line) for line in raw_lines]
+    dropped_by_name: dict[str, dict] = {}
+    scenarios_by_name: dict[str, dict] = {}
+    for pos, entry in enumerate(parsed):
+        if "dropped" in entry:
+            dropped_by_name[entry["dropped"]] = entry
+            # A rename writes its dropped line and replacement scenario in one locked write.
+            assert pos + 1 < len(parsed)
+            assert "name" in parsed[pos + 1]
+        else:
+            scenarios_by_name[entry["name"]] = entry
+
+    assert set(dropped_by_name) == {f"case-{idx + 1000}" for idx in range(0, total, 5)}
+    for idx in range(0, total, 5):
+        was = dropped_by_name[f"case-{idx + 1000}"]["was"]
+        assert was["name"] == f"case-{idx + 1000}"
+        assert was["instruction"] == f"Hello from scenario {idx + 1000} " + ("x" * 16000)
+
+    assert set(scenarios_by_name) == {f"case-{idx}" for idx in range(total)}
+    for idx in range(total):
+        entry = scenarios_by_name[f"case-{idx}"]
+        assert entry["instruction"] == f"Hello from scenario {idx} " + ("x" * 16000)
+        assert Scenario.model_validate(entry).name == f"case-{idx}"
+
+    recovered = {one.name for one in journalled(tmp_path)}
+    assert recovered == {f"case-{idx}" for idx in range(total)}
+
+
+
+def test_run_blocking_with_progress_silences_abandoned_worker_progress():
+    import threading
+    import time
+
+    from fi.alk.harness.progress import report_progress, run_blocking_with_progress
+
+    entered = threading.Event()
+    timed_out = threading.Event()
+    release = threading.Event()
+    leaked_done = threading.Event()
+    reports: list[str] = []
+
+    def worker():
+        report_progress("before-timeout")
+        entered.set()
+        timed_out.wait(timeout=5.0)
+        report_progress("after-timeout-1")
+        time.sleep(0.02)
+        report_progress("after-timeout-2")
+        leaked_done.set()
+        release.wait(timeout=5.0)
+        return "done"
+
+    async def exercise():
+        with pytest.raises(TimeoutError):
+            await run_blocking_with_progress(
+                worker,
+                max_duration_seconds=0.05,
+                on_progress=reports.append,
+                keepalive_interval=0.0,
+            )
+        timed_out.set()
+        assert await asyncio.to_thread(leaked_done.wait, 2.0)
+
+    try:
+        asyncio.run(exercise())
+        assert "before-timeout" in reports
+        assert not any(msg.startswith("after-timeout") for msg in reports)
+    finally:
+        timed_out.set()
+        release.set()
+
+
+def test_post_turn_seal_timeout_writes_failure_file_and_chat_message(tmp_path, monkeypatch):
+    from fi.alk.harness import hosted_chat_entrypoint
+    from fi.alk.harness.failure_file import FAILURE_FILE
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, False))
+    monkeypatch.setattr(runtime, "_environment_refused", lambda: False)
+
+    async def fake_run_blocking(*args, **kwargs):
+        raise TimeoutError("sealing environment exceeded its 600.0s budget")
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", fake_run_blocking)
+
+    continued = asyncio.run(runtime._carry_on())
+    assert continued is False
+    failure_path = runtime.workspace / FAILURE_FILE
+    assert failure_path.is_file()
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    assert failure["code"] == "environment_seal_timeout"
+    chat_errors = [
+        ev for ev in client.events
+        if ev.get("kind") == "assistant_message"
+        and (ev.get("payload") or {}).get("error") == "environment_seal_timeout"
+    ]
+    assert len(chat_errors) == 1
+    assert "timed out" in chat_errors[0]["payload"]["text"].lower()
+
+
+def test_tool_timeouts_return_plain_error_instead_of_raising(tmp_path, monkeypatch):
+    from fi.alk.harness import hosted_chat_entrypoint, nudge, scenario_tools
+
+    async def always_timeout(*args, **kwargs):
+        raise TimeoutError("step exceeded its 10.0s budget")
+
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    stage = asyncio.run(runtime._open_builder())
+
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+    check_health = next(one for one in stage.spec.servers["suite"].tools if one.name == "check_health")
+    prove_scenarios = next(one for one in stage.spec.servers["suite"].tools if one.name == "prove_scenarios")
+    add_sg = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "add_sub_goal")
+    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+    edit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "edit_scenario")
+
+    runtime._nudge = {
+        "stage": nudge.SUITE,
+        "summary": "Check suite after agent update",
+        "from_version": "1",
+        "to_version": "2",
+    }
+    nudge_stage = asyncio.run(runtime._open_builder())
+    report = next(one for one in nudge_stage.spec.servers[nudge.NUDGE_SERVER].tools if one.name == "report_update")
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", always_timeout)
+    monkeypatch.setattr(builder, "run_blocking_with_progress", always_timeout)
+    monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", always_timeout)
+    monkeypatch.setattr(nudge, "run_blocking_with_progress", always_timeout)
+
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+    finish_res = asyncio.run(finish.handler({}))
+    assert finish_res.get("is_error") is True
+    assert "timed out" in finish_res["content"][0]["text"].lower()
+
+    health_res = asyncio.run(check_health.handler({"prove": True}))
+    assert health_res.get("is_error") is True
+    assert "timed out" in health_res["content"][0]["text"].lower()
+
+    prove_res = asyncio.run(prove_scenarios.handler({"names": ["case-0"]}))
+    assert prove_res.get("is_error") is True
+    assert "timed out" in prove_res["content"][0]["text"].lower()
+
+    sg_res = asyncio.run(
+        add_sg.handler(
+            {
+                "name": "item-added",
+                "what": "the item reached the cart",
+                "check": (
+                    "def check(world, calls):\n"
+                    "    rows = world.state()['cart']\n"
+                    "    return None if len(rows) >= 1 else 'empty cart'\n"
+                ),
+            }
+        )
+    )
+    assert sg_res.get("is_error") is True
+    assert "timed out" in sg_res["content"][0]["text"].lower()
+
+    kept = scenario_tools.load_scenarios(runtime.workspace)
+    sub_res = asyncio.run(submit.handler(kept[0].model_dump(mode="json")))
+    assert sub_res.get("is_error") is True
+    assert "timed out" in sub_res["content"][0]["text"].lower()
+
+    edit_res = asyncio.run(edit.handler({"scenario_key": kept[0].scenario_key, "name": "case-renamed"}))
+    assert edit_res.get("is_error") is True
+    assert "timed out" in edit_res["content"][0]["text"].lower()
+
+    rep_res = asyncio.run(report.handler({"changed": False, "notes": "none"}))
+    assert rep_res.get("is_error") is True
+    assert "timed out" in rep_res["content"][0]["text"].lower()
+
+
+def test_step_guard_blocks_concurrent_mutation_while_abandoned_thread_is_alive():
+    import threading
+
+    from fi.alk.harness.progress import StepGuard, StepInFlightError, run_blocking_with_progress
+
+    guard = StepGuard("scenario admission")
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow_writer(tag: str) -> str:
+        calls.append(tag)
+        if tag == "first":
+            entered.set()
+            release.wait(timeout=5.0)
+        return tag
+
+    async def exercise():
+        with pytest.raises(TimeoutError):
+            await run_blocking_with_progress(
+                slow_writer,
+                "first",
+                max_duration_seconds=0.05,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        assert entered.is_set()
+        assert guard.is_running()
+        with pytest.raises(StepInFlightError, match="still stopping"):
+            await run_blocking_with_progress(
+                slow_writer,
+                "second",
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        assert calls == ["first"]
+        release.set()
+        for _ in range(100):
+            if not guard.is_running():
+                break
+            await asyncio.sleep(0.01)
+        assert not guard.is_running()
+        res = await run_blocking_with_progress(
+            slow_writer,
+            "third",
+            max_duration_seconds=1.0,
+            keepalive_interval=0.0,
+            guard=guard,
+        )
+        assert res == "third"
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_submit_scenario_refuses_concurrent_submit_while_abandoned_writer_is_alive(tmp_path, monkeypatch):
+    import threading
+
+    from fi.alk.harness import progress, scenario_tools
+
+    entered = threading.Event()
+    release = threading.Event()
+    accept_calls: list[str] = []
+
+    def slow_accept(*args, **kwargs):
+        accept_calls.append(args[0]["name"])
+        if len(accept_calls) == 1:
+            entered.set()
+            release.wait(timeout=5.0)
+        return {"content": [{"type": "text", "text": "Kept"}], "is_error": False}
+
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    stage = asyncio.run(runtime._open_builder())
+    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+    kept = scenario_tools.load_scenarios(runtime.workspace)
+    base_payload = kept[0].model_dump(mode="json")
+    second_payload = kept[1].model_dump(mode="json")
+
+    monkeypatch.setattr(scenario_tools, "accept_scenario", slow_accept)
+    orig_run_blocking = progress.run_blocking_with_progress
+
+    async def short_timeout(*args, **kwargs):
+        kwargs["max_duration_seconds"] = 0.05
+        kwargs["keepalive_interval"] = 0.0
+        return await orig_run_blocking(*args, **kwargs)
+
+    monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", short_timeout)
+
+    async def exercise():
+        first = await submit.handler(dict(base_payload))
+        assert first.get("is_error") is True
+        assert "timed out" in first["content"][0]["text"].lower()
+        assert entered.is_set()
+
+        second = await submit.handler(dict(second_payload))
+        assert second.get("is_error") is True
+        assert "still stopping" in second["content"][0]["text"].lower()
+        assert accept_calls == [kept[0].name]
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_suite_budget_seconds_scales_with_scenario_count_and_caps_below_stage_limit():
+    from fi.alk.harness.progress import suite_budget_seconds
+
+    assert suite_budget_seconds(0) == 1800.0
+    assert suite_budget_seconds(20) == 1800.0
+    assert suite_budget_seconds(100) > 1800.0
+    assert suite_budget_seconds(100) == 3300.0
+    assert suite_budget_seconds(5000) == 3400.0
+    assert suite_budget_seconds(5000) < 3600.0
+
+
+def test_check_health_prove_scales_budget_past_1800_for_large_suite(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.contract import AgentContract
+
+    seen_budgets: list[float] = []
+
+    async def capture_budget(*args, **kwargs):
+        seen_budgets.append(kwargs["max_duration_seconds"])
+        return []
+
+    monkeypatch.setattr(builder, "run_blocking_with_progress", capture_budget)
+    contract = AgentContract(agent_name="demo", system_prompt_excerpt="demo")
+    large_kept = [SimpleNamespace(name=f"case-{i}", scenario_key=f"case-{i}") for i in range(100)]
+    b_server = builder.suite_server(
+        tmp_path,
+        large_kept,
+        contract=contract,
+        sealed=False,
+    )
+    check_health = next(one for one in b_server.tools if one.name == "check_health")
+    res = asyncio.run(check_health.handler({"prove": True}))
+    assert not res.get("is_error")
+    assert len(seen_budgets) == 1
+    assert seen_budgets[0] > 1800.0
+    assert seen_budgets[0] == 3300.0
+
+
+def test_suite_budget_cap_derives_from_authoring_max_duration_env(monkeypatch):
+    from fi.alk.harness.progress import (
+        AUTHORING_MAX_DURATION_ENV,
+        suite_budget_cap_seconds,
+        suite_budget_seconds,
+    )
+
+    monkeypatch.delenv(AUTHORING_MAX_DURATION_ENV, raising=False)
+    assert suite_budget_cap_seconds() == 3400.0
+    assert suite_budget_seconds(5000) == 3400.0
+
+    for invalid in ("", "not-a-number", "0", "-100", "nan", "inf"):
+        monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, invalid)
+        assert suite_budget_cap_seconds() == 3400.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "3600")
+    assert suite_budget_cap_seconds() == 3400.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "10800")
+    assert suite_budget_cap_seconds() == 10600.0
+    assert suite_budget_seconds(343) == 10590.0
+    assert suite_budget_seconds(344) == 10600.0
+    assert suite_budget_seconds(5000) == 10600.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "1200")
+    assert suite_budget_cap_seconds() == 1000.0
+    assert suite_budget_seconds(0) == 1000.0
+    assert suite_budget_seconds(20) == 1000.0
+    assert suite_budget_seconds(5000) == 1000.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "100")
+    assert suite_budget_cap_seconds() == 60.0
+    assert suite_budget_seconds(0) == 60.0
+    assert suite_budget_seconds(20) == 60.0
+    assert suite_budget_seconds(5000) == 60.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "50")
+    assert suite_budget_cap_seconds() == 50.0
+
+
+def test_nudge_report_update_and_end_of_turn_recheck_share_one_guard(tmp_path, monkeypatch):
+    import threading
+
+    from fi.alk.harness import nudge, progress
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[dict] = []
+
+    def slow_report_update(*args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            entered.set()
+            release.wait(timeout=5.0)
+        return {"passed": True, "restore_failed": []}
+
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    runtime._nudge = {
+        "stage": nudge.SUITE,
+        "summary": "Check suite after agent update",
+        "from_version": "1",
+        "to_version": "2",
+    }
+    nudge_stage = asyncio.run(runtime._open_builder())
+    report = next(
+        one for one in nudge_stage.spec.servers[nudge.NUDGE_SERVER].tools if one.name == "report_update"
+    )
+
+    monkeypatch.setattr(nudge, "report_update", slow_report_update)
+    orig_run_blocking = progress.run_blocking_with_progress
+
+    async def short_timeout(*args, **kwargs):
+        kwargs["max_duration_seconds"] = 0.05
+        kwargs["keepalive_interval"] = 0.0
+        return await orig_run_blocking(*args, **kwargs)
+
+    monkeypatch.setattr(nudge, "run_blocking_with_progress", short_timeout)
+
+    async def exercise():
+        res = await report.handler({"changed": True, "notes": "tool call"})
+        assert res.get("is_error") is True
+        assert "timed out" in res["content"][0]["text"].lower()
+        assert entered.is_set()
+        assert runtime._nudge_guard.is_running()
+
+        runtime._nudge_dirty = True
+        runtime._nudge_reported = {"changed": True, "notes": "after"}
+        await runtime._report_again_if_written()
+        assert len(calls) == 1
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_step_guard_grace_period_raises_abandoned_and_fails_build_cleanly(tmp_path, monkeypatch):
+    import threading
+
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.progress import (
+        StepAbandonedError,
+        StepGuard,
+        StepInFlightError,
+        run_blocking_with_progress,
+    )
+
+    guard = StepGuard("scenario admission", grace_seconds=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def stuck_writer(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=5.0)
+        return {"content": [{"type": "text", "text": "Kept"}], "is_error": False}
+
+    async def exercise_guard():
+        with pytest.raises(TimeoutError):
+            await run_blocking_with_progress(
+                stuck_writer,
+                max_duration_seconds=0.03,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        assert entered.is_set()
+        with pytest.raises(StepInFlightError, match="still stopping"):
+            await run_blocking_with_progress(
+                stuck_writer,
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        await asyncio.sleep(0.06)
+        with pytest.raises(StepAbandonedError, match="retry the build"):
+            await run_blocking_with_progress(
+                stuck_writer,
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+
+    try:
+        asyncio.run(exercise_guard())
+    finally:
+        release.set()
+
+    # Also verify a tool caller records a retryable FAILURE_FILE when StepAbandonedError hits.
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    stage = asyncio.run(runtime._open_builder())
+    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+    kept = scenario_tools.load_scenarios(runtime.workspace)
+    payload = kept[0].model_dump(mode="json")
+
+    async def always_abandoned(*args, **kwargs):
+        raise StepAbandonedError("Previous scenario admission is stuck and cannot be stopped; retry the build.")
+
+    monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", always_abandoned)
+    res = asyncio.run(submit.handler(dict(payload)))
+    assert res.get("is_error") is True
+    assert "retry the build" in res["content"][0]["text"].lower()
+    failure = json.loads((runtime.workspace / FAILURE_FILE).read_text(encoding="utf-8"))
+    assert failure["code"] == "step_abandoned"
+    assert failure["retryable"] is True
+    assert "retry the build" in failure["message"].lower()
+
+
+def test_step_guard_healthy_in_flight_call_is_never_abandoned_on_late_reruns():
+    import threading
+
+    from fi.alk.harness.progress import (
+        StepGuard,
+        StepInFlightError,
+        run_blocking_with_progress,
+    )
+
+    guard = StepGuard("suite update check", grace_seconds=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow_healthy(tag: str) -> str:
+        calls.append(tag)
+        if tag == "first":
+            entered.set()
+            release.wait(timeout=5.0)
+        return f"ok:{tag}"
+
+    async def exercise():
+        task = asyncio.create_task(
+            run_blocking_with_progress(
+                slow_healthy,
+                "first",
+                max_duration_seconds=5.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        )
+        for _ in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+        assert guard.is_running()
+
+        # Two late reruns > grace_seconds apart: neither may start the abandonment clock.
+        with pytest.raises(StepInFlightError, match="still running"):
+            await run_blocking_with_progress(
+                slow_healthy,
+                "second",
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+
+        await asyncio.sleep(0.08)
+        with pytest.raises(StepInFlightError, match="still running"):
+            await run_blocking_with_progress(
+                slow_healthy,
+                "third",
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+
+        release.set()
+        assert await task == "ok:first"
+        assert not guard.is_running()
+        assert calls == ["first"]
+
+
+def test_step_guard_cancelled_hung_call_is_marked_abandoned_after_budget_and_grace():
+    import threading
+
+    from fi.alk.harness.progress import (
+        StepAbandonedError,
+        StepGuard,
+        StepInFlightError,
+        report_progress,
+        run_blocking_with_progress,
+    )
+
+    guard = StepGuard("seal", grace_seconds=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+    events: list[str] = []
+
+    def hung_seal() -> str:
+        entered.set()
+        for idx in range(10):
+            if release.wait(timeout=0.03):
+                break
+            report_progress(f"tick-{idx}")
+        release.wait(timeout=5.0)
+        return "done"
+
+    async def exercise():
+        task = asyncio.create_task(
+            run_blocking_with_progress(
+                hung_seal,
+                max_duration_seconds=0.1,
+                on_progress=events.append,
+                keepalive_message="sealing",
+                keepalive_interval=0.02,
+                guard=guard,
+            )
+        )
+        for _ in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        events_at_cancel = len(events)
+        assert guard.is_running()
+
+        with pytest.raises(StepInFlightError, match="still running"):
+            await run_blocking_with_progress(
+                hung_seal,
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+
+        await asyncio.sleep(0.18)
+        assert len(events) == events_at_cancel
+
+        with pytest.raises(StepAbandonedError, match="retry the build"):
+            await run_blocking_with_progress(
+                hung_seal,
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_step_guard_cancelled_healthy_call_finishing_before_deadline_is_never_abandoned():
+    import threading
+
+    from fi.alk.harness.progress import (
+        StepGuard,
+        run_blocking_with_progress,
+    )
+
+    guard = StepGuard("seal", grace_seconds=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def healthy_seal(tag: str) -> str:
+        if tag == "first":
+            entered.set()
+            release.wait(timeout=5.0)
+        return f"ok:{tag}"
+
+    async def exercise():
+        task = asyncio.create_task(
+            run_blocking_with_progress(
+                healthy_seal,
+                "first",
+                max_duration_seconds=0.2,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        )
+        for _ in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Healthy thread finishes before the 0.2s deadline.
+        release.set()
+        for _ in range(100):
+            if not guard.is_running():
+                break
+            await asyncio.sleep(0.01)
+        assert not guard.is_running()
+
+        # Even after the original deadline + grace, the guard was never marked abandoned and rerun succeeds.
+        await asyncio.sleep(0.25)
+        assert guard._abandoned_at is None
+        res = await run_blocking_with_progress(
+            healthy_seal,
+            "rerun",
+            max_duration_seconds=1.0,
+            keepalive_interval=0.0,
+            guard=guard,
+        )
+        assert res == "ok:rerun"
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_stage_open_seal_abandon_writes_failure_file_and_exits_cleanly(tmp_path, monkeypatch, capsys):
+    from fi.alk.harness import hosted_chat_entrypoint
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.progress import StepAbandonedError
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, False))
+    monkeypatch.setattr(hosted_chat_entrypoint, "load_contract", lambda _ws: object())
+    queued = [
+        {
+            "sequence": 1,
+            "message_id": "cmd-open-abandon",
+            "kind": "continue",
+            "payload": {"content": "start"},
+        }
+    ]
+
+    async def fake_commands():
+        return queued
+
+    async def fake_status():
+        return {"state": "running"}
+
+    monkeypatch.setattr(client, "commands", fake_commands, raising=False)
+    monkeypatch.setattr(client, "status", fake_status, raising=False)
+
+    async def always_abandoned(*args, **kwargs):
+        raise StepAbandonedError("Previous environment seal is stuck and cannot be stopped; retry the build.")
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", always_abandoned)
+
+    asyncio.run(asyncio.wait_for(runtime.run(), timeout=5.0))
+
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "Traceback" not in captured.out
+    assert runtime.stopping.is_set()
+
+    failure_path = runtime.workspace / FAILURE_FILE
+    assert failure_path.is_file()
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    assert failure["code"] == "step_abandoned"
+    assert failure["retryable"] is True
+
+    chat_errors = [
+        ev for ev in client.events
+        if ev.get("kind") == "assistant_message"
+    ]
+    assert len(chat_errors) == 1
+    assert (chat_errors[0].get("payload") or {}).get("error") == "step_abandoned"
+    completed = [ev for ev in client.events if ev.get("kind") == "turn_completed"]
+    assert len(completed) == 1
+    assert (completed[0].get("payload") or {}).get("outcome") == "failed"
