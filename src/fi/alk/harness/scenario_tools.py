@@ -17,8 +17,10 @@ import json
 import math
 import os
 import re
+import threading
 import logging
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
 
@@ -33,9 +35,20 @@ from fi.simulate.simulation.call_actors import (
 )
 
 from .backends import MOST_WORKERS_AT_ONCE, tool, tool_server
-from .job import actors_on, current_actors_switch
+from .failure_file import write_retryable_timeout_failure
+from .job import HarnessStage, actors_on, current_actors_switch
 
 from .amend import add_rule, drop_rule, fix_tool, set_worker_tools, widen
+from .progress import (
+    AsyncProgressBridge,
+    StepAbandonedError,
+    StepGuard,
+    report_progress,
+    run_blocking_with_progress,
+    suite_budget_seconds,
+    tool_error_result,
+    with_tool_timeout,
+)
 from .background_noise import place_for, places
 from .call_actor import (
     CallActorList,
@@ -57,9 +70,17 @@ from .catalogue import (
     load_catalogue,
     save_catalogue,
     judged_wording_advisory,
+    normalize_covers_rules,
+    sub_goal_covers_rule,
     without_delivery_overlay,
 )
-from .contract import CALL_DIRECTIONS, AgentContract
+from .contract import (
+    CALL_DIRECTIONS,
+    AgentContract,
+    amended_rules,
+    resolve_contract_rule,
+    rule_id,
+)
 from .json_file import write_json_atomic
 from .folder import (
     INDEX,
@@ -123,6 +144,8 @@ from .scenario import (
     level_name,
     _pinned_identity,
     scenario_slug,
+    task_sub_goal_problem,
+    task_sub_goal_problems,
     unused_key,
     used_keys,
     with_unique_keys,
@@ -141,7 +164,12 @@ from .scenario import (
 from .simulator import load_simulator_prompt
 from .tools import brief, schema
 from .world_door import ToolCall, call_effect, fault_action, route_action
-from .world.snapshot import read_manifest, restore
+from .world.snapshot import (
+    clear_covered_untestable_rules,
+    load_untestable_rules,
+    read_manifest,
+    restore,
+)
 
 if TYPE_CHECKING:
     from .reviewed_build import ReviewedBuild
@@ -229,9 +257,10 @@ def _no_longer_hold(
     wanted = set(names)
     failed: list[tuple[str, str]] = []
     suite = load_scenarios(destination)
-    for scenario in suite:
-        if scenario.name not in wanted:
-            continue
+    matching = [scenario for scenario in suite if scenario.name in wanted]
+    total = len(matching)
+    for index, scenario in enumerate(matching, start=1):
+        report_progress(f"re-proving {index} of {total}")
         try:
             proof = prove(
                 scenario,
@@ -917,6 +946,8 @@ def load_scenarios(destination: Path) -> list[Scenario]:
 
 
 JOURNAL = "written.jsonl"
+# Serializes journal appends across parallel slice writer threads so lines never interleave.
+_JOURNAL_LOCK = threading.Lock()
 
 
 def journal_scenario(
@@ -933,13 +964,18 @@ def journal_scenario(
     try:
         path = Path(destination) / JOURNAL
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as journal:
-            # A rename drops the old name first, so recovering the journal never brings it back.
-            # It names the entry it replaces, so a sibling's scenario of that name is untouched.
-            if replaces is not None:
-                dropped = {"dropped": replaces.name, "was": replaces.model_dump()}
-                journal.write(json.dumps(dropped, ensure_ascii=False) + "\n")
-            journal.write(json.dumps(scenario.model_dump(), ensure_ascii=False) + "\n")
+        lines = []
+        # A rename drops the old name first, so recovering the journal never brings it back.
+        # It names the entry it replaces, so a sibling's scenario of that name is untouched.
+        if replaces is not None:
+            dropped = {"dropped": replaces.name, "was": replaces.model_dump()}
+            lines.append(json.dumps(dropped, ensure_ascii=False) + "\n")
+        lines.append(json.dumps(scenario.model_dump(), ensure_ascii=False) + "\n")
+        payload = "".join(lines)
+        with _JOURNAL_LOCK:
+            with path.open("a", encoding="utf-8") as journal:
+                journal.write(payload)
+                journal.flush()
     except Exception as broke:  # noqa: BLE001 - a scenario is never lost over bookkeeping
         logger.warning("could not journal %s: %s", scenario.name, broke)
 
@@ -2287,6 +2323,8 @@ async def _attached_unproved(
     attached: frozenset[str],
     catalogue: Catalogue,
     postgres_proof: Callable[[Scenario, Catalogue], str] | None,
+    *,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> str:
     """Why a scenario whose solution calls an attached tool does not hold on PostgreSQL, "" when
     it does or calls none. Off the event loop: it starts servers and queries a database."""
@@ -2308,7 +2346,14 @@ async def _attached_unproved(
         scenario = Scenario.model_validate(payload)
     except Exception:  # noqa: BLE001 - the validator reports a malformed scenario
         return ""
-    said = await asyncio.to_thread(postgres_proof, scenario, catalogue)
+    said = await run_blocking_with_progress(
+        postgres_proof,
+        scenario,
+        catalogue,
+        max_duration_seconds=600.0,
+        progress_factory=progress_factory,
+        keepalive_message="proving scenario on PostgreSQL",
+    )
     return (
         f"Not kept. On PostgreSQL, where {', '.join(calling)} run: {said}" if said else ""
     )
@@ -2355,6 +2400,7 @@ def accept_scenario(
     service_tools: set[str] | None = None,
     read_tools: set[str] | None = None,
     case_key: bool = False,
+    restoring_as_saved: bool = False,
 ) -> dict[str, Any]:
     """Validate one scenario, then prove it. A plain function so both halves are testable.
 
@@ -2371,7 +2417,7 @@ def accept_scenario(
     # Whether a case matching a removed one is meant as a new case: the submission's word, never a field of the case.
     payload = dict(payload)
     as_new = bool(payload.pop("as_new", False))
-    payload.pop("as_it_was", None)
+    restoring_as_saved = restoring_as_saved or bool(payload.pop("as_it_was", False))
     try:
         scenario = Scenario.model_validate(payload)
     except Exception as invalid:
@@ -2430,6 +2476,7 @@ def accept_scenario(
                 simulator_prompt,
                 allow_empty_solution=allow_empty_solution or workspace,
                 spoken=spoken,
+                require_task_sub_goal=not restoring_as_saved,
             )
             # A native or workspace agent has no world to prepare here, so the checks that read
             # one (credentials, invented identifiers, fixed sources) run only in the branch below.
@@ -2458,6 +2505,7 @@ def accept_scenario(
                     simulator_prompt,
                     allow_empty_solution=allow_empty_solution,
                     spoken=spoken,
+                    require_task_sub_goal=not restoring_as_saved,
                 )
                 problems.extend(contract_sequence_problems(scenario, hard_constraints or []))
                 problems.extend(_reviewed_order_item_problems(scenario, starting_state, contract))
@@ -2815,7 +2863,90 @@ def restored_changes(destination: Path, scenario: Scenario) -> list[str] | None:
     )
 
 
-def not_ready(kept: list[Scenario], wanted: int, catalogue: Catalogue) -> list[str]:
+def rule_coverage_problems(
+    kept: list[Scenario],
+    catalogue: Catalogue,
+    contract: AgentContract | None,
+    untestable_rules: Sequence[Mapping[str, str]] | None = None,
+) -> list[str]:
+    """Return problems when edited/added contract rules or rule-covering sub-goals lack scenario coverage."""
+    if contract is None:
+        return []
+    entries = list(untestable_rules or [])
+    untestable_ids = {
+        str(entry.get("rule_id") or "").strip()
+        for entry in entries
+        if str(entry.get("reason") or "").strip() and str(entry.get("rule_id") or "").strip()
+    }
+    untestable_texts = {
+        str(entry.get("rule") or "").strip().casefold()
+        for entry in entries
+        if str(entry.get("reason") or "").strip() and str(entry.get("rule") or "").strip()
+    }
+
+    def _is_untestable(rule_or_ref: str) -> bool:
+        ref = str(rule_or_ref or "").strip()
+        if not ref:
+            return False
+        if ref in untestable_ids or rule_id(ref) in untestable_ids:
+            return True
+        if ref.casefold() in untestable_texts:
+            return True
+        resolved = resolve_contract_rule(contract, ref)
+        if resolved is not None:
+            return (
+                rule_id(resolved) in untestable_ids
+                or resolved.strip().casefold() in untestable_texts
+            )
+        return False
+
+    used = {name for one in kept for name in one.sub_goals}
+    problems: list[str] = []
+    for rule in amended_rules(contract):
+        if _is_untestable(rule):
+            continue
+        rid = rule_id(rule)
+        covering = [sg.name for sg in catalogue.sub_goals if sub_goal_covers_rule(sg, rule)]
+        if not covering:
+            problems.append(
+                f"edited/added rule {rid} ({rule}) has no sub-goal covering it; "
+                f"add one with add_sub_goal(..., covers_rules=[{rid!r}])."
+            )
+        elif not any(name in used for name in covering):
+            problems.append(
+                f"edited/added rule {rid} ({rule}) is not exercised by any scenario yet "
+                f"(covering sub-goal(s): {', '.join(covering)})."
+            )
+    return problems
+
+
+def worker_without_task_problem(
+    name: str,
+    sub_goals: Sequence[Any],
+    catalogue: Catalogue,
+) -> str:
+    """Return a refusal when a scenario names at least one ``worker:*`` sub-goal but 0 ``task`` sub-goals."""
+    names = [str(one).strip() for one in sub_goals if str(one).strip()]
+    if not names:
+        return ""
+    worker_names = {
+        sg.name
+        for sg in catalogue.sub_goals
+        if getattr(sg, "worker", "")
+    }
+    if not any(sg in worker_names for sg in names):
+        return ""
+    return task_sub_goal_problem(name, names, catalogue, prefix="Not kept. ")
+
+
+def not_ready(
+    kept: list[Scenario],
+    wanted: int,
+    catalogue: Catalogue,
+    *,
+    contract: AgentContract | None = None,
+    untestable_rules: Sequence[Mapping[str, str]] | None = None,
+) -> list[str]:
     """Why this suite is not worth saving yet."""
     problems: list[str] = []
     if len(kept) < wanted:
@@ -2855,6 +2986,8 @@ def not_ready(kept: list[Scenario], wanted: int, catalogue: Catalogue) -> list[s
             "no sub-goal is used by more than one scenario, so nothing rolls up across the "
             "suite. Reuse the catalogue where the same thing is being checked."
         )
+    problems.extend(task_sub_goal_problems(kept, catalogue))
+    problems.extend(rule_coverage_problems(kept, catalogue, contract, untestable_rules))
     return problems
 
 
@@ -2944,6 +3077,7 @@ def scenario_tools(
     catalogue: Catalogue | None = None,
     reviewed: ReviewedBuild | None = None,
     removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> tuple[Any, list[Scenario]]:
     """A server for writing scenarios against one built environment.
 
@@ -3006,6 +3140,7 @@ def scenario_tools(
     deals: dict[str, dict[str, Any]] = {}
     # One submission is checked and kept at a time, so writers submitting side by side never both take the last place.
     admitting = asyncio.Lock()
+    accept_guard = StepGuard("scenario admission")
 
     def call_actor_share() -> float:
         """The share of scenarios that include an actor: drawn within the range the person asked for
@@ -3306,6 +3441,9 @@ def scenario_tools(
             " `actor` names the actor this sub-goal depends on, by id, when it grades how the agent dealt with that "
             "actor (it always grades the agent, never the actor): it reads not applicable on a call the actor never "
             "came into. Leave it empty for a sub-goal about the person's task."
+        )
+        + (
+            " `covers_rules` lists the contract rules (by rule_id or exact rule text) this sub-goal grades."
         ),
         schema(
             {
@@ -3317,10 +3455,15 @@ def scenario_tools(
                 "overlay": str,
                 "actor": str,
                 "subject": str,
+                "covers_rules": list,
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],
         ),
+    )
+    @with_tool_timeout(
+        "Re-proving affected scenarios",
+        hint="The sub-goal was saved; run check_health(prove=true) or prove scenarios individually.",
     )
     async def add_sub_goal(args: dict[str, Any]) -> dict[str, Any]:
         if args.get("name") in protected_goals:
@@ -3336,6 +3479,11 @@ def scenario_tools(
             )
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")
+        if sub_goal.covers_rules:
+            normalized_rules, rules_err = normalize_covers_rules(contract, sub_goal.covers_rules)
+            if rules_err:
+                return _err(rules_err)
+            sub_goal.covers_rules = normalized_rules
         if native_runtime(world_root) and sub_goal.deterministic():
             if problem := native_source_problem(sub_goal.check, "check"):
                 problems.append(problem)
@@ -3347,10 +3495,23 @@ def scenario_tools(
         ]
         catalogue.sub_goals.append(sub_goal)
         save_catalogue(catalogue, destination)
+        if sub_goal.covers_rules:
+            clear_covered_untestable_rules(world_root, sub_goal.covers_rules)
+            if destination != world_root:
+                clear_covered_untestable_rules(destination, sub_goal.covers_rules)
         # Bring scenarios already on disk that name this sub-goal into step with it.
         restated = refresh_check(destination, sub_goal)
         # A rewritten check can break scenarios proved against the old one.
-        broken = _no_longer_hold(destination, catalogue, restated, world_root)
+        broken = await run_blocking_with_progress(
+            _no_longer_hold,
+            destination,
+            catalogue,
+            restated,
+            world_root,
+            max_duration_seconds=suite_budget_seconds(len(restated)),
+            progress_factory=progress_factory,
+            keepalive_message="re-proving affected scenarios",
+        )
         reword = "; ".join(
             one
             for one in (
@@ -3719,6 +3880,10 @@ def scenario_tools(
             scenario_required,
         ),
     )
+    @with_tool_timeout(
+        "Checking scenario",
+        hint="Wait a moment if a previous check is still stopping, or simplify the scenario and try again.",
+    )
     async def submit_scenario(args: dict[str, Any]) -> dict[str, Any]:
         def _refuse(said: str, as_given: dict[str, Any] | None = None, gate: str = "") -> dict[str, Any]:
             # A gate held over the whole suite counts its refusals per stage, so a rename never resets it.
@@ -3737,7 +3902,8 @@ def scenario_tools(
                 )
             return as_given or _err(said)
 
-        if args.get("as_it_was"):
+        restoring_as_saved = bool(args.get("as_it_was"))
+        if restoring_as_saved:
             # Restored exactly as last saved: the content is the removed record's, never a copy the model wrote.
             key = str((args.get("restored_from") or {}).get("key") or args.get("scenario_key") or "").strip()
             record = await removed_record(key) if key else None
@@ -3757,10 +3923,28 @@ def scenario_tools(
         if external_runtime_target and args.get("solution"):
             # Nothing local can replay reference calls against a connect-only agent.
             args = {**args, "solution": []}
+        if (
+            not restoring_as_saved
+            and isinstance(args.get("sub_goals"), (list, tuple))
+            and (
+                worker_gap := worker_without_task_problem(
+                    str(args.get("name") or ""),
+                    args["sub_goals"],
+                    catalogue,
+                )
+            )
+        ):
+            return _refuse(worker_gap)
 
         if scenario_problem:
             # The source binding may ask the judge's model; other writers keep running meanwhile.
-            problem = await asyncio.to_thread(scenario_problem, args)
+            problem = await run_blocking_with_progress(
+                scenario_problem,
+                args,
+                max_duration_seconds=120.0,
+                progress_factory=progress_factory,
+                keepalive_message="checking scenario binding",
+            )
             if problem:
                 return _refuse(problem)
         # A taken name is refused before anything costly runs (a pre-run conversation, the proof).
@@ -3782,10 +3966,18 @@ def scenario_tools(
         async with admitting:
             if reviewed is not None:
                 try:
-                    args = await asyncio.to_thread(reviewed.bind, args, kept, world_root)
+                    args = await run_blocking_with_progress(
+                        reviewed.bind,
+                        args,
+                        kept,
+                        world_root,
+                        max_duration_seconds=120.0,
+                        progress_factory=progress_factory,
+                        keepalive_message="binding reviewed source",
+                    )
                 except ReleaseError as exc:
                     return _refuse(str(exc))
-            return await admit(args, _refuse)
+            return await admit(args, _refuse, restoring_as_saved=restoring_as_saved)
 
     def _round_out() -> list[str]:
         """The deals still being written: open, with cases left to write."""
@@ -3868,7 +4060,12 @@ def scenario_tools(
             f"{deal} with room left. Place it on one that is: " + ("; ".join(free) or "none is left")
         )
 
-    async def admit(args: dict[str, Any], _refuse: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    async def admit(
+        args: dict[str, Any],
+        _refuse: Callable[..., dict[str, Any]],
+        *,
+        restoring_as_saved: bool = False,
+    ) -> dict[str, Any]:
         """Everything after the slow preparation, checked and kept as one step while `admitting` is held."""
         # A submission carrying a kept scenario's key replaces that one, under its new name if renamed,
         # so the checks below never count it against itself.
@@ -4002,39 +4199,56 @@ def scenario_tools(
                     "for in output tokens. Submitting again under "
                     "an existing name is the only submission left to you, for fixing one of yours."
                 )
-        if said := await _attached_unproved(args, attached, catalogue, postgres_proof):
+        if said := await _attached_unproved(
+            args, attached, catalogue, postgres_proof, progress_factory=progress_factory
+        ):
             return _refuse(said)
-        result = accept_scenario(
-            args,
-            world_root=world_root,
-            catalogue=catalogue,
-            kept=kept,
-            simulator_prompt=simulator_prompt,
-            hard_constraints=contract.hard_constraints,
-            allow_empty_solution=tool_free_target or (
-                reviewed is not None
-                and SOURCE_FIXTURE in (args.get("fixture") or {})
-                and bool(args.get("sub_goals"))
-                and all(
-                    (goal := catalogue.named(name)) and goal.conversation_only()
-                    for name in args["sub_goals"]
-                )
-            ),
-            persist=can_save,
-            rename_on_collision=rename_on_collision,
-            vocabulary=target.get("keywords"),
-            spoken=_is_spoken(contract),
-            instructions="\n".join(
-                [contract.system_prompt_excerpt, *contract.hard_constraints]
-            ),
-            call_actor_list=load_call_actors(destination),
-            tools=set(contract.tool_names()),
-            used=used,
-            attached=attached,
-            service_tools=_service_tools(contract),
-            read_tools=_read_tools(contract),
-            case_key=reviewed is not None,
-        )
+        try:
+            result = await run_blocking_with_progress(
+                accept_scenario,
+                args,
+                world_root=world_root,
+                catalogue=catalogue,
+                kept=kept,
+                simulator_prompt=simulator_prompt,
+                hard_constraints=contract.hard_constraints,
+                allow_empty_solution=tool_free_target or (
+                    reviewed is not None
+                    and SOURCE_FIXTURE in (args.get("fixture") or {})
+                    and bool(args.get("sub_goals"))
+                    and all(
+                        (goal := catalogue.named(name)) and goal.conversation_only()
+                        for name in args["sub_goals"]
+                    )
+                ),
+                persist=can_save,
+                rename_on_collision=rename_on_collision,
+                vocabulary=target.get("keywords"),
+                spoken=_is_spoken(contract),
+                instructions="\n".join(
+                    [contract.system_prompt_excerpt, *contract.hard_constraints]
+                ),
+                call_actor_list=load_call_actors(destination),
+                tools=set(contract.tool_names()),
+                used=used,
+                attached=attached,
+                service_tools=_service_tools(contract),
+                guard=accept_guard,
+                read_tools=_read_tools(contract),
+                case_key=reviewed is not None,
+                restoring_as_saved=restoring_as_saved,
+                max_duration_seconds=600.0,
+                progress_factory=progress_factory,
+                keepalive_message="proving scenario",
+            )
+        except StepAbandonedError as exc:
+            write_retryable_timeout_failure(
+                destination,
+                code="step_abandoned",
+                message=str(exc),
+                stage=HarnessStage.GENERATING_SCENARIOS,
+            )
+            return tool_error_result(str(exc))
         if not result.get("is_error"):
             exploration["since_submit"] = 0
             if dealt := deals.get(deal):
@@ -4547,6 +4761,27 @@ def scenario_tools(
                 f". {len(vocabulary)} keywords are the suite's vocabulary; deal them in the briefs, "
                 "because a writer that never sees the list cannot stay inside it"
             )
+        edited_rules = amended_rules(contract)
+        if edited_rules:
+            untestable = load_untestable_rules(world_root)
+            untestable_ids = {
+                str(e.get("rule_id") or "").strip()
+                for e in untestable
+                if str(e.get("reason") or "").strip()
+            }
+            testable_edited = [r for r in edited_rules if rule_id(r) not in untestable_ids]
+            if testable_edited:
+                summary_parts = []
+                for rule in testable_edited:
+                    rid = rule_id(rule)
+                    covering = [sg.name for sg in catalogue.sub_goals if sub_goal_covers_rule(sg, rule)]
+                    summary_parts.append(
+                        f"{rid} ({', '.join(covering) if covering else 'no covering sub-goal'})"
+                    )
+                said += (
+                    ". Edited/added contract rules that MUST each be covered by >=1 scenario and its "
+                    "covering sub-goal: " + "; ".join(summary_parts)
+                )
         usable = usable_call_actors() if with_actors else []
         offered, kinds_offered, _actor_ids = offered_parties() if with_actors else ([], 0, set())
         share = call_actor_share()
@@ -4736,6 +4971,9 @@ def scenario_tools(
                 "use cases written: "
                 + ", ".join(f"{name} ({n})" for name, n in by_worker.most_common(12))
             )
+        rule_gaps = rule_coverage_problems(kept, catalogue, contract, load_untestable_rules(world_root))
+        if rule_gaps:
+            lines.append("edited/added rule coverage still missing: " + "; ".join(rule_gaps))
         return _ok("\n".join(lines))
 
     @tool(
@@ -4870,12 +5108,27 @@ def scenario_tools(
         ),
     )
     async def save_scenarios(_args: dict[str, Any]) -> dict[str, Any]:
-        # Always written. Each of these already cleared all three gates on its way in, so this is
-        # persistence and not a second opinion: refusing here left proved work in memory only,
-        # which is how a suite that asked for fifty and reached twenty-eight saved nothing at all.
-        # What is off about the suite is said, not enforced.
+        # Always written for per-scenario validity (each scenario already cleared intake in
+        # `submit_scenario`), so partial suites still persist on unamended builds. Only the
+        # suite-level edited-rule coverage gate (`rule_coverage_problems`) refuses here before
+        # sealing the suite on disk while keeping proved work in `kept` in memory.
+        untestable = load_untestable_rules(world_root)
+        rule_problems = rule_coverage_problems(kept, catalogue, contract, untestable)
+        if rule_problems:
+            return _err(
+                "Not saved. Edited/added contract rules or rule-covering sub-goals lack scenario coverage:\n  - "
+                + "\n  - ".join(rule_problems)
+                + "\nWrite or update scenarios to exercise these rules and name their covering sub-goals, "
+                "then call save_scenarios again."
+            )
         count = int(target["count"] or 0)
-        noted = not_ready(kept, min(count, int(target["supports"])) if target.get("supports") else count, catalogue)
+        noted = not_ready(
+            kept,
+            min(count, int(target["supports"])) if target.get("supports") else count,
+            catalogue,
+            contract=contract,
+            untestable_rules=untestable,
+        )
         if target.get("supports"):
             from .authoring_runtime_validation import record_capacity
 
@@ -5028,6 +5281,10 @@ def scenario_tools(
         "exactly like `submit_scenario`.",
         edit_schema,
     )
+    @with_tool_timeout(
+        "Updating scenario",
+        hint="Wait a moment if a previous check is still stopping, or simplify the scenario and try again.",
+    )
     async def edit_scenario(args: dict[str, Any]) -> dict[str, Any]:
         if not with_actors and (sent := actors_off_fields(args)):
             return _err(actors_off_refusal(sent).replace("Not kept.", "Not changed."))
@@ -5090,18 +5347,32 @@ def scenario_tools(
             problem = _off_its_deal(str(args.get("deal") or "").strip(), held, held.coverage or {})
             if problem:
                 return _err(f"Not changed. {problem}")
-            return renamed(held, name)
+            return await renamed(held, name)
 
-    def renamed(held: Scenario, name: str) -> dict[str, Any]:
-        result = accept_scenario(
-            {**held.model_dump(), "name": name},
-            world_root=world_root,
-            catalogue=catalogue,
-            kept=kept,
-            persist=can_save,
-            used=used,
-            renaming=True,
-        )
+    async def renamed(held: Scenario, name: str) -> dict[str, Any]:
+        try:
+            result = await run_blocking_with_progress(
+                accept_scenario,
+                {**held.model_dump(), "name": name},
+                world_root=world_root,
+                catalogue=catalogue,
+                kept=kept,
+                persist=can_save,
+                used=used,
+                renaming=True,
+                max_duration_seconds=600.0,
+                progress_factory=progress_factory,
+                keepalive_message="renaming scenario",
+                guard=accept_guard,
+            )
+        except StepAbandonedError as exc:
+            write_retryable_timeout_failure(
+                destination,
+                code="step_abandoned",
+                message=str(exc),
+                stage=HarnessStage.GENERATING_SCENARIOS,
+            )
+            return tool_error_result(str(exc))
         if result.get("is_error"):
             said = str((result.get("content") or [{}])[0].get("text") or "")
             seen = _count_refusal(refused, held.name, said)

@@ -31,7 +31,10 @@ These bind every plan, every brief and every suite you save.
    stated use case MUST get its own scenarios, covering both the outcome where it goes through and the
    ones where it cannot or is refused, with the variations real people bring to it. Every flow, rule, required question, disclosure, refusal, escalation and limit in
    the agent's instructions gets at least one scenario, and the risky ones several, before any
-   situation is dealt a second time. All of this is within the number asked for, which is the
+   situation is dealt a second time. Every testable edited or added rule in `contract.amendments`
+   (and every rule-covering sub-goal from the world catalogue) MUST be exercised by at least one
+   scenario and checked by its covering sub-goal; `save_scenarios` refuses the suite if any
+   remains uncovered. All of this is within the number asked for, which is the
    suite's size: when the agent has more of these than the suite has scenarios, deal the riskiest
    first and name in the plan what is left out. List the tasks before you deal anything and check the list again
    before you save.
