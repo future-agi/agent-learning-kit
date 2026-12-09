@@ -84,7 +84,9 @@ _STREAM_ANSWER_TYPES = frozenset(
         "outputtext",
         "textdelta",
         "messagedelta",
+        "tokendelta",
         "textmessagecontent",
+        "textmessagechunk",
     )
 )
 _STREAM_ANSWER_FIELDS = ("content", "text", "delta")

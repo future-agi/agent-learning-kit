@@ -25,6 +25,8 @@ from fi.simulate.agent.content import (
     _answer_text,
     _content_blocks_text,
     _is_single_reply,
+    _stream_choices_text,
+    _stream_message_text,
     _list_text,
     _looks_like_parts,
     _reply_text,
@@ -7722,7 +7724,15 @@ def _is_sync_stream(value: Any) -> bool:
 
 
 def _stream_value_text(name: str, value: Any) -> str:
-    """A chunk's field as text; a ``content`` of blocks gives its answer text, as in a whole reply."""
+    """A chunk's field as text.
+
+    A string is its own text. A ``delta`` or ``text`` is read for its text only, never dumped; a
+    ``content`` of blocks gives its answer text, as in a whole reply.
+    """
+    if isinstance(value, str):
+        return value
+    if name in ("delta", "text"):
+        return _stream_message_text(value)
     if name == "content":
         block_text = _content_blocks_text(value)
         if block_text:
@@ -7740,6 +7750,8 @@ def _stream_chunk_text(chunk: Any) -> str:
     event_text = stream_event_text(chunk)
     if event_text is not None:
         return event_text
+    if _is_langchain_event(chunk):
+        return _langchain_event_text(chunk)
     if _is_single_reply(chunk):
         # A message or block gives its answer text, never its JSON.
         return _message_content(chunk)
@@ -7758,9 +7770,9 @@ def _stream_chunk_text(chunk: Any) -> str:
                 return _stream_value_text(key, value)
         for key in ("message", "chunk"):
             if key in chunk:
-                return _message_content(chunk[key])
+                return _stream_message_text(chunk[key])
         if "choices" in chunk:
-            return _choices_content(chunk["choices"])
+            return _stream_choices_text(chunk["choices"])
         for key in ("data", "payload"):
             value = chunk.get(key)
             if isinstance(value, dict):
@@ -7773,10 +7785,27 @@ def _stream_chunk_text(chunk: Any) -> str:
             if value is not None:
                 return _stream_value_text(attr, value)
     if hasattr(chunk, "message"):
-        return _message_content(getattr(chunk, "message"))
+        return _stream_message_text(getattr(chunk, "message"))
     if hasattr(chunk, "choices"):
-        return _choices_content(getattr(chunk, "choices"))
+        return _stream_choices_text(getattr(chunk, "choices"))
     return ""
+
+
+def _is_langchain_event(chunk: Any) -> bool:
+    """A LangChain ``astream_events`` item: an ``on_...`` event name and a ``data`` mapping."""
+    name = chunk.get("event") if isinstance(chunk, dict) else None
+    return (
+        isinstance(name, str)
+        and name.startswith("on_")
+        and isinstance(chunk.get("data"), dict)
+    )
+
+
+def _langchain_event_text(event: Dict[str, Any]) -> str:
+    """Only the model's streamed chunk is answer text; every start, end and tool event is not."""
+    if event["event"] != "on_chat_model_stream":
+        return ""
+    return _stream_chunk_text(event["data"].get("chunk"))
 
 
 def _stream_chunk_event(chunk: Any, *, index: int, text: str) -> SimulationEvent:

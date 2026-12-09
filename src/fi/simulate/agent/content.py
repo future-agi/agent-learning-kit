@@ -42,7 +42,9 @@ _STREAM_ANSWER_TYPES = frozenset(
         "outputtext",
         "textdelta",
         "messagedelta",
+        "tokendelta",
         "textmessagecontent",
+        "textmessagechunk",
     )
 )
 _STREAM_ANSWER_FIELDS = ("content", "text", "delta")
@@ -511,6 +513,50 @@ def _choices_content(choices: Any) -> str:
     return text if isinstance(text, str) else ""
 
 
+def _stream_delta_text(delta: Any) -> str:
+    """Text of a streamed delta: its string ``content``, ``text`` or ``refusal``, else nothing.
+
+    A delta is read for those three fields only; it is never dumped, so a reasoning field, a tool
+    call's arguments or a signature next to them cannot reach a transcript.
+    """
+    if isinstance(delta, str):
+        return delta
+    if isinstance(delta, (list, tuple)):
+        return _content_blocks_text(delta)
+    for name in ("content", "text", "refusal"):
+        value = _field(delta, name)
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (list, tuple)):
+            blocks = _content_blocks_text(value)
+            if blocks:
+                return blocks
+    return ""
+
+
+def _stream_message_text(message: Any) -> str:
+    """Text of a streamed ``message`` or ``chunk``: a message or block as in a whole reply, else a delta."""
+    if isinstance(message, str):
+        return message
+    if _is_single_reply(message):
+        return _message_content(message)
+    return _stream_delta_text(message)
+
+
+def _stream_choices_text(choices: Any) -> str:
+    """Text of the first choice of a streamed chunk: its delta, else its message, else its text."""
+    if not choices:
+        return ""
+    first = choices[0]
+    delta = _field(first, "delta")
+    if delta is not None:
+        return _stream_message_text(delta)
+    message = _field(first, "message")
+    if message is not None:
+        return _stream_message_text(message)
+    return _stream_delta_text(first)
+
+
 def _message_content(message: Any) -> str:
     if message is None:
         return ""
@@ -627,6 +673,7 @@ _REASONING_KEYS = frozenset(
         "thought_signature",
         "signature",
         "encrypted_content",
+        "reasoning",
         "reasoning_content",
         "reasoningContent",
     }
@@ -672,7 +719,8 @@ def _plain_json(value: Any) -> str:
     """JSON for plain data in which no part looks like a message, else nothing."""
     plain = _plain_value(value)
     if isinstance(plain, (dict, list, tuple)) and _is_plain_data(plain):
-        return json.dumps(_scrubbed(plain), default=str)
+        scrubbed = _scrubbed(plain)
+        return json.dumps(scrubbed, default=str) if scrubbed or not plain else ""
     return ""
 
 
