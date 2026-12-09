@@ -113,31 +113,47 @@ export function createHermasTools(ctx: any) {
 
 
 @pytest.mark.parametrize(
-    ("workdir", "relative", "module"),
+    ("source_subfolder", "workdir", "relative", "module"),
     [
-        ("apps/server", "apps/server/src/agent/tools.ts", "agent.tools"),
-        ("apps/server", "apps/server/src/agent/tools.ts", "src.agent.tools"),
-        ("", "apps/server/src/agent/tools.ts", "apps.server.src.agent.tools"),
-        ("apps/server", "apps/server/src/agent/tools.ts", "src/agent/tools.ts"),
-        ("apps/server", "apps/server/src/agent/tools.ts", "src/agent/tools"),
-        ("apps/server", "apps/server/src/agent/tools.ts", "./src/agent/tools.js"),
-        ("apps/server", "apps/server/src/agent/index.ts", "agent"),
+        ("", "apps/server", "apps/server/src/agent/tools.ts", "agent.tools"),
+        ("", "apps/server", "apps/server/src/agent/tools.ts", "src.agent.tools"),
+        ("", "", "apps/server/src/agent/tools.ts", "apps.server.src.agent.tools"),
+        ("", "apps/server", "apps/server/src/agent/tools.ts", "src/agent/tools.ts"),
+        ("", "apps/server", "apps/server/src/agent/tools.ts", "src/agent/tools"),
+        ("", "apps/server", "apps/server/src/agent/tools.ts", "./src/agent/tools.js"),
+        ("", "apps/server", "apps/server/src/agent/index.ts", "agent"),
+        # Dotted file stems (e.g. weather.tool.ts), bare and with a slash prefix
+        ("", "apps/server", "apps/server/src/weather.tool.ts", "weather.tool"),
+        ("", "apps/server", "apps/server/src/agent/weather.tool.ts", "agent/weather.tool"),
+        # Production path: validate_once passes the agent's source_subfolder as source
+        ("apps/web", "apps/web", "apps/web/src/agent/tools.ts", "agent.tools"),
+        ("apps/web", "apps/web/server", "apps/web/server/src/agent/tools.ts", "agent.tools"),
+        ("apps/web", "apps/web/server", "apps/web/src/shared/tools.ts", "shared.tools"),
     ],
 )
 def test_javascript_module_forms_resolve(
-    tmp_path: Path, workdir: str, relative: str, module: str
+    tmp_path: Path,
+    source_subfolder: str,
+    workdir: str,
+    relative: str,
+    module: str,
 ) -> None:
-    source = tmp_path / "source"
+    repo = tmp_path / "source"
     _write(
-        source,
+        repo,
         relative,
         "export function buildTools() {\n  return { lookup_item: () => {} };\n}\n",
     )
     contract = _contract(
-        "lookup_item", workdir=workdir, module=module, callable_="buildTools"
+        "lookup_item",
+        workdir=workdir,
+        source_subfolder=source_subfolder,
+        module=module,
+        callable_="buildTools",
     )
+    scoped_source = repo / source_subfolder if source_subfolder else repo
     report = certify_tool_inventory(
-        contract, tmp_path / "bundle", external_provider=False, source=source
+        contract, tmp_path / "bundle", external_provider=False, source=scoped_source
     )
     assert [item.availability for item in report.tools] == [ToolAvailability.RUNTIME_ONLY]
 
@@ -251,8 +267,10 @@ def test_double_slash_inside_string_does_not_hide_later_declaration(tmp_path: Pa
         ("src/tools.ts", "export function makeTools() { /* invented_tool */ return {}; }\n", "tools", "makeTools", "invented_tool"),
         # Missing module
         ("src/other.ts", "export function makeTools() { return 'lookup_item'; }\n", "tools", "makeTools", "lookup_item"),
-        # Only a .d.ts declaration file
+        # Only a .d.ts declaration file (bare stem, dotted stem, and explicit suffix)
         ("src/tools.d.ts", "export function makeTools(): { lookup_item: any };\n", "tools", "makeTools", "lookup_item"),
+        ("src/tools.d.ts", "export function makeTools(): { lookup_item: any };\n", "tools.d", "makeTools", "lookup_item"),
+        ("src/tools.d.ts", "export function makeTools(): { lookup_item: any };\n", "tools.d.ts", "makeTools", "lookup_item"),
         # Traversal, absolute path, backslash
         ("src/tools.ts", "export function makeTools() { return 'lookup_item'; }\n", "../tools", "makeTools", "lookup_item"),
         ("src/tools.ts", "export function makeTools() { return 'lookup_item'; }\n", "/src/tools.ts", "makeTools", "lookup_item"),

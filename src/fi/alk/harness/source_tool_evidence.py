@@ -433,23 +433,21 @@ def _strip_js_comments(text: str) -> str:
     return "".join(out)
 
 
-def _script_relative_path(module: str) -> Path | None:
+def _script_relative_paths(module: str) -> list[Path]:
     raw = module.strip()
     if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
-        return None
+        return []
     if raw.startswith("./"):
         raw = raw[2:]
     lower = raw.lower()
-    if lower.endswith(_DECLARATION_SUFFIXES):
-        return None
     if "/" in raw or lower.endswith(_SCRIPT_SUFFIXES):
         parts = raw.split("/")
         if any(
             not part or part in {".", "..", "node_modules"} or part.startswith(".")
             for part in parts
         ):
-            return None
-        return Path(*parts)
+            return []
+        return [Path(*parts)]
     parts = raw.split(".")
     if any(
         not part
@@ -458,8 +456,12 @@ def _script_relative_path(module: str) -> Path | None:
         or not _JS_MODULE_PART.fullmatch(part)
         for part in parts
     ):
-        return None
-    return Path(*parts)
+        return []
+    paths = [Path(*parts)]
+    if len(parts) > 1:
+        # Also allow bare dotted file stems like ``weather.tool`` -> ``weather.tool.ts``.
+        paths.append(Path(raw))
+    return paths
 
 
 def _script_file_in(candidate: Path, root: Path) -> bool:
@@ -471,15 +473,14 @@ def _script_file_in(candidate: Path, root: Path) -> bool:
         rel = candidate.resolve().relative_to(root)
     except (OSError, ValueError):
         return False
+    if rel.name.lower().endswith(_DECLARATION_SUFFIXES):
+        return False
     return not any(
         part == "node_modules" or part.startswith(".") for part in rel.parts
     )
 
 
 def _script_candidates(base: Path, relative: Path) -> list[Path]:
-    lower = relative.name.lower()
-    if lower.endswith(_DECLARATION_SUFFIXES):
-        return []
     suffix = relative.suffix.lower()
     if suffix in _SCRIPT_SUFFIXES:
         candidates = [base / relative]
@@ -516,24 +517,25 @@ def script_module_defines(
     tool_name = tool.strip()
     if not _JS_IDENT.fullmatch(callable_name) or not tool_name:
         return False
-    relative = _script_relative_path(module)
-    if relative is None:
+    relatives = _script_relative_paths(module)
+    if not relatives:
         return False
     resolved_root = root.resolve()
     for base in bases:
-        for candidate in _script_candidates(base, relative):
-            if not _script_file_in(candidate, resolved_root):
-                continue
-            text = read_module(candidate, _LARGEST_TOOL_MODULE)
-            if text is None:
-                return False
-            stripped = _strip_js_comments(text)
-            if not _declares_top_level_js_callable(stripped, callable_name):
-                return False
-            if tool_name == callable_name:
-                return True
-            return (
-                re.search(rf"(?<![\w$]){re.escape(tool_name)}(?![\w$])", stripped)
-                is not None
-            )
+        for relative in relatives:
+            for candidate in _script_candidates(base, relative):
+                if not _script_file_in(candidate, resolved_root):
+                    continue
+                text = read_module(candidate, _LARGEST_TOOL_MODULE)
+                if text is None:
+                    return False
+                stripped = _strip_js_comments(text)
+                if not _declares_top_level_js_callable(stripped, callable_name):
+                    return False
+                if tool_name == callable_name:
+                    return True
+                return (
+                    re.search(rf"(?<![\w$]){re.escape(tool_name)}(?![\w$])", stripped)
+                    is not None
+                )
     return False

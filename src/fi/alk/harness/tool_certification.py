@@ -167,7 +167,12 @@ def _watched_in_source(entry: Any, source: Path) -> bool:
 
 
 def javascript_runtime(contract: AgentContract) -> bool:
-    """Whether the contract selects a Node/TypeScript/JavaScript or Bun runtime."""
+    """Whether the contract selects a Node/TypeScript/JavaScript or Bun runtime.
+
+    Intentionally fail-closed: requires an explicit JS/TS/Bun ``runtime.language`` or a
+    ``node``/``bun`` launcher (``runs_javascript(...) is True``). Empty-language contracts
+    with ambiguous launchers (e.g. ``pnpm``/``npm``/``yarn``) stay out of scope here.
+    """
     runtime = contract.runtime
     if runtime is None:
         return False
