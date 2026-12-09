@@ -57,6 +57,7 @@ from .adopted_browser_shim import (
     AdoptedBrowserShim,
     shim_enabled_by_env,
 )
+from .browser_environment import DeterminismConfig
 from .egress_proxy import (
     _CLIENT_SECONDS,
     _PIECE,
@@ -1312,6 +1313,7 @@ class KitBrowser:
         enable_adopted_shim: bool | None = None,
         site_tls: SiteTls | None = None,
         listener_uid: Callable[[int], int | None] | None = _DEFAULT_LISTENER_UID,
+        determinism: DeterminismConfig | None = None,
     ) -> None:
         from .browser_door import CdpProxy
 
@@ -1325,6 +1327,7 @@ class KitBrowser:
         self._first_page = first_page
         self._uid = uid
         self._gid = gid
+        self._determinism: DeterminismConfig | None = determinism
         self._site_tls: SiteTls = site_tls if site_tls is not None else SiteTls.create()
         self._tracker = _BrowserStateTracker(state_path)
         self.cdp_proxy = CdpProxy(
@@ -1383,6 +1386,10 @@ class KitBrowser:
     @property
     def browser_session(self) -> Any:
         return self._session
+
+    @property
+    def determinism(self) -> DeterminismConfig | None:
+        return self._determinism
 
     @property
     def adopted_shim(self) -> AdoptedBrowserShim | None:
@@ -1580,6 +1587,8 @@ class KitBrowser:
         session = BrowserSession(self.directory, **session_kwargs)
         try:
             session.start()
+            if self._determinism is not None:
+                session.arm_determinism(self._determinism)
         except BaseException as exc:
             session.close()
             self.stop()
@@ -1606,6 +1615,8 @@ class KitBrowser:
         """Reset live browser surface and clear browser proxy logs between scenarios."""
         if self._session is not None:
             self._session.reset()
+            if self._determinism is not None:
+                self._session.arm_determinism(self._determinism)
         if self._adopted_shim is not None:
             self._adopted_shim.clear_status()
         self.proxy.clear_requests_log()

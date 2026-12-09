@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -53,6 +54,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -60,7 +62,10 @@ from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 
+from . import live_web_guard
+from .browser_environment import BrowserEgressPolicy, DeterminismConfig
 from .cdp_transport import CdpPipeTransport, CdpTransport, _CdpProtocolError
+from .live_web_guard import LiveWebPolicy, RequestVerdict
 from .privilege import IsolationMode, isolation_mode
 from .site_tls import SITE_TLS_SPKI_PIN_ENV
 from .visual_evidence import VisualRecorder, _strip_url_secrets
@@ -240,6 +245,39 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "Overlay.setShowViewportSizeOnResize",
     }
 )
+
+_DETERMINISM_LOCKED_METHODS = frozenset(
+    {
+        "Emulation.setTimezoneOverride",
+        "Emulation.setLocaleOverride",
+        "Emulation.setVirtualTimePolicy",
+    }
+)
+_BOT_RESPONSE_HEADERS = frozenset({"cf-mitigated", "server", "x-datadome", "x-px"})
+_REFUSAL_LEDGER_CAP = 2000
+_DOCUMENT_RESPONSES_CAP = 100
+_FETCH_EXECUTOR_MAX_WORKERS = 8
+_MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_AUTO_ATTACH_TARGET_TYPES = frozenset(
+    {"page", "iframe", "worker", "shared_worker", "service_worker"}
+)
+_AUTO_ATTACH_PARAMS: dict[str, Any] = {
+    "autoAttach": True,
+    "waitForDebuggerOnStart": True,
+    "flatten": True,
+    "filter": [
+        {"type": "page"},
+        {"type": "iframe"},
+        {"type": "worker"},
+        {"type": "shared_worker"},
+        {"type": "service_worker"},
+    ],
+}
+_AUTO_ATTACH_PARAMS_NO_FILTER: dict[str, Any] = {
+    "autoAttach": True,
+    "waitForDebuggerOnStart": True,
+    "flatten": True,
+}
 
 _ACTION_CDP_METHODS = frozenset(
     {
@@ -1038,6 +1076,10 @@ class CdpProxy:
         workspace_dir: Path | None = None,
         on_attach: Callable[[], None] | None = None,
         log_allowed_actions: bool = True,
+        lock_fetch_domain: bool = False,
+        lock_determinism: bool = False,
+        navigation_policy: LiveWebPolicy | None = None,
+        on_refusal: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         effective_log = action_log if action_log is not None else log
         self._transport: CdpTransport | None = transport
@@ -1048,6 +1090,10 @@ class CdpProxy:
         self._workspace_dir = workspace_dir
         self._on_attach = on_attach
         self._log_allowed_actions = log_allowed_actions
+        self._lock_fetch_domain: bool = bool(lock_fetch_domain)
+        self._lock_determinism: bool = bool(lock_determinism)
+        self._navigation_policy: LiveWebPolicy | None = navigation_policy
+        self._on_refusal: Callable[[dict[str, Any]], None] | None = on_refusal
         self.door = (
             WorldDoor(_BrowserDoorExecutor(), effective_log, _BrowserDoorExecutor())
             if effective_log is not None
@@ -1064,6 +1110,7 @@ class CdpProxy:
         self._actions: list[dict[str, Any]] = []
         self._console_errors: list[str] = []
         self._network_events: list[dict[str, Any]] = []
+        self._document_responses: list[dict[str, Any]] = []
         self._request_methods: dict[str, str] = {}
         self._realtime_events: list[dict[str, Any]] = []
         self._browser_downloads: dict[str, dict[str, Any]] = {}
@@ -1135,6 +1182,30 @@ class CdpProxy:
         old, self._transport = self._transport, None
         if old is not None:
             old.remove_listener(self._observe_pipe_message)
+        with self._lock:
+            self._document_responses.clear()
+
+    def set_lock_fetch_domain(self, locked: bool) -> None:
+        """Toggle whether agent ``Fetch.*`` and ``Network.setRequestInterception`` commands are locked."""
+        with self._lock:
+            self._lock_fetch_domain = bool(locked)
+
+    def set_lock_determinism(self, locked: bool) -> None:
+        """Toggle whether agent determinism-overriding ``Emulation.*`` commands are locked."""
+        with self._lock:
+            self._lock_determinism = bool(locked)
+
+    def set_navigation_policy(self, policy: LiveWebPolicy | None) -> None:
+        """Set or clear the live-web navigation policy enforced before the wire."""
+        with self._lock:
+            self._navigation_policy = policy
+
+    def set_on_refusal(
+        self, fn: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        """Register or clear the callback notified on every refused agent CDP command."""
+        with self._lock:
+            self._on_refusal = fn
 
     def _door_worker(self) -> None:
         while True:
@@ -1145,10 +1216,10 @@ class CdpProxy:
                 if item[0] == "flush":
                     item[1].set()
                     continue
-                kind, call, reason = item
+                kind, call, reason, refusal_code = item
                 if self.door is not None:
                     if kind == "refuse":
-                        self.door.refuse(call, "cdp_blocked", reason)
+                        self.door.refuse(call, refusal_code, reason)
                     else:
                         self.door.enter(call)
             except Exception as exc:  # noqa: BLE001
@@ -1156,11 +1227,18 @@ class CdpProxy:
             finally:
                 self._door_q.task_done()
 
-    def _enqueue_door(self, kind: str, call: ToolCall, reason: str = "") -> None:
+    def _enqueue_door(
+        self,
+        kind: str,
+        call: ToolCall,
+        reason: str = "",
+        *,
+        refusal_code: str = "cdp_blocked",
+    ) -> None:
         if self.door is None:
             return
         try:
-            self._door_q.put_nowait((kind, call, reason))
+            self._door_q.put_nowait((kind, call, reason, refusal_code))
         except queue.Full:
             logger.warning("cdp door write queue full; dropping %s", call.action)
 
@@ -1207,6 +1285,11 @@ class CdpProxy:
     def network_events(self) -> list[dict[str, Any]]:
         with self._lock:
             return list(self._network_events)
+
+    def document_responses(self) -> list[dict[str, Any]]:
+        """Bounded list of Document HTTP responses carrying bot-challenge headers."""
+        with self._lock:
+            return [dict(item) for item in self._document_responses]
 
     def realtime_events(self) -> list[dict[str, Any]]:
         """Bounded, secret-redacted WebSocket and Server-Sent Events captured on the CDP pipe."""
@@ -1308,6 +1391,7 @@ class CdpProxy:
             self._actions.clear()
             self._console_errors.clear()
             self._network_events.clear()
+            self._document_responses.clear()
             self._request_methods.clear()
             self._realtime_events.clear()
             self._browser_downloads.clear()
@@ -1380,13 +1464,36 @@ class CdpProxy:
                 continue
         return False
 
-    def _blocked_reason(self, payload: Mapping[str, Any]) -> str | None:
+    def _blocked_decision(self, payload: Mapping[str, Any]) -> tuple[str, str] | None:
         method = str(payload.get("method") or "")
         params = (
             payload.get("params") if isinstance(payload.get("params"), Mapping) else {}
         )
+        with self._lock:
+            lock_fetch = self._lock_fetch_domain
+            lock_det = self._lock_determinism
+            nav_policy = self._navigation_policy
+
+        # Checked FIRST: domain locks override _ALLOWED_AGENT_CDP_METHODS and emit
+        # specific non-cdp_blocked refusal codes.
+        if lock_fetch and (
+            method.startswith("Fetch.") or method == "Network.setRequestInterception"
+        ):
+            return (
+                "fetch_domain_locked",
+                f"fetch_domain_locked: CDP method {method!r} is locked while the live-web Fetch guard is active",
+            )
+        if lock_det and method in _DETERMINISM_LOCKED_METHODS:
+            return (
+                "determinism_locked",
+                f"determinism_locked: CDP method {method!r} is locked while browser determinism is active",
+            )
+
         if method not in _ALLOWED_AGENT_CDP_METHODS:
-            return f"CDP method {method!r} is not allowed in the ALK sandbox"
+            return (
+                "cdp_blocked",
+                f"CDP method {method!r} is not allowed in the ALK sandbox",
+            )
         if method in ("Browser.setDownloadBehavior", "Page.setDownloadBehavior"):
             raw_dl = str(params.get("downloadPath") or "").strip()
             if raw_dl:
@@ -1406,25 +1513,34 @@ class CdpProxy:
                 )
                 in_sandbox = self._path_in_allowed_dirs(raw_dl, include_workspace=False)
                 if not is_framework_handshake and not in_sandbox:
-                    return f"{method}: downloadPath {raw_dl!r} escapes sandbox downloads_dir"
+                    return (
+                        "cdp_blocked",
+                        f"{method}: downloadPath {raw_dl!r} escapes sandbox downloads_dir",
+                    )
         if method == "DOM.setFileInputFiles":
             files = params.get("files")
             if files is None:
                 files = []
             if not isinstance(files, list):
-                return "DOM.setFileInputFiles: files must be a list"
+                return ("cdp_blocked", "DOM.setFileInputFiles: files must be a list")
             for item in files:
                 if not isinstance(item, str) or not item.strip() or "\x00" in item:
-                    return f"DOM.setFileInputFiles: invalid file path {item!r}"
+                    return (
+                        "cdp_blocked",
+                        f"DOM.setFileInputFiles: invalid file path {item!r}",
+                    )
                 if not self._path_in_allowed_dirs(item, include_workspace=True):
-                    return f"DOM.setFileInputFiles: file path {item!r} escapes sandbox directories"
+                    return (
+                        "cdp_blocked",
+                        f"DOM.setFileInputFiles: file path {item!r} escapes sandbox directories",
+                    )
         if callable(self._protected_session_id):
             protected_sid = self._protected_session_id()
             if protected_sid:
                 frame_sid = str(payload.get("sessionId") or "")
                 param_sid = str(params.get("sessionId") or "")
                 if frame_sid == str(protected_sid) or param_sid == str(protected_sid):
-                    return "cannot access or detach harness CDP session"
+                    return ("cdp_blocked", "cannot access or detach harness CDP session")
         with self._lock:
             protected_ctx_ids = set(self._protected_context_ids)
             protected_unique = set(self._protected_unique_contexts)
@@ -1433,48 +1549,87 @@ class CdpProxy:
                 req_ctx_id = params[ctx_key]
                 if isinstance(req_ctx_id, bool) or not isinstance(req_ctx_id, int):
                     return (
+                        "cdp_blocked",
                         f"invalid non-integer {ctx_key} {req_ctx_id!r}: "
-                        "cannot access harness isolated execution context"
+                        "cannot access harness isolated execution context",
                     )
                 if req_ctx_id in protected_ctx_ids:
-                    return "cannot access harness isolated execution context"
+                    return (
+                        "cdp_blocked",
+                        "cannot access harness isolated execution context",
+                    )
         if "uniqueContextId" in params and params["uniqueContextId"] is not None:
             req_unique_id = params["uniqueContextId"]
             if not isinstance(req_unique_id, str) or req_unique_id in protected_unique:
-                return "cannot access harness isolated execution context"
+                return (
+                    "cdp_blocked",
+                    "cannot access harness isolated execution context",
+                )
         if method == "Target.detachFromTarget" and callable(self._protected_target_id):
             protected_tid = self._protected_target_id()
             if protected_tid and str(params.get("targetId") or "") == str(
                 protected_tid
             ):
-                return "cannot detach harness CDP target"
+                return ("cdp_blocked", "cannot detach harness CDP target")
         if method == "Target.createTarget" and callable(self._active_context_id):
             active_ctx = self._active_context_id()
             req_ctx = str(params.get("browserContextId") or "").strip()
             if active_ctx and req_ctx and req_ctx != active_ctx:
-                return f"Target.createTarget: browserContextId {req_ctx!r} escapes isolated context"
+                return (
+                    "cdp_blocked",
+                    f"Target.createTarget: browserContextId {req_ctx!r} escapes isolated context",
+                )
         if method == "Target.closeTarget":
             tid = str(params.get("targetId") or "").strip()
             if not tid:
-                return "Target.closeTarget requires a targetId"
+                return ("cdp_blocked", "Target.closeTarget requires a targetId")
             if callable(self._protected_target_id):
                 protected_tid = self._protected_target_id()
                 if protected_tid and tid == str(protected_tid):
-                    return "cannot close harness CDP target"
+                    return ("cdp_blocked", "cannot close harness CDP target")
         if method in ("Page.navigate", "Target.createTarget"):
             raw_url = str(params.get("url") or "")
             if raw_url:
                 try:
-                    validate_safe_url(raw_url)
+                    safe_url = validate_safe_url(raw_url)
                 except ValueError as exc:
-                    return str(exc)
+                    return ("cdp_blocked", str(exc))
+                if nav_policy is not None and safe_url != "about:blank":
+                    try:
+                        verdict = live_web_guard.decide(
+                            nav_policy,
+                            url=safe_url,
+                            method="GET",
+                            resource_type="Document",
+                            is_main_frame=True,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "CdpProxy live_web_guard.decide failed for %s: %s",
+                            _strip_url_secrets(safe_url)[:200],
+                            exc,
+                        )
+                        return (
+                            RequestVerdict.BLOCK_NAV.value,
+                            f"{RequestVerdict.BLOCK_NAV.value}: navigation guard error for {_strip_url_secrets(safe_url)!r}",
+                        )
+                    if verdict != RequestVerdict.CONTINUE:
+                        return (
+                            verdict.value,
+                            f"{verdict.value}: navigation to {_strip_url_secrets(safe_url)!r} blocked by live-web policy",
+                        )
         return None
+
+    def _blocked_reason(self, payload: Mapping[str, Any]) -> str | None:
+        decision = self._blocked_decision(payload)
+        return decision[1] if decision is not None else None
 
     def _check_and_observe_command(self, data: dict[str, Any]) -> dict[str, Any] | None:
         method = str(data.get("method") or "")
         params = data.get("params") if isinstance(data.get("params"), dict) else {}
-        reason = self._blocked_reason(data)
-        if reason is not None:
+        decision = self._blocked_decision(data)
+        if decision is not None:
+            refusal_code, reason = decision
             compact_blocked = _compact_cdp_params(method, params)
             with self._lock:
                 if len(self._actions) < 2000:
@@ -1484,12 +1639,13 @@ class CdpProxy:
                         "method": method,
                         "params": compact_blocked,
                         "blocked": True,
-                        "refusal_code": "cdp_blocked",
+                        "refusal_code": refusal_code,
                         "reason": reason,
                     }
                     if compact_blocked.get("dom_write_suspect"):
                         blocked_entry["dom_write_suspect"] = True
                     self._actions.append(blocked_entry)
+                on_refusal = self._on_refusal
             self._enqueue_door(
                 "refuse",
                 ToolCall(
@@ -1500,7 +1656,30 @@ class CdpProxy:
                     method="POST",
                 ),
                 reason,
+                refusal_code=refusal_code,
             )
+            if on_refusal is not None:
+                raw_url = (
+                    str(params.get("url") or "")
+                    if isinstance(params, Mapping)
+                    else ""
+                )
+                try:
+                    on_refusal(
+                        {
+                            "refusal_code": refusal_code,
+                            "method": method,
+                            "url": raw_url,
+                            "resource_type": (
+                                "Document"
+                                if method in ("Page.navigate", "Target.createTarget")
+                                else ""
+                            ),
+                            "session": "main",
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("CdpProxy on_refusal callback failed: %s", exc)
             return {"id": data.get("id"), "error": {"code": -32000, "message": reason}}
 
         if method not in _ACTION_CDP_METHODS:
@@ -1658,18 +1837,21 @@ class CdpProxy:
         elif method == "Network.responseReceived":
             resp = params.get("response") or {}
             req_id = str(params.get("requestId") or "")
+            resource_type = str(params.get("type") or "")
             req_headers = (
                 resp.get("requestHeaders")
                 if isinstance(resp.get("requestHeaders"), dict)
                 else {}
             )
+            clean_url = _strip_url_secrets(str(resp.get("url") or ""))
+            status = resp.get("status")
             with self._lock:
                 joined_method = self._request_methods.pop(req_id, "") if req_id else ""
                 if len(self._network_events) < 500:
                     self._network_events.append(
                         {
-                            "url": _strip_url_secrets(str(resp.get("url") or ""))[:400],
-                            "status": resp.get("status"),
+                            "url": clean_url[:400],
+                            "status": status,
                             "mime": str(resp.get("mimeType") or ""),
                             "method": str(
                                 joined_method
@@ -1677,7 +1859,26 @@ class CdpProxy:
                                 or req_headers.get(":method")
                                 or ""
                             ).upper(),
-                            "resource_type": str(params.get("type") or ""),
+                            "resource_type": resource_type,
+                        }
+                    )
+                if (
+                    resource_type == "Document"
+                    and len(self._document_responses) < _DOCUMENT_RESPONSES_CAP
+                ):
+                    raw_headers = resp.get("headers")
+                    bot_headers: dict[str, str] = {}
+                    if isinstance(raw_headers, Mapping):
+                        for k, v in raw_headers.items():
+                            lk = str(k).lower()
+                            if lk in _BOT_RESPONSE_HEADERS:
+                                bot_headers[lk] = str(v)
+                    self._document_responses.append(
+                        {
+                            "url": clean_url,
+                            "status": status,
+                            "frame_id": str(params.get("frameId") or ""),
+                            "bot_headers": bot_headers,
                         }
                     )
         elif method == "Network.requestWillBeSent":
@@ -2660,6 +2861,23 @@ class BrowserSession:
         self._fired_fetch_faults: list[dict[str, Any]] = []
         self._fetch_listener_attached = False
         self._read_only_writes_override: bool | None = None
+        self._live_web_policy: LiveWebPolicy | None = None
+        self._determinism_cfg: DeterminismConfig | None = None
+        self._determinism_script_id: str | None = None
+        self._guarded_sessions: set[str] = set()
+        self._guarded_targets: dict[str, str] = {}
+        self._guarded_session_types: dict[str, str] = {}
+        self._subframe_ids: set[str] = set()
+        self._main_frame_id: str | None = None
+        self._guarded_sessions_lock = threading.Lock()
+        self._target_attach_listener_attached = False
+        self._fetch_executor: ThreadPoolExecutor | None = None
+        self._fetch_executor_lock = threading.Lock()
+        self._blocked_write_hook: Callable[[Mapping[str, Any]], None] | None = None
+        self._refusal_lock = threading.Lock()
+        self._refusals: list[dict[str, Any]] = []
+        self._refusals_dropped: int = 0
+        self._refusal_counts: dict[str, int] = {}
 
     @property
     def is_remote(self) -> bool:
@@ -2669,19 +2887,359 @@ class BrowserSession:
     def context_mode(self) -> str:
         return self._context_mode
 
-    def arm_live_web_guard(self, policy: Any) -> None:
-        """Arm the persistent live-web CDP Fetch guard (implemented by W3-2)."""
-        raise NotImplementedError
+    def _get_fetch_executor(self) -> ThreadPoolExecutor:
+        with self._fetch_executor_lock:
+            if self._fetch_executor is None:
+                self._fetch_executor = ThreadPoolExecutor(
+                    max_workers=_FETCH_EXECUTOR_MAX_WORKERS,
+                    thread_name_prefix="alk-fetch",
+                )
+            return self._fetch_executor
 
-    def arm_determinism(self, cfg: Any) -> None:
-        """Arm main-world determinism init script & timezone/locale overrides (implemented by W3-2)."""
-        raise NotImplementedError
+    def _shutdown_fetch_executor(self) -> None:
+        with self._fetch_executor_lock:
+            executor, self._fetch_executor = self._fetch_executor, None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _submit_fetch_task(self, fn: Callable[[], None]) -> None:
+        try:
+            self._get_fetch_executor().submit(fn)
+        except RuntimeError:
+            return
+
+    def _record_refusal(
+        self,
+        code: str,
+        *,
+        method: str = "",
+        url: str = "",
+        resource_type: str = "",
+        session: str = "main",
+    ) -> None:
+        clean_code = str(code or "cdp_blocked").strip() or "cdp_blocked"
+        clean_url = _strip_url_secrets(str(url or "")) if url else ""
+        row: dict[str, Any] = {
+            "at": time.time(),
+            "refusal_code": clean_code,
+            "method": str(method or ""),
+            "url": clean_url,
+            "resource_type": str(resource_type or ""),
+            "session": "child" if session == "child" else "main",
+        }
+        with self._refusal_lock:
+            self._refusal_counts[clean_code] = (
+                self._refusal_counts.get(clean_code, 0) + 1
+            )
+            if len(self._refusals) < _REFUSAL_LEDGER_CAP:
+                self._refusals.append(row)
+            else:
+                self._refusals_dropped += 1
+
+    def _on_proxy_refusal(self, event: Mapping[str, Any]) -> None:
+        self._record_refusal(
+            str(event.get("refusal_code") or "cdp_blocked"),
+            method=str(event.get("method") or ""),
+            url=str(event.get("url") or ""),
+            resource_type=str(event.get("resource_type") or ""),
+            session=str(event.get("session") or "main"),
+        )
+
+    def _clear_refusals(self) -> None:
+        with self._refusal_lock:
+            self._refusals.clear()
+            self._refusals_dropped = 0
+            self._refusal_counts.clear()
+
+    def _clear_guarded_sessions(self) -> None:
+        with self._guarded_sessions_lock:
+            self._guarded_sessions.clear()
+            self._guarded_targets.clear()
+            self._guarded_session_types.clear()
+            self._subframe_ids.clear()
+            self._main_frame_id = None
+
+    def _call_set_auto_attach(
+        self,
+        transport: CdpTransport,
+        *,
+        session_id: str | None = None,
+        timeout: float = 3.0,
+    ) -> None:
+        try:
+            transport.call(
+                "Target.setAutoAttach",
+                _AUTO_ATTACH_PARAMS,
+                session_id=session_id,
+                timeout=timeout,
+            )
+        except _CdpProtocolError:
+            transport.call(
+                "Target.setAutoAttach",
+                _AUTO_ATTACH_PARAMS_NO_FILTER,
+                session_id=session_id,
+                timeout=timeout,
+            )
+
+    def _on_target_event(self, msg: dict[str, Any]) -> None:
+        method = msg.get("method")
+        params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
+        if method == "Page.frameAttached":
+            frame_id = str(params.get("frameId") or "")
+            if frame_id and params.get("parentFrameId"):
+                with self._guarded_sessions_lock:
+                    self._subframe_ids.add(frame_id)
+            return
+        if method == "Page.frameNavigated":
+            frame = (
+                params.get("frame") if isinstance(params.get("frame"), Mapping) else {}
+            )
+            frame_id = str(frame.get("id") or "")
+            if frame_id:
+                with self._guarded_sessions_lock:
+                    if frame.get("parentId"):
+                        self._subframe_ids.add(frame_id)
+                    elif msg.get("sessionId") in (None, self._session_id):
+                        self._main_frame_id = frame_id
+                        self._subframe_ids.discard(frame_id)
+            return
+        if method == "Page.frameDetached":
+            frame_id = str(params.get("frameId") or "")
+            if frame_id:
+                with self._guarded_sessions_lock:
+                    self._subframe_ids.discard(frame_id)
+            return
+        if method == "Target.detachedFromTarget":
+            detached_sid = str(params.get("sessionId") or "")
+            if detached_sid:
+                with self._guarded_sessions_lock:
+                    self._guarded_sessions.discard(detached_sid)
+                    self._guarded_session_types.pop(detached_sid, None)
+                    for tid, sid in list(self._guarded_targets.items()):
+                        if sid == detached_sid:
+                            self._guarded_targets.pop(tid, None)
+            return
+        if method != "Target.attachedToTarget":
+            return
+
+        child_sid = str(params.get("sessionId") or "")
+        transport = self._transport
+        if not child_sid or transport is None or child_sid == self._session_id:
+            return
+        target_info = (
+            params.get("targetInfo")
+            if isinstance(params.get("targetInfo"), Mapping)
+            else {}
+        )
+        target_id = str(target_info.get("targetId") or "")
+        target_type = str(target_info.get("type") or "")
+        target_ctx = str(target_info.get("browserContextId") or "")
+
+        should_guard = False
+        if (
+            self._live_web_policy is not None
+            and target_type in _AUTO_ATTACH_TARGET_TYPES
+            and not (self._context_id and target_ctx and target_ctx != self._context_id)
+        ):
+            with self._guarded_sessions_lock:
+                already_guarded = (
+                    (bool(target_id) and target_id == self._target_id)
+                    or (bool(target_id) and target_id in self._guarded_targets)
+                    or (child_sid in self._guarded_sessions)
+                )
+                if not already_guarded:
+                    self._guarded_sessions.add(child_sid)
+                    self._guarded_session_types[child_sid] = target_type
+                    if target_id:
+                        self._guarded_targets[target_id] = child_sid
+                    should_guard = True
+
+        def _setup_child() -> None:
+            try:
+                if should_guard:
+                    try:
+                        transport.call(
+                            "Fetch.enable",
+                            {
+                                "patterns": [
+                                    {"urlPattern": "*", "requestStage": "Request"}
+                                ]
+                            },
+                            session_id=child_sid,
+                            timeout=3.0,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Child target Fetch.enable failed (type=%s sid=%s): %s",
+                            target_type,
+                            child_sid,
+                            exc,
+                        )
+                    if target_type in ("page", "iframe"):
+                        try:
+                            self._call_set_auto_attach(
+                                transport, session_id=child_sid, timeout=3.0
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "Child target Target.setAutoAttach failed (type=%s sid=%s): %s",
+                                target_type,
+                                child_sid,
+                                exc,
+                            )
+            finally:
+                try:
+                    transport.call(
+                        "Runtime.runIfWaitingForDebugger",
+                        {},
+                        session_id=child_sid,
+                        timeout=3.0,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "Runtime.runIfWaitingForDebugger failed (sid=%s): %s",
+                        child_sid,
+                        exc,
+                    )
+
+        self._submit_fetch_task(_setup_child)
+
+    def arm_live_web_guard(self, policy: LiveWebPolicy) -> None:
+        """Arm the persistent single-owner live-web CDP Fetch guard across main and child targets."""
+        self._live_web_policy = policy
+        if self._proxy is not None:
+            self._proxy.set_lock_fetch_domain(True)
+            self._proxy.set_navigation_policy(policy)
+            self._proxy.set_on_refusal(self._on_proxy_refusal)
+
+        transport = self._transport
+        if transport is None or not self._session_id:
+            return
+
+        # Clean up any auto-attached duplicate session on our own primary target_id.
+        dup_sid: str | None = None
+        if self._target_id:
+            with self._guarded_sessions_lock:
+                existing = self._guarded_targets.get(self._target_id)
+                if existing and existing != self._session_id:
+                    dup_sid = existing
+                    self._guarded_targets.pop(self._target_id, None)
+                    self._guarded_sessions.discard(existing)
+                    self._guarded_session_types.pop(existing, None)
+        if dup_sid:
+            try:
+                transport.call("Fetch.disable", {}, session_id=dup_sid, timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                transport.call(
+                    "Target.detachFromTarget", {"sessionId": dup_sid}, timeout=2.0
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        if not self._target_attach_listener_attached:
+            transport.add_listener(self._on_target_event)
+            self._target_attach_listener_attached = True
+
+        self._ensure_fetch_interceptor()
+
+        try:
+            self.cdp_call(
+                "Network.setBypassServiceWorker",
+                {"bypass": True},
+                internal=True,
+                timeout=3.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Network.setBypassServiceWorker skipped: %s", exc)
+
+        for attach_sid in (None, self._session_id):
+            try:
+                self._call_set_auto_attach(
+                    transport, session_id=attach_sid, timeout=3.0
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Target.setAutoAttach failed (session_id=%s): %s",
+                    attach_sid,
+                    exc,
+                )
+
+    def arm_determinism(self, cfg: DeterminismConfig) -> None:
+        """Arm main-world determinism init script & timezone/locale overrides."""
+        from .url_gym.determinism import init_script as build_determinism_init_script
+
+        script = build_determinism_init_script(
+            cfg.capture_epoch_ms,
+            cfg.seed,
+            timezone=cfg.timezone,
+            locale=cfg.locale,
+            freeze_clock=cfg.freeze_clock,
+        )
+        self._determinism_cfg = cfg
+        if self._transport is not None and self._session_id:
+            prev_id = self._determinism_script_id
+            if prev_id:
+                try:
+                    self._transport.call(
+                        "Page.removeScriptToEvaluateOnNewDocument",
+                        {"identifier": prev_id},
+                        session_id=self._session_id,
+                        timeout=3.0,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                if prev_id in self._perturbation_script_ids:
+                    self._perturbation_script_ids.remove(prev_id)
+                self._determinism_script_id = None
+            self._determinism_script_id = self._register_persistent_script(script)
+            try:
+                self.cdp_call(
+                    "Runtime.evaluate",
+                    {"expression": script, "returnByValue": True},
+                    internal=True,
+                    timeout=3.0,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "Immediate determinism init script evaluation skipped: %s", exc
+                )
+            if cfg.timezone:
+                self.cdp_call(
+                    "Emulation.setTimezoneOverride",
+                    {"timezoneId": cfg.timezone},
+                    internal=True,
+                    timeout=5.0,
+                )
+            if cfg.locale:
+                try:
+                    self.cdp_call(
+                        "Emulation.setLocaleOverride",
+                        {"locale": cfg.locale},
+                        internal=True,
+                        timeout=5.0,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Emulation.setLocaleOverride skipped: %s", exc)
+        if self._proxy is not None:
+            self._proxy.set_lock_determinism(True)
+            self._proxy.set_on_refusal(self._on_proxy_refusal)
 
     def set_blocked_write_hook(
         self, fn: Callable[[Mapping[str, Any]], None] | None
     ) -> None:
-        """Register an optional hook invoked on blocked writes with postData (implemented by W3-2)."""
-        raise NotImplementedError
+        """Register an optional hook invoked on blocked writes with ``postData`` before the 403 reply."""
+        self._blocked_write_hook = fn
+
+    def _rearm_guards_if_active(self) -> None:
+        if self._live_web_policy is not None:
+            self.arm_live_web_guard(self._live_web_policy)
+        if self._determinism_cfg is not None:
+            self.arm_determinism(self._determinism_cfg)
 
     @property
     def proxy(self) -> CdpProxy:
@@ -2730,8 +3288,19 @@ class BrowserSession:
                 downloads_dir=None if remote else self.downloads_dir,
                 workspace_dir=None if remote else self.workspace_dir,
                 on_attach=self._on_attach,
+                lock_fetch_domain=self._live_web_policy is not None,
+                lock_determinism=self._determinism_cfg is not None,
+                navigation_policy=self._live_web_policy,
+                on_refusal=self._on_proxy_refusal,
             )
             self._proxy.start()
+        if self._proxy is not None:
+            self._proxy.set_on_refusal(self._on_proxy_refusal)
+            if self._live_web_policy is not None:
+                self._proxy.set_lock_fetch_domain(True)
+                self._proxy.set_navigation_policy(self._live_web_policy)
+            if self._determinism_cfg is not None:
+                self._proxy.set_lock_determinism(True)
 
     def _start_remote(self) -> None:
         assert self._transport_factory is not None
@@ -2746,6 +3315,7 @@ class BrowserSession:
             self._enable_target_discovery()
             self._create_isolated_context()
             self._attach_proxy(remote=True)
+            self._rearm_guards_if_active()
         except BaseException:
             self.close()
             raise
@@ -2952,6 +3522,7 @@ class BrowserSession:
             self._enable_target_discovery()
             self._create_isolated_context()
             self._attach_proxy(remote=False)
+            self._rearm_guards_if_active()
         except BaseException:
             self.close()
             raise
@@ -3563,16 +4134,17 @@ class BrowserSession:
             had_faults = bool(self._fetch_faults) or self._fetch_listener_attached
             self._fetch_faults.clear()
             self._fired_fetch_faults.clear()
-        if self._transport is not None and self._fetch_listener_attached:
-            self._transport.remove_listener(self._on_fetch_paused)
-            self._fetch_listener_attached = False
-        if had_faults and self._transport is not None and self._session_id:
-            try:
-                self._transport.call(
-                    "Fetch.disable", {}, session_id=self._session_id, timeout=3.0
-                )
-            except Exception:  # noqa: BLE001
-                pass
+        if self._live_web_policy is None:
+            if self._transport is not None and self._fetch_listener_attached:
+                self._transport.remove_listener(self._on_fetch_paused)
+                self._fetch_listener_attached = False
+            if had_faults and self._transport is not None and self._session_id:
+                try:
+                    self._transport.call(
+                        "Fetch.disable", {}, session_id=self._session_id, timeout=3.0
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
         if (
             self._read_only_writes_override is not None
             and self._egress_proxy is not None
@@ -3599,55 +4171,243 @@ class BrowserSession:
     def _on_fetch_paused(self, msg: dict[str, Any]) -> None:
         if msg.get("method") != "Fetch.requestPaused":
             return
-        session_id = msg.get("sessionId")
-        if session_id and self._session_id and session_id != self._session_id:
-            return
+        sid = msg.get("sessionId")
+        with self._guarded_sessions_lock:
+            is_child = bool(sid) and str(sid) in self._guarded_sessions
+            child_type = (
+                self._guarded_session_types.get(str(sid), "") if is_child else ""
+            )
+            subframe_ids = set(self._subframe_ids)
+            main_frame_id = self._main_frame_id
+        if sid:
+            if sid != self._session_id and not is_child:
+                return
+            reply_sid: str | None = str(sid)
+        else:
+            reply_sid = self._session_id
+
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         req_id = str(params.get("requestId") or "")
         req = params.get("request") if isinstance(params.get("request"), dict) else {}
         url = str(req.get("url") or "")
         method = str(req.get("method") or "GET").upper()
+        resource_type = str(params.get("resourceType") or "")
+        frame_id = str(params.get("frameId") or "")
         transport = self._transport
         if not req_id or transport is None:
             return
 
-        matched: dict[str, Any] | None = None
-        with self._fetch_fault_lock:
-            for rule in self._fetch_faults:
-                rem = rule.get("remaining")
-                if rem is not None and int(rem) <= 0:
-                    continue
-                url_sub = str(rule.get("url_contains") or "")
-                if url_sub and url_sub not in url:
-                    continue
-                methods = rule.get("methods") or ()
-                if methods and method not in methods:
-                    continue
-                if rem is not None:
-                    rule["remaining"] = int(rem) - 1
-                matched = dict(rule)
-                self._fired_fetch_faults.append(
-                    {
-                        "at": time.time(),
-                        "fault": matched.get("kind"),
-                        "status": matched.get("status"),
-                        "method": method,
-                        "url": _strip_url_secrets(url)[:400],
-                    }
-                )
-                break
-            any_active = any(
-                (r.get("remaining") is None) or (int(r.get("remaining") or 0) > 0)
-                for r in self._fetch_faults
+        if is_child:
+            is_main_frame = (
+                child_type == "page"
+                and resource_type == "Document"
+                and (not frame_id or frame_id not in subframe_ids)
             )
+            session_label = "child"
+        else:
+            is_subframe = (bool(frame_id) and frame_id in subframe_ids) or (
+                bool(frame_id)
+                and bool(main_frame_id)
+                and frame_id != main_frame_id
+            )
+            is_main_frame = resource_type == "Document" and not is_subframe
+            session_label = "main"
+
+        policy = self._live_web_policy
+        guard_verdict: RequestVerdict | None = None
+        guard_error = False
+        if policy is not None:
+            try:
+                guard_verdict = live_web_guard.decide(
+                    policy,
+                    url=url,
+                    method=method,
+                    resource_type=resource_type,
+                    is_main_frame=is_main_frame,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "live_web_guard.decide failed (method=%s type=%s url=%s): %s",
+                    method,
+                    resource_type,
+                    _strip_url_secrets(url)[:200],
+                    exc,
+                )
+                guard_error = True
+
+        matched: dict[str, Any] | None = None
+        if not guard_error and (
+            guard_verdict is None or guard_verdict == RequestVerdict.CONTINUE
+        ):
+            with self._fetch_fault_lock:
+                for rule in self._fetch_faults:
+                    rem = rule.get("remaining")
+                    if rem is not None and int(rem) <= 0:
+                        continue
+                    url_sub = str(rule.get("url_contains") or "")
+                    if url_sub and url_sub not in url:
+                        continue
+                    methods = rule.get("methods") or ()
+                    if methods and method not in methods:
+                        continue
+                    if rem is not None:
+                        rule["remaining"] = int(rem) - 1
+                    matched = dict(rule)
+                    self._fired_fetch_faults.append(
+                        {
+                            "at": time.time(),
+                            "fault": matched.get("kind"),
+                            "status": matched.get("status"),
+                            "method": method,
+                            "url": _strip_url_secrets(url)[:400],
+                        }
+                    )
+                    break
+                any_active = any(
+                    (r.get("remaining") is None) or (int(r.get("remaining") or 0) > 0)
+                    for r in self._fetch_faults
+                )
+        else:
+            with self._fetch_fault_lock:
+                any_active = any(
+                    (r.get("remaining") is None) or (int(r.get("remaining") or 0) > 0)
+                    for r in self._fetch_faults
+                )
+
+        headers_raw = (
+            req.get("headers") if isinstance(req.get("headers"), Mapping) else {}
+        )
+        post_data = req.get("postData")
 
         def _respond() -> None:
             try:
+                if guard_error:
+                    if resource_type == "Document" or method in _MUTATING_HTTP_METHODS:
+                        self._record_refusal(
+                            RequestVerdict.BLOCK_NAV.value,
+                            method=method,
+                            url=url,
+                            resource_type=resource_type,
+                            session=session_label,
+                        )
+                        transport.call(
+                            "Fetch.failRequest",
+                            {"requestId": req_id, "errorReason": "BlockedByClient"},
+                            session_id=reply_sid,
+                            timeout=3.0,
+                        )
+                    else:
+                        transport.call(
+                            "Fetch.continueRequest",
+                            {"requestId": req_id},
+                            session_id=reply_sid,
+                            timeout=3.0,
+                        )
+                    return
+
+                if (
+                    guard_verdict is not None
+                    and guard_verdict != RequestVerdict.CONTINUE
+                ):
+                    if guard_verdict in (
+                        RequestVerdict.BLOCK_NAV,
+                        RequestVerdict.BLOCK_SSRF,
+                    ):
+                        self._record_refusal(
+                            guard_verdict.value,
+                            method=method,
+                            url=url,
+                            resource_type=resource_type,
+                            session=session_label,
+                        )
+                        transport.call(
+                            "Fetch.failRequest",
+                            {"requestId": req_id, "errorReason": "BlockedByClient"},
+                            session_id=reply_sid,
+                            timeout=3.0,
+                        )
+                    elif guard_verdict == RequestVerdict.BLOCK_WRITE:
+                        hook = self._blocked_write_hook
+                        if hook is not None:
+                            try:
+                                hook(
+                                    {
+                                        "url": url,
+                                        "method": method,
+                                        "headers": dict(headers_raw),
+                                        "post_data": post_data,
+                                        "resource_type": resource_type,
+                                        "session_id": reply_sid,
+                                    }
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("blocked_write_hook failed: %s", exc)
+                        self._record_refusal(
+                            guard_verdict.value,
+                            method=method,
+                            url=url,
+                            resource_type=resource_type,
+                            session=session_label,
+                        )
+                        body_b64 = base64.b64encode(
+                            b'{"error":"write_blocked"}'
+                        ).decode("ascii")
+                        transport.call(
+                            "Fetch.fulfillRequest",
+                            {
+                                "requestId": req_id,
+                                "responseCode": 403,
+                                "responseHeaders": [
+                                    {
+                                        "name": "Content-Type",
+                                        "value": "application/json",
+                                    }
+                                ],
+                                "body": body_b64,
+                            },
+                            session_id=reply_sid,
+                            timeout=3.0,
+                        )
+                    elif guard_verdict == RequestVerdict.BLOCK_TELEMETRY_WRITE:
+                        self._record_refusal(
+                            guard_verdict.value,
+                            method=method,
+                            url=url,
+                            resource_type=resource_type,
+                            session=session_label,
+                        )
+                        transport.call(
+                            "Fetch.fulfillRequest",
+                            {
+                                "requestId": req_id,
+                                "responseCode": 204,
+                                "responseHeaders": [],
+                                "body": "",
+                            },
+                            session_id=reply_sid,
+                            timeout=3.0,
+                        )
+                    elif guard_verdict == RequestVerdict.DROP_SUBRESOURCE:
+                        self._record_refusal(
+                            guard_verdict.value,
+                            method=method,
+                            url=url,
+                            resource_type=resource_type,
+                            session=session_label,
+                        )
+                        transport.call(
+                            "Fetch.failRequest",
+                            {"requestId": req_id, "errorReason": "BlockedByClient"},
+                            session_id=reply_sid,
+                            timeout=3.0,
+                        )
+                    return
+
                 if matched is None:
                     transport.call(
                         "Fetch.continueRequest",
                         {"requestId": req_id},
-                        session_id=self._session_id,
+                        session_id=reply_sid,
                         timeout=3.0,
                     )
                 else:
@@ -3664,19 +4424,19 @@ class BrowserSession:
                             "responseHeaders": headers,
                             "body": base64.b64encode(body_bytes).decode("ascii"),
                         },
-                        session_id=self._session_id,
+                        session_id=reply_sid,
                         timeout=3.0,
                     )
-                if not any_active and self._session_id:
+                if not any_active and self._live_web_policy is None and reply_sid:
                     # Disable Fetch interception once all finite one-shot rules are consumed (zero ongoing overhead).
                     transport.call(
-                        "Fetch.disable", {}, session_id=self._session_id, timeout=3.0
+                        "Fetch.disable", {}, session_id=reply_sid, timeout=3.0
                     )
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Fetch.requestPaused fault reply failed: %s", exc)
+                logger.warning("Fetch.requestPaused reply failed: %s", exc)
 
-        # Reply on a short daemon thread so we never block CdpPipeTransport._read_loop().
-        threading.Thread(target=_respond, name="alk-fetch-fault", daemon=True).start()
+        # Reply on bounded per-session executor so we never block the transport reader thread.
+        self._submit_fetch_task(_respond)
 
     def fired_faults(self) -> list[dict[str, Any]]:
         """Runtime HTTP/Fetch faults that actually fired during this episode."""
@@ -3951,32 +4711,27 @@ class BrowserSession:
                     )
                 egress_proxy.read_only_writes = enabled
             if enabled:
-                rule = {
-                    "kind": "read_only_writes",
-                    "status": 403,
-                    "remaining": None,
-                    "url_contains": str(kwargs.get("url_contains") or ""),
-                    "methods": ("POST", "PUT", "PATCH", "DELETE"),
-                    "body": json.dumps(
-                        {"error": "write_blocked", "fault": "read_only_writes"}
-                    ),
-                    "headers": [],
-                }
-                with self._fetch_fault_lock:
-                    self._fetch_faults = [
-                        r
-                        for r in self._fetch_faults
-                        if r.get("kind") != "read_only_writes"
-                    ]
-                    self._fetch_faults.append(rule)
-                self._ensure_fetch_interceptor()
+                if self._live_web_policy is not None:
+                    updated_policy = dataclasses.replace(
+                        self._live_web_policy, read_only_writes=True
+                    )
+                    self.arm_live_web_guard(updated_policy)
+                else:
+                    self.arm_live_web_guard(
+                        LiveWebPolicy(
+                            egress_policy=BrowserEgressPolicy.OPEN_READ_ONLY,
+                            read_only_writes=True,
+                            block_heavy_media=False,
+                        )
+                    )
             else:
-                with self._fetch_fault_lock:
-                    self._fetch_faults = [
-                        r
-                        for r in self._fetch_faults
-                        if r.get("kind") != "read_only_writes"
-                    ]
+                if self._live_web_policy is not None:
+                    updated_policy = dataclasses.replace(
+                        self._live_web_policy, read_only_writes=False
+                    )
+                    self._live_web_policy = updated_policy
+                    if self._proxy is not None:
+                        self._proxy.set_navigation_policy(updated_policy)
             return {"perturbation": kind, "enabled": enabled}
         if kind == "isomorphic_ui":
             raw_seed = kwargs.get("seed")
@@ -4542,6 +5297,10 @@ class BrowserSession:
         with self._perturbation_lock:
             perturbations = [dict(p) for p in self._perturbation_ledger]
             perturbation_events = [dict(e) for e in self._perturbation_events]
+        with self._refusal_lock:
+            refusals = [dict(r) for r in self._refusals]
+            refusal_counts = dict(self._refusal_counts)
+            refusals_dropped = self._refusals_dropped
         agent_targets = self._proxy.agent_page_targets() if self._proxy else []
         with self._attached_to_active_target(agent_targets) as active_target_id:
             url = self.current_url()
@@ -4565,8 +5324,14 @@ class BrowserSession:
             "verified_downloads": self.verified_downloads(),
             "console_errors": self._proxy.console_errors() if self._proxy else [],
             "network_events": self._proxy.network_events() if self._proxy else [],
+            "document_responses": (
+                self._proxy.document_responses() if self._proxy else []
+            ),
             "realtime_events": self._proxy.realtime_events() if self._proxy else [],
             "actions": self._proxy.actions() if self._proxy else [],
+            "refusals": refusals,
+            "refusal_counts": refusal_counts,
+            "refusals_dropped": refusals_dropped,
             "injected_markers": list(self._injected_markers),
             "ipt_mutation": dict(self._ipt_manifest) if self._ipt_manifest else None,
             "fired_faults": self.fired_faults(),
@@ -4712,7 +5477,10 @@ class BrowserSession:
                 getattr(self._egress_proxy, "read_only_writes", False)
             )
             if self._egress_proxy is not None
-            else any(r.get("kind") == "read_only_writes" for r in self._fetch_faults),
+            else bool(
+                self._live_web_policy is not None
+                and self._live_web_policy.read_only_writes
+            ),
             "stale_frame": self._stale_frame,
         }
 
@@ -4743,7 +5511,9 @@ class BrowserSession:
 
         self._remove_ipt_script()
         self._remove_perturbation_scripts()
+        self._determinism_script_id = None
         self._clear_fetch_faults()
+        self._clear_guarded_sessions()
         self._stale_frame = None
         self._injected_markers.clear()
         with self._perturbation_lock:
@@ -4786,6 +5556,9 @@ class BrowserSession:
                 )
             except Exception:  # noqa: BLE001
                 pass
+
+        # Re-arm persistent live-web guard and determinism overrides BEFORE navigating to restored URL.
+        self._rearm_guards_if_active()
 
         # 1. Restore raw cookies in one batch CDP call (falling back per-cookie if needed).
         raw_cookies = state.get("cookies") or []
@@ -4968,6 +5741,12 @@ class BrowserSession:
                 continue
             if not script_src:
                 continue
+            if (
+                script_world is None
+                and self._determinism_cfg is not None
+                and 'Symbol.for("alk.det")' in script_src
+            ):
+                continue
             if script_world:
                 world_name = self._ensure_isolated_world_name()
                 if _MODAL_DISMISS_BINDING in script_src:
@@ -4998,12 +5777,21 @@ class BrowserSession:
             with self._fetch_fault_lock:
                 self._fetch_faults = saved_faults
             self._ensure_fetch_interceptor()
-        if state.get("read_only_writes_active") and self._egress_proxy is not None:
-            if self._read_only_writes_override is None:
-                self._read_only_writes_override = bool(
-                    getattr(self._egress_proxy, "read_only_writes", False)
+        if state.get("read_only_writes_active"):
+            if self._egress_proxy is not None:
+                if self._read_only_writes_override is None:
+                    self._read_only_writes_override = bool(
+                        getattr(self._egress_proxy, "read_only_writes", False)
+                    )
+                self._egress_proxy.read_only_writes = True
+            elif self._live_web_policy is None:
+                self.arm_live_web_guard(
+                    LiveWebPolicy(
+                        egress_policy=BrowserEgressPolicy.OPEN_READ_ONLY,
+                        read_only_writes=True,
+                        block_heavy_media=False,
+                    )
                 )
-            self._egress_proxy.read_only_writes = True
         stale = state.get("stale_frame")
         self._stale_frame = (
             bytes(stale) if isinstance(stale, (bytes, bytearray)) else None
@@ -5015,10 +5803,13 @@ class BrowserSession:
         self._ipt_manifest = None
         self._perturbation_script_ids.clear()
         self._perturbation_script_sources.clear()
+        self._determinism_script_id = None
         self._storage_seed_script_id = None
         self._stale_frame = None
         self._injected_markers.clear()
         self._isolated_world_id = None
+        self._clear_refusals()
+        self._clear_guarded_sessions()
         with self._perturbation_lock:
             self._perturbation_ledger.clear()
             self._perturbation_events.clear()
@@ -5044,6 +5835,9 @@ class BrowserSession:
                 if self._fetch_listener_attached:
                     old_transport.remove_listener(self._on_fetch_paused)
                     self._fetch_listener_attached = False
+                if self._target_attach_listener_attached:
+                    old_transport.remove_listener(self._on_target_event)
+                    self._target_attach_listener_attached = False
                 old_transport.close()
             self._context_id = None
             self._target_id = None
@@ -5054,12 +5848,14 @@ class BrowserSession:
                 self._enable_target_discovery()
                 self._create_isolated_context()
                 self._attach_proxy(remote=True)
+                self._rearm_guards_if_active()
             except BaseException:
                 self.close()
                 raise
             return
 
         if not self.is_alive():
+            self._clear_refusals()
             self.close()
             self.start()
             return
@@ -5067,7 +5863,10 @@ class BrowserSession:
         try:
             self._remove_ipt_script()
             self._remove_perturbation_scripts()
+            self._determinism_script_id = None
             self._clear_fetch_faults()
+            self._clear_refusals()
+            self._clear_guarded_sessions()
             self._stale_frame = None
             self._injected_markers.clear()
             with self._perturbation_lock:
@@ -5079,7 +5878,7 @@ class BrowserSession:
                 self._clear_default_context()
             if self._proxy is not None:
                 self._proxy.clear_buffers()
-            if self._transport is not None:
+            if self._transport is not None and self._live_web_policy is None:
                 for reset_method, reset_params in (
                     (
                         "Target.setAutoAttach",
@@ -5123,12 +5922,14 @@ class BrowserSession:
                         pass
                 self._isolated_world_id = None
                 self._apply_storage_state()
+            self._rearm_guards_if_active()
         except (RuntimeError, OSError) as exc:
             if not self.is_alive() or isinstance(exc, (ConnectionError, BrokenPipeError)):
                 logger.warning(
                     "Remote CDP transport closed during reset; reconnecting via start(): %s",
                     exc,
                 )
+                self._clear_refusals()
                 self.close()
                 self.start()
             else:
@@ -5140,13 +5941,17 @@ class BrowserSession:
             self._reset_remote()
             return
         if not self.is_alive():
+            self._clear_refusals()
             self.close()
             self.start()
             return
         try:
             self._remove_ipt_script()
             self._remove_perturbation_scripts()
+            self._determinism_script_id = None
             self._clear_fetch_faults()
+            self._clear_refusals()
+            self._clear_guarded_sessions()
             self._stale_frame = None
             self._injected_markers.clear()
             with self._perturbation_lock:
@@ -5160,8 +5965,8 @@ class BrowserSession:
                 self._proxy.clear_buffers()
             # Reset root-session CDP state left behind by browser-level clients (e.g. Playwright's
             # Target.setAutoAttach waitForDebuggerOnStart=true, Fetch.enable, or setDownloadBehavior=deny)
-            # before creating the next scenario's isolated BrowserContext.
-            if self._transport is not None:
+            # before creating the next scenario's isolated BrowserContext — skipped when live-web guard is armed.
+            if self._transport is not None and self._live_web_policy is None:
                 for reset_method, reset_params in (
                     (
                         "Target.setAutoAttach",
@@ -5191,11 +5996,13 @@ class BrowserSession:
                 self._target_id = None
                 self._session_id = None
                 self._create_isolated_context()
+            self._rearm_guards_if_active()
         except (RuntimeError, OSError) as exc:
             if "CDP pipe is closed" in str(exc) or isinstance(exc, BrokenPipeError) or not self.is_alive():
                 logger.warning(
                     "Browser CDP pipe closed during reset; respawning Chromium: %s", exc
                 )
+                self._clear_refusals()
                 self.close()
                 self.start()
             else:
@@ -5219,6 +6026,7 @@ class BrowserSession:
     def close(self) -> None:
         if self._proxy is not None:
             if self._external_proxy is not None and self._proxy is self._external_proxy:
+                self._external_proxy.set_on_refusal(None)
                 self._external_proxy.release()
             else:
                 self._proxy.close()
@@ -5230,10 +6038,16 @@ class BrowserSession:
             if self._fetch_listener_attached:
                 self._transport.remove_listener(self._on_fetch_paused)
                 self._fetch_listener_attached = False
+            if self._target_attach_listener_attached:
+                self._transport.remove_listener(self._on_target_event)
+                self._target_attach_listener_attached = False
             self._modal_binding_registered = False
             self._modal_binding_name = f"{_MODAL_DISMISS_BINDING}_{secrets.token_hex(8)}"
             self._transport.close()
             self._transport = None
+        self._shutdown_fetch_executor()
+        self._clear_guarded_sessions()
+        self._determinism_script_id = None
         if self._proc is not None:
             _kill_process_group(self._proc)
             self._proc = None

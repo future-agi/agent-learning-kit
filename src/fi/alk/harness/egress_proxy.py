@@ -20,6 +20,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from .web_hosts import (
+    BROWSER_INTERNAL_TELEMETRY_HOSTS,
+    _BROWSER_INTERNAL_TELEMETRY_HOSTS as _BROWSER_INTERNAL_TELEMETRY_HOSTS,
+)
 from .world_door import AGENT, ActionLog, Executed, ToolCall, WorldDoor
 
 if TYPE_CHECKING:
@@ -738,18 +742,7 @@ class EgressProxy:
 
     # Hardcoded Chromium internal updater/telemetry endpoints: always still refused (HTTP 403)
     # so zero traffic leaves the sandbox, without attributing browser background pings to the agent.
-    _BROWSER_INTERNAL_TELEMETRY_HOSTS = frozenset(
-        {
-            "kit-browser.invalid",
-            "clients2.google.com",
-            "redirector.gvt1.com",
-            "update.googleapis.com",
-            "safebrowsing.googleapis.com",
-            "optimizationguide-pa.googleapis.com",
-            "content-autofill.googleapis.com",
-            "edgedl.me.gvt1.com",
-        }
-    )
+    _BROWSER_INTERNAL_TELEMETRY_HOSTS = BROWSER_INTERNAL_TELEMETRY_HOSTS
 
     def allows(self, host: str) -> bool:
         if self._route_for(host) is not None or self.is_overridden(host):

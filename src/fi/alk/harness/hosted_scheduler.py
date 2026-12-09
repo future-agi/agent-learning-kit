@@ -3502,6 +3502,7 @@ class HostedScheduler:
             )
         # Attach VisualRecorder when the world carries a live browser or desktop (non-blocking via to_thread - N1/N2/N8).
         visual_recorder = None
+        scenario_task: str | None = None
         pre_dom_snap: dict[str, Any] | None = None
         surface_browser = getattr(world, "browser_session", None)
         surface_desktop = getattr(world, "desktop_session", None)
@@ -4245,6 +4246,12 @@ class HostedScheduler:
                     world_state = await asyncio.to_thread(world.state)
                 except Exception:  # noqa: BLE001
                     world_state = None
+            is_live_web = bool(getattr(surface_browser, "is_remote", False))
+            provider_disconnect = (
+                is_live_web
+                and hasattr(surface_browser, "is_alive")
+                and not surface_browser.is_alive()
+            )
             surface_grade = await asyncio.to_thread(
                 grade_surface,
                 surface_task_obj,
@@ -4262,6 +4269,13 @@ class HostedScheduler:
                 pre_browser_snap=pre_dom_snap,
                 final_reply=last_reply,
                 actor_committed=actor_committed,
+                live_web=is_live_web,
+                visual_dir=(
+                    visual_recorder.output_dir if visual_recorder is not None else None
+                ),
+                provider_disconnect=provider_disconnect,
+                task_text=scenario_task or "",
+                scenario_key=scenario.scenario_key,
             )
             cua_guards = surface_grade.guards
             surface_evaluations.extend(surface_grade.evaluations)

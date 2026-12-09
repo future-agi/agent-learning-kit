@@ -281,17 +281,27 @@ def read_surface_config(
     bundle_metadata: Mapping[str, Any] | None = None,
 ) -> Any:
     """Fail-loud reader for ``SurfaceConfig`` (browser sites, simulated sites, local world, viewport,
-    host overrides, read-only writes, storage state, desktop) from ``job.json`` + sealed bundle metadata.
+    host overrides, read-only writes, storage state, desktop, determinism) from ``job.json`` + sealed bundle metadata.
 
     Returns ``None`` when neither the job nor the bundle declares any browser or desktop surface.
     Malformed ``job.json`` or invalid surface fields fail the spawn loudly via ``ProcessRuntimeError``.
     """
-    from .browser_environment import SIMULATED_SITES, SitesProblem, surface_config
+    from .browser_environment import (
+        BROWSER_DETERMINISM,
+        SIMULATED_SITES,
+        SitesProblem,
+        surface_config,
+    )
     from .process_runtime import read_job_json
 
     bundle_sim = read_simulated_sites(bundle_metadata)
+    bundle_det = (
+        bundle_metadata.get(BROWSER_DETERMINISM)
+        if isinstance(bundle_metadata, Mapping)
+        else None
+    )
     raw = read_job_json(work_directory, _browser_unknown)
-    if raw is None and not bundle_sim:
+    if raw is None and not bundle_sim and bundle_det is None:
         return None
     metadata: dict[str, Any] = (
         dict(raw["metadata"])
@@ -305,6 +315,10 @@ def read_surface_config(
             metadata[SIMULATED_SITES] = bundle_entries
         elif isinstance(existing_sim, list):
             metadata[SIMULATED_SITES] = [*existing_sim, *bundle_entries]
+    if bundle_det is not None and (
+        BROWSER_DETERMINISM not in metadata or metadata[BROWSER_DETERMINISM] is None
+    ):
+        metadata[BROWSER_DETERMINISM] = bundle_det
     try:
         cfg = surface_config(metadata)
     except SitesProblem as problem:
@@ -804,6 +818,7 @@ def kit_browser_factory(
             prepare=prepare,
             retain_log=context.retain_process_log,
             site_tls=world_site_tls(context, world_index),
+            determinism=cfg.determinism if cfg is not None else None,
         )
 
     return make

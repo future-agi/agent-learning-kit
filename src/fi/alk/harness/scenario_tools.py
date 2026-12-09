@@ -2787,7 +2787,7 @@ def _a_read_that_declines(scenario: Scenario, proof: Any, world_root: Path) -> b
 
 
 _LIVE_SITE_ALLOWED_VERIFIERS = frozenset(
-    {"dom", "url", "file", "download", "guard", "visual"}
+    {"dom", "url", "file", "download", "guard", "visual", "web_judge"}
 )
 _SURFACE_INPUT_TARGET_TO_ROOT = {
     "workspace": "desktop",

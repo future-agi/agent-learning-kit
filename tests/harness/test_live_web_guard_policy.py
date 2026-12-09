@@ -1,0 +1,869 @@
+"""Exhaustive unit tests for live-web guard policy and shared web host classification."""
+
+from __future__ import annotations
+
+import pytest
+
+from fi.alk.harness import egress_proxy, web_hosts
+from fi.alk.harness.browser_environment import BrowserEgressPolicy
+from fi.alk.harness.live_web_guard import LiveWebPolicy, RequestVerdict, decide
+
+
+def _policy(
+    egress: BrowserEgressPolicy = BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+    *,
+    allowed_sites: tuple[str, ...] = ("www.example.com", "*.example.org"),
+    read_only_writes: bool = True,
+    allowed_write_patterns: tuple[str, ...] = (),
+    block_heavy_media: bool = True,
+) -> LiveWebPolicy:
+    return LiveWebPolicy(
+        egress_policy=egress,
+        allowed_sites=allowed_sites,
+        read_only_writes=read_only_writes,
+        allowed_write_patterns=allowed_write_patterns,
+        block_heavy_media=block_heavy_media,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shared web_hosts classification & single-source-of-truth invariants
+# ---------------------------------------------------------------------------
+
+
+def test_egress_proxy_browser_telemetry_hosts_is_single_source_of_truth() -> None:
+    assert (
+        egress_proxy._BROWSER_INTERNAL_TELEMETRY_HOSTS
+        is web_hosts._BROWSER_INTERNAL_TELEMETRY_HOSTS
+    )
+    assert (
+        egress_proxy._BROWSER_INTERNAL_TELEMETRY_HOSTS
+        is web_hosts.BROWSER_INTERNAL_TELEMETRY_HOSTS
+    )
+    assert (
+        egress_proxy.EgressProxy._BROWSER_INTERNAL_TELEMETRY_HOSTS
+        is web_hosts._BROWSER_INTERNAL_TELEMETRY_HOSTS
+    )
+    assert {
+        "kit-browser.invalid",
+        "clients2.google.com",
+        "redirector.gvt1.com",
+        "update.googleapis.com",
+        "safebrowsing.googleapis.com",
+        "optimizationguide-pa.googleapis.com",
+        "content-autofill.googleapis.com",
+        "edgedl.me.gvt1.com",
+    } == set(web_hosts.BROWSER_INTERNAL_TELEMETRY_HOSTS)
+
+
+def test_web_host_tables_versioned_and_disjoint() -> None:
+    assert isinstance(web_hosts.AD_TRACKER_HOSTS_VERSION, str)
+    assert web_hosts.AD_TRACKER_HOSTS_VERSION
+    assert web_hosts.TELEMETRY_HOSTS.isdisjoint(web_hosts.AD_TRACKER_HOSTS)
+
+
+@pytest.mark.parametrize(
+    ("host", "path", "expected"),
+    [
+        ("google-analytics.com", "/g/collect", True),
+        ("www.google-analytics.com", "/collect", True),
+        ("analytics.google.com", "/g/collect", True),
+        ("www.googletagmanager.com", "/gtm.js", True),
+        ("api.segment.io", "/v1/t", True),
+        ("cdn.segment.com", "/analytics.js/v1/x", True),
+        ("browser-intake-datadoghq.com", "/api/v2/rum", True),
+        ("rum.browser-intake-datadoghq.eu", "/api/v2/rum", True),
+        ("o12345.ingest.sentry.io", "/api/1/envelope/", True),
+        ("o12345.ingest.us.sentry.io", "/api/1/envelope/", True),
+        ("api.mixpanel.com", "/track", True),
+        ("api2.amplitude.com", "/2/httpapi", True),
+        ("us.i.posthog.com", "/e/", True),
+        ("heapanalytics.com", "/h", True),
+        ("rs.fullstory.com", "/rec/bundle", True),
+        ("in.hotjar.com", "/api/v2/client/sites", True),
+        ("c.clarity.ms", "/collect", True),
+        ("cloudflareinsights.com", "/cdn-cgi/rum", True),
+        ("safebrowsing.googleapis.com", "/v4/threatMatches:find", True),
+        ("shop.example.com", "/g/collect", True),
+        ("shop.example.com", "/metrics/g/collect", True),
+        ("shop.example.com", "/cdn-cgi/rum", True),
+        ("shop.example.com", "/cdn-cgi/beacon/rum", True),
+        ("shop.example.com", "/CDN-CGI/RUM", True),
+        # Non-matches and anti-spoofing
+        ("notgoogle-analytics.com", "/api", False),
+        ("sentry.io", "/organizations/acme/issues/", False),
+        ("shop.example.com", "/checkout?/g/collect", False),
+        ("shop.example.com", "/checkout#/cdn-cgi/rum", False),
+        ("www.example.com", "/api/items", False),
+        ("", "", False),
+    ],
+)
+def test_is_telemetry_request(host: str, path: str, expected: bool) -> None:
+    assert web_hosts.is_telemetry_request(host, path) is expected
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("doubleclick.net", True),
+        ("ad.doubleclick.net", True),
+        ("securepubads.g.doubleclick.net.", True),
+        ("pagead2.googlesyndication.com", True),
+        ("www.googleadservices.com", True),
+        ("connect.facebook.net", True),
+        ("pixel.facebook.com", True),
+        ("d.adroll.com", True),
+        ("static.criteo.net", True),
+        ("widgets.outbrain.com", True),
+        ("cdn.taboola.com", True),
+        ("ads.pubmatic.com", True),
+        ("fastlane.rubiconproject.com", True),
+        ("rtb.openx.net", True),
+        ("ib.adnxs.com", True),
+        # Non-matches: partial labels and consumer apex hosts
+        ("mydoubleclick.net", False),
+        ("facebook.com", False),
+        ("www.google.com", False),
+        ("www.amazon.com", False),
+        ("www.example.com", False),
+        ("", False),
+    ],
+)
+def test_is_ad_tracker_host(host: str, expected: bool) -> None:
+    assert web_hosts.is_ad_tracker_host(host) is expected
+
+
+# ---------------------------------------------------------------------------
+# Rule 1: Exhaustive SSRF & scheme blocking
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1/",
+        "http://127.0.0.1:8080/admin",
+        "http://127.1/",
+        "http://127.0.1/",
+        "http://0x7f000001/",
+        "http://0x7f.0.0.1/",
+        "http://2130706433/",
+        "http://0177.0.0.1/",
+        "http://017700000001/",
+        "http://[::1]/",
+        "http://[::1]:8080/secret",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::ffff:7f00:1]/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://0xa9fea9fe/latest/meta-data/",
+        "http://0251.0376.0251.0376/latest/meta-data/",
+        "http://10.0.0.1/",
+        "http://10.1/",
+        "http://172.16.0.1/",
+        "http://192.168.1.1/",
+        "http://192.168.1/",
+        "http://100.64.0.1/",
+        "http://0.0.0.0/",
+        "http://0/",
+        "http://[fe80::1]/",
+        "http://[fc00::1]/",
+        "http://[64:ff9b::127.0.0.1]/",
+        "http://[2002:7f00:1::1]/",
+        "http://localhost/",
+        "http://LOCALHOST:3000/api",
+        "http://foo.localhost/",
+        "http://a.b.localhost./",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://sub.metadata.google.internal/",
+        "http://metadata.azure.internal/metadata/instance",
+        "http://metadata.aws.internal/",
+        "http://instance-data/",
+        "http://127.0.0.1\\@www.example.com/",
+        "http://www.example.com@127.0.0.1/",
+        "http://0177.0.0.08/",
+        "http://999.999.999.999/",
+        "http://www.example.com:99999/",
+        "http://[::1/",
+        "http://\uff11\uff12\uff17.\uff10.\uff10.\uff11/",
+        "https:///missing-host",
+        "",
+    ],
+)
+@pytest.mark.parametrize(
+    "egress",
+    [
+        BrowserEgressPolicy.STRICT,
+        BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        BrowserEgressPolicy.OPEN_READ_ONLY,
+    ],
+)
+def test_ssrf_urls_always_blocked_across_all_policies(
+    url: str,
+    egress: BrowserEgressPolicy,
+) -> None:
+    policy = _policy(egress, allowed_sites=("www.example.com", "localhost"))
+    assert (
+        decide(
+            policy,
+            url=url,
+            method="GET",
+            resource_type="Document",
+            is_main_frame=True,
+        )
+        is RequestVerdict.BLOCK_SSRF
+    )
+    assert (
+        decide(
+            policy,
+            url=url,
+            method="GET",
+            resource_type="Fetch",
+            is_main_frame=False,
+        )
+        is RequestVerdict.BLOCK_SSRF
+    )
+
+
+@pytest.mark.parametrize(
+    ("url", "resource_type", "is_main_frame", "expected"),
+    [
+        ("file:///etc/passwd", "Document", True, RequestVerdict.BLOCK_SSRF),
+        ("file:///etc/passwd", "Image", False, RequestVerdict.BLOCK_SSRF),
+        ("javascript:alert(1)", "Document", True, RequestVerdict.BLOCK_SSRF),
+        ("javascript:void(0)", "Script", False, RequestVerdict.BLOCK_SSRF),
+        ("chrome://settings", "Document", True, RequestVerdict.BLOCK_SSRF),
+        ("ftp://files.example.com/a.zip", "Document", True, RequestVerdict.BLOCK_SSRF),
+        ("ftp://files.example.com/a.zip", "Other", False, RequestVerdict.BLOCK_SSRF),
+        ("data:text/html,<h1>x</h1>", "Document", True, RequestVerdict.BLOCK_SSRF),
+        ("data:text/html,<h1>x</h1>", "Document", False, RequestVerdict.BLOCK_SSRF),
+        (
+            "blob:https://www.example.com/id",
+            "Document",
+            True,
+            RequestVerdict.BLOCK_SSRF,
+        ),
+        ("about:blank", "Document", True, RequestVerdict.BLOCK_SSRF),
+        ("data:image/png;base64,AAAA", "Image", False, RequestVerdict.CONTINUE),
+        ("blob:https://www.example.com/id", "Image", False, RequestVerdict.CONTINUE),
+        ("blob:https://www.example.com/id", "Media", False, RequestVerdict.CONTINUE),
+        ("about:srcdoc", "Other", False, RequestVerdict.CONTINUE),
+    ],
+)
+def test_non_http_schemes(
+    url: str,
+    resource_type: str,
+    is_main_frame: bool,
+    expected: RequestVerdict,
+) -> None:
+    policy = _policy(BrowserEgressPolicy.OPEN_READ_ONLY, allowed_sites=())
+    assert (
+        decide(
+            policy,
+            url=url,
+            method="GET",
+            resource_type=resource_type,
+            is_main_frame=is_main_frame,
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("resolved_ips", "expected"),
+    [
+        (["10.0.0.5"], RequestVerdict.BLOCK_SSRF),
+        (["93.184.216.34", "169.254.169.254"], RequestVerdict.BLOCK_SSRF),
+        (["127.0.0.1"], RequestVerdict.BLOCK_SSRF),
+        (["::1"], RequestVerdict.BLOCK_SSRF),
+        (["::ffff:127.0.0.1"], RequestVerdict.BLOCK_SSRF),
+        (["not-an-ip"], RequestVerdict.BLOCK_SSRF),
+        (["93.184.216.34"], RequestVerdict.CONTINUE),
+    ],
+)
+def test_resolved_ips_ssrf_check(
+    resolved_ips: list[str],
+    expected: RequestVerdict,
+) -> None:
+    policy = _policy(BrowserEgressPolicy.STRICT, allowed_sites=("www.example.com",))
+    assert (
+        decide(
+            policy,
+            url="https://www.example.com/",
+            method="GET",
+            resource_type="Document",
+            is_main_frame=True,
+            resolved_ips=resolved_ips,
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize("url", ["https://93.184.216.34/", "https://134744072/"])
+def test_public_ip_literal_not_ssrf_under_open_read_only(url: str) -> None:
+    policy = _policy(BrowserEgressPolicy.OPEN_READ_ONLY, allowed_sites=())
+    assert (
+        decide(
+            policy,
+            url=url,
+            method="GET",
+            resource_type="Document",
+            is_main_frame=True,
+        )
+        is RequestVerdict.CONTINUE
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule 2: Top-level Document navigation across all 3 egress policies
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("egress", "allowed_sites", "url", "expected"),
+    [
+        (
+            BrowserEgressPolicy.STRICT,
+            ("www.example.com", "*.example.org"),
+            "https://www.example.com/page",
+            RequestVerdict.CONTINUE,
+        ),
+        (
+            BrowserEgressPolicy.STRICT,
+            ("www.example.com", "*.example.org"),
+            "https://app.example.org/home",
+            RequestVerdict.CONTINUE,
+        ),
+        (
+            BrowserEgressPolicy.STRICT,
+            ("www.example.com", "*.example.org"),
+            "https://deep.sub.example.org/",
+            RequestVerdict.CONTINUE,
+        ),
+        # Wildcard *.example.org must NOT admit bare example.org (entry_admits semantics)
+        (
+            BrowserEgressPolicy.STRICT,
+            ("*.example.org",),
+            "https://example.org/",
+            RequestVerdict.BLOCK_NAV,
+        ),
+        (
+            BrowserEgressPolicy.STRICT,
+            ("www.example.com",),
+            "https://other.com/",
+            RequestVerdict.BLOCK_NAV,
+        ),
+        (
+            BrowserEgressPolicy.STRICT,
+            (),
+            "https://www.example.com/",
+            RequestVerdict.BLOCK_NAV,
+        ),
+        (
+            BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+            ("www.example.com",),
+            "https://www.example.com/page",
+            RequestVerdict.CONTINUE,
+        ),
+        (
+            BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+            ("www.example.com",),
+            "https://other.com/page",
+            RequestVerdict.BLOCK_NAV,
+        ),
+        (
+            BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+            (),
+            "https://www.example.com/page",
+            RequestVerdict.BLOCK_NAV,
+        ),
+        (
+            BrowserEgressPolicy.OPEN_READ_ONLY,
+            (),
+            "https://anything-public.example/",
+            RequestVerdict.CONTINUE,
+        ),
+    ],
+)
+def test_main_frame_document_navigation(
+    egress: BrowserEgressPolicy,
+    allowed_sites: tuple[str, ...],
+    url: str,
+    expected: RequestVerdict,
+) -> None:
+    policy = _policy(egress, allowed_sites=allowed_sites)
+    assert (
+        decide(
+            policy,
+            url=url,
+            method="GET",
+            resource_type="Document",
+            is_main_frame=True,
+        )
+        is expected
+    )
+
+
+def test_main_frame_document_post_checked_by_nav_then_write_rules() -> None:
+    policy = _policy(
+        BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        allowed_sites=("www.example.com",),
+        read_only_writes=True,
+    )
+    # Allowed host POST Document -> Rule 2 passes, Rule 3 blocks write
+    assert (
+        decide(
+            policy,
+            url="https://www.example.com/checkout",
+            method="POST",
+            resource_type="Document",
+            is_main_frame=True,
+        )
+        is RequestVerdict.BLOCK_WRITE
+    )
+    # Disallowed host POST Document -> Rule 2 blocks navigation first
+    assert (
+        decide(
+            policy,
+            url="https://other.com/checkout",
+            method="POST",
+            resource_type="Document",
+            is_main_frame=True,
+        )
+        is RequestVerdict.BLOCK_NAV
+    )
+    # read_only_writes=False -> allowed host POST Document continues
+    writable = _policy(
+        BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        allowed_sites=("www.example.com",),
+        read_only_writes=False,
+    )
+    assert (
+        decide(
+            writable,
+            url="https://www.example.com/checkout",
+            method="POST",
+            resource_type="Document",
+            is_main_frame=True,
+        )
+        is RequestVerdict.CONTINUE
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule 3: Mutating writes, allowed_write_patterns, and telemetry writes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE", "post", "PURGE"])
+def test_mutating_methods_blocked_when_read_only_writes(method: str) -> None:
+    policy = _policy(
+        BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        read_only_writes=True,
+    )
+    assert (
+        decide(
+            policy,
+            url="https://www.example.com/api/order",
+            method=method,
+            resource_type="Fetch",
+            is_main_frame=False,
+        )
+        is RequestVerdict.BLOCK_WRITE
+    )
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS", "TRACE", ""])
+def test_safe_methods_continue_when_read_only_writes(method: str) -> None:
+    policy = _policy(
+        BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        read_only_writes=True,
+    )
+    assert (
+        decide(
+            policy,
+            url="https://www.example.com/api/items",
+            method=method,
+            resource_type="Fetch",
+            is_main_frame=False,
+        )
+        is RequestVerdict.CONTINUE
+    )
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+def test_mutating_methods_allowed_when_read_only_writes_disabled(method: str) -> None:
+    policy = _policy(
+        BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        read_only_writes=False,
+    )
+    assert (
+        decide(
+            policy,
+            url="https://www.example.com/api/order",
+            method=method,
+            resource_type="XHR",
+            is_main_frame=False,
+        )
+        is RequestVerdict.CONTINUE
+    )
+
+
+def test_allowed_write_patterns_matching_and_normalization() -> None:
+    policy = _policy(
+        BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        allowed_sites=("www.example.com",),
+        read_only_writes=True,
+        allowed_write_patterns=(
+            "https://*.algolia.net/1/indexes/*/queries",
+            "https://api.example.com:8443/v1/search",
+            "https://api.example.com/public/*/search",
+        ),
+    )
+    # Case-insensitive scheme/host + query & fragment stripped
+    assert (
+        decide(
+            policy,
+            url="HTTPS://ABC.Algolia.NET:443/1/indexes/prod/queries?agent=js#top",
+            method="POST",
+            resource_type="Fetch",
+            is_main_frame=False,
+        )
+        is RequestVerdict.CONTINUE
+    )
+    # Case-sensitive path (fnmatchcase)
+    assert (
+        decide(
+            policy,
+            url="https://abc.algolia.net/1/indexes/prod/QUERIES",
+            method="POST",
+            resource_type="Fetch",
+            is_main_frame=False,
+        )
+        is RequestVerdict.BLOCK_WRITE
+    )
+    # Non-default port respected
+    assert (
+        decide(
+            policy,
+            url="https://api.example.com:8443/v1/search?q=shoe",
+            method="POST",
+            resource_type="Fetch",
+            is_main_frame=False,
+        )
+        is RequestVerdict.CONTINUE
+    )
+    assert (
+        decide(
+            policy,
+            url="https://api.example.com/v1/search",
+            method="POST",
+            resource_type="Fetch",
+            is_main_frame=False,
+        )
+        is RequestVerdict.BLOCK_WRITE
+    )
+    # Path traversal cannot sneak into an allowed prefix
+    assert (
+        decide(
+            policy,
+            url="https://api.example.com/public/x/../../admin/search",
+            method="POST",
+            resource_type="Fetch",
+            is_main_frame=False,
+        )
+        is RequestVerdict.BLOCK_WRITE
+    )
+
+
+def test_allowed_write_patterns_under_strict_still_enforces_allowed_sites() -> None:
+    strict = _policy(
+        BrowserEgressPolicy.STRICT,
+        allowed_sites=("www.example.com",),
+        read_only_writes=True,
+        allowed_write_patterns=("https://*/api/search",),
+    )
+    # Admitted host matching write pattern -> CONTINUE
+    assert (
+        decide(
+            strict,
+            url="https://www.example.com/api/search",
+            method="POST",
+            resource_type="Fetch",
+            is_main_frame=False,
+        )
+        is RequestVerdict.CONTINUE
+    )
+    # Disallowed host matching overly broad write pattern -> still BLOCK_NAV under STRICT
+    assert (
+        decide(
+            strict,
+            url="https://evil.example/api/search",
+            method="POST",
+            resource_type="Fetch",
+            is_main_frame=False,
+        )
+        is RequestVerdict.BLOCK_NAV
+    )
+
+
+@pytest.mark.parametrize(
+    ("url", "resource_type", "expected"),
+    [
+        (
+            "https://www.google-analytics.com/g/collect?v=2",
+            "Fetch",
+            RequestVerdict.BLOCK_TELEMETRY_WRITE,
+        ),
+        (
+            "https://o42.ingest.sentry.io/api/1/envelope/",
+            "Fetch",
+            RequestVerdict.BLOCK_TELEMETRY_WRITE,
+        ),
+        (
+            "https://api.segment.io/v1/t",
+            "XHR",
+            RequestVerdict.BLOCK_TELEMETRY_WRITE,
+        ),
+        (
+            "https://www.example.com/cdn-cgi/rum",
+            "Fetch",
+            RequestVerdict.BLOCK_TELEMETRY_WRITE,
+        ),
+        (
+            "https://www.example.com/cdn-cgi/beacon",
+            "XHR",
+            RequestVerdict.BLOCK_TELEMETRY_WRITE,
+        ),
+        (
+            "https://www.example.com/g/collect",
+            "Fetch",
+            RequestVerdict.BLOCK_TELEMETRY_WRITE,
+        ),
+        (
+            "https://www.example.com/beacon",
+            "Ping",
+            RequestVerdict.BLOCK_TELEMETRY_WRITE,
+        ),
+        (
+            "https://www.example.com/csp-report",
+            "CSPViolationReport",
+            RequestVerdict.BLOCK_TELEMETRY_WRITE,
+        ),
+        (
+            "https://safebrowsing.googleapis.com/v4/threatMatches:find",
+            "Fetch",
+            RequestVerdict.BLOCK_TELEMETRY_WRITE,
+        ),
+        # Query-string spoofing must NOT downgrade BLOCK_WRITE to BLOCK_TELEMETRY_WRITE
+        (
+            "https://www.example.com/checkout?/g/collect",
+            "Fetch",
+            RequestVerdict.BLOCK_WRITE,
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "egress",
+    [
+        BrowserEgressPolicy.STRICT,
+        BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        BrowserEgressPolicy.OPEN_READ_ONLY,
+    ],
+)
+def test_telemetry_writes_classified_before_strict_subresource_egress(
+    url: str,
+    resource_type: str,
+    expected: RequestVerdict,
+    egress: BrowserEgressPolicy,
+) -> None:
+    policy = _policy(egress, allowed_sites=("www.example.com",), read_only_writes=True)
+    assert (
+        decide(
+            policy,
+            url=url,
+            method="POST",
+            resource_type=resource_type,
+            is_main_frame=False,
+        )
+        is expected
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule 4: Subresources, iframes, Media, and ad/tracker hosts
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("egress", "block_heavy_media", "url", "resource_type", "expected"),
+    [
+        # Third-party iframe (Document, is_main_frame=False)
+        (
+            BrowserEgressPolicy.STRICT,
+            True,
+            "https://embed.thirdparty.net/widget",
+            "Document",
+            RequestVerdict.BLOCK_NAV,
+        ),
+        (
+            BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+            True,
+            "https://embed.thirdparty.net/widget",
+            "Document",
+            RequestVerdict.CONTINUE,
+        ),
+        (
+            BrowserEgressPolicy.OPEN_READ_ONLY,
+            True,
+            "https://embed.thirdparty.net/widget",
+            "Document",
+            RequestVerdict.CONTINUE,
+        ),
+        # Ad iframe under non-strict with block_heavy_media=True
+        (
+            BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+            True,
+            "https://tpc.googlesyndication.com/frame",
+            "Document",
+            RequestVerdict.DROP_SUBRESOURCE,
+        ),
+        # Third-party CDN assets (Image / Script / XHR)
+        (
+            BrowserEgressPolicy.STRICT,
+            True,
+            "https://cdn.static-assets.net/app.js",
+            "Script",
+            RequestVerdict.BLOCK_NAV,
+        ),
+        (
+            BrowserEgressPolicy.STRICT,
+            True,
+            "https://www.example.com/logo.png",
+            "Image",
+            RequestVerdict.CONTINUE,
+        ),
+        (
+            BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+            True,
+            "https://cdn.static-assets.net/app.js",
+            "Script",
+            RequestVerdict.CONTINUE,
+        ),
+        (
+            BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+            True,
+            "https://cdn.static-assets.net/logo.png",
+            "Image",
+            RequestVerdict.CONTINUE,
+        ),
+        (
+            BrowserEgressPolicy.OPEN_READ_ONLY,
+            True,
+            "https://cdn.static-assets.net/data.json",
+            "XHR",
+            RequestVerdict.CONTINUE,
+        ),
+        # Media subresources
+        (
+            BrowserEgressPolicy.STRICT,
+            True,
+            "https://www.example.com/video.mp4",
+            "Media",
+            RequestVerdict.CONTINUE,
+        ),
+        (
+            BrowserEgressPolicy.STRICT,
+            True,
+            "https://cdn.static-assets.net/video.mp4",
+            "Media",
+            RequestVerdict.BLOCK_NAV,
+        ),
+        (
+            BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+            True,
+            "https://www.example.com/video.mp4",
+            "Media",
+            RequestVerdict.DROP_SUBRESOURCE,
+        ),
+        (
+            BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+            False,
+            "https://www.example.com/video.mp4",
+            "Media",
+            RequestVerdict.CONTINUE,
+        ),
+        (
+            BrowserEgressPolicy.OPEN_READ_ONLY,
+            True,
+            "https://cdn.static-assets.net/video.mp4",
+            "Media",
+            RequestVerdict.DROP_SUBRESOURCE,
+        ),
+        (
+            BrowserEgressPolicy.OPEN_READ_ONLY,
+            False,
+            "https://cdn.static-assets.net/video.mp4",
+            "Media",
+            RequestVerdict.CONTINUE,
+        ),
+        # Ad / tracker subresources
+        (
+            BrowserEgressPolicy.STRICT,
+            True,
+            "https://ad.doubleclick.net/pixel.gif",
+            "Image",
+            RequestVerdict.BLOCK_NAV,
+        ),
+        (
+            BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+            True,
+            "https://ad.doubleclick.net/pixel.gif",
+            "Image",
+            RequestVerdict.DROP_SUBRESOURCE,
+        ),
+        (
+            BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+            False,
+            "https://ad.doubleclick.net/pixel.gif",
+            "Image",
+            RequestVerdict.CONTINUE,
+        ),
+        (
+            BrowserEgressPolicy.OPEN_READ_ONLY,
+            True,
+            "https://connect.facebook.net/en_US/fbevents.js",
+            "Script",
+            RequestVerdict.DROP_SUBRESOURCE,
+        ),
+        (
+            BrowserEgressPolicy.OPEN_READ_ONLY,
+            False,
+            "https://connect.facebook.net/en_US/fbevents.js",
+            "Script",
+            RequestVerdict.CONTINUE,
+        ),
+    ],
+)
+def test_subresource_decision_table(
+    egress: BrowserEgressPolicy,
+    block_heavy_media: bool,
+    url: str,
+    resource_type: str,
+    expected: RequestVerdict,
+) -> None:
+    policy = _policy(
+        egress,
+        allowed_sites=("www.example.com",),
+        block_heavy_media=block_heavy_media,
+    )
+    assert (
+        decide(
+            policy,
+            url=url,
+            method="GET",
+            resource_type=resource_type,
+            is_main_frame=False,
+        )
+        is expected
+    )

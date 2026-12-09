@@ -442,7 +442,9 @@ class SurfaceTask(BaseModel):
     perturbation_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
     required_interactions: list[Literal["type", "click"]] = Field(default_factory=list)
     verifiers: list[
-        Literal["db", "dom", "file", "download", "network", "visual", "guard"]
+        Literal[
+            "db", "dom", "file", "download", "network", "visual", "guard", "web_judge"
+        ]
     ] = Field(default_factory=list)
     verifier_specs: list[dict[str, Any]] = Field(default_factory=list)
     milestones: list[dict[str, Any]] = Field(default_factory=list)

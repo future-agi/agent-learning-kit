@@ -38,6 +38,12 @@ from .contract import AgentContract, how_it_runs
 from .egress_proxy import LOOPBACK, entry_admits, is_forbidden_ip
 from .job import FailureDomain, HarnessFailure, HarnessStage
 from .releases import ReleaseError, validate_site_host
+from .url_gym.determinism import (
+    DEFAULT_LOCALE,
+    DEFAULT_TIMEZONE,
+    DeterminismScriptError,
+    validate_determinism_params,
+)
 
 BROWSER_ALLOWED_SITES = "browser_allowed_sites"
 SIMULATED_SITES = "simulated_sites"
@@ -83,6 +89,9 @@ _REMOTE_BROWSER_KEYS = frozenset(
     }
 )
 _REMOTE_PROXY_KEYS = frozenset({"mode", "country", "url_alias"})
+_DETERMINISM_KEYS = frozenset(
+    {"capture_epoch_ms", "seed", "timezone", "locale", "freeze_clock"}
+)
 _FORBIDDEN_ENDPOINT_HOSTS = frozenset(
     {"localhost", "metadata.google.internal", "metadata.azure.internal"}
 )
@@ -570,6 +579,84 @@ def remote_browser_config(
         solve_captcha=solve_captcha,
         record_session=record_session,
         block_heavy_media=block_heavy_media,
+    )
+
+
+def determinism_config(
+    metadata: Mapping[str, Any] | None,
+) -> DeterminismConfig | None:
+    """Parse and validate ``metadata.browser_determinism`` (single source of truth)."""
+    if not isinstance(metadata, Mapping) or BROWSER_DETERMINISM not in metadata:
+        return None
+    raw = metadata[BROWSER_DETERMINISM]
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise SitesProblem(
+            _failure(
+                BROWSER_DETERMINISM_INVALID,
+                "browser_determinism must be a mapping.",
+                reason="not_a_mapping",
+            )
+        )
+    unknown = sorted(str(k) for k in raw if k not in _DETERMINISM_KEYS)
+    if unknown:
+        raise SitesProblem(
+            _failure(
+                BROWSER_DETERMINISM_INVALID,
+                f"browser_determinism contains unknown keys: {', '.join(unknown)}.",
+                reason="unknown_keys",
+                keys=unknown,
+            )
+        )
+    if "capture_epoch_ms" not in raw or raw["capture_epoch_ms"] is None:
+        raise SitesProblem(
+            _failure(
+                BROWSER_DETERMINISM_INVALID,
+                "browser_determinism.capture_epoch_ms is required.",
+                field="capture_epoch_ms",
+                reason="required",
+            )
+        )
+    if "seed" not in raw or raw["seed"] is None:
+        raise SitesProblem(
+            _failure(
+                BROWSER_DETERMINISM_INVALID,
+                "browser_determinism.seed is required.",
+                field="seed",
+                reason="required",
+            )
+        )
+    capture_epoch_ms = raw["capture_epoch_ms"]
+    seed = raw["seed"]
+    raw_timezone = raw.get("timezone")
+    timezone = DEFAULT_TIMEZONE if raw_timezone is None else raw_timezone
+    raw_locale = raw.get("locale")
+    locale = DEFAULT_LOCALE if raw_locale is None else raw_locale
+    raw_freeze = raw.get("freeze_clock")
+    freeze_clock = False if raw_freeze is None else raw_freeze
+    try:
+        validate_determinism_params(
+            capture_epoch_ms=capture_epoch_ms,
+            seed=seed,
+            timezone=timezone,
+            locale=locale,
+            freeze_clock=freeze_clock,
+        )
+    except DeterminismScriptError as exc:
+        raise SitesProblem(
+            _failure(
+                BROWSER_DETERMINISM_INVALID,
+                str(exc),
+                reason="invalid_params",
+            )
+        ) from None
+    return DeterminismConfig(
+        capture_epoch_ms=capture_epoch_ms,
+        seed=seed,
+        timezone=timezone,
+        locale=locale,
+        freeze_clock=freeze_clock,
     )
 
 
@@ -1130,6 +1217,7 @@ def surface_config(metadata: Mapping[str, Any] | None) -> SurfaceConfig:
             )
         )
     first_page = raw_first.strip() if isinstance(raw_first, str) and raw_first.strip() else None
+    determinism = determinism_config(metadata)
     return SurfaceConfig(
         allowed_sites=sites,
         local_world=local_world,
@@ -1143,6 +1231,7 @@ def surface_config(metadata: Mapping[str, Any] | None) -> SurfaceConfig:
         remote=remote,
         egress_policy=egress_policy,
         allowed_write_patterns=write_patterns,
+        determinism=determinism,
     )
 
 

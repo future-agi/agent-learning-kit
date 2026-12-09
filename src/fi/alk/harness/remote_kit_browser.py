@@ -35,6 +35,7 @@ from .kit_browser import (
     _start_playwright_mcp_sidecar,
     _terminate_sidecar_process,
 )
+from .live_web_guard import LiveWebPolicy
 from .world_door import ActionLog
 
 if TYPE_CHECKING:
@@ -67,6 +68,9 @@ class RemoteKitBrowser:
         state_path: Path,
         log: ActionLog | None = None,
         egress_policy: BrowserEgressPolicy = BrowserEgressPolicy.STRICT,
+        allowed_sites: tuple[str, ...] = (),
+        read_only_writes: bool = True,
+        allowed_write_patterns: tuple[str, ...] = (),
         width: int = 1280,
         height: int = 800,
         storage_state_path: str | None = None,
@@ -81,6 +85,16 @@ class RemoteKitBrowser:
         self.directory = Path(directory)
         self._log = log
         self._egress_policy = egress_policy
+        self._allowed_sites = tuple(allowed_sites)
+        self._read_only_writes = bool(read_only_writes)
+        self._allowed_write_patterns = tuple(allowed_write_patterns)
+        self._live_web_policy = LiveWebPolicy(
+            egress_policy=self._egress_policy,
+            allowed_sites=self._allowed_sites,
+            read_only_writes=self._read_only_writes,
+            allowed_write_patterns=self._allowed_write_patterns,
+            block_heavy_media=bool(cfg.block_heavy_media),
+        )
         self._width = width
         self._height = height
         self._storage_state_path = storage_state_path
@@ -97,6 +111,8 @@ class RemoteKitBrowser:
             action_log=log,
             on_attach=self._tracker.on_attach,
             log_allowed_actions=False,
+            lock_fetch_domain=True,
+            navigation_policy=self._live_web_policy,
         )
         self._cdp_proxy_started = False
         self._session: Any = None
@@ -132,6 +148,23 @@ class RemoteKitBrowser:
     def cloud_session(self) -> CloudBrowserSession | None:
         return self._cloud_session
 
+    def _sync_recorder_remote_metadata(self) -> None:
+        recorder = self._recorder
+        if recorder is None:
+            return
+        setter = getattr(recorder, "set_remote_metadata", None)
+        if not callable(setter):
+            return
+        meta = self.metadata()
+        setter(
+            {
+                "provider": meta.get("provider"),
+                "session_id": meta.get("remote_session_id"),
+                "replay_ref": meta.get("replay_ref"),
+                "context_mode": meta.get("context_mode"),
+            }
+        )
+
     def set_recorder(self, recorder: Any | None) -> None:
         """Bind a ``VisualRecorder`` to the remote browser session and its ``CdpProxy``."""
         self._recorder = recorder
@@ -139,6 +172,7 @@ class RemoteKitBrowser:
             self._session.set_recorder(recorder)
         else:
             self.cdp_proxy.set_recorder(recorder)
+        self._sync_recorder_remote_metadata()
 
     def is_alive(self) -> bool:
         if self._session is None:
@@ -313,6 +347,7 @@ class RemoteKitBrowser:
         )
         try:
             session.start()
+            session.arm_live_web_guard(self._live_web_policy)
         except BaseException:
             try:
                 session.close()
@@ -326,6 +361,7 @@ class RemoteKitBrowser:
         )
         if self._recorder is not None:
             session.set_recorder(self._recorder)
+            self._sync_recorder_remote_metadata()
         self._tracker.mark_started()
         self._start_playwright_mcp_sidecar()
         return self.environment()
@@ -352,6 +388,7 @@ class RemoteKitBrowser:
         self._last_context_mode = getattr(
             self._session, "context_mode", self._last_context_mode
         )
+        self._sync_recorder_remote_metadata()
         self.ensure_playwright_mcp_sidecar()
 
     def stop(self) -> None:
@@ -494,6 +531,9 @@ def remote_browser_factory(
             state_path=state,
             log=log,
             egress_policy=surface_cfg.egress_policy,
+            allowed_sites=surface_cfg.allowed_sites,
+            read_only_writes=surface_cfg.read_only_writes,
+            allowed_write_patterns=surface_cfg.allowed_write_patterns,
             width=surface_cfg.viewport_width,
             height=surface_cfg.viewport_height,
             storage_state_path=surface_cfg.storage_state,
