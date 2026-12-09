@@ -587,8 +587,24 @@ def _discover_reference_renders(
                 "page_errors": page_errs,
                 "csp_violations": csp_viols,
             }
-            # Read real BrowserSession.snapshot() key 'a11y_tree', falling back to 'ax_tree'.
-            actual_ax = snap.get("a11y_tree")
+            # Prefer full CDP Accessibility.getFullAXTree (matching Explorer's reference capture)
+            # so large pages don't suffer false recall drops against BrowserSession.snapshot()'s
+            # node-capped a11y_tree; fall back to snapshot's a11y_tree / ax_tree when unavailable.
+            actual_ax = None
+            cdp_call_fn = getattr(browser, "cdp_call", None)
+            if callable(cdp_call_fn):
+                try:
+                    full_ax = cdp_call_fn(
+                        "Accessibility.getFullAXTree", {}, internal=True, timeout=5.0
+                    )
+                    if isinstance(full_ax, Mapping) and isinstance(
+                        full_ax.get("nodes"), Sequence
+                    ):
+                        actual_ax = full_ax
+                except Exception:  # noqa: BLE001
+                    actual_ax = None
+            if actual_ax is None:
+                actual_ax = snap.get("a11y_tree")
             if actual_ax is None:
                 actual_ax = snap.get("ax_tree")
             if actual_ax is not None:
@@ -1165,6 +1181,8 @@ def _extract_ax_landmarks(raw: Any) -> set[tuple[str, str]]:
             if "nodes" in node and isinstance(node["nodes"], Sequence):
                 for child in node["nodes"]:
                     _visit(child)
+                return
+            if node.get("ignored") is True:
                 return
             role = _str_field(node.get("role"))
             name = _str_field(node.get("name"))

@@ -1829,3 +1829,76 @@ def test_resolve_url_gym_secret_values_aligns_usernames_with_ssot() -> None:
     )
     assert "VerySecretPassword2!" in res_short_user
     assert "rhada77" in res_short_user
+
+
+def test_clone_integrity_prefers_full_cdp_ax_tree_over_truncated_snapshot(
+    tmp_path: Path,
+) -> None:
+    """Real pages with >100 AX nodes must compare full Accessibility.getFullAXTree apples-to-apples."""
+    bundle = tmp_path / "bundle_full_ax"
+    _write_replay_manifest(bundle, exchanges=5, start_url="https://docs.acme.com/")
+    bp_dir = tmp_path / "bp_full_ax"
+    (bp_dir / "ax").mkdir(parents=True)
+
+    full_nodes = [
+        {"role": {"value": "link"}, "name": {"value": f"Lang {i}"}}
+        for i in range(120)
+    ]
+    full_nodes.append(
+        {"ignored": True, "role": {"value": "link"}, "name": {"value": "Hidden"}}
+    )
+    full_ax = {"nodes": full_nodes}
+    (bp_dir / "ax" / "state_0.json").write_text(json.dumps(full_ax), encoding="utf-8")
+    (bp_dir / "blueprint.json").write_text(
+        json.dumps(
+            {
+                "target_url": "https://docs.acme.com/",
+                "states": [
+                    {
+                        "id": 0,
+                        "url": "https://docs.acme.com/",
+                        "ax_tree_ref": "ax/state_0.json",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _CdpFullAxBrowser:
+        def navigate(self, _url: str) -> None:
+            return None
+
+        def cdp_call(
+            self, method: str, params: dict[str, Any], *, internal: bool = False, timeout: float = 5.0
+        ) -> dict[str, Any]:
+            assert method == "Accessibility.getFullAXTree"
+            assert internal is True
+            return full_ax
+
+        def snapshot(self) -> dict[str, Any]:
+            # Simulates BrowserSession.snapshot()'s capped a11y_tree (only 8 nodes)
+            return {
+                "url": "https://docs.acme.com/",
+                "a11y_tree": [{"role": "link", "name": f"Lang {i}"} for i in range(8)],
+                "console_errors": [],
+                "network_events": [],
+                "refusal_counts": {},
+            }
+
+    res = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=bundle,
+            blueprint_root=bp_dir,
+            track="replay",
+            executor=SimpleNamespace(browser=_CdpFullAxBrowser()),
+            replay_misses=[],
+        )
+    )
+    assert res.status is CheckStatus.PASSED, res.to_dict()
+    assert (
+        res.evidence["sub_checks"]["structural_fidelity"]["per_route"][0][
+            "ax_landmark_recall"
+        ]
+        == pytest.approx(1.0)
+    )
