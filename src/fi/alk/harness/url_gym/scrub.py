@@ -45,7 +45,7 @@ _JWT_RE = re.compile(
     r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"
 )
 _EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9._%+-])"
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])"
 )
 _ALREADY_SCRUBBED_EMAIL_RE = re.compile(r"^user\d+@example\.test$", re.IGNORECASE)
 _ALREADY_SCRUBBED_PHONE_RE = re.compile(r"^\+1-555-01\d{2}$")

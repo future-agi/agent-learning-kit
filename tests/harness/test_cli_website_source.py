@@ -615,12 +615,12 @@ def test_capture_website_wires_auth_secret_provider_secret_and_stealth_retry(
         },
         secret_refs={
             "SITE_LOGIN": SecretRef(
-                manager="mounted",
+                manager="org-vault",
                 key="SITE_LOGIN",
                 purpose="target_site_login",
             ),
             "STEEL_API_KEY": SecretRef(
-                manager="mounted",
+                manager="org-vault",
                 key="STEEL_API_KEY",
                 purpose="browser_provider",
             ),
@@ -705,7 +705,7 @@ def test_pipeline_wires_provider_secret_scan_into_compile_and_leaves_no_provenan
     job = _hosted_website_job(
         secret_refs={
             "STEEL_API_KEY": SecretRef(
-                manager="mounted",
+                manager="org-vault",
                 key="STEEL_API_KEY",
                 purpose="browser_provider",
             )

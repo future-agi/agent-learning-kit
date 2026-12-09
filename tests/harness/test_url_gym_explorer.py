@@ -979,6 +979,7 @@ def test_explorer_fetch_robots_blocks_ssrf_redirects_and_caps_body(
 
     # (a) Redirect to IMDS or 127.0.0.1 or hostname resolving to 127.0.0.1 is blocked before HTTP call.
     requested_urls: list[str] = []
+    real_httpx_client = httpx.Client
 
     def _make_redirect_client(redirect_target: str) -> Callable[..., httpx.Client]:
         def _handler(request: httpx.Request) -> httpx.Response:
@@ -991,7 +992,7 @@ def test_explorer_fetch_robots_blocks_ssrf_redirects_and_caps_body(
 
         def _client_factory(*args: Any, **kwargs: Any) -> httpx.Client:
             del args
-            return httpx.Client(
+            return real_httpx_client(
                 transport=httpx.MockTransport(_handler),
                 follow_redirects=kwargs.get("follow_redirects", False),
             )
@@ -1028,7 +1029,7 @@ def test_explorer_fetch_robots_blocks_ssrf_redirects_and_caps_body(
 
     def _huge_client_factory(*args: Any, **kwargs: Any) -> httpx.Client:
         del args
-        return httpx.Client(
+        return real_httpx_client(
             transport=httpx.MockTransport(_huge_handler),
             follow_redirects=kwargs.get("follow_redirects", False),
         )
