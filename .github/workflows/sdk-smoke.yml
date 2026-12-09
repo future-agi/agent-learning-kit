@@ -432,6 +432,59 @@ jobs:
           python -m pip install "claude-agent-sdk==$(python -c "import tomllib;
           print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package']
           if p['name'] == 'claude-agent-sdk'))")"
+      - name: Run benchmark tests
+        # Pure-offline benchmark catalog, runner, sealing, grading, CLI, and coverage-guard tests.
+        # Runs in kit-tests (both matrix rows) before the main suite so benchmark regressions fail
+        # fast and block merge (a failure here skips the main suite in that run). The single opt-in
+        # Docker Hub test in test_bench_command_graded.py is deselected so ubuntu-latest's Docker
+        # daemon does not pull python:3.11-slim on every PR; test_bench_docker_lane.py stays opt-in.
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest -q -rs --color=no \
+            tests/harness/test_benchmark_user_agent_runtime.py \
+            tests/test_bench.py \
+            tests/test_bench_artifact_in.py \
+            tests/test_bench_cli.py \
+            tests/test_bench_command_graded.py \
+            --deselect tests/test_bench_command_graded.py::test_command_graded_docker_reference_passes_and_forge_fails \
+            tests/test_bench_pull.py \
+            tests/test_bench_voice.py \
+            tests/test_benchmark_ci_coverage.py \
+            tests/test_benchmark_runner.py \
+            tests/test_benchmark_runner_registry.py \
+            tests/test_bfcl_and_toolbench.py \
+            tests/test_hosted_benchmark_entrypoint.py \
+            tests/test_phase_task_benchmark.py \
+            tests/test_public_benchmarks.py \
+            tests/test_reasoning_and_code_benchmarks.py \
+            tests/test_rewardhack_bench.py \
+            tests/test_shell_and_swe_benchmarks.py \
+            tests/test_task_dataset_shipped.py \
+            | tee "${RUNNER_TEMP:-/tmp}/bench_offline.out"
+          if grep -E '^SKIPPED[[:space:]]' "${RUNNER_TEMP:-/tmp}/bench_offline.out" \
+            || grep -Eq '[1-9][0-9]* (skipped|xfailed|xpassed)' "${RUNNER_TEMP:-/tmp}/bench_offline.out"; then
+            echo "Unexpected skipped/xfail test(s) in offline benchmark suite" >&2
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' "${RUNNER_TEMP:-/tmp}/bench_offline.out"
+
+          python -m pytest -q -rs --color=no \
+            tests/test_tau_upstream_runtime.py \
+            | tee "${RUNNER_TEMP:-/tmp}/bench_tau.out"
+          if grep -E '^SKIPPED[[:space:]]' "${RUNNER_TEMP:-/tmp}/bench_tau.out" \
+            | grep -v -F \
+              -e 'ALK_TAU_BENCH_PATH is not set to a local tau-bench checkout' \
+              -e 'ALK_TAU2_BENCH_PATH is not set to a local tau2-bench checkout' \
+              -e 'local tau2-bench checkout (c339866) not present'; then
+            echo "Unexpected skipped test(s) in tests/test_tau_upstream_runtime.py" >&2
+            exit 1
+          fi
+          if grep -Eq '[1-9][0-9]* (xfailed|xpassed)' "${RUNNER_TEMP:-/tmp}/bench_tau.out"; then
+            echo "Unexpected xfail/xpass test(s) in tests/test_tau_upstream_runtime.py" >&2
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' "${RUNNER_TEMP:-/tmp}/bench_tau.out"
       - name: Run engine + dispatch + acceptance tests
         # Scoped to the suites this PR adds/relies on. The broader tests/ tree has
         # pre-existing failures unrelated to the voice engine (CLI golden-path,
@@ -583,6 +636,7 @@ jobs:
           tests/test_environment_source_transport.py
           tests/episode
           tests/test_pydantic_floor.py
+          tests/test_benchmark_ci_coverage.py
       - name: Run the LiveKit references on the version they pin, failing if any skips
         if: matrix.dependencies == 'minimum-livekit'
         # This row installs livekit-agents 1.8.3 and its plugins, the references' pins. The
