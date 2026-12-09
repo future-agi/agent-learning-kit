@@ -4063,6 +4063,8 @@ def scenario_tools(
             )
             if unmet:
                 return _refuse(unmet)
+            if task_problems := task_sub_goal_problems([candidate], catalogue):
+                return _refuse("Not kept. " + " ".join(task_problems))
         if not can_grow:
             short = _red_team_short(args, target.get("axes"), kept, cap())
             if short:
@@ -5012,18 +5014,10 @@ def scenario_tools(
         ),
     )
     async def save_scenarios(_args: dict[str, Any]) -> dict[str, Any]:
-        # Advisory suite-quality checks (`not_ready`) warn rather than refuse so partial suites
-        # still persist. Hard correctness gates (`task_sub_goal_problems` and
-        # `rule_coverage_problems`) refuse here before sealing the suite on disk while keeping all
-        # proved scenarios in `kept` in memory, so the builder can fix the gap and call
-        # `save_scenarios` again without losing or re-proving prior work.
-        task_problems = task_sub_goal_problems(kept, catalogue)
-        if task_problems:
-            return _err(
-                "Not saved. Every scenario must have at least one 'task' sub-goal (subject='task'):\n  - "
-                + "\n  - ".join(task_problems)
-                + "\nAdd a 'task' sub-goal (keep a task sub-goal beside worker ones), then call save_scenarios again."
-            )
+        # Always written for per-scenario validity (each scenario already cleared intake in
+        # `submit_scenario`), so partial suites still persist on unamended builds. Only the
+        # suite-level edited-rule coverage gate (`rule_coverage_problems`) refuses here before
+        # sealing the suite on disk while keeping proved work in `kept` in memory.
         untestable = load_untestable_rules(world_root)
         rule_problems = rule_coverage_problems(kept, catalogue, contract, untestable)
         if rule_problems:
