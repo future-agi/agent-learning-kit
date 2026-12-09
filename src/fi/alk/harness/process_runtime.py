@@ -130,7 +130,11 @@ from .livekit_source import infer_livekit_agent_name_from_source
 from . import request_binding
 from . import containment, user_files
 from .privilege import IsolationMode, isolation_mode
-from .secrets import PROCESS_SECRET_FILE_ENVIRONMENT, target_provider_environment
+from .secrets import (
+    PROCESS_SECRET_FILE_ENVIRONMENT,
+    process_secret_environment_names,
+    target_provider_environment,
+)
 from .provider_import import (
     ProviderCleanupIncomplete,
     ProviderImportError,
@@ -3500,13 +3504,31 @@ def spawn_source_process(
         ) from exc
     from .runtime_files import materialize_config_resources
 
+    # Match process_preflight: only declared target-provider secrets may enter
+    # runtime config files, never platform observability-export secrets injected
+    # for the mark hook.
+    target_config_secret_names = (
+        process_secret_environment_names(
+            alias
+            for alias, purpose in secret_purposes.items()
+            if purpose == SecretPurpose.TARGET_PROVIDER.value
+        )
+        if SecretPurpose.TARGET_PROVIDER in process.secret_purposes
+        else set()
+    )
+    config_secrets = {
+        key: value
+        for key, value in injected.items()
+        if key in target_config_secret_names
+    }
     try:
         config_environment = materialize_config_resources(
             runtime_dir,
             process.config_files,
             process.directories,
-            injected,
+            config_secrets,
             authoritative_endpoints,
+            protected_names=configuration_addresses,
         )
         if resolved_user is not None and (process.config_files or process.directories):
             user_files.own_tree(

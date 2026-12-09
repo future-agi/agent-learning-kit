@@ -496,6 +496,9 @@ def test_compose_config_rejects_invalid_supplied_override(tmp_path, monkeypatch)
         artifact_root=tmp_path / "logs",
     )
     monkeypatch.setattr(owner, "_check_socket", lambda: None)
+    monkeypatch.setattr(
+        owner, "_command", lambda *a, **k: pytest.fail("reached compose")
+    )
 
     with pytest.raises(
         ComposeRuntimeError, match="compose_config_secret_missing_or_invalid"

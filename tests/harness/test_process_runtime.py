@@ -12289,7 +12289,7 @@ print('user-model-won')
     assert spawned.handle.captured_output() == "user-model-won\n"
 
 
-def test_native_config_explicit_alias_beats_same_name_secret(tmp_path):
+def test_native_config_explicit_alias_reads_its_source_not_same_name_secret(tmp_path):
     build = tmp_path / "build"
     build.mkdir()
     script = """
@@ -12411,6 +12411,94 @@ print('endpoint-safe')
     )
     _reap(spawned.handle)
     assert spawned.handle.captured_output() == "endpoint-safe\n"
+
+
+def test_native_config_configuration_address_not_overwritten_when_undeclared_in_env(
+    tmp_path,
+):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values['TOOLS_API_URL'] == 'http://fallback:9000'
+assert 'harness:8787' not in pathlib.Path('.env').read_text()
+assert os.environ['TOOLS_API_URL'] == 'http://fallback:9000'
+print('undeclared-endpoint-safe')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {"TOOLS_API_URL": "http://fallback:9000"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={"TOOLS_API_URL": "http://127.0.0.1:18787"},
+        secret_values={"TOOLS_API_URL": "http://harness:8787"},
+        secret_purposes={"TOOLS_API_URL": "target_provider"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "undeclared-endpoint-safe\n"
+
+
+def test_native_config_literal_ignores_observability_export_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values == {
+    'FI_API_KEY': 'placeholder',
+    'MODEL': 'openai/gemini-3.7-flash',
+}
+assert 'platform-export-secret' not in pathlib.Path('.env').read_text()
+print('obs-secret-excluded')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {
+                    "FI_API_KEY": "placeholder",
+                    "MODEL": "openai/gpt-4o-mini",
+                }
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={},
+        secret_values={
+            "FI_API_KEY": "platform-export-secret",
+            "MODEL": "openai/gemini-3.7-flash",
+        },
+        secret_purposes={
+            "FI_API_KEY": "observability_export",
+            "MODEL": "target_provider",
+        },
+        customer_code_environment={"FI_SIMULATION_EXPORT": "1"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "obs-secret-excluded\n"
 
 
 @pytest.mark.parametrize(
