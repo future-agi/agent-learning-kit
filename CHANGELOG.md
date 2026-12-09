@@ -20,6 +20,21 @@ All notable release changes for Agent Learning Kit are tracked here.
   `heartbeat` placeholders to `events.spool.jsonl` so offline replay and trial completion never create sequence
   holes, and capability URLs are stripped from logs and rejected-event diagnostic artifacts (see
   `docs/reference/hosted-outbound-channels.md`).
+- Agent discovery (`fi.alk.harness.scan_walk`) now reports a multi-agent app as one parent agent. A
+  `langgraph.json` graph, a thin client or router coordinator, or a coordinator file (`orchestrator.py`,
+  `supervisor.py`, `coordinator.py`, `router.py`, `workflow.py`, `flow.py`) that reaches two or more agents in
+  the same project absorbs them, as does one that reaches agents in `sub_agents/`, `subagents/`, `workers/`,
+  `crews/` or `sub_crews/` folders. A plain `main.py`, `app.py` or `server.py` absorbs them only when it calls
+  into delegation: `create_supervisor`, `create_swarm`, `create_handoff_tool`, `handoff`, `as_tool`,
+  `AgentTool`, `AsyncSubAgent`, `CompiledSubAgent`, `Crew`, an AutoGen group chat or `Swarm`, a `transfer_to_*`
+  function, or a `handoffs=`, `sub_agents=`, `subagents=` or `async_subagents=` argument. Words in docstrings,
+  comments, log strings or variable names do not count. Sub-agents named by `graph_id` in a delegating file
+  (for example Deep Agents `AsyncSubAgent` specs) resolve to their `langgraph.json` graphs and are absorbed too.
+- Agent contracts can describe prompt chains. `PromptSource` takes optional `label`, `worker_id` and `text`,
+  and `DeclaredWorker` takes optional `instructions`, `prompt_from`, `parent` and `transitions`; unset fields
+  are left out of the saved contract. A contract names at most 100 workers and 100 prompt parts, and a worker's
+  `instructions` hold at most 64 KiB. The authored agent definition (`fi.alk.providers.agent`) now emits ordered
+  `behaviour` units per worker with its tools, transitions and unwrapped Python or YAML prompt text.
 - Agent discovery (`fi.alk.harness.scan_walk`) and credential discovery (`fi.alk.harness.credentials`)
   now exclude test files and folders (`tests/`, `test/`, `conftest.py`, `test_*.py`, `*_test.py`) from
   agent candidates, drop client-only helpers inside side folders when the same project has a candidate

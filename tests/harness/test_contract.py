@@ -641,3 +641,45 @@ def test_a_use_case_and_rule_removed_after_the_reading_reach_every_stage_over_th
     assert "  - use case removed - Cancel a booking: removed in the design review" in changed[1]
     assert "  - rule removed - Never quote a deposit: removed in the design review" in changed[1]
     assert "CHANGED SINCE" not in AgentContract.model_validate({"agent": "solo"}).brief()
+
+
+def test_worker_parent_and_transitions_name_known_workers() -> None:
+    from fi.alk.harness.contract import AgentContract as Contract
+    from fi.alk.harness.contract import validate_contract as validate
+
+    contract = Contract.model_validate(
+        {
+            "agent": "a",
+            "workers": [
+                {"id": "billing", "name": "Billing", "transitions": ["main", "Shipping"]},
+                {"id": "shipping", "name": "Shipping", "parent": "billing"},
+                {"id": "returns", "parent": "nobody", "transitions": ["ghost"]},
+            ],
+        }
+    )
+    unknown = [p for p in validate(contract) if "unknown-workers" in p]
+    assert unknown == [
+        "worker[2]:unknown-workers:ghost,nobody: parent and transitions name another "
+        "worker's id, or main for the agent that hands work out."
+    ]
+
+
+def test_worker_and_prompt_part_counts_are_capped() -> None:
+    from fi.alk.harness.contract import MOST_PROMPT_PARTS, MOST_WORKERS
+    from fi.alk.harness.contract import AgentContract as Contract
+    from fi.alk.harness.contract import validate_contract as validate
+
+    contract = Contract.model_validate(
+        {
+            "agent": "a",
+            "workers": [{"id": f"w{n}"} for n in range(MOST_WORKERS + 1)],
+            "system_prompt_from": [
+                {"path": "p.py", "start_line": 1, "end_line": 1}
+                for _ in range(MOST_PROMPT_PARTS + 1)
+            ],
+        }
+    )
+    problems = validate(contract)
+    assert any(p.startswith("too-many-workers:") for p in problems)
+    assert any(p.startswith("too-many-prompt-parts:") for p in problems)
+
