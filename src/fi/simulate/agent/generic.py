@@ -7741,7 +7741,8 @@ def _stream_chunk_text(chunk: Any) -> str:
     if event_text is not None:
         return event_text
     if _is_single_reply(chunk):
-        return _message_content(chunk)  # a message or block: its answer text, never its JSON
+        # A message or block gives its answer text, never its JSON.
+        return _message_content(chunk)
     if isinstance(chunk, dict):
         for key in (
             "content",
