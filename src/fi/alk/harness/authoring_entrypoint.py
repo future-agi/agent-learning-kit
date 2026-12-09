@@ -54,21 +54,82 @@ from . import authoring_runtime_validation, live_proof, prove_suite
 from .outbound import redact_outbound_text
 
 
+_AUTHORED_METADATA_KEYS: tuple[str, ...] = (
+    "url_gym",
+    "simulated_sites",
+    "site_host_aliases",
+    "browser_determinism",
+    "browser_first_page",
+    "browser_local_world",
+)
+
+
 def _persist_authored_scenario_count(
     job_path: Path, job: HarnessJob, output: Path
 ) -> None:
-    """Keep the frozen job in sync with adjustments applied during authoring.
+    """Keep the frozen job in sync with adjustments and authored metadata from authoring.
 
     The control plane may increase ``scenario_count`` while this process is already
-    running.  ``_auto`` sees that adjustment and writes the larger validated suite,
-    but the following Bundle V2 process reloads this on-disk job document.  Without
-    reconciling it here the bundler copies the original number of scenarios and the
-    platform correctly rejects preallocation because its expected count is newer.
+    running, and source-less website authoring populates ``url_gym`` plus offline
+    browser surface metadata (``simulated_sites``, ``site_host_aliases``,
+    ``browser_determinism``, ``browser_first_page``, ``browser_local_world``) into
+    ``<output>/job.json``.  Reconciling both into ``job_path`` ensures subsequent
+    reloads (runtime validation, ``--certify-only``, and Bundle V2) never drop
+    authored metadata or scenario count adjustments.
     """
     authored_count = len(load_written(output))
-    if authored_count <= 0 or authored_count == job.scenario_count:
+    on_disk_doc = _job_document(job_path)
+    on_disk_meta = (
+        on_disk_doc.get("metadata")
+        if isinstance(on_disk_doc.get("metadata"), dict)
+        else {}
+    )
+    authored_doc = _job_document(output / "job.json")
+    authored_meta = (
+        authored_doc.get("metadata")
+        if isinstance(authored_doc.get("metadata"), dict)
+        else {}
+    )
+    in_memory_meta = job.metadata if isinstance(job.metadata, dict) else {}
+
+    merged_meta: dict[str, Any] = dict(on_disk_meta or in_memory_meta)
+    for key in _AUTHORED_METADATA_KEYS:
+        if key in in_memory_meta and in_memory_meta[key] is not None:
+            merged_meta[key] = in_memory_meta[key]
+    for key in _AUTHORED_METADATA_KEYS:
+        if key in authored_meta and authored_meta[key] is not None:
+            merged_meta[key] = authored_meta[key]
+
+    if "url_gym" in merged_meta:
+        # Once the website pipeline compiles an offline world, drop the capture-only
+        # remote_browser / relaxed egress keys if authoring cleared them.
+        has_authored_remote = (
+            "remote_browser" in authored_meta
+            if authored_meta
+            else "remote_browser" in in_memory_meta
+        )
+        if not has_authored_remote:
+            merged_meta.pop("remote_browser", None)
+        has_authored_egress = (
+            "browser_egress_policy" in authored_meta
+            if authored_meta
+            else "browser_egress_policy" in in_memory_meta
+        )
+        if not has_authored_egress and merged_meta.get("browser_egress_policy") not in (
+            None,
+            "strict",
+        ):
+            merged_meta.pop("browser_egress_policy", None)
+
+    updates: dict[str, Any] = {}
+    if authored_count > 0 and authored_count != job.scenario_count:
+        updates["scenario_count"] = authored_count
+    if merged_meta != on_disk_meta:
+        updates["metadata"] = merged_meta
+    if not updates:
         return
-    updated = job.model_copy(update={"scenario_count": authored_count})
+
+    updated = job.model_copy(update=updates)
     temporary = job_path.with_suffix(f"{job_path.suffix}.tmp")
     temporary.write_text(
         json.dumps(updated.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
@@ -1096,6 +1157,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         job=job,
         provider_profile=profile if source_free_provider else None,
         reviewed=reviewed,
+        target_secrets=str(args.target_secrets) if args.target_secrets else None,
     )
     previous_profile_path = os.environ.get(PROVIDER_IMPORT_PROFILE_PATH_ENV)
     with tempfile.TemporaryDirectory(prefix="alk-provider-profile-") as temporary:

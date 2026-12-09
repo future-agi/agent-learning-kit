@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import inspect
 import json
 import logging
 import os
@@ -19,7 +18,7 @@ import shutil
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -1144,519 +1143,6 @@ def _auto_enable_local_certified_surfaces(destination: Path, job: Any) -> None:
         )
 
 
-async def _await_if_needed(result: Any) -> Any:
-    if inspect.isawaitable(result):
-        return await result
-    return result
-
-
-def _call_with_supported_kwargs(fn: Callable[..., Any], /, **candidates: Any) -> Any:
-    """Invoke ``fn`` passing only the keyword arguments accepted by its signature."""
-    sig = inspect.signature(fn)
-    params = sig.parameters
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return fn(**candidates)
-    accepted = {
-        name: value
-        for name, value in candidates.items()
-        if name in params
-        and params[name].kind
-        in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        )
-    }
-    return fn(**accepted)
-
-
-async def _capture_website(website: Any, destination: Path, job: Any) -> Any:
-    """Lazily load and execute the URL-to-Gym Explorer capture stage."""
-    from .url_gym import explorer as explorer_mod
-
-    capture_dir = destination / "url-gym-capture"
-    capture_dir.mkdir(parents=True, exist_ok=True)
-    candidates = {
-        "website": website,
-        "source": website,
-        "url": website.url,
-        "target_url": website.url,
-        "destination": destination,
-        "out_dir": destination,
-        "output_dir": capture_dir,
-        "work_dir": capture_dir,
-        "capture_dir": capture_dir,
-        "requested_max_states": website.max_states,
-        "extra_origins": tuple(website.extra_origins),
-        "capture_write_policy": website.capture_write_policy,
-        "openapi_spec": website.openapi_spec,
-        "job": job,
-        "metadata": getattr(job, "metadata", None),
-    }
-    for fn_name in ("explore_site", "capture_site", "run_explorer"):
-        fn = getattr(explorer_mod, fn_name, None)
-        if callable(fn):
-            return await _await_if_needed(
-                _call_with_supported_kwargs(fn, **candidates)
-            )
-    explorer_cls = getattr(explorer_mod, "Explorer", None) or getattr(
-        explorer_mod, "SiteExplorer", None
-    )
-    if isinstance(explorer_cls, type):
-        from .browser_door import BrowserSession
-        from .browser_environment import remote_browser_config
-
-        meta = getattr(job, "metadata", None)
-        remote_cfg = remote_browser_config(meta) if isinstance(meta, Mapping) else None
-        provider: Any = None
-        cloud_session: Any = None
-        session: BrowserSession | None = None
-        try:
-            if remote_cfg is not None:
-                from . import cloud_browser
-                from .cdp_transport import CdpWebSocketTransport
-
-                provider_cls = cloud_browser.resolve(remote_cfg.provider)
-                api_key = (
-                    os.environ.get(remote_cfg.credential_alias, "")
-                    if remote_cfg.credential_alias
-                    else ""
-                )
-                provider = _call_with_supported_kwargs(
-                    provider_cls,
-                    api_key=api_key,
-                    project_id=remote_cfg.project_id,
-                    endpoint=remote_cfg.endpoint,
-                    work_dir=capture_dir,
-                    cfg=remote_cfg,
-                )
-                cloud_session = provider.open()
-                session = BrowserSession(
-                    capture_dir,
-                    transport_factory=lambda: CdpWebSocketTransport(
-                        cloud_session.ws_url, headers=cloud_session.headers
-                    ),
-                )
-            else:
-                session = BrowserSession(capture_dir)
-            session.start()
-            instance = explorer_cls(
-                session,
-                capture_dir,
-                requested_max_states=website.max_states,
-                extra_origins=tuple(website.extra_origins),
-                capture_write_policy=website.capture_write_policy,
-                openapi_spec=website.openapi_spec,
-            )
-            blueprint = await asyncio.to_thread(instance.explore, website.url)
-            return blueprint, capture_dir
-        finally:
-            if session is not None:
-                session.stop()
-            if provider is not None and cloud_session is not None:
-                provider.close(cloud_session)
-    raise RuntimeError("website_explorer_unavailable")
-
-
-def _classify_website(blueprint: Any, requested_mode: Any) -> Any:
-    """Lazily load and execute ``classify_track(bp, requested_mode)``."""
-    from .url_gym.classify import classify_track
-
-    return classify_track(blueprint, requested_mode)
-
-
-def _synthesize_website_contract(blueprint: Any, decision: Any) -> Any:
-    """Lazily load and execute ``synthesize_contract(bp, decision)``."""
-    from .url_gym.contract import synthesize_contract
-
-    return synthesize_contract(blueprint, decision)
-
-
-async def _compile_website_replay(
-    blueprint: Any,
-    decision: Any,
-    destination: Path,
-    capture_dir: Path,
-    job: Any,
-) -> Any:
-    """Lazily load and execute ``compile_replay_world(...)``."""
-    from .url_gym.compile_replay import compile_replay_world
-
-    return await _await_if_needed(
-        _call_with_supported_kwargs(
-            compile_replay_world,
-            blueprint=blueprint,
-            bp=blueprint,
-            blueprint_root=capture_dir,
-            output_world_root=destination,
-            decision=decision,
-            track=getattr(decision, "track", None),
-            destination=destination,
-            out_dir=destination,
-            output_dir=destination,
-            world_dir=destination,
-            capture_dir=capture_dir,
-            blobs_dir=capture_dir,
-            archive_dir=destination / "replay",
-            job=job,
-        )
-    )
-
-
-def _extract_attr_or_key(obj: Any, key: str, default: Any = None) -> Any:
-    if obj is None:
-        return default
-    if isinstance(obj, Mapping):
-        return obj.get(key, default)
-    return getattr(obj, key, default)
-
-
-def _origin_string(origin: Any) -> str:
-    if isinstance(origin, str):
-        return origin
-    scheme = str(_extract_attr_or_key(origin, "scheme", "https") or "https").lower()
-    host = str(_extract_attr_or_key(origin, "host", "") or "").strip().lower()
-    port = _extract_attr_or_key(origin, "port", None)
-    if not host:
-        return ""
-    if (
-        port is None
-        or (scheme == "https" and int(port) == 443)
-        or (scheme == "http" and int(port) == 80)
-    ):
-        return f"{scheme}://{host}"
-    return f"{scheme}://{host}:{int(port)}"
-
-
-def _format_website_provenance(
-    blueprint: Any, decision: Any, compile_result: Any
-) -> dict[str, Any]:
-    from .url_gym.blueprint import URL_GYM_PROVENANCE_SCHEMA_VERSION
-
-    origins = [
-        rendered
-        for rendered in (
-            _origin_string(origin)
-            for origin in (getattr(blueprint, "origins", ()) or ())
-        )
-        if rendered
-    ]
-    if not origins and getattr(blueprint, "target_url", ""):
-        parsed = urlsplit(blueprint.target_url)
-        if parsed.hostname:
-            scheme = (parsed.scheme or "https").lower()
-            port = parsed.port
-            if (
-                port is None
-                or (scheme == "https" and port == 443)
-                or (scheme == "http" and port == 80)
-            ):
-                origins = [f"{scheme}://{parsed.hostname.lower()}"]
-            else:
-                origins = [f"{scheme}://{parsed.hostname.lower()}:{port}"]
-
-    nested_url_gym = _extract_attr_or_key(compile_result, "url_gym")
-    miss_rate = _extract_attr_or_key(compile_result, "miss_rate")
-    if miss_rate is None and isinstance(nested_url_gym, Mapping):
-        miss_rate = nested_url_gym.get("miss_rate")
-    if miss_rate is None:
-        self_check = getattr(blueprint, "self_check", None)
-        if self_check is not None and getattr(self_check, "total_requests", 0) > 0:
-            miss_rate = float(self_check.cache_misses) / float(
-                self_check.total_requests
-            )
-        else:
-            miss_rate = float(getattr(decision, "api_miss_rate", 0.0) or 0.0)
-
-    structural_score = _extract_attr_or_key(compile_result, "structural_score")
-    if structural_score is None and isinstance(nested_url_gym, Mapping):
-        structural_score = nested_url_gym.get("structural_score")
-    if structural_score is None:
-        self_check = getattr(blueprint, "self_check", None)
-        if self_check is not None and getattr(self_check, "states_checked", 0) > 0:
-            structural_score = round(
-                max(0.0, 1.0 - min(64, int(self_check.max_dhash_delta)) / 64.0),
-                4,
-            )
-
-    archive_digest = (
-        _extract_attr_or_key(compile_result, "archive_digest")
-        or (
-            nested_url_gym.get("archive_digest")
-            if isinstance(nested_url_gym, Mapping)
-            else None
-        )
-        or _extract_attr_or_key(compile_result, "manifest_digest")
-        or _extract_attr_or_key(compile_result, "digest")
-    )
-
-    raw_track = getattr(decision, "track", "")
-    track_value = raw_track.value if hasattr(raw_track, "value") else str(raw_track)
-    return {
-        "schema_version": URL_GYM_PROVENANCE_SCHEMA_VERSION,
-        "track": track_value,
-        "reasons": list(getattr(decision, "reasons", ()) or ()),
-        "target_url": blueprint.target_url,
-        "capture_epoch_ms": int(blueprint.capture_epoch_ms),
-        "origins": origins,
-        "states": len(getattr(blueprint, "states", ()) or ()),
-        "exchanges": len(getattr(blueprint, "exchanges", ()) or ()),
-        "miss_rate": float(miss_rate),
-        "structural_score": structural_score,
-        "archive_digest": archive_digest,
-    }
-
-
-async def _run_website_capture_pipeline(
-    job: Any,
-    destination: Path,
-    *,
-    emit: Callable[..., None],
-    explorer: Callable[..., Any] | None = None,
-    classifier: Callable[..., Any] | None = None,
-    contract_synthesizer: Callable[..., Any] | None = None,
-    replay_compiler: Callable[..., Any] | None = None,
-) -> dict[str, Any]:
-    """Run the source-less URL-to-Gym capture -> classify -> replay-compile pipeline."""
-    from .failure_file import write_failure_file
-    from .job import FailureDomain, HarnessFailure, HarnessStage
-    from .json_file import write_json_atomic
-    from .url_gym.blueprint import (
-        CaptureFailureError,
-        SiteBlueprint,
-        URL_GYM_PROVENANCE_FILENAME,
-        UrlGymMode,
-        UrlGymTrack,
-    )
-    from .url_gym.determinism import DEFAULT_LOCALE, DEFAULT_TIMEZONE
-
-    website = getattr(getattr(job, "source", None), "website", None)
-    if website is None:
-        raise ValueError("source_locator_missing: website")
-
-    destination = Path(destination)
-    destination.mkdir(parents=True, exist_ok=True)
-
-    capture_fn = explorer if explorer is not None else _capture_website
-    classify_fn = classifier if classifier is not None else _classify_website
-    synth_fn = (
-        contract_synthesizer
-        if contract_synthesizer is not None
-        else _synthesize_website_contract
-    )
-    compile_fn = (
-        replay_compiler if replay_compiler is not None else _compile_website_replay
-    )
-
-    # 1. capturing_site
-    emit("harness.stage.started", "capturing_site", target_url=website.url)
-    try:
-        raw_capture = await _await_if_needed(capture_fn(website, destination, job))
-    except CaptureFailureError as exc:
-        emit(
-            "harness.stage.failed",
-            "capturing_site",
-            status=EXIT_REFUSED,
-            code=exc.code.value,
-            detail=exc.detail,
-            retryable=False,
-        )
-        write_failure_file(
-            HarnessFailure(
-                domain=FailureDomain.ENVIRONMENT,
-                stage=HarnessStage.CAPTURING_SITE,
-                code=exc.code.value,
-                message=exc.detail,
-                retryable=False,
-            ),
-            destination,
-        )
-        raise
-
-    capture_dir = destination / "url-gym-capture"
-    if isinstance(raw_capture, SiteBlueprint):
-        blueprint = raw_capture
-    elif (
-        isinstance(raw_capture, tuple)
-        and len(raw_capture) == 2
-        and isinstance(raw_capture[0], SiteBlueprint)
-    ):
-        blueprint = raw_capture[0]
-        capture_dir = Path(raw_capture[1])
-    elif isinstance(raw_capture, Mapping) and "blueprint" in raw_capture:
-        raw_bp = raw_capture["blueprint"]
-        blueprint = (
-            raw_bp
-            if isinstance(raw_bp, SiteBlueprint)
-            else SiteBlueprint.model_validate(raw_bp)
-        )
-        raw_dir = (
-            raw_capture.get("capture_dir")
-            or raw_capture.get("blobs_dir")
-            or raw_capture.get("root")
-        )
-        if raw_dir:
-            capture_dir = Path(raw_dir)
-    elif hasattr(raw_capture, "blueprint"):
-        raw_bp = raw_capture.blueprint
-        blueprint = (
-            raw_bp
-            if isinstance(raw_bp, SiteBlueprint)
-            else SiteBlueprint.model_validate(raw_bp)
-        )
-        raw_dir = (
-            getattr(raw_capture, "capture_dir", None)
-            or getattr(raw_capture, "blobs_dir", None)
-            or getattr(raw_capture, "root", None)
-        )
-        if raw_dir:
-            capture_dir = Path(raw_dir)
-    else:
-        blueprint = SiteBlueprint.model_validate(raw_capture)
-
-    emit(
-        "harness.stage.completed",
-        "capturing_site",
-        status=0,
-        states=len(blueprint.states),
-        exchanges=len(blueprint.exchanges),
-        origins=len(blueprint.origins),
-    )
-
-    # 2. classifying_site
-    emit("harness.stage.started", "classifying_site", requested_mode=website.mode)
-    requested_mode = UrlGymMode(website.mode)
-    decision = await _await_if_needed(classify_fn(blueprint, requested_mode))
-    contract = await _await_if_needed(synth_fn(blueprint, decision))
-    contract_payload = (
-        contract.model_dump(mode="json")
-        if hasattr(contract, "model_dump")
-        else dict(contract)
-    )
-    write_json_atomic(destination / "contract.json", contract_payload)
-    track = (
-        decision.track
-        if isinstance(decision.track, UrlGymTrack)
-        else UrlGymTrack(str(decision.track))
-    )
-    needs_replay_compile = track in (UrlGymTrack.REPLAY, UrlGymTrack.HYBRID)
-
-    # 3. compiling_replay (when REPLAY or HYBRID)
-    compile_result: Any = None
-    if needs_replay_compile:
-        emit(
-            "harness.stage.completed",
-            "classifying_site",
-            status=0,
-            track=track.value,
-            reasons=list(getattr(decision, "reasons", ()) or ()),
-        )
-        emit("harness.stage.started", "compiling_replay", track=track.value)
-        compile_result = await _await_if_needed(
-            compile_fn(blueprint, decision, destination, capture_dir, job)
-        )
-
-    provenance = _format_website_provenance(blueprint, decision, compile_result)
-
-    target_host = (urlsplit(blueprint.target_url).hostname or "").lower()
-    canonical_host = _slug_simulated_site_host(
-        blueprint.canonical_slug, target_host or "site"
-    )
-    default_aliases: dict[str, str] = {}
-    for origin in blueprint.origins:
-        host = (origin.host or "").strip().lower()
-        if host and host not in default_aliases:
-            default_aliases[host] = canonical_host
-    if target_host and target_host not in default_aliases:
-        default_aliases[target_host] = canonical_host
-
-    browser_determinism = _extract_attr_or_key(
-        compile_result, "browser_determinism"
-    ) or {
-        "capture_epoch_ms": int(blueprint.capture_epoch_ms),
-        "seed": int(blueprint.prng_seed) & 0xFFFFFFFF,
-        "timezone": DEFAULT_TIMEZONE,
-        "locale": DEFAULT_LOCALE,
-    }
-    browser_first_page = (
-        _extract_attr_or_key(compile_result, "browser_first_page")
-        or blueprint.target_url
-    )
-
-    url_gym_meta: dict[str, Any] = {
-        "track": provenance["track"],
-        "mode": website.mode,
-        "target_url": provenance["target_url"],
-        "canonical_slug": blueprint.canonical_slug,
-        "capture_epoch_ms": provenance["capture_epoch_ms"],
-        "archive_digest": provenance["archive_digest"],
-        "origins_count": len(provenance["origins"]),
-        "origins": list(provenance["origins"]),
-        "states": provenance["states"],
-        "exchanges": provenance["exchanges"],
-        "miss_rate": provenance["miss_rate"],
-        "structural_score": provenance["structural_score"],
-        "reasons": list(provenance["reasons"]),
-    }
-    extra_url_gym = _extract_attr_or_key(compile_result, "url_gym")
-    if isinstance(extra_url_gym, Mapping):
-        url_gym_meta.update(dict(extra_url_gym))
-
-    meta = getattr(job, "metadata", None)
-    if isinstance(meta, dict):
-        meta["browser_determinism"] = dict(browser_determinism)
-        meta["browser_first_page"] = str(browser_first_page)
-        meta["browser_local_world"] = True
-        meta["url_gym"] = url_gym_meta
-        meta.pop("remote_browser", None)
-        if meta.get("browser_egress_policy") not in (None, "strict"):
-            meta.pop("browser_egress_policy", None)
-        if needs_replay_compile:
-            simulated_sites = _extract_attr_or_key(
-                compile_result, "simulated_sites"
-            ) or [canonical_host]
-            site_host_aliases = (
-                _extract_attr_or_key(compile_result, "site_host_aliases")
-                or default_aliases
-            )
-            meta["simulated_sites"] = list(simulated_sites)
-            meta["site_host_aliases"] = {
-                str(k): str(v) for k, v in dict(site_host_aliases).items()
-            }
-        if hasattr(job, "model_dump_json"):
-            (destination / "job.json").write_text(
-                job.model_dump_json(indent=2) + "\n", encoding="utf-8"
-            )
-
-    provenance_path = destination / "generic-harness" / URL_GYM_PROVENANCE_FILENAME
-    write_json_atomic(provenance_path, provenance)
-
-    if needs_replay_compile:
-        emit(
-            "harness.stage.completed",
-            "compiling_replay",
-            status=0,
-            track=track.value,
-            archive_digest=provenance["archive_digest"],
-        )
-    else:
-        emit(
-            "harness.stage.completed",
-            "classifying_site",
-            status=0,
-            track=track.value,
-            reasons=list(getattr(decision, "reasons", ()) or ()),
-        )
-
-    return {
-        "blueprint": blueprint,
-        "decision": decision,
-        "contract": contract,
-        "compile_result": compile_result,
-        "provenance": provenance,
-        "provenance_path": provenance_path,
-    }
-
-
 async def _auto(args: argparse.Namespace) -> int:
     """Take one source connection through every stage without operator messages.
 
@@ -1888,11 +1374,13 @@ async def _auto(args: argparse.Namespace) -> int:
     _AUTO_EVENT_SINK = emit_model_event
 
     now = time.time()
+    from .visual_evidence import _strip_url_secrets
+
     session_kind = (
         "website" if is_website_job else getattr(args, "kind", "repo")
     )
     session_source = (
-        job.source.website.url
+        _strip_url_secrets(job.source.website.url)
         if is_website_job and job.source.website is not None
         else str(source)
     )
@@ -2057,15 +1545,32 @@ async def _auto(args: argparse.Namespace) -> int:
     try:
         if is_website_job:
             from .url_gym.blueprint import CaptureFailureError
+            from .url_gym.pipeline import run_website_capture_pipeline
 
+            raw_target_secrets = getattr(args, "target_secrets", None)
+            secrets_path = Path(raw_target_secrets) if raw_target_secrets else None
             try:
-                await _run_website_capture_pipeline(job, destination, emit=emit)
-            except CaptureFailureError as exc:
-                print(
-                    f"\nautomatic run stopped: capturing_site failed ({exc.code.value}): {exc.detail}",
-                    file=sys.stderr,
+                await run_website_capture_pipeline(
+                    job,
+                    destination,
+                    emit=emit,
+                    secrets_path=secrets_path,
                 )
+            except (CaptureFailureError, ReleaseError) as exc:
+                print(f"\nautomatic run stopped: {exc}", file=sys.stderr)
                 return EXIT_REFUSED
+            except (ValueError, RuntimeError) as exc:
+                msg = str(exc)
+                if msg.startswith(
+                    (
+                        "url_gym_mode_infeasible:",
+                        "website_capture_requires_remote_browser:",
+                        "website_auth_secret_",
+                    )
+                ):
+                    print(f"\nautomatic run stopped: {msg}", file=sys.stderr)
+                    return EXIT_REFUSED
+                raise
             from .browser_environment import refuse_saved_contract
 
             refusal = refuse_saved_contract(

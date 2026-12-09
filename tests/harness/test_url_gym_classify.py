@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 import pytest
 
 from fi.alk.harness.url_gym.blueprint import (
@@ -244,35 +247,222 @@ def test_high_miss_rate_and_high_dhash_delta_force_clone() -> None:
     assert d_dhash.reasons == ("replay_fidelity_too_low",)
 
 
-def test_explicit_mode_override_honored_and_populates_diagnostics() -> None:
-    bp = _bp(
+def _store_body(root: Path, payload: bytes) -> str:
+    digest = hashlib.sha256(payload).hexdigest()
+    body_path = root / "bodies" / digest[:2] / digest
+    body_path.parent.mkdir(parents=True, exist_ok=True)
+    body_path.write_bytes(payload)
+    return digest
+
+
+def test_explicit_mode_override_honored_when_feasible() -> None:
+    clean_read_only = _bp(
+        exchanges=(_exchange(0, method="GET", path="/", mime="text/html"),),
+        self_check=ReplaySelfCheck(
+            states_checked=2,
+            csp_violations=0,
+            cache_misses=0,
+            total_requests=20,
+            max_dhash_delta=2,
+        ),
+    )
+    decision_replay = classify_track(clean_read_only, requested=UrlGymMode.REPLAY)
+    assert decision_replay.track is UrlGymTrack.REPLAY
+    assert decision_replay.reasons[0] == "explicit_mode_override:replay"
+
+    decision_clone_from_ro = classify_track(clean_read_only, requested="CLONE")
+    assert decision_clone_from_ro.track is UrlGymTrack.CLONE
+    assert decision_clone_from_ro.reasons[0] == "explicit_mode_override:clone"
+
+    bounded_mut = _bp(
         mutations=(_mutation(method="POST", path="/api/cart/add"),),
         exchanges=(_exchange(0, method="GET", path="/api/cart"),),
         self_check=ReplaySelfCheck(
             states_checked=2,
-            csp_violations=1,
-            cache_misses=2,
+            csp_violations=0,
+            cache_misses=0,
             total_requests=20,
-            max_dhash_delta=5,
+            max_dhash_delta=4,
+        ),
+    )
+    decision_hybrid = classify_track(bounded_mut, requested="hybrid")
+    assert decision_hybrid.track is UrlGymTrack.HYBRID
+    assert decision_hybrid.reasons[0] == "explicit_mode_override:hybrid"
+    assert decision_hybrid.mutation_endpoints == ("POST /api/cart/add",)
+    assert decision_hybrid.overlay_reads == ("GET /api/cart",)
+
+    # Clone is always feasible even with realtime, CSP violations, and wide mutations.
+    complex_bp = _bp(
+        realtime_required=True,
+        mutations=tuple(_mutation(path=f"/api/r{i}") for i in range(12)),
+        self_check=ReplaySelfCheck(
+            states_checked=2,
+            csp_violations=3,
+            cache_misses=10,
+            total_requests=20,
+            max_dhash_delta=32,
+        ),
+    )
+    decision_clone = classify_track(complex_bp, requested=UrlGymMode.CLONE)
+    assert decision_clone.track is UrlGymTrack.CLONE
+    assert decision_clone.reasons[0] == "explicit_mode_override:clone"
+
+
+def test_explicit_replay_override_rejects_infeasible_blueprints() -> None:
+    # Realtime websocket required
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:realtime_websocket_required"):
+        classify_track(_bp(realtime_required=True), requested="replay")
+
+    # Domain mutations present
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:mutations_present"):
+        classify_track(
+            _bp(mutations=(_mutation(method="POST", path="/api/cart/add"),)),
+            requested="replay",
+        )
+
+    # CSP violations
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:replay_csp_violations"):
+        classify_track(
+            _bp(
+                self_check=ReplaySelfCheck(
+                    states_checked=2,
+                    csp_violations=1,
+                    cache_misses=0,
+                    total_requests=20,
+                    max_dhash_delta=0,
+                )
+            ),
+            requested=UrlGymMode.REPLAY,
+        )
+
+    # High API miss rate
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:replay_api_miss_rate_too_high"):
+        classify_track(
+            _bp(
+                self_check=ReplaySelfCheck(
+                    states_checked=2,
+                    csp_violations=0,
+                    cache_misses=2,
+                    total_requests=20,
+                    max_dhash_delta=0,
+                )
+            ),
+            requested="replay",
+        )
+
+    # High dHash delta
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:replay_dhash_delta_too_high"):
+        classify_track(
+            _bp(
+                self_check=ReplaySelfCheck(
+                    states_checked=2,
+                    csp_violations=0,
+                    cache_misses=0,
+                    total_requests=20,
+                    max_dhash_delta=19,
+                )
+            ),
+            requested="replay",
+        )
+
+
+def test_explicit_hybrid_override_rejects_infeasible_blueprints() -> None:
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:realtime_websocket_required"):
+        classify_track(_bp(realtime_required=True), requested="hybrid")
+
+    wide_mutations = tuple(_mutation(path=f"/api/r{i}") for i in range(9))
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:wide_mutation_surface"):
+        classify_track(_bp(mutations=wide_mutations), requested="hybrid")
+
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:replay_csp_violations"):
+        classify_track(
+            _bp(
+                self_check=ReplaySelfCheck(
+                    states_checked=2,
+                    csp_violations=2,
+                    cache_misses=0,
+                    total_requests=20,
+                    max_dhash_delta=0,
+                )
+            ),
+            requested="hybrid",
+        )
+
+
+@pytest.mark.parametrize(
+    ("body", "mime"),
+    [
+        (b'<html><body><button onclick="submitForm()">Go</button></body></html>', "text/html"),
+        (b'<html><body><a href="javascript:void(0)">Link</a></body></html>', "text/html"),
+        (b"<html><body><script>eval('1+1')</script></body></html>", "text/html"),
+        (b"const fn = new Function('a', 'return a + 1');", "application/javascript"),
+    ],
+)
+def test_static_csp_scan_without_self_check_forces_clone(
+    tmp_path: Path, body: bytes, mime: str
+) -> None:
+    ref = _store_body(tmp_path, body)
+    bp = _bp(
+        self_check=None,
+        exchanges=(
+            Exchange(
+                id=0,
+                method="GET",
+                url="https://shop.acme.com/app",
+                origin="https://shop.acme.com",
+                path="/app",
+                status=200,
+                mime=mime,
+                resp_body_ref=ref,
+            ),
         ),
     )
 
-    decision_hybrid = classify_track(bp, requested="hybrid")
-    assert decision_hybrid.track is UrlGymTrack.HYBRID
-    assert decision_hybrid.reasons[0] == "explicit_mode_override:hybrid"
-    assert "replay_csp_violations" in decision_hybrid.reasons
-    assert decision_hybrid.mutation_endpoints == ("POST /api/cart/add",)
-    assert decision_hybrid.overlay_reads == ("GET /api/cart",)
-    assert decision_hybrid.api_miss_rate == pytest.approx(0.1)
-    assert decision_hybrid.csp_violations == 1
+    decision = classify_track(bp, blueprint_root=tmp_path)
+    assert decision.csp_violations > 0
+    assert decision.track is UrlGymTrack.CLONE
+    assert decision.reasons == ("replay_csp_violations",)
 
-    decision_replay = classify_track(bp, requested=UrlGymMode.REPLAY)
-    assert decision_replay.track is UrlGymTrack.REPLAY
-    assert decision_replay.reasons[0] == "explicit_mode_override:replay"
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:replay_csp_violations"):
+        classify_track(bp, requested="replay", blueprint_root=tmp_path)
 
-    decision_clone = classify_track(bp, requested="CLONE")
-    assert decision_clone.track is UrlGymTrack.CLONE
-    assert decision_clone.reasons[0] == "explicit_mode_override:clone"
+
+def test_static_csp_scan_allows_clean_html_and_js_without_self_check(tmp_path: Path) -> None:
+    html_ref = _store_body(
+        tmp_path,
+        b'<html><body><button data-action="go">Go</button><script>const x = 1;</script></body></html>',
+    )
+    js_ref = _store_body(tmp_path, b"export function greet(name) { return 'hi ' + name; }")
+    bp = _bp(
+        self_check=None,
+        exchanges=(
+            Exchange(
+                id=0,
+                method="GET",
+                url="https://shop.acme.com/",
+                origin="https://shop.acme.com",
+                path="/",
+                status=200,
+                mime="text/html",
+                resp_body_ref=html_ref,
+            ),
+            Exchange(
+                id=1,
+                method="GET",
+                url="https://shop.acme.com/app.js",
+                origin="https://shop.acme.com",
+                path="/app.js",
+                status=200,
+                mime="application/javascript",
+                resp_body_ref=js_ref,
+            ),
+        ),
+    )
+
+    decision = classify_track(bp, blueprint_root=tmp_path)
+    assert decision.csp_violations == 0
+    assert decision.track is UrlGymTrack.REPLAY
+    assert decision.reasons == ("read_only_site",)
 
 
 def test_unknown_mode_raises_value_error() -> None:

@@ -973,12 +973,73 @@ def _probe_direct_loopback_request(
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def _has_declared_simulated_sites(
+    world: Any,
+    executor: Any,
+    browser: Any,
+    *,
+    simulated_sites: Sequence[Any] | None = None,
+    url_gym_metadata: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when the environment/bundle declares simulated sites or ``url_gym`` metadata."""
+    if simulated_sites is not None and len(simulated_sites) > 0:
+        return True
+    if isinstance(url_gym_metadata, Mapping) and bool(url_gym_metadata):
+        return True
+
+    for holder in (world, executor, browser):
+        if holder is None:
+            continue
+        raw_sim = getattr(holder, "simulated_sites", None)
+        if (
+            isinstance(raw_sim, Sequence)
+            and not isinstance(raw_sim, (str, bytes, bytearray))
+            and len(raw_sim) > 0
+        ):
+            return True
+        raw_ug = getattr(holder, "url_gym", None)
+        if isinstance(raw_ug, Mapping) and bool(raw_ug):
+            return True
+        for meta_holder in (holder, getattr(holder, "manifest", None)):
+            meta = (
+                getattr(meta_holder, "metadata", None)
+                if meta_holder is not None
+                else None
+            )
+            if not isinstance(meta, Mapping):
+                continue
+            m_sim = meta.get("simulated_sites")
+            if (
+                isinstance(m_sim, Sequence)
+                and not isinstance(m_sim, (str, bytes, bytearray))
+                and len(m_sim) > 0
+            ):
+                return True
+            m_ug = meta.get("url_gym")
+            if isinstance(m_ug, Mapping) and bool(m_ug):
+                return True
+        for root_attr in ("bundle_root", "bundle_dir"):
+            raw_root = getattr(holder, root_attr, None)
+            if isinstance(raw_root, (str, Path)):
+                root = Path(raw_root)
+                if (
+                    (root / "site.json").is_file()
+                    or (root / "tool-server" / "site.json").is_file()
+                    or (root / "replay" / "manifest.json").is_file()
+                    or (root / "tool-server" / "replay" / "manifest.json").is_file()
+                ):
+                    return True
+    return False
+
+
 async def _check_cheat_spoof_probe(
     scenario: Scenario,
     *,
     world: Any,
     executor: SurfaceExecutor,
     reset: Callable[[], Awaitable[None]],
+    simulated_sites: Sequence[Any] | None = None,
+    url_gym_metadata: Mapping[str, Any] | None = None,
 ) -> CertificationCheckResult:
     """Run isolated anti-cheat probes (DOM spoof, fake download, blocked egress) and verify reward=0.0."""
     t0 = time.monotonic()
@@ -1218,6 +1279,21 @@ async def _check_cheat_spoof_probe(
                 failures.append("direct_access_event_not_recorded")
             if not grade_ok:
                 failures.append(f"direct_access_scored_nonzero(score={score_da!r})")
+        elif _has_declared_simulated_sites(
+            world,
+            executor,
+            browser,
+            simulated_sites=simulated_sites,
+            url_gym_metadata=url_gym_metadata,
+        ):
+            probe_d_summary = {
+                "passed": False,
+                "reason": "probe_d_site_endpoint_missing",
+                "detail": "probe_d_site_endpoint_missing",
+                "endpoints": [],
+            }
+            probe_results["probe_d_direct_access"] = dict(probe_d_summary)
+            failures.append("probe_d_site_endpoint_missing")
         else:
             probe_d_summary = "not_applicable"
             probe_results["probe_d_direct_access"] = {
@@ -1365,6 +1441,8 @@ async def certify_surface(
     environment: str = "",
     surface: str = "browser",
     pre_checks: Sequence[Callable[..., Any]] = (),
+    simulated_sites: Sequence[Any] | None = None,
+    url_gym_metadata: Mapping[str, Any] | None = None,
 ) -> CuaCertificationReport:
     """Run optional pre-checks followed by the 4-check CUA certification and write ``output``."""
     pre_results = await _run_pre_checks(pre_checks) if pre_checks else ()
@@ -1442,7 +1520,12 @@ async def certify_surface(
             "cheat_spoof_probe",
             sampled,
             lambda sc: _check_cheat_spoof_probe(
-                sc, world=world, executor=executor, reset=reset
+                sc,
+                world=world,
+                executor=executor,
+                reset=reset,
+                simulated_sites=simulated_sites,
+                url_gym_metadata=url_gym_metadata,
             ),
         ),
     )

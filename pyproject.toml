@@ -57,6 +57,7 @@ dependencies = [
   "pandas>=2.0.0",
   # 2.11+: ConfigDict(serialize_by_alias=True) in bindings.py; JsonValue (2.5+) and SkipJsonSchema (2.2+)
   "pydantic>=2.11,<3",
+  "publicsuffixlist>=1.0.0",
   "python-dotenv>=1.0.0",
   "pyyaml>=6.0",
   "requests>=2.32.5,<3",

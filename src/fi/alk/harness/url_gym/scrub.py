@@ -8,19 +8,23 @@ forking secret-shape scanners.
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
+import html
 import json
 import os
 import re
 import stat
 import threading
-from collections.abc import Mapping, Sequence
+import zlib
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import (
     parse_qsl,
     quote,
     quote_plus,
+    unquote_to_bytes,
     urlencode,
     urlsplit,
     urlunsplit,
@@ -32,7 +36,10 @@ from ..releases import ReleaseError
 from ..visual_evidence import _strip_url_secrets
 
 MIN_SCAN_SECRET_LEN = 4
+MIN_INLINE_SECRET_LEN = 8
 _DEFAULT_SCAN_CHUNK_BYTES = 256 * 1024
+_MAX_GZIP_SCAN_BYTES = 64 * 1024 * 1024
+_GZIP_MAGIC = b"\x1f\x8b"
 
 _JWT_RE = re.compile(
     r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"
@@ -66,6 +73,18 @@ _CARD_CANDIDATE_RE = re.compile(r"(?<![0-9A-Za-z])(?:\d[ -]?){12,18}\d(?![0-9A-Z
 _INLINE_URL_RE = re.compile(r"https?://[^\s\"'<>`()]+", re.IGNORECASE)
 
 _PERCENT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
+_HTML_AMP_RE = re.compile(r"&amp;", re.IGNORECASE)
+_HTML_ENTITY_BYTES_RE = re.compile(
+    rb"&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|(amp|lt|gt|quot|apos));"
+)
+_JSON_ESCAPE_BYTES_RE = re.compile(rb"\\(?:u([0-9a-fA-F]{4})|(/|\"|\\))")
+_HTML_NAMED_ENTITIES: dict[bytes, bytes] = {
+    b"amp": b"&",
+    b"lt": b"<",
+    b"gt": b">",
+    b"quot": b'"',
+    b"apos": b"'",
+}
 
 _SENSITIVE_QUERY_KEYS = frozenset(
     {
@@ -178,28 +197,41 @@ def _passes_luhn(digits: str) -> bool:
 
 
 def _secret_encoded_forms(secret: str) -> list[str]:
-    """Return all encoded string representations of ``secret`` to scrub or scan."""
+    """Return encoded string representations of ``secret`` for inline scrubbing."""
     if not secret:
         return []
     forms: list[str] = [secret]
+
+    def _add(val: str) -> None:
+        if val and val not in forms:
+            forms.append(val)
+
     q_strict = quote(secret, safe="")
     q_plus = quote_plus(secret)
-    for variant in (q_strict, q_plus):
-        if variant and variant not in forms:
-            forms.append(variant)
+    q_js_component = quote(secret, safe="-_.!~*'()")
+    for variant in (q_strict, q_plus, q_js_component):
+        _add(variant)
         lower_pct = _PERCENT_HEX_RE.sub(lambda m: m.group(0).lower(), variant)
-        if lower_pct and lower_pct not in forms:
-            forms.append(lower_pct)
+        _add(lower_pct)
+
+    html_escaped = html.escape(secret, quote=True)
+    _add(html_escaped)
+    if "&#x27;" in html_escaped:
+        _add(html_escaped.replace("&#x27;", "&#39;"))
+
+    if "/" in secret:
+        _add(secret.replace("/", r"\/"))
+    json_inner = json.dumps(secret, ensure_ascii=False)[1:-1]
+    _add(json_inner)
 
     raw_bytes = secret.encode("utf-8")
     b64_std = base64.b64encode(raw_bytes).decode("ascii")
     b64_url = base64.urlsafe_b64encode(raw_bytes).decode("ascii")
     for b64_val in (b64_std, b64_url):
-        if b64_val and b64_val not in forms:
-            forms.append(b64_val)
+        _add(b64_val)
         unpadded = b64_val.rstrip("=")
-        if len(unpadded) >= 6 and unpadded not in forms:
-            forms.append(unpadded)
+        if len(unpadded) >= 6:
+            _add(unpadded)
     return forms
 
 
@@ -285,8 +317,12 @@ class ScrubContext:
         self._card_map: dict[str, str] = {}
         self._jwt_map: dict[str, str] = {}
         # Pre-assign deterministic placeholders for declared vault secrets and their encodings.
+        # Only secrets of length >= MIN_INLINE_SECRET_LEN (8) are eligible for inline substring
+        # replacement so short tokens like "admin" do not rewrite unrelated paths such as "/admin/panel".
         self._secret_replacements: list[tuple[str, str]] = []
         for secret in self._secret_values:
+            if len(secret) < MIN_INLINE_SECRET_LEN:
+                continue
             placeholder = self._secret_placeholder_unlocked(secret)
             for form in _secret_encoded_forms(secret):
                 self._secret_replacements.append((form, placeholder))
@@ -643,50 +679,18 @@ class ScrubContext:
             }
         if isinstance(node, list):
             return [self.scrub_json_value(item, key=key) for item in node]
-        if isinstance(node, (int, float)) and not isinstance(node, bool):
-            text = str(node)
-            if key and named_secret(key, node):
-                return self.secret_placeholder(text)
-            if isinstance(node, int) and _passes_luhn(text):
-                with self._lock:
-                    return self._card_placeholder_unlocked(text)
-            scrubbed = self._replace_declared_secrets_unlocked(text)
-            if scrubbed != text:
-                return scrubbed
-            return node
+        # Keep JSON numbers (int/float), booleans, and None untouched so IDs,
+        # timestamps, and numeric metrics are never converted into strings.
         return node
 
 
-def scrub_url(
-    url: str,
-    scrub_ctx: ScrubContext | None = None,
-    *,
-    strip_query: bool = False,
-) -> str:
-    """Scrub secrets from a URL, reusing ``visual_evidence._strip_url_secrets``.
-
-    When ``strip_query=True``, delegates directly to ``_strip_url_secrets`` (removing
-    userinfo, query, and fragment). When ``strip_query=False`` (default for captured
-    exchanges), strips userinfo and fragment via ``_strip_url_secrets`` while keeping
-    non-secret query parameters and deterministically replacing secret query values.
-    """
-    if not url or url.startswith("about:"):
-        return url
-    base = _strip_url_secrets(url)
-    if strip_query or base == "<invalid-url>":
-        return base
-    ctx = scrub_ctx if scrub_ctx is not None else ScrubContext()
-    try:
-        parts = urlsplit(url)
-        base_parts = urlsplit(base)
-    except ValueError:
-        return "<invalid-url>"
-
-    scrubbed_path = ctx.scrub_text(base_parts.path, _scrub_inline_urls=False)
-    if not parts.query:
-        return urlunsplit((base_parts.scheme, base_parts.netloc, scrubbed_path, "", ""))
-
-    pairs = parse_qsl(parts.query, keep_blank_values=True)
+def _scrub_query_string(query: str, ctx: ScrubContext) -> str:
+    """Scrub a URL query string while preserving HTML-escaped ``&amp;`` separators."""
+    if not query:
+        return ""
+    uses_html_amp = _HTML_AMP_RE.search(query) is not None
+    raw_query = _HTML_AMP_RE.sub("&", query) if uses_html_amp else query
+    pairs = parse_qsl(raw_query, keep_blank_values=True)
     scrubbed_pairs: list[tuple[str, str]] = []
     for k, v in pairs:
         lower_k = k.strip().lower()
@@ -707,7 +711,70 @@ def scrub_url(
                 )
             )
     new_query = urlencode(scrubbed_pairs, doseq=True)
-    return urlunsplit((base_parts.scheme, base_parts.netloc, scrubbed_path, new_query, ""))
+    if uses_html_amp:
+        return new_query.replace("&", "&amp;")
+    return new_query
+
+
+def _scrub_fragment(fragment: str, ctx: ScrubContext) -> str:
+    """Preserve benign URL fragments (e.g. ``#top``) while scrubbing secret/PII fragments."""
+    if not fragment:
+        return ""
+    if "?" in fragment:
+        frag_path, frag_query = fragment.split("?", 1)
+        return (
+            f"{ctx.scrub_text(frag_path, _scrub_inline_urls=False)}"
+            f"?{_scrub_query_string(frag_query, ctx)}"
+        )
+    if "=" in fragment:
+        raw_frag = _HTML_AMP_RE.sub("&", fragment)
+        pairs = parse_qsl(raw_frag, keep_blank_values=True)
+        has_sensitive = any(
+            v
+            and (
+                _is_csrf_form_key(k.strip().lower())
+                or k.strip().lower() in _SENSITIVE_QUERY_KEYS
+                or named_secret(k, v)
+            )
+            for k, v in pairs
+        )
+        if has_sensitive:
+            return _scrub_query_string(fragment, ctx)
+    return ctx.scrub_text(fragment, _scrub_inline_urls=False)
+
+
+def scrub_url(
+    url: str,
+    scrub_ctx: ScrubContext | None = None,
+    *,
+    strip_query: bool = False,
+) -> str:
+    """Scrub secrets from a URL, reusing ``visual_evidence._strip_url_secrets``.
+
+    When ``strip_query=True``, delegates directly to ``_strip_url_secrets`` (removing
+    userinfo, query, and fragment). When ``strip_query=False`` (default for captured
+    exchanges), strips userinfo via ``_strip_url_secrets`` while keeping non-secret
+    query parameters (including HTML-escaped ``&amp;`` separators) and benign
+    fragments, and deterministically replacing secret values.
+    """
+    if not url or url.startswith("about:"):
+        return url
+    base = _strip_url_secrets(url)
+    if strip_query or base == "<invalid-url>":
+        return base
+    ctx = scrub_ctx if scrub_ctx is not None else ScrubContext()
+    try:
+        parts = urlsplit(url)
+        base_parts = urlsplit(base)
+    except ValueError:
+        return "<invalid-url>"
+
+    scrubbed_path = ctx.scrub_text(base_parts.path, _scrub_inline_urls=False)
+    new_query = _scrub_query_string(parts.query, ctx) if parts.query else ""
+    new_fragment = _scrub_fragment(parts.fragment, ctx) if parts.fragment else ""
+    return urlunsplit(
+        (base_parts.scheme, base_parts.netloc, scrubbed_path, new_query, new_fragment)
+    )
 
 
 def scrub_exchange_headers(
@@ -880,6 +947,8 @@ def _scrub_binary_secrets(data: bytes, ctx: ScrubContext) -> bytes:
         return data
     out = data
     for secret in ctx.secret_values:
+        if len(secret) < MIN_INLINE_SECRET_LEN:
+            continue
         placeholder = ctx.secret_placeholder(secret).encode("ascii")
         for form in _secret_encoded_forms(secret):
             needle = form.encode("utf-8")
@@ -888,46 +957,279 @@ def _scrub_binary_secrets(data: bytes, ctx: ScrubContext) -> bytes:
     return out
 
 
-def _build_scan_needles(secret_values: Sequence[str]) -> tuple[bytes, ...]:
-    """Build deduplicated UTF-8 byte needles for every non-empty secret (len >= 4)."""
+def _b64_alignment_needles(raw_bytes: bytes) -> list[bytes]:
+    """Return invariant base64 & urlsafe-base64 slices for all 3 byte alignment offsets (0, 1, 2).
+
+    For a secret of length L embedded at byte offset `pad` (mod 3) inside a larger binary blob:
+    - pad=0: prefix aligns on a 3-byte boundary; chars [0 : (8*L)//6] depend solely on `raw_bytes`.
+    - pad=1: first 2 chars mix with the preceding byte; chars [2 : (8*(1+L))//6] depend solely on `raw_bytes`.
+    - pad=2: first 3 chars mix with the preceding 2 bytes; chars [3 : (8*(2+L))//6] depend solely on `raw_bytes`.
+    """
+    n = len(raw_bytes)
+    if n < MIN_SCAN_SECRET_LEN:
+        return []
+    out: list[bytes] = []
+    for encoder in (base64.b64encode, base64.urlsafe_b64encode):
+        for pad, drop in ((0, 0), (1, 2), (2, 3)):
+            encoded = encoder(b"\x00" * pad + raw_bytes)
+            end = (8 * (pad + n)) // 6
+            piece = encoded[drop:end]
+            if len(piece) >= MIN_SCAN_SECRET_LEN and piece not in out:
+                out.append(piece)
+    return out
+
+
+def _build_scan_needles(
+    secret_values: Sequence[str],
+) -> tuple[tuple[bytes, ...], tuple[bytes, ...]]:
+    """Build comprehensive UTF-8 byte needles and raw/case needles for every secret (len >= 4).
+
+    Returns ``(all_needles, raw_case_needles)`` covering raw, case variants, URL percent-encoding
+    (``quote``, ``quote_plus``, JS ``encodeURIComponent``/``encodeURI``, full percent-encoding in
+    upper and lower hex), HTML decimal/hex/named entities, JSON ``\\uXXXX`` and ``\\/`` escapes,
+    and standard + urlsafe base64 at all 3 byte alignment offsets (0, 1, 2).
+    """
     needles: list[bytes] = []
     seen: set[bytes] = set()
+    raw_needles: list[bytes] = []
+    raw_seen: set[bytes] = set()
+
+    def _add(b: bytes) -> None:
+        if len(b) >= MIN_SCAN_SECRET_LEN and b not in seen:
+            seen.add(b)
+            needles.append(b)
+
+    def _add_str(s: str) -> None:
+        if s:
+            _add(s.encode("utf-8"))
+
+    def _add_raw(s: str) -> None:
+        b = s.encode("utf-8")
+        if len(b) >= MIN_SCAN_SECRET_LEN and b not in raw_seen:
+            raw_seen.add(b)
+            raw_needles.append(b)
+        _add(b)
+
     for raw in secret_values:
         if not isinstance(raw, str) or len(raw) < MIN_SCAN_SECRET_LEN:
             continue
-        for form in _secret_encoded_forms(raw):
-            b = form.encode("utf-8")
-            if len(b) >= MIN_SCAN_SECRET_LEN and b not in seen:
-                seen.add(b)
-                needles.append(b)
-    return tuple(needles)
+        case_variants: list[str] = [raw]
+        for cv in (raw.upper(), raw.lower()):
+            if cv and cv not in case_variants:
+                case_variants.append(cv)
+
+        for idx, variant in enumerate(case_variants):
+            _add_raw(variant)
+            vb = variant.encode("utf-8")
+
+            # Standard inline encoded forms (quote, quote_plus, encodeURIComponent, %xx, b64, html.escape, JSON).
+            for form in _secret_encoded_forms(variant):
+                _add_str(form)
+
+            # JS encodeURI and full byte-by-byte percent encoding (upper and lower hex).
+            q_uri = quote(variant, safe=";/?:@&=+$,#-_.!~*'()")
+            _add_str(q_uri)
+            _add_str(_PERCENT_HEX_RE.sub(lambda m: m.group(0).lower(), q_uri))
+            _add_str("".join(f"%{byte:02X}" for byte in vb))
+            _add_str("".join(f"%{byte:02x}" for byte in vb))
+
+            # HTML decimal and hex entity encodings (lower and upper hex).
+            _add_str("".join(f"&#{ord(ch)};" for ch in variant))
+            _add_str("".join(f"&#x{ord(ch):x};" for ch in variant))
+            _add_str("".join(f"&#x{ord(ch):X};" for ch in variant))
+            _add_str("".join(f"&#X{ord(ch):X};" for ch in variant))
+
+            # JSON unicode (\uXXXX lower & upper) and escaped slash (\/) variants.
+            if "/" in variant:
+                _add_str(variant.replace("/", r"\/"))
+            _add_str("".join(f"\\u{ord(ch):04x}" for ch in variant))
+            _add_str("".join(f"\\u{ord(ch):04X}" for ch in variant))
+
+            # Base64 & urlsafe base64 at all 3 byte alignment offsets (0, 1, 2).
+            if idx == 0 or len(vb) >= 6:
+                for b64_piece in _b64_alignment_needles(vb):
+                    _add(b64_piece)
+
+    return tuple(needles), tuple(raw_needles)
+
+
+def _decode_html_entities_bytes(window: bytes) -> bytes:
+    """Decode ASCII decimal/hex/named HTML entities inside ``window`` for leak detection."""
+
+    def _repl(match: re.Match[bytes]) -> bytes:
+        dec_digits, hex_digits, named = match.group(1), match.group(2), match.group(3)
+        if named is not None:
+            return _HTML_NAMED_ENTITIES.get(named, match.group(0))
+        try:
+            cp = int(dec_digits, 10) if dec_digits is not None else int(hex_digits, 16)
+        except ValueError:
+            return match.group(0)
+        if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+            return chr(cp).encode("utf-8")
+        return match.group(0)
+
+    return _HTML_ENTITY_BYTES_RE.sub(_repl, window)
+
+
+def _decode_json_escapes_bytes(window: bytes) -> bytes:
+    """Decode JSON ``\\uXXXX``, ``\\/``, ``\\"``, and ``\\\\`` escapes inside ``window``."""
+
+    def _repl(match: re.Match[bytes]) -> bytes:
+        hex_digits, simple = match.group(1), match.group(2)
+        if simple is not None:
+            return simple
+        try:
+            cp = int(hex_digits, 16)
+        except ValueError:
+            return match.group(0)
+        if 0 <= cp <= 0xFFFF and not (0xD800 <= cp <= 0xDFFF):
+            return chr(cp).encode("utf-8")
+        return match.group(0)
+
+    return _JSON_ESCAPE_BYTES_RE.sub(_repl, window)
+
+
+def _check_window_for_needles(
+    window: bytes,
+    rel_path: str,
+    needles: tuple[bytes, ...],
+    raw_needles: tuple[bytes, ...],
+    *,
+    is_path_name: bool = False,
+) -> None:
+    detail = (
+        "secret leak detected in sealed artifact path name"
+        if is_path_name
+        else f"secret leak detected in {rel_path}"
+    )
+    for needle in needles:
+        if needle in window:
+            raise ReleaseError("url_gym_secret_leak", detail)
+    if not raw_needles:
+        return
+    if b"&" in window:
+        decoded_html = _decode_html_entities_bytes(window)
+        if decoded_html != window:
+            for rn in raw_needles:
+                if rn in decoded_html:
+                    raise ReleaseError("url_gym_secret_leak", detail)
+    if b"\\" in window:
+        decoded_json = _decode_json_escapes_bytes(window)
+        if decoded_json != window:
+            for rn in raw_needles:
+                if rn in decoded_json:
+                    raise ReleaseError("url_gym_secret_leak", detail)
+    if b"%" in window:
+        decoded_pct = unquote_to_bytes(window)
+        if decoded_pct != window:
+            for rn in raw_needles:
+                if rn in decoded_pct:
+                    raise ReleaseError("url_gym_secret_leak", detail)
+            if b"+" in decoded_pct:
+                decoded_plus = decoded_pct.replace(b"+", b" ")
+                for rn in raw_needles:
+                    if rn in decoded_plus:
+                        raise ReleaseError("url_gym_secret_leak", detail)
+
+
+def _scan_stream(
+    read_fn: Callable[[int], bytes],
+    rel_path: str,
+    needles: tuple[bytes, ...],
+    raw_needles: tuple[bytes, ...],
+    *,
+    chunk_size: int,
+    max_bytes: int | None = None,
+) -> int:
+    max_needle_len = max(len(n) for n in needles)
+    overlap = max(0, max_needle_len - 1)
+    effective_chunk = max(chunk_size, max_needle_len)
+    tail = b""
+    total_read = 0
+    while True:
+        to_read = effective_chunk
+        if max_bytes is not None:
+            remaining = max_bytes - total_read
+            if remaining <= 0:
+                probe = read_fn(1)
+                if probe:
+                    raise ReleaseError(
+                        "url_gym_secret_leak",
+                        f"gzip decompression cap exceeded while scanning {rel_path}",
+                    )
+                break
+            to_read = min(to_read, remaining + 1)
+        chunk = read_fn(to_read)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if max_bytes is not None and total_read > max_bytes:
+            raise ReleaseError(
+                "url_gym_secret_leak",
+                f"gzip decompression cap exceeded while scanning {rel_path}",
+            )
+        window = tail + chunk
+        _check_window_for_needles(window, rel_path, needles, raw_needles)
+        if overlap > 0:
+            tail = window[-overlap:]
+    return total_read
 
 
 def _scan_file_streaming(
     path: Path,
     rel_path: str,
     needles: tuple[bytes, ...],
+    raw_needles: tuple[bytes, ...],
     *,
     chunk_size: int,
 ) -> None:
-    max_needle_len = max(len(n) for n in needles)
-    overlap = max(0, max_needle_len - 1)
-    effective_chunk = max(chunk_size, max_needle_len)
-    tail = b""
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(effective_chunk)
-            if not chunk:
-                break
-            window = tail + chunk
-            for needle in needles:
-                if needle in window:
-                    raise ReleaseError(
-                        "url_gym_secret_leak",
-                        f"secret leak detected in {rel_path}",
-                    )
-            if overlap > 0:
-                tail = window[-overlap:]
+    is_gz_ext = rel_path.lower().endswith(".gz")
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(2)
+            handle.seek(0)
+            _scan_stream(
+                handle.read,
+                rel_path,
+                needles,
+                raw_needles,
+                chunk_size=chunk_size,
+            )
+            if is_gz_ext or head == _GZIP_MAGIC:
+                handle.seek(0)
+                produced_any = False
+                try:
+                    with gzip.GzipFile(fileobj=handle, mode="rb") as gz_handle:
+                        def _gz_read(size: int) -> bytes:
+                            nonlocal produced_any
+                            data = gz_handle.read(size)
+                            if data:
+                                produced_any = True
+                            return data
+
+                        _scan_stream(
+                            _gz_read,
+                            rel_path,
+                            needles,
+                            raw_needles,
+                            chunk_size=chunk_size,
+                            max_bytes=_MAX_GZIP_SCAN_BYTES,
+                        )
+                except ReleaseError:
+                    raise
+                except (gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
+                    if is_gz_ext or produced_any:
+                        raise ReleaseError(
+                            "url_gym_secret_leak",
+                            f"failed to scan gzip stream in {rel_path}: {exc}",
+                        ) from exc
+    except ReleaseError:
+        raise
+    except OSError as exc:
+        raise ReleaseError(
+            "url_gym_secret_leak",
+            f"failed to read sealed artifact {rel_path}: {exc}",
+        ) from exc
 
 
 def assert_sealed_artifact_clean(
@@ -936,46 +1238,133 @@ def assert_sealed_artifact_clean(
     *,
     _chunk_size: int = _DEFAULT_SCAN_CHUNK_BYTES,
 ) -> None:
-    """Stream-scan every regular file under ``root`` for plain, URL-encoded, and base64 secrets.
+    """Fail-closed scan of ``root`` for plain, URL, HTML, JSON, base64 (offsets 0/1/2), and gzip secrets.
 
-    Raises ``ReleaseError("url_gym_secret_leak", ...)`` on any match without echoing the
-    secret value. Skips symlinks and non-regular files cleanly (``followlinks=False``).
+    Raises ``ReleaseError("url_gym_secret_leak", ...)`` without echoing the secret value on:
+    - missing, inaccessible, or non-file/non-directory ``root``;
+    - any symlink or non-regular file under ``root``;
+    - any I/O error during traversal, ``lstat``, or file reading;
+    - any secret match in relative file/directory names, file contents, or gzip streams.
     """
-    needles = _build_scan_needles(secret_values)
-    if not needles:
-        return
-
     root_path = Path(root)
-    if not root_path.exists() or root_path.is_symlink():
-        return
+    if root_path.is_symlink():
+        raise ReleaseError(
+            "url_gym_secret_leak",
+            f"symlink forbidden in sealed artifact: {root_path.name}",
+        )
+    try:
+        root_st = root_path.lstat()
+    except OSError as exc:
+        raise ReleaseError(
+            "url_gym_secret_leak",
+            f"sealed artifact root does not exist or is inaccessible: {root_path}",
+        ) from exc
 
-    if root_path.is_file():
-        st = root_path.lstat()
-        if stat.S_ISREG(st.st_mode):
+    if stat.S_ISLNK(root_st.st_mode):
+        raise ReleaseError(
+            "url_gym_secret_leak",
+            f"symlink forbidden in sealed artifact: {root_path.name}",
+        )
+    if not (stat.S_ISDIR(root_st.st_mode) or stat.S_ISREG(root_st.st_mode)):
+        raise ReleaseError(
+            "url_gym_secret_leak",
+            f"sealed artifact root must be a regular file or directory: {root_path}",
+        )
+
+    needles, raw_needles = _build_scan_needles(secret_values)
+
+    if stat.S_ISREG(root_st.st_mode):
+        if needles:
+            _check_window_for_needles(
+                root_path.name.encode("utf-8"),
+                root_path.name,
+                needles,
+                raw_needles,
+                is_path_name=True,
+            )
             _scan_file_streaming(
-                root_path, root_path.name, needles, chunk_size=_chunk_size
+                root_path,
+                root_path.name,
+                needles,
+                raw_needles,
+                chunk_size=_chunk_size,
             )
         return
 
-    for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
+    def _on_walk_error(exc: OSError) -> None:
+        raise ReleaseError(
+            "url_gym_secret_leak",
+            f"failed to traverse sealed artifact: {exc}",
+        ) from exc
+
+    for dirpath, dirnames, filenames in os.walk(
+        root_path, followlinks=False, onerror=_on_walk_error
+    ):
         base = Path(dirpath)
-        # Never descend into symlinked subdirectories.
-        dirnames[:] = sorted(d for d in dirnames if not (base / d).is_symlink())
+        dirnames[:] = sorted(dirnames)
+        for dirname in dirnames:
+            dir_item = base / dirname
+            rel_dir = dir_item.relative_to(root_path).as_posix()
+            try:
+                st = dir_item.lstat()
+            except OSError as exc:
+                raise ReleaseError(
+                    "url_gym_secret_leak",
+                    f"failed to stat sealed artifact entry {rel_dir}: {exc}",
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise ReleaseError(
+                    "url_gym_secret_leak",
+                    f"symlink forbidden in sealed artifact: {rel_dir}",
+                )
+            if needles:
+                _check_window_for_needles(
+                    rel_dir.encode("utf-8"),
+                    rel_dir,
+                    needles,
+                    raw_needles,
+                    is_path_name=True,
+                )
+
         for filename in sorted(filenames):
             item = base / filename
-            if item.is_symlink():
-                continue
+            rel = item.relative_to(root_path).as_posix()
             try:
                 st = item.lstat()
-            except OSError:
-                continue
+            except OSError as exc:
+                raise ReleaseError(
+                    "url_gym_secret_leak",
+                    f"failed to stat sealed artifact entry {rel}: {exc}",
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise ReleaseError(
+                    "url_gym_secret_leak",
+                    f"symlink forbidden in sealed artifact: {rel}",
+                )
             if not stat.S_ISREG(st.st_mode):
-                continue
-            rel = item.relative_to(root_path).as_posix()
-            _scan_file_streaming(item, rel, needles, chunk_size=_chunk_size)
+                raise ReleaseError(
+                    "url_gym_secret_leak",
+                    f"non-regular file forbidden in sealed artifact: {rel}",
+                )
+            if needles:
+                _check_window_for_needles(
+                    rel.encode("utf-8"),
+                    rel,
+                    needles,
+                    raw_needles,
+                    is_path_name=True,
+                )
+                _scan_file_streaming(
+                    item,
+                    rel,
+                    needles,
+                    raw_needles,
+                    chunk_size=_chunk_size,
+                )
 
 
 __all__ = [
+    "MIN_INLINE_SECRET_LEN",
     "MIN_SCAN_SECRET_LEN",
     "ScrubContext",
     "assert_sealed_artifact_clean",

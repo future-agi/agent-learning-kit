@@ -203,7 +203,7 @@ def synthesize_contract(
             ]
         ),
         conversational=True,
-        implementation="absent",
+        implementation="",
         hard_constraints=hard_constraints,
         data_schema=data_schema,
         base_environment={"url_gym": url_gym_summary},

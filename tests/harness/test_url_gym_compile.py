@@ -6,8 +6,17 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from fi.alk.harness.contract import AgentContract, validate_contract
-from fi.alk.harness.releases import REPLAY, SITE, SITE_MANIFEST, _check_replay, load_site_manifest
+from fi.alk.harness.releases import (
+    REPLAY,
+    SITE,
+    SITE_MANIFEST,
+    ReleaseError,
+    _check_replay,
+    load_site_manifest,
+)
 from fi.alk.harness.replay_server import build_csp
 from fi.alk.harness.url_gym.blueprint import (
     URL_GYM_PROVENANCE_FILENAME,
@@ -150,7 +159,7 @@ def test_hoist_inline_styles_is_idempotent_and_preserves_scripts_and_comments() 
         b"<html><head><script>const x = '<div style=\"color:blue\">';</script></head>"
         b"<body><!-- <b style=\"color:green\">c</b> -->"
         b"<p class=\"lead\" style=\"color:red\">Hi &amp; bye</p>"
-        b"<span style=\"color:red\">Dup</span>"
+        b"<span style=\"color:red !important\">Dup</span>"
         b"<img style=\"width:10px\" />"
         b"</body></html>"
     )
@@ -161,13 +170,164 @@ def test_hoist_inline_styles_is_idempotent_and_preserves_scripts_and_comments() 
     text = once.decode("utf-8")
     assert '<script>const x = \'<div style="color:blue">\';</script>' in text
     assert '<!-- <b style="color:green">c</b> -->' in text
-    assert 'class="lead alk-s0"' in text
-    assert '<span class="alk-s0">' in text
-    assert '<img class="alk-s1" />' in text
-    assert ".alk-s0{color:red}" in text
-    assert ".alk-s1{width:10px}" in text
+    assert '<p class="lead" data-alk-s="0">' in text
+    assert '<span data-alk-s="0">' in text
+    assert '<img data-alk-s="1" />' in text
+    assert '[data-alk-s="0"] { color: red !important }' in text
+    assert '[data-alk-s="1"] { width: 10px !important }' in text
+    assert "!important !important" not in text
     assert "Hi &amp; bye" in text
     assert '<style data-alk-hoisted="1">' in text
+
+
+def test_hoist_inline_styles_blocks_css_breakout_and_comment_attacks() -> None:
+    raw = (
+        b"<html><head></head><body>"
+        b'<div style="color:red}body{display:none">Brace</div>'
+        b'<div style="color:blue /*">Comment</div>'
+        b'<div style="background:green">AfterComment</div>'
+        b'<div style="color:purple</style><script>alert(1)</script>">CloseStyle</div>'
+        b'<div style="color:orange&lt;/style&gt;&lt;script&gt;alert(2)&lt;/script&gt;">EntityClose</div>'
+        b'<div style="width:expression(alert(3)); @import url(evil.css); padding:4px">ImportExpr</div>'
+        b"</body></html>"
+    )
+    hoisted = hoist_inline_styles(raw)
+    assert hoisted == hoist_inline_styles(hoisted)
+
+    text = hoisted.decode("utf-8")
+    style_start = text.index('<style data-alk-hoisted="1">')
+    style_end = text.index("</style>", style_start)
+    style_content = text[style_start:style_end]
+
+    assert "display:none" not in style_content
+    assert "body{" not in style_content
+    assert "/*" not in style_content
+    assert "*/" not in style_content
+    assert "<script>" not in style_content
+    assert "@import" not in style_content.lower()
+    assert "expression(" not in style_content.lower()
+
+    assert '[data-alk-s="0"] { color: red !important }' in style_content
+    assert '[data-alk-s="1"] { color: blue !important }' in style_content
+    assert '[data-alk-s="2"] { background: green !important }' in style_content
+    assert '[data-alk-s="3"] { color: purple !important }' in style_content
+    assert '[data-alk-s="4"] { color: orange !important }' in style_content
+    assert '[data-alk-s="5"] { padding: 4px !important }' in style_content
+
+
+def test_hoist_inline_styles_preserves_windows_1252_encoding(tmp_path: Path) -> None:
+    raw_cp1252 = (
+        '<html><head><meta charset="windows-1252"></head>'
+        '<body><p style="color:red">café</p></body></html>'
+    ).encode("windows-1252")
+    assert b"caf\xe9" in raw_cp1252
+
+    hoisted = hoist_inline_styles(
+        raw_cp1252, content_type="text/html; charset=windows-1252"
+    )
+    assert b"\xef\xbf\xbd" not in hoisted
+    assert b"caf\xe9" in hoisted
+    assert hoisted == hoist_inline_styles(
+        hoisted, content_type="text/html; charset=windows-1252"
+    )
+
+    decoded = hoisted.decode("windows-1252")
+    assert "café" in decoded
+    assert '<p data-alk-s="0">café</p>' in decoded
+    assert '[data-alk-s="0"] { color: red !important }' in decoded
+
+    # Also verify end-to-end compilation preserves windows-1252 bytes without U+FFFD.
+    bp_root = tmp_path / "bp-cp1252"
+    out_root = tmp_path / "world-cp1252"
+    html_ref = _store_body(bp_root, raw_cp1252)
+    bp = SiteBlueprint(
+        target_url="https://cafe.acme.com/",
+        canonical_slug="acme-cafe",
+        capture_epoch_ms=1_765_238_400_000,
+        prng_seed=77,
+        origins=(Origin(host="cafe.acme.com", scheme="https", port=443),),
+        states=(
+            StateCapture(
+                id=0,
+                url="https://cafe.acme.com/",
+                path_template="/",
+                title="Cafe",
+            ),
+        ),
+        exchanges=(
+            Exchange(
+                id=0,
+                method="GET",
+                url="https://cafe.acme.com/",
+                origin="https://cafe.acme.com",
+                path="/",
+                status=200,
+                resp_headers={"content-type": "text/html; charset=windows-1252"},
+                resp_body_ref=html_ref,
+                mime="text/html",
+            ),
+        ),
+    )
+    compile_replay_world(bp, bp_root, out_root)
+    with ReplayArchive.open(out_root / REPLAY) as archive:
+        hit = resolve(
+            archive,
+            ReplayRequest(method="GET", origin="https://cafe.acme.com", path="/"),
+            cursors={},
+        )
+        assert isinstance(hit, ReplayHit)
+        served_bytes = archive.read_blob(hit.exchange)
+        assert b"\xef\xbf\xbd" not in served_bytes
+        assert "café" in served_bytes.decode("windows-1252")
+
+
+def test_compile_replay_world_does_not_leave_provenance_on_secret_leak(
+    tmp_path: Path,
+) -> None:
+    bp_root = tmp_path / "bp-leak"
+    out_root = tmp_path / "world-leak"
+    out_root.mkdir(parents=True, exist_ok=True)
+    stale_prov = out_root / URL_GYM_PROVENANCE_FILENAME
+    stale_prov.write_text('{"stale": true}\n', encoding="utf-8")
+
+    leaked_secret = "Hunter2TopSecretValue"
+    html_ref = _store_body(
+        bp_root,
+        f"<html><body><p>Welcome {leaked_secret}</p></body></html>".encode("utf-8"),
+    )
+    bp = SiteBlueprint(
+        target_url="https://secret.acme.com/",
+        canonical_slug="acme-secret",
+        capture_epoch_ms=1_765_238_400_000,
+        prng_seed=99,
+        origins=(Origin(host="secret.acme.com", scheme="https", port=443),),
+        states=(
+            StateCapture(
+                id=0,
+                url="https://secret.acme.com/",
+                path_template="/",
+                title="Secret",
+            ),
+        ),
+        exchanges=(
+            Exchange(
+                id=0,
+                method="GET",
+                url="https://secret.acme.com/",
+                origin="https://secret.acme.com",
+                path="/",
+                status=200,
+                resp_headers={"content-type": "text/html; charset=utf-8"},
+                resp_body_ref=html_ref,
+                mime="text/html",
+            ),
+        ),
+    )
+
+    with pytest.raises(ReleaseError, match="url_gym_secret_leak"):
+        compile_replay_world(bp, bp_root, out_root, secret_values=(leaked_secret,))
+
+    assert not stale_prov.exists()
 
 
 def test_compile_replay_world_end_to_end(tmp_path: Path) -> None:
@@ -210,6 +370,8 @@ def test_compile_replay_world_end_to_end(tmp_path: Path) -> None:
     assert provenance["track"] == "replay"
     assert provenance["canonical_host"] == "acme-docs.test"
     assert provenance["archive_digest"].startswith("sha256:")
+    assert provenance["structural_scores"] == {}
+    assert isinstance(provenance["structural_scores"], dict)
     assert result["url_gym"] == provenance
 
     # CSP built from manifest includes both inline script and hoisted style SHA-256 hashes,
@@ -247,10 +409,11 @@ def test_compile_replay_world_end_to_end(tmp_path: Path) -> None:
         )
         assert isinstance(hit, ReplayHit)
         served_html = archive.read_blob(hit.exchange).decode("utf-8")
-        assert 'class="hero alk-s0"' in served_html
-        assert '<p class="alk-s0">' in served_html
-        assert '<img src="https://cdn.acme.com/logo.png" class="alk-s2" />' in served_html
+        assert '<h1 class="hero" data-alk-s="0">' in served_html
+        assert '<p data-alk-s="0">' in served_html
+        assert '<img src="https://cdn.acme.com/logo.png" data-alk-s="2" />' in served_html
         assert '<style data-alk-hoisted="1">' in served_html
+        assert '[data-alk-s="0"] { color: red !important; font-weight: 700 !important }' in served_html
         assert '<script>const snippet = \'<div style="color:blue">untouched</div>\';</script>' in served_html
         assert '<!-- <span style="color:green">comment stays untouched</span> -->' in served_html
 
@@ -290,6 +453,7 @@ def test_synthesize_contract_produces_valid_agent_contract(tmp_path: Path) -> No
     assert validate_contract(contract) == []
     assert contract.modality == "chat"
     assert contract.environment_needs == ["browser"]
+    assert not contract.implementation
     assert contract.surface is not None
     assert len(contract.surface.sites) == 1
     assert contract.surface.sites[0].host == "acme-docs.test"

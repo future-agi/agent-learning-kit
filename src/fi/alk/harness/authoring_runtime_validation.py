@@ -803,15 +803,6 @@ _SCENARIO_REPAIRABLE_CUA_CERT_CODES = frozenset(
         "cua_certification_failed:cheat_spoof_probe",
     }
 )
-_ENVIRONMENT_REPAIRABLE_CUA_CERT_CODES = frozenset(
-    {
-        "cua_certification_failed:clone_integrity",
-        "cua_certification_failed:reset_idempotency",
-    }
-)
-_KNOWN_CUA_CERT_FAILURE_CODES = (
-    _SCENARIO_REPAIRABLE_CUA_CERT_CODES | _ENVIRONMENT_REPAIRABLE_CUA_CERT_CODES
-)
 
 
 def _is_cua_certification_soft_error(exc: RuntimeValidationError) -> bool:
@@ -1121,6 +1112,17 @@ def _bind_certification_world_tools(
                 world.bind_site_tools(site_addr, site_key, sorted(site_tool_names))
 
 
+def _is_website_source(job: Any) -> bool:
+    """Whether ``job.source.kind`` is ``SourceKind.WEBSITE`` (or ``"website"``)."""
+    from .job import SourceKind
+
+    kind = getattr(getattr(job, "source", None), "kind", None)
+    if kind is SourceKind.WEBSITE:
+        return True
+    val = getattr(kind, "value", kind)
+    return isinstance(val, str) and val.strip().lower() == SourceKind.WEBSITE.value
+
+
 def _extract_url_gym_metadata(job: Any, manifest: Any) -> Mapping[str, Any] | None:
     """Return URL-to-Gym metadata dict from ``job`` or ``manifest`` when present."""
     for holder in (job, manifest):
@@ -1135,6 +1137,202 @@ def _extract_url_gym_metadata(job: Any, manifest: Any) -> Mapping[str, Any] | No
     return None
 
 
+def _resolve_url_gym_blueprint_root(
+    authoring: Path,
+    bundle: Path,
+    url_gym_meta: Mapping[str, Any],
+) -> Path | None:
+    """Resolve ``blueprint_root`` across explicit metadata and standard output/bundle locations."""
+    candidates: list[Path] = []
+    explicit = url_gym_meta.get("blueprint_root")
+    if isinstance(explicit, (str, Path)) and str(explicit).strip():
+        candidates.append(Path(explicit))
+    candidates.extend(
+        [
+            bundle.parent / "blueprint",
+            authoring / "blueprint",
+            authoring / "generic-harness" / "blueprint",
+            bundle / "blueprint",
+        ]
+    )
+    first_dir: Path | None = None
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        if first_dir is None:
+            first_dir = candidate
+        if (candidate / "blueprint.json").is_file() or (candidate / "reference").is_dir():
+            return candidate
+    return first_dir
+
+
+def _extract_secret_strings(raw_value: Any) -> list[str]:
+    """Extract raw and structured credential secret strings from a resolved secret value."""
+    out: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str) and val:
+            out.append(val)
+
+    def _extract_mapping(doc: Mapping[str, Any]) -> None:
+        for key in (
+            "username",
+            "password",
+            "token",
+            "api_key",
+            "secret",
+            "access_token",
+            "session_token",
+            "bearer",
+        ):
+            _add(doc.get(key))
+        cookies = doc.get("cookies")
+        if isinstance(cookies, Sequence) and not isinstance(cookies, (str, bytes)):
+            for item in cookies:
+                if isinstance(item, Mapping):
+                    _add(item.get("value"))
+        for nested_key in ("local_storage", "headers"):
+            nested = doc.get(nested_key)
+            if isinstance(nested, Mapping):
+                for val in nested.values():
+                    _add(val)
+
+    if isinstance(raw_value, Mapping):
+        _extract_mapping(raw_value)
+    elif isinstance(raw_value, str) and raw_value:
+        stripped = raw_value.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                _extract_mapping(parsed)
+        _add(raw_value)
+    return out
+
+
+def _resolve_url_gym_secret_values(
+    job: Any,
+    *,
+    resolved_secrets: Mapping[str, Any] | None = None,
+    secrets_path: Path | None = None,
+    url_gym_meta: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Resolve declared ``TARGET_SITE_LOGIN`` / ``BROWSER_PROVIDER`` secret values for leak scanning."""
+    from .bundle_v2 import SecretPurpose
+    from .secrets import SecretResolutionError, resolve_worker_secrets
+
+    target_purposes = frozenset(
+        {
+            SecretPurpose.TARGET_SITE_LOGIN.value,
+            SecretPurpose.BROWSER_PROVIDER.value,
+        }
+    )
+
+    declared_refs: dict[str, Any] = {}
+    agent = getattr(job, "agent", None)
+    raw_refs = getattr(agent, "secret_refs", None)
+    if isinstance(raw_refs, Mapping):
+        for alias, ref in raw_refs.items():
+            purpose = (
+                ref.get("purpose")
+                if isinstance(ref, Mapping)
+                else getattr(ref, "purpose", None)
+            )
+            purpose_val = str(getattr(purpose, "value", purpose) or "").strip().lower()
+            if purpose_val in target_purposes:
+                declared_refs[str(alias)] = ref
+
+    website = getattr(getattr(job, "source", None), "website", None)
+    auth_alias = getattr(website, "auth_secret_alias", None)
+    if isinstance(auth_alias, str) and auth_alias.strip():
+        declared_refs.setdefault(auth_alias.strip(), None)
+
+    file_secrets: dict[str, Any] = {}
+    if secrets_path is not None and secrets_path.is_file():
+        try:
+            loaded = json.loads(secrets_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, Mapping):
+                file_secrets = dict(loaded)
+        except (OSError, ValueError):
+            file_secrets = {}
+
+    resolver = getattr(job, "secret_resolver", None)
+    collected: list[str] = []
+
+    for alias, ref in declared_refs.items():
+        val: Any = None
+        if isinstance(resolved_secrets, Mapping) and alias in resolved_secrets:
+            val = resolved_secrets.get(alias)
+        elif alias in file_secrets:
+            val = file_secrets.get(alias)
+        elif callable(resolver):
+            try:
+                val = resolver(alias)
+            except TypeError:
+                try:
+                    val = resolver(alias, ref)
+                except Exception:  # noqa: BLE001
+                    val = None
+            except Exception:  # noqa: BLE001
+                val = None
+        elif ref is not None and getattr(ref, "manager", None) in {
+            "env",
+            "environment",
+            "futureagi",
+            "mounted",
+        }:
+            if getattr(ref, "manager", None) == "env":
+                key_name = getattr(ref, "key", None)
+                if isinstance(key_name, str) and key_name:
+                    val = os.environ.get(key_name)
+            else:
+                try:
+                    resolved_map = resolve_worker_secrets({alias: ref})
+                    val = resolved_map.get(alias)
+                except SecretResolutionError:
+                    val = None
+        if val is not None:
+            collected.extend(_extract_secret_strings(val))
+
+    if isinstance(url_gym_meta, Mapping):
+        raw_meta_secrets = url_gym_meta.get("secret_values") or ()
+        if isinstance(raw_meta_secrets, str) and raw_meta_secrets:
+            collected.extend(_extract_secret_strings(raw_meta_secrets))
+        elif isinstance(raw_meta_secrets, Sequence) and not isinstance(
+            raw_meta_secrets, (bytes, bytearray)
+        ):
+            for item in raw_meta_secrets:
+                if item:
+                    collected.extend(_extract_secret_strings(str(item)))
+
+    return tuple(dict.fromkeys(s for s in collected if s))
+
+
+def _extract_declared_simulated_sites(
+    job: Any, manifest: Any, contract: AgentContract
+) -> list[Any]:
+    """Collect declared simulated sites from ``job``, ``manifest``, and ``contract``."""
+    sites: list[Any] = []
+    for holder in (job, manifest):
+        meta = getattr(holder, "metadata", None)
+        if isinstance(meta, Mapping):
+            raw_sites = meta.get("simulated_sites")
+            if isinstance(raw_sites, Sequence) and not isinstance(
+                raw_sites, (str, bytes, bytearray)
+            ):
+                sites.extend(item for item in raw_sites if item)
+    surface = getattr(contract, "surface", None)
+    if surface is not None:
+        for site in getattr(surface, "sites", ()) or ():
+            if getattr(site, "mode", "simulated") == "simulated":
+                host = getattr(site, "host", None)
+                if host:
+                    sites.append({"host": host})
+    return sites
+
+
 async def _certify_surface(
     *,
     job: Any,
@@ -1147,6 +1345,8 @@ async def _certify_surface(
     factory: Any,
     work: Path,
     seed: int,
+    resolved_secrets: Mapping[str, Any] | None = None,
+    secrets_path: Path | None = None,
 ) -> tuple[bool, str | None, tuple[RepairProblem, ...]]:
     """Run the CUA surface certification (with ``clone_integrity`` pre-check for URL-to-Gym) inside ``validate_once``.
 
@@ -1166,7 +1366,11 @@ async def _certify_surface(
     if not env_needs:
         return True, None, ()
 
-    from .cua_certification import certify_surface, live_site_certification_report
+    from .cua_certification import (
+        CertificationCheckResult,
+        certify_surface,
+        live_site_certification_report,
+    )
     from .scenario_tools import load_scenarios as load_authored_scenarios
     from .world_door import SurfaceExecutor
 
@@ -1220,8 +1424,28 @@ async def _certify_surface(
             surface_executor.desktop = live_desktop
 
     pre_checks: tuple[Callable[..., Any], ...] = ()
+    is_website = _is_website_source(job)
     url_gym_meta = _extract_url_gym_metadata(job, manifest)
-    if url_gym_meta is not None:
+    if is_website and url_gym_meta is None:
+        # Fail closed: a SourceKind.WEBSITE build MUST NEVER skip clone_integrity
+        # or certify 4/4 when url_gym metadata was dropped or corrupt.
+        def _fail_missing_url_gym_metadata() -> CertificationCheckResult:
+            return CertificationCheckResult(
+                name="clone_integrity",
+                status=CheckStatus.FAILED,
+                duration_ms=0,
+                detail=(
+                    "missing_url_gym_metadata: website source job is missing "
+                    "url_gym metadata required for clone_integrity"
+                ),
+                evidence={
+                    "reason": "missing_url_gym_metadata",
+                    "failed_sub_checks": ["missing_url_gym_metadata"],
+                },
+            )
+
+        pre_checks = (_fail_missing_url_gym_metadata,)
+    elif url_gym_meta is not None:
         from .url_gym.clone_integrity import (
             CloneIntegrityContext,
             check_clone_integrity,
@@ -1232,13 +1456,14 @@ async def _certify_surface(
             or url_gym_meta.get("resolved_track")
             or "replay"
         ).strip().lower()
-        bp_candidate = authoring / "generic-harness" / "blueprint"
-        blueprint_root = bp_candidate if bp_candidate.is_dir() else None
-        raw_secrets = url_gym_meta.get("secret_values") or ()
-        secret_values = (
-            (raw_secrets,)
-            if isinstance(raw_secrets, str) and raw_secrets
-            else tuple(str(s) for s in raw_secrets if s)
+        blueprint_root = _resolve_url_gym_blueprint_root(
+            authoring, bundle, url_gym_meta
+        )
+        secret_values = _resolve_url_gym_secret_values(
+            job,
+            resolved_secrets=resolved_secrets,
+            secrets_path=secrets_path,
+            url_gym_meta=url_gym_meta,
         )
         clone_ctx = CloneIntegrityContext(
             bundle_root=bundle,
@@ -1252,6 +1477,15 @@ async def _certify_surface(
         )
         pre_checks = (lambda: check_clone_integrity(clone_ctx),)
 
+    declared_simulated_sites = _extract_declared_simulated_sites(
+        job, manifest, contract
+    )
+    probe_url_gym_meta = (
+        url_gym_meta
+        if url_gym_meta is not None
+        else ({"source_kind": "website"} if is_website else None)
+    )
+
     report = await certify_surface(
         authored,
         world=world,
@@ -1261,6 +1495,8 @@ async def _certify_surface(
         environment=manifest.name,
         surface=surface_kind,
         pre_checks=pre_checks,
+        simulated_sites=declared_simulated_sites,
+        url_gym_metadata=probe_url_gym_meta,
     )
     if report.certified:
         return True, None, ()
@@ -2417,6 +2653,8 @@ async def validate_once(
                     factory=factory,
                     work=work,
                     seed=job.seed or 0,
+                    resolved_secrets=redaction_values,
+                    secrets_path=secrets_path,
                 )
                 cert_artifact = authoring / "generic-harness" / "cua-certification.json"
                 meta_updates: dict[str, Any] = {}

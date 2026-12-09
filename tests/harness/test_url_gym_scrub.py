@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import json
 from pathlib import Path
 from urllib.parse import quote, quote_plus
@@ -107,7 +108,7 @@ def test_header_cookie_rewriting_and_cookies_seed_synthesis() -> None:
     assert req_headers["X-XSRF-Token"] == "alk_sim_csrf_1"
     assert "pw@" not in req_headers["Referer"]
     assert "raw_session_token_abc" not in req_headers["Referer"]
-    assert "#frag" not in req_headers["Referer"]
+    assert "#frag" in req_headers["Referer"]
 
     # Synthesize cookies_seed[] from rewritten Set-Cookie headers.
     seeds = synthesize_cookies_seed(
@@ -178,7 +179,7 @@ def test_body_scrubbing_json_html_form_and_vault_encodings() -> None:
     assert "user1@example.test" in html_out
     assert secret not in html_out
 
-    # URL scrubbing: preserves benign query, strips userinfo/fragment, masks token param.
+    # URL scrubbing: preserves benign query and fragment, strips userinfo, masks token param.
     cleaned_url = scrub_url(
         "https://alice:hunter2@app.example.com/search?q=shoes&access_token=tok_secret_1#top",
         ctx,
@@ -186,11 +187,69 @@ def test_body_scrubbing_json_html_form_and_vault_encodings() -> None:
     assert "alice" not in cleaned_url
     assert "hunter2" not in cleaned_url
     assert "tok_secret_1" not in cleaned_url
-    assert "#top" not in cleaned_url
+    assert cleaned_url.endswith("#top")
     assert "q=shoes" in cleaned_url
     assert scrub_url("https://a:b@app.example.com/x?q=1#h", ctx, strip_query=True) == (
         "https://app.example.com/x"
     )
+
+
+def test_replay_content_preservation_html_amp_fragment_short_secret_json_numbers() -> None:
+    # 1. HTML-escaped &amp; and #fragment preserved cleanly without &amp%3B corruption.
+    ctx = ScrubContext(secret_values=("admin", "VaultPass!2026"))
+    html_link = '<a href="https://docs.example.com/guide?page=2&amp;sort=asc#top">Guide</a>'
+    scrubbed_html = scrub_body_bytes(
+        html_link.encode("utf-8"), "text/html; charset=utf-8", ctx
+    ).decode("utf-8")
+    assert scrubbed_html == html_link
+    assert "&amp%3B" not in scrubbed_html
+
+    # Direct scrub_url preserves &amp; and #top while still scrubbing secret query/fragment values.
+    direct_clean = scrub_url(
+        "https://docs.example.com/guide?page=2&amp;sort=asc#top", ctx
+    )
+    assert direct_clean == "https://docs.example.com/guide?page=2&amp;sort=asc#top"
+    direct_with_secret = scrub_url(
+        "https://docs.example.com/guide?page=2&amp;token=raw_tok_xyz&amp;sort=asc#access_token=oauth_raw_99",
+        ctx,
+    )
+    assert "raw_tok_xyz" not in direct_with_secret
+    assert "oauth_raw_99" not in direct_with_secret
+    assert "&amp;sort=asc#" in direct_with_secret
+    assert "&amp%3B" not in direct_with_secret
+
+    # 2. Short declared secret (< 8 chars, e.g. username "admin") does NOT rewrite paths or prose,
+    #    while >= 8 char secrets are still replaced.
+    assert ctx.scrub_text("/admin/panel?section=admin") == "/admin/panel?section=admin"
+    assert scrub_url("https://app.example.com/admin/panel", ctx) == (
+        "https://app.example.com/admin/panel"
+    )
+    assert "VaultPass!2026" not in ctx.scrub_text("pw=VaultPass!2026 path=/admin/panel")
+    assert "/admin/panel" in ctx.scrub_text("pw=VaultPass!2026 path=/admin/panel")
+
+    # 3. JSON integers/floats (including Luhn-valid 16-digit IDs) stay strictly numeric.
+    json_payload = {
+        "order_id": 4111111111111111,
+        "account_num": 4532015112830366,
+        "price": 19.99,
+        "api_key": 1234567890123456,
+        "card_str": "4111-1111-1111-1111",
+    }
+    scrubbed_json = json.loads(
+        scrub_body_bytes(
+            json.dumps(json_payload).encode("utf-8"), "application/json", ctx
+        ).decode("utf-8")
+    )
+    assert scrubbed_json["order_id"] == 4111111111111111
+    assert isinstance(scrubbed_json["order_id"], int)
+    assert scrubbed_json["account_num"] == 4532015112830366
+    assert isinstance(scrubbed_json["account_num"], int)
+    assert scrubbed_json["price"] == 19.99
+    assert isinstance(scrubbed_json["price"], float)
+    assert scrubbed_json["api_key"] == 1234567890123456
+    assert isinstance(scrubbed_json["api_key"], int)
+    # String card value IS still scrubbed.
+    assert scrubbed_json["card_str"] == "XXXX-XXXX-XXXX-0001"
 
 
 def test_assert_sealed_artifact_clean_catches_all_encodings_and_chunk_boundaries(
@@ -209,11 +268,28 @@ def test_assert_sealed_artifact_clean_catches_all_encodings_and_chunk_boundaries
     # Short secrets (<4 chars) are ignored cleanly.
     assert_sealed_artifact_clean(clean_root, (secret, "ab", ""))
 
-    # Symlinks inside root are skipped cleanly (followlinks=False).
+    # Symlinks inside root MUST fail closed with ReleaseError.
     outside = tmp_path / "outside_secret.txt"
     outside.write_text(secret, encoding="utf-8")
-    (clean_root / "site" / "escape_link").symlink_to(outside)
-    assert_sealed_artifact_clean(clean_root, (secret,))
+    symlink_root = tmp_path / "with_symlink"
+    (symlink_root / "site").mkdir(parents=True)
+    (symlink_root / "site" / "escape_link").symlink_to(outside)
+    with pytest.raises(ReleaseError) as sym_exc:
+        assert_sealed_artifact_clean(symlink_root, (secret,))
+    assert sym_exc.value.code == "url_gym_secret_leak"
+
+    # Symlinked subdirectory MUST fail closed too.
+    symdir_root = tmp_path / "with_symlink_dir"
+    symdir_root.mkdir(parents=True)
+    (symdir_root / "linked_dir").symlink_to(clean_root)
+    with pytest.raises(ReleaseError) as symdir_exc:
+        assert_sealed_artifact_clean(symdir_root, (secret,))
+    assert symdir_exc.value.code == "url_gym_secret_leak"
+
+    # Nonexistent root MUST fail closed (never silently pass).
+    with pytest.raises(ReleaseError) as missing_exc:
+        assert_sealed_artifact_clean(tmp_path / "does_not_exist", (secret,))
+    assert missing_exc.value.code == "url_gym_secret_leak"
 
     # Plain, URL-encoded (strict + plus), base64, urlsafe base64, and unpadded b64 leaks.
     b64_std = base64.b64encode(secret.encode("utf-8")).decode("ascii")
@@ -258,3 +334,146 @@ def test_assert_sealed_artifact_clean_catches_all_encodings_and_chunk_boundaries
     assert exc_info.value.code == "url_gym_secret_leak"
     assert "replay/blobs.pack" in exc_info.value.detail
     assert secret not in str(exc_info.value)
+
+
+def test_assert_sealed_artifact_clean_adversarial_encodings_and_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "Hunter2/Secret!+9"
+    secret_bytes = secret.encode("utf-8")
+
+    # Independent adversarial payloads (never constructed via scanner internals).
+    adversarial_cases: list[tuple[str, str, bytes]] = [
+        ("raw", "site/a.txt", b"hello " + secret_bytes + b" world"),
+        ("uppercase", "site/u.txt", b"VAL=" + secret.upper().encode("utf-8")),
+        ("lowercase", "site/l.txt", b"val=" + secret.lower().encode("utf-8")),
+        # Base64 embedded inside a larger blob at all 3 byte offsets (0, 1, 2).
+        ("b64_off0", "replay/b0.txt", base64.b64encode(b"AAA" + secret_bytes + b"ZZZ")),
+        ("b64_off1", "replay/b1.txt", base64.b64encode(b"A" + secret_bytes + b"ZZ")),
+        ("b64_off2", "replay/b2.txt", base64.b64encode(b"AA" + secret_bytes + b"Z")),
+        # URL-safe base64 embedded inside a larger blob at all 3 offsets (force - and _ chars).
+        (
+            "b64url_off0",
+            "replay/u0.txt",
+            base64.urlsafe_b64encode(b"\xfb\xff\xfe" + secret_bytes + b"\xff\xfe"),
+        ),
+        (
+            "b64url_off1",
+            "replay/u1.txt",
+            base64.urlsafe_b64encode(b"\xfb" + secret_bytes + b"\xff\xfe"),
+        ),
+        (
+            "b64url_off2",
+            "replay/u2.txt",
+            base64.urlsafe_b64encode(b"\xfb\xff" + secret_bytes + b"\xff"),
+        ),
+        # HTML decimal and hex entities (both full and partial).
+        (
+            "html_dec_full",
+            "site/hdec.html",
+            "".join(f"&#{ord(c)};" for c in secret).encode("ascii"),
+        ),
+        (
+            "html_hex_full",
+            "site/hhex.html",
+            "".join(f"&#x{ord(c):x};" for c in secret).encode("ascii"),
+        ),
+        (
+            "html_dec_partial",
+            "site/hpart.html",
+            b"<p>&#72;unter2/Secret!+9</p>",
+        ),
+        # JSON \uXXXX (full and partial) and \/ slash escapes.
+        (
+            "json_unicode_full",
+            "blueprint/ju.json",
+            ('{"v":"' + "".join(f"\\u{ord(c):04x}" for c in secret) + '"}').encode("ascii"),
+        ),
+        (
+            "json_unicode_partial",
+            "blueprint/jup.json",
+            b'{"v":"Hunter2/\\u0053ecret!+9"}',
+        ),
+        (
+            "json_escaped_slash",
+            "blueprint/jslash.json",
+            b'{"v":"Hunter2\\/Secret!+9"}',
+        ),
+        # JS encodeURIComponent leaves ! unencoded while encoding / and + (upper and lower hex).
+        (
+            "encode_uri_component_upper",
+            "site/qs1.txt",
+            b"q=Hunter2%2FSecret!%2B9",
+        ),
+        (
+            "encode_uri_component_lower",
+            "site/qs2.txt",
+            b"q=Hunter2%2fSecret!%2b9",
+        ),
+        # Gzip with .gz extension AND raw gzip content without .gz extension.
+        (
+            "gzip_ext",
+            "replay/body.json.gz",
+            gzip.compress(b'{"leak": "' + secret_bytes + b'"}'),
+        ),
+        (
+            "gzip_magic_no_ext",
+            "replay/bodies/deadbeef01",
+            gzip.compress(b"<html>" + secret_bytes + b"</html>"),
+        ),
+    ]
+
+    for label, rel, payload in adversarial_cases:
+        case_dir = tmp_path / f"adv_{label}"
+        target = case_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        with pytest.raises(ReleaseError) as exc_info:
+            assert_sealed_artifact_clean(case_dir, (secret,))
+        assert exc_info.value.code == "url_gym_secret_leak", f"failed case {label}"
+        assert secret not in str(exc_info.value)
+
+    # Short 4-char secret MUST be caught by assert_sealed_artifact_clean.
+    short_dir = tmp_path / "short_secret_case"
+    short_dir.mkdir()
+    (short_dir / "note.txt").write_text("value=K9z! ok", encoding="utf-8")
+    with pytest.raises(ReleaseError) as short_exc:
+        assert_sealed_artifact_clean(short_dir, ("K9z!",))
+    assert short_exc.value.code == "url_gym_secret_leak"
+    assert "K9z!" not in str(short_exc.value)
+
+    # Secret ONLY in filename (clean file contents) MUST be caught without echoing secret.
+    fname_dir = tmp_path / "fname_leak"
+    (fname_dir / "site").mkdir(parents=True)
+    (fname_dir / "site" / "Hunter2Secret.txt").write_text("clean content", encoding="utf-8")
+    with pytest.raises(ReleaseError) as fname_exc:
+        assert_sealed_artifact_clean(fname_dir, ("Hunter2Secret",))
+    assert fname_exc.value.code == "url_gym_secret_leak"
+    assert "Hunter2Secret" not in str(fname_exc.value)
+
+    # Secret ONLY in directory name MUST be caught without echoing secret.
+    dname_dir = tmp_path / "dname_leak"
+    (dname_dir / "Hunter2Secret").mkdir(parents=True)
+    (dname_dir / "Hunter2Secret" / "index.html").write_text("clean", encoding="utf-8")
+    with pytest.raises(ReleaseError) as dname_exc:
+        assert_sealed_artifact_clean(dname_dir, ("Hunter2Secret",))
+    assert dname_exc.value.code == "url_gym_secret_leak"
+    assert "Hunter2Secret" not in str(dname_exc.value)
+
+    # I/O error during file read MUST fail closed (never swallowed).
+    io_dir = tmp_path / "io_err_dir"
+    io_dir.mkdir()
+    bad_file = io_dir / "a.txt"
+    bad_file.write_text("clean", encoding="utf-8")
+    real_open = Path.open
+
+    def _boom_open(self: Path, *args: object, **kwargs: object) -> object:
+        if self == bad_file:
+            raise PermissionError("simulated unreadable file")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _boom_open)
+    with pytest.raises(ReleaseError) as io_exc:
+        assert_sealed_artifact_clean(io_dir, ("Hunter2Secret",))
+    assert io_exc.value.code == "url_gym_secret_leak"

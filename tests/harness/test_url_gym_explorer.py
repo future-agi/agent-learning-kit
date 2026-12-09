@@ -7,33 +7,44 @@ import base64
 import json
 import os
 import signal
+import socket
 import struct
 import subprocess
 import threading
 import time
 import urllib.request
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 import pytest
 
 from fi.alk.harness.browser_door import BrowserSession, chromium_available, find_chromium
 from fi.alk.harness.cdp_transport import CdpWebSocketTransport
+from fi.alk.harness.live_web_guard import (
+    RequestVerdict,
+    _clear_dns_cache,
+    decide,
+)
+from fi.alk.harness.url_gym import explorer as explorer_mod
 from fi.alk.harness.url_gym.blueprint import (
     CaptureFailureCode,
     CaptureFailureError,
+    CaptureWritePolicy,
     SiteBlueprint,
 )
 from fi.alk.harness.url_gym.capture_recorder import CaptureRecorder, ExplorerBudget
 from fi.alk.harness.url_gym.explorer import (
     Explorer,
     PerHostRateLimiter,
+    _build_allowed_sites,
     is_destructive_link,
     parse_openapi_digest,
+    registrable_domain,
 )
 from fi.alk.harness.url_gym.scrub import ScrubContext, assert_sealed_artifact_clean
 
@@ -740,6 +751,374 @@ components:
         parse_openapi_digest("x" * (1024 * 1024 + 10))
 
 
+def test_openapi_yaml_alias_bomb_rejected() -> None:
+    billion_laughs = """
+a: &a ["lol","lol","lol","lol","lol","lol","lol","lol","lol","lol"]
+b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]
+c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]
+d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]
+e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d,*d]
+f: &f [*e,*e,*e,*e,*e,*e,*e,*e,*e,*e]
+openapi: "3.0.3"
+info:
+  title: Bomb
+  version: "1.0"
+components:
+  schemas:
+    Payload: *f
+"""
+    with pytest.raises(ValueError, match="YAML aliases are not allowed"):
+        parse_openapi_digest(billion_laughs)
+
+    self_ref = """
+openapi: "3.0.3"
+loop: &loop
+  - *loop
+"""
+    with pytest.raises(ValueError, match="YAML aliases are not allowed"):
+        parse_openapi_digest(self_ref)
+
+
+def test_registrable_domain_uses_real_psl_and_rejects_ip_literals() -> None:
+    assert registrable_domain("shop.example.com.pl") == "example.com.pl"
+    assert registrable_domain("victim.github.io") == "victim.github.io"
+    assert registrable_domain("foo.bar.co.uk") == "bar.co.uk"
+    assert registrable_domain("10.0.0.5") == ""
+    assert registrable_domain("127.0.0.1") == ""
+    assert registrable_domain("::1") == ""
+    assert registrable_domain("[2001:db8::1]") == ""
+    assert registrable_domain("github.io") == ""
+
+    ip_allowed = _build_allowed_sites("10.0.0.5")
+    assert ip_allowed == ("10.0.0.5",)
+    assert not any(entry.startswith("*.") for entry in ip_allowed)
+
+    gh_allowed = _build_allowed_sites("victim.github.io")
+    assert "*.github.io" not in gh_allowed
+    assert "victim.github.io" in gh_allowed
+    assert "*.victim.github.io" in gh_allowed
+
+    pl_allowed = _build_allowed_sites("shop.example.com.pl")
+    assert "*.com.pl" not in pl_allowed
+    assert "example.com.pl" in pl_allowed
+    assert "*.example.com.pl" in pl_allowed
+
+
+def test_explorer_default_policy_enables_dns_ssrf_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeCaptureTransport()
+    session = BrowserSession(tmp_path / "sess_dns", transport_factory=lambda: transport)
+    explorer = Explorer(session, tmp_path / "out_dns")
+    policy = explorer._build_policy(("example.com", "*.example.com"))
+    assert policy.check_dns is True
+
+    fake_dns: dict[str, list[str]] = {
+        "imds.attacker.com": ["169.254.169.254"],
+        "loopback.example.com": ["127.0.0.1"],
+        "internal.example.com": ["10.0.0.1"],
+        "public.example.com": ["93.184.216.34"],
+    }
+
+    def _fake_getaddrinfo(
+        host: str,
+        port: Any,
+        family: int = 0,
+        type: int = 0,  # noqa: A002
+        proto: int = 0,
+        flags: int = 0,
+    ) -> list[Any]:
+        del port, family, type, proto, flags
+        ips = fake_dns.get(host)
+        if not ips:
+            raise socket.gaierror("NXDOMAIN")
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))
+            for ip in ips
+        ]
+
+    _clear_dns_cache()
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+    try:
+        # Subresource to attacker host resolving to IMDS -> BLOCK_SSRF.
+        assert (
+            decide(
+                policy,
+                url="http://imds.attacker.com/latest/meta-data/",
+                method="GET",
+                resource_type="Script",
+                is_main_frame=False,
+            )
+            == RequestVerdict.BLOCK_SSRF
+        )
+        # Subresource resolving to loopback -> BLOCK_SSRF.
+        assert (
+            decide(
+                policy,
+                url="http://loopback.example.com/app.js",
+                method="GET",
+                resource_type="Script",
+                is_main_frame=False,
+            )
+            == RequestVerdict.BLOCK_SSRF
+        )
+        # Top-level navigation resolving to RFC1918 10.0.0.1 -> BLOCK_SSRF.
+        assert (
+            decide(
+                policy,
+                url="http://internal.example.com/admin",
+                method="GET",
+                resource_type="Document",
+                is_main_frame=True,
+            )
+            == RequestVerdict.BLOCK_SSRF
+        )
+        # Allowed host resolving to a public IP -> CONTINUE.
+        assert (
+            decide(
+                policy,
+                url="https://public.example.com/",
+                method="GET",
+                resource_type="Document",
+                is_main_frame=True,
+            )
+            == RequestVerdict.CONTINUE
+        )
+    finally:
+        _clear_dns_cache()
+
+
+def test_sandbox_tenant_write_policy_scopes_writes_to_target_and_extra_origins(
+    tmp_path: Path,
+) -> None:
+    transport = _FakeCaptureTransport()
+    session = BrowserSession(tmp_path / "sess_sb", transport_factory=lambda: transport)
+    explorer = Explorer(
+        session,
+        tmp_path / "out_sb",
+        capture_write_policy=CaptureWritePolicy.SANDBOX_TENANT,
+        extra_origins=("https://api.sandbox.example.com",),
+    )
+    allowed_sites = _build_allowed_sites(
+        "sandbox.example.com", ("https://api.sandbox.example.com",)
+    )
+    policy = explorer._build_policy(
+        allowed_sites, target_url="https://sandbox.example.com/dashboard"
+    )
+    assert policy.read_only_writes is True
+    assert policy.check_dns is True
+
+    # POST to target host -> CONTINUE.
+    assert (
+        decide(
+            policy,
+            url="https://sandbox.example.com/api/orders",
+            method="POST",
+            resource_type="Fetch",
+            is_main_frame=False,
+            resolved_ips=("93.184.216.34",),
+        )
+        == RequestVerdict.CONTINUE
+    )
+    # POST to declared extra origin -> CONTINUE.
+    assert (
+        decide(
+            policy,
+            url="https://api.sandbox.example.com/v1/items",
+            method="POST",
+            resource_type="Fetch",
+            is_main_frame=False,
+            resolved_ips=("93.184.216.34",),
+        )
+        == RequestVerdict.CONTINUE
+    )
+    # POST to third-party host -> BLOCK_WRITE.
+    assert (
+        decide(
+            policy,
+            url="https://api.stripe.com/v1/charges",
+            method="POST",
+            resource_type="Fetch",
+            is_main_frame=False,
+            resolved_ips=("54.187.205.235",),
+        )
+        == RequestVerdict.BLOCK_WRITE
+    )
+
+
+def test_explorer_fetch_robots_blocks_ssrf_redirects_and_caps_body(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeCaptureTransport()
+    session = BrowserSession(tmp_path / "sess_rob", transport_factory=lambda: transport)
+    explorer = Explorer(session, tmp_path / "out_rob", check_dns=True)
+
+    fake_dns: dict[str, list[str]] = {
+        "public.example.com": ["93.184.216.34"],
+        "big.example.com": ["93.184.216.34"],
+        "evil-rebind.example.com": ["127.0.0.1"],
+    }
+
+    def _fake_getaddrinfo(
+        host: str,
+        port: Any,
+        family: int = 0,
+        type: int = 0,  # noqa: A002
+        proto: int = 0,
+        flags: int = 0,
+    ) -> list[Any]:
+        del port, family, type, proto, flags
+        ips = fake_dns.get(host)
+        if not ips:
+            raise socket.gaierror("NXDOMAIN")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in ips]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
+    # (a) Redirect to IMDS or 127.0.0.1 or hostname resolving to 127.0.0.1 is blocked before HTTP call.
+    requested_urls: list[str] = []
+
+    def _make_redirect_client(redirect_target: str) -> Callable[..., httpx.Client]:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            requested_urls.append(str(request.url))
+            if request.url.host == "public.example.com":
+                return httpx.Response(
+                    302, headers={"Location": redirect_target}, request=request
+                )
+            return httpx.Response(200, text="User-agent: *\nDisallow: /leaked\n", request=request)
+
+        def _client_factory(*args: Any, **kwargs: Any) -> httpx.Client:
+            del args
+            return httpx.Client(
+                transport=httpx.MockTransport(_handler),
+                follow_redirects=kwargs.get("follow_redirects", False),
+            )
+
+        return _client_factory
+
+    for bad_target in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1/robots.txt",
+        "http://evil-rebind.example.com/robots.txt",
+    ):
+        requested_urls.clear()
+        monkeypatch.setattr(explorer_mod.httpx, "Client", _make_redirect_client(bad_target))
+        rp, disallowed = explorer._fetch_robots("https://public.example.com/")
+        assert rp is None
+        assert disallowed == ()
+        assert requested_urls == ["https://public.example.com/robots.txt"]
+
+    # (b) >256 KiB robots.txt stops streaming at the 256 KiB cap (does NOT read unbounded bytes).
+    bytes_emitted = [0]
+
+    class _HugeStream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            first = b"User-agent: *\nDisallow: /capped-secret\n"
+            bytes_emitted[0] += len(first)
+            yield first
+            chunk = b"# " + (b"x" * 16381) + b"\n"
+            for _ in range(200):  # > 3 MiB if unbounded
+                bytes_emitted[0] += len(chunk)
+                yield chunk
+
+    def _huge_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_HugeStream(), request=request)
+
+    def _huge_client_factory(*args: Any, **kwargs: Any) -> httpx.Client:
+        del args
+        return httpx.Client(
+            transport=httpx.MockTransport(_huge_handler),
+            follow_redirects=kwargs.get("follow_redirects", False),
+        )
+
+    monkeypatch.setattr(explorer_mod.httpx, "Client", _huge_client_factory)
+    rp, disallowed = explorer._fetch_robots("https://big.example.com/")
+    assert rp is not None
+    assert "/capped-secret" in disallowed
+    # Must stop right around 256 KiB (well below the 3 MiB stream size).
+    assert bytes_emitted[0] <= (256 * 1024) + (32 * 1024)
+
+
+def test_explorer_scrubs_interaction_flow_fields_in_blueprint(tmp_path: Path) -> None:
+    base = "http://fixture.example.com"
+    vault_secret = "FlowVaultSecret#77"
+    pages = {
+        f"{base}/": {
+            "title": "Account",
+            "rgb": (15, 25, 35),
+            "links": [],
+            "forms": [
+                {
+                    "form_index": 0,
+                    "action": f"{base}/reset?token=raw_reset_tok_999&email=alice@acme.com",
+                    "method": "POST",
+                    "has_password": False,
+                    "fields": [
+                        {
+                            "tag": "input",
+                            "type": "text",
+                            "name": f"field_alice@acme.com_{vault_secret}",
+                            "id": "f1",
+                        }
+                    ],
+                    "submit_text": "Apply",
+                    "submit_aria": "",
+                }
+            ],
+            "widgets": [
+                {
+                    "widget_index": 0,
+                    "text": f"Profile for alice@acme.com ({vault_secret})",
+                    "aria_label": "",
+                    "id": "w1",
+                }
+            ],
+        }
+    }
+    transport = _FakeCaptureTransport(pages=pages)
+    session = BrowserSession(tmp_path / "sess_flow", transport_factory=lambda: transport)
+    session.start()
+    try:
+        out_dir = tmp_path / "bp_flow"
+        explorer = Explorer(
+            session,
+            out_dir,
+            budget=ExplorerBudget(max_states=5, per_host_rps=1000.0),
+            secret_values=(vault_secret,),
+            robots_fetcher=lambda _u: "",
+            reload_delay_seconds=0.0,
+            nav_wait_seconds=0.0,
+        )
+        bp = explorer.explore(f"{base}/")
+        assert len(bp.flows) == 2
+
+        bp_text = (out_dir / "blueprint.json").read_text(encoding="utf-8")
+        assert "raw_reset_tok_999" not in bp_text
+        assert "alice@acme.com" not in bp_text
+        assert vault_secret not in bp_text
+
+        form_flow = next(f for f in bp.flows if f.seed.startswith("form:"))
+        assert "raw_reset_tok_999" not in form_flow.seed
+        assert "alice@acme.com" not in form_flow.seed
+        assert "alk_sim_session_" in form_flow.seed
+        fill_step = next(s for s in form_flow.steps if s["action"] == "fill")
+        assert "alice@acme.com" not in fill_step["field"]
+        assert vault_secret not in fill_step["field"]
+
+        widget_flow = next(f for f in bp.flows if f.seed.startswith("widget:"))
+        assert "alice@acme.com" not in widget_flow.seed
+        assert vault_secret not in widget_flow.seed
+        click_step = next(s for s in widget_flow.steps if s["action"] == "click_widget")
+        assert "alice@acme.com" not in click_step["label"]
+        assert vault_secret not in click_step["label"]
+
+        assert_sealed_artifact_clean(out_dir, (vault_secret, "raw_reset_tok_999"))
+    finally:
+        session.close()
+
+
 def test_capture_recorder_decoding_scrubbing_websockets_and_budgets(
     tmp_path: Path,
 ) -> None:
@@ -1259,6 +1638,7 @@ def test_explorer_real_chromium_remote_cdp_end_to_end(tmp_path: Path) -> None:
                 reload_delay_seconds=0.05,
                 nav_wait_seconds=0.25,
                 max_reload_states=2,
+                check_dns=False,
             )
             bp = explorer.explore(f"http://fixture.example.com:{port}/")
 
@@ -1333,6 +1713,7 @@ def test_explorer_real_chromium_remote_cdp_end_to_end(tmp_path: Path) -> None:
                     robots_fetcher=_local_robots,
                     reload_delay_seconds=0.0,
                     nav_wait_seconds=0.25,
+                    check_dns=False,
                 )
                 with pytest.raises(CaptureFailureError) as exc_info:
                     exp.explore(url)

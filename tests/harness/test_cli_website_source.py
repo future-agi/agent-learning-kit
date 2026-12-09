@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from fi.alk.harness import cli
+from fi.alk.harness import authoring_entrypoint, cli
 from fi.alk.harness.agent_type_check import EXIT_REFUSED
 from fi.alk.harness.browser_environment import surface_config
 from fi.alk.harness.contract import AgentContract
@@ -26,17 +27,19 @@ from fi.alk.harness.job import (
     SourceKind,
     WebsiteSource,
 )
+from fi.alk.harness.releases import ReleaseError
+from fi.alk.harness.url_gym import pipeline
 from fi.alk.harness.url_gym.blueprint import (
     CaptureFailureCode,
     CaptureFailureError,
     Exchange,
+    MutationProbe,
     Origin,
     ReplaySelfCheck,
     SiteBlueprint,
     StateCapture,
     URL_GYM_PROVENANCE_FILENAME,
     URL_GYM_PROVENANCE_SCHEMA_VERSION,
-    UrlGymMode,
     UrlGymTrack,
 )
 from fi.alk.harness.url_gym.classify import TrackDecision
@@ -343,58 +346,99 @@ def test_hosted_harness_job_website_source_and_target_site_login_secret_ref():
     assert authed_job.agent.secret_refs["SITE_LOGIN"].purpose == "target_site_login"
 
 
-# --- _run_website_capture_pipeline & _auto website branch ---
+# --- url_gym.pipeline & _auto website branch ---
 
 
-def test_auto_website_branch_skips_readiness_emits_stages_and_writes_provenance(
+def _store_body(root: Path, payload: bytes) -> str:
+    digest = hashlib.sha256(payload).hexdigest()
+    body_path = root / "bodies" / digest[:2] / digest
+    body_path.parent.mkdir(parents=True, exist_ok=True)
+    body_path.write_bytes(payload)
+    return digest
+
+
+def _materialized_blueprint(
+    capture_dir: Path,
+    *,
+    html_body: bytes = b'<html><head><title>Docs Home</title></head><body><h1 style="color:red">Docs</h1></body></html>',
+    js_body: bytes = b"console.log('ready');",
+    mutations: tuple[MutationProbe, ...] = (),
+) -> SiteBlueprint:
+    html_ref = _store_body(capture_dir, html_body)
+    js_ref = _store_body(capture_dir, js_body)
+    return SiteBlueprint(
+        target_url="https://docs.example.com/start",
+        canonical_slug="docs-example",
+        capture_epoch_ms=1_733_700_000_000,
+        prng_seed=42,
+        origins=(
+            Origin(host="docs.example.com", scheme="https", port=443),
+            Origin(host="cdn.example.com", scheme="https", port=443),
+        ),
+        states=(
+            StateCapture(
+                id=0,
+                url="https://docs.example.com/start",
+                path_template="/start",
+                title="Docs Home",
+            ),
+        ),
+        exchanges=(
+            Exchange(
+                id=0,
+                method="GET",
+                url="https://docs.example.com/start",
+                origin="https://docs.example.com",
+                path="/start",
+                status=200,
+                resp_headers={"content-type": "text/html; charset=utf-8"},
+                resp_body_ref=html_ref,
+                mime="text/html",
+                resource_type="Document",
+                state_id=0,
+                seq=0,
+            ),
+            Exchange(
+                id=1,
+                method="GET",
+                url="https://cdn.example.com/app.js",
+                origin="https://cdn.example.com",
+                path="/app.js",
+                status=200,
+                resp_headers={"content-type": "application/javascript"},
+                resp_body_ref=js_ref,
+                mime="application/javascript",
+                resource_type="Script",
+                state_id=0,
+                seq=1,
+            ),
+        ),
+        mutations=mutations,
+        self_check=ReplaySelfCheck(
+            states_checked=1,
+            csp_violations=0,
+            cache_misses=0,
+            total_requests=20,
+            max_dhash_delta=4,
+        ),
+    )
+
+
+def test_auto_website_branch_runs_real_classify_synth_compile_and_redacts_url(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     output = tmp_path / "website-out"
-    bp = _sample_blueprint()
-    contract = _sample_contract()
-    decision = TrackDecision(
-        track=UrlGymTrack.REPLAY,
-        reasons=("read_only_site", "zero_csp_violations"),
-        api_miss_rate=0.05,
-        csp_violations=0,
-    )
-
     readiness_called: list[bool] = []
     ran_stages: list[str] = []
 
     async def fake_readiness(job, source, dest):
         readiness_called.append(True)
 
-    async def fake_capture(website, destination, job):
-        assert website.url == "https://docs.example.com/start"
-        return bp
-
-    def fake_classify(blueprint, requested_mode):
-        assert requested_mode is UrlGymMode.AUTO
-        return decision
-
-    def fake_synth(blueprint, dec):
-        assert dec is decision
-        return contract
-
-    async def fake_compile(blueprint, dec, destination, capture_dir, job):
-        return {
-            "simulated_sites": ["docs-example.test"],
-            "site_host_aliases": {
-                "docs.example.com": "docs-example.test",
-                "cdn.example.com": "docs-example.test",
-            },
-            "browser_first_page": "https://docs.example.com/start",
-            "browser_determinism": {
-                "capture_epoch_ms": blueprint.capture_epoch_ms,
-                "seed": blueprint.prng_seed,
-                "timezone": "UTC",
-                "locale": "en-US",
-            },
-            "archive_digest": "sha256:abc123def456",
-            "miss_rate": 0.05,
-            "structural_score": 0.9375,
-        }
+    async def fake_capture(website, destination, job, **_kwargs):
+        capture_dir = destination / "url-gym-capture"
+        capture_dir.mkdir(parents=True, exist_ok=True)
+        bp = _materialized_blueprint(capture_dir)
+        return bp, capture_dir
 
     async def fake_build(stage_args):
         ran_stages.append("environment")
@@ -406,17 +450,17 @@ def test_auto_website_branch_skips_readiness_emits_stages_and_writes_provenance(
         ran_stages.append("scenarios")
         return 0
 
-    monkeypatch.setattr(cli, "_capture_website", fake_capture)
-    monkeypatch.setattr(cli, "_classify_website", fake_classify)
-    monkeypatch.setattr(cli, "_synthesize_website_contract", fake_synth)
-    monkeypatch.setattr(cli, "_compile_website_replay", fake_compile)
+    # Only stub the remote browser capture step and LLM build/scenarios stages;
+    # classify_track, synthesize_contract, and compile_replay_world all run for real.
+    monkeypatch.setattr(pipeline, "capture_website", fake_capture)
     monkeypatch.setattr(cli, "_build", fake_build)
     monkeypatch.setattr(cli, "_scenarios", fake_scenarios)
     monkeypatch.setattr(cli, "load_written", lambda _dest: [object(), object(), object()])
     monkeypatch.setattr("fi.alk.harness.provision.stop", lambda _: None)
 
-    job = _hosted_website_job()
-    # Confirm remote_browser capture config is cleanly replaced by compiled offline metadata.
+    job = _hosted_website_job(
+        website_overrides={"url": "https://docs.example.com/start?api_key=leakme123"}
+    )
     job.metadata["remote_browser"] = {
         "provider": "steel",
         "credential_alias": "STEEL_API_KEY",
@@ -439,14 +483,15 @@ def test_auto_website_branch_skips_readiness_emits_stages_and_writes_provenance(
     assert readiness_called == []
     assert ran_stages == ["environment", "scenarios"]
 
-    # Verify exact stage sequence emitted to outbox.
+    # Verify exact stage sequence emitted to outbox and redacted target_url.
     events = _read_outbox_events(output)
-    stage_pairs = [
-        (ev["type"], ev["payload"]["stage"])
+    stage_events = [
+        ev
         for ev in events
         if ev["type"]
         in ("harness.stage.started", "harness.stage.completed", "harness.stage.failed")
     ]
+    stage_pairs = [(ev["type"], ev["payload"]["stage"]) for ev in stage_events]
     assert stage_pairs[:6] == [
         ("harness.stage.started", "capturing_site"),
         ("harness.stage.completed", "capturing_site"),
@@ -455,14 +500,17 @@ def test_auto_website_branch_skips_readiness_emits_stages_and_writes_provenance(
         ("harness.stage.started", "compiling_replay"),
         ("harness.stage.completed", "compiling_replay"),
     ]
+    assert stage_events[0]["payload"]["target_url"] == "https://docs.example.com/start"
+    assert "leakme123" not in json.dumps(events)
     assert all(stage != "runtime_readiness" for _, stage in stage_pairs)
     assert all(stage != "understand" for _, stage in stage_pairs)
 
-    # Verify contract.json synthesized & saved.
+    # Verify real synthesized contract.json saved with falsy implementation.
     saved_contract = AgentContract.model_validate_json(
         (output / "contract.json").read_text(encoding="utf-8")
     )
-    assert saved_contract.agent == "docs-example"
+    assert saved_contract.agent == "url-gym-docs-example"
+    assert not saved_contract.implementation
 
     # Verify _understand handles the already-synthesized website contract cleanly.
     understand_rc = asyncio.run(
@@ -479,41 +527,276 @@ def test_auto_website_branch_skips_readiness_emits_stages_and_writes_provenance(
     )
     assert understand_rc == 0
 
-    # Verify url-gym-provenance.json schema and contents.
-    provenance_path = output / "generic-harness" / URL_GYM_PROVENANCE_FILENAME
+    # Verify ONE canonical url-gym-provenance.json at <output>/url-gym-provenance.json
+    # (and NO diverging duplicate under generic-harness/).
+    provenance_path = output / URL_GYM_PROVENANCE_FILENAME
     assert provenance_path.is_file()
+    assert not (output / "generic-harness" / URL_GYM_PROVENANCE_FILENAME).exists()
     provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
-    assert provenance == {
-        "schema_version": URL_GYM_PROVENANCE_SCHEMA_VERSION,
-        "track": "replay",
-        "reasons": ["read_only_site", "zero_csp_violations"],
-        "target_url": "https://docs.example.com/start",
-        "capture_epoch_ms": 1_733_700_000_000,
-        "origins": ["https://docs.example.com", "https://cdn.example.com"],
-        "states": 2,
-        "exchanges": 2,
-        "miss_rate": 0.05,
-        "structural_score": 0.9375,
-        "archive_digest": "sha256:abc123def456",
-    }
+    assert provenance["schema_version"] == URL_GYM_PROVENANCE_SCHEMA_VERSION
+    assert provenance["track"] == "replay"
+    assert provenance["requested_mode"] == "auto"
+    assert provenance["canonical_host"] == "docs-example.test"
+    assert provenance["structural_scores"] == {}
+    assert isinstance(provenance["structural_scores"], dict)
+    assert provenance["archive_digest"].startswith("sha256:")
 
     # Verify merged metadata in job.metadata and persisted job.json passes surface_config.
     saved_job = json.loads((output / "job.json").read_text(encoding="utf-8"))
     meta = saved_job["metadata"]
-    assert meta["simulated_sites"] == ["docs-example.test"]
+    assert meta["simulated_sites"][0]["host"] == "docs-example.test"
     assert meta["site_host_aliases"] == {
-        "docs.example.com": "docs-example.test",
         "cdn.example.com": "docs-example.test",
+        "docs.example.com": "docs-example.test",
     }
     assert meta["browser_first_page"] == "https://docs.example.com/start"
     assert meta["browser_determinism"]["capture_epoch_ms"] == 1_733_700_000_000
     assert meta["url_gym"]["track"] == "replay"
-    assert meta["url_gym"]["archive_digest"] == "sha256:abc123def456"
+    assert meta["url_gym"]["archive_digest"] == provenance["archive_digest"]
     assert "remote_browser" not in meta
     cfg = surface_config(meta)
     assert cfg.has_browser is True
     assert cfg.determinism is not None
     assert cfg.determinism.capture_epoch_ms == 1_733_700_000_000
+
+
+def test_capture_website_forbids_local_chromium_fallback_without_remote_browser(
+    tmp_path: Path,
+):
+    emitted: list[tuple[str, str, dict]] = []
+    job = _hosted_website_job()
+    assert "remote_browser" not in job.metadata
+
+    def emit(event_type: str, stage: str, **payload):
+        emitted.append((event_type, stage, payload))
+
+    with pytest.raises(RuntimeError, match="website_capture_requires_remote_browser"):
+        asyncio.run(
+            pipeline.run_website_capture_pipeline(
+                job,
+                tmp_path / "no-remote-out",
+                emit=emit,
+            )
+        )
+
+    assert [(ev, st) for ev, st, _ in emitted] == [
+        ("harness.stage.started", "capturing_site"),
+        ("harness.stage.failed", "capturing_site"),
+    ]
+    assert emitted[-1][2]["code"] == "website_capture_requires_remote_browser"
+    assert (tmp_path / "no-remote-out" / FAILURE_FILE).is_file()
+
+
+def test_capture_website_wires_auth_secret_provider_secret_and_stealth_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    secrets_file = tmp_path / "secrets.json"
+    secrets_file.write_text(
+        json.dumps(
+            {
+                "SITE_LOGIN": json.dumps(
+                    {
+                        "username": "qa-user@example.com",
+                        "password": "SuperSecretLoginPw99!",
+                        "login_url": "https://docs.example.com/login",
+                    }
+                ),
+                "STEEL_API_KEY": "steel_live_secret_token_999",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    job = _hosted_website_job(
+        website_overrides={
+            "auth_secret_alias": "SITE_LOGIN",
+            "capture_write_policy": "sandbox_tenant",
+            "target_is_test_tenant": True,
+        },
+        secret_refs={
+            "SITE_LOGIN": SecretRef(
+                manager="mounted",
+                key="SITE_LOGIN",
+                purpose="target_site_login",
+            ),
+            "STEEL_API_KEY": SecretRef(
+                manager="mounted",
+                key="STEEL_API_KEY",
+                purpose="browser_provider",
+            ),
+        },
+    )
+
+    session_events: list[tuple[str, bool]] = []
+
+    class _FakeSession:
+        def __init__(self, *, stealth: bool) -> None:
+            self.stealth = stealth
+            self.started = False
+            self.stopped = False
+
+        def start(self) -> None:
+            self.started = True
+            session_events.append(("start", self.stealth))
+
+        def stop(self) -> None:
+            self.stopped = True
+            session_events.append(("stop", self.stealth))
+
+    def fake_session_factory(_capture_dir: Path, *, stealth: bool = False) -> _FakeSession:
+        return _FakeSession(stealth=stealth)
+
+    observed_explorer_kwargs: dict = {}
+
+    class _FakeExplorer:
+        def __init__(self, session, output_dir, **kwargs) -> None:
+            observed_explorer_kwargs["session"] = session
+            observed_explorer_kwargs["output_dir"] = output_dir
+            observed_explorer_kwargs.update(kwargs)
+
+        def explore(self, url: str) -> SiteBlueprint:
+            retry_cb = observed_explorer_kwargs["retry_with_stealth"]
+            assert callable(retry_cb)
+            stealth_session = retry_cb()
+            assert stealth_session.stealth is True
+            assert stealth_session.started is True
+            return _sample_blueprint()
+
+    monkeypatch.setattr(pipeline, "Explorer", _FakeExplorer)
+
+    bp, capture_dir = asyncio.run(
+        pipeline.capture_website(
+            job.source.website,
+            tmp_path / "out",
+            job,
+            session_factory=fake_session_factory,
+            secrets_path=secrets_file,
+        )
+    )
+    assert isinstance(bp, SiteBlueprint)
+    assert capture_dir == tmp_path / "out" / "url-gym-capture"
+    assert observed_explorer_kwargs["auth_credential"] == {
+        "username": "qa-user@example.com",
+        "password": "SuperSecretLoginPw99!",
+        "login_url": "https://docs.example.com/login",
+    }
+    secrets_passed = observed_explorer_kwargs["secret_values"]
+    assert "qa-user@example.com" in secrets_passed
+    assert "SuperSecretLoginPw99!" in secrets_passed
+    assert "steel_live_secret_token_999" in secrets_passed
+    # Both initial session and stealth retry session were started and cleaned up.
+    assert session_events == [
+        ("start", False),
+        ("start", True),
+        ("stop", True),
+        ("stop", False),
+    ]
+
+
+def test_pipeline_wires_provider_secret_scan_into_compile_and_leaves_no_provenance_on_leak(
+    tmp_path: Path,
+):
+    secrets_file = tmp_path / "secrets.json"
+    leaked_provider_key = "steel_live_key_should_never_leak"
+    secrets_file.write_text(
+        json.dumps({"STEEL_API_KEY": leaked_provider_key}),
+        encoding="utf-8",
+    )
+    job = _hosted_website_job(
+        secret_refs={
+            "STEEL_API_KEY": SecretRef(
+                manager="mounted",
+                key="STEEL_API_KEY",
+                purpose="browser_provider",
+            )
+        }
+    )
+    job.metadata["remote_browser"] = {
+        "provider": "steel",
+        "credential_alias": "STEEL_API_KEY",
+    }
+
+    emitted: list[tuple[str, str, dict]] = []
+
+    def emit(event_type: str, stage: str, **payload):
+        emitted.append((event_type, stage, payload))
+
+    def leaking_explorer(_website, dest: Path, _job):
+        capture_dir = dest / "url-gym-capture"
+        capture_dir.mkdir(parents=True, exist_ok=True)
+        bp = _materialized_blueprint(
+            capture_dir,
+            html_body=f"<html><body>Leak: {leaked_provider_key}</body></html>".encode("utf-8"),
+        )
+        return bp, capture_dir
+
+    out_dir = tmp_path / "leak-out"
+    with pytest.raises(ReleaseError, match="url_gym_secret_leak"):
+        asyncio.run(
+            pipeline.run_website_capture_pipeline(
+                job,
+                out_dir,
+                emit=emit,
+                explorer=leaking_explorer,
+                secrets_path=secrets_file,
+            )
+        )
+
+    assert not (out_dir / URL_GYM_PROVENANCE_FILENAME).exists()
+    assert [(ev, st) for ev, st, _ in emitted] == [
+        ("harness.stage.started", "capturing_site"),
+        ("harness.stage.completed", "capturing_site"),
+        ("harness.stage.started", "classifying_site"),
+        ("harness.stage.completed", "classifying_site"),
+        ("harness.stage.started", "compiling_replay"),
+        ("harness.stage.failed", "compiling_replay"),
+    ]
+    assert emitted[-1][2]["code"] == "url_gym_secret_leak"
+    assert leaked_provider_key not in json.dumps(emitted)
+
+
+def test_website_pipeline_fails_loud_on_hybrid_without_write_overlay(tmp_path: Path):
+    emitted: list[tuple[str, str, dict]] = []
+    job = _hosted_website_job(website_overrides={"mode": "auto"})
+
+    def emit(event_type: str, stage: str, **payload):
+        emitted.append((event_type, stage, payload))
+
+    def hybrid_explorer(_website, dest: Path, _job):
+        capture_dir = dest / "url-gym-capture"
+        capture_dir.mkdir(parents=True, exist_ok=True)
+        bp = _materialized_blueprint(
+            capture_dir,
+            mutations=(
+                MutationProbe(
+                    method="POST",
+                    url="https://docs.example.com/api/cart",
+                    origin="https://docs.example.com",
+                    path="/api/cart",
+                ),
+            ),
+        )
+        return bp, capture_dir
+
+    out_dir = tmp_path / "hybrid-fail-out"
+    with pytest.raises(ValueError, match="url_gym_mode_infeasible:hybrid_overlay_unavailable"):
+        asyncio.run(
+            pipeline.run_website_capture_pipeline(
+                job,
+                out_dir,
+                emit=emit,
+                explorer=hybrid_explorer,
+            )
+        )
+
+    assert [(ev, st) for ev, st, _ in emitted] == [
+        ("harness.stage.started", "capturing_site"),
+        ("harness.stage.completed", "capturing_site"),
+        ("harness.stage.started", "classifying_site"),
+        ("harness.stage.failed", "classifying_site"),
+    ]
+    assert emitted[-1][2]["code"] == "url_gym_mode_infeasible"
+    assert not (out_dir / URL_GYM_PROVENANCE_FILENAME).exists()
 
 
 def test_website_pipeline_clone_track_skips_compiling_replay(tmp_path: Path):
@@ -524,7 +807,7 @@ def test_website_pipeline_clone_track_skips_compiling_replay(tmp_path: Path):
     contract = _sample_contract()
     decision = TrackDecision(
         track=UrlGymTrack.CLONE,
-        reasons=("requested_clone",),
+        reasons=("explicit_mode_override:clone", "read_only_site"),
         api_miss_rate=0.4,
         csp_violations=2,
     )
@@ -537,7 +820,7 @@ def test_website_pipeline_clone_track_skips_compiling_replay(tmp_path: Path):
         return {}
 
     result = asyncio.run(
-        cli._run_website_capture_pipeline(
+        pipeline.run_website_capture_pipeline(
             job,
             tmp_path,
             emit=emit,
@@ -557,73 +840,95 @@ def test_website_pipeline_clone_track_skips_compiling_replay(tmp_path: Path):
     ]
     assert result["provenance"]["track"] == "clone"
     assert result["provenance"]["archive_digest"] is None
-    assert (tmp_path / "generic-harness" / URL_GYM_PROVENANCE_FILENAME).is_file()
+    assert result["provenance"]["structural_scores"] == {}
+    assert (tmp_path / URL_GYM_PROVENANCE_FILENAME).is_file()
+    assert not (tmp_path / "generic-harness" / URL_GYM_PROVENANCE_FILENAME).exists()
 
 
-def test_website_pipeline_merges_nested_compile_replay_world_output(tmp_path: Path):
+def test_website_pipeline_emits_stage_failed_on_unexpected_error(tmp_path: Path):
     emitted: list[tuple[str, str, dict]] = []
-    job = _hosted_website_job(website_overrides={"mode": "hybrid"})
-    bp = _sample_blueprint()
-    contract = _sample_contract()
-    decision = TrackDecision(
-        track=UrlGymTrack.HYBRID,
-        reasons=("mutations_detected",),
-        mutation_endpoints=("POST /api/cart",),
-        api_miss_rate=0.02,
-        csp_violations=0,
-    )
+    job = _hosted_website_job()
 
     def emit(event_type: str, stage: str, **payload):
         emitted.append((event_type, stage, payload))
 
-    def fake_compile(*_args, **_kwargs):
-        return {
-            "canonical_host": "docs-example.test",
-            "simulated_sites": [
-                {"host": "docs-example.test", "name": "Docs", "capability": "site"}
-            ],
-            "site_host_aliases": {"docs.example.com": "docs-example.test"},
-            "browser_determinism": {
-                "capture_epoch_ms": bp.capture_epoch_ms,
-                "seed": bp.prng_seed,
-                "timezone": "UTC",
-                "locale": "en-US",
-            },
-            "url_gym": {
-                "archive_digest": "sha256:nested987654",
-                "miss_rate": 0.02,
-                "structural_score": 0.95,
-            },
-        }
+    def exploding_classifier(_bp, _mode):
+        raise RuntimeError("unexpected_classifier_crash")
 
-    result = asyncio.run(
-        cli._run_website_capture_pipeline(
-            job,
-            tmp_path,
-            emit=emit,
-            explorer=lambda _w, _d, _j: bp,
-            classifier=lambda _bp, _m: decision,
-            contract_synthesizer=lambda _bp, _dec: contract,
-            replay_compiler=fake_compile,
+    with pytest.raises(RuntimeError, match="unexpected_classifier_crash"):
+        asyncio.run(
+            pipeline.run_website_capture_pipeline(
+                job,
+                tmp_path,
+                emit=emit,
+                explorer=lambda _w, _d, _j: _sample_blueprint(),
+                classifier=exploding_classifier,
+            )
         )
-    )
 
-    assert result["provenance"]["track"] == "hybrid"
-    assert result["provenance"]["archive_digest"] == "sha256:nested987654"
-    assert result["provenance"]["miss_rate"] == 0.02
-    assert result["provenance"]["structural_score"] == 0.95
-    assert job.metadata["simulated_sites"] == [
-        {"host": "docs-example.test", "name": "Docs", "capability": "site"}
-    ]
-    assert job.metadata["url_gym"]["archive_digest"] == "sha256:nested987654"
     assert [(ev, st) for ev, st, _ in emitted] == [
         ("harness.stage.started", "capturing_site"),
         ("harness.stage.completed", "capturing_site"),
         ("harness.stage.started", "classifying_site"),
-        ("harness.stage.completed", "classifying_site"),
-        ("harness.stage.started", "compiling_replay"),
-        ("harness.stage.completed", "compiling_replay"),
+        ("harness.stage.failed", "classifying_site"),
     ]
+    assert emitted[-1][2]["code"] == "classifying_site_failed"
+    assert (tmp_path / FAILURE_FILE).is_file()
+
+
+def test_authoring_entrypoint_persists_url_gym_metadata_across_reload(tmp_path: Path):
+    platform_job_path = tmp_path / "platform-job.json"
+    output_dir = tmp_path / "authoring-output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    initial_job = _hosted_website_job()
+    initial_job.metadata["remote_browser"] = {
+        "provider": "steel",
+        "credential_alias": "STEEL_API_KEY",
+    }
+    platform_job_path.write_text(
+        initial_job.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+
+    authored_job = initial_job.model_copy(deep=True)
+    authored_job.metadata.pop("remote_browser", None)
+    authored_job.metadata["url_gym"] = {
+        "track": "replay",
+        "canonical_host": "docs-example.test",
+        "archive_digest": "sha256:deadbeef",
+    }
+    authored_job.metadata["simulated_sites"] = [
+        {"host": "docs-example.test", "name": "Docs Example (replay)", "capability": "site"}
+    ]
+    authored_job.metadata["site_host_aliases"] = {
+        "docs.example.com": "docs-example.test"
+    }
+    authored_job.metadata["browser_determinism"] = {
+        "capture_epoch_ms": 1_733_700_000_000,
+        "seed": 42,
+        "timezone": "UTC",
+        "locale": "en-US",
+    }
+    authored_job.metadata["browser_local_world"] = True
+    (output_dir / "job.json").write_text(
+        authored_job.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+
+    # Even with unchanged scenario_count (0 written scenarios here), authored metadata
+    # MUST be persisted into platform_job_path so runtime validation & certify-only reload it.
+    authoring_entrypoint._persist_authored_scenario_count(
+        platform_job_path, initial_job, output_dir
+    )
+
+    reloaded = HarnessJob.model_validate_json(
+        platform_job_path.read_text(encoding="utf-8")
+    )
+    assert reloaded.metadata["url_gym"] == authored_job.metadata["url_gym"]
+    assert reloaded.metadata["simulated_sites"] == authored_job.metadata["simulated_sites"]
+    assert reloaded.metadata["site_host_aliases"] == authored_job.metadata["site_host_aliases"]
+    assert reloaded.metadata["browser_determinism"] == authored_job.metadata["browser_determinism"]
+    assert reloaded.metadata["browser_local_world"] is True
+    assert "remote_browser" not in reloaded.metadata
 
 
 @pytest.mark.parametrize(
@@ -653,7 +958,7 @@ def test_auto_website_capture_failures_emit_stage_failed_and_stop(
     readiness_called: list[bool] = []
     later_called: list[str] = []
 
-    async def failing_capture(website, destination, job):
+    async def failing_capture(website, destination, job, **_kwargs):
         raise CaptureFailureError(code, detail)
 
     async def fake_readiness(*args, **kwargs):
@@ -663,7 +968,7 @@ def test_auto_website_capture_failures_emit_stage_failed_and_stop(
         later_called.append("ran")
         return 0
 
-    monkeypatch.setattr(cli, "_capture_website", failing_capture)
+    monkeypatch.setattr(pipeline, "capture_website", failing_capture)
     monkeypatch.setattr(cli, "_build", fake_later)
     monkeypatch.setattr(cli, "_scenarios", fake_later)
     monkeypatch.setattr("fi.alk.harness.provision.stop", lambda _: None)

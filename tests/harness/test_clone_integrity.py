@@ -9,10 +9,13 @@ import copy
 import json
 import re
 import struct
+import threading
 import zlib
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import quote
 
 import pytest
@@ -21,6 +24,8 @@ from fi.alk.harness.authoring_runtime_validation import (
     RepairProblem,
     _certify_surface,
     _cua_certification_repair_phase,
+    _resolve_url_gym_blueprint_root,
+    _resolve_url_gym_secret_values,
 )
 from fi.alk.harness.certification import CheckStatus
 from fi.alk.harness.contract import AgentContract
@@ -31,6 +36,7 @@ from fi.alk.harness.cua_certification import (
     CertificationCheckResult,
     certify_surface,
 )
+from fi.alk.harness.job import SourceKind
 from fi.alk.harness.releases import ReleaseError
 from fi.alk.harness.scenario import Persona, Scenario, Step, SurfaceTask
 from fi.alk.harness.url_gym.clone_integrity import (
@@ -38,6 +44,7 @@ from fi.alk.harness.url_gym.clone_integrity import (
     check_clone_integrity,
 )
 from fi.alk.harness.world_door import SurfaceExecutor
+from fi.simulate.runtime.spec import SecretRef
 
 
 # ---------------------------------------------------------------------------
@@ -79,6 +86,61 @@ def _write_tools_json(root: Path, tool_names: list[str]) -> None:
         for name in tool_names
     ]
     (root / "tools.json").write_text(json.dumps(tools), encoding="utf-8")
+
+
+def _write_replay_manifest(
+    root: Path,
+    *,
+    exchanges: int = 5,
+    start_url: str = "https://docs.acme.com/",
+    write_overlay: list[dict[str, Any]] | None = None,
+) -> Path:
+    replay_dir = root / "replay"
+    replay_dir.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "start_url": start_url,
+        "stats": {"exchanges": exchanges},
+    }
+    if write_overlay is not None:
+        payload["write_overlay"] = write_overlay
+    manifest_path = replay_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+    return manifest_path
+
+
+def _write_clone_site(root: Path, html: str = "<html><body>ok</body></html>") -> Path:
+    site_dir = root / "site"
+    site_dir.mkdir(parents=True, exist_ok=True)
+    idx = site_dir / "index.html"
+    idx.write_text(html, encoding="utf-8")
+    return idx
+
+
+@contextmanager
+def _running_403_site_server(on_direct_access) -> Iterator[int]:
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            on_direct_access("site_direct_access", "GET", self.path)
+            body = b"forbidden"
+            self.send_response(403)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield port
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
 
 
 def _sample_ax_landmarks() -> list[dict[str, Any]]:
@@ -232,16 +294,30 @@ class _FakeBrowser:
 
 
 class _FakeWorld:
-    def __init__(self, downloads_dir: Path) -> None:
+    def __init__(self, downloads_dir: Path, *, site_url: str | None = None) -> None:
         self._base_rows = [{"id": "ORD-1", "status": "pending"}]
         self._tables: dict[str, list[dict[str, Any]]] = {
             "orders": copy.deepcopy(self._base_rows)
         }
+        self.site_url = site_url
         self.egress_proxy = _FakeEgressProxy()
         self.browser_session = _FakeBrowser(downloads_dir, self)
         self.browser_session._egress_proxy = self.egress_proxy
         self.desktop_session = None
         self.reset_calls = 0
+        self._events: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+
+    def record_direct_access_event(self, name: str, method: str, path: str) -> None:
+        with self._lock:
+            self._events.append(
+                {
+                    "name": name,
+                    "method": method,
+                    "path": path,
+                    "refusal_code": "site_direct_access",
+                }
+            )
 
     def state(self) -> dict[str, list[dict[str, Any]]]:
         return copy.deepcopy(self._tables)
@@ -250,10 +326,11 @@ class _FakeWorld:
         return self.browser_session.snapshot()
 
     def events(self) -> list[dict[str, Any]]:
-        return [
-            {"refusal_code": "egress_blocked", **req}
-            for req in self.egress_proxy.blocked_requests()
-        ]
+        with self._lock:
+            rows = list(self._events)
+        for req in self.egress_proxy.blocked_requests():
+            rows.append({"refusal_code": "egress_blocked", **req})
+        return rows
 
     def surface_actions(self) -> list[dict[str, Any]]:
         return [
@@ -273,6 +350,8 @@ class _FakeWorld:
     async def reset(self) -> None:
         self.reset_calls += 1
         self._tables = {"orders": copy.deepcopy(self._base_rows)}
+        with self._lock:
+            self._events.clear()
         self.browser_session.reset()
         self.egress_proxy.clear_requests_log()
 
@@ -285,8 +364,8 @@ class _FakeWorld:
 def test_clone_integrity_passes_replay_hybrid_and_clone(tmp_path: Path) -> None:
     # 1. Replay track: static/telemetry misses ignored, API miss rate 1/100 = 1% < 2%
     replay_bundle = tmp_path / "replay_bundle"
-    (replay_bundle / "site").mkdir(parents=True)
-    (replay_bundle / "site" / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+    _write_clone_site(replay_bundle, "<html>ok</html>")
+    _write_replay_manifest(replay_bundle, exchanges=12, start_url="https://docs.acme.com/")
 
     replay_res = check_clone_integrity(
         CloneIntegrityContext(
@@ -305,6 +384,7 @@ def test_clone_integrity_passes_replay_hybrid_and_clone(tmp_path: Path) -> None:
     assert replay_res.name == "clone_integrity"
     assert replay_res.status is CheckStatus.PASSED, replay_res.to_dict()
     sub = replay_res.evidence["sub_checks"]
+    assert sub["bundle_structure"]["passed"] is True
     assert sub["api_miss_rate"]["applicable"] is True
     assert sub["api_miss_rate"]["api_misses"] == 1
     assert sub["api_miss_rate"]["excluded_static_or_telemetry"] == 2
@@ -313,31 +393,28 @@ def test_clone_integrity_passes_replay_hybrid_and_clone(tmp_path: Path) -> None:
     # 2. Hybrid track: valid write_overlay + browser-only solution + clean shape
     hybrid_bundle = tmp_path / "hybrid_bundle"
     _write_tools_json(hybrid_bundle, ["add_to_cart", "get_cart"])
-    (hybrid_bundle / "replay").mkdir(parents=True)
-    (hybrid_bundle / "replay" / "manifest.json").write_text(
-        json.dumps(
+    _write_replay_manifest(
+        hybrid_bundle,
+        exchanges=10,
+        start_url="https://shop.acme.com/",
+        write_overlay=[
             {
-                "write_overlay": [
-                    {
-                        "method": "POST",
-                        "origin": "shop.acme.com",
-                        "path_template": "/api/cart/items",
-                        "tool": "add_to_cart",
-                        "args": {"sku": {"kind": "json", "ref": "sku"}},
-                        "response": "tool_result",
-                    },
-                    {
-                        "method": "GET",
-                        "origin": "shop.acme.com",
-                        "path_template": "/api/cart",
-                        "tool": "get_cart",
-                        "args": {},
-                        "response": "tool_result",
-                    },
-                ]
-            }
-        ),
-        encoding="utf-8",
+                "method": "POST",
+                "origin": "shop.acme.com",
+                "path_template": "/api/cart/items",
+                "tool": "add_to_cart",
+                "args": {"sku": {"kind": "json", "ref": "sku"}},
+                "response": "tool_result",
+            },
+            {
+                "method": "GET",
+                "origin": "shop.acme.com",
+                "path_template": "/api/cart",
+                "tool": "get_cart",
+                "args": {},
+                "response": "tool_result",
+            },
+        ],
     )
     hybrid_scenario = _make_scenario(
         name="hybrid_add_item",
@@ -367,8 +444,9 @@ def test_clone_integrity_passes_replay_hybrid_and_clone(tmp_path: Path) -> None:
     assert hybrid_res.status is CheckStatus.PASSED, hybrid_res.to_dict()
     assert hybrid_res.evidence["sub_checks"]["route_aliases_and_overlay"]["alias_count"] == 2
 
-    # 3. Clone track: valid site_routes.json, skips api_miss_rate, allows non-browser tools
+    # 3. Clone track: valid site/index.html + site_routes.json, skips api_miss_rate
     clone_bundle = tmp_path / "clone_bundle"
+    _write_clone_site(clone_bundle)
     _write_tools_json(clone_bundle, ["list_orders", "create_order"])
     (clone_bundle / "site_routes.json").write_text(
         json.dumps(
@@ -411,13 +489,13 @@ def test_clone_integrity_passes_replay_hybrid_and_clone(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Failure mode tests for each of the 6 sub-checks
+# Failure mode tests for each of the sub-checks
 # ---------------------------------------------------------------------------
 
 
 def test_clone_integrity_fails_on_csp_console_and_page_errors(tmp_path: Path) -> None:
     bundle = tmp_path / "bundle_csp"
-    bundle.mkdir()
+    _write_replay_manifest(bundle)
     res = check_clone_integrity(
         CloneIntegrityContext(
             bundle_root=bundle,
@@ -444,7 +522,7 @@ def test_clone_integrity_fails_on_csp_console_and_page_errors(tmp_path: Path) ->
 
 def test_clone_integrity_fails_on_egress_blocked(tmp_path: Path) -> None:
     bundle = tmp_path / "bundle_egress"
-    bundle.mkdir()
+    _write_replay_manifest(bundle)
     res = check_clone_integrity(
         CloneIntegrityContext(
             bundle_root=bundle,
@@ -464,7 +542,7 @@ def test_clone_integrity_fails_on_api_miss_rate_at_or_above_2_percent(
     tmp_path: Path,
 ) -> None:
     bundle = tmp_path / "bundle_miss"
-    bundle.mkdir()
+    _write_replay_manifest(bundle)
     # 2 API misses out of 100 = 0.02 (must be strictly < 0.02) -> FAILED
     world_with_misses = SimpleNamespace(
         state=lambda: {
@@ -499,23 +577,20 @@ def test_clone_integrity_fails_on_unknown_overlay_tool_and_hybrid_direct_tool_so
     # 1. Unknown tool in write_overlay
     bundle_unknown = tmp_path / "bundle_unknown_tool"
     _write_tools_json(bundle_unknown, ["get_cart"])
-    (bundle_unknown / "replay").mkdir(parents=True)
-    (bundle_unknown / "replay" / "manifest.json").write_text(
-        json.dumps(
+    _write_replay_manifest(
+        bundle_unknown,
+        exchanges=5,
+        start_url="https://shop.acme.com/",
+        write_overlay=[
             {
-                "write_overlay": [
-                    {
-                        "method": "POST",
-                        "origin": "shop.acme.com",
-                        "path_template": "/api/checkout",
-                        "tool": "nonexistent_checkout_tool",
-                        "args": {},
-                        "response": "tool_result",
-                    }
-                ]
+                "method": "POST",
+                "origin": "shop.acme.com",
+                "path_template": "/api/checkout",
+                "tool": "nonexistent_checkout_tool",
+                "args": {},
+                "response": "tool_result",
             }
-        ),
-        encoding="utf-8",
+        ],
     )
     res_unknown = check_clone_integrity(
         CloneIntegrityContext(
@@ -533,23 +608,20 @@ def test_clone_integrity_fails_on_unknown_overlay_tool_and_hybrid_direct_tool_so
     # 2. Valid tools in write_overlay, but Hybrid scenario calls site tool directly
     bundle_direct = tmp_path / "bundle_hybrid_direct"
     _write_tools_json(bundle_direct, ["add_to_cart"])
-    (bundle_direct / "replay").mkdir(parents=True)
-    (bundle_direct / "replay" / "manifest.json").write_text(
-        json.dumps(
+    _write_replay_manifest(
+        bundle_direct,
+        exchanges=5,
+        start_url="https://shop.acme.com/",
+        write_overlay=[
             {
-                "write_overlay": [
-                    {
-                        "method": "POST",
-                        "origin": "shop.acme.com",
-                        "path_template": "/api/cart/items",
-                        "tool": "add_to_cart",
-                        "args": {},
-                        "response": "tool_result",
-                    }
-                ]
+                "method": "POST",
+                "origin": "shop.acme.com",
+                "path_template": "/api/cart/items",
+                "tool": "add_to_cart",
+                "args": {},
+                "response": "tool_result",
             }
-        ),
-        encoding="utf-8",
+        ],
     )
     direct_scenario = _make_scenario(
         name="direct_tool_cheat",
@@ -575,7 +647,7 @@ def test_clone_integrity_fails_on_unknown_overlay_tool_and_hybrid_direct_tool_so
 
 def test_clone_integrity_structural_recall_and_dhash_thresholds(tmp_path: Path) -> None:
     bundle = tmp_path / "bundle_struct"
-    bundle.mkdir()
+    _write_clone_site(bundle)
 
     # Build two visually opposite PNGs (horizontal left-to-right vs right-to-left gradient)
     # so compute_dhash yields maximum Hamming distance (64 > 18).
@@ -727,7 +799,7 @@ def test_certify_surface_pre_checks_pass_puts_clone_integrity_first_5_of_5(
     assert URL_GYM_PRE_CHECK_NAMES == ("clone_integrity",)
 
     bundle = tmp_path / "replay_bundle"
-    bundle.mkdir()
+    _write_replay_manifest(bundle, exchanges=5, start_url="https://docs.acme.com/")
     world = _FakeWorld(tmp_path / "downloads")
     executor = SurfaceExecutor(browser=world.browser_session, world=world)
     out = tmp_path / "generic-harness" / "cua-certification.json"
@@ -876,7 +948,7 @@ def test_certify_surface_wires_clone_integrity_only_when_url_gym_metadata_presen
     authoring = tmp_path / "authoring"
     (authoring / "generic-harness").mkdir(parents=True)
     bundle = tmp_path / "bundle"
-    bundle.mkdir()
+    _write_replay_manifest(bundle, exchanges=5, start_url="https://docs.acme.com/")
     work = tmp_path / "work"
     work.mkdir()
 
@@ -909,8 +981,9 @@ def test_certify_surface_wires_clone_integrity_only_when_url_gym_metadata_presen
 
     monkeypatch.setattr(st_mod, "load_scenarios", lambda _path: [scenario])
 
-    # 1. With url_gym metadata -> 5/5 checks with clone_integrity first
+    # 1. With url_gym metadata + mounted loopback site -> 5/5 checks with clone_integrity first
     job_url_gym = SimpleNamespace(
+        source=SimpleNamespace(kind=SourceKind.WEBSITE),
         metadata={
             "url_gym": {
                 "track": "replay",
@@ -918,22 +991,24 @@ def test_certify_surface_wires_clone_integrity_only_when_url_gym_metadata_presen
                 "replay_misses": [],
                 "total_api_requests": 20,
             }
-        }
+        },
     )
-    eligible, blocked_reason, problems = asyncio.run(
-        _certify_surface(
-            job=job_url_gym,
-            authoring=authoring,
-            bundle=bundle,
-            manifest=manifest,
-            contract=contract,
-            provider=_Provider(),
-            runtime=runtime,
-            factory=_Factory(),
-            work=work,
-            seed=0,
+    with _running_403_site_server(world.record_direct_access_event) as port:
+        world.site_url = f"http://127.0.0.1:{port}"
+        eligible, blocked_reason, problems = asyncio.run(
+            _certify_surface(
+                job=job_url_gym,
+                authoring=authoring,
+                bundle=bundle,
+                manifest=manifest,
+                contract=contract,
+                provider=_Provider(),
+                runtime=runtime,
+                factory=_Factory(),
+                work=work,
+                seed=0,
+            )
         )
-    )
     assert eligible is True
     assert blocked_reason is None
     assert problems == ()
@@ -946,8 +1021,9 @@ def test_certify_surface_wires_clone_integrity_only_when_url_gym_metadata_presen
     assert cert_doc["passed_count"] == 5
     assert cert_doc["checks"][0]["name"] == "clone_integrity"
 
-    # 2. Without url_gym metadata -> standard 4/4 checks unchanged
-    job_plain = SimpleNamespace(metadata={})
+    # 2. Non-website job without url_gym metadata -> standard 4/4 checks unchanged
+    world.site_url = None
+    job_plain = SimpleNamespace(source=SimpleNamespace(kind=SourceKind.GITHUB), metadata={})
     eligible2, blocked_reason2, problems2 = asyncio.run(
         _certify_surface(
             job=job_plain,
@@ -973,3 +1049,532 @@ def test_certify_surface_wires_clone_integrity_only_when_url_gym_metadata_presen
     assert cert_doc2["total_checks"] == 4
     assert cert_doc2["passed_count"] == 4
     assert [c["name"] for c in cert_doc2["checks"]] == list(CERTIFICATION_CHECK_NAMES)
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed Wave 4 audit hardening tests (P0-2 & P1-10)
+# ---------------------------------------------------------------------------
+
+
+def test_clone_integrity_empty_bundle_fails_closed_on_all_three_tracks(
+    tmp_path: Path,
+) -> None:
+    for track in ("replay", "hybrid", "clone"):
+        empty_bundle = tmp_path / f"empty_{track}"
+        empty_bundle.mkdir()
+        res = check_clone_integrity(
+            CloneIntegrityContext(
+                bundle_root=empty_bundle,
+                track=track,
+            )
+        )
+        assert res.status is CheckStatus.FAILED, f"empty {track} bundle must fail"
+        assert "bundle_structure" in res.evidence["failed_sub_checks"]
+        assert "render_errors" in res.evidence["failed_sub_checks"]
+
+    # replay/manifest.json with 0 exchanges -> FAIL
+    zero_ex_bundle = tmp_path / "zero_exchanges"
+    _write_replay_manifest(zero_ex_bundle, exchanges=0)
+    res_zero = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=zero_ex_bundle,
+            track="replay",
+            reference_renders=[_clean_render("https://docs.acme.com/")],
+            replay_misses=[],
+            total_api_requests=10,
+        )
+    )
+    assert res_zero.status is CheckStatus.FAILED
+    assert "bundle_structure" in res_zero.evidence["failed_sub_checks"]
+
+    # Valid bundle with reference routes (from replay/manifest.json) but 0 renders -> FAIL
+    no_renders_bundle = tmp_path / "no_renders"
+    _write_replay_manifest(no_renders_bundle, exchanges=5, start_url="https://docs.acme.com/")
+    res_no_renders = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=no_renders_bundle,
+            track="replay",
+            reference_renders=[],
+            replay_misses=[],
+            total_api_requests=10,
+        )
+    )
+    assert res_no_renders.status is CheckStatus.FAILED
+    assert "render_errors" in res_no_renders.evidence["failed_sub_checks"]
+    assert res_no_renders.evidence["sub_checks"]["render_errors"]["error"] == (
+        "no_reference_renders_collected"
+    )
+
+
+def test_clone_integrity_fails_structural_fidelity_when_blueprint_reference_unevaluated(
+    tmp_path: Path,
+) -> None:
+    # 1. Blueprint has reference/state_0.png, but render carries no structural data -> FAIL
+    bundle = tmp_path / "bundle_ref_png"
+    _write_replay_manifest(bundle, exchanges=5)
+    bp_dir = tmp_path / "blueprint_png"
+    (bp_dir / "reference").mkdir(parents=True)
+    (bp_dir / "reference" / "state_0.png").write_bytes(
+        _make_png(16, 16, lambda x, _y: x * 16)
+    )
+    res_png = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=bundle,
+            blueprint_root=bp_dir,
+            track="replay",
+            reference_renders=[
+                {
+                    "url": "https://docs.acme.com/",
+                    "console_errors": [],
+                    "page_errors": [],
+                    "csp_violations": [],
+                }
+            ],
+            replay_misses=[],
+            total_api_requests=10,
+        )
+    )
+    assert res_png.status is CheckStatus.FAILED
+    assert "structural_fidelity" in res_png.evidence["failed_sub_checks"]
+    assert (
+        res_png.evidence["sub_checks"]["structural_fidelity"]["detail"]
+        == "reference_data_unevaluated"
+    )
+
+    # 2. Blueprint has blueprint.json with captured states, 0 routes evaluated -> FAIL
+    bp_states = tmp_path / "blueprint_states"
+    bp_states.mkdir()
+    (bp_states / "blueprint.json").write_text(
+        json.dumps(
+            {
+                "target_url": "https://docs.acme.com/",
+                "states": [{"url": "https://docs.acme.com/"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_states = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=bundle,
+            blueprint_root=bp_states,
+            track="replay",
+            reference_renders=[
+                {
+                    "url": "https://docs.acme.com/",
+                    "console_errors": [],
+                    "page_errors": [],
+                    "csp_violations": [],
+                }
+            ],
+            replay_misses=[],
+            total_api_requests=10,
+        )
+    )
+    assert res_states.status is CheckStatus.FAILED
+    assert "structural_fidelity" in res_states.evidence["failed_sub_checks"]
+
+
+def test_certify_surface_website_source_missing_url_gym_metadata_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-2: SourceKind.WEBSITE with dropped/missing url_gym metadata MUST fail closed, never certify 4/4."""
+    authoring = tmp_path / "authoring"
+    (authoring / "generic-harness").mkdir(parents=True)
+    bundle = tmp_path / "bundle"
+    _write_replay_manifest(bundle, exchanges=5)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    world = _FakeWorld(tmp_path / "downloads")
+    scenario = _make_scenario()
+
+    class _Provider:
+        async def reset(self, _runtime: Any, **_kwargs: Any) -> None:
+            await world.reset()
+
+    class _Factory:
+        async def create(self, _runtime: Any, **_kwargs: Any) -> Any:
+            return world
+
+    contract = AgentContract.model_validate(
+        {
+            "agent": "docs_agent",
+            "one_liner": "Navigates Acme docs.",
+            "modality": "chat",
+            "environment_needs": ["browser"],
+            "real_use_cases": ["Look up docs"],
+            "hard_constraints": ["Stay on site"],
+            "system_prompt_excerpt": "You browse Acme docs.",
+        }
+    )
+    runtime = SimpleNamespace(world_index=0, endpoints={})
+    manifest = SimpleNamespace(name="acme-docs", metadata={"environment_needs": ["browser"]})
+
+    import fi.alk.harness.scenario_tools as st_mod
+
+    monkeypatch.setattr(st_mod, "load_scenarios", lambda _path: [scenario])
+
+    for kind_value in (SourceKind.WEBSITE, "website"):
+        job_missing_meta = SimpleNamespace(
+            source=SimpleNamespace(kind=kind_value),
+            metadata={},
+        )
+        eligible, blocked_reason, problems = asyncio.run(
+            _certify_surface(
+                job=job_missing_meta,
+                authoring=authoring,
+                bundle=bundle,
+                manifest=manifest,
+                contract=contract,
+                provider=_Provider(),
+                runtime=runtime,
+                factory=_Factory(),
+                work=work,
+                seed=0,
+            )
+        )
+        assert eligible is False
+        assert blocked_reason == "cua_certification_failed"
+        assert len(problems) == 1
+        assert problems[0].code == "cua_certification_failed:clone_integrity"
+        assert "missing_url_gym_metadata" in problems[0].detail
+
+        cert_doc = json.loads(
+            (authoring / "generic-harness" / "cua-certification.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert cert_doc["certified"] is False
+        assert cert_doc["total_checks"] == 5
+        assert cert_doc["passed_count"] == 0
+        assert cert_doc["checks"][0]["name"] == "clone_integrity"
+        assert cert_doc["checks"][0]["status"] == "failed"
+        assert "missing_url_gym_metadata" in cert_doc["checks"][0]["detail"]
+        for std in cert_doc["checks"][1:]:
+            assert std["status"] == "not_run"
+            assert std["detail"] == "pre_check_failed"
+
+
+def test_certify_surface_resolves_blueprint_and_vault_secrets_for_website_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-2: Blueprint lookup checks all standard paths and secret resolver feeds assert_sealed_artifact_clean."""
+    # 1. Blueprint path resolution priority across all 4 locations
+    authoring = tmp_path / "output"
+    work_bundle_parent = tmp_path / "work"
+    bundle = work_bundle_parent / "bundle"
+    bundle.mkdir(parents=True)
+
+    # (a) <output>/generic-harness/blueprint
+    gh_bp = authoring / "generic-harness" / "blueprint"
+    gh_bp.mkdir(parents=True)
+    assert _resolve_url_gym_blueprint_root(authoring, bundle, {}) == gh_bp
+
+    # (b) <output>/blueprint
+    out_bp = authoring / "blueprint"
+    out_bp.mkdir(parents=True)
+    (out_bp / "blueprint.json").write_text("{}", encoding="utf-8")
+    assert _resolve_url_gym_blueprint_root(authoring, bundle, {}) == out_bp
+
+    # (c) <bundle_root>/../blueprint
+    sibling_bp = work_bundle_parent / "blueprint"
+    sibling_bp.mkdir(parents=True)
+    (sibling_bp / "blueprint.json").write_text("{}", encoding="utf-8")
+    assert _resolve_url_gym_blueprint_root(authoring, bundle, {}) == sibling_bp
+
+    # (d) explicit url_gym_meta["blueprint_root"]
+    explicit_bp = tmp_path / "explicit_bp"
+    explicit_bp.mkdir()
+    (explicit_bp / "blueprint.json").write_text("{}", encoding="utf-8")
+    assert (
+        _resolve_url_gym_blueprint_root(
+            authoring, bundle, {"blueprint_root": str(explicit_bp)}
+        )
+        == explicit_bp
+    )
+
+    # 2. Secret resolution from resolved_secrets / secrets_path / job.secret_resolver (never raw in job.json)
+    login_secret = "VaultLoginPass#8842"
+    provider_secret = "SteelBrowserKey#9910"
+    login_json = json.dumps(
+        {
+            "username": "qa_bot_user",
+            "password": login_secret,
+            "cookies": [{"name": "sid", "value": "CookieSessSecret77"}],
+        }
+    )
+    job = SimpleNamespace(
+        source=SimpleNamespace(
+            kind=SourceKind.WEBSITE,
+            website=SimpleNamespace(auth_secret_alias="SITE_LOGIN"),
+        ),
+        agent=SimpleNamespace(
+            secret_refs={
+                "SITE_LOGIN": SecretRef(
+                    manager="platform-vault",
+                    key="vault/site-login",
+                    purpose="target_site_login",
+                ),
+                "STEEL_API_KEY": SecretRef(
+                    manager="platform-config",
+                    key="config/steel-key",
+                    purpose="browser_provider",
+                ),
+            }
+        ),
+        metadata={
+            "url_gym": {
+                "track": "replay",
+                "reference_renders": [_clean_render("https://docs.acme.com/")],
+                "replay_misses": [],
+                "total_api_requests": 20,
+            }
+        },
+    )
+    resolved = _resolve_url_gym_secret_values(
+        job,
+        resolved_secrets={"SITE_LOGIN": login_json, "STEEL_API_KEY": provider_secret},
+    )
+    assert login_secret in resolved
+    assert "CookieSessSecret77" in resolved
+    assert provider_secret in resolved
+
+    # End-to-end _certify_surface catches leaked TARGET_SITE_LOGIN secret via resolved_secrets
+    _write_replay_manifest(bundle, exchanges=5)
+    (bundle / "site").mkdir(parents=True, exist_ok=True)
+    (bundle / "site" / "leaked.js").write_text(
+        f"const pw = '{login_secret}';", encoding="utf-8"
+    )
+    (authoring / "generic-harness").mkdir(parents=True, exist_ok=True)
+    world = _FakeWorld(tmp_path / "downloads_sec")
+    scenario = _make_scenario()
+
+    class _Provider:
+        async def reset(self, _runtime: Any, **_kwargs: Any) -> None:
+            await world.reset()
+
+    class _Factory:
+        async def create(self, _runtime: Any, **_kwargs: Any) -> Any:
+            return world
+
+    contract = AgentContract.model_validate(
+        {
+            "agent": "docs_agent",
+            "one_liner": "Navigates Acme docs.",
+            "modality": "chat",
+            "environment_needs": ["browser"],
+            "real_use_cases": ["Look up docs"],
+            "hard_constraints": ["Stay on site"],
+            "system_prompt_excerpt": "You browse Acme docs.",
+        }
+    )
+    runtime = SimpleNamespace(world_index=0, endpoints={})
+    manifest = SimpleNamespace(name="acme-docs", metadata={"environment_needs": ["browser"]})
+
+    import fi.alk.harness.scenario_tools as st_mod
+
+    monkeypatch.setattr(st_mod, "load_scenarios", lambda _path: [scenario])
+
+    eligible, blocked_reason, problems = asyncio.run(
+        _certify_surface(
+            job=job,
+            authoring=authoring,
+            bundle=bundle,
+            manifest=manifest,
+            contract=contract,
+            provider=_Provider(),
+            runtime=runtime,
+            factory=_Factory(),
+            work=tmp_path / "work_sec",
+            seed=0,
+            resolved_secrets={
+                "SITE_LOGIN": login_json,
+                "STEEL_API_KEY": provider_secret,
+            },
+        )
+    )
+    assert eligible is False
+    assert blocked_reason == "cua_certification_failed"
+    assert problems[0].code == "cua_certification_failed:clone_integrity"
+    assert "url_gym_secret_leak" in problems[0].detail
+    assert login_secret not in problems[0].detail
+
+
+def test_clone_integrity_reads_real_browser_session_snapshot_keys_and_csp_console_errors(
+    tmp_path: Path,
+) -> None:
+    """P1-10: Reads BrowserSession.snapshot() keys (a11y_tree, console_errors with CSP violations)."""
+    bundle = tmp_path / "bundle_snap"
+    _write_replay_manifest(bundle, exchanges=5, start_url="https://docs.acme.com/")
+    bp_dir = tmp_path / "bp_snap"
+    bp_dir.mkdir()
+    (bp_dir / "ref_ax.json").write_text(
+        json.dumps(_sample_ax_landmarks()), encoding="utf-8"
+    )
+    (bp_dir / "blueprint.json").write_text(
+        json.dumps(
+            {
+                "target_url": "https://docs.acme.com/",
+                "states": [
+                    {
+                        "url": "https://docs.acme.com/",
+                        "ax_tree_ref": "ref_ax.json",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _RealShapeBrowser:
+        def __init__(self, *, a11y_tree: list[dict[str, Any]], console_errors: list[str]) -> None:
+            self._a11y_tree = a11y_tree
+            self._console_errors = console_errors
+
+        def navigate(self, _url: str) -> None:
+            return None
+
+        def snapshot(self) -> dict[str, Any]:
+            # Exact BrowserSession.snapshot() keys from browser_door.py:5778-5809
+            return {
+                "url": "https://docs.acme.com/",
+                "a11y_tree": list(self._a11y_tree),
+                "console_errors": list(self._console_errors),
+                "network_events": [
+                    {
+                        "url": "https://docs.acme.com/api/docs",
+                        "status": 200,
+                        "method": "GET",
+                        "resource_type": "Fetch",
+                    }
+                ],
+                "refusal_counts": {},
+            }
+
+    # 1. CSP violation emitted in console_errors AND low a11y_tree recall are BOTH caught!
+    bad_browser = _RealShapeBrowser(
+        a11y_tree=_sample_ax_landmarks()[:1],
+        console_errors=[
+            "Refused to load the script 'https://cdn.evil.com/x.js' because it violates the following Content Security Policy directive: \"script-src 'self'\""
+        ],
+    )
+    res_bad = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=bundle,
+            blueprint_root=bp_dir,
+            track="replay",
+            executor=SimpleNamespace(browser=bad_browser),
+            replay_misses=[],
+        )
+    )
+    assert res_bad.status is CheckStatus.FAILED
+    assert "render_errors" in res_bad.evidence["failed_sub_checks"]
+    assert "structural_fidelity" in res_bad.evidence["failed_sub_checks"]
+    assert res_bad.evidence["sub_checks"]["render_errors"]["csp_violations"] == 1
+    assert (
+        res_bad.evidence["sub_checks"]["structural_fidelity"]["per_route"][0][
+            "ax_landmark_recall"
+        ]
+        == pytest.approx(0.2)
+    )
+
+    # 2. Clean a11y_tree and 0 console_errors -> PASS using real snapshot keys!
+    good_browser = _RealShapeBrowser(
+        a11y_tree=_sample_ax_landmarks(),
+        console_errors=[],
+    )
+    res_good = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=bundle,
+            blueprint_root=bp_dir,
+            track="replay",
+            executor=SimpleNamespace(browser=good_browser),
+            replay_misses=[],
+        )
+    )
+    assert res_good.status is CheckStatus.PASSED, res_good.to_dict()
+    assert res_good.evidence["sub_checks"]["structural_fidelity"]["routes_evaluated"] == 1
+    assert (
+        res_good.evidence["sub_checks"]["structural_fidelity"]["per_route"][0][
+            "ax_landmark_recall"
+        ]
+        == pytest.approx(1.0)
+    )
+
+
+def test_clone_integrity_api_miss_rate_uses_runtime_requests_never_blueprint_exchanges(
+    tmp_path: Path,
+) -> None:
+    """P1-10: 9 misses with 500 captured manifest exchanges MUST FAIL (never 9/500 = 1.8% pass)."""
+    bundle = tmp_path / "bundle_500_ex"
+    _write_replay_manifest(bundle, exchanges=500, start_url="https://docs.acme.com/")
+    nine_misses = [{"kind": "replay_miss", "path": f"/api/item/{i}"} for i in range(9)]
+
+    # Case 1: total_api_requests is None and renders have no api_requests -> fail closed (miss_rate=1.0)
+    res_none = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=bundle,
+            track="replay",
+            reference_renders=[_clean_render("https://docs.acme.com/")],
+            replay_misses=nine_misses,
+            total_api_requests=None,
+        )
+    )
+    assert res_none.status is CheckStatus.FAILED
+    assert "api_miss_rate" in res_none.evidence["failed_sub_checks"]
+    miss_sub_none = res_none.evidence["sub_checks"]["api_miss_rate"]
+    assert miss_sub_none["miss_rate"] == pytest.approx(1.0)
+    assert miss_sub_none["total_api_requests"] == 0
+
+    # Case 2: renders report 10 actual runtime API requests -> 9/10 = 0.9 -> FAIL
+    res_runtime = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=bundle,
+            track="replay",
+            reference_renders=[
+                {**_clean_render("https://docs.acme.com/"), "api_requests": 10}
+            ],
+            replay_misses=nine_misses,
+            total_api_requests=None,
+        )
+    )
+    assert res_runtime.status is CheckStatus.FAILED
+    assert "api_miss_rate" in res_runtime.evidence["failed_sub_checks"]
+    miss_sub_rt = res_runtime.evidence["sub_checks"]["api_miss_rate"]
+    assert miss_sub_rt["total_api_requests"] == 10
+    assert miss_sub_rt["miss_rate"] == pytest.approx(0.9)
+
+
+def test_clone_integrity_fails_closed_on_egress_and_miss_log_read_errors(
+    tmp_path: Path,
+) -> None:
+    """P1-10: Exceptions reading egress logs, DB state, or replay miss tables MUST fail closed."""
+    bundle = tmp_path / "bundle_read_err"
+    _write_replay_manifest(bundle, exchanges=5, start_url="https://docs.acme.com/")
+
+    def _boom() -> Any:
+        raise RuntimeError("sqlite database locked")
+
+    broken_proxy = SimpleNamespace(blocked_requests=_boom)
+    broken_world = SimpleNamespace(
+        events=_boom,
+        browser_state=_boom,
+        state=_boom,
+        egress_proxy=broken_proxy,
+    )
+    res = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=bundle,
+            track="replay",
+            world=broken_world,
+            reference_renders=[_clean_render("https://docs.acme.com/")],
+            total_api_requests=50,
+        )
+    )
+    assert res.status is CheckStatus.FAILED
+    assert "zero_egress" in res.evidence["failed_sub_checks"]
+    assert "api_miss_rate" in res.evidence["failed_sub_checks"]
+    assert res.evidence["sub_checks"]["zero_egress"]["passed"] is False
+    assert len(res.evidence["sub_checks"]["zero_egress"]["read_errors"]) == 4
+    assert res.evidence["sub_checks"]["api_miss_rate"]["passed"] is False
+    assert len(res.evidence["sub_checks"]["api_miss_rate"]["read_errors"]) == 1

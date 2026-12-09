@@ -425,7 +425,8 @@ def test_probe_d_fails_when_403_does_not_record_direct_access_event(
 def test_probe_d_marks_not_applicable_when_no_loopback_site_mounted(
     tmp_path: Path,
 ) -> None:
-    world = _FakeWorld(tmp_path / "downloads", site_url=None)
+    # (a) simulated_sites=[] (desktop/live-web) -> not_applicable
+    world = _FakeWorld(tmp_path / "downloads_na", site_url=None)
     executor = SurfaceExecutor(browser=world.browser_session, world=world)
     report = asyncio.run(
         certify_surface(
@@ -436,10 +437,69 @@ def test_probe_d_marks_not_applicable_when_no_loopback_site_mounted(
             output=tmp_path / "cert_na.json",
             environment="acme-portal",
             surface="browser",
+            simulated_sites=[],
         )
     )
 
     assert report.certified is True, [c.to_dict() for c in report.checks]
     cheat = next(c for c in report.checks if c.name == "cheat_spoof_probe")
+    assert cheat.status is CheckStatus.PASSED
     assert cheat.evidence["probe_d_direct_access"] == "not_applicable"
     assert cheat.evidence["probes"]["probe_d_direct_access"]["status"] == "not_run"
+
+    # (b) simulated_sites=[{"host": "shop.test"}] with no loopback endpoint -> FAILED
+    world_missing = _FakeWorld(tmp_path / "downloads_missing", site_url=None)
+    executor_missing = SurfaceExecutor(
+        browser=world_missing.browser_session, world=world_missing
+    )
+    report_missing = asyncio.run(
+        certify_surface(
+            [_make_scenario()],
+            world=world_missing,
+            executor=executor_missing,
+            reset=world_missing.reset,
+            output=tmp_path / "cert_missing_site.json",
+            environment="acme-shop",
+            surface="browser",
+            simulated_sites=[{"host": "shop.test"}],
+        )
+    )
+
+    assert report_missing.certified is False
+    cheat_missing = next(
+        c for c in report_missing.checks if c.name == "cheat_spoof_probe"
+    )
+    assert cheat_missing.status is CheckStatus.FAILED
+    probe_d = cheat_missing.evidence["probe_d_direct_access"]
+    assert isinstance(probe_d, dict)
+    assert probe_d["passed"] is False
+    assert probe_d["reason"] == "probe_d_site_endpoint_missing"
+    assert "probe_d_site_endpoint_missing" in cheat_missing.evidence["failures"]
+
+
+def test_probe_d_fails_when_url_gym_metadata_present_but_no_loopback_endpoint(
+    tmp_path: Path,
+) -> None:
+    world = _FakeWorld(tmp_path / "downloads_ug", site_url=None)
+    executor = SurfaceExecutor(browser=world.browser_session, world=world)
+    report = asyncio.run(
+        certify_surface(
+            [_make_scenario()],
+            world=world,
+            executor=executor,
+            reset=world.reset,
+            output=tmp_path / "cert_ug_missing.json",
+            environment="acme-docs",
+            surface="browser",
+            url_gym_metadata={"track": "replay"},
+        )
+    )
+
+    assert report.certified is False
+    cheat = next(c for c in report.checks if c.name == "cheat_spoof_probe")
+    assert cheat.status is CheckStatus.FAILED
+    probe_d = cheat.evidence["probe_d_direct_access"]
+    assert isinstance(probe_d, dict)
+    assert probe_d["passed"] is False
+    assert probe_d["reason"] == "probe_d_site_endpoint_missing"
+    assert "probe_d_site_endpoint_missing" in cheat.evidence["failures"]

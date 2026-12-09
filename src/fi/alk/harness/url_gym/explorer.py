@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import re
+import socket
 import threading
 import time
 import urllib.robotparser
@@ -26,16 +27,17 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 import httpx
 import yaml
+from publicsuffixlist import PublicSuffixList
 
 from ..browser_door import BrowserSession
 from ..browser_environment import BrowserEgressPolicy
 from ..cdp_transport import _CdpProtocolError
-from ..egress_proxy import entry_admits
-from ..live_web_guard import LiveWebPolicy
+from ..egress_proxy import entry_admits, is_forbidden_ip
+from ..live_web_guard import LiveWebPolicy, _is_ip_literal, is_ssrf_url
 from ..run.live_web_health import classify_live_web_health
 from ..visual_evidence import compute_dhash, hamming_distance
 from .blueprint import (
@@ -51,15 +53,21 @@ from .blueprint import (
     VolatileRules,
 )
 from .capture_recorder import CaptureRecorder, ExplorerBudget
-from .scrub import ScrubContext, scrub_body_bytes, scrub_url
+from .scrub import MIN_INLINE_SECRET_LEN, ScrubContext, scrub_body_bytes, scrub_url
 
 logger = logging.getLogger(__name__)
 
 MAX_EXTRA_ORIGINS = 10
 MAX_OPENAPI_BYTES = 1024 * 1024
+_MAX_ROBOTS_BYTES = 256 * 1024
+_MAX_ROBOTS_REDIRECTS = 3
+_ROBOTS_STREAM_CHUNK_BYTES = 16 * 1024
 _DEFAULT_DHASH_DEDUP_THRESHOLD = 2
 _MAX_RELOAD_STATES = 10
 _MAX_PROBE_STEPS = 8
+
+_PSL_LOCK = threading.Lock()
+_PSL_INSTANCE: PublicSuffixList | None = None
 
 DESTRUCTIVE_LINK_RE = re.compile(
     r"(log.?out|sign.?out|delete|remove\s+account|unsubscribe|cancel\s+(plan|subscription)|close\s+account)",
@@ -92,34 +100,6 @@ _MFA_TEXT_INDICATORS = (
     "enter the code",
     "6-digit code",
     "six-digit code",
-)
-
-# Common multi-part public suffixes for registrable-domain extraction without extra deps.
-_MULTI_PART_PUBLIC_SUFFIXES = frozenset(
-    {
-        "co.uk",
-        "org.uk",
-        "ac.uk",
-        "gov.uk",
-        "com.au",
-        "net.au",
-        "org.au",
-        "co.jp",
-        "ne.jp",
-        "or.jp",
-        "com.br",
-        "com.cn",
-        "co.in",
-        "com.mx",
-        "com.sg",
-        "co.nz",
-        "co.za",
-        "co.kr",
-        "com.tr",
-        "com.tw",
-        "com.hk",
-        "com.ar",
-    }
 )
 
 _OPENAPI_HTTP_METHODS = frozenset(
@@ -368,18 +348,29 @@ def is_destructive_link(
     )
 
 
+def _get_psl() -> PublicSuffixList:
+    """Return the process-wide PublicSuffixList (ICANN + private sections)."""
+    global _PSL_INSTANCE
+    if _PSL_INSTANCE is None:
+        with _PSL_LOCK:
+            if _PSL_INSTANCE is None:
+                _PSL_INSTANCE = PublicSuffixList(only_icann=False)
+    return _PSL_INSTANCE
+
+
 def registrable_domain(host: str) -> str:
-    """Extract the registrable domain (eTLD+1) from a normalized hostname."""
+    """Extract the registrable domain (eTLD+1) using the Mozilla Public Suffix List.
+
+    Returns ``""`` immediately for IPv4/IPv6 literals, single-label hosts, and bare
+    public suffixes so callers never synthesize invalid wildcard entries like ``*.0.5``.
+    """
     norm = (host or "").strip().strip("[]").lower().rstrip(".")
     if not norm or "." not in norm:
-        return norm
-    labels = norm.split(".")
-    if len(labels) <= 2:
-        return norm
-    tail2 = ".".join(labels[-2:])
-    if tail2 in _MULTI_PART_PUBLIC_SUFFIXES and len(labels) >= 3:
-        return ".".join(labels[-3:])
-    return tail2
+        return ""
+    if _is_ip_literal(norm):
+        return ""
+    suffix = _get_psl().privatesuffix(norm)
+    return suffix.lower() if suffix else ""
 
 
 def _normalize_origin_host(raw: str) -> str:
@@ -618,10 +609,15 @@ def _extract_credential_secrets(auth_credential: Mapping[str, Any] | None) -> li
     if not isinstance(auth_credential, Mapping):
         return []
     out: list[str] = []
-    for key in ("username", "password"):
-        val = auth_credential.get(key)
-        if isinstance(val, str) and val:
-            out.append(val)
+    username = auth_credential.get("username")
+    if isinstance(username, str) and len(username) >= MIN_INLINE_SECRET_LEN:
+        # Short usernames (< 8 chars, e.g. "admin") are excluded from arbitrary substring
+        # replacement to avoid corrupting paths like "/admin/panel"; email-like usernames
+        # are still redacted by ScrubContext's email scrubber.
+        out.append(username)
+    password = auth_credential.get("password")
+    if isinstance(password, str) and password:
+        out.append(password)
     cookies = auth_credential.get("cookies")
     if isinstance(cookies, (list, tuple)):
         for item in cookies:
@@ -637,6 +633,18 @@ def _extract_credential_secrets(auth_credential: Mapping[str, Any] | None) -> li
     return out
 
 
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects alias tokens/events to block YAML alias bombs."""
+
+    def fetch_alias(self) -> Any:
+        raise ValueError("YAML aliases are not allowed in openapi_spec")
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.events.AliasEvent):
+            raise ValueError("YAML aliases are not allowed in openapi_spec")
+        return super().compose_node(parent, index)
+
+
 def parse_openapi_digest(
     raw_spec: str | bytes | Mapping[str, Any] | None,
 ) -> OpenApiDigest | None:
@@ -644,11 +652,6 @@ def parse_openapi_digest(
     if raw_spec is None:
         return None
     if isinstance(raw_spec, Mapping):
-        encoded = json.dumps(raw_spec, ensure_ascii=False).encode("utf-8")
-        if len(encoded) > MAX_OPENAPI_BYTES:
-            raise ValueError(
-                f"openapi_spec exceeds {MAX_OPENAPI_BYTES} byte limit ({len(encoded)} bytes)"
-            )
         doc: Any = dict(raw_spec)
     else:
         raw_bytes = (
@@ -664,10 +667,22 @@ def parse_openapi_digest(
         try:
             doc = json.loads(text)
         except ValueError:
-            doc = yaml.safe_load(text)
+            try:
+                doc = yaml.load(text, Loader=_NoAliasSafeLoader)  # nosec B506 — SafeLoader subclass rejecting aliases
+            except yaml.YAMLError as exc:
+                raise ValueError(f"invalid openapi_spec YAML: {exc}") from exc
 
     if not isinstance(doc, Mapping):
         raise ValueError("openapi_spec must parse to a JSON/YAML mapping")
+
+    try:
+        expanded = json.dumps(doc, ensure_ascii=False, default=str).encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"openapi_spec could not be serialized: {exc}") from exc
+    if len(expanded) > MAX_OPENAPI_BYTES:
+        raise ValueError(
+            f"openapi_spec exceeds {MAX_OPENAPI_BYTES} byte limit ({len(expanded)} bytes)"
+        )
 
     info = doc.get("info") if isinstance(doc.get("info"), Mapping) else {}
     title = str(info.get("title") or "")
@@ -814,6 +829,121 @@ class PerHostRateLimiter:
         return slept
 
 
+def _origin_write_patterns(raw_origin: str) -> tuple[str, ...]:
+    """Convert a target URL or extra origin into ``LiveWebPolicy.allowed_write_patterns``."""
+    text = (raw_origin or "").strip()
+    if not text:
+        return ()
+    if "://" in text:
+        try:
+            parsed = urlsplit(text)
+        except ValueError:
+            return ()
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").strip().strip("[]").lower().rstrip(".")
+        if scheme not in ("http", "https") or not host:
+            return ()
+        try:
+            port = parsed.port
+        except ValueError:
+            return ()
+        host_fmt = f"[{host}]" if ":" in host else host
+        netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+        return (f"{scheme}://{netloc}/*",)
+    host_part = text.split("/", 1)[0].strip().lower()
+    if not host_part:
+        return ()
+    return (f"https://{host_part}/*", f"http://{host_part}/*")
+
+
+def _validate_robots_hop(url: str, *, check_dns: bool) -> bool:
+    """Validate one robots.txt HTTP(S) hop against SSRF (scheme, host, and resolved IPs)."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        return False
+    if is_ssrf_url(url):
+        return False
+    host = parsed.hostname.strip("[]").lower().rstrip(".")
+    if check_dns and not _is_ip_literal(host):
+        try:
+            port = parsed.port or (443 if scheme == "https" else 80)
+        except ValueError:
+            return False
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return False
+        resolved_ips: list[str] = []
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            ip_str = str(sockaddr[0]).split("%", 1)[0]
+            if not ip_str:
+                continue
+            try:
+                if is_forbidden_ip(ip_str, allow_loopback=False):
+                    return False
+            except ValueError:
+                return False
+            resolved_ips.append(ip_str)
+        if not resolved_ips:
+            return False
+        if is_ssrf_url(url, resolved_ips=resolved_ips):
+            return False
+    return True
+
+
+def _ssrf_safe_fetch_text(
+    url: str,
+    *,
+    check_dns: bool = True,
+    max_bytes: int = _MAX_ROBOTS_BYTES,
+    max_redirects: int = _MAX_ROBOTS_REDIRECTS,
+    timeout: float = 5.0,
+) -> str | None:
+    """Fetch a small text resource with per-hop SSRF/DNS validation and a strict byte cap."""
+    current_url = url
+    with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+        for hop in range(max_redirects + 1):
+            if not _validate_robots_hop(current_url, check_dns=check_dns):
+                logger.debug("SSRF check blocked robots.txt hop: %s", current_url)
+                return None
+            with client.stream(
+                "GET",
+                current_url,
+                headers={"User-Agent": "ALKExplorer/1.0"},
+                follow_redirects=False,
+            ) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    if hop >= max_redirects:
+                        return None
+                    location = (resp.headers.get("location") or "").strip()
+                    if not location:
+                        return None
+                    current_url = urljoin(current_url, location)
+                    continue
+                if 200 <= resp.status_code < 300:
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes(chunk_size=_ROBOTS_STREAM_CHUNK_BYTES):
+                        if not chunk:
+                            continue
+                        remaining = max_bytes - len(buf)
+                        if remaining <= 0:
+                            break
+                        if len(chunk) >= remaining:
+                            buf.extend(chunk[:remaining])
+                            break
+                        buf.extend(chunk)
+                    return bytes(buf).decode("utf-8", errors="replace")
+                return None
+    return None
+
+
 class Explorer:
     """Bounded autonomous website explorer producing a scrubbed ``SiteBlueprint``."""
 
@@ -837,6 +967,7 @@ class Explorer:
         max_reload_states: int = _MAX_RELOAD_STATES,
         prng_seed: int | None = None,
         capture_epoch_ms: int | None = None,
+        check_dns: bool = True,
     ) -> None:
         self._session = session
         self._output_dir = Path(output_dir)
@@ -864,21 +995,56 @@ class Explorer:
         self._max_reload_states = max(0, min(_MAX_RELOAD_STATES, int(max_reload_states)))
         self._prng_seed = prng_seed
         self._capture_epoch_ms = capture_epoch_ms
+        self._check_dns = bool(check_dns)
+        self._active_target_url: str | None = None
         self._rate_limiter = PerHostRateLimiter(self._budget.per_host_rps)
+
+    def _sandbox_write_patterns(
+        self,
+        allowed_sites: tuple[str, ...],
+        *,
+        target_url: str | None = None,
+    ) -> tuple[str, ...]:
+        """Build write patterns limited strictly to the target origin and ``extra_origins``."""
+        patterns: list[str] = []
+        effective_target = target_url or self._active_target_url
+        if effective_target:
+            patterns.extend(_origin_write_patterns(effective_target))
+            for raw_extra in self._extra_origins:
+                patterns.extend(_origin_write_patterns(str(raw_extra)))
+        else:
+            for entry in allowed_sites:
+                patterns.extend(_origin_write_patterns(entry))
+            for raw_extra in self._extra_origins:
+                patterns.extend(_origin_write_patterns(str(raw_extra)))
+        return tuple(dict.fromkeys(patterns))
 
     def _build_policy(
         self,
         allowed_sites: tuple[str, ...],
         *,
         allowed_write_patterns: tuple[str, ...] = (),
+        target_url: str | None = None,
     ) -> LiveWebPolicy:
-        read_only = self._write_policy != CaptureWritePolicy.SANDBOX_TENANT
+        effective_write_patterns = list(allowed_write_patterns)
+        if self._write_policy == CaptureWritePolicy.SANDBOX_TENANT:
+            effective_write_patterns = list(
+                dict.fromkeys(
+                    [
+                        *self._sandbox_write_patterns(
+                            allowed_sites, target_url=target_url
+                        ),
+                        *effective_write_patterns,
+                    ]
+                )
+            )
         return LiveWebPolicy(
             egress_policy=BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
             allowed_sites=allowed_sites,
-            read_only_writes=read_only,
-            allowed_write_patterns=allowed_write_patterns,
+            read_only_writes=True,
+            allowed_write_patterns=tuple(effective_write_patterns),
             block_heavy_media=True,
+            check_dns=self._check_dns,
         )
 
     def _enable_network(self) -> None:
@@ -901,14 +1067,13 @@ class Explorer:
                 robots_text = None
         else:
             try:
-                resp = httpx.get(
+                robots_text = _ssrf_safe_fetch_text(
                     robots_url,
+                    check_dns=self._check_dns,
+                    max_bytes=_MAX_ROBOTS_BYTES,
+                    max_redirects=_MAX_ROBOTS_REDIRECTS,
                     timeout=5.0,
-                    follow_redirects=True,
-                    headers={"User-Agent": "ALKExplorer/1.0"},
                 )
-                if 200 <= resp.status_code < 300:
-                    robots_text = resp.text
             except Exception as exc:  # noqa: BLE001
                 logger.debug("robots.txt fetch skipped for %s: %s", robots_url, exc)
                 robots_text = None
@@ -1165,7 +1330,7 @@ class Explorer:
                     )
                 )
             )
-        if self._write_policy != CaptureWritePolicy.SANDBOX_TENANT and login_write_patterns:
+        if login_write_patterns:
             self._session.arm_live_web_guard(
                 self._build_policy(
                     allowed_sites, allowed_write_patterns=login_write_patterns
@@ -1313,7 +1478,7 @@ class Explorer:
         state = StateCapture(
             id=state_id,
             url=scrub_url(actual_url, scrub_ctx, strip_query=False),
-            path_template=path_template,
+            path_template=scrub_ctx.scrub_text(path_template, _scrub_inline_urls=False),
             title=scrub_ctx.scrub_text(title),
             screenshot_ref=screenshot_ref,
             ax_tree_ref=ax_ref,
@@ -1423,11 +1588,12 @@ class Explorer:
                         "})()"
                     )
                     ok = bool(self._session.evaluate(fill_js, internal=True))
+                    raw_field = fname or fid or f"field_{fi_idx}"
                     steps.append(
                         {
                             "step": fi_idx + 1,
                             "action": "fill",
-                            "field": fname or fid or f"field_{fi_idx}",
+                            "field": scrub_ctx.scrub_text(raw_field),
                             "ok": ok,
                         }
                     )
@@ -1457,11 +1623,12 @@ class Explorer:
                     "})()"
                 )
                 ok = bool(self._session.evaluate(click_js, internal=True))
+                raw_label = str(seed.get("text") or seed.get("aria_label") or "")
                 steps.append(
                     {
                         "step": 1,
                         "action": "click_widget",
-                        "label": str(seed.get("text") or seed.get("aria_label") or ""),
+                        "label": scrub_ctx.scrub_text(raw_label),
                         "ok": ok,
                     }
                 )
@@ -1482,10 +1649,22 @@ class Explorer:
             new_exchange_ids = tuple(
                 ex.id for ex in recorder.exchanges() if ex.id not in exchanges_before
             )
+            if seed_kind == "form" and seed.get("action"):
+                scrubbed_seed_val = scrub_url(
+                    str(seed["action"]), scrub_ctx, strip_query=False
+                )
+            else:
+                raw_seed_val = str(seed.get("action") or seed.get("text") or idx)
+                if raw_seed_val.startswith(("http://", "https://")):
+                    scrubbed_seed_val = scrub_url(
+                        raw_seed_val, scrub_ctx, strip_query=False
+                    )
+                else:
+                    scrubbed_seed_val = scrub_ctx.scrub_text(raw_seed_val)
             flows.append(
                 InteractionFlow(
                     id=f"flow_{idx}",
-                    seed=f"{seed_kind}:{seed.get('action') or seed.get('text') or idx}",
+                    seed=f"{seed_kind}:{scrubbed_seed_val}",
                     steps=tuple(steps[: self._probe_max_steps]),
                     url_before=url_before,
                     url_after=url_after,
@@ -1653,6 +1832,7 @@ class Explorer:
         )
 
         try:
+            self._active_target_url = target_url
             self._enable_network()
             self._session.set_blocked_write_hook(recorder.on_blocked_write)
             self._session.arm_live_web_guard(self._build_policy(allowed_sites))
@@ -1944,6 +2124,7 @@ class Explorer:
 
             return blueprint
         finally:
+            self._active_target_url = None
             recorder.detach()
             self._session.set_blocked_write_hook(None)
 

@@ -42,6 +42,17 @@ MIN_STRUCTURAL_PASS_RATIO = 0.8
 
 _VALID_TRACKS = frozenset(t.value for t in UrlGymTrack)
 _EXCLUDED_MISS_KINDS = frozenset({"telemetry", "beacon", "static", "static_miss"})
+_CSP_VIOLATION_MARKERS = (
+    "content security policy",
+    "content-security-policy",
+    "refused to load",
+    "refused to execute",
+    "refused to apply inline style",
+    "refused to connect",
+    "refused to frame",
+    "refused to evaluate a string as javascript",
+    "violates the following content security policy",
+)
 _IGNORED_AX_ROLES = frozenset(
     {
         "",
@@ -180,6 +191,245 @@ def _load_json_file(path: Path) -> Any:
     return None
 
 
+def _message_text(entry: Any) -> str:
+    if isinstance(entry, Mapping):
+        return str(entry.get("text") or entry.get("message") or "")
+    return str(entry or "")
+
+
+def _is_csp_violation_entry(entry: Any) -> bool:
+    if isinstance(entry, Mapping):
+        src = str(entry.get("source") or "").strip().lower()
+        if "csp" in src:
+            return True
+    text = _message_text(entry).lower()
+    return any(marker in text for marker in _CSP_VIOLATION_MARKERS)
+
+
+def _resolve_blueprint_dir(ctx: CloneIntegrityContext) -> Path | None:
+    """Resolve blueprint directory across explicit root, bundle/blueprint, and bundle/../blueprint."""
+    candidates: list[Path] = []
+    if ctx.blueprint_root is not None:
+        candidates.append(ctx.blueprint_root)
+    candidates.extend(
+        [
+            ctx.bundle_root / "blueprint",
+            ctx.bundle_root.parent / "blueprint",
+        ]
+    )
+    first_dir: Path | None = None
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        if first_dir is None:
+            first_dir = candidate
+        if (candidate / "blueprint.json").is_file() or (candidate / "reference").is_dir():
+            return candidate
+    return first_dir
+
+
+def _replay_manifest_candidates(bundle_root: Path) -> tuple[Path, Path]:
+    return (
+        bundle_root / "replay" / "manifest.json",
+        bundle_root / "tool-server" / "replay" / "manifest.json",
+    )
+
+
+def _site_manifest_candidates(bundle_root: Path) -> tuple[Path, Path]:
+    return (
+        bundle_root / "site.json",
+        bundle_root / "tool-server" / "site.json",
+    )
+
+
+def _clone_site_index_candidates(bundle_root: Path) -> tuple[Path, Path]:
+    return (
+        bundle_root / "site" / "index.html",
+        bundle_root / "tool-server" / "site" / "index.html",
+    )
+
+
+def _check_bundle_structure(ctx: CloneIntegrityContext) -> dict[str, Any]:
+    """Fail closed when required sealed bundle artifacts are missing or empty."""
+    if not ctx.bundle_root.is_dir():
+        return {
+            "passed": False,
+            "track": ctx.track,
+            "error": f"bundle_root does not exist: {ctx.bundle_root}",
+        }
+
+    if ctx.track in (UrlGymTrack.REPLAY.value, UrlGymTrack.HYBRID.value):
+        found_path: Path | None = None
+        for candidate in _replay_manifest_candidates(ctx.bundle_root):
+            if candidate.is_file():
+                found_path = candidate
+                break
+        if found_path is None:
+            return {
+                "passed": False,
+                "track": ctx.track,
+                "error": "missing replay/manifest.json",
+            }
+        try:
+            doc = json.loads(found_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {
+                "passed": False,
+                "track": ctx.track,
+                "manifest_path": str(found_path.relative_to(ctx.bundle_root)),
+                "error": f"invalid replay/manifest.json: {type(exc).__name__}: {exc}",
+            }
+        if not isinstance(doc, Mapping):
+            return {
+                "passed": False,
+                "track": ctx.track,
+                "manifest_path": str(found_path.relative_to(ctx.bundle_root)),
+                "error": "replay/manifest.json must be a JSON object",
+            }
+        exchange_count = 0
+        stats = doc.get("stats")
+        if isinstance(stats, Mapping):
+            raw_ex = stats.get("exchanges")
+            if isinstance(raw_ex, int) and not isinstance(raw_ex, bool):
+                exchange_count = raw_ex
+        if exchange_count == 0:
+            raw_ex_top = doc.get("exchanges")
+            if isinstance(raw_ex_top, int) and not isinstance(raw_ex_top, bool):
+                exchange_count = raw_ex_top
+            elif isinstance(raw_ex_top, Sequence) and not isinstance(
+                raw_ex_top, (str, bytes)
+            ):
+                exchange_count = len(raw_ex_top)
+        if exchange_count < 1:
+            return {
+                "passed": False,
+                "track": ctx.track,
+                "manifest_path": str(found_path.relative_to(ctx.bundle_root)),
+                "exchanges": exchange_count,
+                "error": "replay/manifest.json must contain >= 1 exchange",
+            }
+        return {
+            "passed": True,
+            "track": ctx.track,
+            "manifest_path": str(found_path.relative_to(ctx.bundle_root)),
+            "exchanges": exchange_count,
+        }
+
+    # Clone track requires site/index.html
+    for idx_path in _clone_site_index_candidates(ctx.bundle_root):
+        if idx_path.is_file():
+            return {
+                "passed": True,
+                "track": ctx.track,
+                "site_index": str(idx_path.relative_to(ctx.bundle_root)),
+            }
+    return {
+        "passed": False,
+        "track": ctx.track,
+        "error": "missing site/index.html for clone track",
+    }
+
+
+def _has_reference_routes(ctx: CloneIntegrityContext) -> bool:
+    """Whether any reference route exists in metadata, blueprint, replay manifest, site manifest, or scenarios."""
+    meta_routes = ctx.metadata.get("reference_routes")
+    if isinstance(meta_routes, Sequence) and not isinstance(meta_routes, (str, bytes)):
+        if any(
+            (isinstance(item, str) and item.strip())
+            or (isinstance(item, Mapping) and item.get("url"))
+            for item in meta_routes
+        ):
+            return True
+
+    bp_dir = _resolve_blueprint_dir(ctx)
+    if bp_dir is not None:
+        bp_doc = _load_json_file(bp_dir / "blueprint.json")
+        if isinstance(bp_doc, Mapping):
+            states = bp_doc.get("states")
+            if isinstance(states, Sequence) and len(states) > 0:
+                return True
+            if isinstance(bp_doc.get("target_url"), str) and bp_doc["target_url"].strip():
+                return True
+
+    for manifest_path in _replay_manifest_candidates(ctx.bundle_root):
+        doc = _load_json_file(manifest_path)
+        if isinstance(doc, Mapping):
+            if isinstance(doc.get("start_url"), str) and doc["start_url"].strip():
+                return True
+            origins = doc.get("origins")
+            if isinstance(origins, Sequence) and len(origins) > 0:
+                return True
+            stats = doc.get("stats")
+            if isinstance(stats, Mapping):
+                ex = stats.get("exchanges")
+                if isinstance(ex, int) and not isinstance(ex, bool) and ex > 0:
+                    return True
+
+    for site_path in _site_manifest_candidates(ctx.bundle_root):
+        doc = _load_json_file(site_path)
+        if isinstance(doc, Mapping):
+            pages = doc.get("pages")
+            if isinstance(pages, Sequence) and len(pages) > 0:
+                return True
+            if isinstance(doc.get("host"), str) and doc["host"].strip():
+                return True
+
+    for idx_path in _clone_site_index_candidates(ctx.bundle_root):
+        if idx_path.is_file():
+            return True
+
+    for sc in ctx.scenarios:
+        st = getattr(sc, "surface_task", None)
+        if st is None and isinstance(sc, Mapping):
+            st = sc.get("surface_task")
+        url = (
+            st.get("start_url")
+            if isinstance(st, Mapping)
+            else getattr(st, "start_url", None)
+        )
+        if isinstance(url, str) and url.strip():
+            return True
+
+    return False
+
+
+def _has_blueprint_reference_data(ctx: CloneIntegrityContext) -> bool:
+    """Whether blueprint_root holds reference screenshots or blueprint.json captured states."""
+    bp_dir = _resolve_blueprint_dir(ctx)
+    if bp_dir is None:
+        return False
+    ref_dir = bp_dir / "reference"
+    if ref_dir.is_dir():
+        if any(ref_dir.glob("state_*.png")) or any(ref_dir.glob("*.png")):
+            return True
+    bp_doc = _load_json_file(bp_dir / "blueprint.json")
+    if isinstance(bp_doc, Mapping):
+        states = bp_doc.get("states")
+        if isinstance(states, Sequence) and not isinstance(states, (str, bytes)):
+            if len(states) > 0:
+                return True
+    return False
+
+
+def _count_network_event_api_requests(events: Any) -> int:
+    """Count runtime non-static API requests from ``BrowserSession.snapshot()['network_events']``."""
+    if not isinstance(events, Sequence) or isinstance(events, (str, bytes, bytearray)):
+        return 0
+    count = 0
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        if ev.get("phase") == "request":
+            continue
+        url = str(ev.get("url") or "").strip().lower().split("?", 1)[0]
+        if any(url.endswith(ext) for ext in STATIC_ASSET_EXTENSIONS):
+            continue
+        res_type = str(ev.get("resource_type") or "").strip().lower()
+        if res_type in {"xhr", "fetch"}:
+            count += 1
+    return count
+
+
 def _discover_reference_renders(
     ctx: CloneIntegrityContext,
 ) -> list[dict[str, Any]]:
@@ -193,13 +443,12 @@ def _discover_reference_renders(
         if extracted:
             return extracted
 
+    bp_dir = _resolve_blueprint_dir(ctx)
     blueprint_doc = (
-        _load_json_file(ctx.blueprint_root / "blueprint.json")
-        if ctx.blueprint_root is not None
+        _load_json_file(bp_dir / "blueprint.json")
+        if bp_dir is not None
         else None
     )
-    if blueprint_doc is None:
-        blueprint_doc = _load_json_file(ctx.bundle_root / "blueprint" / "blueprint.json")
 
     browser = None
     if ctx.executor is not None:
@@ -234,6 +483,31 @@ def _discover_reference_renders(
             if isinstance(url, str) and url.strip() and url.strip() not in seen_urls:
                 seen_urls.add(url.strip())
                 routes.append({"url": url.strip()})
+    if not routes:
+        for manifest_path in _replay_manifest_candidates(ctx.bundle_root):
+            doc = _load_json_file(manifest_path)
+            if isinstance(doc, Mapping):
+                start_url = str(doc.get("start_url") or "").strip()
+                if start_url:
+                    routes.append({"url": start_url})
+                    break
+    if not routes:
+        for site_path in _site_manifest_candidates(ctx.bundle_root):
+            doc = _load_json_file(site_path)
+            if isinstance(doc, Mapping):
+                host = str(doc.get("host") or "").strip()
+                pages = doc.get("pages")
+                if host and isinstance(pages, Sequence) and not isinstance(pages, (str, bytes)):
+                    for page in pages:
+                        if isinstance(page, str) and page.strip():
+                            p = page.strip()
+                            if not p.startswith("/"):
+                                p = "/" + p
+                            routes.append({"url": f"http://{host}{p}"})
+                elif host:
+                    routes.append({"url": f"http://{host}/"})
+                if routes:
+                    break
 
     if browser is not None and hasattr(browser, "navigate") and routes:
         live_renders: list[dict[str, Any]] = []
@@ -260,12 +534,19 @@ def _discover_reference_renders(
             console_errs = list(snap.get("console_errors") or ())
             page_errs = list(snap.get("page_errors") or ())
             csp_viols = list(snap.get("csp_violations") or ())
-            for entry in snap.get("log_entries") or ():
-                if isinstance(entry, Mapping):
-                    text = str(entry.get("text") or entry.get("message") or "").lower()
-                    src = str(entry.get("source") or "").lower()
-                    if "content security policy" in text or "csp" in src:
+            seen_csp_texts = {_message_text(v) for v in csp_viols}
+            for entry in console_errs:
+                if _is_csp_violation_entry(entry):
+                    msg = _message_text(entry)
+                    if msg not in seen_csp_texts:
                         csp_viols.append(entry)
+                        seen_csp_texts.add(msg)
+            for entry in snap.get("log_entries") or ():
+                if _is_csp_violation_entry(entry):
+                    msg = _message_text(entry)
+                    if msg not in seen_csp_texts:
+                        csp_viols.append(entry)
+                        seen_csp_texts.add(msg)
 
             render_rec: dict[str, Any] = {
                 "url": url,
@@ -273,20 +554,43 @@ def _discover_reference_renders(
                 "page_errors": page_errs,
                 "csp_violations": csp_viols,
             }
-            if snap.get("ax_tree") is not None:
-                render_rec["actual_ax_tree"] = snap["ax_tree"]
+            # Read real BrowserSession.snapshot() key 'a11y_tree', falling back to 'ax_tree'.
+            actual_ax = snap.get("a11y_tree")
+            if actual_ax is None:
+                actual_ax = snap.get("ax_tree")
+            if actual_ax is not None:
+                render_rec["actual_ax_tree"] = actual_ax
             if snap.get("screenshot") is not None:
                 render_rec["actual_screenshot"] = snap["screenshot"]
+            elif callable(getattr(browser, "screenshot", None)):
+                try:
+                    shot_bytes = browser.screenshot()
+                    if isinstance(shot_bytes, (bytes, bytearray)) and shot_bytes:
+                        render_rec["actual_screenshot"] = bytes(shot_bytes)
+                except Exception:  # noqa: BLE001
+                    pass
             if snap.get("dhash") is not None:
                 render_rec["actual_dhash"] = snap["dhash"]
+            if snap.get("network_events") is not None:
+                render_rec["network_events"] = list(snap.get("network_events") or ())
+                net_api_count = _count_network_event_api_requests(
+                    render_rec["network_events"]
+                )
+                if net_api_count > 0:
+                    render_rec["api_requests"] = net_api_count
+            refusal_counts = snap.get("refusal_counts")
+            if isinstance(refusal_counts, Mapping):
+                eg_count = _count_field(refusal_counts.get("egress_blocked"))
+                if eg_count > 0:
+                    render_rec["egress_blocked"] = eg_count
             if route.get("dhash"):
                 render_rec["reference_dhash"] = route["dhash"]
-            if route.get("screenshot_ref") and ctx.blueprint_root is not None:
-                ref_shot = ctx.blueprint_root / str(route["screenshot_ref"])
+            if route.get("screenshot_ref") and bp_dir is not None:
+                ref_shot = bp_dir / str(route["screenshot_ref"])
                 if ref_shot.is_file():
                     render_rec["reference_screenshot_path"] = ref_shot
-            if route.get("ax_tree_ref") and ctx.blueprint_root is not None:
-                ref_ax = _load_json_file(ctx.blueprint_root / str(route["ax_tree_ref"]))
+            if route.get("ax_tree_ref") and bp_dir is not None:
+                ref_ax = _load_json_file(bp_dir / str(route["ax_tree_ref"]))
                 if ref_ax is not None:
                     render_rec["reference_ax_tree"] = ref_ax
             live_renders.append(render_rec)
@@ -311,7 +615,32 @@ def _discover_reference_renders(
     return []
 
 
-def _check_render_errors(renders: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _check_render_errors(
+    renders: Sequence[Mapping[str, Any]],
+    *,
+    expected_routes: bool = True,
+) -> dict[str, Any]:
+    if not renders:
+        if expected_routes:
+            return {
+                "passed": False,
+                "routes_checked": 0,
+                "console_errors": 0,
+                "page_errors": 0,
+                "csp_violations": 0,
+                "failing_routes": [],
+                "error": "no_reference_renders_collected",
+            }
+        return {
+            "passed": False,
+            "routes_checked": 0,
+            "console_errors": 0,
+            "page_errors": 0,
+            "csp_violations": 0,
+            "failing_routes": [],
+            "error": "no_renders_evaluated",
+        }
+
     total_console = 0
     total_page = 0
     total_csp = 0
@@ -319,9 +648,38 @@ def _check_render_errors(renders: Sequence[Mapping[str, Any]]) -> dict[str, Any]
 
     for idx, render in enumerate(renders):
         route_label = str(render.get("url") or render.get("route") or f"route[{idx}]")
-        c_err = _count_field(render.get("console_errors"))
-        p_err = _count_field(render.get("page_errors"))
-        csp_err = _count_field(render.get("csp_violations"))
+        raw_console = render.get("console_errors")
+        raw_page = render.get("page_errors")
+        raw_csp = render.get("csp_violations")
+
+        c_err = _count_field(raw_console)
+        p_err = _count_field(raw_page)
+        if isinstance(raw_csp, Sequence) and not isinstance(
+            raw_csp, (str, bytes, bytearray)
+        ):
+            seen_csp = {_message_text(v) for v in raw_csp}
+            extra_csp = 0
+            if isinstance(raw_console, Sequence) and not isinstance(
+                raw_console, (str, bytes, bytearray)
+            ):
+                for entry in raw_console:
+                    if (
+                        _is_csp_violation_entry(entry)
+                        and _message_text(entry) not in seen_csp
+                    ):
+                        extra_csp += 1
+                        seen_csp.add(_message_text(entry))
+            csp_err = len(raw_csp) + extra_csp
+        else:
+            csp_err = _count_field(raw_csp)
+            if isinstance(raw_console, Sequence) and not isinstance(
+                raw_console, (str, bytes, bytearray)
+            ):
+                inferred_csp = sum(
+                    1 for entry in raw_console if _is_csp_violation_entry(entry)
+                )
+                csp_err = max(csp_err, inferred_csp)
+
         total_console += c_err
         total_page += p_err
         total_csp += csp_err
@@ -383,6 +741,7 @@ def _check_zero_egress(
     world_event_count = 0
     world_ledger_count = 0
     proxy_blocked_count = 0
+    read_errors: list[str] = []
 
     world = ctx.world
     if world is not None:
@@ -397,8 +756,8 @@ def _check_zero_egress(
                         world_event_count += 1
                         if len(samples) < 10:
                             samples.append(dict(row))
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                read_errors.append(f"world.events: {type(exc).__name__}: {exc}")
 
         bs_fn = getattr(world, "browser_state", None)
         if callable(bs_fn):
@@ -410,8 +769,8 @@ def _check_zero_egress(
                         world_ledger_count = max(
                             world_ledger_count, _count_field(rc.get("egress_blocked"))
                         )
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                read_errors.append(f"world.browser_state: {type(exc).__name__}: {exc}")
 
         state_fn = getattr(world, "state", None)
         if callable(state_fn):
@@ -426,15 +785,25 @@ def _check_zero_egress(
                         and row.get("refusal_code") == "egress_blocked"
                     )
                     world_event_count = max(world_event_count, trace_egress)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                read_errors.append(f"world.state: {type(exc).__name__}: {exc}")
 
     proxies: list[Any] = []
     if world is not None and getattr(world, "egress_proxy", None) is not None:
         proxies.append(world.egress_proxy)
     if ctx.executor is not None:
         resolver = getattr(ctx.executor, "_resolve_browser", None)
-        browser = resolver() if callable(resolver) else getattr(ctx.executor, "browser", None)
+        try:
+            browser = (
+                resolver()
+                if callable(resolver)
+                else getattr(ctx.executor, "browser", None)
+            )
+        except Exception as exc:  # noqa: BLE001
+            browser = None
+            read_errors.append(
+                f"executor._resolve_browser: {type(exc).__name__}: {exc}"
+            )
         if browser is not None and getattr(browser, "_egress_proxy", None) is not None:
             if browser._egress_proxy not in proxies:
                 proxies.append(browser._egress_proxy)
@@ -447,16 +816,21 @@ def _check_zero_egress(
                 for row in blocked:
                     if len(samples) < 10:
                         samples.append(dict(row) if isinstance(row, Mapping) else str(row))
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                read_errors.append(
+                    f"proxy.blocked_requests: {type(exc).__name__}: {exc}"
+                )
 
     runtime_count = max(world_event_count, world_ledger_count, proxy_blocked_count)
     total_blocked = explicit_count + max(meta_count, runtime_count)
-    return {
-        "passed": total_blocked == 0,
+    result: dict[str, Any] = {
+        "passed": total_blocked == 0 and not read_errors,
         "egress_blocked_count": total_blocked,
         "samples": samples,
     }
+    if read_errors:
+        result["read_errors"] = read_errors
+    return result
 
 
 def _is_static_or_telemetry_miss(row: Mapping[str, Any]) -> bool:
@@ -481,6 +855,7 @@ def _check_api_miss_rate(
         }
 
     miss_rows: list[Mapping[str, Any]] = []
+    read_errors: list[str] = []
     if ctx.replay_misses is not None:
         miss_rows.extend(r for r in ctx.replay_misses if isinstance(r, Mapping))
     else:
@@ -491,8 +866,8 @@ def _check_api_miss_rate(
                 if isinstance(st, Mapping):
                     raw_tbl = st.get("_alk_replay_misses") or ()
                     miss_rows.extend(r for r in raw_tbl if isinstance(r, Mapping))
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                read_errors.append(f"world.state: {type(exc).__name__}: {exc}")
         meta_misses = ctx.metadata.get("replay_misses")
         if not miss_rows and isinstance(meta_misses, Sequence) and not isinstance(
             meta_misses, (str, bytes)
@@ -508,43 +883,54 @@ def _check_api_miss_rate(
         row for row in miss_rows if not _is_static_or_telemetry_miss(row)
     ]
 
+    # Denominator MUST come ONLY from actual runtime API requests, NEVER from
+    # total captured blueprint/manifest exchanges.
     total_api_requests: int | None = ctx.total_api_requests
     if total_api_requests is None and ctx.metadata.get("total_api_requests") is not None:
-        total_api_requests = int(ctx.metadata["total_api_requests"])
+        try:
+            total_api_requests = int(ctx.metadata["total_api_requests"])
+        except (TypeError, ValueError) as exc:
+            read_errors.append(
+                f"metadata.total_api_requests: {type(exc).__name__}: {exc}"
+            )
     if total_api_requests is None:
-        render_api_sum = sum(
-            _count_field(r.get("api_requests")) for r in renders
-        )
+        render_api_sum = 0
+        for render in renders:
+            if render.get("api_requests") is not None:
+                render_api_sum += _count_field(render.get("api_requests"))
+            elif render.get("network_events") is not None:
+                render_api_sum += _count_network_event_api_requests(
+                    render.get("network_events")
+                )
         if render_api_sum > 0:
             total_api_requests = render_api_sum
-    if total_api_requests is None:
-        for manifest_path in (
-            ctx.bundle_root / "replay" / "manifest.json",
-            ctx.bundle_root / "tool-server" / "replay" / "manifest.json",
-        ):
-            doc = _load_json_file(manifest_path)
-            if isinstance(doc, Mapping) and isinstance(doc.get("stats"), Mapping):
-                ex = doc["stats"].get("exchanges")
-                if isinstance(ex, int) and ex > 0:
-                    total_api_requests = ex
-                    break
-    if total_api_requests is None:
-        total_api_requests = 0
 
-    denom = max(1, total_api_requests)
     miss_count = len(non_static_non_telemetry)
-    miss_rate = miss_count / denom
-    passed = miss_rate < MAX_API_MISS_RATE
-    return {
+    if miss_count > 0 and (total_api_requests is None or total_api_requests <= 0):
+        # Fail closed: misses observed without a positive runtime API request count.
+        miss_rate = 1.0
+        passed = False
+    elif miss_count == 0:
+        miss_rate = 0.0
+        passed = not read_errors
+    else:
+        assert total_api_requests is not None and total_api_requests > 0
+        miss_rate = miss_count / total_api_requests
+        passed = (not read_errors) and (miss_rate < MAX_API_MISS_RATE)
+
+    result: dict[str, Any] = {
         "applicable": True,
         "passed": passed,
         "api_misses": miss_count,
         "total_miss_rows": len(miss_rows),
         "excluded_static_or_telemetry": len(miss_rows) - miss_count,
-        "total_api_requests": total_api_requests,
+        "total_api_requests": total_api_requests or 0,
         "miss_rate": round(miss_rate, 6),
         "threshold": MAX_API_MISS_RATE,
     }
+    if read_errors:
+        result["read_errors"] = read_errors
+    return result
 
 
 def _load_registered_tools(ctx: CloneIntegrityContext) -> tuple[bool, set[str]]:
@@ -789,6 +1175,8 @@ def _resolve_dhash(
 
 def _check_structural_fidelity(
     renders: Sequence[Mapping[str, Any]],
+    *,
+    has_reference_data: bool = False,
 ) -> dict[str, Any]:
     per_route: list[dict[str, Any]] = []
     routes_evaluated = 0
@@ -803,6 +1191,8 @@ def _check_structural_fidelity(
         if ref_ax_raw is None:
             ref_ax_raw = render.get("reference_landmarks")
         actual_ax_raw = render.get("actual_ax_tree")
+        if actual_ax_raw is None:
+            actual_ax_raw = render.get("a11y_tree")
         if actual_ax_raw is None:
             actual_ax_raw = render.get("ax_tree")
         if actual_ax_raw is None:
@@ -859,6 +1249,19 @@ def _check_structural_fidelity(
         per_route.append(entry)
 
     if routes_evaluated == 0:
+        if has_reference_data:
+            return {
+                "passed": False,
+                "routes_evaluated": 0,
+                "routes_passed": 0,
+                "pass_ratio": 0.0,
+                "detail": "reference_data_unevaluated",
+                "error": (
+                    "blueprint reference screenshots or captured states exist, "
+                    "but 0 routes were evaluated for structural fidelity"
+                ),
+                "per_route": [],
+            }
         return {
             "passed": True,
             "routes_evaluated": 0,
@@ -909,11 +1312,12 @@ def check_clone_integrity(
     sub_checks: dict[str, dict[str, Any]] = {}
 
     # Sub-check 6 (fail-immediate): Secret leak scan
+    bp_dir = _resolve_blueprint_dir(resolved)
     try:
         sub_checks["secret_leak_scan"] = _run_secret_leak_scan(
             resolved.bundle_root,
             resolved.secret_values,
-            blueprint_root=resolved.blueprint_root,
+            blueprint_root=bp_dir or resolved.blueprint_root,
         )
     except ReleaseError as exc:
         code = getattr(exc, "code", "url_gym_secret_leak")
@@ -934,11 +1338,16 @@ def check_clone_integrity(
             },
         )
 
+    # Sub-check 0 (fail-closed): Required bundle structure for the declared track
+    sub_checks["bundle_structure"] = _check_bundle_structure(resolved)
+
     # Discover or render reference routes
     renders = _discover_reference_renders(resolved)
 
-    # Sub-check 1: Zero console/page/CSP errors
-    sub_checks["render_errors"] = _check_render_errors(renders)
+    # Sub-check 1: Zero console/page/CSP errors (and fail-closed on 0 renders)
+    sub_checks["render_errors"] = _check_render_errors(
+        renders, expected_routes=_has_reference_routes(resolved)
+    )
 
     # Sub-check 2: zero_egress
     sub_checks["zero_egress"] = _check_zero_egress(resolved, renders)
@@ -950,7 +1359,9 @@ def check_clone_integrity(
     sub_checks["route_aliases_and_overlay"] = _check_route_aliases_and_overlay(resolved)
 
     # Sub-check 5: Structural fidelity (AX-landmark recall & dHash)
-    sub_checks["structural_fidelity"] = _check_structural_fidelity(renders)
+    sub_checks["structural_fidelity"] = _check_structural_fidelity(
+        renders, has_reference_data=_has_blueprint_reference_data(resolved)
+    )
 
     failed_sub_checks = [
         name for name, result in sub_checks.items() if not result.get("passed", False)

@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from .blueprint import SiteBlueprint, UrlGymMode, UrlGymTrack
+from .blueprint import Exchange, SiteBlueprint, UrlGymMode, UrlGymTrack
 from .replay_archive import MAX_REPLAY_ALIASES
 from .replay_matcher import (
     DEFAULT_TELEMETRY_HOST_PATTERNS,
@@ -28,6 +30,50 @@ _UUID_SEGMENT_RE = re.compile(
 _HEX_SEGMENT_RE = re.compile(r"^[0-9a-f]{16,}$", re.IGNORECASE | re.ASCII)
 _VERSION_SEGMENT_RE = re.compile(r"^v\d+$", re.IGNORECASE | re.ASCII)
 _NAMESPACE_SEGMENTS = frozenset({"api", "rest", "internal", "public", "private"})
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_INLINE_EVENT_HANDLER_ATTR_RE = re.compile(r"^on[a-z]+$", re.ASCII)
+_URL_ATTRS = frozenset({"href", "src", "action", "formaction", "xlink:href"})
+_DYNAMIC_CODE_EXEC_RE = re.compile(
+    r"(?<![\w$.])(?:(?:window|self|globalThis)\s*\.\s*)?eval\s*\("
+    r"|(?<![\w$])new\s+(?:(?:window|self|globalThis)\s*\.\s*)?Function\s*\(",
+    re.ASCII,
+)
+_EXECUTABLE_SCRIPT_TYPES = frozenset(
+    {
+        "",
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "module",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    }
+)
+_JS_MIMES = frozenset(
+    {
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    }
+)
+_RAW_TEXT_TAGS = frozenset({"script", "style", "textarea", "title"})
+_MAX_CSP_SCAN_BODY_BYTES = 5 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -207,6 +253,177 @@ def _collect_overlay_reads(
     return tuple(sorted(reads))
 
 
+class _HtmlCspBlockerScanner(HTMLParser):
+    """Detect un-hashable CSP blockers in captured HTML documents.
+
+    Flags:
+    - Inline JS event handler attributes (``onclick="..."``, ``onload="..."``, etc.)
+    - ``javascript:`` URLs in navigable/action attributes
+    - Dynamic code execution (``eval(`` / ``new Function(``) inside executable inline ``<script>`` blocks
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.violations = 0
+        self._raw_tag_name: str | None = None
+        self._raw_tag_depth = 0
+        self._capturing_script = False
+        self._script_chunks: list[str] = []
+
+    def _inspect_attrs(self, attrs: list[tuple[str, str | None]]) -> None:
+        for raw_name, raw_val in attrs:
+            name = (raw_name or "").strip().lower()
+            if not name:
+                continue
+            if _INLINE_EVENT_HANDLER_ATTR_RE.fullmatch(name):
+                self.violations += 1
+                continue
+            if name in _URL_ATTRS and raw_val:
+                # Strip ASCII whitespace and control chars before checking scheme,
+                # matching browser URL parser behavior.
+                compact = "".join(ch for ch in raw_val if ord(ch) > 32).lower()
+                if compact.startswith("javascript:"):
+                    self.violations += 1
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        if self._raw_tag_depth > 0:
+            if lower == self._raw_tag_name:
+                self._raw_tag_depth += 1
+            return
+        self._inspect_attrs(attrs)
+        if lower in _RAW_TEXT_TAGS:
+            self._raw_tag_name = lower
+            self._raw_tag_depth = 1
+            if lower == "script":
+                attr_map = {
+                    (k or "").strip().lower(): (v or "") for k, v in attrs
+                }
+                script_type = (
+                    attr_map.get("type", "").split(";", 1)[0].strip().lower()
+                )
+                if "src" not in attr_map and script_type in _EXECUTABLE_SCRIPT_TYPES:
+                    self._capturing_script = True
+                    self._script_chunks = []
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._raw_tag_depth > 0:
+            return
+        self._inspect_attrs(attrs)
+
+    def handle_data(self, data: str) -> None:
+        if self._capturing_script:
+            self._script_chunks.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if self._raw_tag_depth > 0 and lower == self._raw_tag_name:
+            self._raw_tag_depth -= 1
+            if self._raw_tag_depth == 0:
+                if self._capturing_script:
+                    script_body = "".join(self._script_chunks)
+                    self.violations += len(_DYNAMIC_CODE_EXEC_RE.findall(script_body))
+                    self._capturing_script = False
+                    self._script_chunks = []
+                self._raw_tag_name = None
+
+
+def _effective_exchange_mime(exchange: Exchange) -> str:
+    if exchange.mime.strip():
+        return exchange.mime.split(";", 1)[0].strip().lower()
+    for key, val in exchange.resp_headers.items():
+        if key.lower() == "content-type":
+            return val.split(";", 1)[0].strip().lower()
+    return ""
+
+
+def _read_blueprint_body_safe(blueprint_root: Path, ref: str | None) -> bytes | None:
+    if not ref:
+        return None
+    raw = ref.strip()
+    if not raw:
+        return None
+    root_resolved = blueprint_root.resolve()
+    digest = raw.removeprefix("sha256:").strip().lower() if raw.startswith("sha256:") else raw.lower()
+    candidates: list[Path] = []
+    if _SHA256_HEX_RE.fullmatch(digest):
+        candidates.extend(
+            [
+                blueprint_root / "bodies" / digest[:2] / digest,
+                blueprint_root / "bodies" / digest,
+                blueprint_root / "blobs" / digest[:2] / digest,
+                blueprint_root / "blobs" / digest,
+                blueprint_root / digest,
+            ]
+        )
+    else:
+        rel_path = Path(raw)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            return None
+        candidates.append(blueprint_root / rel_path)
+
+    for candidate in candidates:
+        if candidate.is_symlink():
+            return None
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(root_resolved)
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file():
+            try:
+                if resolved.stat().st_size > _MAX_CSP_SCAN_BODY_BYTES:
+                    with resolved.open("rb") as handle:
+                        return handle.read(_MAX_CSP_SCAN_BODY_BYTES)
+                return resolved.read_bytes()
+            except OSError:
+                return None
+    return None
+
+
+def _scan_static_csp_violations(
+    bp: SiteBlueprint,
+    blueprint_root: Path | None,
+) -> int:
+    """Scan captured HTML and JS bodies for un-hashable strict-CSP blockers."""
+    if blueprint_root is None:
+        return 0
+    root_path = Path(blueprint_root)
+    if not root_path.is_dir() or root_path.is_symlink():
+        return 0
+
+    violations = 0
+    scanned_refs: set[tuple[str, str]] = set()
+    for exchange in bp.exchanges:
+        if not exchange.resp_body_ref:
+            continue
+        mime = _effective_exchange_mime(exchange)
+        is_html = mime.startswith("text/html") or mime.startswith("application/xhtml")
+        is_js = mime in _JS_MIMES
+        if not is_html and not is_js:
+            continue
+        dedup_key = ("html" if is_html else "js", exchange.resp_body_ref)
+        if dedup_key in scanned_refs:
+            continue
+        scanned_refs.add(dedup_key)
+
+        body = _read_blueprint_body_safe(root_path, exchange.resp_body_ref)
+        if not body:
+            continue
+        try:
+            text = body.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            text = body.decode("latin-1")
+        if is_html:
+            scanner = _HtmlCspBlockerScanner()
+            scanner.feed(text)
+            scanner.close()
+            violations += scanner.violations
+        else:
+            violations += len(_DYNAMIC_CODE_EXEC_RE.findall(text))
+    return violations
+
+
 def _auto_classify(
     bp: SiteBlueprint,
     *,
@@ -218,7 +435,7 @@ def _auto_classify(
     if bp.realtime_required:
         return UrlGymTrack.CLONE, ("realtime_websocket_required",)
 
-    if bp.self_check is not None and csp_violations > 0:
+    if csp_violations > 0:
         return UrlGymTrack.CLONE, ("replay_csp_violations",)
 
     if bp.self_check is not None and (
@@ -237,20 +454,63 @@ def _auto_classify(
     return UrlGymTrack.CLONE, ("wide_mutation_surface",)
 
 
+def _check_override_feasibility(
+    bp: SiteBlueprint,
+    mode: UrlGymMode,
+    *,
+    mutation_endpoints: tuple[str, ...],
+    api_miss_rate: float,
+    csp_violations: int,
+    max_dhash_delta: int,
+) -> None:
+    """Validate that an explicit mode override is feasible; raise ``ValueError`` otherwise."""
+    if mode is UrlGymMode.CLONE:
+        return
+
+    if mode is UrlGymMode.REPLAY:
+        if bp.realtime_required:
+            raise ValueError("url_gym_mode_infeasible:realtime_websocket_required")
+        if csp_violations > 0:
+            raise ValueError("url_gym_mode_infeasible:replay_csp_violations")
+        if api_miss_rate > MAX_API_MISS_RATE:
+            raise ValueError("url_gym_mode_infeasible:replay_api_miss_rate_too_high")
+        if max_dhash_delta > MAX_DHASH_DELTA:
+            raise ValueError("url_gym_mode_infeasible:replay_dhash_delta_too_high")
+        if len(bp.origins) > MAX_REPLAY_ALIASES:
+            raise ValueError("url_gym_mode_infeasible:too_many_origins")
+        if len(mutation_endpoints) > 0:
+            raise ValueError("url_gym_mode_infeasible:mutations_present")
+        return
+
+    if mode is UrlGymMode.HYBRID:
+        if bp.realtime_required:
+            raise ValueError("url_gym_mode_infeasible:realtime_websocket_required")
+        if csp_violations > 0:
+            raise ValueError("url_gym_mode_infeasible:replay_csp_violations")
+        if len(bp.origins) > MAX_REPLAY_ALIASES:
+            raise ValueError("url_gym_mode_infeasible:too_many_origins")
+        if len(mutation_endpoints) > MAX_HYBRID_MUTATIONS:
+            raise ValueError("url_gym_mode_infeasible:wide_mutation_surface")
+        return
+
+
 def classify_track(
     bp: SiteBlueprint,
     requested: UrlGymMode | str = UrlGymMode.AUTO,
+    *,
+    blueprint_root: Path | None = None,
 ) -> TrackDecision:
     """Classify a captured ``SiteBlueprint`` into ``replay``, ``hybrid``, or ``clone``."""
     mode = _parse_requested_mode(requested)
 
-    csp_violations = bp.self_check.csp_violations if bp.self_check is not None else 0
-    api_miss_rate = (
-        bp.self_check.cache_misses / max(1, bp.self_check.total_requests)
-        if bp.self_check is not None
-        else 0.0
-    )
-    max_dhash_delta = bp.self_check.max_dhash_delta if bp.self_check is not None else 0
+    if bp.self_check is not None:
+        csp_violations = bp.self_check.csp_violations
+        api_miss_rate = bp.self_check.cache_misses / max(1, bp.self_check.total_requests)
+        max_dhash_delta = bp.self_check.max_dhash_delta
+    else:
+        csp_violations = _scan_static_csp_violations(bp, blueprint_root)
+        api_miss_rate = 0.0
+        max_dhash_delta = 0
 
     mutation_endpoints = _collect_mutation_endpoints(bp)
     overlay_reads = _collect_overlay_reads(bp, mutation_endpoints)
@@ -272,6 +532,15 @@ def classify_track(
             api_miss_rate=api_miss_rate,
             csp_violations=csp_violations,
         )
+
+    _check_override_feasibility(
+        bp,
+        mode,
+        mutation_endpoints=mutation_endpoints,
+        api_miss_rate=api_miss_rate,
+        csp_violations=csp_violations,
+        max_dhash_delta=max_dhash_delta,
+    )
 
     override_track = UrlGymTrack(mode.value)
     reasons = (f"explicit_mode_override:{override_track.value}", *auto_reasons)
