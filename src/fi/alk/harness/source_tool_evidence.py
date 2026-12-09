@@ -186,14 +186,22 @@ _DEFINED_CALLABLE = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)"
 _EXPLICIT_NAME = re.compile(r"""\bname\s*=\s*(['"])([^'"\\\n]+)\1""")
 
 
-def defined_tool_names(source: Path) -> set[str]:
-    """Names the source's own Python code defines a callable or an explicit tool name for."""
-    root = source.resolve()
-    names: set[str] = set()
+def _agent_code(root: Path) -> Iterator[Path]:
+    """Python files belonging to the agent itself, skipping hidden/test/venv directories and external symlinks."""
     for path in root.rglob("*.py"):
         parts = path.relative_to(root).parts[:-1]
         if any(part.startswith(".") or part in _NOT_AGENT_CODE for part in parts):
             continue
+        if not _file_in(path, root):
+            continue
+        yield path
+
+
+def defined_tool_names(source: Path) -> set[str]:
+    """Names the source's own Python code defines a callable or an explicit tool name for."""
+    root = source.resolve()
+    names: set[str] = set()
+    for path in _agent_code(root):
         text = read_module(path, _LARGEST_TOOL_MODULE)
         if text is None:
             continue
@@ -370,6 +378,11 @@ def _adk_imports(tree: ast.Module) -> tuple[dict[str, str], set[str]]:
         else:
             for name in _rebound_in_compound_stmt(node):
                 _discard_binding(name, aliases, bare_modules)
+    for node in _module_scope_nodes(tree):
+        if isinstance(node, ast.NamedExpr):
+            _discard_binding(node.target.id, aliases, bare_modules)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            _discard_binding(node.target.id, aliases, bare_modules)
     return aliases, bare_modules
 
 
@@ -400,22 +413,24 @@ def _resolve_adk_call(
     return None
 
 
-def _is_adk_agent_call(
-    node: ast.expr, aliases: dict[str, str], bare_modules: set[str], tool: str
-) -> bool:
+def _adk_agent_name(
+    node: ast.expr, aliases: dict[str, str], bare_modules: set[str]
+) -> str | None:
     resolved = _resolve_adk_call(node, aliases, bare_modules)
     if not resolved or not resolved.startswith("google.adk."):
-        return False
+        return None
     if resolved.rpartition(".")[2] not in _ADK_AGENT_CLASSES:
-        return False
+        return None
     assert isinstance(node, ast.Call)
-    return any(
-        kw.arg == "name"
-        and isinstance(kw.value, ast.Constant)
-        and isinstance(kw.value.value, str)
-        and kw.value.value == tool
-        for kw in node.keywords
-    )
+    for kw in node.keywords:
+        if (
+            kw.arg == "name"
+            and isinstance(kw.value, ast.Constant)
+            and isinstance(kw.value.value, str)
+            and kw.value.value
+        ):
+            return kw.value.value
+    return None
 
 
 def _adk_agent_tool_target(
@@ -433,56 +448,81 @@ def _adk_agent_tool_target(
     return node.args[0] if node.args else None
 
 
-def module_exposes_adk_agent_tool(
-    source: Path, module: str, binding: str, tool: str
-) -> bool:
-    """Whether ``module`` defines an ADK sub-agent named ``tool`` and exposes it through ``AgentTool``.
+def _adk_agent_tool_names(tree: ast.Module) -> set[str]:
+    """Literal ADK sub-agent names exposed via module-scope ``google.adk`` ``AgentTool`` in ``tree``.
 
-    Accepts two module-level forms in ``module``:
-    - ``<binding> = Agent(name=<tool>, ...)`` wrapped in ``AgentTool(agent=<binding>)`` in the same module.
-    - ``<binding> = AgentTool(agent=<inner>)`` where ``<inner>`` is an ADK ``Agent(name=<tool>, ...)``
-      defined inline or as a top-level binding in the same module.
-
+    Only resolves top-level bindings assigned once (rebound names are discarded) or inline ``Agent(...)`` calls.
     shortcut: an ``AgentTool`` wrapping an agent imported from another module is rejected until a real source needs it.
     """
-    if not binding.isidentifier() or not tool:
-        return False
-    tree = _module_tree(source, module)
-    if tree is None:
-        return False
     aliases, bare_modules = _adk_imports(tree)
     if not aliases and not bare_modules:
-        return False
+        return set()
 
-    top_level: dict[str, ast.expr] = {}
+    top_level: dict[str, ast.expr | None] = {}
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign):
             for target in stmt.targets:
-                if isinstance(target, ast.Name):
-                    top_level[target.id] = stmt.value
-        elif (
-            isinstance(stmt, ast.AnnAssign)
-            and isinstance(stmt.target, ast.Name)
-            and stmt.value is not None
-        ):
-            top_level[stmt.target.id] = stmt.value
+                for name in _bound_names_in_target(target):
+                    if isinstance(target, ast.Name) and name not in top_level:
+                        top_level[name] = stmt.value
+                    else:
+                        top_level[name] = None
+        elif isinstance(stmt, ast.AnnAssign):
+            for name in _bound_names_in_target(stmt.target):
+                if (
+                    isinstance(stmt.target, ast.Name)
+                    and stmt.value is not None
+                    and name not in top_level
+                ):
+                    top_level[name] = stmt.value
+                else:
+                    top_level[name] = None
+        elif isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_level[stmt.name] = None
+        else:
+            for name in _rebound_in_compound_stmt(stmt):
+                top_level[name] = None
+    for node in _module_scope_nodes(tree):
+        if isinstance(node, ast.NamedExpr):
+            top_level[node.target.id] = None
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            top_level[node.target.id] = None
 
-    bound = top_level.get(binding)
-    if bound is None:
+    exposed: set[str] = set()
+    for node in _module_scope_nodes(tree):
+        target = _adk_agent_tool_target(node, aliases, bare_modules)
+        if target is None:
+            continue
+        expr = top_level.get(target.id) if isinstance(target, ast.Name) else target
+        if expr is None:
+            continue
+        agent_name = _adk_agent_name(expr, aliases, bare_modules)
+        if agent_name is not None:
+            exposed.add(agent_name)
+    return exposed
+
+
+def exposes_adk_agent_tool(source: Path, tool: str) -> bool:
+    """Whether ``source`` uniquely exposes an ADK sub-agent named ``tool`` through ``AgentTool`` and defines no
+    Python function with that name."""
+    if not tool.isidentifier():
         return False
-
-    if _is_adk_agent_call(bound, aliases, bare_modules, tool):
-        return any(
-            isinstance(target, ast.Name) and target.id == binding
-            for node in _module_scope_nodes(tree)
-            if (target := _adk_agent_tool_target(node, aliases, bare_modules)) is not None
-        )
-
-    wrapped = _adk_agent_tool_target(bound, aliases, bare_modules)
-    if wrapped is None:
-        return False
-    if _is_adk_agent_call(wrapped, aliases, bare_modules, tool):
-        return True
-    if isinstance(wrapped, ast.Name) and wrapped.id in top_level:
-        return _is_adk_agent_call(top_level[wrapped.id], aliases, bare_modules, tool)
-    return False
+    root = source.resolve()
+    fn_pattern = re.compile(rf"\bdef[ \t]+{re.escape(tool)}[ \t]*\(")
+    matches = 0
+    for path in _agent_code(root):
+        text = read_module(path, _LARGEST_TOOL_MODULE)
+        if text is None:
+            return False
+        if fn_pattern.search(text):
+            return False
+        if "AgentTool" not in text:
+            continue
+        tree = parsed(text)
+        if tree is None:
+            continue
+        if tool in _adk_agent_tool_names(tree):
+            matches += 1
+            if matches > 1:
+                return False
+    return matches == 1

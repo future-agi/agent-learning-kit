@@ -19,8 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contract import AgentContract, runtime_owns_tools
 from .source_tool_evidence import (
+    exposes_adk_agent_tool,
     module_defines_top_level_function,
-    module_exposes_adk_agent_tool,
 )
 from .world_door import READ_METHODS
 
@@ -138,30 +138,34 @@ def _fingerprint(raw: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
-def framework_coordination(tool: Any, entry: Any, contract: AgentContract, source: Path) -> str | None:
-    """The framework name when a tool is the agent framework's own worker coordination (in a contract with workers,
-    reading and changing no world table), else None: imported from a package the submitted source does not contain;
-    recorded as having no importable seam while injected by a framework middleware; or an ADK sub-agent exposed in
-    the source via ``google.adk`` ``AgentTool``."""
-    if not contract.workers or tool.tables_read or tool.tables_changed:
+def _ships_google_adk(source: Path) -> bool:
+    return any(
+        (folder / "adk").exists() or (folder / "adk.py").is_file()
+        for folder in _source_modules(source, "google")
+        if folder.is_dir()
+    )
+
+
+def framework_coordination(tool: Any, entry: Any | None, contract: AgentContract, source: Path) -> str | None:
+    """The framework name when a tool is the agent framework's own worker coordination (reading and changing no
+    world table), else None: an ADK sub-agent uniquely exposed in the source via ``google.adk`` ``AgentTool``;
+    or (in a contract with workers) imported from a package the submitted source does not contain or injected by
+    a framework middleware."""
+    if tool.tables_read or tool.tables_changed:
+        return None
+    if (
+        (entry is None or entry.mode in {"", "unreachable"})
+        and exposes_adk_agent_tool(source, tool.name)
+        and not _ships_google_adk(source)
+    ):
+        return "google.adk"
+    if entry is None or not contract.workers:
         return None
     if entry.mode in {"", "unreachable"}:
-        # Only on positive evidence: a known framework injects this tool, or the module exposes an ADK AgentTool.
+        # Only on positive evidence: a known framework injects this tool.
         from .framework_servers import framework_injected
 
-        injected = framework_injected(tool.name, entry.notes, lambda package: _source_imports(source, package))
-        if injected is not None:
-            return injected
-        if (
-            module_exposes_adk_agent_tool(source, entry.module.strip(), entry.callable.strip(), tool.name)
-            and not any(
-                (folder / "adk").exists() or (folder / "adk.py").is_file()
-                for folder in _source_modules(source, "google")
-                if folder.is_dir()
-            )
-        ):
-            return "google.adk"
-        return None
+        return framework_injected(tool.name, entry.notes, lambda package: _source_imports(source, package))
     if entry.mode not in {"import", "construct"}:
         return None
     package = entry.module.strip().split(".")[0]
@@ -321,6 +325,24 @@ def certify_tool_inventory(
             )
             continue
         if len(matches) != 1:
+            if (
+                not matches
+                and source is not None
+                and (coordination_framework := framework_coordination(tool, None, contract, source))
+            ):
+                results.append(
+                    ToolCertification(
+                        tool=tool.name,
+                        entrypoint_mode="framework",
+                        probe_mode=ToolProbeMode.RUNTIME_ONLY,
+                        availability=ToolAvailability.RUNTIME_ONLY,
+                        schema_validated=True,
+                        implementation_validated=False,
+                        reason=f"provided by the agent framework ({coordination_framework}) "
+                        "to coordinate its workers; not a world action",
+                    )
+                )
+                continue
             results.append(
                 ToolCertification(
                     tool=tool.name,

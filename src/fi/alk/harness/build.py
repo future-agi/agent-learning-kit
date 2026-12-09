@@ -89,7 +89,7 @@ def blockers(
         if entry is None or entry.mode in ("", "generate", "unreachable"):
             if runtime_owned:
                 continue
-            if entry is not None and source_root:
+            if source_root:
                 from .tool_certification import framework_coordination
 
                 if framework_coordination(tool, entry, contract, Path(source_root)):
