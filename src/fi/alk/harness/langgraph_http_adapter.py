@@ -83,6 +83,7 @@ _STREAM_ANSWER_TYPES = frozenset(
         "output",
         "outputtext",
         "textdelta",
+        "messagedelta",
         "textmessagecontent",
     )
 )
@@ -94,6 +95,7 @@ _CHAT_ROLES = frozenset(("assistant", "user", "system", "tool", "developer", "mo
 _REPLY_ITEM_KINDS = frozenset(
     _TEXT_KINDS
     + _ENVELOPE_KINDS
+    + _SPOKEN_KINDS
     + (
         "refusal",
         "thinking",
@@ -124,7 +126,7 @@ def _stream_answer_text(chunk: Any) -> str:
     nothing, so only what a reader positively knows is answer text reaches the transcript.
     """
     kind = _field(chunk, "type")
-    if not isinstance(kind, str) or "." in kind:
+    if not isinstance(kind, str) or "." in kind or _said_by_another(chunk):
         return ""
     if kind.replace("-", "").replace("_", "").lower() not in _STREAM_ANSWER_TYPES:
         return ""
@@ -246,11 +248,7 @@ def _stream_event_text(chunk: Any) -> Any:
         return value if isinstance(value, str) else ""
     if kind in ("tool", "user", "human", "system"):
         return ""  # a message of the caller or of a tool, never the agent's answer
-    if (
-        kind == "refusal"
-        or kind in _ENVELOPE_KINDS
-        or kind.endswith(("Message", "MessageChunk"))
-    ):
+    if kind == "refusal" or kind in _ENVELOPE_KINDS or kind in _SPOKEN_KINDS:
         return "" if _said_by_another(chunk) else None
     return _stream_answer_text(chunk)
 

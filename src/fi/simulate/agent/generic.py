@@ -17,6 +17,7 @@ from fi.simulate.environment import (
 )
 from fi.simulate.agent.content import (
     field as _field,
+    is_agent_event,
     is_agent_turn,
     is_history_item,
     is_reply_item,
@@ -434,6 +435,8 @@ class GenericAgentWrapper(AgentWrapper):
             return raw
         if isinstance(raw, bytes):
             return raw.decode("utf-8", errors="replace")
+        if is_agent_event(raw):
+            return ""  # an event of the framework (a thought, a tool call), never an answer
         parts = _field(raw, "parts")
         if isinstance(parts, (list, tuple)) and _looks_like_parts(raw, parts):
             return _answer_text(parts)
@@ -7717,6 +7720,15 @@ def _is_sync_stream(value: Any) -> bool:
     return inspect.isgenerator(value) or hasattr(value, "__next__")
 
 
+def _stream_value_text(name: str, value: Any) -> str:
+    """A chunk's field as text; a ``content`` of blocks gives its answer text, as in a whole reply."""
+    if name == "content":
+        block_text = _content_blocks_text(value)
+        if block_text:
+            return block_text
+    return _reply_text(value)
+
+
 def _stream_chunk_text(chunk: Any) -> str:
     if chunk is None:
         return ""
@@ -7739,7 +7751,7 @@ def _stream_chunk_text(chunk: Any) -> str:
         ):
             value = chunk.get(key)
             if value is not None:
-                return _reply_text(value)
+                return _stream_value_text(key, value)
         for key in ("message", "chunk"):
             if key in chunk:
                 return _message_content(chunk[key])
@@ -7755,7 +7767,7 @@ def _stream_chunk_text(chunk: Any) -> str:
         if hasattr(chunk, attr):
             value = getattr(chunk, attr)
             if value is not None:
-                return _reply_text(value)
+                return _stream_value_text(attr, value)
     if hasattr(chunk, "message"):
         return _message_content(getattr(chunk, "message"))
     if hasattr(chunk, "choices"):
