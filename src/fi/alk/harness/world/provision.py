@@ -41,6 +41,7 @@ from ..environment import (
     validate_simulator_prompt,
 )
 from ..tools import schema
+from .snapshot import clear_covered_untestable_rules
 from .stores import Store, StoreError, resolve, supported
 from .stores.prove import prove_checks_bite, prove_store
 
@@ -376,6 +377,8 @@ def provision_tools(
             existing for existing in catalogue.sub_goals if existing.name != one.name
         ]
         catalogue.sub_goals.append(one)
+        if one.covers_rules:
+            clear_covered_untestable_rules(destination, one.covers_rules)
         settled = [g.name for g in catalogue.sub_goals if g.deterministic()]
         standing["proven"] = False
         return _ok(

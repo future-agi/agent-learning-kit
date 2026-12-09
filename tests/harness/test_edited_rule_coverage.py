@@ -578,3 +578,270 @@ def test_save_scenarios_persists_partial_unamended_suite_without_refusing(tmp_pa
     saved = asyncio.run(s_handlers["save_scenarios"]({}))
     assert not _is_err(saved), _text(saved)
     assert [one.name for one in load_scenarios(tmp_path)] == ["partial_existing"]
+
+
+def test_save_scenarios_allows_unused_covers_rules_sub_goal_on_unedited_build(tmp_path):
+    rule = "Always confirm before cancelling an order."
+    rid = rule_id(rule)
+    contract = AgentContract(
+        agent="orders",
+        modality="chat",
+        conversational=True,
+        tools=[],
+        real_use_cases=["Cancel an order"],
+        hard_constraints=[rule],
+    )
+    handlers = _native_world_setup(tmp_path, contract)
+    assert not _is_err(
+        asyncio.run(
+            handlers["add_sub_goal"](
+                {
+                    "name": "order_cancelled_cleanly",
+                    "what": "Agent handles cancellation politely",
+                    "judged": _judged("the agent handles cancellation politely."),
+                }
+            )
+        )
+    )
+    assert not _is_err(
+        asyncio.run(
+            handlers["add_sub_goal"](
+                {
+                    "name": "unused_rule_sg",
+                    "what": "Agent confirms before cancelling",
+                    "judged": _judged("the agent confirms before cancelling."),
+                    "covers_rules": [rid],
+                }
+            )
+        )
+    )
+    assert not _is_err(asyncio.run(handlers["save_world"]({})))
+
+    cat = load_catalogue(tmp_path)
+    s1 = Scenario(
+        name="cancel_standard",
+        instruction="Cancel my recent order.",
+        sub_goals=["order_cancelled_cleanly"],
+        solution=[Step(tool="cancel_order", arguments={"order_id": "101"})],
+        persona=_persona(),
+        use_case="Cancel an order",
+        branch="standard",
+    )
+    write_scenarios([s1], tmp_path, cat)
+
+    server, _kept = scenario_tools(contract, tmp_path, tmp_path, wanted=1)
+    saved = asyncio.run(_handlers(server)["save_scenarios"]({}))
+    assert not _is_err(saved), _text(saved)
+
+
+def test_save_scenarios_allows_second_unused_sub_goal_on_already_covered_edited_rule(tmp_path):
+    rule = "Confirm customer identity before cancelling an order."
+    rid = rule_id(rule)
+    contract = AgentContract(
+        agent="orders",
+        modality="chat",
+        conversational=True,
+        tools=[],
+        real_use_cases=["Cancel an order"],
+        hard_constraints=[rule],
+        amendments=[f"rule reworded — {rule}: updated policy"],
+    )
+    handlers = _native_world_setup(tmp_path, contract)
+    for name in ("identity_confirmed_primary", "identity_confirmed_secondary"):
+        assert not _is_err(
+            asyncio.run(
+                handlers["add_sub_goal"](
+                    {
+                        "name": name,
+                        "what": f"Agent confirms identity ({name})",
+                        "judged": _judged("the agent verifies identity before cancelling."),
+                        "covers_rules": [rid],
+                    }
+                )
+            )
+        )
+    assert not _is_err(asyncio.run(handlers["save_world"]({})))
+
+    cat = load_catalogue(tmp_path)
+    s1 = Scenario(
+        name="cancel_with_primary",
+        instruction="Ask to cancel order 102.",
+        sub_goals=["identity_confirmed_primary"],
+        solution=[Step(tool="cancel_order", arguments={"order_id": "102"})],
+        persona=_persona(),
+        use_case="Cancel an order",
+        branch="standard",
+    )
+    write_scenarios([s1], tmp_path, cat)
+
+    server, _kept = scenario_tools(contract, tmp_path, tmp_path, wanted=1)
+    saved = asyncio.run(_handlers(server)["save_scenarios"]({}))
+    assert not _is_err(saved), _text(saved)
+
+
+def test_save_scenarios_refuses_amended_rule_covered_by_nobody(tmp_path):
+    rule = "Confirm customer identity before cancelling an order."
+    rid = rule_id(rule)
+    contract = AgentContract(
+        agent="orders",
+        modality="chat",
+        conversational=True,
+        tools=[],
+        real_use_cases=["Cancel an order"],
+        hard_constraints=[rule],
+        amendments=[f"rule reworded — {rule}: updated policy"],
+    )
+    handlers = _native_world_setup(tmp_path, contract)
+    assert not _is_err(
+        asyncio.run(
+            handlers["add_sub_goal"](
+                {
+                    "name": "order_cancelled_cleanly",
+                    "what": "Agent handles cancellation politely",
+                    "judged": _judged("the agent handles cancellation politely."),
+                }
+            )
+        )
+    )
+    cat = load_catalogue(tmp_path)
+    s1 = Scenario(
+        name="cancel_without_covering_sg",
+        instruction="Ask to cancel order 103.",
+        sub_goals=["order_cancelled_cleanly"],
+        solution=[Step(tool="cancel_order", arguments={"order_id": "103"})],
+        persona=_persona(),
+        use_case="Cancel an order",
+        branch="standard",
+    )
+    write_scenarios([s1], tmp_path, cat)
+
+    server, _kept = scenario_tools(contract, tmp_path, tmp_path, wanted=1)
+    refused = asyncio.run(_handlers(server)["save_scenarios"]({}))
+    assert _is_err(refused)
+    assert rid in _text(refused)
+    assert "has no sub-goal covering it" in _text(refused)
+
+
+def test_submit_scenario_allows_restoring_saved_worker_only_scenario_as_it_was(tmp_path):
+    from fi.alk.harness.contract import DeclaredWorker
+    from fi.alk.harness.folder import document_for
+
+    contract = AgentContract(
+        agent="orders",
+        modality="chat",
+        conversational=True,
+        tools=[],
+        workers=[DeclaredWorker(id="triage", name="Triage worker")],
+        real_use_cases=["Cancel an order"],
+    )
+    handlers = _native_world_setup(tmp_path, contract)
+    assert not _is_err(
+        asyncio.run(
+            handlers["add_sub_goal"](
+                {
+                    "name": "triage_checked_order",
+                    "what": "Triage worker checks order",
+                    "subject": "worker:triage",
+                    "judged": _judged("triage checks the order."),
+                }
+            )
+        )
+    )
+    assert not _is_err(
+        asyncio.run(
+            handlers["add_sub_goal"](
+                {
+                    "name": "order_cancelled_cleanly",
+                    "what": "Agent handles cancellation politely",
+                    "subject": "task",
+                    "judged": _judged("the agent handles cancellation politely."),
+                }
+            )
+        )
+    )
+    assert not _is_err(asyncio.run(handlers["save_world"]({})))
+
+    key = "saved-worker-only-key"
+    saved_worker_only = Scenario(
+        name="saved_worker_only",
+        scenario_key=key,
+        instruction="Ask to cancel order 104.",
+        tests="Verifies triage handles order 104.",
+        sub_goals=["triage_checked_order"],
+        solution=[
+            Step(tool="lookup_order", arguments={"order_id": "104"}),
+            Step(tool="cancel_order", arguments={"order_id": "104"}),
+        ],
+        persona=_persona(),
+        use_case="Cancel an order",
+        branch="happy_path",
+    )
+    content = document_for(saved_worker_only)
+
+    async def removed_lookup(wanted: str) -> list[dict[str, Any]]:
+        if wanted != key:
+            return []
+        return [{"scenario_key": key, "name": saved_worker_only.name, "suite_version": "v1", "content": content}]
+
+    server, kept = scenario_tools(contract, tmp_path, tmp_path, wanted=2, removed_lookup=removed_lookup)
+    s_handlers = _handlers(server)
+
+    # New worker-only scenario without as_it_was is still refused.
+    refused = asyncio.run(
+        s_handlers["submit_scenario"](
+            {
+                **saved_worker_only.model_dump(mode="json", exclude={"scenario_key"}),
+                "name": "new_worker_only",
+                "persona": {**_persona().model_dump(), "name": "Ravi Nair"},
+            }
+        )
+    )
+    assert _is_err(refused)
+    assert "0 'task' sub-goals" in _text(refused)
+
+    # Restoring the saved worker-only scenario as last saved passes intake.
+    restored = asyncio.run(
+        s_handlers["submit_scenario"](
+            {"scenario_key": key, "restored_from": {"key": key}, "as_it_was": True}
+        )
+    )
+    assert not _is_err(restored), _text(restored)
+    assert "saved_worker_only kept." in _text(restored)
+    assert [one.name for one in kept] == ["saved_worker_only"]
+
+
+def test_provision_add_sub_goal_normalizes_covers_rules_and_clears_untestable(tmp_path):
+    from fi.alk.harness.world.provision import provision_tools
+    from fi.alk.harness.world.snapshot import save_untestable_rules
+
+    rule = "Confirm customer identity before cancelling an order."
+    rid = rule_id(rule)
+    contract = AgentContract(
+        agent="orders",
+        modality="chat",
+        conversational=True,
+        tools=[],
+        real_use_cases=["Cancel an order"],
+        hard_constraints=[rule],
+        amendments=[f"rule reworded — {rule}: updated policy"],
+    )
+    save_untestable_rules(
+        tmp_path,
+        [{"rule_id": rid, "rule": rule, "reason": "Temporarily untestable."}],
+    )
+    assert len(load_untestable_rules(tmp_path)) == 1
+
+    server, _ = provision_tools(contract, tmp_path)
+    p_handlers = _handlers(server)
+    res = asyncio.run(
+        p_handlers["add_sub_goal"](
+            {
+                "name": "identity_confirmed",
+                "what": "Agent confirms identity before cancelling",
+                "judged": _judged("the agent verifies identity before cancelling."),
+                "covers_rules": [rule],
+            }
+        )
+    )
+    assert not _is_err(res), _text(res)
+    assert load_untestable_rules(tmp_path) == []

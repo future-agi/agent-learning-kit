@@ -2883,16 +2883,6 @@ def rule_coverage_problems(
                 f"edited/added rule {rid} ({rule}) is not exercised by any scenario yet "
                 f"(covering sub-goal(s): {', '.join(covering)})."
             )
-
-    for sg in catalogue.sub_goals:
-        if not getattr(sg, "covers_rules", None) or sg.name in used:
-            continue
-        testable_refs = [ref for ref in sg.covers_rules if not _is_untestable(ref)]
-        if testable_refs:
-            problems.append(
-                f"rule-covering sub-goal {sg.name} (covers {', '.join(testable_refs)}) "
-                "is not referenced by any scenario."
-            )
     return problems
 
 
@@ -3883,7 +3873,8 @@ def scenario_tools(
                 )
             return as_given or _err(said)
 
-        if args.get("as_it_was"):
+        restoring_as_saved = bool(args.get("as_it_was"))
+        if restoring_as_saved:
             # Restored exactly as last saved: the content is the removed record's, never a copy the model wrote.
             key = str((args.get("restored_from") or {}).get("key") or args.get("scenario_key") or "").strip()
             record = await removed_record(key) if key else None
@@ -3903,11 +3894,15 @@ def scenario_tools(
         if external_runtime_target and args.get("solution"):
             # Nothing local can replay reference calls against a connect-only agent.
             args = {**args, "solution": []}
-        if isinstance(args.get("sub_goals"), (list, tuple)) and (
-            worker_gap := worker_without_task_problem(
-                str(args.get("name") or ""),
-                args["sub_goals"],
-                catalogue,
+        if (
+            not restoring_as_saved
+            and isinstance(args.get("sub_goals"), (list, tuple))
+            and (
+                worker_gap := worker_without_task_problem(
+                    str(args.get("name") or ""),
+                    args["sub_goals"],
+                    catalogue,
+                )
             )
         ):
             return _refuse(worker_gap)
