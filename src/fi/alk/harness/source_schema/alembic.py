@@ -222,6 +222,24 @@ def _snapshot_expr(node: ast.AST, env: dict[str, ast.AST], *, depth: int = 0) ->
             ),
             node,
         )
+    if isinstance(node, ast.Call):
+        return ast.copy_location(
+            ast.Call(
+                func=_snapshot_expr(node.func, env, depth=depth + 1),
+                args=[_snapshot_expr(a, env, depth=depth + 1) for a in node.args],
+                keywords=[
+                    ast.copy_location(
+                        ast.keyword(
+                            arg=kw.arg,
+                            value=_snapshot_expr(kw.value, env, depth=depth + 1),
+                        ),
+                        kw,
+                    )
+                    for kw in node.keywords
+                ],
+            ),
+            node,
+        )
     return node
 
 

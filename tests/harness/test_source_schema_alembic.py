@@ -876,8 +876,11 @@ def test_fstring_snapshot_and_self_referential_rebind_and_loop_cap(tmp_path: Pat
                 '    op.create_index(idx, "t", ["c"])\n'
                 '    t = "first"\n'
                 '    prefix = f"ix_{t}"\n'
+                '    wrapped = op.f(f"ix_wrap_{t}")\n'
+                '    pred = sa.text(f"kind = \'{t}\'")\n'
                 '    for t in ("x", "y"):\n'
                 '        op.create_index(f"{prefix}_{t}", t, ["c"])\n'
+                '    op.create_index(wrapped, "t", ["c"], postgresql_where=pred)\n'
             )
         },
     )
@@ -885,8 +888,9 @@ def test_fstring_snapshot_and_self_referential_rebind_and_loop_cap(tmp_path: Pat
     assert 'CREATE INDEX "ix_a" ON "t" ("c");' in sql1
     assert 'CREATE INDEX "ix_first_x" ON "x" ("c");' in sql1
     assert 'CREATE INDEX "ix_first_y" ON "y" ("c");' in sql1
+    assert 'CREATE INDEX "ix_wrap_first" ON "t" ("c") WHERE (kind = \'first\');' in sql1
 
-    # Finding 3: self-referential assignment t = [t] does not raise RecursionError
+    # Finding 3: self-referential assignment (bound, unbound, and deep nesting) never raises RecursionError
     v2 = _write_versions(
         tmp_path / "r2",
         {
@@ -901,6 +905,35 @@ def test_fstring_snapshot_and_self_referential_rebind_and_loop_cap(tmp_path: Pat
     )
     [(_, sql2)] = alembic_revision_sql(v2, root=tmp_path / "r2")
     assert 'CREATE INDEX "ix_self" ON "x" ("a");' in sql2
+
+    v2_unbound = _write_versions(
+        tmp_path / "r2_unbound",
+        {
+            "001.py": (
+                'revision = "001"\ndown_revision = None\n'
+                "def upgrade():\n"
+                "    t = [t]\n"
+                '    op.create_index("ix_self", "x", t)\n'
+            )
+        },
+    )
+    with pytest.raises(AlembicSchemaError):
+        alembic_revision_sql(v2_unbound, root=tmp_path / "r2_unbound")
+
+    v2_deep = _write_versions(
+        tmp_path / "r2_deep",
+        {
+            "001.py": (
+                'revision = "001"\ndown_revision = None\n'
+                "def upgrade():\n"
+                '    t = "a"\n'
+                + "    t = [t]\n" * 60
+                + '    op.create_index("ix_deep", "x", t)\n'
+            )
+        },
+    )
+    with pytest.raises(AlembicSchemaError):
+        alembic_revision_sql(v2_deep, root=tmp_path / "r2_deep")
 
     # Finding 2: nested literal loops are capped with AlembicSchemaError
     items = ", ".join(f'"{i}"' for i in range(40))
