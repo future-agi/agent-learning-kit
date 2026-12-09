@@ -2074,3 +2074,130 @@ def test_a_streamed_message_with_no_answer_text_gives_nothing(chunks, expected):
 )
 def test_a_record_that_has_no_content_stays_json_even_with_an_event_type(record):
     assert json.loads(_generic_reply(record)) == record
+
+
+# --- A streamed delta is read for its text only; it is never dumped, whatever else it carries. ---
+
+_SHIPPED = "Your order shipped."
+
+
+def _sse(**delta):
+    return {"choices": [{"delta": delta}]}
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [_sse(reasoning="PRIVATE-R"), _sse(content=_SHIPPED)],
+        [{"delta": {"reasoning": "PRIVATE-R"}}, {"delta": {"content": _SHIPPED}}],
+        [_sse(reasoning_content="PRIVATE-R"), _sse(content=_SHIPPED)],
+        [
+            _sse(
+                tool_calls=[
+                    {"index": 0, "function": {"arguments": '{"order": "PRIVATE-A"'}}
+                ]
+            ),
+            _sse(content=_SHIPPED),
+        ],
+        [
+            NS(delta=NS(content_delta="PRIVATE-R", signature_delta="PRIVATE-S")),
+            NS(delta=NS(content=_SHIPPED)),
+        ],
+        [
+            NS(choices=[NS(delta=NS(reasoning="PRIVATE-R", content=None))]),
+            NS(choices=[NS(delta=NS(content=_SHIPPED))]),
+        ],
+        [{"message": {"reasoning": "PRIVATE-R"}}, {"message": {"content": _SHIPPED}}],
+        [{"chunk": {"reasoning": "PRIVATE-R"}}, {"chunk": {"content": _SHIPPED}}],
+    ],
+    ids=[
+        "sse-reasoning",
+        "delta-reasoning",
+        "sse-reasoning-content",
+        "sse-tool-call-arguments",
+        "object-delta-with-a-signature",
+        "object-choice-with-reasoning",
+        "message-with-reasoning",
+        "chunk-with-reasoning",
+    ],
+)
+def test_a_streamed_delta_gives_its_text_and_never_its_reasoning_or_arguments(
+    chunks, is_async
+):
+    text = _generic_stream(chunks, is_async=is_async).content
+    assert text == _SHIPPED
+    assert "PRIVATE" not in text and "{" not in text
+
+
+@pytest.mark.parametrize(
+    "chunks, expected",
+    [
+        ([{"delta": "Hi"}, {"delta": " there"}], "Hi there"),
+        ([{"text": "Hi"}], "Hi"),
+        ([_sse(content="Hi"), _sse(content=" there")], "Hi there"),
+        ([{"delta": {"content": [{"type": "text", "text": "Hi"}]}}], "Hi"),
+        ([{"type": "token_delta", "content": "Hi"}], "Hi"),
+        ([{"type": "TEXT_MESSAGE_CHUNK", "delta": "Hi"}], "Hi"),
+        ([{"content": {"city": "Pune"}}], '{"city": "Pune"}'),
+        ([_sse(role="assistant", content="Hi")], "Hi"),
+    ],
+    ids=[
+        "string-deltas",
+        "text",
+        "sse-content",
+        "delta-with-blocks",
+        "the-kits-own-token-delta",
+        "ag-ui-text-message-chunk",
+        "a-record-under-content-stays-json",
+        "role-and-content",
+    ],
+)
+def test_a_streamed_delta_keeps_what_it_gave(chunks, expected):
+    assert _generic_stream(chunks).content == expected
+
+
+def test_a_scrubbed_dump_that_is_left_empty_gives_nothing_not_braces():
+    reply = {"output": {"reasoning": "PRIVATE-R"}}
+    assert _generic_reply(reply) == ""
+
+
+def _events():
+    chat = {"event": "on_chat_model_stream", "name": "model"}
+    return [
+        {"event": "on_chain_start", "data": {"input": {"q": "CALLER-Q"}}},
+        {"event": "on_chat_model_start", "data": {"input": {"messages": ["CALLER-Q"]}}},
+        {
+            **chat,
+            "data": {"chunk": NS(type="AIMessageChunk", content=[THINKING])},
+        },
+        {**chat, "data": {"chunk": NS(type="AIMessageChunk", content=_SHIPPED)}},
+        {
+            "event": "on_chat_model_end",
+            "data": {"output": NS(type="ai", content=_SHIPPED)},
+        },
+        {"event": "on_tool_start", "data": {"input": {"order": "A1"}}},
+        {
+            "event": "on_tool_end",
+            "data": {"output": NS(type="tool", content="TOOL-OUT")},
+        },
+        {"event": "on_tool_end", "data": {"output": "TOOL-STR"}},
+        {
+            "event": "on_chain_end",
+            "data": {"output": {"messages": [NS(type="ai", content=_SHIPPED)]}},
+        },
+    ]
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_langchain_stream_events_give_only_the_model_stream_text(is_async):
+    text = _generic_stream(_events(), is_async=is_async).content
+    assert text == _SHIPPED
+
+
+def test_a_stream_record_names_at_most_fifty_types_of_sixty_four_characters():
+    chunks = [{"type": f"{i:03}{'t' * 70}"} for i in range(60)]
+    record = _generic_stream(chunks).metadata["reply_unreadable"]
+    assert len(record["chunk_types"]) == 50
+    assert all(len(name) <= 64 for name in record["chunk_types"])
+    assert len(record["keys"]) <= 50
