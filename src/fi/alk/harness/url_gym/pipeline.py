@@ -337,9 +337,11 @@ async def capture_website(
     try:
         if session_factory is not None:
             session = _open_injected_session(stealth=False)
-            retry_with_stealth: Callable[[], Any] = lambda: _open_injected_session(
-                stealth=True
-            )
+
+            def _retry_injected_stealth() -> Any:
+                return _open_injected_session(stealth=True)
+
+            retry_with_stealth: Callable[[], Any] = _retry_injected_stealth
         else:
             assert remote_cfg is not None
             session = _open_remote_session(remote_cfg)
