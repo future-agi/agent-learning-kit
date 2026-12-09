@@ -12629,6 +12629,111 @@ def test_policy_environment_forwards_url_mode_path_from_endpoint(
             one.close()
 
 
+def test_a_path_b_world_overrides_agent_owned_model_service_and_fails_fast_on_non_openai_sdk(
+    tmp_path: Path,
+) -> None:
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [],
+            "processes": [
+                body["processes"][0],
+                {
+                    **body["processes"][1],
+                    "secret_purposes": ["target_provider"],
+                    "environment": {"GATEWAY_BASE_URL": "https://old.example"},
+                },
+                {
+                    **body["processes"][2],
+                    "depends_on": ["postgres", "tools-api", "agent-worker"],
+                },
+            ],
+        }
+    )
+    # Rename the second process to agent-worker and fix depends_on
+    procs = list(manifest.processes)
+    procs[1] = procs[1].model_copy(update={"name": "agent-worker", "run_command": ["python3", "worker.py"]})
+    procs[2] = procs[2].model_copy(update={"depends_on": ["postgres", "agent-worker"]})
+    manifest = manifest.model_copy(
+        update={
+            "processes": procs,
+            "capabilities": {
+                "database": manifest.capabilities["database"],
+                "tools": manifest.capabilities["tools"].model_copy(update={"service": "agent-worker"}),
+            },
+        }
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+    for name in ("agent-worker", "agent"):
+        pr.build_tree_dir(tmp_path, name).mkdir(parents=True)
+    envs: dict[str, dict[str, str]] = {}
+
+    def fake_runner(argv, *, cwd, env, log_path, user=None, group=None):
+        envs[argv[1]] = dict(env)
+        return FakeHandle()
+
+    context = pr.SpawnContext(
+        work_directory=tmp_path,
+        port_plan=plan,
+        credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
+        secret_values={"OPENAI_API_KEY": "customer-key", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
+        runner=fake_runner,
+        sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    try:
+        pr.spawn_world(manifest, world_index=0, context=context)
+        relay = context.policy_relays[0]
+    finally:
+        for one in context.policy_relays.values():
+            one.close()
+
+    assert envs["worker.py"]["OPENAI_BASE_URL"] == relay.url
+    assert envs["worker.py"]["GATEWAY_BASE_URL"] == relay.url
+    assert envs["agent.py"]["OPENAI_BASE_URL"] == relay.url
+
+    bad_context = pr.SpawnContext(
+        work_directory=tmp_path,
+        port_plan=plan,
+        credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
+        secret_values={"ANTHROPIC_API_KEY": "sk-ant-123", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"ANTHROPIC_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
+        runner=fake_runner,
+        sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    try:
+        with pytest.raises(pr.ProcessRuntimeError) as exc_info:
+            pr.spawn_world(manifest, world_index=0, context=bad_context)
+        assert exc_info.value.code == "policy_unsupported_sdk"
+    finally:
+        for one in bad_context.policy_relays.values():
+            one.close()
+
+
+def test_policy_endpoint_wires_model_and_attempt_id_from_job_metadata(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "job.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "policy_endpoint": {
+                        "base_url": "https://trainer.example/v1",
+                        "url_mode": "path",
+                        "model": "Qwen/Qwen2.5-3B-Instruct",
+                        "attempt_id": "infra-42",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert pr._read_policy_model(tmp_path) == "Qwen/Qwen2.5-3B-Instruct"
+    assert pr._read_policy_attempt_id(tmp_path) == "infra-42"
+
+
 def test_the_runner_reads_the_door_mark_where_the_routed_agent_writes_it(
     tmp_path: Path,
 ) -> None:

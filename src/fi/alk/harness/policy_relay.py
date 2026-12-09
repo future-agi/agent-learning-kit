@@ -39,6 +39,15 @@ _MODEL_REWRITE_PATHS = frozenset(
         "/v1/responses",
     }
 )
+_ALLOWED_PATHS = frozenset(
+    {
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/embeddings",
+        "/v1/models",
+    }
+)
 _ATTEMPT_ID_RE = re.compile(r"^[1-9]\d*(?:\.[1-9]\d*)?$")
 _PIECE = 65536
 _MAX_REQUEST_BYTES = 32 * 1024 * 1024
@@ -388,6 +397,14 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                 and not path.startswith(_PREFIX + "?")
             ):
                 self._refuse(404, "not_found", f"the relay serves {_PREFIX}/...")
+                return
+            route = path.split("?", 1)[0]
+            if route not in _ALLOWED_PATHS:
+                self._refuse(
+                    501,
+                    "unsupported_protocol",
+                    f"the relay supports only {', '.join(sorted(_ALLOWED_PATHS))}",
+                )
                 return
             pair = relay.episode_attempt()
             if pair is None:
