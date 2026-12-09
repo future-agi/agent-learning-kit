@@ -40,7 +40,12 @@ graph keeps of a thread would see it twice. So:
   called as before, with the state alone;
 - not covered: a subgraph compiled with its own checkpointer under a parent with none, and a
   graph that keys a memory store of its own by the thread. Each keeps every turn of a
-  conversation, and so sees the history again on each.
+  conversation, and so sees the history again on each;
+- a LangGraph graph that declares a ``context_schema`` receives a fresh ``context={}`` on each
+  turn so LangGraph constructs its dataclass or Pydantic schema's defaults (rather than leaving
+  ``runtime.context`` as ``None``; ``TypedDict`` schemas still receive ``None`` per LangGraph's
+  ``Runtime.merge``); a schema with required fields that have no defaults fails the turn with
+  LangGraph's own validation error.
 """
 
 from __future__ import annotations
@@ -170,7 +175,21 @@ def _takes_config(graph: Any) -> bool:
     )
 
 
+def _takes_context(graph: Any) -> bool:
+    """Whether the LangGraph graph declares a ``context_schema`` and its ``ainvoke`` takes ``context``."""
+    compiled = _compiled_graph(graph)
+    if getattr(compiled, "context_schema", None) is None:
+        return False
+    try:
+        return "context" in inspect.signature(compiled.ainvoke).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 _THREADED = _takes_config(GRAPH) and not _is_set(getattr(GRAPH, "checkpointer", None))
+# LangGraph leaves runtime.context None unless context= is given; from {} it builds the
+# graph's dataclass or Pydantic context_schema with its defaults, on every run.
+_CONTEXTUAL = _takes_context(GRAPH)
 
 
 async def _run_graph(
@@ -194,9 +213,12 @@ async def _run_graph(
     # graph's own TimeoutError on every Python version, and SystemExit can't stop the loop.
     deadline = asyncio.get_running_loop().call_later(timeout, expire)
     try:
-        if config is None:
-            return await GRAPH.ainvoke({"messages": messages})
-        return await GRAPH.ainvoke({"messages": messages}, config=config)
+        options: dict[str, Any] = {}
+        if config is not None:
+            options["config"] = config
+        if _CONTEXTUAL:
+            options["context"] = {}  # fresh dict per call to guard against a shared mutable default
+        return await GRAPH.ainvoke({"messages": messages}, **options)
     except asyncio.CancelledError:
         # Once the request is abandoned nobody reads this task's result, so it ends cancelled.
         if expired and not abandoned.is_set():

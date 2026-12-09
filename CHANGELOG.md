@@ -4,6 +4,10 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- The LangGraph HTTP adapter (`fi.alk.harness.langgraph_http_adapter`) now passes a fresh `context={}` to
+  `GRAPH.ainvoke()` on each turn when a compiled LangGraph graph declares `context_schema` and accepts
+  `context`, so graphs whose `context_schema` is a dataclass or Pydantic model receive its defaults instead
+  of `runtime.context=None` (`TypedDict` schemas still receive `None`).
 - `set_modality` now refuses in a build that started from the agent's reading (the seeded contract), so the
   build cannot switch between voice and chat after the platform read the agent. Read the agent again to change
   its type. Asking for the type the contract already has still says so.
