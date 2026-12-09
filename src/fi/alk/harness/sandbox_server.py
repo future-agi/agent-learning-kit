@@ -2912,12 +2912,14 @@ class _ServedReleases:
         from .lane_releases import BUNDLE
         from .releases import ReleaseError
 
-        bundle = Path(request.bundle_root).resolve()
+        base = os.path.normpath(os.path.realpath(str(root)))
+        norm_bundle = os.path.normpath(os.path.realpath(request.bundle_root))
         # Platform names a path inside this sandbox; nothing outside the sandbox root is loadable.
-        if not bundle.is_relative_to(Path(root).resolve()):
+        if norm_bundle != base and not norm_bundle.startswith(base + os.sep):
             raise HTTPException(
                 status_code=400, detail="bundle_root is outside the sandbox root"
             )
+        bundle = Path(norm_bundle)
         try:
             customer_timeout()  # a malformed limit fails here, not as a 400 on a trainer's first create
         except ValueError as exc:
