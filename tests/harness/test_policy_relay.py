@@ -829,6 +829,8 @@ def test_b1a_policy_mode_strips_non_policy_llm_env_and_protects_non_model_urls(
     assert not is_non_policy_llm_env("TOOLS_GATEWAY_URL")
     assert not is_non_policy_llm_env("EMBEDDING_MODEL_URL")
     assert not is_non_policy_llm_env("MODEL_HOST")
+    assert not is_non_policy_llm_env("PAYMENT_GATEWAY_API_KEY")
+    assert not is_non_policy_llm_env("SMS_GATEWAY_API_KEY")
 
     stripped = strip_non_policy_llm_env(raw_env)
     for gone in (
@@ -1005,3 +1007,14 @@ def test_b1a_spawn_world_processes_strips_and_redirects_all_agent_owned_processe
     finally:
         for one in context.policy_relays.values():
             one.close()
+
+
+def test_non_v1_paths_are_refused_with_404_and_never_forwarded(relay, trainer) -> None:
+    for bad_path in ("/admin", "/v2/chat/completions", "/v1alpha/chat/completions", "/"):
+        connection, answer = _post(relay, {"messages": []}, path=bad_path)
+        body = json.loads(answer.read())
+        connection.close()
+        assert answer.status == 404
+        assert body["error"]["code"] == "not_found"
+    assert trainer.seen == []
+    assert relay.calls("call-execution-1") == 0

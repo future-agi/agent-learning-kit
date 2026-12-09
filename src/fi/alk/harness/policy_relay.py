@@ -34,17 +34,77 @@ _PIECE = 65536
 _MAX_REQUEST_BYTES = 32 * 1024 * 1024
 _MAX_CHUNK_LINE = 65537
 _HEX_SIZE = re.compile(rb"[0-9a-fA-F]+")
-_OPENAI_COMPAT_PROVIDERS = (
-    r"OPENAI|AZURE_OPENAI|LITELLM|LITELLM_PROXY|OPENROUTER|DEEPSEEK|GROQ"
-    r"|TOGETHER|TOGETHERAI|FIREWORKS|MISTRAL|XAI|PERPLEXITY"
+_MODEL_BASE_URL_ENVS: frozenset[str] = frozenset(
+    {
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "AZURE_OPENAI_ENDPOINT",
+        "AZURE_OPENAI_BASE_URL",
+        "AZURE_OPENAI_API_BASE",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_API_BASE",
+        "LITELLM_BASE_URL",
+        "LITELLM_API_BASE",
+        "LITELLM_PROXY_BASE_URL",
+        "LITELLM_PROXY_API_BASE",
+        "LLM_BASE_URL",
+        "LLM_API_BASE",
+        "MODEL_BASE_URL",
+        "MODEL_API_BASE",
+        "GATEWAY_BASE_URL",
+        "GATEWAY_API_BASE",
+        "AGENTCC_BASE_URL",
+        "AGENTCC_API_BASE",
+        "GEMINI_BASE_URL",
+        "GOOGLE_GENAI_BASE_URL",
+        "OPENROUTER_BASE_URL",
+        "OPENROUTER_API_BASE",
+        "TOGETHER_BASE_URL",
+        "TOGETHER_API_BASE",
+        "TOGETHERAI_BASE_URL",
+        "TOGETHERAI_API_BASE",
+        "GROQ_BASE_URL",
+        "GROQ_API_BASE",
+        "DEEPSEEK_BASE_URL",
+        "DEEPSEEK_API_BASE",
+        "FIREWORKS_BASE_URL",
+        "FIREWORKS_API_BASE",
+        "MISTRAL_BASE_URL",
+        "MISTRAL_API_BASE",
+        "COHERE_BASE_URL",
+        "COHERE_API_BASE",
+        "XAI_BASE_URL",
+        "XAI_API_BASE",
+        "PERPLEXITY_BASE_URL",
+        "PERPLEXITY_API_BASE",
+    }
 )
-_EXACT_GATEWAY_PREFIXES = r"GATEWAY|AGENTCC|LLM|MODEL"
-_MODEL_BASE_URL_ALIAS = re.compile(
-    rf"(?:(?:{_OPENAI_COMPAT_PROVIDERS})_(?:API_)?(?:BASE_URL|BASE|ENDPOINT))"
-    rf"|(?:(?:{_EXACT_GATEWAY_PREFIXES})_(?:BASE_URL|API_BASE))"
-)
-_MODEL_API_KEY_ALIAS = re.compile(
-    rf"(?:(?:{_OPENAI_COMPAT_PROVIDERS})|{_EXACT_GATEWAY_PREFIXES})_API_KEY"
+_MODEL_API_KEY_ENVS: frozenset[str] = frozenset(
+    {
+        "OPENAI_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "LITELLM_API_KEY",
+        "LITELLM_PROXY_API_KEY",
+        "LLM_API_KEY",
+        "MODEL_API_KEY",
+        "GATEWAY_API_KEY",
+        "AGENTCC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "TOGETHER_API_KEY",
+        "TOGETHERAI_API_KEY",
+        "GROQ_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "FIREWORKS_API_KEY",
+        "MISTRAL_API_KEY",
+        "COHERE_API_KEY",
+        "CO_API_KEY",
+        "XAI_API_KEY",
+        "PERPLEXITY_API_KEY",
+    }
 )
 _NON_POLICY_LLM_ENV_EXACT = frozenset(
     {
@@ -90,8 +150,8 @@ def is_non_policy_llm_env(name: str) -> bool:
     upper = name.upper()
     return (
         upper in _NON_POLICY_LLM_ENV_EXACT
-        or bool(_MODEL_BASE_URL_ALIAS.fullmatch(upper))
-        or bool(_MODEL_API_KEY_ALIAS.fullmatch(upper))
+        or upper in _MODEL_BASE_URL_ENVS
+        or upper in _MODEL_API_KEY_ENVS
     )
 
 
@@ -232,9 +292,9 @@ class PolicyRelay:
         for raw_name in agent_env_names:
             name = str(raw_name)
             upper = name.upper()
-            if _MODEL_BASE_URL_ALIAS.fullmatch(upper):
+            if upper in _MODEL_BASE_URL_ENVS:
                 env[name] = self.url
-            elif _MODEL_API_KEY_ALIAS.fullmatch(upper):
+            elif upper in _MODEL_API_KEY_ENVS:
                 env[name] = self._token
         return env
 
@@ -300,12 +360,8 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
             return
 
         def _forward(self) -> None:
-            if not secrets.compare_digest(
-                self.headers.get("authorization", ""), f"Bearer {relay._token}"
-            ):
-                self._refuse(
-                    401, "invalid_token", "this relay takes only the token it was given"
-                )
+            if not secrets.compare_digest(self.headers.get("authorization", ""), f"Bearer {relay._token}"):
+                self._refuse(401, "invalid_token", "this relay takes only the token it was given")
                 return
             path = self.path
             if (
@@ -431,11 +487,7 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                 answer = upstream.getresponse()
             except (OSError, http.client.HTTPException):
                 upstream.close()
-                self._refuse(
-                    502,
-                    "policy_unreachable",
-                    "the trainer's endpoint could not be reached",
-                )
+                self._refuse(502, "policy_unreachable", "the trainer's endpoint could not be reached")
                 return
             if 200 <= answer.status < 300:
                 relay.count(episode, attempt)
@@ -457,9 +509,7 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                 upstream.close()
 
         def _refuse(self, status: int, code: str, message: str) -> None:
-            content = json.dumps(
-                {"error": {"message": message, "type": "policy_relay", "code": code}}
-            ).encode()
+            content = json.dumps({"error": {"message": message, "type": "policy_relay", "code": code}}).encode()
             self.send_response(status)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(content)))

@@ -1073,3 +1073,29 @@ test("traceAI's own route on the collector is marked; its other routes are not",
   assert.equal(other.headers["x-api-key"], "customer-key");
   assert.equal(other.body.toString(), body);
 });
+
+test("reads only line 1 (call_execution_id) when FI_SIMULATION_CALL_FILE has a second attempt line", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alk-call-"));
+  const callFile = path.join(dir, "simulation_call_execution_id");
+  fs.writeFileSync(callFile, "call-two-line\n3\n");
+  const start = fs.statSync(callFile, { bigint: true }).mtimeNs + 1000n;
+  const body = JSON.stringify(otlp([span("llm", start, [{ key: "fi.span.kind", value: { stringValue: "LLM" } }])]));
+  const script = `
+    const headers = { "content-type": "application/json" };
+    await fetch("http://127.0.0.1:${collector.port}/v1/traces", {
+      method: "POST",
+      headers,
+      body: ${JSON.stringify(body)},
+    });
+  `;
+  const result = await run(script, envFor(collector, callFile));
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(collector.seen.length, 1);
+  const exported = JSON.parse(collector.seen[0].body.toString());
+  assert.equal(
+    attributes(exported.resourceSpans[0].scopeSpans[0].spans[0].attributes)["fi.simulator.call_execution_id"],
+    "call-two-line",
+  );
+});
