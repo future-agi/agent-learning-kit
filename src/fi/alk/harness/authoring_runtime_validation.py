@@ -790,7 +790,7 @@ async def _probe_runtime_readiness(
             "runtime", "generated_runtime_plan_invalid: unsupported chat ingress"
         )
     baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
-    baseline_digest = world_state_digest(baseline) if compare_baseline else None
+    baseline_digest = world_state_digest(baseline, source_only=True) if compare_baseline else None
     receipt = {
         "status": "failed",
         "candidate_hash": _generic_candidate_hash(source, authoring),
@@ -812,25 +812,33 @@ async def _probe_runtime_readiness(
                 tools=_tools(contract) if interface.include_tools else (),
                 timeout=agent_chat_timeout_seconds(job) or _chat_target_timeout_seconds(),
             )
-        finally:
+        except BaseException:
             try:
                 await provider.reset(runtime, work_directory=work)
-                if compare_baseline:
-                    restored = await factory.create(runtime, rng=random.Random(job.seed or 0))
-                    if world_state_digest(restored) != baseline_digest:
-                        raise RuntimeValidationError(
-                            "environment", "Readiness reset did not restore the baseline"
-                        )
-            except RuntimeValidationError:
-                raise
-            except Exception as exc:
-                raise RuntimeValidationError(
-                    "environment",
-                    f"Readiness reset failed: {exc}",
-                    diagnostics=tuple(getattr(exc, "diagnostics", ())),
-                    cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
-                ) from exc
-            receipt["reset"] = "equivalent" if compare_baseline else "restarted"
+            except Exception as exc:  # noqa: BLE001 - the probe's failure is the one reported
+                print(
+                    f"runtime validation: readiness cleanup reset failed: {type(exc).__name__}",
+                    flush=True,
+                )
+            raise
+        try:
+            await provider.reset(runtime, work_directory=work)
+            if compare_baseline:
+                restored = await factory.create(runtime, rng=random.Random(job.seed or 0))
+                if world_state_digest(restored, source_only=True) != baseline_digest:
+                    raise RuntimeValidationError(
+                        "environment", "Readiness reset did not restore the baseline"
+                    )
+        except RuntimeValidationError:
+            raise
+        except Exception as exc:
+            raise RuntimeValidationError(
+                "environment",
+                f"Readiness reset failed: {exc}",
+                diagnostics=tuple(getattr(exc, "diagnostics", ())),
+                cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
+            ) from exc
+        receipt["reset"] = "equivalent" if compare_baseline else "restarted"
         receipt["status"] = "passed"
     finally:
         path = authoring / "generic-harness" / "runtime-readiness.json"
@@ -1246,7 +1254,7 @@ async def validate_once(
                     )
                 world = await factory.create(against, rng=random.Random(job.seed or 0))
                 if generic and not external_provider:
-                    current_digest = world_state_digest(world)
+                    current_digest = world_state_digest(world, source_only=True)
                     if baseline_state_digest is None:
                         baseline_state_digest = current_digest
                     elif current_digest != baseline_state_digest:
@@ -1502,7 +1510,7 @@ async def validate_once(
             if generic:
                 # A scenario that already passed against this exact baseline, bundle and
                 # invariants passes again, so a repair re-checks only what failed or changed.
-                baseline_state_digest = world_state_digest(baseline)
+                baseline_state_digest = world_state_digest(baseline, source_only=True)
                 passed_path = authoring / "generic-harness" / "setup-checks-passed.json"
                 passed = (
                     set(json.loads(passed_path.read_text(encoding="utf-8")))
@@ -1561,7 +1569,7 @@ async def validate_once(
                 )
                 if (
                     baseline_state_digest is None
-                    or world_state_digest(reset_world) != baseline_state_digest
+                    or world_state_digest(reset_world, source_only=True) != baseline_state_digest
                 ):
                     raise RuntimeValidationError(
                         "environment",
