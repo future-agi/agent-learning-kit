@@ -1437,7 +1437,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("fi.alk.harness.releases", "_compose_benchmark_bundle", "shutil.copytree"): (
         3, "copies the sealed benchmark world, suite scenarios and restricted verifier/simulator dirs"),
     ("fi.alk.harness.releases", "_compose_benchmark_bundle", "shutil.copyfile"): (
-        4, "copies release.json, world_init.json, benchmark env metadata docs and suite proofs/provision"),
+        5, "copies release.json, world_init.json, benchmark env metadata docs, suite proofs/provision and binding.json"),
     ("fi.alk.harness.releases", "_compose_benchmark_bundle", "write_text"): (
         2, "writes the generated contract.json and the bundle manifest"),
     ("fi.alk.harness.releases", "_compose_benchmark_bundle", "Path.rename"): (
