@@ -12346,8 +12346,21 @@ def test_native_node_workspace_compose_member_inside_and_outside_context(tmp_pat
         )
 
 
-def test_native_node_workspace_bundle_refuses_symlinked_member_dir(tmp_path: Path) -> None:
-    """author_bundle_v2 must refuse a symlinked workdir even when target is inside source and listed."""
+@pytest.mark.parametrize(
+    ("workdir", "use_compose", "expected_error"),
+    [
+        ("apps/server", False, "runtime_node_manifest_unsafe"),
+        ("packages/../apps/server", False, "runtime_workdir_invalid"),
+        ("__ABS__", False, "runtime_workdir_invalid"),
+        ("apps/server", True, "runtime_node_manifest_unsafe"),
+        ("packages/../apps/server", True, "runtime_workdir_invalid"),
+    ],
+    ids=["native-direct", "native-dotdot", "native-abs", "compose-direct", "compose-dotdot"],
+)
+def test_native_node_workspace_bundle_refuses_symlinked_member_dir(
+    tmp_path: Path, workdir: str, use_compose: bool, expected_error: str
+) -> None:
+    """author_bundle_v2 must refuse a symlinked workdir (directly, via .., or via abs path) in native and Compose."""
     source = tmp_path / "source"
     real_server = source / "packages" / "real_server"
     (real_server / "src").mkdir(parents=True)
@@ -12358,25 +12371,40 @@ def test_native_node_workspace_bundle_refuses_symlinked_member_dir(tmp_path: Pat
     (real_server / "package.json").write_text(json.dumps({"name": "@mono/server"}))
     (real_server / "src" / "index.ts").write_text("console.log('ok')\n")
     (source / "apps" / "server").symlink_to(real_server)
+    if use_compose:
+        (source / "docker-compose.yml").write_text(
+            "services:\n"
+            "  agent:\n"
+            "    build: .\n"
+            "    command: ['tsx', 'src/index.ts']\n"
+            "    ports:\n"
+            "      - '3000:3000'\n"
+        )
+
+    actual_workdir = str(source / "apps" / "server") if workdir == "__ABS__" else workdir
+    runtime_cfg: dict[str, object] = {
+        "language": "node",
+        "workdir": actual_workdir,
+        "command": ["tsx", "src/index.ts"],
+        "interface": _NODE_JSON_INTERFACE,
+    }
+    if use_compose:
+        runtime_cfg.update({"compose_file": "docker-compose.yml", "service": "agent"})
+    else:
+        runtime_cfg["execution"] = "native"
 
     authoring = _authoring(tmp_path)
     (authoring / "contract.json").write_text(
         json.dumps(
             {
                 "modality": "chat",
-                "runtime": {
-                    "language": "node",
-                    "execution": "native",
-                    "workdir": "apps/server",
-                    "command": ["tsx", "src/index.ts"],
-                    "interface": _NODE_JSON_INTERFACE,
-                },
+                "runtime": runtime_cfg,
                 "data_store": {"kind": "none"},
                 "tools": [{"name": "lookup_order", "args": ["order_id"]}],
             }
         )
     )
-    with pytest.raises(BundleAuthorError, match="runtime_node_manifest_unsafe"):
+    with pytest.raises(BundleAuthorError, match=expected_error):
         author_bundle_v2(
             source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
         )

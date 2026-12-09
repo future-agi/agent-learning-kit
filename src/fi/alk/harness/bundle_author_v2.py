@@ -2241,16 +2241,19 @@ def _node_workspace_root(
 
 
 def _reject_node_workdir_symlinks(root: Path, configured_workdir: str) -> None:
-    """Refuse any symlink component in a Node workdir before _runtime_component resolves it."""
+    """Refuse symlinks, '..' segments, or absolute paths in a Node workdir before _runtime_component resolves it."""
     configured = configured_workdir.strip()
     if configured in {"", ".", "/"}:
         return
+    path = Path(configured)
+    if path.is_absolute():
+        raise BundleAuthorError(f"runtime_workdir_invalid: {configured_workdir}")
     current = root
-    for part in Path(configured).parts:
+    for part in path.parts:
         if part in {"", "."}:
             continue
-        if part == ".." or Path(part).is_absolute():
-            return  # _runtime_component rejects paths escaping root
+        if part == "..":
+            raise BundleAuthorError(f"runtime_workdir_invalid: {configured_workdir}")
         current = current / part
         if current.is_symlink():
             raise BundleAuthorError("runtime_node_manifest_unsafe")
