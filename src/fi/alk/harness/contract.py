@@ -131,19 +131,36 @@ def _unfillable_placeholders(interface: RuntimeInterface) -> set[str]:
 
 def unfillable_placeholder_problem(runtime: Runtime | None) -> str | None:
     """The problem to send back when a runtime's HTTP interface has a ``{{...}}`` the renderer
-    can never fill; authoring, save and repair refuse it."""
+    can never fill or places a placeholder outside URL path segments and query values; authoring,
+    save and repair refuse it."""
     interface = runtime.interface if runtime else None
     if interface is None or interface.kind != "http":
         return None
     unfillable = _unfillable_placeholders(interface)
-    if not unfillable:
-        return None
-    return (
-        "runtime_http_request_unknown_placeholders: "
-        + ", ".join(sorted(unfillable))
-        + ": the renderer fills only {{identifier}} inputs; use one it provides, such as "
-        "{{new_message_content}} or {{thread_id}}."
-    )
+    if unfillable:
+        return (
+            "runtime_http_request_unknown_placeholders: "
+            + ", ".join(sorted(unfillable))
+            + ": the renderer fills only {{identifier}} inputs; use one it provides, such as "
+            "{{new_message_content}} or {{thread_id}}."
+        )
+    from urllib.parse import urljoin
+
+    from fi.simulate.agent.wrappers.http import _render_endpoint_path
+
+    paths = [interface.path, *(setup.path for setup in interface.setup_requests)]
+    for path in paths:
+        names = _runtime_template_names(path)
+        if not names:
+            continue
+        try:
+            _render_endpoint_path(
+                urljoin("http://alk-runtime.invalid/", path.lstrip("/")),
+                {name: "x" for name in names},
+            )
+        except ValueError:
+            return f"runtime_http_path_placeholder_position_invalid: {path}"
+    return None
 
 
 # Voice only, and only two: either the agent placed the call or it answered one.

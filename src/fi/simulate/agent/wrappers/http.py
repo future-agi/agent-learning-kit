@@ -1405,20 +1405,30 @@ def _render_endpoint_path(endpoint: str, context: Mapping[str, Any]) -> str:
             parsed.scheme,
             parsed.netloc,
             parsed.params,
-            parsed.query,
             parsed.fragment,
         )
+    ) or any(
+        _PLACEHOLDER.search(key) or (_PLACEHOLDER.search(value) and not (sep and key))
+        for key, sep, value in (part.partition("=") for part in parsed.query.split("&"))
     ):
-        raise ValueError("HTTP endpoint placeholders are supported only in the path")
+        raise ValueError(
+            "HTTP endpoint placeholders are supported only in the path and query values"
+        )
     encoded = {}
-    for name in _PLACEHOLDER.findall(parsed.path):
+    for name in (
+        *_PLACEHOLDER.findall(parsed.path),
+        *_PLACEHOLDER.findall(parsed.query),
+    ):
         value = context.get(name)
         if value is None or value == "":
             raise ValueError(f"HTTP path placeholder {name!r} has no value")
         if not isinstance(value, (str, int, float, bool)):
             raise ValueError(f"HTTP path placeholder {name!r} requires a scalar")
         encoded[name] = _encoded_path_segment(str(value))
-    return parsed._replace(path=_render_template(parsed.path, encoded)).geturl()
+    return parsed._replace(
+        path=_render_template(parsed.path, encoded),
+        query=_render_template(parsed.query, encoded),
+    ).geturl()
 
 
 def _render_template(value: Any, context: Mapping[str, Any]) -> Any:

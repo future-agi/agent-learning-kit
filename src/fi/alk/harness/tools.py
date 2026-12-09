@@ -2058,8 +2058,10 @@ def contract_tools(
                                 "path": {
                                     "type": "string",
                                     "description": "Exact POST path for one conversational turn. "
-                                    "Path placeholders may use canonical inputs or prior setup "
-                                    "captures; substituted values are encoded as path segments.",
+                                    "Placeholders may use canonical inputs or prior setup "
+                                    "captures, in path segments or query parameter values "
+                                    "(key={{name}}); values are percent-encoded. Never in the "
+                                    "host, query keys, or fragment.",
                                 },
                                 "health_path": {
                                     "type": "string",
