@@ -217,6 +217,12 @@ def test_double_slash_inside_string_does_not_hide_later_declaration(tmp_path: Pa
         ("src/tools.ts", "// export function makeTools() { return 'lookup_item'; }\n", "tools", "makeTools", "lookup_item"),
         # Callable only in /* */ comment
         ("src/tools.ts", "/* export function makeTools() { return 'lookup_item'; } */\n", "tools", "makeTools", "lookup_item"),
+        # Stray apostrophe in JSX text followed by commented-out declaration
+        ("src/tools.tsx", "const X = () => <p>Don't</p>;\n/*\nexport function makeTools() {}\nlookup_item\n*/\n", "tools", "makeTools", "lookup_item"),
+        # Quote inside regex literal followed by commented-out declaration
+        ("src/tools.ts", 'const re = /"/;\n/*\nexport function makeTools() {}\nlookup_item\n*/\n', "tools", "makeTools", "lookup_item"),
+        # Fake declaration inside a multiline template literal
+        ("src/tools.ts", "const s = `\nexport function makeTools() {}\nlookup_item`;\n", "tools", "makeTools", "lookup_item"),
         # Anti-fabrication: tool name absent from module
         ("src/tools.ts", "export function makeTools() { return { real_tool: 1 }; }\n", "tools", "makeTools", "invented_tool"),
         # Anti-fabrication: tool name only in a comment

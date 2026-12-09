@@ -262,14 +262,40 @@ _JS_MODULE_PART = re.compile(r"^[\w$@-]+$")
 
 
 def _strip_js_comments(text: str) -> str:
-    """Remove // and /* */ comments while preserving string literals and newlines."""
+    """Remove // and /* */ comments while preserving string literals and newlines.
+
+    Single- and double-quoted strings terminate on unescaped newlines (JS does not allow
+    unescaped multiline '...'/"..." strings), so a stray apostrophe in JSX text or a quote
+    inside a regex literal cannot swallow later comments. Multiline template-literal lines
+    are indented after newlines so embedded text cannot forge column-0 declarations.
+    """
     out: list[str] = []
     i = 0
     n = len(text)
     while i < n:
         ch = text[i]
-        if ch in ("'", '"', "`"):
+        if ch in ("'", '"'):
             quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                cur = text[i]
+                if cur == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                out.append(cur)
+                i += 1
+                if cur == "\\" and i < n:
+                    escaped = text[i]
+                    out.append(escaped)
+                    if escaped == "\n":
+                        out.append(" ")
+                    i += 1
+                elif cur == quote:
+                    break
+            continue
+        if ch == "`":
             out.append(ch)
             i += 1
             while i < n:
@@ -277,9 +303,14 @@ def _strip_js_comments(text: str) -> str:
                 out.append(cur)
                 i += 1
                 if cur == "\\" and i < n:
-                    out.append(text[i])
+                    escaped = text[i]
+                    out.append(escaped)
+                    if escaped == "\n":
+                        out.append(" ")
                     i += 1
-                elif cur == quote:
+                elif cur == "\n":
+                    out.append(" ")
+                elif cur == "`":
                     break
             continue
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
