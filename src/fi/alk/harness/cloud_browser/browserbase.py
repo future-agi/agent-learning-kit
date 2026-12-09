@@ -36,8 +36,8 @@ class BrowserbaseProvider(CloudBrowserProvider):
 
     @property
     def _base_url(self) -> str:
-        raw = self._cfg.endpoint or DEFAULT_BASE_URL
-        return raw.strip().rstrip("/")
+        # P0-1: Browserbase never accepts a custom endpoint; never send API keys elsewhere.
+        return DEFAULT_BASE_URL
 
     def _headers(self) -> dict[str, str]:
         return {

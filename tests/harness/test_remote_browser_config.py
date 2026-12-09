@@ -579,3 +579,117 @@ def test_top_level_and_subresources_still_rejects_explicit_empty_allowed_sites()
     failure = _surface_problem(metadata).failure
     assert failure.code == BROWSER_SITES_INVALID
     assert failure.details == {"reason": "empty"}
+
+
+def test_browserbase_rejects_custom_endpoint_and_userinfo_rejected_on_all_providers() -> (
+    None
+):
+    """P0-1: browserbase rejects custom endpoints; userinfo is rejected on all endpoints."""
+    with pytest.raises(SitesProblem) as exc_info:
+        remote_browser_config(
+            {
+                "remote_browser": {
+                    "provider": "browserbase",
+                    "credential_alias": "BB_KEY",
+                    "endpoint": "https://attacker.example.com",
+                }
+            }
+        )
+    assert exc_info.value.failure.code == BROWSER_REMOTE_INVALID
+
+    with pytest.raises(SitesProblem) as exc_info2:
+        remote_browser_config(
+            {
+                "remote_browser": {
+                    "provider": "steel",
+                    "credential_alias": "STEEL_KEY",
+                    "endpoint": "https://user:pass@steel.example.com",
+                }
+            }
+        )
+    assert exc_info2.value.failure.code == BROWSER_REMOTE_INVALID
+
+
+def test_hosted_job_spec_accepts_platform_managed_and_vault_browser_provider_and_login_refs() -> (
+    None
+):
+    """P1-1: ALK hosted job validation accepts browser_provider (config/vault) & target_site_login (vault)."""
+    from fi.alk.harness.job import ExecutionMode, HarnessJob, SourceKind
+
+    base_hosted = {
+        "execution": ExecutionMode.HOSTED.value,
+        "runtime": {"isolation": "dedicated_vm"},
+        "artifacts": {"level": "traces"},
+        "security": {
+            "read_only_source": True,
+            "allow_privileged": False,
+            "allow_host_runtime_control": False,
+        },
+        "source": {
+            "kind": SourceKind.GITHUB.value,
+            "repository": "https://github.com/acme/browser-agent",
+            "visibility": "public",
+            "commit_sha": "a" * 40,
+        },
+    }
+    job = HarnessJob.model_validate(
+        {
+            **base_hosted,
+            "job_id": "job-w2-p1-1",
+            "run_id": "run-w2-p1-1",
+            "agent": {
+                "name": "browser-agent",
+                "connector": "http",
+                "secret_refs": {
+                    "ALK_BROWSERBASE_API_KEY": {
+                        "manager": "platform-config",
+                        "key": "ALK_BROWSERBASE_API_KEY",
+                        "purpose": "browser_provider",
+                    },
+                    "BYO_STEEL_KEY": {
+                        "manager": "platform-vault",
+                        "key": "vault-steel-1",
+                        "purpose": "browser_provider",
+                    },
+                    "SITE_CREDS": {
+                        "manager": "platform-vault",
+                        "key": "vault-login-1",
+                        "purpose": "target_site_login",
+                    },
+                },
+            },
+            "metadata": {
+                "browser_allowed_sites": ["example.com"],
+                "remote_browser": {
+                    "provider": "browserbase",
+                    "credential_alias": "ALK_BROWSERBASE_API_KEY",
+                },
+            },
+        }
+    )
+    assert (
+        job.agent.secret_refs["ALK_BROWSERBASE_API_KEY"].purpose == "browser_provider"
+    )
+    assert job.agent.secret_refs["BYO_STEEL_KEY"].manager == "platform-vault"
+    assert job.agent.secret_refs["SITE_CREDS"].purpose == "target_site_login"
+
+    # target_site_login must NOT accept platform-config (only platform-vault)
+    with pytest.raises(ValueError, match="hosted_secret_manager_unsupported"):
+        HarnessJob.model_validate(
+            {
+                **base_hosted,
+                "job_id": "job-w2-p1-1-bad",
+                "run_id": "run-w2-p1-1-bad",
+                "agent": {
+                    "name": "browser-agent",
+                    "connector": "http",
+                    "secret_refs": {
+                        "SITE_CREDS": {
+                            "manager": "platform-config",
+                            "key": "SITE_CREDS",
+                            "purpose": "target_site_login",
+                        },
+                    },
+                },
+            }
+        )

@@ -10651,8 +10651,12 @@ class ProcessRuntimeProvider:
             or datetime.fromtimestamp(time.time() + 7200, tz=timezone.utc),
         )
         context_path = lifecycle_directory / "context.json"
+        # P0-2: provider_lifecycle commands run customer bundle code and must NEVER receive
+        # harness-only secrets (browser_provider, target_site_login, simulator_provider, etc.).
         secret_values = {
-            name: self._secret_values.get(name, "") for name in spec.required_secrets
+            name: self._secret_values.get(name, "")
+            for name in spec.required_secrets
+            if self._secret_purposes.get(name) == SecretPurpose.TARGET_PROVIDER.value
         }
         try:
             # Inside the try: the lifecycle user owns its folder and what it holds from the
@@ -10948,6 +10952,8 @@ class ProcessRuntimeProvider:
                 required_secret_values={
                     name: self._secret_values.get(name, "")
                     for name in spec.required_secrets
+                    if self._secret_purposes.get(name)
+                    == SecretPurpose.TARGET_PROVIDER.value
                 },
                 output_relative_path=spec.output,
                 receipt_path=lifecycle_directory / spec.output,

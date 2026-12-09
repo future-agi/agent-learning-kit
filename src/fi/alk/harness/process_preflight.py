@@ -597,6 +597,22 @@ def _verify_secret_purposes(
         if isinstance(process, SourceProcess)
     )
     lifecycle = manifest.metadata.get("provider_lifecycle")
+    lifecycle_required = (
+        lifecycle.get("required_secrets")
+        if isinstance(lifecycle, dict)
+        and isinstance(lifecycle.get("required_secrets"), list)
+        else []
+    )
+    for req_name in lifecycle_required:
+        if (
+            isinstance(req_name, str)
+            and req_name in secret_refs
+            and secret_refs[req_name] != SecretPurpose.TARGET_PROVIDER.value
+        ):
+            raise PreflightError(
+                "secret_purpose_forbidden",
+                f"provider_lifecycle.required_secrets may only reference target_provider secrets, not {req_name!r}",
+            )
     lifecycle_claims_target_provider = bool(
         isinstance(lifecycle, dict) and lifecycle.get("required_secrets")
     )

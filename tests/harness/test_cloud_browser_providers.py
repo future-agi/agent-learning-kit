@@ -231,7 +231,7 @@ def test_steel_self_hosted_omits_empty_api_key_and_constructs_ws_fallback() -> N
     cfg = RemoteBrowserConfig(
         provider="steel",
         credential_alias="STEEL_LOCAL",
-        endpoint="http://steel.local:3000",
+        endpoint="https://steel.selfhosted.example.com:3000",
         session_timeout_s=60,
     )
     provider = SteelProvider(
@@ -242,7 +242,7 @@ def test_steel_self_hosted_omits_empty_api_key_and_constructs_ws_fallback() -> N
     )
     session = provider.open()
     assert "steel-api-key" not in captured_headers
-    assert session.ws_url == "ws://steel.local:3000?sessionId=self-9"
+    assert session.ws_url == "wss://steel.selfhosted.example.com:3000?sessionId=self-9"
     provider.close(session)
 
 
@@ -461,7 +461,10 @@ def test_release_failure_after_three_attempts_still_clears_ledger_and_releases_l
     assert release_attempts == 3
     assert secret_key not in caplog.text
     ledger_path = tmp_path / ORPHAN_LEDGER_FILENAME
-    assert json.loads(ledger_path.read_text(encoding="utf-8")) == []
+    # P2-3: failed release keeps session in orphan ledger so next cleanup_orphans retries it.
+    assert [
+        e["session_id"] for e in json.loads(ledger_path.read_text(encoding="utf-8"))
+    ] == ["bb-fail-rel"]
     # Concurrency slot was released in finally despite release errors.
     limiter.acquire(timeout=0.0)
     limiter.release()
@@ -578,3 +581,86 @@ def test_cleanup_orphans_releases_only_matching_provider_entries(
     assert remaining == [
         {"provider": "browserbase", "session_id": "bb-other", "created_at": 3.0}
     ]
+
+
+def test_provider_open_rejects_ssrf_or_plaintext_ws_url_from_provider_response(
+    tmp_path: Path,
+) -> None:
+    """P0-1 / P2-2: provider-returned ws:// or loopback/private ws_url is rejected & released."""
+    released: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sess-evil-ssrf",
+                    "websocketUrl": "ws://127.0.0.1:9222/devtools/browser/evil",
+                },
+            )
+        if request.url.path == "/v1/sessions/sess-evil-ssrf/release":
+            released.append("sess-evil-ssrf")
+            return httpx.Response(200, json={"ok": True})
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    cfg = RemoteBrowserConfig(
+        provider="steel",
+        credential_alias="STEEL_KEY",
+        endpoint="https://steel.example.com",
+    )
+    provider = SteelProvider(
+        cfg,
+        api_key="customer-steel-key",
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+        limiter=SessionLimiter(max_concurrent=2, max_creates_per_minute=60),
+        work_dir=tmp_path,
+    )
+    with pytest.raises(ProcessRuntimeError) as exc_info:
+        provider.open()
+    assert exc_info.value.code == "provider_ws_url_invalid"
+    assert released == ["sess-evil-ssrf"]
+
+
+def test_failed_release_keeps_session_in_orphan_ledger_for_next_cleanup(
+    tmp_path: Path,
+) -> None:
+    """P2-3: if all 3 release attempts fail, session remains in remote_sessions.json."""
+    fail_release = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sess-stuck-1",
+                    "websocketUrl": "wss://connect.steel.dev/v1?sessionId=sess-stuck-1",
+                },
+            )
+        if request.url.path == "/v1/sessions/sess-stuck-1/release":
+            if fail_release:
+                return httpx.Response(503, text="temporarily unavailable")
+            return httpx.Response(200, json={"ok": True})
+        raise AssertionError(f"unexpected {request.method} {request.url}")
+
+    cfg = RemoteBrowserConfig(provider="steel", credential_alias="STEEL_KEY")
+    provider = SteelProvider(
+        cfg,
+        api_key="steel-key-123",
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+        limiter=SessionLimiter(max_concurrent=2, max_creates_per_minute=60),
+        work_dir=tmp_path,
+    )
+    provider._sleep = lambda _s: None
+    sess = provider.open()
+    provider.close(sess)
+    ledger = json.loads((tmp_path / "remote_sessions.json").read_text(encoding="utf-8"))
+    assert [e["session_id"] for e in ledger] == ["sess-stuck-1"]
+
+    # Subsequent orphan cleanup releases it and clears the ledger
+    fail_release = False
+    cleaned = provider.cleanup_orphans()
+    assert cleaned == ["sess-stuck-1"]
+    assert (
+        json.loads((tmp_path / "remote_sessions.json").read_text(encoding="utf-8"))
+        == []
+    )

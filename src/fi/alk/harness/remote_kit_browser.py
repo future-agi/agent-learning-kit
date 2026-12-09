@@ -21,7 +21,11 @@ from .browser_environment import (
 )
 from .bundle_v2 import SecretPurpose
 from .cdp_transport import CdpTransport
-from .cloud_browser.base import CloudBrowserProvider, CloudBrowserSession
+from .cloud_browser.base import (
+    ORPHAN_LEDGER_FILENAME,
+    CloudBrowserProvider,
+    CloudBrowserSession,
+)
 from .job import FailureDomain
 from .kit_browser import (
     _START_SECONDS,
@@ -37,8 +41,6 @@ if TYPE_CHECKING:
     from .process_runtime import SpawnContext
 
 logger = logging.getLogger(__name__)
-
-_ORPHAN_LEDGER_FILENAME = "remote_sessions.json"
 
 
 def _default_transport_builder(session: CloudBrowserSession) -> CdpTransport:
@@ -157,8 +159,8 @@ class RemoteKitBrowser:
         if self._orphans_cleaned:
             return
         self._orphans_cleaned = True
-        ledger_dir = getattr(self._provider, "work_dir", None) or self.directory
-        ledger_path = Path(ledger_dir) / _ORPHAN_LEDGER_FILENAME
+        ledger_dir = self._provider.work_dir or self.directory
+        ledger_path = Path(ledger_dir) / ORPHAN_LEDGER_FILENAME
         if not ledger_path.is_file():
             return
         try:
@@ -202,22 +204,16 @@ class RemoteKitBrowser:
 
     def _on_reset_transport(self) -> CdpTransport:
         old, self._cloud_session = self._cloud_session, None
-        released = False
-        try:
-            if old is not None:
-                released = True
-                try:
-                    self._provider.close(old)
-                except Exception:  # noqa: BLE001
-                    logger.warning(
-                        "remote browser: failed releasing cloud session %s on reset",
-                        old.session_id,
-                        exc_info=True,
-                    )
-            return self._open_cloud_transport()
-        finally:
-            if old is not None and not released:
+        if old is not None:
+            try:
                 self._provider.close(old)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "remote browser: failed releasing cloud session %s on reset",
+                    old.session_id,
+                    exc_info=True,
+                )
+        return self._open_cloud_transport()
 
     def _start_playwright_mcp_sidecar(self) -> None:
         if self._session is None or not _playwright_mcp_enabled_by_env():

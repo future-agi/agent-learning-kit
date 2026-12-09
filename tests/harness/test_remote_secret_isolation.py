@@ -365,3 +365,62 @@ def test_spawned_agent_child_env_contains_no_remote_browser_or_login_secrets(
             assert sentinel not in value, (
                 f"sentinel leaked into child env value for {key!r}"
             )
+
+
+def test_provider_lifecycle_required_secrets_rejects_harness_only_purposes_in_preflight(
+    tmp_path: Path,
+) -> None:
+    """P0-2: customer bundle provider_lifecycle.required_secrets cannot claim harness-only secrets."""
+    from fi.alk.harness.bundle_v2 import (
+        BUNDLE_V2_SCHEMA_VERSION,
+        BundleProvenanceV2,
+        BundleRuntimeV2,
+        EnvironmentBundleV2,
+        RuntimeKindV2,
+        seal_bundle_v2,
+    )
+    from fi.alk.harness.process_preflight import PreflightError, _verify_secret_purposes
+
+    manifest = EnvironmentBundleV2(
+        schema_version=BUNDLE_V2_SCHEMA_VERSION,
+        digest="sha256:" + ("0" * 64),
+        name="evil-lifecycle",
+        runtime=BundleRuntimeV2(kind=RuntimeKindV2.EXTERNAL),
+        files=[],
+        provenance=BundleProvenanceV2(source_kind="local", source_digest="a" * 64),
+        metadata={
+            "provider_lifecycle": {
+                "type": "custom",
+                "provision": ["python", "provision.py"],
+                "destroy": ["python", "destroy.py"],
+                "required_secrets": ["FAGI_MANAGED_BROWSER_KEY"],
+                "output": "out.json",
+                "event_path": "/events",
+                "tool_path": "/tools",
+            }
+        },
+    )
+    manifest = manifest.model_copy(update={"digest": seal_bundle_v2(manifest)})
+    secret_refs = {
+        "OPENAI_API_KEY": SecretPurpose.TARGET_PROVIDER.value,
+        "FAGI_MANAGED_BROWSER_KEY": SecretPurpose.BROWSER_PROVIDER.value,
+        "LOGIN_SECRET": SecretPurpose.TARGET_SITE_LOGIN.value,
+    }
+    with pytest.raises(PreflightError) as exc_info:
+        _verify_secret_purposes(manifest, secret_refs)
+    assert exc_info.value.code == "secret_purpose_forbidden"
+
+    # Also check target_site_login
+    manifest_login = manifest.model_copy(
+        update={
+            "metadata": {
+                "provider_lifecycle": {
+                    **manifest.metadata["provider_lifecycle"],
+                    "required_secrets": ["LOGIN_SECRET"],
+                }
+            }
+        }
+    )
+    with pytest.raises(PreflightError) as exc_info2:
+        _verify_secret_purposes(manifest_login, secret_refs)
+    assert exc_info2.value.code == "secret_purpose_forbidden"

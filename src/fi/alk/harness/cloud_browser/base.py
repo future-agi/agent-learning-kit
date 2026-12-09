@@ -548,6 +548,56 @@ class CloudBrowserProvider(ABC):
             domain=FailureDomain.INFRASTRUCTURE,
         )
 
+    def _validate_session_ws_url(self, session: CloudBrowserSession) -> None:
+        """Fail closed if a provider returns a non-wss or SSRF-forbidden WebSocket URL."""
+        import ipaddress
+        from urllib.parse import urlsplit
+
+        from fi.alk.harness.browser_environment import ALLOW_PRIVATE_REMOTE_CDP_ENV
+        from fi.alk.harness.egress_proxy import LOOPBACK, is_forbidden_ip
+
+        raw = (session.ws_url or "").strip()
+        parsed = urlsplit(raw)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        allow_private = (
+            self.name == "remote_cdp"
+            and os.environ.get(ALLOW_PRIVATE_REMOTE_CDP_ENV) == "1"
+        )
+        allowed_schemes = ("wss", "ws") if allow_private else ("wss",)
+        if scheme not in allowed_schemes or not host:
+            raise _browser_error(
+                "provider_ws_url_invalid",
+                f"{self.name} returned an invalid WebSocket URL ({_strip_url_secrets(raw)})",
+                domain=FailureDomain.INFRASTRUCTURE,
+            )
+        if not allow_private:
+            is_bad_ip = False
+            try:
+                ipaddress.ip_address(host)
+                is_bad_ip = is_forbidden_ip(host, allow_loopback=False)
+            except ValueError:
+                is_bad_ip = False
+            if (
+                host in LOOPBACK
+                or host.endswith(".localhost")
+                or host in {"metadata.google.internal", "metadata.azure.internal"}
+                or is_bad_ip
+            ):
+                raise _browser_error(
+                    "provider_ws_url_invalid",
+                    f"{self.name} returned a forbidden WebSocket host ({_strip_url_secrets(raw)})",
+                    domain=FailureDomain.INFRASTRUCTURE,
+                )
+
+    @property
+    def work_dir(self) -> Path | None:
+        return self._work_dir
+
+    @work_dir.setter
+    def work_dir(self, value: Path | None) -> None:
+        self._work_dir = Path(value) if value is not None else None
+
     def open(self) -> CloudBrowserSession:
         self._validate_capabilities()
         self._limiter.acquire(timeout=float(self._cfg.session_timeout_s))
@@ -555,6 +605,14 @@ class CloudBrowserProvider(ABC):
             session = self._create()
         except BaseException:
             self._limiter.release()
+            raise
+        try:
+            self._validate_session_ws_url(session)
+        except BaseException:
+            try:
+                self._release_with_retries(session.session_id)
+            finally:
+                self._limiter.release()
             raise
         with self._state_lock:
             self._acquired_sessions.add(session.session_id)
@@ -578,16 +636,17 @@ class CloudBrowserProvider(ABC):
             should_release_limiter = session.session_id in self._acquired_sessions
             self._acquired_sessions.discard(session.session_id)
         try:
-            self._release_with_retries(session.session_id)
-            try:
-                self._remove_orphan({session.session_id})
-            except OSError as exc:
-                logger.warning(
-                    "cloud_browser[%s]: failed to update orphan ledger on close for %s (%s)",
-                    self.name,
-                    session.session_id,
-                    type(exc).__name__,
-                )
+            released_ok = self._release_with_retries(session.session_id)
+            if released_ok:
+                try:
+                    self._remove_orphan({session.session_id})
+                except OSError as exc:
+                    logger.warning(
+                        "cloud_browser[%s]: failed to update orphan ledger on close for %s (%s)",
+                        self.name,
+                        session.session_id,
+                        type(exc).__name__,
+                    )
         finally:
             if should_release_limiter:
                 self._limiter.release()

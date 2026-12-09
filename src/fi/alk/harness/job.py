@@ -745,21 +745,25 @@ class HarnessJob(BaseModel):
             if self.artifacts.level is ArtifactLevel.LOCAL_ONLY:
                 raise ValueError("local_only_not_hosted")
             for alias, reference in self.agent.secret_refs.items():
-                expected_manager = (
-                    "platform-config"
-                    if reference.purpose
-                    in {"simulator_provider", "observability_export", "policy_endpoint"}
-                    else "platform-vault"
-                )
-                if reference.manager != expected_manager:
-                    raise ValueError(f"hosted_secret_manager_unsupported: {alias}")
                 if reference.purpose not in {
                     "target_provider",
                     "simulator_provider",
                     "observability_export",
                     "policy_endpoint",
+                    "browser_provider",
+                    "target_site_login",
                 }:
                     raise ValueError(f"hosted_secret_purpose_invalid: {alias}")
+                allowed_managers = (
+                    {"platform-config", "platform-vault"}
+                    if reference.purpose == "browser_provider"
+                    else {"platform-config"}
+                    if reference.purpose
+                    in {"simulator_provider", "observability_export", "policy_endpoint"}
+                    else {"platform-vault"}
+                )
+                if reference.manager not in allowed_managers:
+                    raise ValueError(f"hosted_secret_manager_unsupported: {alias}")
             if self.security.allow_privileged:
                 raise ValueError("hosted_privileged_execution_forbidden")
             if self.security.allow_host_runtime_control:

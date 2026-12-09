@@ -290,6 +290,15 @@ def _validate_remote_endpoint(endpoint: Any, *, provider: str) -> str | None:
                 )
             )
         return None
+    if provider == "browserbase":
+        raise SitesProblem(
+            _failure(
+                BROWSER_REMOTE_INVALID,
+                "remote_browser.endpoint is not permitted for browserbase.",
+                field="endpoint",
+                reason="endpoint_forbidden",
+            )
+        )
     if not isinstance(endpoint, str) or not endpoint.strip():
         raise SitesProblem(
             _failure(
@@ -310,6 +319,15 @@ def _validate_remote_endpoint(endpoint: Any, *, provider: str) -> str | None:
             )
         )
     parsed = urlsplit(cleaned)
+    if parsed.username is not None or parsed.password is not None:
+        raise SitesProblem(
+            _failure(
+                BROWSER_REMOTE_INVALID,
+                "remote_browser.endpoint must not include userinfo credentials.",
+                field="endpoint",
+                reason="invalid_endpoint",
+            )
+        )
     try:
         port = parsed.port
     except ValueError:
