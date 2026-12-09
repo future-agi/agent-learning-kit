@@ -1048,27 +1048,26 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                     (args.output / "provider-import-profile.json").write_text(
                         json.dumps(profile) + "\n", encoding="utf-8"
                     )
-                try:
-                    contract = load_contract(args.output.resolve())
-                except (OSError, ValueError):
-                    contract = None  # full validation reports an unreadable contract, as before
                 if (
                     args.await_harness
                     and runtime_job.metadata.get("generic_harness_v1") is True
                     and runtime_job.source.kind is not SourceKind.PROVIDER
-                    and contract is not None
-                    and contract.modality != "voice"
                 ):
-                    # The conversation's harness replaces _auto, so its runtime_readiness stage — the
-                    # only place a wrong connection declaration may be repaired — must run here,
-                    # before certification.
-                    asyncio.run(
-                        runtime_readiness(
-                            runtime_job,
-                            args.source.resolve(),
-                            args.output.resolve(),
+                    try:
+                        contract = load_contract(args.output.resolve())
+                    except (OSError, ValueError):
+                        contract = None  # full validation reports an unreadable contract, as before
+                    if contract is not None and contract.modality != "voice":
+                        # The conversation's harness replaces _auto, so its runtime_readiness stage — the
+                        # only place a wrong connection declaration may be repaired — must run here,
+                        # before certification.
+                        asyncio.run(
+                            runtime_readiness(
+                                runtime_job,
+                                args.source.resolve(),
+                                args.output.resolve(),
+                            )
                         )
-                    )
                 asyncio.run(
                     validate_and_repair(
                         runtime_job,
