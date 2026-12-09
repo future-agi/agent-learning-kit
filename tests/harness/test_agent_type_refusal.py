@@ -3656,13 +3656,11 @@ def test_a_failed_turn_does_not_use_up_an_idle_turn(tmp_path):
     assert len(runtime.handled) == 1
 
 
-def test_fail_turn_waits_longer_each_time(tmp_path):
-    import time
-
-    from fi.alk.harness.hosted_chat_entrypoint import _FAILED_TURN_BACKOFF_SECONDS
-
-    runtime = _runtime(tmp_path, state="running")
-    runtime._end_turn = lambda message_id, outcome: {"command_message_id": message_id, "outcome": outcome}
+def _stub_fail_turn(runtime):
+    runtime._end_turn = lambda message_id, outcome: {
+        "command_message_id": message_id,
+        "outcome": outcome,
+    }
     runtime._journal_unsuccessful = lambda journal, message_id: None
 
     async def checkpoint():
@@ -3670,6 +3668,15 @@ def test_fail_turn_waits_longer_each_time(tmp_path):
 
     runtime._checkpoint = checkpoint
     runtime._turn_acknowledged_through = 1
+
+
+def test_fail_turn_waits_longer_each_time(tmp_path):
+    import time
+
+    from fi.alk.harness.hosted_chat_entrypoint import _FAILED_TURN_BACKOFF_SECONDS
+
+    runtime = _runtime(tmp_path, state="running")
+    _stub_fail_turn(runtime)
 
     waits = []
     for i in range(3):
@@ -3689,6 +3696,7 @@ def test_a_build_whose_model_keeps_failing_leaves_a_failure(tmp_path):
 
     runtime = _runtime(tmp_path, state="running")
     runtime._failed_turns = len(_FAILED_TURN_BACKOFF_SECONDS) + 1
+    runtime._last_failure_error = "stage_failed"
 
     assert asyncio.run(runtime._carry_on()) is False
     assert runtime.handled == []
@@ -3698,7 +3706,12 @@ def test_a_build_whose_model_keeps_failing_leaves_a_failure(tmp_path):
     assert failure["code"] == "model_unavailable"
     assert failure["domain"] == "infrastructure"
     assert failure["retryable"] is True
+    assert "stage_failed" in failure["message"]
     assert runtime._build_is_over()
+    messages = [fields["payload"] for kind, fields in runtime.emitted if kind == "assistant_message"]
+    assert len(messages) == 1
+    assert messages[0]["error"] == "model_unavailable"
+    assert messages[0]["text"] == failure["message"]
 
 
 def test_a_stalled_build_fails_instead_of_idling_to_its_deadline(tmp_path):
@@ -3714,8 +3727,12 @@ def test_a_stalled_build_fails_instead_of_idling_to_its_deadline(tmp_path):
     assert runtime.handled == []
     failure = json.loads((tmp_path / FAILURE_FILE).read_text())
     assert failure["code"] == "build_stalled"
-    assert failure["domain"] == "infrastructure"
-    assert failure["retryable"] is True
+    assert failure["domain"] == "artifact"
+    assert failure["retryable"] is False
+    messages = [fields["payload"] for kind, fields in runtime.emitted if kind == "assistant_message"]
+    assert len(messages) == 1
+    assert messages[0]["error"] == "build_stalled"
+    assert messages[0]["text"] == failure["message"]
 
 
 def test_a_build_waiting_on_a_question_never_fails(tmp_path):
@@ -3729,20 +3746,6 @@ def test_a_build_waiting_on_a_question_never_fails(tmp_path):
 
     assert asyncio.run(runtime._carry_on()) is False
     assert not (tmp_path / FAILURE_FILE).exists()
-
-
-def _stub_fail_turn(runtime):
-    runtime._end_turn = lambda message_id, outcome: {
-        "command_message_id": message_id,
-        "outcome": outcome,
-    }
-    runtime._journal_unsuccessful = lambda journal, message_id: None
-
-    async def checkpoint():
-        return {}
-
-    runtime._checkpoint = checkpoint
-    runtime._turn_acknowledged_through = 1
 
 
 def test_a_failed_turn_that_changed_the_workspace_does_not_count_against_the_model(tmp_path):

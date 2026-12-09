@@ -2643,6 +2643,7 @@ def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatc
     )
     runtime._failed_turns = 2
     runtime._partial_turns = 3
+    runtime._last_failure_error = "RuntimeError"
     asyncio.run(
         runtime._handle(
             {
@@ -2655,6 +2656,68 @@ def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatc
     )
     assert runtime._failed_turns == 0
     assert runtime._partial_turns == 0
+    assert runtime._last_failure_error == ""
+
+
+def test_repeated_failing_turns_through_carry_on_back_off_and_write_failure(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as entrypoint
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.hosted_chat_entrypoint import _FAILED_TURN_BACKOFF_SECONDS
+
+    clock = [1000.0]
+    monkeypatch.setattr(entrypoint.time, "monotonic", lambda: clock[0])
+    attempts = 0
+
+    async def act(stage):
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("gateway 403")
+
+    runtime, client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act
+    )
+    client.turn_context = {
+        **client.turn_context,
+        "capabilities": {**client.turn_context.get("capabilities", {}), "control_only": True},
+        "status": {"state": "running"},
+    }
+    runtime._what_exists = lambda: (False, False)
+    runtime._after_saved = lambda: None
+
+    # _rebuild already ran the initial failing turn (1 failure).
+    assert attempts == 1
+    assert runtime._failed_turns == 1
+
+    for wait in _FAILED_TURN_BACKOFF_SECONDS:
+        # Before the backoff window expires, _carry_on returns False without running a turn.
+        clock[0] += wait - 0.1
+        assert asyncio.run(runtime._carry_on()) is False
+        assert not (runtime.workspace / FAILURE_FILE).exists()
+
+        # Once the backoff expires, _carry_on drives _handle -> failing turn.
+        clock[0] += 0.2
+        assert asyncio.run(runtime._carry_on()) is True
+
+    assert attempts == len(_FAILED_TURN_BACKOFF_SECONDS) + 1
+    assert runtime._failed_turns == len(_FAILED_TURN_BACKOFF_SECONDS) + 1
+    assert not (runtime.workspace / FAILURE_FILE).exists()
+
+    # After exhausting all backoff retries, the next _carry_on writes FAILURE_FILE and notifies chat.
+    assert asyncio.run(runtime._carry_on()) is False
+    assert attempts == len(_FAILED_TURN_BACKOFF_SECONDS) + 1
+    failure = json.loads((runtime.workspace / FAILURE_FILE).read_text(encoding="utf-8"))
+    assert failure["code"] == "model_unavailable"
+    assert failure["domain"] == "infrastructure"
+    assert failure["retryable"] is True
+    assert "RuntimeError" in failure["message"]
+    assert any(
+        event["kind"] == "assistant_message"
+        and event["payload"].get("error") == "model_unavailable"
+        and event["payload"].get("text") == failure["message"]
+        for event in client.events
+    )
 
 
 def test_a_cut_off_rebuild_turn_keeps_no_result(tmp_path, monkeypatch):
