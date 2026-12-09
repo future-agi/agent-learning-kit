@@ -889,7 +889,7 @@ def test_provider_selector_scopes_config_path_under_workdir(
     preexisting_env: bool,
     expected_key: str,
 ) -> None:
-    target_dir = tmp_path / workdir if workdir not in ("", ".") else tmp_path
+    target_dir = tmp_path / workdir if workdir not in ("", ".", "/") else tmp_path
     _write_strands_repo(target_dir)
     if preexisting_env:
         (target_dir / ".env").write_text("EXISTING=1\n")
@@ -906,7 +906,7 @@ def test_provider_selector_scopes_config_path_under_workdir(
     assert patch is not None
     assert expected_key in patch.runtime.config_files
     assert patch.runtime.config_files[expected_key].values == {"MODEL_PROVIDER": "openai"}
-    if workdir not in ("", "."):
+    if workdir not in ("", ".", "/"):
         assert ".env" not in patch.runtime.config_files
 
 
@@ -924,9 +924,29 @@ def test_provider_selector_rejects_symlinked_or_escaping_workdir(tmp_path: Path)
     nested_real = repo / "real_dir" / "sub"
     _write_strands_repo(nested_real)
     (repo / "mid_link").symlink_to(repo / "real_dir")
+    (repo / "plain_file").write_text("not a dir\n")
+    (repo / "x" / ".ssh").mkdir(parents=True)
 
-    for bad_workdir in ("ext_link", "in_link", "mid_link/sub", "../outside"):
+    for bad_workdir in (
+        "ext_link",
+        "in_link",
+        "mid_link/sub",
+        "../outside",
+        "back\\end",
+        "$HOME",
+        "bad\x00dir",
+        ".git",
+        ".aws",
+        ".ssh",
+        "x/.ssh",
+        "/",
+        "/backend",
+        "plain_file",
+    ):
         contract = _strands_workdir_contract(workdir=bad_workdir)
+        assert rr._workdir_config_paths(repo, contract.runtime) == (), (
+            f"expected () for unsafe workdir={bad_workdir!r}"
+        )
         patch = rr._provider_selector_candidate(
             repo,
             contract,
@@ -935,6 +955,58 @@ def test_provider_selector_rejects_symlinked_or_escaping_workdir(tmp_path: Path)
             available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
         )
         assert patch is None, f"expected None for unsafe workdir={bad_workdir!r}"
+
+
+def test_validate_runtime_plan_patch_enforces_workdir_scoped_selector_config_path(
+    tmp_path: Path,
+) -> None:
+    backend = tmp_path / "backend"
+    _write_strands_repo(backend)
+    contract = _strands_workdir_contract(workdir="backend", source_subfolder="backend")
+    assert contract.runtime is not None
+
+    root_env_patch = rr.RuntimePlanPatch(
+        base_contract_hash=rr._contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={
+                "config_files": {
+                    ".env": RuntimeConfigFile(values={"MODEL_PROVIDER": "openai"})
+                }
+            }
+        ),
+        evidence_paths=("backend/app/config.py",),
+        diagnostic_codes=("chat_tool_evidence_unverified",),
+        summary="Root .env must be refused when workdir is backend",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_only_tool_observation_allowed"):
+        rr.validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            root_env_patch,
+            allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
+            available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
+        )
+
+    scoped_env_patch = rr.RuntimePlanPatch(
+        base_contract_hash=rr._contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={
+                "config_files": {
+                    "backend/.env": RuntimeConfigFile(values={"MODEL_PROVIDER": "openai"})
+                }
+            }
+        ),
+        evidence_paths=("backend/app/config.py",),
+        diagnostic_codes=("chat_tool_evidence_unverified",),
+        summary="Scoped backend/.env accepted when workdir is backend",
+    )
+    rr.validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        scoped_env_patch,
+        allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
+        available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
+    )
 
 
 def test_provider_selector_workdir_patch_builds_with_resolve_environment_plan(

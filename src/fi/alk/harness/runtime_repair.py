@@ -929,7 +929,10 @@ def _scan_provider_sources(
     workdir_rel = (runtime.workdir or "").strip().strip("/")
     scan_root = agent_root
     if workdir_rel:
-        candidate_workdir = (root / workdir_rel).resolve()
+        try:
+            candidate_workdir = (root / workdir_rel).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
         if candidate_workdir.is_relative_to(agent_root) and candidate_workdir.is_dir():
             scan_root = candidate_workdir
     if not scan_root.is_relative_to(root) or not scan_root.is_dir():
