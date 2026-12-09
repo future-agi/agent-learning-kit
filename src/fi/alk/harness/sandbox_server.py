@@ -2688,6 +2688,12 @@ def create_app(
             )
         return await call_next(request)
 
+    @app.middleware("http")
+    async def _stamp_ors_server_header(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-ORS-Server"] = "alk"
+        return response
+
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {
