@@ -4,6 +4,9 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Runtime validation (`fi.alk.harness.authoring_runtime_validation.validate_once`) now logs a single redacted
+  diagnostic line before falling back from a failed in-place setup check (`keep_processes=True`) to a full
+  restart (`keep_processes=False`), instead of silently swallowing the first-try failure.
 - `fi.alk.harness.process_diagnostics.source_secret_masks` no longer fails with `IsADirectoryError` (and no longer
   leaks the open file descriptor) on a listed name that links to a folder. It now walks into the linked folder
   under the link's name, so files such as `.aws -> config/aws` -> `.aws/credentials` stay masked and
