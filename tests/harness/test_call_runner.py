@@ -15,6 +15,7 @@ import dataclasses
 import io
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -47,6 +48,7 @@ from fi.alk.harness.process_runtime import (
     RuntimeEndpoint,
     RuntimeState,
 )
+from fi.alk.harness.simulation_worker_events import _append as _kit_append
 from fi.alk.harness.world.errors import WorldUnavailable
 from fi.alk.harness.world.runtime import Call, graded_calls
 from fi.simulate.artifacts import ArtifactManifest
@@ -645,6 +647,459 @@ def test_file_tool_trace_clear_removes_previous_attempt(tmp_path: Path) -> None:
     trace.write_text("stale\n", encoding="utf-8")
     cr._clear_file_tool_calls(_runtime(metadata={"tool_trace_path": str(trace)}))
     assert not trace.exists()
+
+
+def _kept(monkeypatch: pytest.MonkeyPatch, trace: Path) -> None:
+    """The runner may read the trace file but not remove it, as where the agent's own user owns its folder."""
+    unlink = Path.unlink
+
+    def refused(self: Path, missing_ok: bool = False) -> None:
+        if self == trace:
+            raise PermissionError(13, "Permission denied", str(self))
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refused)
+
+
+def _agent_call(at: float) -> str:
+    """One call's line as the kit's LiveKit hook writes it: keys sorted, so ``at`` sits near the front and the line's
+    last bytes are the same for every call of one tool with one result."""
+    return (
+        json.dumps(
+            {
+                "name": "look_up_order",
+                "arguments": {"order_id": "1043"},
+                "output": "shipped",
+                "is_error": False,
+                "at": at,
+                "source": "livekit",
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    )
+
+
+def _agent_calls(trace: Path, count: int, at: float) -> None:
+    with trace.open("a", encoding="utf-8") as lines:
+        for index in range(count):
+            lines.write(_agent_call(at + index))
+
+
+def test_a_trial_reads_only_its_own_calls_when_the_trace_file_cannot_be_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One world, three trials one after another, with 1, 2 and 2 calls of their own: the file keeps growing, and each
+    # trial still reads only what was written after it started, never an earlier trial's calls.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _kept(monkeypatch, trace)
+    read = []
+    for trial, own in enumerate((1, 2, 2)):
+        cr._clear_file_tool_calls(runtime)
+        _agent_calls(trace, own, at=1000.0 * (trial + 1))
+        read.append(len(cr.collect_file_tool_calls(runtime, strict=True)))
+    assert read == [1, 2, 2]
+
+
+def test_a_trace_file_replaced_during_the_trial_is_read_from_its_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 3, at=100.0)
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    # Someone with the folder's rights removed the file; the agent's next call starts a new one. The old file is held
+    # open meanwhile, so the new one cannot take its inode number (ext4 reuses a freed one at once).
+    monkeypatch.undo()
+    with trace.open("rb") as old:
+        trace.unlink()
+        _agent_calls(trace, 1, at=200.0)
+        assert trace.stat().st_ino != os.fstat(old.fileno()).st_ino
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        200.0
+    ]
+
+
+def test_an_earlier_trial_s_line_still_being_written_at_the_start_is_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 1, at=100.0)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write('{"name": "look_up_order", "argu')
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    # The earlier trial's last line ends after this trial began; this trial's agent calls no tool.
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write('ments": {}, "at": 101.0}\n')
+    assert cr.collect_file_tool_calls(runtime, strict=True) == ()
+    _agent_calls(trace, 1, at=200.0)
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        200.0
+    ]
+
+
+def test_a_trial_s_first_call_after_an_earlier_writer_died_mid_line_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 1, at=100.0)
+    # The earlier writer stopped partway through a line: no newline ever follows.
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write('{"name": "look_up_order", "argu')
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    _agent_calls(trace, 1, at=200.0)
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        200.0
+    ]
+
+
+def test_a_trial_s_own_cut_first_line_after_an_earlier_writer_died_mid_line_fails_the_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 1, at=100.0)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write('{"name": "look_up_order", "argu')
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    # This trial's one call is itself cut when the trace is read: its line has no newline yet.
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write(_agent_call(200.0)[:40])
+    # Never "this trial called no tool": the one record it wrote cannot be read.
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_seam_calls(runtime, None, strict=True)
+
+
+def _span_record(at: float) -> dict:
+    return {
+        "name": "look_up_order",
+        "arguments": {"order_id": "1043"},
+        "output": "shipped",
+        "is_error": False,
+        "at": at,
+        "source": "otel",
+    }
+
+
+def _cut_by_a_size_limit(trace: Path, record: dict, keep: int) -> None:
+    """The kit's own writer, under a file-size limit that lets ``keep`` bytes of its line in: the kernel cuts the write
+    short and refuses the rest, as a full disk does."""
+    resource = pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    signalled = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (trace.stat().st_size + keep, hard))
+    try:
+        with pytest.raises(OSError):
+            _kit_append(trace, record)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        signal.signal(signal.SIGXFSZ, signalled)
+
+
+def test_a_trial_s_cut_first_call_run_on_by_its_next_after_an_earlier_writer_died_fails_the_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    trace.touch()
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _kit_append(trace, _span_record(100.0))
+    _cut_by_a_size_limit(
+        trace, _span_record(150.0), 31
+    )  # the earlier writer dies mid-line
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    _cut_by_a_size_limit(trace, _span_record(200.0), 50)  # this trial's first call, cut
+    _kit_append(
+        trace, _span_record(201.0)
+    )  # space comes back: its next call lands whole, run on from the cut one
+    # The trial's one line holds both calls and reads as neither: never "no call".
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_seam_calls(runtime, None, strict=True)
+
+
+def test_a_trial_s_only_call_run_on_from_an_earlier_line_whose_writer_died_after_the_mark_fails_the_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    earlier = _agent_call(150.0)
+    trace.write_text(_agent_call(100.0) + earlier[:40], encoding="utf-8")
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write(
+            earlier[40:90]
+        )  # the earlier writer goes on past the mark, then dies
+        lines.write(_agent_call(200.0))
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+
+
+def test_an_earlier_line_still_unended_when_a_trial_with_no_call_is_read_fails_its_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bytes after the mark with no newline cannot be told from this trial's own cut line: the read is loud, never
+    # "no call", whichever they are.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    earlier = _agent_call(150.0)
+    trace.write_text(_agent_call(100.0) + earlier[:40], encoding="utf-8")
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write(earlier[40:90])
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+
+
+def test_an_earlier_writer_s_tail_ending_on_a_nested_object_with_a_name_fails_the_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    earlier = json.dumps(
+        {
+            "name": "find_user",
+            "arguments": {"user": {"name": "Alice"}},
+            "output": "found",
+            "is_error": False,
+            "at": 150.0,
+            "source": "livekit",
+        },
+        sort_keys=True,
+    )
+    inner = earlier.index('{"name": "Alice"}')
+    trace.write_text(_agent_call(100.0) + earlier[:inner], encoding="utf-8")
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write(
+            '{"name": "Alice"}'
+        )  # the earlier writer dies just past the inner object; this trial calls nothing
+    # Read alone it is a call this trial did not make; dropped, it could be a call this trial did make (below).
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+    assert cr.collect_file_tool_calls(runtime) == ()
+
+
+def test_a_trial_s_own_named_record_unended_after_a_dead_writer_fails_the_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An agent's own writer that records a call with no arguments and no time, read before its newline is written.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    trace.write_text(_agent_call(100.0) + _agent_call(101.0)[:30], encoding="utf-8")
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("a", encoding="utf-8") as lines:
+        # Run on from the dead writer's line, as the next write lands; read before its own newline.
+        lines.write(json.dumps({"name": "lookup_account", "output": "ok"}))
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_line_cut_inside_a_character_fails_the_capture_and_never_escapes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marked: bool
+) -> None:
+    # An agent's own writer that keeps non-ASCII text as it is; its line is cut inside "é".
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    line = json.dumps(
+        {"name": "note", "arguments": {"text": "café"}, "at": 200.0}, ensure_ascii=False
+    ).encode()
+    cut = line[: line.index("é".encode()) + 1]
+    if marked:
+        trace.write_bytes(
+            _agent_call(100.0).encode() + b'{"name": "look_up_order", "argu'
+        )
+        _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("ab") as lines:
+        lines.write(cut)
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_seam_calls(runtime, None, strict=True)
+    assert cr.collect_file_tool_calls(runtime) == ()
+
+
+def test_a_trace_file_truncated_in_place_and_grown_past_the_mark_is_read_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 3, at=100.0)
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    inode = trace.stat().st_ino
+    trace.write_text("", encoding="utf-8")
+    _agent_calls(trace, 4, at=300.0)
+    assert trace.stat().st_ino == inode
+    # Not the last call alone, as from the old mark: the text before the mark is no longer what was there, so the file
+    # was rewritten during this trial and all of it is this trial's.
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        300.0,
+        301.0,
+        302.0,
+        303.0,
+    ]
+
+
+def test_a_trace_file_rewritten_in_place_is_read_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An agent's own writer that rewrites the whole file at each call. A rewritten trace is read whole as this trial's,
+    # as a shorter one is: the earlier records it keeps are counted with this trial's. The kit's own writers only
+    # append.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 3, at=100.0)
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    inode = trace.stat().st_ino
+    records = [
+        json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()
+    ]
+    for at in (200.0, 201.0):
+        records.append(json.loads(_agent_call(at)))
+        with trace.open("r+", encoding="utf-8") as lines:
+            lines.truncate(0)
+            lines.writelines(
+                json.dumps({**record, "ended_at": record["at"]}, sort_keys=True) + "\n"
+                for record in records
+            )
+    assert trace.stat().st_ino == inode
+    # Never the old mark's slice, which here would start partway through a record.
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        100.0,
+        101.0,
+        102.0,
+        200.0,
+        201.0,
+    ]
+
+
+def test_a_trace_file_replaced_by_a_longer_one_is_read_from_its_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 2, at=100.0)
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    # The old file held open, so the new one has another inode number (ext4 reuses a freed one at once).
+    with trace.open("rb") as old:
+        os.remove(trace)
+        _agent_calls(trace, 4, at=500.0)
+        assert trace.stat().st_ino != os.fstat(old.fileno()).st_ino
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        500.0,
+        501.0,
+        502.0,
+        503.0,
+    ]
+
+
+def test_a_trace_file_recreated_under_the_same_inode_is_read_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As ext4 often does: the new file takes the old one's inode number.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 3, at=100.0)
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    old = trace.stat()
+    os.remove(trace)
+    _agent_calls(trace, 4, at=400.0)
+    stat = Path.stat
+
+    def same_inode(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        info = stat(self, follow_symlinks=follow_symlinks)
+        if self != trace:
+            return info
+        fields = list(info)
+        fields[1], fields[2] = old.st_ino, old.st_dev
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "stat", same_inode)
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        400.0,
+        401.0,
+        402.0,
+        403.0,
+    ]
+
+
+@pytest.mark.parametrize("own", [0, 2])
+def test_a_short_trace_file_whose_earlier_line_ends_while_the_trial_starts_is_read_from_the_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: int
+) -> None:
+    # The kept file is shorter than one line: an earlier trial's writer has written the line's start only, and ends it
+    # just after the trial measured the file. Its end is the earlier trial's: never a cut record of this trial's, so a
+    # trial that called no tool reads as one, not as a capture that failed.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    line = _agent_call(100.0)
+    trace.write_text(line[:20], encoding="utf-8")
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write(line[20:])
+    _agent_calls(trace, own, at=200.0)
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        200.0 + index for index in range(own)
+    ]
+
+
+def test_a_trial_whose_trace_cannot_be_cleared_or_measured_reads_as_a_failed_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 2, at=100.0)
+    _kept(monkeypatch, trace)
+    stat = Path.stat
+
+    def unmeasured(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == trace:
+            raise PermissionError(13, "Permission denied", str(self))
+        return stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", unmeasured)
+    cr._clear_file_tool_calls(runtime)
+    monkeypatch.setattr(Path, "stat", stat)
+    _agent_calls(trace, 1, at=200.0)
+    # Never the earlier trial's two calls as this one's: the capture failed.
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+    assert cr.collect_file_tool_calls(runtime) == ()
+
+
+def test_an_earlier_trial_s_unrecorded_hand_off_is_not_this_trial_s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    trace.write_text(
+        json.dumps({"kind": cr.HAND_OFF_UNRECORDED}) + "\n", encoding="utf-8"
+    )
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    _agent_calls(trace, 1, at=200.0)
+    assert cr.hand_off_notices(runtime) == []
 
 
 def test_provider_reported_tool_call_is_used_when_guest_trace_is_empty(
@@ -2476,6 +2931,29 @@ class _NoTablePsycopg:
                 return False
 
         return Connection()
+
+
+@pytest.mark.parametrize("seam", [EvidenceSeam.HTTP_TOOL, EvidenceSeam.TOOL_TRACE])
+def test_voice_trials_on_one_world_each_count_their_own_calls_when_the_trace_file_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seam: EvidenceSeam
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path, evidence_seam=seam)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    trace_path = tmp_path / "agent-tool-calls.jsonl"
+    _kept(monkeypatch, trace_path)
+    made = iter([1, 2, 2])
+
+    async def place_call(spec):
+        _agent_calls(trace_path, next(made), at=100.0)
+        return _report()
+
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call)
+    runtime = _runtime(
+        metadata={"livekit_agent_name": "agent-w0", "tool_trace_path": str(trace_path)}
+    )
+    counted = [len(_run(runner, _FakeScenario("k1"), runtime).calls) for _ in range(3)]
+
+    assert counted == [1, 2, 2]
 
 
 @pytest.mark.parametrize(
