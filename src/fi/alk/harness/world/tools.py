@@ -1974,7 +1974,8 @@ def world_tools(
         "picks the world, the simulated person and the transport, so a wrong one does not weaken "
         "a run, it runs a different test. Use it when the operator says where the agent is "
         "deployed and the contract disagrees: an agent's code reads the same answering a chat "
-        "window or a phone call, so where it is deployed is something only they can settle.",
+        "window or a phone call, so where it is deployed is something only they can settle. A "
+        "build that started from the agent's reading cannot change it.",
         {"modality": str, "why": str},
     )
     async def set_modality_tool(args: dict[str, Any]) -> dict[str, Any]:
