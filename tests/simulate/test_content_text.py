@@ -2320,3 +2320,58 @@ def test_a_reply_nested_past_the_interpreter_limit_is_an_empty_marked_turn(reply
     response = _generic_response(reply)
     assert response.content == ""
     assert "reply_unreadable" in response.metadata
+
+
+# --- Every route that reads a reply uses the same fail-closed rule. ---
+
+_RAW_AND_PARSED = {"raw": NS(content=_blocks(), type="ai"), "parsed": None}
+_RETRIEVAL = {
+    "input": "CALLER-QUESTION",
+    "context": [NS(page_content="DOCUMENT-TEXT")],
+    "answer": ANSWER,
+}
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [(_RAW_AND_PARSED, ""), (_RETRIEVAL, ANSWER)],
+    ids=["structured-output-with-raw", "retrieval-chain"],
+)
+def test_the_langchain_wrapper_reads_a_dict_reply_by_the_shared_rule(reply, expected):
+    out = _langchain_reply(reply)
+    assert out == expected
+    assert "sig-abc" not in out and "CALLER-QUESTION" not in out and "DOCUMENT-TEXT" not in out
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [(_RAW_AND_PARSED, ""), (_RETRIEVAL, ANSWER)],
+    ids=["structured-output-with-raw", "retrieval-chain"],
+)
+def test_a_custom_wrapper_returning_a_dict_is_read_by_the_shared_rule(reply, expected):
+    result = _run_chat(reply)
+    assert _assistant_contents(result) == [expected]
+    assert "sig-abc" not in result.transcript and "CALLER-QUESTION" not in result.transcript
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [(_RAW_AND_PARSED, ""), (_RETRIEVAL, ANSWER)],
+    ids=["structured-output-with-raw", "retrieval-chain"],
+)
+def test_the_frameworks_probe_reads_a_dict_reply_by_the_shared_rule(reply, expected):
+    from fi.simulate.agent.frameworks import _run_probe_case
+
+    result = asyncio.run(
+        _run_probe_case(
+            _BlockAgent(reply),
+            "generic",
+            {"id": "dict", "input": "hi"},
+            index=1,
+            trace_runtime=False,
+            contract={},
+        )
+    )
+    assert result["response"]["content"] == expected
+    payload = json.dumps(result, default=str)
+    assert "sig-abc" not in payload and "DOCUMENT-TEXT" not in payload
