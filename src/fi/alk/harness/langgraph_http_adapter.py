@@ -296,6 +296,8 @@ def _text_of(content: Any, depth: int = 0) -> str:
     kind = _field(content, "type")
     if kind in _TEXT_KINDS or kind == "refusal":
         return _block_text(content, depth)
+    if kind in ("human", "tool", "system", "user") or _said_by_another(content):
+        return ""  # one message of the caller, the system or a tool is never the agent's reply
     if isinstance(kind, str) and kind not in _ENVELOPE_KINDS:
         if not _is_spoken_by_the_agent(content):
             return ""

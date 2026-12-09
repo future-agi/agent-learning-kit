@@ -330,7 +330,21 @@ class GenericAgentWrapper(AgentWrapper):
             return raw
         if isinstance(raw, bytes):
             return raw.decode("utf-8", errors="replace")
+        try:
+            return self._coerce_object(raw)
+        except RecursionError:
+            # Nested past what the interpreter allows: an empty turn that says so.
+            unreadable = _unreadable_record(raw)
+            _LOG.warning(
+                "reply_unreadable: the agent reply is nested too deep (type=%s)",
+                unreadable["type"],
+            )
+            return AgentResponse(
+                content="",
+                metadata={**self.metadata, "reply_unreadable": unreadable},
+            )
 
+    def _coerce_object(self, raw: Any) -> AgentResponse:
         content = self._extract_content(raw)
         tool_calls = self._extract_tool_calls(raw)
         tool_responses = self._extract_tool_responses(raw)
@@ -438,10 +452,18 @@ class GenericAgentWrapper(AgentWrapper):
             return raw
         if isinstance(raw, bytes):
             return raw.decode("utf-8", errors="replace")
+        if self.output_key:
+            # The customer named the field that holds the reply: nothing else is read first.
+            named = _object_mapping(raw)
+            if named is not None and self.output_key in named:
+                return _reply_text(named[self.output_key])
         if is_agent_event(raw):
-            return ""  # an event of the framework (a thought, a tool call), never an answer
+            return ""  # a thought, a tool call, a tool's output: never an answer
         parts = _field(raw, "parts")
         if isinstance(parts, (list, tuple)) and _looks_like_parts(raw, parts):
+            if _field(raw, "candidates") is not None and _field(raw, "role") is None:
+                # A Gemini response: the SDK joins its text parts with nothing between.
+                return "".join(_answer_text([part]) for part in parts)
             return _answer_text(parts)
         if not isinstance(raw, (list, tuple)) and is_reply_item(raw):
             # The reply is itself a message or a block: only its own text rules apply, never

@@ -254,6 +254,8 @@ def _text_of(content: Any, depth: int = 0) -> str:
     kind = _field(content, "type")
     if kind in _TEXT_KINDS or kind == "refusal":
         return _block_text(content, depth)
+    if kind in ("human", "tool", "system", "user") or _said_by_another(content):
+        return ""  # one message of the caller, the system or a tool is never the agent's reply
     if isinstance(kind, str) and kind not in _ENVELOPE_KINDS:
         if not _is_spoken_by_the_agent(content):
             return ""
@@ -300,16 +302,31 @@ REPLY_ITEM_KINDS = _REPLY_ITEM_KINDS
 MOST_DEPTH = _MOST_DEPTH
 SPOKEN_KINDS = _SPOKEN_KINDS
 
+# Typed records that carry a content which is not what the agent said: a message of a tool, the
+# caller or the system by its class name, a thought, and the AutoGen kinds that hold routing,
+# raw tool output or a structured payload.
+_NOT_SPOKEN_KINDS = frozenset(
+    (
+        "ToolMessage",
+        "HumanMessage",
+        "SystemMessage",
+        "FunctionMessage",
+        "ToolCallSummaryMessage",
+        "HandoffMessage",
+        "StructuredMessage",
+        "thought",
+    )
+)
+
 
 def is_agent_event(value: Any) -> bool:
-    """An AutoGen event (a thought, a tool call): a type ending in ``Event``, a source, a content."""
+    """A record whose content is not the agent's answer: a listed kind, or an AutoGen event."""
     kind = _field(value, "type")
-    return (
-        isinstance(kind, str)
-        and kind.endswith("Event")
-        and isinstance(_field(value, "source"), str)
-        and _has_field(value, "content")
-    )
+    if not isinstance(kind, str) or not _has_field(value, "content"):
+        return False
+    if kind in _NOT_SPOKEN_KINDS:
+        return True
+    return kind.endswith("Event") and isinstance(_field(value, "source"), str)
 
 
 # --- Reading a whole reply, for the generic wrapper. The hosted adapters do not copy this. ---
@@ -563,6 +580,8 @@ def _message_content(message: Any) -> str:
     if isinstance(message, str):
         return message
     kind = _field(message, "type")
+    if kind in ("human", "tool", "system", "user") or _said_by_another(message):
+        return ""
     if isinstance(kind, str):
         return _answer_text(
             message
@@ -613,7 +632,10 @@ def _is_empty_reply(raw: Any) -> bool:
 
 def _unreadable_record(raw: Any) -> Dict[str, Any]:
     """What was not read: the value's type name and its top-level key names, never a value."""
-    mapped = _object_mapping(raw)
+    try:
+        mapped = _object_mapping(raw)
+    except RecursionError:
+        return {"type": type(raw).__name__, "keys": []}
     if mapped is None and not isinstance(raw, (list, tuple, set)):
         mapped = getattr(raw, "__dict__", None)
     keys = (

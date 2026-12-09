@@ -63,6 +63,7 @@ STRIPPED_KEYS = [
     "reasoningContent",
 ]
 ROLES = ["assistant", "model", "user", "system", "tool", "developer"]
+AGENT_ROLES = ["assistant", "model"]  # one message of another speaker gives nothing
 MESSAGE_TYPES = [
     "ai",
     "AIMessageChunk",
@@ -229,11 +230,11 @@ def _message(rng, case, depth=0):
     case.message_like = True
     message = {}
     if rng.random() < 0.5:
-        message["role"] = rng.choice(ROLES)
+        message["role"] = rng.choice(ROLES + AGENT_ROLES * 5)
         if rng.random() < 0.2:
             message["type"] = "message"
     else:
-        message["type"] = rng.choice(MESSAGE_TYPES)
+        message["type"] = rng.choice(MESSAGE_TYPES + ["ai", "assistant"] * 5)
     pick = rng.random()
     if pick < 0.35:
         message["content"] = case.mark("answer")
@@ -481,7 +482,7 @@ def test_generated_replies_never_leak_a_non_answer_position():
             f"marker={marker}\nvalue={value!r}\ntranscript={text!r}"
         )
     assert non_empty > CASES * 0.6, f"only {non_empty} of {CASES} cases gave any text"
-    assert read_answers > CASES * 0.45, (
+    assert read_answers > CASES * 0.4, (
         f"only {read_answers} of {CASES} cases showed an answer marker"
     )
     assert elapsed < 30, f"{CASES} cases took {elapsed:.1f}s"
