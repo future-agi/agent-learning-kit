@@ -187,7 +187,10 @@ def _is_coercible_context_schema(schema: Any) -> bool:
         from pydantic import BaseModel
     except ImportError:
         return False
-    return issubclass(schema, BaseModel)
+    try:
+        return issubclass(schema, BaseModel)
+    except TypeError:  # PEP 585 generic aliases pass isinstance(..., type) on Python 3.10
+        return False
 
 
 def _takes_context(graph: Any) -> bool:

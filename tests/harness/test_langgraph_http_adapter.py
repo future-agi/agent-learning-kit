@@ -814,7 +814,14 @@ graph = GRAPH
         ("PlainContext", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
         ("TypedDictContext", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
         ("Optional[dict]", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
-        ("Context", "**kwargs", "kwargs.get('context', 'MISSING')", "Graph()", ["MISSING"]),
+        ("dict[str, int]", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
+        (
+            "Context",
+            "**kwargs",
+            "kwargs.get('context', 'MISSING')",
+            "Graph()",
+            ["MISSING"],
+        ),
         (
             "Context",
             "*, context='MISSING'",
@@ -829,6 +836,7 @@ graph = GRAPH
         "plain_class_schema",
         "typeddict_schema",
         "non_class_schema",
+        "generic_alias_schema",
         "without_context_param",
         "wrapped_binding",
     ],
@@ -872,7 +880,9 @@ def test_context_schema_passes_fresh_dict_per_turn(load, stand_in_langgraph) -> 
     assert seen[0] is not seen[1]
 
 
-def test_real_langgraph_context_schema_builds_defaults_per_turn(load, monkeypatch) -> None:
+def test_real_langgraph_context_schema_builds_defaults_per_turn(
+    load, monkeypatch
+) -> None:
     pytest.importorskip("langgraph.graph")
     langgraph_runtime = pytest.importorskip("langgraph.runtime")
     if not hasattr(langgraph_runtime, "Runtime"):
