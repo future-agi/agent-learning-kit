@@ -2182,3 +2182,169 @@ def test_hosted_agent_call_runner_runs_composed_benchmark_trial_to_graded_verdic
     assert verdict["grading_status"] == "graded"
     assert verdict["db_hash_match"] is True
     assert verdict["outputs_matched"] is True
+
+
+def _install_fake_mcp_streamable(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    exports: dict[str, Any],
+    v2_models: bool = False,
+) -> tuple[list[tuple[Any, Any]], Any]:
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    seen_sessions: list[tuple[Any, Any]] = []
+
+    class _FakeSession:
+        def __init__(self, read: Any, write: Any) -> None:
+            seen_sessions.append((read, write))
+
+        async def __aenter__(self) -> _FakeSession:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            return None
+
+        async def list_tools(self) -> Any:
+            schema = {"type": "object", "properties": {}}
+            if v2_models:
+                tool = SimpleNamespace(
+                    name="cancel_reservation",
+                    description="Cancel a reservation",
+                    input_schema=schema,
+                )
+            else:
+                tool = SimpleNamespace(
+                    name="cancel_reservation",
+                    description="Cancel a reservation",
+                    inputSchema=schema,
+                )
+            return SimpleNamespace(tools=[tool])
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            is_err = bool(arguments.get("fail"))
+            content = [SimpleNamespace(type="text", text=f"{name}:ok")]
+            if v2_models:
+                return SimpleNamespace(is_error=is_err, content=content)
+            return SimpleNamespace(isError=is_err, content=content)
+
+    fake_mcp = types.ModuleType("mcp")
+    fake_mcp.ClientSession = _FakeSession  # type: ignore[attr-defined]
+    fake_client_pkg = types.ModuleType("mcp.client")
+    fake_streamable = types.ModuleType("mcp.client.streamable_http")
+    for attr_name, attr_val in exports.items():
+        setattr(fake_streamable, attr_name, attr_val)
+    fake_client_pkg.streamable_http = fake_streamable  # type: ignore[attr-defined]
+    fake_mcp.client = fake_client_pkg  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp", fake_mcp)
+    monkeypatch.setitem(sys.modules, "mcp.client", fake_client_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.client.streamable_http", fake_streamable)
+    return seen_sessions, fake_streamable
+
+
+def test_mcp_agent_open_supports_mcp_v2_two_tuple_streamable_http_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """McpAgent works with mcp 2.x streamable_http_client (2-tuple) and snake_case Tool/CallToolResult."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from fi.alk.harness.hosted_agent import AgentSpec, McpAgent
+
+    seen_urls: list[str] = []
+
+    @asynccontextmanager
+    async def _v2_client(url: str):
+        seen_urls.append(url)
+        yield ("read-v2", "write-v2")
+
+    seen_sessions, _ = _install_fake_mcp_streamable(
+        monkeypatch, exports={"streamable_http_client": _v2_client}, v2_models=True
+    )
+
+    spec = AgentSpec.from_config({"name": "a", "instructions": "help"})
+    agent = McpAgent(spec, "http://127.0.0.1:9999/mcp", client=None)
+
+    async def _run() -> tuple[str, str]:
+        await agent.open()
+        try:
+            ok_out = await agent._call("cancel_reservation", "{}")
+            err_out = await agent._call("cancel_reservation", '{"fail": true}')
+            return ok_out, err_out
+        finally:
+            await agent.close()
+
+    ok_out, err_out = asyncio.run(_run())
+    assert seen_urls == ["http://127.0.0.1:9999/mcp"]
+    assert seen_sessions == [("read-v2", "write-v2")]
+    assert [t["function"]["name"] for t in agent._tools] == ["cancel_reservation"]
+    assert agent._tools[0]["function"]["parameters"] == {
+        "type": "object",
+        "properties": {},
+    }
+    assert ok_out == "cancel_reservation:ok"
+    assert err_out == "error: cancel_reservation:ok"
+
+
+@pytest.mark.parametrize(
+    "export_name", ["streamable_http_client", "streamablehttp_client"]
+)
+def test_mcp_agent_open_supports_mcp_v1_three_tuple_clients(
+    monkeypatch: pytest.MonkeyPatch,
+    export_name: str,
+) -> None:
+    """McpAgent handles both mcp 1.x 3-tuple exports and camelCase Tool/CallToolResult."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from fi.alk.harness.hosted_agent import AgentSpec, McpAgent
+
+    seen_urls: list[str] = []
+
+    @asynccontextmanager
+    async def _v1_client(url: str):
+        seen_urls.append(url)
+        yield ("read-v1", "write-v1", lambda: "sess-1")
+
+    seen_sessions, _ = _install_fake_mcp_streamable(
+        monkeypatch, exports={export_name: _v1_client}, v2_models=False
+    )
+
+    spec = AgentSpec.from_config({"name": "a", "instructions": "help"})
+    agent = McpAgent(spec, "http://127.0.0.1:9998/mcp", client=None)
+
+    async def _run() -> tuple[str, str]:
+        await agent.open()
+        try:
+            ok_out = await agent._call("cancel_reservation", "{}")
+            err_out = await agent._call("cancel_reservation", '{"fail": true}')
+            return ok_out, err_out
+        finally:
+            await agent.close()
+
+    ok_out, err_out = asyncio.run(_run())
+    assert seen_urls == ["http://127.0.0.1:9998/mcp"]
+    assert seen_sessions == [("read-v1", "write-v1")]
+    assert [t["function"]["name"] for t in agent._tools] == ["cancel_reservation"]
+    assert ok_out == "cancel_reservation:ok"
+    assert err_out == "error: cancel_reservation:ok"
+
+
+def test_mcp_agent_open_raises_import_error_when_streamable_client_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing streamable HTTP client symbol fails loudly with ImportError."""
+    import asyncio
+
+    from fi.alk.harness.hosted_agent import AgentSpec, McpAgent
+
+    _install_fake_mcp_streamable(monkeypatch, exports={})
+    spec = AgentSpec.from_config({"name": "a", "instructions": "help"})
+    agent = McpAgent(spec, "http://127.0.0.1:9997/mcp", client=None)
+
+    with pytest.raises(ImportError, match="streamable_http_client"):
+        asyncio.run(agent.open())

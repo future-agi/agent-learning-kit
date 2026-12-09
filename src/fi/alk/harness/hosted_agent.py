@@ -81,6 +81,33 @@ def _text(result: Any) -> str:
     )
 
 
+def _streamable_http_client() -> Any:
+    """Resolve the Streamable HTTP client across mcp 1.x and 2.x."""
+    from mcp.client import streamable_http
+
+    for name in ("streamable_http_client", "streamablehttp_client"):
+        client = getattr(streamable_http, name, None)
+        if client is not None:
+            return client
+    raise ImportError(
+        "mcp.client.streamable_http exposes neither streamable_http_client nor streamablehttp_client"
+    )
+
+
+def _tool_schema(tool: Any) -> Any:
+    schema = getattr(tool, "input_schema", None)
+    if schema is not None:
+        return schema
+    return tool.inputSchema
+
+
+def _result_is_error(result: Any) -> bool:
+    is_error = getattr(result, "is_error", None)
+    if is_error is not None:
+        return bool(is_error)
+    return bool(getattr(result, "isError", False))
+
+
 class McpAgent:
     """The conversation target `converse` drives: one agent, one world, one conversation."""
 
@@ -101,32 +128,42 @@ class McpAgent:
 
     async def open(self) -> None:
         from mcp import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
 
+        streamable_client = _streamable_http_client()
         try:
-            read, write, _ = await self._stack.enter_async_context(
-                streamablehttp_client(self._url)
+            streams = await self._stack.enter_async_context(
+                streamable_client(self._url)
             )
+            if not isinstance(streams, tuple) or len(streams) not in (2, 3):
+                raise TypeError(
+                    f"expected 2- or 3-tuple from streamable HTTP client, got {type(streams).__name__}"
+                )
+            read, write = streams[0], streams[1]
             self._session = await self._stack.enter_async_context(
                 ClientSession(read, write)
             )
             await self._session.initialize()
             listed = (await self._session.list_tools()).tools
         except Exception as exc:
+            await self._stack.aclose()
             raise CallAborted(
                 f"world_mcp_unavailable: {type(exc).__name__}", code="world_unavailable"
             ) from exc
-        self._tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": tool.name,
-                    "description": tool.description or tool.name,
-                    "parameters": tool.inputSchema,
-                },
-            }
-            for tool in listed
-        ]
+        try:
+            self._tools = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description or tool.name,
+                        "parameters": _tool_schema(tool),
+                    },
+                }
+                for tool in listed
+            ]
+        except BaseException:
+            await self._stack.aclose()
+            raise
 
     async def say(self, utterance: str) -> str:
         self._messages.append({"role": "user", "content": utterance})
@@ -166,7 +203,7 @@ class McpAgent:
         except ValueError:
             return "error: the arguments are not valid JSON"
         result = await self._session.call_tool(name, arguments)
-        return ("error: " if result.isError else "") + _text(result)
+        return ("error: " if _result_is_error(result) else "") + _text(result)
 
     async def close(self) -> None:
         await self._stack.aclose()
