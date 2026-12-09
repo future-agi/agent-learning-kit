@@ -4,6 +4,15 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Agent discovery (`fi.alk.harness.scan_walk`) and credential discovery (`fi.alk.harness.credentials`)
+  now exclude test files and folders (`tests/`, `test/`, `conftest.py`, `test_*.py`, `*_test.py`) from
+  agent candidates, drop client-only helpers inside side folders when the same project has a candidate
+  outside side folders, ignore 34 operating-system, shell and runtime environment variables (such as
+  `USER`, `HOME`, `PATH`, `SHELL` and `VIRTUAL_ENV`) instead of asking for them as credentials, infer
+  default provider API keys for unkeyed SDK clients, chat models (`ChatOpenAI`, `ChatAnthropic`) and
+  frameworks (`openai_agents`, `claude_agent_sdk`) unless an explicit `api_key=` or Vertex AI mode is
+  configured, and count distinct tool names across `@tool`/`@function_tool` decorators, module-level
+  `TOOLS`/`tools` lists and `tools=[...]` call arguments.
 - Hosted authoring tools (`finish_build`, `check_health`, `prove_scenarios`, `submit_scenario`, `edit_scenario`,
   `add_sub_goal`, `report_update`, composition/environment sealing) now run blocking proof and health checks in worker
   threads via `fi.alk.harness.progress.run_blocking_with_progress` with bounded per-call budgets and periodic
