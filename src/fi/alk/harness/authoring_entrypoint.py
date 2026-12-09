@@ -472,7 +472,9 @@ def _certify_only(args: argparse.Namespace) -> int:
                 ),
             )
         )
-    except RuntimeValidationError:
+    except RuntimeValidationError as exc:
+        if exc.failure is not None:
+            write_failure_file(exc.failure, output)
         raise
     except Exception as exc:
         raise RuntimeValidationError(
@@ -940,11 +942,19 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     source_free_provider = source_kind == "provider"
 
     async def runtime_readiness(candidate_job, source, authoring):
-        from .authoring_runtime_validation import validate_and_repair
-
-        await validate_and_repair(
-            candidate_job, source, authoring, readiness_only=True
+        from .authoring_runtime_validation import (
+            RuntimeValidationError,
+            validate_and_repair,
         )
+
+        try:
+            await validate_and_repair(
+                candidate_job, source, authoring, readiness_only=True
+            )
+        except RuntimeValidationError as exc:
+            if exc.failure is not None:
+                write_failure_file(exc.failure, authoring)
+            raise
 
     namespace = argparse.Namespace(
         path=str(args.source.resolve()),
@@ -1003,7 +1013,10 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 if reviewer is not None:
                     reviewer.join()
             if status == 0 and validate_runtime:
-                from .authoring_runtime_validation import validate_and_repair
+                from .authoring_runtime_validation import (
+                    RuntimeValidationError,
+                    validate_and_repair,
+                )
 
                 _persist_authored_scenario_count(args.job, job, args.output.resolve())
                 runtime_job = HarnessJob.model_validate_json(args.job.read_text())
@@ -1011,14 +1024,19 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                     (args.output / "provider-import-profile.json").write_text(
                         json.dumps(profile) + "\n", encoding="utf-8"
                     )
-                asyncio.run(
-                    validate_and_repair(
-                        runtime_job,
-                        args.source.resolve(),
-                        args.output.resolve(),
-                        deadline_at=build_deadline(args, started),
+                try:
+                    asyncio.run(
+                        validate_and_repair(
+                            runtime_job,
+                            args.source.resolve(),
+                            args.output.resolve(),
+                            deadline_at=build_deadline(args, started),
+                        )
                     )
-                )
+                except RuntimeValidationError as exc:
+                    if exc.failure is not None:
+                        write_failure_file(exc.failure, args.output.resolve())
+                    raise
                 # A fresh build shows each case's verdict from the live runtime it was just played on.
                 _prove_scenarios(args.output.resolve(), None, stage="build")
         finally:

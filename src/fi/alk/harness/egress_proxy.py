@@ -151,6 +151,8 @@ class EgressProxy:
         self.allowed = tuple(allowed)
         self.door = WorldDoor(_Refused(), log, _Refused()) if log is not None else None
         self.tools_by_host = {key.lower(): value for key, value in (tools_by_host or {}).items()}
+        self._blocked_lock = threading.Lock()
+        self._blocked_hosts: list[str] = []
         self.server = _Server(("127.0.0.1", 0), _handler(self))
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -173,6 +175,11 @@ class EgressProxy:
         }
 
     def refuse(self, host: str, method: str) -> None:
+        normalized = host.strip().strip("[]").lower().rstrip(".")
+        if normalized:
+            with self._blocked_lock:
+                if normalized not in self._blocked_hosts:
+                    self._blocked_hosts.append(normalized)
         if self.door is None:
             return
         tool = self.tools_by_host.get(host.lower())
@@ -182,6 +189,14 @@ class EgressProxy:
             REFUSAL_CODE,
             f"{host} is outside the test world",
         )
+
+    def blocked_hosts(self) -> tuple[str, ...]:
+        with self._blocked_lock:
+            return tuple(self._blocked_hosts)
+
+    def clear_blocked(self) -> None:
+        with self._blocked_lock:
+            self._blocked_hosts.clear()
 
     def close(self) -> None:
         self.server.shutdown()

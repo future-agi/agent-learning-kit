@@ -722,6 +722,7 @@ class FailureCause(str, Enum):
     # A process the agent depends on, not the agent, was not ready in time. Its name stays out:
     # the manifest the user wrote names it.
     DEPENDENCY_NOT_READY_IN_TIME = "dependency_not_ready_in_time"
+    EGRESS_BLOCKED = "egress_blocked"
 
 
 class FailureOwner(str, Enum):

@@ -302,11 +302,13 @@ class CallAborted(RuntimeError):
         partial: CallOutcome | None = None,
         marker: str | None = None,
         code: str = "call_failed",
+        blocked_hosts: tuple[str, ...] = (),
     ) -> None:
         super().__init__(message)
         self.partial = partial
         self.marker = marker
         self.code = code
+        self.blocked_hosts = tuple(blocked_hosts)
 
 
 USER_CANCELED = "user_canceled"
@@ -520,6 +522,7 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     "target_agent_failed": FailureDomain.AGENT,
     "target_agent_stalled": FailureDomain.AGENT,
     "target_agent_tool_failed": FailureDomain.AGENT,
+    "egress_blocked": FailureDomain.AGENT,
     "simulator_stalled": FailureDomain.SIMULATOR,
     "driver_crashed": FailureDomain.SIMULATOR,
     # The person stopped the run: never retried, never scored, never infrastructure.

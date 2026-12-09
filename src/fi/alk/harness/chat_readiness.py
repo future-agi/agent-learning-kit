@@ -15,6 +15,15 @@ from fi.simulate.agent.wrapper import AgentInput
 
 from .chat_transport import create_chat_wrapper
 from .diagnostics import HarnessDiagnostic
+from .egress_failure import (
+    call_error_texts,
+    detect_blocked_egress_hosts,
+    effective_egress_allowed_hosts,
+    egress_blocked_diagnostic,
+    egress_blocked_failure,
+    runtime_endpoint_hosts,
+    runtime_proxy_blocked_hosts,
+)
 from .job import FailureCause, HarnessStage
 from .tool_routing import received_calls, record_tool_routing, world_call_log
 from .world.runtime import graded_calls, trace_row
@@ -110,6 +119,8 @@ async def probe_chat_ingress(
     scenario_key=None,
     timeout=120.0,
     local_auth_values=None,
+    job=None,
+    runtime=None,
 ):
     from .authoring_runtime_validation import RuntimeValidationError
 
@@ -187,6 +198,29 @@ async def probe_chat_ingress(
                 detail = (
                     f"{detail}\n<untrusted_response>\n{excerpt}\n</untrusted_response>"
                 )
+            blocked_hosts = detect_blocked_egress_hosts(
+                allowed_hosts=effective_egress_allowed_hosts(job),
+                proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+                world_hosts=runtime_endpoint_hosts(runtime),
+                texts=(detail, trace.get("error"), excerpt),
+            )
+            if blocked_hosts:
+                egress_failure = egress_blocked_failure(
+                    blocked_hosts, stage=HarnessStage.VALIDATING_ENVIRONMENT
+                )
+                diagnostic = egress_blocked_diagnostic(
+                    blocked_hosts,
+                    stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                    component="chat_ingress",
+                )
+                receipt["diagnostic"] = diagnostic.model_dump(mode="json")
+                raise RuntimeValidationError(
+                    "environment",
+                    egress_failure.message,
+                    diagnostics=(diagnostic,),
+                    cause=FailureCause.EGRESS_BLOCKED,
+                    failure=egress_failure,
+                )
             diagnostic = HarnessDiagnostic.create(
                 stage=HarnessStage.CONNECTING_AGENT,
                 component="chat_ingress",
@@ -204,6 +238,29 @@ async def probe_chat_ingress(
     except RuntimeValidationError:
         raise
     except Exception as exc:
+        blocked_hosts = detect_blocked_egress_hosts(
+            allowed_hosts=effective_egress_allowed_hosts(job),
+            proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+            world_hosts=runtime_endpoint_hosts(runtime),
+            texts=(str(exc),),
+        )
+        if blocked_hosts:
+            egress_failure = egress_blocked_failure(
+                blocked_hosts, stage=HarnessStage.VALIDATING_ENVIRONMENT
+            )
+            diagnostic = egress_blocked_diagnostic(
+                blocked_hosts,
+                stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                component="chat_ingress",
+            )
+            receipt["diagnostic"] = diagnostic.model_dump(mode="json")
+            raise RuntimeValidationError(
+                "environment",
+                egress_failure.message,
+                diagnostics=(diagnostic,),
+                cause=FailureCause.EGRESS_BLOCKED,
+                failure=egress_failure,
+            ) from exc
         diagnostic = HarnessDiagnostic.create(
             stage=HarnessStage.CONNECTING_AGENT,
             component="chat_ingress",
@@ -332,7 +389,40 @@ async def probe_chat_workflow(
         "artifacts": artifacts.paths,
     }
 
-    def failure(code, message, cause=None):
+    observed_calls: tuple = ()
+
+    def failure(code, message, cause=None, extra_blocked_hosts=()):
+        blocked_hosts = detect_blocked_egress_hosts(
+            allowed_hosts=effective_egress_allowed_hosts(job),
+            proxy_blocked_hosts=(
+                *extra_blocked_hosts,
+                *runtime_proxy_blocked_hosts(runtime),
+            ),
+            world_hosts=runtime_endpoint_hosts(runtime),
+            texts=(
+                str(message),
+                artifacts.trace.get("error"),
+                artifacts.trace.get("response_excerpt"),
+                *call_error_texts(observed_calls),
+            ),
+        )
+        if blocked_hosts:
+            egress_failure = egress_blocked_failure(
+                blocked_hosts, stage=HarnessStage.VALIDATING_ENVIRONMENT
+            )
+            diagnostic = egress_blocked_diagnostic(
+                blocked_hosts,
+                stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                component="chat_ingress",
+            )
+            receipt["diagnostic"] = diagnostic.model_dump(mode="json")
+            return RuntimeValidationError(
+                "environment",
+                egress_failure.message,
+                diagnostics=(diagnostic,),
+                cause=FailureCause.EGRESS_BLOCKED,
+                failure=egress_failure,
+            )
         detail = sanitize_diagnostic(str(message), redactions)[:4000]
         if artifacts.transcript:
             detail += "\n<untrusted_transcript>\n" + artifacts.transcript[:6000] + "\n</untrusted_transcript>"
@@ -393,6 +483,7 @@ async def probe_chat_workflow(
         since = time.time()
         async with asyncio.timeout(timeout):
             outcome = await runner.run(scenario, runtime)
+        observed_calls = tuple(outcome.calls)
         graded = graded_calls(outcome.calls)
         receipt["tool_call_count"] = len(graded)
         receipt["turns"] = outcome.turns
@@ -441,12 +532,14 @@ async def probe_chat_workflow(
         ) from exc
     except CallAborted as exc:
         if exc.partial is not None:
+            observed_calls = tuple(exc.partial.calls)
             receipt["tool_call_count"] = len(graded_calls(exc.partial.calls))
             receipt["turns"] = exc.partial.turns
         raise failure(
             _failure_code(artifacts.trace),
             str(exc),
             cause=_chat_target_cause(artifacts.trace),
+            extra_blocked_hosts=getattr(exc, "blocked_hosts", ()),
         ) from exc
     except asyncio.CancelledError as exc:
         receipt["status"] = "cancelled"

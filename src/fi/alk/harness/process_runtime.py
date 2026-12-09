@@ -237,6 +237,7 @@ class EnvironmentRuntime(BaseModel):
     there for logging only, not carried onto each world's own record."""
 
     _local_auth_values: dict[str, str] = PrivateAttr(default_factory=dict)
+    _egress_proxy: EgressProxy | None = PrivateAttr(default=None)
 
     runtime_id: str
     world_index: int = Field(ge=0)
@@ -8046,6 +8047,22 @@ class ProcessRuntimeProvider:
         self._degrade_ledger: list[dict[str, JsonValue]] = []
         self._retained_scan_ports: set[int] = set()
         self._frozen_port_plan: PortPlan | None = None
+        self._last_blocked_egress_hosts: tuple[str, ...] = ()
+
+    def blocked_egress_hosts(self, world_index: int | None = None) -> tuple[str, ...]:
+        """Hosts refused by the local EgressProxy during this attempt (survives close())."""
+        if self._context is not None and self._context.egress_proxies:
+            proxies = (
+                [self._context.egress_proxies[world_index]]
+                if world_index is not None and world_index in self._context.egress_proxies
+                else list(self._context.egress_proxies.values())
+                if world_index is None
+                else []
+            )
+            hosts = [host for proxy in proxies for host in proxy.blocked_hosts()]
+            if hosts:
+                return tuple(dict.fromkeys(hosts))
+        return self._last_blocked_egress_hosts if world_index is None else ()
 
     async def provision(
         self,
@@ -8448,6 +8465,7 @@ class ProcessRuntimeProvider:
             if not is_digest_rebuild:
                 self._degrade_ledger = []
                 self._retained_scan_ports = set()
+                self._last_blocked_egress_hosts = ()
 
             # STAGE 1 — admission clamp (C2 §2). W′ from runtime-observed resources, declared
             # fallback; never raises. Ledger `resource_limited` iff admission ITSELF clamps below
@@ -9122,6 +9140,9 @@ class ProcessRuntimeProvider:
         self._runtimes[world_index]._local_auth_values = dict(
             self._context.local_auth_values.get(world_index, {})
         )
+        self._runtimes[world_index]._egress_proxy = self._context.egress_proxies.get(
+            world_index
+        )
 
     def _control_metadata(self, world_index: int) -> dict[str, Any]:
         """Per-world facts the CallRunner needs, surfaced on `EnvironmentRuntime.metadata`:
@@ -9359,6 +9380,9 @@ class ProcessRuntimeProvider:
                 "reset() called before provision()",
             )
         world_index = runtime.world_index
+        existing_proxy = self._context.egress_proxies.get(world_index)
+        if existing_proxy is not None:
+            existing_proxy.clear_blocked()
         self._ensure_job_shared_handles_alive(
             current_world_index=world_index
         )  # N11/Q7.
@@ -9403,6 +9427,7 @@ class ProcessRuntimeProvider:
         if current is None:
             current = runtime
             self._runtimes[world_index] = current
+        current._egress_proxy = self._context.egress_proxies.get(world_index)
         if not sentinel_ok:
             current.state = RuntimeState.UNHEALTHY
             return
@@ -9559,11 +9584,21 @@ class ProcessRuntimeProvider:
         if self._context:
             self._context.local_auth_values.clear()
             self._context.local_auth_redactions.clear()
+            blocked_snapshot = tuple(
+                dict.fromkeys(
+                    host
+                    for proxy in self._context.egress_proxies.values()
+                    for host in proxy.blocked_hosts()
+                )
+            )
+            if blocked_snapshot:
+                self._last_blocked_egress_hosts = blocked_snapshot
             for proxy in self._context.egress_proxies.values():
                 proxy.close()
             self._context.egress_proxies.clear()
         for runtime in self._runtimes.values():
             runtime._local_auth_values.clear()
+            runtime._egress_proxy = None
         self._job_shared_handles = {}
         self._world_handles = {}
         self._runtimes = {}

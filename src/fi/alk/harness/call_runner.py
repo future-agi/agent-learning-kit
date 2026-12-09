@@ -70,6 +70,14 @@ from fi.simulate.simulation.call_actors import (
 
 from .actor_dispatch import ActorDispatcher, DoorActs, build_dispatcher, with_acts, world_summary
 from .actor_meter import ActorMeter
+from .egress_failure import (
+    call_error_texts,
+    detect_blocked_egress_hosts,
+    effective_egress_allowed_hosts,
+    egress_blocked_message,
+    runtime_endpoint_hosts,
+    runtime_proxy_blocked_hosts,
+)
 from .world_door import (
     logged_ok,
     logged_outcome,
@@ -5448,6 +5456,30 @@ class CallRunnerImpl:
             if facts:
                 # Both facts reach the receipt; the precedence that chose the code is unchanged.
                 reason = f"{reason}; " + "; ".join(facts)
+            blocked_hosts = detect_blocked_egress_hosts(
+                allowed_hosts=effective_egress_allowed_hosts(self._context.job),
+                proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+                action_log=action_log or (),
+                world_hosts=runtime_endpoint_hosts(runtime),
+                texts=(
+                    reason,
+                    case.failure.message if case.failure is not None else None,
+                    *call_error_texts(base.calls),
+                ),
+            )
+            if blocked_hosts:
+                from .job import HarnessStage
+
+                await record_voice_usage(
+                    outcome="failed",
+                    failure_domain=failure_domain_for_code(EGRESS_BLOCKED),
+                )
+                raise CallAborted(
+                    egress_blocked_message(blocked_hosts, stage=HarnessStage.RUNNING),
+                    partial=base,
+                    code=EGRESS_BLOCKED,
+                    blocked_hosts=blocked_hosts,
+                )
             attributed = _attributed_stall(case)
             if attributed is not None:
                 code, reason = attributed
@@ -5480,6 +5512,31 @@ class CallRunnerImpl:
                 partial=base,
                 marker=marker,
             )
+
+        if (
+            not self._context.readiness_probe
+            and (bool(base.unmeasured) or bool(base.missing_evidence))
+        ):
+            blocked_hosts = detect_blocked_egress_hosts(
+                allowed_hosts=effective_egress_allowed_hosts(self._context.job),
+                proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+                action_log=action_log or (),
+                world_hosts=runtime_endpoint_hosts(runtime),
+                texts=call_error_texts(base.calls),
+            )
+            if blocked_hosts:
+                from .job import HarnessStage
+
+                await record_voice_usage(
+                    outcome="failed",
+                    failure_domain=failure_domain_for_code(EGRESS_BLOCKED),
+                )
+                raise CallAborted(
+                    egress_blocked_message(blocked_hosts, stage=HarnessStage.RUNNING),
+                    partial=base,
+                    code=EGRESS_BLOCKED,
+                    blocked_hosts=blocked_hosts,
+                )
 
         await record_voice_usage(
             outcome="failed" if is_silent_agent else "completed",

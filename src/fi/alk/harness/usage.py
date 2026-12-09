@@ -34,6 +34,7 @@ _FAILURE_DOMAINS_BY_CODE = {
     "world_unavailable": FailureDomain.ENVIRONMENT,
     "target_agent_stalled": FailureDomain.AGENT,
     "target_agent_tool_failed": FailureDomain.AGENT,
+    "egress_blocked": FailureDomain.AGENT,
     "simulator_stalled": FailureDomain.SIMULATOR,
     "driver_crashed": FailureDomain.SIMULATOR,
     "evidence_missing": FailureDomain.SIMULATOR,

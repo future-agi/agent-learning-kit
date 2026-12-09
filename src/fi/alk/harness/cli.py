@@ -1117,12 +1117,13 @@ async def _auto(args: argparse.Namespace) -> int:
         try:
             await readiness(job, source, destination)
         except RuntimeValidationError as exc:
+            carried = getattr(exc, "failure", None)
             emit(
                 "harness.stage.failed",
                 "runtime_readiness",
                 status=1,
-                code=f"generic_{exc.phase}_validation_failed",
-                detail=str(exc),
+                code=carried.code if carried is not None else f"generic_{exc.phase}_validation_failed",
+                detail=carried.message if carried is not None else str(exc),
             )
             raise
         return 0

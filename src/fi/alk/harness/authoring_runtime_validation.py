@@ -37,6 +37,13 @@ from . import (
     process_runtime,
     tool_routing,
 )
+from .egress_failure import (
+    detect_blocked_egress_hosts,
+    effective_egress_allowed_hosts,
+    egress_blocked_diagnostic,
+    egress_blocked_failure,
+    runtime_endpoint_hosts,
+)
 from .contract import AgentContract
 from .prove import JUDGED_CODES
 from .world.snapshot import world_state_digest
@@ -46,7 +53,7 @@ from .generated_runtime import installed_frameworks
 from .privilege import isolation_mode
 
 if TYPE_CHECKING:
-    from .job import FailureCause
+    from .job import FailureCause, HarnessFailure
     from .source_model import SourceModel
     from .world_ir import WorldIR
 
@@ -673,11 +680,13 @@ class RuntimeValidationError(RuntimeError):
         *,
         diagnostics=(),
         cause: FailureCause | None = None,
+        failure: HarnessFailure | None = None,
     ):
         self.phase = phase
         self.diagnostics = tuple(diagnostics)
         # The closed reason a reader without access to guest text gets; None when unknown.
         self.cause = cause
+        self.failure = failure
         self.process_evidence = ""
         self.target_process_evidence = ""
         super().__init__(detail)
@@ -783,6 +792,8 @@ async def _probe_runtime_readiness(
                 local_auth_values=getattr(runtime, "_local_auth_values", None),
                 tools=_tools(contract) if interface.include_tools else (),
                 timeout=agent_chat_timeout_seconds(job) or _chat_target_timeout_seconds(),
+                job=job,
+                runtime=runtime,
             )
         finally:
             try:
@@ -813,17 +824,19 @@ async def _probe_runtime_readiness(
 def _prepare_runtime_work(job, work: Path, secrets_path: Path, *, local_runtime: bool) -> Path:
     """Lay out a disposable runtime workspace: the job's sizes and a private copy of the secrets."""
     runtime = getattr(job, "runtime", None)
-    (work / "job.json").write_text(
-        json.dumps(
-            {
-                "job_id": getattr(job, "job_id", ""),
-                "runtime": {
-                    "cpu_units": getattr(runtime, "cpu_units", 1),
-                    "memory_mb": getattr(runtime, "memory_mb", 512),
-                }
-            }
-        )
-    )
+    job_payload: dict[str, Any] = {
+        "job_id": getattr(job, "job_id", ""),
+        "runtime": {
+            "cpu_units": getattr(runtime, "cpu_units", 1),
+            "memory_mb": getattr(runtime, "memory_mb", 512),
+        },
+    }
+    metadata = getattr(job, "metadata", None)
+    if isinstance(metadata, Mapping) and "egress_allowed_hosts" in metadata:
+        job_payload["metadata"] = {
+            "egress_allowed_hosts": metadata["egress_allowed_hosts"]
+        }
+    (work / "job.json").write_text(json.dumps(job_payload))
     if local_runtime:
         # Child processes drop to svc-* identities. They need search permission on the
         # disposable workspace parent in order to reach their individually chowned trees;
@@ -982,6 +995,8 @@ async def validate_once(
         )
         started = time.monotonic()
         phase = "runtime"
+        world_hosts: tuple[str, ...] = ()
+        egress_sensitive = False
         try:
             bundle = work / "bundle"
             if not readiness_only:
@@ -1014,10 +1029,12 @@ async def validate_once(
             from .bundle_v2 import RuntimeKindV2
             if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
                 from .compose_integration import validate_native
+                egress_sensitive = True
                 return await validate_native(job=job, source=source, authoring=authoring,
                     bundle=bundle, manifest=manifest, work=work, values=target_secret_values,
                     redactions=redaction_values, executor=executor, readiness_only=readiness_only)
 
+            egress_sensitive = True
             runtimes = await provider.provision(
                 manifest,
                 source=source,
@@ -1025,6 +1042,14 @@ async def validate_once(
                 work_directory=work,
                 instances=validation_parallelism,
             )
+            world_hosts = tuple(
+                dict.fromkeys(
+                    host
+                    for item in runtimes
+                    for host in runtime_endpoint_hosts(item)
+                )
+            )
+            egress_sensitive = False
             if review is not None:
                 # Only the source data review, against this world, while scenarios are written.
                 await provider.reset(runtimes[0], work_directory=work)
@@ -1110,11 +1135,13 @@ async def validate_once(
             factory = ProcessWorldFactory(work, bundle)
             runtime = runtimes[0]
             if readiness_only:
+                egress_sensitive = True
                 await _probe_runtime_readiness(
                     job=job, source=source, authoring=authoring, manifest=manifest,
                     contract=contract, provider=provider, runtime=runtime, factory=factory,
                     work=work, values=target_secret_values, redactions=redaction_values,
                 )
+                egress_sensitive = False
                 return 0
             lanes = len(runtimes) or 1
             phase = "scenarios"
@@ -1320,6 +1347,7 @@ async def validate_once(
                     document = _with_scenario_edits(
                         _scenario_document(bundle, source_key), job.metadata, source_key
                     )
+                    egress_sensitive = True
                     if getattr(representative, "requires_tool_evidence", False):
                         await probe_chat_workflow(
                             job=job, source=source, bundle=bundle, authoring=authoring,
@@ -1346,6 +1374,8 @@ async def validate_once(
                             tools=_tools(contract) if interface.include_tools else (),
                             scenario_id=representative.scenario_id,
                             timeout=agent_chat_timeout_seconds(job) or _chat_target_timeout_seconds(),
+                            job=job,
+                            runtime=runtime,
                         )
                         # A test message can call tools too; then ask for the rest.
                         try:
@@ -1363,6 +1393,7 @@ async def validate_once(
                             reported=called,
                             bundle=bundle,
                         )
+                    egress_sensitive = False
                     # Whichever conversation qualified the agent, each tool it did not show is asked once.
                     await tool_routing.request_uncovered_tools(
                         interface=interface,
@@ -1541,8 +1572,8 @@ async def validate_once(
                 ),
                 diagnostics=exc.diagnostics,
                 cause=exc.cause,
+                failure=exc.failure,
             )
-            raise validation_error from None
         except Exception as exc:
             if "CERTIFICATE_VERIFY_FAILED" in str(exc):
                 # Generated data cannot repair the infrastructure trust store.
@@ -1554,39 +1585,77 @@ async def validate_once(
                 ),
                 diagnostics=tuple(getattr(exc, "diagnostics", ())),
                 cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
+                failure=getattr(exc, "failure", None),
             )
-            raise validation_error from None
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
             await provider.close(work_directory=work)
-            if validation_error is not None:
-                from .process_diagnostics import retained_process_evidence
+        if validation_error is not None:
+            from .process_diagnostics import retained_process_evidence
 
-                try:
-                    # The listed files in the agent's source, walked once a run (and only when
-                    # it fails), masked out of every log the repair model reads. If the walk
-                    # itself fails, no log goes to the model.
-                    source_masks = await _source_masks(source)
-                    validation_error.process_evidence = retained_process_evidence(
-                        process_logs, logs_before, redaction_values, masks=source_masks
+            raw_process_evidence = ""
+            try:
+                raw_process_evidence = retained_process_evidence(
+                    process_logs, logs_before, redaction_values
+                )
+            except OSError:
+                raw_process_evidence = ""
+
+            if validation_error.failure is None and egress_sensitive:
+                proxy_blocked = (
+                    provider.blocked_egress_hosts()
+                    if hasattr(provider, "blocked_egress_hosts")
+                    else ()
+                )
+                blocked_hosts = detect_blocked_egress_hosts(
+                    allowed_hosts=effective_egress_allowed_hosts(job),
+                    proxy_blocked_hosts=proxy_blocked,
+                    world_hosts=world_hosts,
+                    texts=(str(validation_error), raw_process_evidence),
+                )
+                if blocked_hosts:
+                    from .job import FailureCause, HarnessStage
+
+                    egress_failure = egress_blocked_failure(
+                        blocked_hosts, stage=HarnessStage.VALIDATING_ENVIRONMENT
                     )
-                    control_service = (
-                        getattr(manifest.runtime, "control_service", None)
-                        if manifest is not None else None
+                    diagnostic = egress_blocked_diagnostic(
+                        blocked_hosts, stage=HarnessStage.VALIDATING_ENVIRONMENT
                     )
-                    if control_service:
-                        validation_error.target_process_evidence = retained_process_evidence(
-                            process_logs, logs_before, redaction_values,
-                            process_name=control_service, masks=source_masks,
-                        )
-                except _SourceMasksUnavailable:
-                    pass  # logged where the walk failed
-                except OSError as exc:
-                    logger.warning(
-                        "process evidence withheld from the repair (%s)",
-                        type(exc).__name__,
-                        exc_info=True,
+                    validation_error = RuntimeValidationError(
+                        "environment",
+                        egress_failure.message,
+                        diagnostics=(diagnostic,),
+                        cause=FailureCause.EGRESS_BLOCKED,
+                        failure=egress_failure,
                     )
+
+            try:
+                # The listed files in the agent's source, walked once a run (and only when
+                # it fails), masked out of every log the repair model reads. If the walk
+                # itself fails, no log goes to the model.
+                source_masks = await _source_masks(source)
+                validation_error.process_evidence = retained_process_evidence(
+                    process_logs, logs_before, redaction_values, masks=source_masks
+                )
+                control_service = (
+                    getattr(manifest.runtime, "control_service", None)
+                    if manifest is not None else None
+                )
+                if control_service:
+                    validation_error.target_process_evidence = retained_process_evidence(
+                        process_logs, logs_before, redaction_values,
+                        process_name=control_service, masks=source_masks,
+                    )
+            except _SourceMasksUnavailable:
+                pass  # logged where the walk failed
+            except OSError as exc:
+                logger.warning(
+                    "process evidence withheld from the repair (%s)",
+                    type(exc).__name__,
+                    exc_info=True,
+                )
+            raise validation_error from None
 
 
 logger = logging.getLogger(__name__)

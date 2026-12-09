@@ -46,6 +46,11 @@ from .actors import ACTOR_RULES_FILE, ACTORS_FILE
 from .backends import GOOGLE_ADK_APPROVAL_ENV
 from .bundle_v2 import BUNDLE_V2_MANIFEST, BundleV2Error, EnvironmentBundleV2, RuntimeKindV2, load_bundle_v2
 from .compose_broker import BrokerError, ComposeBrokerClient
+from .egress_failure import (
+    detect_blocked_egress_hosts,
+    effective_egress_allowed_hosts,
+    egress_blocked_failure,
+)
 from .framework_detection import FrameworkFolders, framework_folders_for
 from .hosted_compose_bootstrap import initialize_hosted_compose
 from .source_folder import folder_failure, non_github_folder_failure
@@ -2845,6 +2850,27 @@ async def run_job(
             if adapter.is_fenced:
                 await _bounded_close()
                 return EXIT_FENCED
+            blocked_hosts = detect_blocked_egress_hosts(
+                allowed_hosts=effective_egress_allowed_hosts(job),
+                proxy_blocked_hosts=(
+                    provider.blocked_egress_hosts()
+                    if hasattr(provider, "blocked_egress_hosts")
+                    else ()
+                ),
+                texts=(str(exc),),
+            )
+            if blocked_hosts:
+                egress_failure = egress_blocked_failure(
+                    blocked_hosts, stage=HarnessStage.BUILDING_ENVIRONMENT
+                )
+                return await _fail(
+                    domain=egress_failure.domain,
+                    fail_stage=egress_failure.stage,
+                    code=egress_failure.code,
+                    message=egress_failure.message,
+                    retryable=egress_failure.retryable,
+                    details=egress_failure.details,
+                )
             return await _fail(
                 domain=_process_runtime_error_domain(exc),
                 fail_stage=HarnessStage.BUILDING_ENVIRONMENT,

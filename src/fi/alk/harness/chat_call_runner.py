@@ -20,7 +20,16 @@ from fi.simulate.agent.wrapper import AgentInput
 from fi.simulate.agent.wrappers.http import HTTPAgentWrapper, HTTPCallFailure
 
 from .actors import as_played
-from .job import job_actors_switch
+from .egress_failure import (
+    EGRESS_BLOCKED,
+    call_error_texts,
+    detect_blocked_egress_hosts,
+    effective_egress_allowed_hosts,
+    egress_blocked_message,
+    runtime_endpoint_hosts,
+    runtime_proxy_blocked_hosts,
+)
+from .job import HarnessStage, job_actors_switch
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
@@ -1224,6 +1233,7 @@ class HostedChatCallRunner:
         started = datetime.now(timezone.utc)
         transcript: Transcript | None = None
         failure: CallAborted | None = None
+        http_trace: dict[str, Any] = {}
         _clear_file_tool_calls(runtime)
         acting: asyncio.Task[None] | None = None
         deadline_notices: list[dict[str, Any]] = []
@@ -1315,6 +1325,8 @@ class HostedChatCallRunner:
             transcript = partial or Transcript()
             trace = getattr(exc, "trace", None)
             if trace is not None:
+                if isinstance(trace, Mapping):
+                    http_trace = dict(trace)
                 await self._adapter.upload_artifact(
                     json.dumps(trace, sort_keys=True).encode("utf-8"),
                     kind=ArtifactKind.TRACE,
@@ -1535,6 +1547,33 @@ class HostedChatCallRunner:
                 **(dispatcher.briefs if dispatcher is not None else {}),
             },
         )
+        if (
+            (failure is not None and failure.code != "user_canceled")
+            or (
+                failure is None
+                and not self._context.readiness_probe
+                and (bool(outcome.unmeasured) or bool(outcome.missing_evidence))
+            )
+        ):
+            blocked_hosts = detect_blocked_egress_hosts(
+                allowed_hosts=effective_egress_allowed_hosts(self._context.job),
+                proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+                action_log=trial_log or (),
+                world_hosts=runtime_endpoint_hosts(runtime),
+                texts=(
+                    str(failure) if failure is not None else "",
+                    http_trace.get("error"),
+                    http_trace.get("response_excerpt"),
+                    *call_error_texts(calls),
+                ),
+            )
+            if blocked_hosts:
+                failure = CallAborted(
+                    egress_blocked_message(blocked_hosts, stage=HarnessStage.RUNNING),
+                    code=EGRESS_BLOCKED,
+                    partial=outcome,
+                    blocked_hosts=blocked_hosts,
+                )
         if failure is not None and failure.code == "user_canceled":
             outcome = replace(outcome, stop_reason="user_canceled")
         if failure is not None:
