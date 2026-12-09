@@ -2634,9 +2634,27 @@ def create_app(
             },
         )
 
+    @app.middleware("http")
+    async def _reject_when_isolation_unavailable(request: Request, call_next):
+        if request.url.path != "/health" and isolation_state() == "unavailable":
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": {
+                        "error": "isolation_unavailable",
+                        "message": "this sandbox cannot isolate the agent",
+                    }
+                },
+            )
+        return await call_next(request)
+
     @app.get("/health")
     async def health() -> dict[str, str]:
-        return {"status": "ok", "provider": "local-process"}
+        return {
+            "status": "ok",
+            "provider": "local-process",
+            "isolation": isolation_state(),
+        }
 
     @app.post(
         "/v1/environment-sources",
@@ -2959,6 +2977,15 @@ class _ServedReleases:
         return self._served().grade(episode)
 
 
+def isolation_state() -> str:
+    """per_user, fixed_user, or unavailable: isolation was required and not established."""
+    from .privilege import ISOLATION_ENV, IsolationMode, isolation_mode
+
+    if os.environ.get(ISOLATION_ENV) == "required" and isolation_mode() is not IsolationMode.PER_USER:
+        return "unavailable"
+    return isolation_mode().value
+
+
 app = create_app()
 
 
@@ -2975,6 +3002,16 @@ def main() -> None:
             "on this machine, including the agent under test, can submit jobs and read "
             "this server's values"
         )
+
+    from .privilege import IsolationUnavailable, drop_ambient_capabilities, establish_isolation
+
+    try:
+        establish_isolation()
+    except IsolationUnavailable as exc:
+        # Serve /health only, so the platform learns why at once instead of timing out the boot. Clear the
+        # ambient capability set first, as defence in depth for anything this server might still start.
+        print(f"IsolationUnavailable: {exc}", file=sys.stderr)
+        drop_ambient_capabilities()
 
     import uvicorn
 

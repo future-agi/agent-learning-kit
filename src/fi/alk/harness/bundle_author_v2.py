@@ -70,7 +70,11 @@ from .bundle_v2 import (
 )
 from .contract import (
     _CHANNEL_WORKER_ID,
+    COMMAND_INPUT_FILE_PLACEHOLDER,
+    COMMAND_MESSAGE_PLACEHOLDER,
     AgentContract,
+    CommandInput,
+    CommandInputMode,
     DataStore,
     Runtime,
     RuntimeConfigFile,
@@ -2512,6 +2516,41 @@ def _submitted_command(process: SourceProcess, command: list[str]) -> list[str]:
     return normalized
 
 
+def _subprocess_adapter_environment(
+    command: list[str], command_input: CommandInput | None
+) -> dict[str, str]:
+    """Compile sealed command argv and input spec without leaving ``{{...}}`` tokens in env."""
+    if command_input is None or command_input.mode is CommandInputMode.STDIN_JSON:
+        return {"ALK_SUBPROCESS_COMMAND": json.dumps(command)}
+    if command_input.mode is CommandInputMode.STDIN_TEXT:
+        return {
+            "ALK_SUBPROCESS_COMMAND": json.dumps(command),
+            "ALK_SUBPROCESS_INPUT": json.dumps({"mode": CommandInputMode.STDIN_TEXT.value}),
+        }
+    placeholder = (
+        COMMAND_INPUT_FILE_PLACEHOLDER
+        if command_input.mode is CommandInputMode.TEMP_FILE
+        else COMMAND_MESSAGE_PLACEHOLDER
+    )
+    matched_indices = [index for index, token in enumerate(command) if token == placeholder]
+    if len(matched_indices) != 1 or matched_indices[0] < 1:
+        raise BundleAuthorError(
+            f"runtime_command_input_placeholder_invalid: expected one non-launcher {placeholder}"
+        )
+    arg_index = matched_indices[0]
+    base_command = [*command[:arg_index], *command[arg_index + 1 :]]
+    input_spec: dict[str, Any] = {
+        "mode": command_input.mode.value,
+        "arg_index": arg_index,
+    }
+    if command_input.mode is CommandInputMode.TEMP_FILE:
+        input_spec["filename"] = command_input.resolved_filename
+    return {
+        "ALK_SUBPROCESS_COMMAND": json.dumps(base_command),
+        "ALK_SUBPROCESS_INPUT": json.dumps(input_spec),
+    }
+
+
 def _managed_world_db() -> ManagedProcess:
     return ManagedProcess(
         name="world-db",
@@ -4560,6 +4599,22 @@ def resolve_environment_plan(
                 }
             )
         if is_command_adapter:
+            raw_command_input = interface.get("command_input")
+            try:
+                command_input = (
+                    CommandInput.model_validate(raw_command_input)
+                    if raw_command_input is not None
+                    else None
+                )
+            except ValueError as exc:
+                raise BundleAuthorError(str(exc)) from exc
+            if runtime_command and runtime_command[0] in {
+                COMMAND_INPUT_FILE_PLACEHOLDER,
+                COMMAND_MESSAGE_PLACEHOLDER,
+            }:
+                raise BundleAuthorError(
+                    "runtime_command_template_launcher_forbidden: input placeholder cannot be command[0]"
+                )
             command = _submitted_command(process, runtime_command)
             python_command = process.run_command
             process = process.model_copy(
@@ -4569,7 +4624,7 @@ def resolve_environment_plan(
                     "environment": {
                         **process.environment,
                         "PORT": "{{PORT_agent}}",
-                        "ALK_SUBPROCESS_COMMAND": json.dumps(command),
+                        **_subprocess_adapter_environment(command, command_input),
                     },
                     "started_check": StartedCheck(port=True, timeout_seconds=180),
                 }

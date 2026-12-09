@@ -406,3 +406,60 @@ def test_a_served_built_environment_is_played_to_a_reward_through_the_sandbox_ap
         assert '"reward":1.0' in finished.text.replace(" ", "")
     finally:
         lane_set.close()
+
+
+def test_main_serves_health_only_when_isolation_unavailable(sandbox_root, roster, monkeypatch):
+    import uvicorn
+    from fi.alk.harness import privilege, sandbox_server
+
+    monkeypatch.setenv("ALK_SANDBOX_TOKEN", TOKEN)
+    monkeypatch.setenv("ALK_SANDBOX_HOST", "127.0.0.1")
+    monkeypatch.setenv(privilege.ISOLATION_ENV, "required")
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.FIXED_USER)
+
+    def fail_isolation(*args, **kwargs):
+        raise privilege.IsolationUnavailable("no caps")
+
+    uvicorn_calls = []
+    monkeypatch.setattr(privilege, "establish_isolation", fail_isolation)
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: uvicorn_calls.append((args, kwargs)))
+
+    sandbox_server.main()
+    assert len(uvicorn_calls) == 1
+
+    app = create_app(root=sandbox_root, serve_rl=True)
+    serve_calls = []
+    for route in app.routes:
+        if getattr(route, "path", None) == "/rl/serve":
+            original = route.endpoint
+
+            async def spy(*args, **kwargs):
+                serve_calls.append((args, kwargs))
+                return await original(*args, **kwargs)
+
+            route.endpoint = spy
+            route.dependant.call = spy
+
+    tc = TestClient(app)
+    health = tc.get("/health")
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok", "provider": "local-process", "isolation": "unavailable"}
+
+    refused = _serve(tc, sandbox_root, roster)
+    assert refused.status_code == 503
+    assert refused.json()["detail"]["error"] == "isolation_unavailable"
+    assert serve_calls == []
+
+
+def test_health_reports_isolation_mode(sandbox_root, monkeypatch):
+    from fi.alk.harness import privilege
+
+    monkeypatch.setenv("ALK_SANDBOX_TOKEN", TOKEN)
+    monkeypatch.delenv(privilege.ISOLATION_ENV, raising=False)
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.FIXED_USER)
+    tc = TestClient(create_app(root=sandbox_root, serve_rl=True))
+    assert tc.get("/health").json()["isolation"] == "fixed_user"
+
+    monkeypatch.setenv(privilege.ISOLATION_ENV, "required")
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.PER_USER)
+    assert tc.get("/health").json()["isolation"] == "per_user"
