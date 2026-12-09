@@ -4,6 +4,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- `validate_scenario` and `accept_scenario` now reject scenarios that have only `worker:<id>` sub-goals and 0 `task`
+  sub-goals (sharing `task_sub_goal_problems`), while still allowing `as_it_was=True` restores of previously saved
+  scenarios. `SubGoal.worker` strips whitespace around the worker id, and `worker_subjects_note` and the build/scenario
+  skills guide writers to add `worker:<id>` sub-goals only for `separate` workers and grade in-process (`shared`)
+  workers with a `task` sub-goal.
 - `set_modality` now refuses in a build that started from the agent's reading (the seeded contract), so the
   build cannot switch between voice and chat after the platform read the agent. Read the agent again to change
   its type. Asking for the type the contract already has still says so.

@@ -797,10 +797,11 @@ Never work around a contract you believe is wrong. Everything after you inherits
    before adding a check, run it with `try_check` against three agents you write yourself, one that
    does it right the way the reference does, one that does it right another way its instructions
    allow, and one that gets a fixed value wrong. The first two must hold and the third must fail;
-   if any verdict is wrong, the check is wrong. When the contract lists workers, add, for each declared
-   worker whose actions the world records, one sub-goal with `subject: worker:<id>` that checks that
-   worker's own work: what it called and tried, never an outcome the world enforces for it (a refused
-   tool, a deadline), which holds for every agent.
+   if any verdict is wrong, the check is wrong. When the contract lists workers, add a sub-goal with
+   `subject: worker:<id>` **only** for declared workers with a `separate` binding (those with their
+   own channel to the world), checking that worker's own work: what it called and tried, never an
+   outcome the world enforces for it (a refused tool, a deadline), which holds for every agent. For
+   in-process (`shared`) workers, grade the outcome with a `task` sub-goal instead.
    - **Edited or added contract rules (`amendments` / `hard_constraints`)**: every edited or added
      rule MUST be covered by at least one sub-goal via `add_sub_goal(..., covers_rules=["rule-..."])`
      (passing its rule id (`rule-...`) or exact text). If a rule genuinely cannot be tested on this agent's

@@ -132,6 +132,8 @@ from .scenario import (
     level_name,
     _pinned_identity,
     scenario_slug,
+    task_sub_goal_problem,
+    task_sub_goal_problems,
     unused_key,
     used_keys,
     with_unique_keys,
@@ -2369,6 +2371,7 @@ def accept_scenario(
     service_tools: set[str] | None = None,
     read_tools: set[str] | None = None,
     case_key: bool = False,
+    restoring_as_saved: bool = False,
 ) -> dict[str, Any]:
     """Validate one scenario, then prove it. A plain function so both halves are testable.
 
@@ -2385,7 +2388,7 @@ def accept_scenario(
     # Whether a case matching a removed one is meant as a new case: the submission's word, never a field of the case.
     payload = dict(payload)
     as_new = bool(payload.pop("as_new", False))
-    payload.pop("as_it_was", None)
+    restoring_as_saved = restoring_as_saved or bool(payload.pop("as_it_was", False))
     try:
         scenario = Scenario.model_validate(payload)
     except Exception as invalid:
@@ -2444,6 +2447,7 @@ def accept_scenario(
                 simulator_prompt,
                 allow_empty_solution=allow_empty_solution or workspace,
                 spoken=spoken,
+                require_task_sub_goal=not restoring_as_saved,
             )
             # A native or workspace agent has no world to prepare here, so the checks that read
             # one (credentials, invented identifiers, fixed sources) run only in the branch below.
@@ -2472,6 +2476,7 @@ def accept_scenario(
                     simulator_prompt,
                     allow_empty_solution=allow_empty_solution,
                     spoken=spoken,
+                    require_task_sub_goal=not restoring_as_saved,
                 )
                 problems.extend(contract_sequence_problems(scenario, hard_constraints or []))
                 problems.extend(_reviewed_order_item_problems(scenario, starting_state, contract))
@@ -2886,21 +2891,6 @@ def rule_coverage_problems(
     return problems
 
 
-def task_sub_goal_problems(kept: list[Scenario], catalogue: Catalogue) -> list[str]:
-    """Return problems for any kept scenario that has 0 ``task`` sub-goals."""
-    task_names = {
-        sg.name for sg in catalogue.sub_goals if (getattr(sg, "subject", "task") or "task") == "task"
-    }
-    problems: list[str] = []
-    for one in kept:
-        if not any(name in task_names for name in one.sub_goals):
-            problems.append(
-                f"scenario {one.name!r} has 0 'task' sub-goals (sub_goals={list(one.sub_goals)}). "
-                "Add at least one sub-goal with subject='task' (keep a task sub-goal beside worker ones)."
-            )
-    return problems
-
-
 def worker_without_task_problem(
     name: str,
     sub_goals: Sequence[Any],
@@ -2913,20 +2903,11 @@ def worker_without_task_problem(
     worker_names = {
         sg.name
         for sg in catalogue.sub_goals
-        if str(getattr(sg, "subject", "task") or "task").startswith("worker:")
+        if getattr(sg, "worker", "")
     }
     if not any(sg in worker_names for sg in names):
         return ""
-    task_names = sorted(
-        sg.name for sg in catalogue.sub_goals if (getattr(sg, "subject", "task") or "task") == "task"
-    )
-    if any(sg in task_names for sg in names):
-        return ""
-    available = ", ".join(task_names) if task_names else "(none yet; add one with add_sub_goal(subject='task'))"
-    return (
-        f"Not kept. scenario {name!r} names worker sub-goal(s) ({', '.join(names)}) but has 0 'task' sub-goals. "
-        f"Keep at least one 'task' sub-goal beside worker ones. Available 'task' sub-goals: {available}."
-    )
+    return task_sub_goal_problem(name, names, catalogue, prefix="Not kept. ")
 
 
 def not_ready(
@@ -3934,7 +3915,7 @@ def scenario_tools(
                     args = await asyncio.to_thread(reviewed.bind, args, kept, world_root)
                 except ReleaseError as exc:
                     return _refuse(str(exc))
-            return await admit(args, _refuse)
+            return await admit(args, _refuse, restoring_as_saved=restoring_as_saved)
 
     def _round_out() -> list[str]:
         """The deals still being written: open, with cases left to write."""
@@ -4017,7 +3998,12 @@ def scenario_tools(
             f"{deal} with room left. Place it on one that is: " + ("; ".join(free) or "none is left")
         )
 
-    async def admit(args: dict[str, Any], _refuse: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    async def admit(
+        args: dict[str, Any],
+        _refuse: Callable[..., dict[str, Any]],
+        *,
+        restoring_as_saved: bool = False,
+    ) -> dict[str, Any]:
         """Everything after the slow preparation, checked and kept as one step while `admitting` is held."""
         # A submission carrying a kept scenario's key replaces that one, under its new name if renamed,
         # so the checks below never count it against itself.
@@ -4183,6 +4169,7 @@ def scenario_tools(
             service_tools=_service_tools(contract),
             read_tools=_read_tools(contract),
             case_key=reviewed is not None,
+            restoring_as_saved=restoring_as_saved,
         )
         if not result.get("is_error"):
             exploration["since_submit"] = 0

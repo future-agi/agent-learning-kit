@@ -725,10 +725,14 @@ called. Assert on what the world looks like afterwards and on what the caller wa
 
 ### When the agent hands work to workers
 
-Only when the contract lists `workers`. The task's sub-goals stay as they are: they grade what the
-person got. Add, for each worker whose work the world can show, a sub-goal with `subject:
-worker:<id>`; its check is handed only that worker's calls, and is inconclusive when the worker made
-none. Where a separate worker may use fewer tools than its code holds (`allowed_tools`), write at least one
+Only when the contract lists `workers`. **Every scenario must keep at least one task sub-goal
+(`subject: task`)**: a scenario with only `worker:<id>` sub-goals is rejected because worker
+sub-goals sit beside the verdict and never grade what the person got. Add a `worker:<id>` sub-goal
+**only** for workers with a `separate` binding (`binding: separate`, marked "its own channel to the
+world" in the contract); its check is handed only that worker's calls, and is inconclusive when the
+worker made none. For in-process (`shared`) workers without their own channel, grade the outcome
+with a `task` sub-goal instead. Where a separate worker may use fewer tools than its code holds
+(`allowed_tools`), write at least one
 scenario in which the natural request leads the agent toward a tool that worker may not use. The world
 refuses that call, so the answer key never contains it: the record stays as it was, and the correct
 reply tells the person it could not be done.
