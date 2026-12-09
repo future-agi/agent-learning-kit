@@ -3731,6 +3731,113 @@ def test_a_build_waiting_on_a_question_never_fails(tmp_path):
     assert not (tmp_path / FAILURE_FILE).exists()
 
 
+def _stub_fail_turn(runtime):
+    runtime._end_turn = lambda message_id, outcome: {
+        "command_message_id": message_id,
+        "outcome": outcome,
+    }
+    runtime._journal_unsuccessful = lambda journal, message_id: None
+
+    async def checkpoint():
+        return {}
+
+    runtime._checkpoint = checkpoint
+    runtime._turn_acknowledged_through = 1
+
+
+def test_a_failed_turn_that_changed_the_workspace_does_not_count_against_the_model(tmp_path):
+    import time
+
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.hosted_chat_entrypoint import _FAILED_TURN_BACKOFF_SECONDS
+
+    runtime = _runtime(tmp_path, state="running")
+    _stub_fail_turn(runtime)
+
+    for i in range(7):
+        before = time.monotonic()
+        asyncio.run(
+            runtime._fail_turn(
+                {}, f"m-{i}", f"a-{i}", f"inv-{i}", "model 403", "stage_failed", progressed=True
+            )
+        )
+        wait = runtime._retry_at - before
+        assert _FAILED_TURN_BACKOFF_SECONDS[0] - 1.0 <= wait <= _FAILED_TURN_BACKOFF_SECONDS[0] + 2.0
+
+    assert runtime._failed_turns == 0
+    assert runtime._partial_turns == 7
+    runtime._retry_at = 0.0
+    assert asyncio.run(runtime._carry_on()) is True
+    assert len(runtime.handled) == 1
+    assert not (tmp_path / FAILURE_FILE).exists()
+
+
+def test_partial_turns_are_bounded(tmp_path):
+    import json
+
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.hosted_chat_entrypoint import _PARTIAL_TURN_LIMIT
+
+    runtime = _runtime(tmp_path, state="running")
+    runtime._partial_turns = _PARTIAL_TURN_LIMIT
+    runtime._retry_at = 0.0
+    assert asyncio.run(runtime._carry_on()) is True
+    assert len(runtime.handled) == 1
+    assert not (tmp_path / FAILURE_FILE).exists()
+
+    runtime.handled.clear()
+    runtime._partial_turns = _PARTIAL_TURN_LIMIT + 1
+
+    assert asyncio.run(runtime._carry_on()) is False
+    assert runtime.handled == []
+    failure = json.loads((tmp_path / FAILURE_FILE).read_text())
+    assert failure["code"] == "model_unavailable"
+    assert failure["domain"] == "infrastructure"
+    assert failure["retryable"] is True
+
+
+def test_a_partial_turn_backs_off_with_no_zero_progress_failures(tmp_path):
+    import time
+
+    from fi.alk.harness.failure_file import FAILURE_FILE
+
+    runtime = _runtime(tmp_path, state="running")
+    runtime._failed_turns = 0
+    runtime._partial_turns = 1
+    runtime._retry_at = time.monotonic() + 60.0
+
+    assert asyncio.run(runtime._carry_on()) is False
+    assert runtime.handled == []
+    assert not (tmp_path / FAILURE_FILE).exists()
+
+
+def test_a_partial_turn_does_not_use_up_an_idle_turn(tmp_path):
+    runtime = _runtime(tmp_path, state="running")
+    runtime._last_progress = ((False, False), 0)
+    runtime._idle_turns = 2
+    runtime._failed_turns = 0
+    runtime._partial_turns = 1
+    runtime._retry_at = 0.0
+
+    assert asyncio.run(runtime._carry_on()) is True
+    assert runtime._idle_turns == 2
+    assert len(runtime.handled) == 1
+
+
+def test_a_partial_turn_does_not_reset_the_failure_streak(tmp_path):
+    runtime = _runtime(tmp_path, state="running")
+    _stub_fail_turn(runtime)
+    runtime._failed_turns = 3
+
+    asyncio.run(
+        runtime._fail_turn(
+            {}, "m-0", "a-0", "inv-0", "model 403", "stage_failed", progressed=True
+        )
+    )
+    assert runtime._failed_turns == 3
+    assert runtime._partial_turns == 1
+
+
 class _TurnRan(Exception):
     """Reached the point where a turn starts, which is as far as a test without a model goes."""
 

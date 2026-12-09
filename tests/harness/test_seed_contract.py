@@ -1026,7 +1026,7 @@ def _runtime(workspace: Path, *, state=None, control_only=True) -> HostedChatRun
     runtime._nudge = None
     runtime._from_platform = False
     runtime._last_progress, runtime._idle_turns, runtime._opened_with = None, 0, None
-    runtime._failed_turns, runtime._retry_at = 0, 0.0
+    runtime._failed_turns, runtime._partial_turns, runtime._retry_at = 0, 0, 0.0
     runtime._what_exists = lambda: (False, False)
     runtime._after_saved = lambda: None
     runtime.handled = []

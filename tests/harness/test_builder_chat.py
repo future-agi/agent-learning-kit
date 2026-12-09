@@ -2601,6 +2601,62 @@ def test_a_rebuild_turn_that_did_not_succeed_replays_its_own_ending(
     assert "usage" in replay[0]["payload"]
 
 
+@pytest.mark.parametrize("ending", ["raised", "turn_failures"])
+@pytest.mark.parametrize("mutated", [True, False])
+def test_failed_turn_progress_mark_routes_to_partial_or_failed_counter(
+    tmp_path, monkeypatch, ending, mutated
+):
+    async def act(stage):
+        if mutated:
+            target = tmp_path / "work" / "scenarios" / "x" / "scenario.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('{"id": "x"}', encoding="utf-8")
+        else:
+            await _tool(stage, "nudge", "report_update").handler(
+                {"changed": False, "notes": "no workspace change"}
+            )
+        if ending == "raised":
+            raise RuntimeError("model unavailable")
+        stage.emit_event(
+            RuntimeEvent(kind="done", detail={"outcome": "failed", "error": "model 403"})
+        )
+
+    runtime, _client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act
+    )
+    if mutated:
+        assert runtime._partial_turns == 1
+        assert runtime._failed_turns == 0
+    else:
+        assert runtime._partial_turns == 0
+        assert runtime._failed_turns == 1
+
+
+def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatch):
+    async def act(stage):
+        await _tool(stage, "nudge", "report_update").handler(
+            {"changed": False, "notes": "ok"}
+        )
+
+    runtime, _client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act
+    )
+    runtime._failed_turns = 2
+    runtime._partial_turns = 3
+    asyncio.run(
+        runtime._handle(
+            {
+                "sequence": 99,
+                "message_id": "m-success-reset",
+                "kind": "continue",
+                "payload": {"content": "carry on"},
+            }
+        )
+    )
+    assert runtime._failed_turns == 0
+    assert runtime._partial_turns == 0
+
+
 def test_a_cut_off_rebuild_turn_keeps_no_result(tmp_path, monkeypatch):
     async def act(stage):
         raise AssertionError("a retried rebuild turn does not run again")
