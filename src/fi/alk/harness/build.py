@@ -335,7 +335,9 @@ def open_stage(
             "and behave like a real, domain-authentic interactive web app (clear navigation, "
             "realistic copy and seeded data, interactive forms/buttons/filters/sub-pages matching "
             "key_flows, CSP-safe external styles.css and app.js with zero inline scripts/styles or "
-            "empty placeholders), and call save_site before save_world."
+            "empty placeholders). Remember: site_server ONLY accepts POST /api/<tool> with JSON "
+            'body and returns {"ok": true, "result": <handler_dict>} (always unwrap data.result, '
+            "never use GET /api/<tool>). Call save_site before save_world."
         )
     if contract.environment_needs:
         from .scenario_tools import _contract_has_cua_surface, _service_tools

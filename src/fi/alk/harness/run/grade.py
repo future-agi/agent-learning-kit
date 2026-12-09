@@ -694,6 +694,7 @@ _BENIGN_CDP_STARTUP_PROBES = frozenset(
     {
         "Storage.getCookies",
         "Browser.grantPermissions",
+        "Target.attachToBrowserTarget",
     }
 )
 

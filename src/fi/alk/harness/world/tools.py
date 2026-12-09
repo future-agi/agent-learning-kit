@@ -3023,7 +3023,9 @@ def world_tools(
 
     @tool(
         "write_site_file",
-        "Write one static asset under site/ (.html, .js, .css, .json, or .svg; <= 256 KiB).",
+        "Write one static asset under site/ (.html, .js, .css, .json, or .svg; <= 256 KiB). "
+        "Note: site_server ONLY accepts POST /api/<tool> with JSON body and returns "
+        '{"ok": true, "result": <handler_dict>} — always read data.result in app.js.',
         schema({"path": str, "content": str}, ["path", "content"]),
     )
     async def write_site_file(args: dict[str, Any]) -> dict[str, Any]:
@@ -3183,6 +3185,21 @@ def world_tools(
                     "write_site_handler + scaffold_site or write_site_file to build a genuinely "
                     "interactive, domain-authentic web app before calling save_site."
                 )
+            for js_file in sorted(site_dir.rglob("*.js")):
+                if not js_file.is_file():
+                    continue
+                js_text = js_file.read_text(encoding="utf-8", errors="replace")
+                if "/api/" in js_text and not re.search(
+                    r"""method\s*:\s*['"]POST['"]""", js_text, flags=re.IGNORECASE
+                ):
+                    site_saved = False
+                    return _err(
+                        f"site_api_method_not_post: site/{js_file.relative_to(site_dir).as_posix()} "
+                        "references /api/ without HTTP POST. site_server ONLY accepts POST "
+                        '/api/<tool> with Content-Type: application/json and returns '
+                        '{"ok": true, "result": <handler_dict>}. Update fetch() calls to use '
+                        'method: "POST" and unwrap data.result.'
+                    )
         site_saved = True
         return _ok(
             f"Site {manifest.name!r} ({manifest.host}) passed validation against "
