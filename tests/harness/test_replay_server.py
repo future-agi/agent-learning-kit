@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 from starlette.testclient import TestClient
 
 from fi.alk.harness.bindings import BoundResult
 from fi.alk.harness.releases import ORIGINAL_HOST_HEADER, SITE_KEY_HEADER
 from fi.alk.harness.replay_server import (
+    ReplayCursorError,
+    ReplayRuntimeState,
     build_csp,
     filter_replay_headers,
     strip_set_cookie_attributes,
@@ -476,3 +480,211 @@ def test_simulated_mode_keeps_literal_default_src_self_csp(tmp_path: Path) -> No
         resp = client.get("/", headers={SITE_KEY_HEADER: "k"})
     assert resp.status_code == 200
     assert resp.headers["content-security-policy"] == CSP_HEADER == "default-src 'self'"
+
+
+def test_filter_replay_headers_strips_ctl_sw_wildcard_cors_and_external_location() -> (
+    None
+):
+    csp = "default-src 'self' https://docs.acme.com; object-src 'none'"
+    origins = [{"host": "docs.acme.com", "scheme": "https", "port": 443}]
+
+    # Unsafe headers must all be stripped
+    bad_pairs = filter_replay_headers(
+        {
+            "Content-Type": "text/html; charset=utf-8",
+            "Service-Worker-Allowed": "/",
+            "Access-Control-Allow-Origin": "*",
+            "Location": "https://evil.attacker.com/phish",
+            "X-CRLF": "ok\r\nX-Evil: 1",
+            "X-LF": "ok\nX-Evil: 1",
+            "X-Nul": "ok\x00evil",
+            "Set-Cookie": "a=1\r\nEvil: 2",
+        },
+        csp_header=csp,
+        manifest_origins=origins,
+    )
+    bad_dict = dict(bad_pairs)
+    for stripped in (
+        "service-worker-allowed",
+        "access-control-allow-origin",
+        "location",
+        "x-crlf",
+        "x-lf",
+        "x-nul",
+        "set-cookie",
+    ):
+        assert stripped not in bad_dict
+
+    # Non-manifest CORS origin and protocol-relative / javascript: Location must be stripped
+    for bad_loc in (
+        "//evil.attacker.com/x",
+        "javascript:alert(1)",
+        "https://docs.acme.com@evil.attacker.com/",
+    ):
+        loc_dict = dict(
+            filter_replay_headers(
+                {
+                    "Access-Control-Allow-Origin": "https://other.attacker.com",
+                    "Location": bad_loc,
+                },
+                csp_header=csp,
+                manifest_origins=origins,
+            )
+        )
+        assert "access-control-allow-origin" not in loc_dict
+        assert "location" not in loc_dict
+
+    # Explicit manifest origin in CORS and relative / in-manifest Location are preserved
+    good_pairs = filter_replay_headers(
+        {
+            "Access-Control-Allow-Origin": "https://docs.acme.com",
+            "Location": "https://docs.acme.com/dashboard",
+        },
+        csp_header=csp,
+        manifest_origins=origins,
+    )
+    good_dict = dict(good_pairs)
+    assert good_dict["access-control-allow-origin"] == "https://docs.acme.com"
+    assert good_dict["location"] == "https://docs.acme.com/dashboard"
+
+    rel_dict = dict(
+        filter_replay_headers(
+            {"Location": "/relative/next?page=2"},
+            csp_header=csp,
+            manifest_origins=origins,
+        )
+    )
+    assert rel_dict["location"] == "/relative/next?page=2"
+
+
+def test_concurrent_replay_cursor_requests_return_strict_unique_sequences(
+    tmp_path: Path,
+) -> None:
+    replay_dir = tmp_path / "replay_concurrent"
+    with ArchiveWriter(replay_dir) as writer:
+        for idx in range(10):
+            writer.add_exchange(
+                method="GET",
+                origin="https://docs.acme.com",
+                path="/api/next",
+                status=200,
+                resp_headers={"Content-Type": "application/json"},
+                resp_body=f'{{"seq":{idx}}}'.encode("utf-8"),
+                seq=idx,
+            )
+        writer.finalize(canonical_host="acme-docs.test")
+
+    world = _FakeWorld()
+    with ReplayArchive.open(replay_dir) as archive:
+        app = build_app(
+            world,  # type: ignore[arg-type]
+            site_dir=_make_site_dir(tmp_path),
+            site_key="secret-key",
+            on_direct_access=lambda *_: None,
+            replay=archive,
+        )
+        headers = {
+            SITE_KEY_HEADER: "secret-key",
+            ORIGINAL_HOST_HEADER: "docs.acme.com",
+        }
+        with TestClient(app) as client:
+
+            def _fetch(_i: int) -> int:
+                resp = client.get("/api/next", headers=headers)
+                assert resp.status_code == 200
+                return int(resp.json()["seq"])
+
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                received = list(pool.map(_fetch, range(10)))
+
+    assert sorted(received) == list(range(10))
+
+
+def test_replay_runtime_state_postgres_atomic_persistent_conn_and_no_sticky_fallback() -> (
+    None
+):
+    class _FakeCursorResult:
+        def __init__(self, row: tuple[Any, ...] | None = None) -> None:
+            self._row = row
+
+        def fetchone(self) -> tuple[Any, ...] | None:
+            return self._row
+
+    class _FakePgConn:
+        def __init__(
+            self,
+            store: dict[str, int],
+            *,
+            fail_next_execute: bool = False,
+        ) -> None:
+            self._store = store
+            self._fail_next_execute = fail_next_execute
+            self.closed = False
+            self.sql_log: list[str] = []
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _FakeCursorResult:
+            if self._fail_next_execute:
+                self._fail_next_execute = False
+                raise psycopg.OperationalError("connection dropped mid-query")
+            self.sql_log.append(sql)
+            if "ON CONFLICT (key) DO UPDATE" in sql and "RETURNING n - 1" in sql:
+                key = str(params[0])
+                new_n = self._store.get(key, 0) + 1
+                self._store[key] = new_n
+                return _FakeCursorResult((new_n - 1,))
+            if sql.startswith("SELECT n FROM public._alk_replay_cursors"):
+                key = str(params[0])
+                return _FakeCursorResult(
+                    (self._store[key],) if key in self._store else None
+                )
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+        def close(self) -> None:
+            self.closed = True
+
+    pg_store: dict[str, int] = {}
+    connect_calls = 0
+    fail_connect_budget = 2  # Causes call 1 (initial + 1 reconnect retry) to fail completely
+    created_conns: list[_FakePgConn] = []
+
+    def _factory(_dsn: str) -> _FakePgConn:
+        nonlocal connect_calls, fail_connect_budget
+        connect_calls += 1
+        if fail_connect_budget > 0:
+            fail_connect_budget -= 1
+            raise psycopg.OperationalError("db transiently unreachable")
+        conn = _FakePgConn(pg_store)
+        created_conns.append(conn)
+        return conn
+
+    state = ReplayRuntimeState("postgresql://fake/world", conn_factory=_factory)
+    try:
+        # Call 1: Postgres is transiently unreachable -> MUST raise ReplayCursorError,
+        # NEVER fall back silently to in-memory cursors.
+        with pytest.raises(ReplayCursorError):
+            state.next_cursor("k:poll")
+        assert connect_calls == 2  # initial attempt + 1 reconnect attempt
+
+        # Call 2: Postgres has recovered -> MUST still use Postgres (not sticky memory mode!).
+        assert state.next_cursor("k:poll") == 0
+        assert pg_store["k:poll"] == 1
+        assert connect_calls == 3
+
+        # Subsequent calls reuse the SAME persistent connection (no new connect per op).
+        assert state.next_cursor("k:poll") == 1
+        assert state.next_cursor("k:poll") == 2
+        assert pg_store["k:poll"] == 3
+        assert connect_calls == 3
+        assert len(created_conns) == 1
+        assert "ON CONFLICT (key) DO UPDATE" in created_conns[0].sql_log[0]
+        assert "RETURNING n - 1" in created_conns[0].sql_log[0]
+
+        # Mid-flight connection drop triggers exactly one transparent reconnect and succeeds.
+        created_conns[0]._fail_next_execute = True
+        assert state.next_cursor("k:poll") == 3
+        assert pg_store["k:poll"] == 4
+        assert connect_calls == 4
+        assert created_conns[0].closed is True
+    finally:
+        state.close()
+    assert created_conns[-1].closed is True

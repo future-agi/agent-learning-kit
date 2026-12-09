@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import socket
+
 import pytest
 
-from fi.alk.harness import egress_proxy, web_hosts
+from fi.alk.harness import egress_proxy, live_web_guard, web_hosts
 from fi.alk.harness.browser_environment import BrowserEgressPolicy
-from fi.alk.harness.live_web_guard import LiveWebPolicy, RequestVerdict, decide
+from fi.alk.harness.live_web_guard import (
+    LiveWebPolicy,
+    RequestVerdict,
+    _matches_write_pattern,
+    decide,
+    is_ssrf_url,
+    resolve_host_ips,
+)
 
 
 def _policy(
@@ -16,6 +25,7 @@ def _policy(
     read_only_writes: bool = True,
     allowed_write_patterns: tuple[str, ...] = (),
     block_heavy_media: bool = True,
+    check_dns: bool = False,
 ) -> LiveWebPolicy:
     return LiveWebPolicy(
         egress_policy=egress,
@@ -23,6 +33,7 @@ def _policy(
         read_only_writes=read_only_writes,
         allowed_write_patterns=allowed_write_patterns,
         block_heavy_media=block_heavy_media,
+        check_dns=check_dns,
     )
 
 
@@ -174,10 +185,18 @@ def test_is_ad_tracker_host(host: str, expected: bool) -> None:
         "http://LOCALHOST:3000/api",
         "http://foo.localhost/",
         "http://a.b.localhost./",
+        "http://ip6-localhost/",
+        "http://ip6-loopback/",
+        "http://localhost6/",
+        "http://localhost.localdomain/",
+        "http://metadata/",
+        "http://metadata.example.com/",
         "http://metadata.google.internal/computeMetadata/v1/",
         "http://sub.metadata.google.internal/",
         "http://metadata.azure.internal/metadata/instance",
         "http://metadata.aws.internal/",
+        "http://service.internal/secret",
+        "http://host.docker.internal:8080/",
         "http://instance-data/",
         "http://127.0.0.1\\@www.example.com/",
         "http://www.example.com@127.0.0.1/",
@@ -312,6 +331,163 @@ def test_public_ip_literal_not_ssrf_under_open_read_only(url: str) -> None:
         )
         is RequestVerdict.CONTINUE
     )
+
+
+def test_is_ssrf_url_hostnames_and_resolved_ips() -> None:
+    for blocked in (
+        "http://ip6-localhost/",
+        "http://ip6-loopback/",
+        "http://localhost6/",
+        "http://localhost.localdomain/",
+        "http://metadata/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://api.internal/",
+    ):
+        assert is_ssrf_url(blocked) is True
+
+    assert is_ssrf_url("https://127.0.0.1.nip.io/") is False
+    assert (
+        is_ssrf_url("https://127.0.0.1.nip.io/", resolved_ips=("127.0.0.1",)) is True
+    )
+    assert (
+        is_ssrf_url("https://www.example.com/", resolved_ips=("93.184.216.34",))
+        is False
+    )
+
+
+def test_nip_io_blocked_via_explicit_resolved_ips_and_check_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Explicit resolved_ips always blocks regardless of check_dns
+    policy_no_dns = _policy(
+        BrowserEgressPolicy.OPEN_READ_ONLY,
+        allowed_sites=(),
+        check_dns=False,
+    )
+    assert (
+        decide(
+            policy_no_dns,
+            url="http://127.0.0.1.nip.io/admin",
+            method="GET",
+            resource_type="Document",
+            is_main_frame=True,
+            resolved_ips=("127.0.0.1",),
+        )
+        is RequestVerdict.BLOCK_SSRF
+    )
+
+    # check_dns=False must never invoke resolve_host_ips
+    calls: list[str] = []
+
+    def _fake_resolve(host: str, *, timeout: float = 1.0) -> tuple[str, ...]:
+        calls.append(host)
+        if host == "127.0.0.1.nip.io":
+            return ("127.0.0.1",)
+        return ("93.184.216.34",)
+
+    monkeypatch.setattr(live_web_guard, "resolve_host_ips", _fake_resolve)
+
+    assert (
+        decide(
+            policy_no_dns,
+            url="http://127.0.0.1.nip.io/admin",
+            method="GET",
+            resource_type="Document",
+            is_main_frame=True,
+        )
+        is RequestVerdict.CONTINUE
+    )
+    assert calls == []
+
+    # check_dns=True resolves hostname and blocks loopback/private IPs
+    policy_with_dns = _policy(
+        BrowserEgressPolicy.OPEN_READ_ONLY,
+        allowed_sites=(),
+        check_dns=True,
+    )
+    assert (
+        decide(
+            policy_with_dns,
+            url="http://127.0.0.1.nip.io/admin",
+            method="GET",
+            resource_type="Document",
+            is_main_frame=True,
+        )
+        is RequestVerdict.BLOCK_SSRF
+    )
+    assert calls == ["127.0.0.1.nip.io"]
+
+    # check_dns=True allows public resolved IPs
+    assert (
+        decide(
+            policy_with_dns,
+            url="https://www.example.com/",
+            method="GET",
+            resource_type="Document",
+            is_main_frame=True,
+        )
+        is RequestVerdict.CONTINUE
+    )
+    assert calls == ["127.0.0.1.nip.io", "www.example.com"]
+
+    # Already-blocked hostnames and literal IPs skip DNS lookup
+    calls.clear()
+    assert (
+        decide(
+            policy_with_dns,
+            url="http://localhost/",
+            method="GET",
+            resource_type="Document",
+            is_main_frame=True,
+        )
+        is RequestVerdict.BLOCK_SSRF
+    )
+    assert (
+        decide(
+            policy_with_dns,
+            url="https://93.184.216.34/",
+            method="GET",
+            resource_type="Document",
+            is_main_frame=True,
+        )
+        is RequestVerdict.CONTINUE
+    )
+    assert calls == []
+
+
+def test_resolve_host_ips_caches_and_handles_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live_web_guard._clear_dns_cache()
+    calls: list[str] = []
+
+    def _fake_getaddrinfo(
+        host: str,
+        port: object,
+        *,
+        type: int = 0,
+    ) -> list[tuple[object, ...]]:
+        calls.append(host)
+        if host == "fail.invalid":
+            raise socket.gaierror("name resolution failed")
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:2800:220:1::1%en0", 0, 0, 0)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+    try:
+        first = resolve_host_ips("Example.COM.")
+        second = resolve_host_ips("example.com")
+        assert first == ("93.184.216.34", "2606:2800:220:1::1")
+        assert second == first
+        assert calls == ["example.com"]
+
+        assert resolve_host_ips("fail.invalid") == ()
+        assert calls == ["example.com", "fail.invalid"]
+    finally:
+        live_web_guard._clear_dns_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -576,6 +752,87 @@ def test_allowed_write_patterns_matching_and_normalization() -> None:
     )
 
 
+def test_allowed_write_patterns_host_path_boundary_bypass_blocked() -> None:
+    policy = _policy(
+        BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        allowed_sites=("www.example.com",),
+        read_only_writes=True,
+        allowed_write_patterns=(
+            "https://*.algolia.net/1/indexes/*/queries",
+            "https://*.example.com/*",
+            "https://api.example.com/v1/*",
+        ),
+    )
+
+    # Legitimate subdomain matches
+    for allowed_url in (
+        "https://app1.algolia.net/1/indexes/products/queries",
+        "https://a.example.com/ok",
+        "https://a.b.example.com/nested/ok",
+        "https://api.example.com/v1/items",
+    ):
+        assert (
+            decide(
+                policy,
+                url=allowed_url,
+                method="POST",
+                resource_type="Fetch",
+                is_main_frame=False,
+            )
+            is RequestVerdict.CONTINUE
+        ), allowed_url
+
+    # Host/path boundary smuggling, apex/suffix spoofing, path traversal, and userinfo
+    for blocked_url in (
+        "https://evil.com/.algolia.net/1/indexes/x/queries",
+        "https://evil.com?x=.algolia.net/1/indexes/x/queries",
+        "https://algolia.net/1/indexes/products/queries",
+        "https://evil.com/.example.com/steal",
+        "https://notexample.com/x",
+        "https://example.com/x",
+        "https://api.example.com/v1/../admin",
+        "https://api.example.com/v1/%2e%2e/admin",
+        "https://api.example.com/v1/%2E./admin",
+        "https://api.example.com/v1/.%2e/admin",
+        "https://api.example.com/v1/%2e%2e%2fadmin",
+        "https://api.example.com@evil.com/v1/x",
+        "https://user@api.example.com/v1/x",
+    ):
+        assert (
+            decide(
+                policy,
+                url=blocked_url,
+                method="POST",
+                resource_type="Fetch",
+                is_main_frame=False,
+            )
+            is RequestVerdict.BLOCK_WRITE
+        ), blocked_url
+
+    # Explicit query matching stays separate from path
+    assert (
+        _matches_write_pattern(
+            "https://api.example.com/v1/search?index=products",
+            "https://api.example.com/v1/search?index=products",
+        )
+        is True
+    )
+    assert (
+        _matches_write_pattern(
+            "https://api.example.com/v1/search?index=admin",
+            "https://api.example.com/v1/search?index=products",
+        )
+        is False
+    )
+    assert (
+        _matches_write_pattern(
+            "https://api.example.com/v1/x",
+            "https://user@api.example.com/v1/*",
+        )
+        is False
+    )
+
+
 def test_allowed_write_patterns_under_strict_still_enforces_allowed_sites() -> None:
     strict = _policy(
         BrowserEgressPolicy.STRICT,
@@ -704,7 +961,7 @@ def test_telemetry_writes_classified_before_strict_subresource_egress(
             True,
             "https://embed.thirdparty.net/widget",
             "Document",
-            RequestVerdict.BLOCK_NAV,
+            RequestVerdict.DROP_SUBRESOURCE,
         ),
         (
             BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
@@ -734,7 +991,7 @@ def test_telemetry_writes_classified_before_strict_subresource_egress(
             True,
             "https://cdn.static-assets.net/app.js",
             "Script",
-            RequestVerdict.BLOCK_NAV,
+            RequestVerdict.DROP_SUBRESOURCE,
         ),
         (
             BrowserEgressPolicy.STRICT,
@@ -777,7 +1034,7 @@ def test_telemetry_writes_classified_before_strict_subresource_egress(
             True,
             "https://cdn.static-assets.net/video.mp4",
             "Media",
-            RequestVerdict.BLOCK_NAV,
+            RequestVerdict.DROP_SUBRESOURCE,
         ),
         (
             BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
@@ -813,7 +1070,7 @@ def test_telemetry_writes_classified_before_strict_subresource_egress(
             True,
             "https://ad.doubleclick.net/pixel.gif",
             "Image",
-            RequestVerdict.BLOCK_NAV,
+            RequestVerdict.DROP_SUBRESOURCE,
         ),
         (
             BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
@@ -866,4 +1123,67 @@ def test_subresource_decision_table(
             is_main_frame=False,
         )
         is expected
+    )
+
+
+def test_strict_subresource_reads_drop_while_main_frame_and_writes_block() -> None:
+    strict_ro = _policy(
+        BrowserEgressPolicy.STRICT,
+        allowed_sites=("www.example.com",),
+        read_only_writes=True,
+    )
+
+    # Top-level off-allowlist navigation still trips BLOCK_NAV (egress_blocked)
+    assert (
+        decide(
+            strict_ro,
+            url="https://other.example/page",
+            method="GET",
+            resource_type="Document",
+            is_main_frame=True,
+        )
+        is RequestVerdict.BLOCK_NAV
+    )
+
+    # Off-allowlist safe subresource reads drop silently as DROP_SUBRESOURCE
+    for method in ("GET", "HEAD", "OPTIONS"):
+        for rt in ("Script", "Stylesheet", "Font", "Image", "Fetch", "XHR", "Media"):
+            assert (
+                decide(
+                    strict_ro,
+                    url="https://cdn.thirdparty.net/asset",
+                    method=method,
+                    resource_type=rt,
+                    is_main_frame=False,
+                )
+                is RequestVerdict.DROP_SUBRESOURCE
+            ), (method, rt)
+
+    # Off-allowlist mutating non-telemetry write under read_only_writes=True -> BLOCK_WRITE
+    assert (
+        decide(
+            strict_ro,
+            url="https://other.example/api/submit",
+            method="POST",
+            resource_type="Fetch",
+            is_main_frame=False,
+        )
+        is RequestVerdict.BLOCK_WRITE
+    )
+
+    # Off-allowlist mutating write when read_only_writes=False -> BLOCK_NAV under STRICT
+    strict_rw = _policy(
+        BrowserEgressPolicy.STRICT,
+        allowed_sites=("www.example.com",),
+        read_only_writes=False,
+    )
+    assert (
+        decide(
+            strict_rw,
+            url="https://other.example/api/submit",
+            method="POST",
+            resource_type="Fetch",
+            is_main_frame=False,
+        )
+        is RequestVerdict.BLOCK_NAV
     )

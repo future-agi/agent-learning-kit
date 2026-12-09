@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import errno
 import hashlib
 import html
 import json
@@ -22,6 +23,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 from collections import Counter
@@ -468,15 +470,31 @@ def _check_replay(root: Path) -> dict[str, Any] | None:
         )
 
     total_bytes = 0
-    for item in sorted(replay_dir.rglob("*")):
-        rel = item.relative_to(root).as_posix()
-        if item.is_symlink():
-            raise ReleaseError(
-                "environment_replay_invalid",
-                f"{rel}: symlinks are forbidden inside {REPLAY}/",
-            )
-        if item.is_file():
-            total_bytes += item.stat().st_size
+    for dirpath, dirnames, filenames in os.walk(replay_dir, followlinks=False):
+        base = Path(dirpath)
+        for name in sorted(dirnames):
+            item = base / name
+            rel = item.relative_to(root).as_posix()
+            if item.is_symlink():
+                raise ReleaseError(
+                    "environment_replay_invalid",
+                    f"{rel}: symlinks are forbidden inside {REPLAY}/",
+                )
+        for name in sorted(filenames):
+            item = base / name
+            rel = item.relative_to(root).as_posix()
+            if item.is_symlink():
+                raise ReleaseError(
+                    "environment_replay_invalid",
+                    f"{rel}: symlinks are forbidden inside {REPLAY}/",
+                )
+            st = item.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                raise ReleaseError(
+                    "environment_replay_invalid",
+                    f"{rel}: non-regular files are forbidden inside {REPLAY}/",
+                )
+            total_bytes += st.st_size
 
     if total_bytes > REPLAY_MAX_BYTES:
         raise ReleaseError(
@@ -2809,6 +2827,90 @@ def _copy_site_assets(world_root: Path, server: Path) -> None:
         shutil.copyfile(world_root / SITE_MANIFEST, server / SITE_MANIFEST)
 
 
+def _copy_tree_no_symlinks(
+    src_dir: Path,
+    dest_dir: Path,
+    *,
+    root_for_rel: Path,
+    error_code: str,
+    skip_stray: bool = True,
+) -> None:
+    """Copy a directory tree strictly refusing any symlink or non-regular file."""
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        raise ReleaseError(
+            error_code,
+            f"{src_dir.relative_to(root_for_rel).as_posix()} must be a regular directory",
+        )
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        cur_src = Path(dirpath)
+        rel_sub = cur_src.relative_to(src_dir)
+        cur_dest = dest_dir / rel_sub
+        cur_dest.mkdir(parents=True, exist_ok=True)
+
+        dirnames.sort()
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dpath = cur_src / dname
+            rel_path = dpath.relative_to(root_for_rel)
+            if dpath.is_symlink():
+                raise ReleaseError(
+                    error_code,
+                    f"{rel_path.as_posix()}: symlinks are forbidden inside {src_dir.name}/",
+                )
+            if skip_stray and _is_stray(rel_path):
+                continue
+            (cur_dest / dname).mkdir(parents=True, exist_ok=True)
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            fpath = cur_src / fname
+            rel_path = fpath.relative_to(root_for_rel)
+            if fpath.is_symlink():
+                raise ReleaseError(
+                    error_code,
+                    f"{rel_path.as_posix()}: symlinks are forbidden inside {src_dir.name}/",
+                )
+            if skip_stray and _is_stray(rel_path):
+                continue
+            try:
+                fd = os.open(fpath, open_flags)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EMLINK):
+                    raise ReleaseError(
+                        error_code,
+                        f"{rel_path.as_posix()}: symlinks are forbidden inside {src_dir.name}/",
+                    ) from exc
+                raise
+            with os.fdopen(fd, "rb") as src_handle:
+                st = os.fstat(src_handle.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise ReleaseError(
+                        error_code,
+                        f"{rel_path.as_posix()}: non-regular files are forbidden inside {src_dir.name}/",
+                    )
+                with (cur_dest / fname).open("wb") as dst_handle:
+                    shutil.copyfileobj(src_handle, dst_handle, length=_FILE_HASH_CHUNK_BYTES)
+
+
+def _copy_replay_assets(world_root: Path, server: Path) -> None:
+    """Validate and copy a sealed ``replay/`` archive into the bundle's tool-server dir without following symlinks."""
+    world_root = Path(world_root)
+    src_replay = world_root / REPLAY
+    if not src_replay.exists() and not src_replay.is_symlink():
+        return
+    _check_replay(world_root)
+    _copy_tree_no_symlinks(
+        src_replay,
+        Path(server) / REPLAY,
+        root_for_rel=world_root,
+        error_code="environment_replay_invalid",
+        skip_stray=True,
+    )
+
+
 CODE_AGENT = "code_agent"  # the job metadata key of a declared agent the run starts from its source
 
 
@@ -3919,16 +4021,8 @@ def compose_bundle(
             shutil.copytree(world_root / ATTACHED, server / ATTACHED)
         if site is not None:
             _copy_site_assets(world_root, server)
-        if (world_root / REPLAY).is_dir():
-            shutil.copytree(
-                world_root / REPLAY,
-                server / REPLAY,
-                ignore=lambda directory, names: {
-                    name
-                    for name in names
-                    if _is_stray((Path(directory) / name).relative_to(world_root))
-                },
-            )
+        if (world_root / REPLAY).exists() or (world_root / REPLAY).is_symlink():
+            _copy_replay_assets(world_root, server)
         if (world_root / SITE_ROUTES).is_file():
             shutil.copyfile(world_root / SITE_ROUTES, server / SITE_ROUTES)
         shutil.copyfile(binding_path, server / BINDING_FILE)

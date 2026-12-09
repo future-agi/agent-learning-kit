@@ -1,19 +1,24 @@
 """Pure live-web request guard policy and decision model.
 
-Implements the Lane 3 §4.1 decision table (first match wins) with zero I/O so it can be
-shared across CDP Fetch enforcement, `CdpProxy` navigation fast-fail, and unit tests.
+Implements the Lane 3 §4.1 decision table (first match wins) with zero I/O by default
+(and optional bounded cached DNS SSRF checking when ``LiveWebPolicy.check_dns=True``)
+so it can be shared across CDP Fetch enforcement, `CdpProxy` navigation fast-fail, and
+unit tests.
 """
 
 from __future__ import annotations
 
 import fnmatch
 import ipaddress
-import posixpath
 import re
+import socket
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 from fi.alk.harness.browser_environment import BrowserEgressPolicy
 from fi.alk.harness.egress_proxy import entry_admits, is_forbidden_ip
@@ -26,6 +31,12 @@ _TELEMETRY_RESOURCE_TYPES = frozenset({"ping", "cspviolationreport"})
 _FORBIDDEN_SSRF_HOSTS = frozenset(
     {
         "localhost",
+        "ip6-localhost",
+        "ip6-loopback",
+        "localhost6",
+        "localhost.localdomain",
+        "localhost6.localdomain6",
+        "metadata",
         "metadata.google.internal",
         "metadata.azure.internal",
         "metadata.aws.internal",
@@ -36,6 +47,11 @@ _FORBIDDEN_SSRF_HOSTS = frozenset(
 # Per WHATWG URL Standard §3.5: a host whose last label is a decimal, octal, or 0x-hex
 # number is parsed as an IPv4 address (never resolved as a DNS name).
 _NUMBER_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*", re.IGNORECASE | re.ASCII)
+
+_DNS_CACHE_MAX_ENTRIES = 512
+_DNS_CACHE_TTL_SECONDS = 60.0
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE: OrderedDict[str, tuple[float, tuple[str, ...]]] = OrderedDict()
 
 
 class RequestVerdict(str, Enum):
@@ -54,11 +70,14 @@ class LiveWebPolicy:
     read_only_writes: bool = True
     allowed_write_patterns: tuple[str, ...] = ()
     block_heavy_media: bool = True
+    check_dns: bool = False
 
 
 def _is_forbidden_ssrf_host_name(host: str) -> bool:
-    """Return True when ``host`` is a reserved loopback or cloud-metadata hostname."""
+    """Return True when ``host`` is a reserved loopback, internal, or metadata hostname."""
     if host in _FORBIDDEN_SSRF_HOSTS:
+        return True
+    if host.startswith("metadata.") or host.endswith(".internal"):
         return True
     dot = host.find(".")
     while dot != -1:
@@ -66,6 +85,89 @@ def _is_forbidden_ssrf_host_name(host: str) -> bool:
             return True
         dot = host.find(".", dot + 1)
     return False
+
+
+def _is_ip_literal(host: str) -> bool:
+    """Return True if ``host`` is an IPv4/IPv6 literal or WHATWG numeric IPv4 host."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    parts = host.split(".")
+    return bool(parts) and bool(_NUMBER_LABEL.fullmatch(parts[-1]))
+
+
+def _clear_dns_cache() -> None:
+    """Clear the bounded DNS resolution cache (primarily for unit tests)."""
+    with _DNS_CACHE_LOCK:
+        _DNS_CACHE.clear()
+
+
+def resolve_host_ips(host: str, *, timeout: float = 1.0) -> tuple[str, ...]:
+    """Resolve ``host`` to unique IP strings with a bounded TTL LRU cache.
+
+    Catches ``OSError`` and bounds wait time to ``timeout`` seconds, returning ``()``
+    on lookup failure or timeout.
+    """
+    norm_host = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not norm_host:
+        return ()
+
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_CACHE.get(norm_host)
+        if cached is not None:
+            expires_at, ips = cached
+            if now < expires_at:
+                _DNS_CACHE.move_to_end(norm_host)
+                return ips
+            _DNS_CACHE.pop(norm_host, None)
+
+    result_holder: list[tuple[str, ...]] = []
+
+    def _lookup() -> None:
+        try:
+            infos = socket.getaddrinfo(norm_host, None, type=socket.SOCK_STREAM)
+        except OSError:
+            result_holder.append(())
+            return
+        ips_seen: list[str] = []
+        seen_set: set[str] = set()
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            ip_str = str(sockaddr[0]).split("%", 1)[0]
+            if ip_str and ip_str not in seen_set:
+                seen_set.add(ip_str)
+                ips_seen.append(ip_str)
+        result_holder.append(tuple(ips_seen))
+
+    if timeout > 0:
+        worker = threading.Thread(
+            target=_lookup,
+            name="live-web-dns",
+            daemon=True,
+        )
+        worker.start()
+        worker.join(timeout=timeout)
+        if worker.is_alive() or not result_holder:
+            return ()
+        resolved = result_holder[0]
+    else:
+        _lookup()
+        resolved = result_holder[0] if result_holder else ()
+
+    if resolved:
+        expires_at = time.monotonic() + _DNS_CACHE_TTL_SECONDS
+        with _DNS_CACHE_LOCK:
+            _DNS_CACHE[norm_host] = (expires_at, resolved)
+            _DNS_CACHE.move_to_end(norm_host)
+            while len(_DNS_CACHE) > _DNS_CACHE_MAX_ENTRIES:
+                _DNS_CACHE.popitem(last=False)
+
+    return resolved
 
 
 def _parse_ipv4_number(part: str) -> int | None:
@@ -125,61 +227,197 @@ def _is_forbidden_host_ip(host: str) -> bool:
     return is_forbidden_ip(canonical, allow_loopback=False)
 
 
+def _extract_http_host_and_port(parsed: SplitResult) -> tuple[str, int | None] | None:
+    if "\\" in parsed.netloc:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+
+    raw_host = (parsed.hostname or "").strip()
+    if not raw_host or ".." in raw_host or raw_host.startswith("."):
+        return None
+
+    host = raw_host.strip("[]").lower().rstrip(".")
+    if not host:
+        return None
+
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            return None
+        if not host:
+            return None
+
+    return host, port
+
+
+def _any_forbidden_resolved_ip(resolved_ips: Sequence[str]) -> bool:
+    for ip in resolved_ips:
+        if not isinstance(ip, str) or not ip.strip():
+            return True
+        try:
+            if is_forbidden_ip(ip, allow_loopback=False):
+                return True
+        except ValueError:
+            return True
+    return False
+
+
+def is_ssrf_url(
+    url: str,
+    *,
+    resolved_ips: Sequence[str] | None = None,
+) -> bool:
+    """Return True when ``url`` (or any of its ``resolved_ips``) is an SSRF target."""
+    raw_url = (url or "").strip()
+    if not raw_url:
+        return True
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError:
+        return True
+    if parsed.scheme.lower() not in _HTTP_SCHEMES:
+        return True
+    extracted = _extract_http_host_and_port(parsed)
+    if extracted is None:
+        return True
+    host, _port = extracted
+    if _is_forbidden_ssrf_host_name(host) or _is_forbidden_host_ip(host):
+        return True
+    if resolved_ips and _any_forbidden_resolved_ip(resolved_ips):
+        return True
+    return False
+
+
 def _host_admitted(host: str, allowed_sites: Sequence[str]) -> bool:
     return any(entry_admits(entry, host) for entry in allowed_sites)
 
 
-def _normalize_url_path(path: str) -> str:
+def _has_dotdot_segment(path: str) -> bool:
+    """Return True if ``path`` contains a ``..`` traversal segment (raw or percent-encoded)."""
     if not path:
-        return "/"
-    trailing_slash = path.endswith("/")
-    normalized = posixpath.normpath(path)
-    normalized = re.sub(r"^/+", "/", normalized)
-    if not normalized.startswith("/"):
-        normalized = "/" + normalized
-    if trailing_slash and not normalized.endswith("/"):
-        normalized += "/"
-    return normalized
+        return False
+    for candidate in (path, unquote(path)):
+        for seg in candidate.replace("\\", "/").split("/"):
+            if seg.lower() in {"..", "%2e%2e", "%2e.", ".%2e"}:
+                return True
+    return False
 
 
-def _normalize_pattern(pattern: str) -> str:
-    cleaned = pattern.strip()
-    if "://" not in cleaned:
-        return cleaned
-    scheme, rest = cleaned.split("://", 1)
-    authority, sep, path = rest.partition("/")
-    norm_scheme = scheme.lower()
-    norm_authority = authority.lower().rstrip(".")
-    if not sep:
-        if norm_authority.endswith("*"):
-            return f"{norm_scheme}://{norm_authority}"
-        return f"{norm_scheme}://{norm_authority}/"
-    return f"{norm_scheme}://{norm_authority}/{path}"
+def _host_matches_pattern(url_host: str, pat_host: str) -> bool:
+    """Match ``url_host`` against ``pat_host`` without crossing host boundaries."""
+    if not url_host or not pat_host:
+        return False
+    if pat_host.startswith("*."):
+        suffix = pat_host[1:]
+        if len(suffix) <= 1 or suffix.startswith(".."):
+            return False
+        if not any(ch in suffix for ch in "*?["):
+            return url_host.endswith(suffix) and len(url_host) > len(suffix)
+        return "." in url_host and fnmatch.fnmatchcase(url_host, pat_host)
+    if any(ch in pat_host for ch in "*?["):
+        return fnmatch.fnmatchcase(url_host, pat_host)
+    return url_host == pat_host
 
 
-def _matches_write_patterns(
-    *,
-    scheme: str,
-    host: str,
-    port: int | None,
-    path: str,
-    patterns: Sequence[str],
-) -> bool:
+def _matches_write_pattern(url: str, pattern: str) -> bool:
+    """Return True when ``url`` matches ``pattern`` with strict host/path boundaries."""
+    raw_url = (url or "").strip()
+    raw_pattern = (pattern or "").strip()
+    if not raw_url or not raw_pattern:
+        return False
+
+    try:
+        url_parsed = urlsplit(raw_url)
+        pat_parsed = urlsplit(raw_pattern)
+    except ValueError:
+        return False
+
+    url_scheme = url_parsed.scheme.lower()
+    pat_scheme = pat_parsed.scheme.lower()
+    if (
+        url_scheme not in _HTTP_SCHEMES
+        or pat_scheme not in _HTTP_SCHEMES
+        or url_scheme != pat_scheme
+    ):
+        return False
+
+    for parsed in (url_parsed, pat_parsed):
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+            or "\\" in parsed.netloc
+        ):
+            return False
+
+    try:
+        url_port = url_parsed.port
+        pat_port = pat_parsed.port
+    except ValueError:
+        return False
+    if url_port is not None and not (1 <= url_port <= 65535):
+        return False
+    if pat_port is not None and not (1 <= pat_port <= 65535):
+        return False
+
+    raw_url_host = (url_parsed.hostname or "").strip()
+    raw_pat_host = (pat_parsed.hostname or "").strip()
+    if (
+        not raw_url_host
+        or not raw_pat_host
+        or raw_url_host.startswith(".")
+        or ".." in raw_url_host
+        or any(ch.isspace() for ch in raw_pat_host)
+    ):
+        return False
+
+    url_host = raw_url_host.strip("[]").lower().rstrip(".")
+    pat_host = raw_pat_host.strip("[]").lower().rstrip(".")
+    if not url_host or not pat_host:
+        return False
+
+    if not url_host.isascii():
+        try:
+            url_host = url_host.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            return False
+        if not url_host:
+            return False
+
+    if not _host_matches_pattern(url_host, pat_host):
+        return False
+
+    default_port = 443 if url_scheme == "https" else 80
+    effective_url_port = url_port if url_port is not None else default_port
+    effective_pat_port = pat_port if pat_port is not None else default_port
+    if effective_url_port != effective_pat_port:
+        return False
+
+    if _has_dotdot_segment(url_parsed.path):
+        return False
+
+    url_path = url_parsed.path or "/"
+    pat_path = pat_parsed.path or "/"
+    if not fnmatch.fnmatchcase(url_path, pat_path):
+        return False
+
+    if pat_parsed.query:
+        if not fnmatch.fnmatchcase(url_parsed.query, pat_parsed.query):
+            return False
+
+    return True
+
+
+def _matches_write_patterns(*, url: str, patterns: Sequence[str]) -> bool:
     if not patterns:
         return False
-    host_display = f"[{host}]" if ":" in host else host
-    default_port = 443 if scheme == "https" else 80
-    authority = (
-        f"{host_display}:{port}"
-        if port is not None and port != default_port
-        else host_display
-    )
-    target = f"{scheme}://{authority}{_normalize_url_path(path)}"
-    for raw_pattern in patterns:
-        pattern = _normalize_pattern(raw_pattern)
-        if pattern and fnmatch.fnmatchcase(target, pattern):
-            return True
-    return False
+    return any(_matches_write_pattern(url, pattern) for pattern in patterns)
 
 
 def decide(
@@ -189,7 +427,7 @@ def decide(
     method: str,
     resource_type: str,
     is_main_frame: bool,
-    resolved_ips: Sequence[str] = (),
+    resolved_ips: Sequence[str] | None = None,
 ) -> RequestVerdict:
     """Decide whether a browser request continues or is blocked (first match wins).
 
@@ -197,7 +435,8 @@ def decide(
     1. Scheme & SSRF check (applies to every request, including redirect hops);
     2. Top-level Document navigation allowlist under ``STRICT`` / ``TOP_LEVEL_AND_SUBRESOURCES``;
     3. Mutating writes under ``read_only_writes`` (``allowed_write_patterns`` -> telemetry -> block);
-    4. Subresources (``STRICT`` allowlist; otherwise ``block_heavy_media`` / ad-tracker drop);
+    4. Subresources (``STRICT`` off-allowlist safe reads -> ``DROP_SUBRESOURCE``, mutating ->
+       ``BLOCK_NAV``; otherwise ``block_heavy_media`` / ad-tracker drop);
     5. Default ``CONTINUE``.
     """
     norm_method = (method or "GET").strip().upper()
@@ -223,43 +462,25 @@ def decide(
             return RequestVerdict.CONTINUE
         return RequestVerdict.BLOCK_SSRF
 
-    if "\\" in parsed.netloc:
+    extracted = _extract_http_host_and_port(parsed)
+    if extracted is None:
         return RequestVerdict.BLOCK_SSRF
-
-    try:
-        port = parsed.port
-    except ValueError:
-        return RequestVerdict.BLOCK_SSRF
-    if port is not None and not (1 <= port <= 65535):
-        return RequestVerdict.BLOCK_SSRF
-
-    raw_host = (parsed.hostname or "").strip()
-    if not raw_host or ".." in raw_host or raw_host.startswith("."):
-        return RequestVerdict.BLOCK_SSRF
-
-    host = raw_host.strip("[]").lower().rstrip(".")
-    if not host:
-        return RequestVerdict.BLOCK_SSRF
-
-    if not host.isascii():
-        try:
-            host = host.encode("idna").decode("ascii").lower().rstrip(".")
-        except UnicodeError:
-            return RequestVerdict.BLOCK_SSRF
-        if not host:
-            return RequestVerdict.BLOCK_SSRF
+    host, _port = extracted
 
     if _is_forbidden_ssrf_host_name(host) or _is_forbidden_host_ip(host):
         return RequestVerdict.BLOCK_SSRF
 
-    for ip in resolved_ips:
-        if not isinstance(ip, str) or not ip.strip():
-            return RequestVerdict.BLOCK_SSRF
-        try:
-            if is_forbidden_ip(ip, allow_loopback=False):
-                return RequestVerdict.BLOCK_SSRF
-        except ValueError:
-            return RequestVerdict.BLOCK_SSRF
+    effective_resolved_ips: Sequence[str]
+    if resolved_ips is None:
+        if policy.check_dns and not _is_ip_literal(host):
+            effective_resolved_ips = resolve_host_ips(host)
+        else:
+            effective_resolved_ips = ()
+    else:
+        effective_resolved_ips = resolved_ips
+
+    if is_ssrf_url(raw_url, resolved_ips=effective_resolved_ips):
+        return RequestVerdict.BLOCK_SSRF
 
     # Rule 2: Top-level Document navigation
     if is_main_document and policy.egress_policy in (
@@ -272,10 +493,7 @@ def decide(
     # Rule 3: Mutating writes under `read_only_writes`
     if policy.read_only_writes and norm_method not in _SAFE_METHODS:
         if _matches_write_patterns(
-            scheme=scheme,
-            host=host,
-            port=port,
-            path=parsed.path,
+            url=raw_url,
             patterns=policy.allowed_write_patterns,
         ):
             # Explicit write opt-in falls through to Rule 4 so STRICT egress
@@ -292,6 +510,8 @@ def decide(
     if not is_main_document:
         if policy.egress_policy is BrowserEgressPolicy.STRICT:
             if not _host_admitted(host, policy.allowed_sites):
+                if not is_main_frame and norm_method in _SAFE_METHODS:
+                    return RequestVerdict.DROP_SUBRESOURCE
                 return RequestVerdict.BLOCK_NAV
         elif policy.block_heavy_media and (
             norm_rt == "media" or is_ad_tracker_host(host)

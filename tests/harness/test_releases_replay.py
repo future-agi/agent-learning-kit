@@ -32,6 +32,7 @@ from fi.alk.harness.releases import (
     ToolDefinition,
     _check_replay,
     _check_site_routes,
+    _copy_replay_assets,
     compose_bundle,
     list_files,
     load_environment_release,
@@ -496,3 +497,168 @@ def test_world_digest_hash_changes_when_replay_manifest_changes_and_seed_prefix_
         "CREATE TABLE IF NOT EXISTS public._alk_replay_misses"
         in REPLAY_WORLD_SEED_PREFIX
     )
+
+
+def test_planted_symlink_rejected_by_check_replay_copy_helper_and_compose_bundle(
+    tmp_path: Path,
+) -> None:
+    target_file = Path("/etc/hosts")
+    if not target_file.exists():
+        target_file = tmp_path / "fake_hosts"
+        target_file.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+
+    # 1. _check_replay and _copy_replay_assets (shared by bundle_author_v2 and compose_bundle)
+    #    must reject a planted symlink blobs.pack -> /etc/hosts.
+    symlink_root = tmp_path / "symlink_replay"
+    symlink_root.mkdir()
+    _write_valid_replay(symlink_root, canonical_host="app.taskly.test")
+    pack_path = symlink_root / REPLAY / "blobs.pack"
+    pack_path.unlink()
+    pack_path.symlink_to(target_file)
+
+    with pytest.raises(ReleaseError) as exc_check:
+        _check_replay(symlink_root)
+    assert exc_check.value.code == "environment_replay_invalid"
+    assert "symlink" in str(exc_check.value).lower()
+
+    dest_server = tmp_path / "out_server"
+    dest_server.mkdir()
+    with pytest.raises(ReleaseError) as exc_copy:
+        _copy_replay_assets(symlink_root, dest_server)
+    assert exc_copy.value.code == "environment_replay_invalid"
+    assert not (dest_server / REPLAY / "blobs.pack").exists()
+
+    # Also reject a symlinked replay/ directory itself
+    dir_link_root = tmp_path / "symlink_dir_root"
+    dir_link_root.mkdir()
+    valid_source = tmp_path / "valid_source"
+    valid_source.mkdir()
+    _write_valid_replay(valid_source, canonical_host="app.taskly.test")
+    (dir_link_root / REPLAY).symlink_to(valid_source / REPLAY)
+
+    with pytest.raises(ReleaseError) as exc_dir:
+        _copy_replay_assets(dir_link_root, dest_server)
+    assert exc_dir.value.code == "environment_replay_invalid"
+
+    # 2. compose_bundle must reject a release whose replay/blobs.pack was replaced with a symlink.
+    releases_root = tmp_path / "releases_symlink"
+    env_tmp = tmp_path / "env_symlink_build"
+    suite_dir = releases_root / RELEASES_SUITE
+    designed.build_environment(TASKLY_SOURCE, env_tmp)
+    (env_tmp / "release.json").unlink()
+    _write_valid_replay(env_tmp, canonical_host="app.taskly.test")
+    seal_environment_release(env_tmp, name="taskly_site")
+    designed.build_suite(TASKLY_SOURCE, suite_dir, env_tmp)
+    _stub_postgres_proof(suite_dir)
+
+    env_release = load_environment_release(env_tmp)
+    env_dir = (
+        releases_root
+        / RELEASES_ENVIRONMENT
+        / env_release.digest.removeprefix("sha256:")
+    )
+    env_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(env_tmp), str(env_dir))
+
+    suite_raw = json.loads((suite_dir / "suite.json").read_text(encoding="utf-8"))
+    profile = profile_from_file(
+        {
+            "provider": "declared",
+            "name": "Browser Replay Agent",
+            "instructions": "Browse Acme docs.",
+            "tools": [],
+        }
+    )
+    binding = seal_agent_binding(
+        {
+            "agent": profile.agent.model_dump(mode="json"),
+            "mode": BindingMode.CANONICAL.value,
+            "agent_tools": [],
+            "tools": [],
+            "fixtures": {},
+            "aliases": {},
+            "rendering": {},
+            "prompt_changes": [],
+        },
+        environment_root=env_dir,
+        agent_tools=[],
+    )
+    binding_path = tmp_path / "binding_sym.json"
+    binding_path.write_text(binding.model_dump_json(indent=2), encoding="utf-8")
+
+    manifest = seal_run_manifest(
+        {
+            "environment": [{"digest": env_release.digest, "name": env_release.name}],
+            "suite": {"digest": suite_raw["digest"]},
+            "binding": {"digest": binding.digest},
+            "agent": profile.agent.model_dump(mode="json"),
+            "selection": {"scenario_keys": ["add-todo-to-work-list"], "trials": 1},
+            "simulator": {"llm": {"provider": "vertex", "model": "gemini-2.5-flash"}},
+            "scorer": {"alk_version": "0.3.8"},
+            "runtime": {
+                "provider": "e2b",
+                "image_name": "alk",
+                "image_digest": "sha256:" + "1" * 64,
+            },
+        }
+    )
+    manifest_path = tmp_path / "run_manifest_sym.json"
+    manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+
+    source_dir = tmp_path / "agent_src_sym"
+    source_dir.mkdir()
+    (source_dir / "agent.py").write_text("print('ok')\n", encoding="utf-8")
+    job_path = tmp_path / "job_sym.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "job_id": "job-replay-sym",
+                "run_id": "run-replay-sym",
+                "execution": "hosted",
+                "source": {"kind": "archive", "archive_artifact_id": "src-sym"},
+                "runtime": {"isolation": "dedicated_vm"},
+                "agent": {
+                    "connector": "mcp_client",
+                    "config": {
+                        "name": "Browser Replay Agent",
+                        "instructions": "Browse Acme docs.",
+                        "tools": [],
+                    },
+                },
+                "metadata": {
+                    "code_agent": {
+                        "runtime": {
+                            "language": "python",
+                            "start_command": ["python", "agent.py"],
+                            "interface": {
+                                "kind": "http",
+                                "port": 8080,
+                                "health_path": "/health",
+                                "path": "/chat",
+                                "include_tools": False,
+                            },
+                        },
+                        "tool_entrypoints": [],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Plant symlink after sealing to verify compose_bundle refuses it before/during copy
+    planted = env_dir / REPLAY / "blobs.pack"
+    planted.unlink()
+    planted.symlink_to(target_file)
+
+    bundle_dir = tmp_path / "bundle_sym"
+    with pytest.raises(ReleaseError):
+        compose_bundle(
+            releases_root,
+            binding_path=binding_path,
+            manifest_path=manifest_path,
+            job_path=job_path,
+            output=bundle_dir,
+            source=source_dir,
+        )
+    assert not bundle_dir.exists()

@@ -7089,6 +7089,7 @@ def author_bundle_v2(
             SITE_ROUTES as RELEASE_SITE_ROUTES_FILE,
             TOOL_SERVER_DIRECTORY,
             TOOLS as RELEASE_TOOLS_FILE,
+            _copy_replay_assets,
             _copy_site_assets,
             load_site_manifest,
             site_runtime,
@@ -7114,12 +7115,10 @@ def author_bundle_v2(
                 site_server_dir = temporary / TOOL_SERVER_DIRECTORY
                 site_server_dir.mkdir(parents=True, exist_ok=True)
                 _copy_site_assets(authoring_root, site_server_dir)
-                if (authoring_root / RELEASE_REPLAY_DIR).is_dir():
-                    shutil.copytree(
-                        authoring_root / RELEASE_REPLAY_DIR,
-                        site_server_dir / RELEASE_REPLAY_DIR,
-                        dirs_exist_ok=True,
-                    )
+                if (authoring_root / RELEASE_REPLAY_DIR).exists() or (
+                    authoring_root / RELEASE_REPLAY_DIR
+                ).is_symlink():
+                    _copy_replay_assets(authoring_root, site_server_dir)
                 if (authoring_root / RELEASE_SITE_ROUTES_FILE).is_file():
                     shutil.copyfile(
                         authoring_root / RELEASE_SITE_ROUTES_FILE,
@@ -7244,6 +7243,7 @@ def author_bundle_v2(
             + (
                 REPLAY_WORLD_SEED_PREFIX
                 if (authoring_root / "replay").is_dir()
+                and not (authoring_root / "replay").is_symlink()
                 else ""
             )
         )

@@ -326,3 +326,122 @@ def test_cdp_proxy_enqueue_door_threads_specific_refusal_codes() -> None:
         ]
     finally:
         proxy.close()
+
+
+def test_cdp_proxy_fetch_lock_blocks_auto_attach_resume_and_guarded_child_detach() -> (
+    None
+):
+    """lock_fetch_domain=True refuses Target.setAutoAttach, Runtime.runIfWaitingForDebugger, and Target.detachFromTarget on guarded child sessions."""
+    refusals: list[dict[str, Any]] = []
+    proxy = CdpProxy(
+        transport=None,
+        lock_fetch_domain=False,
+        on_refusal=refusals.append,
+    )
+    try:
+        # Before Fetch lock is armed, base allowlist permits Target.setAutoAttach & Runtime.runIfWaitingForDebugger.
+        assert (
+            proxy._blocked_reason(
+                {
+                    "method": "Target.setAutoAttach",
+                    "params": {"autoAttach": False, "flatten": True},
+                }
+            )
+            is None
+        )
+        assert (
+            proxy._blocked_reason(
+                {"method": "Runtime.runIfWaitingForDebugger", "params": {}}
+            )
+            is None
+        )
+
+        # Arm Fetch lock and register a guarded child session.
+        proxy.set_lock_fetch_domain(True)
+        proxy.add_protected_session("sid-guarded-child-1")
+
+        # 1. Target.setAutoAttach -> fetch_domain_locked
+        err_auto = proxy._check_and_observe_command(
+            {
+                "id": 1,
+                "method": "Target.setAutoAttach",
+                "params": {
+                    "autoAttach": False,
+                    "waitForDebuggerOnStart": False,
+                    "flatten": True,
+                },
+            }
+        )
+        assert err_auto is not None
+        assert "fetch_domain_locked" in err_auto["error"]["message"]
+
+        # 2. Runtime.runIfWaitingForDebugger -> fetch_domain_locked
+        err_resume = proxy._check_and_observe_command(
+            {
+                "id": 2,
+                "sessionId": "sid-agent-tab",
+                "method": "Runtime.runIfWaitingForDebugger",
+                "params": {},
+            }
+        )
+        assert err_resume is not None
+        assert "fetch_domain_locked" in err_resume["error"]["message"]
+
+        # 3. Target.detachFromTarget on a guarded child session -> fetch_domain_locked
+        err_detach = proxy._check_and_observe_command(
+            {
+                "id": 3,
+                "method": "Target.detachFromTarget",
+                "params": {"sessionId": "sid-guarded-child-1"},
+            }
+        )
+        assert err_detach is not None
+        assert "fetch_domain_locked" in err_detach["error"]["message"]
+        assert "guarded child" in err_detach["error"]["message"]
+
+        assert [r["refusal_code"] for r in refusals] == [
+            "fetch_domain_locked",
+            "fetch_domain_locked",
+            "fetch_domain_locked",
+        ]
+        assert [a["refusal_code"] for a in proxy.actions()] == [
+            "fetch_domain_locked",
+            "fetch_domain_locked",
+            "fetch_domain_locked",
+        ]
+
+        # Non-protected agent sessions can still be detached normally.
+        assert (
+            proxy._blocked_reason(
+                {
+                    "method": "Target.detachFromTarget",
+                    "params": {"sessionId": "sid-agent-own-1"},
+                }
+            )
+            is None
+        )
+
+        # Removing or clearing the protected child session lifts the detach guard.
+        proxy.remove_protected_session("sid-guarded-child-1")
+        assert (
+            proxy._blocked_reason(
+                {
+                    "method": "Target.detachFromTarget",
+                    "params": {"sessionId": "sid-guarded-child-1"},
+                }
+            )
+            is None
+        )
+        proxy.add_protected_session("sid-guarded-child-2")
+        proxy.clear_protected_sessions()
+        assert (
+            proxy._blocked_reason(
+                {
+                    "method": "Target.detachFromTarget",
+                    "params": {"sessionId": "sid-guarded-child-2"},
+                }
+            )
+            is None
+        )
+    finally:
+        proxy.close()

@@ -94,6 +94,7 @@ class RemoteKitBrowser:
             read_only_writes=self._read_only_writes,
             allowed_write_patterns=self._allowed_write_patterns,
             block_heavy_media=bool(cfg.block_heavy_media),
+            check_dns=(cfg.provider in ("remote_cdp", "steel")),
         )
         self._width = width
         self._height = height

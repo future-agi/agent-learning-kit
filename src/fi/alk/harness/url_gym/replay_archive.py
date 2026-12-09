@@ -20,6 +20,7 @@ import mmap
 import os
 import re
 import sqlite3
+import stat
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
@@ -61,6 +62,7 @@ _EXECUTABLE_SCRIPT_TYPES = frozenset(
     }
 )
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 
 
 class ReplayIntegrityError(ValueError):
@@ -228,7 +230,7 @@ class _InlineCspHashExtractor(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         lower_tag = tag.lower()
         if self._active_tag is not None and lower_tag == self._active_tag:
-            content = "".join(self._buffer)
+            content = "".join(self._buffer).replace("\r\n", "\n").replace("\r", "\n")
             if content:
                 digest = hashlib.sha256(content.encode("utf-8")).digest()
                 token = f"'sha256-{base64.b64encode(digest).decode('ascii')}'"
@@ -1009,7 +1011,7 @@ class ReplayArchive:
         self._pack_mmap = pack_mmap
         self._pack_size = pack_size
         self._max_verified_cache = max(1, int(max_verified_cache))
-        self._verified_blobs: OrderedDict[str, None] = OrderedDict()
+        self._verified_blobs: OrderedDict[tuple[int, int, str], None] = OrderedDict()
         self._lock = threading.RLock()
         self._closed = False
 
@@ -1019,9 +1021,52 @@ class ReplayArchive:
         root: Path,
         *,
         max_verified_cache: int = _DEFAULT_VERIFIED_CACHE_SIZE,
+        max_bytes: int = REPLAY_MAX_BYTES,
     ) -> ReplayArchive:
-        """Open a sealed replay directory read-only with immutable SQLite and mmap."""
-        archive_root = Path(root).resolve()
+        """Open a sealed replay directory read-only with immutable SQLite and mmap.
+
+        Rejects symlinks anywhere under ``root`` (including ``root`` itself),
+        enforces ``total_bytes <= max_bytes``, and verifies ``index_sha256`` and
+        ``pack_sha256`` by streaming 1 MiB chunks before opening SQLite or mmap.
+        """
+        raw_root = Path(root)
+        if raw_root.is_symlink():
+            raise ReplayIntegrityError(f"replay archive contains symlink: {raw_root}")
+        if not raw_root.exists():
+            raise FileNotFoundError(f"replay archive missing: {raw_root}")
+        if not raw_root.is_dir():
+            raise ReplayIntegrityError(
+                f"replay archive root is not a directory: {raw_root}"
+            )
+
+        total_bytes = 0
+        for dirpath, dirnames, filenames in os.walk(raw_root, followlinks=False):
+            base = Path(dirpath)
+            for name in sorted(dirnames):
+                entry_path = base / name
+                if entry_path.is_symlink():
+                    raise ReplayIntegrityError(
+                        f"replay archive contains symlink: {entry_path}"
+                    )
+            for name in sorted(filenames):
+                entry_path = base / name
+                if entry_path.is_symlink():
+                    raise ReplayIntegrityError(
+                        f"replay archive contains symlink: {entry_path}"
+                    )
+                st = entry_path.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    raise ReplayIntegrityError(
+                        f"replay archive contains non-regular file: {entry_path}"
+                    )
+                total_bytes += st.st_size
+
+        if total_bytes > max_bytes:
+            raise ReplayIntegrityError(
+                f"replay archive size {total_bytes} exceeds limit {max_bytes}"
+            )
+
+        archive_root = raw_root.resolve()
         manifest_path = archive_root / "manifest.json"
         index_path = archive_root / "index.sqlite"
         pack_path = archive_root / "blobs.pack"
@@ -1033,13 +1078,47 @@ class ReplayArchive:
         if not pack_path.is_file():
             raise FileNotFoundError(f"replay blobs pack missing: {pack_path}")
 
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ReplayIntegrityError(f"replay manifest unreadable: {exc}") from exc
         if not isinstance(manifest, dict):
             raise ReplayIntegrityError("replay manifest must be a JSON object")
         if manifest.get("schema_version") != REPLAY_ARCHIVE_SCHEMA:
             raise ReplayIntegrityError(
                 f"unsupported replay schema_version: {manifest.get('schema_version')!r}"
             )
+
+        declared_index = manifest.get("index_sha256")
+        declared_pack = manifest.get("pack_sha256")
+        if (
+            not isinstance(declared_index, str)
+            or _SHA256_HEX_RE.fullmatch(declared_index) is None
+        ):
+            raise ReplayIntegrityError(
+                "replay manifest missing or invalid index_sha256"
+            )
+        if (
+            not isinstance(declared_pack, str)
+            or _SHA256_HEX_RE.fullmatch(declared_pack) is None
+        ):
+            raise ReplayIntegrityError(
+                "replay manifest missing or invalid pack_sha256"
+            )
+
+        actual_index, _ = _sha256_file(index_path)
+        if actual_index != declared_index:
+            raise ReplayIntegrityError(
+                f"replay index.sqlite sha256 mismatch: expected {declared_index}, "
+                f"got {actual_index}"
+            )
+        actual_pack, _ = _sha256_file(pack_path)
+        if actual_pack != declared_pack:
+            raise ReplayIntegrityError(
+                f"replay blobs.pack sha256 mismatch: expected {declared_pack}, "
+                f"got {actual_pack}"
+            )
+
         rules = _deserialize_rules(manifest.get("rules"))
 
         sqlite_uri = f"{index_path.as_uri()}?mode=ro&immutable=1"
@@ -1174,7 +1253,13 @@ class ReplayArchive:
         ref = entry.blob_ref
         if isinstance(ref, str):
             parts = ref.split(":", 2)
-            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            if (
+                len(parts) == 3
+                and parts[0].isascii()
+                and parts[0].isdigit()
+                and parts[1].isascii()
+                and parts[1].isdigit()
+            ):
                 return int(parts[0]), int(parts[1]), parts[2]
         with self._lock:
             row = self._conn.execute(
@@ -1196,7 +1281,7 @@ class ReplayArchive:
                 f"blobs.pack size {self._pack_size}"
             )
         if blob_len == 0:
-            if expected_sha and expected_sha != _EMPTY_SHA256:
+            if expected_sha != _EMPTY_SHA256:
                 raise ReplayIntegrityError(
                     f"empty blob digest mismatch for exchange {entry.id}: "
                     f"expected {expected_sha}, got {_EMPTY_SHA256}"
@@ -1207,10 +1292,11 @@ class ReplayArchive:
                 "blobs.pack is empty but non-zero blob requested"
             )
 
+        cache_key = (blob_off, blob_len, expected_sha)
         data = self._pack_mmap[blob_off : blob_off + blob_len]
         with self._lock:
-            if expected_sha in self._verified_blobs:
-                self._verified_blobs.move_to_end(expected_sha)
+            if cache_key in self._verified_blobs:
+                self._verified_blobs.move_to_end(cache_key)
                 return data
 
         actual_sha = hashlib.sha256(data).hexdigest()
@@ -1221,8 +1307,8 @@ class ReplayArchive:
             )
 
         with self._lock:
-            self._verified_blobs[expected_sha] = None
-            self._verified_blobs.move_to_end(expected_sha)
+            self._verified_blobs[cache_key] = None
+            self._verified_blobs.move_to_end(cache_key)
             while len(self._verified_blobs) > self._max_verified_cache:
                 self._verified_blobs.popitem(last=False)
         return data

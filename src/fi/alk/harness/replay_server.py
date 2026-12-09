@@ -79,6 +79,7 @@ _DROPPED_RESPONSE_HEADERS = frozenset(
         "content-length",
         "nel",
         "report-to",
+        "service-worker-allowed",
         "strict-transport-security",
         "x-content-type-options",
     }
@@ -87,6 +88,10 @@ _STRIPPED_COOKIE_ATTRS = frozenset({"domain", "expires", "max-age"})
 
 DirectAccessCallback = Callable[[str, str, str], None]
 MissCallback = Callable[[dict[str, Any]], None]
+
+
+class ReplayCursorError(RuntimeError):
+    """Raised when the Postgres-backed replay cursor store fails."""
 
 
 def _check_no_ctl(value: str, *, label: str) -> None:
@@ -310,7 +315,9 @@ def strip_set_cookie_attributes(raw_cookie: str) -> str:
 
 
 def _is_latin1_safe(text: str) -> bool:
-    if "\r" in text or "\n" in text:
+    if "\r" in text or "\n" in text or "\x00" in text:
+        return False
+    if any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in text):
         return False
     try:
         text.encode("latin-1")
@@ -319,13 +326,110 @@ def _is_latin1_safe(text: str) -> bool:
     return True
 
 
+def _extract_allowed_origins_and_hosts(
+    manifest_origins: Iterable[Any],
+) -> tuple[set[str], set[str]]:
+    allowed_origins: set[str] = set()
+    allowed_hosts: set[str] = set()
+    for item in manifest_origins:
+        if isinstance(item, Mapping):
+            try:
+                norm_origin = _validate_explicit_origin(item, label="manifest.origins")
+            except ValueError:
+                continue
+            allowed_origins.add(norm_origin)
+            host = str(item.get("host") or "").strip().lower().rstrip(".")
+            if host:
+                allowed_hosts.add(host)
+        elif isinstance(item, str):
+            raw = item.strip()
+            if not raw:
+                continue
+            if "://" in raw:
+                try:
+                    norm_origin = _validate_explicit_origin(
+                        raw, label="manifest.origins"
+                    )
+                except ValueError:
+                    continue
+                allowed_origins.add(norm_origin)
+                parsed = urlsplit(norm_origin)
+                if parsed.hostname:
+                    allowed_hosts.add(parsed.hostname.lower().rstrip("."))
+            else:
+                host = raw.lower().rstrip(".")
+                if host and _ORIGIN_HOST_RE.fullmatch(host) is not None:
+                    allowed_hosts.add(host)
+                    allowed_origins.add(f"https://{host}")
+                    allowed_origins.add(f"http://{host}")
+    return allowed_origins, allowed_hosts
+
+
+def _is_allowed_acao(
+    value: str,
+    allowed_origins: set[str] | None,
+) -> bool:
+    stripped = value.strip()
+    if not stripped or "*" in stripped or stripped.lower() == "null":
+        return False
+    if allowed_origins is None:
+        return True
+    try:
+        norm = _validate_explicit_origin(
+            stripped, label="access-control-allow-origin"
+        )
+    except ValueError:
+        return False
+    return norm in allowed_origins
+
+
+def _is_allowed_location(
+    value: str,
+    allowed_hosts: set[str] | None,
+) -> bool:
+    stripped = value.strip()
+    if not stripped:
+        return False
+    # Reject backslash protocol-relative smuggling (e.g. \\evil.com, /\evil.com, \/evil.com).
+    if stripped.startswith(("\\", "/\\", "\\/")):
+        return False
+    try:
+        parsed = urlsplit(stripped)
+    except ValueError:
+        return False
+    if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if parsed.netloc:
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+            or "\\" in parsed.netloc
+        ):
+            return False
+        loc_host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not loc_host:
+            return False
+        if allowed_hosts is not None and loc_host not in allowed_hosts:
+            return False
+    return True
+
+
 def filter_replay_headers(
     recorded_headers: Mapping[str, str],
     *,
     csp_header: str,
     fallback_content_type: str = "",
+    manifest_origins: Iterable[Any] | None = None,
 ) -> list[tuple[str, str]]:
     """Filter recorded upstream headers and attach forced replay security headers."""
+    allowed_origins: set[str] | None = None
+    allowed_hosts: set[str] | None = None
+    if manifest_origins is not None:
+        allowed_origins, allowed_hosts = _extract_allowed_origins_and_hosts(
+            manifest_origins
+        )
+
     dynamic_hop_by_hop: set[str] = set()
     for raw_k, raw_v in recorded_headers.items():
         if str(raw_k).strip().lower() == "connection":
@@ -337,9 +441,12 @@ def filter_replay_headers(
     filtered: list[tuple[str, str]] = []
     has_content_type = False
     for raw_k, raw_v in recorded_headers.items():
-        name = str(raw_k).strip()
+        raw_name = str(raw_k)
+        if not _is_latin1_safe(raw_name):
+            continue
+        name = raw_name.strip()
         lower = name.lower()
-        if not name or not _is_latin1_safe(name):
+        if not name:
             continue
         if (
             lower in _HOP_BY_HOP_HEADERS
@@ -348,16 +455,25 @@ def filter_replay_headers(
             or lower.startswith("content-security-policy")
         ):
             continue
+        raw_val_str = str(raw_v)
         if lower == "set-cookie":
-            for line in str(raw_v).splitlines():
+            if "\r" in raw_val_str or "\x00" in raw_val_str:
+                continue
+            for line in raw_val_str.split("\n"):
                 cleaned = strip_set_cookie_attributes(line)
                 if cleaned and _is_latin1_safe(cleaned):
                     filtered.append(("set-cookie", cleaned))
             continue
-        value = str(raw_v).strip()
-        if not _is_latin1_safe(value):
+        if not _is_latin1_safe(raw_val_str):
             continue
-        if lower == "content-type":
+        value = raw_val_str.strip()
+        if lower == "access-control-allow-origin":
+            if not _is_allowed_acao(value, allowed_origins):
+                continue
+        elif lower == "location":
+            if not _is_allowed_location(value, allowed_hosts):
+                continue
+        elif lower == "content-type":
             has_content_type = True
         filtered.append((lower, value))
 
@@ -397,8 +513,43 @@ class _ReplayCursorMap(MutableMapping[str, int]):
         return len(self._state.cursor_keys())
 
 
+class _AtomicConsumeCursorAdapter(MutableMapping[str, int]):
+    """Per-request adapter turning matcher ``get()`` + ``set(pos+1)`` into one atomic ``next_cursor()``."""
+
+    def __init__(self, state: ReplayRuntimeState) -> None:
+        self._state = state
+        self._advanced: dict[str, int] = {}
+
+    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+        pos = self._state.next_cursor(key)
+        self._advanced[key] = pos + 1
+        return pos
+
+    def __getitem__(self, key: str) -> int:
+        val = self._state.get_cursor(key)
+        if val is None:
+            raise KeyError(key)
+        return val
+
+    def __setitem__(self, key: str, value: int) -> None:
+        expected = self._advanced.pop(key, None)
+        if expected is not None and int(value) == expected:
+            return
+        self._state.set_cursor(key, int(value))
+
+    def __delitem__(self, key: str) -> None:
+        self._advanced.pop(key, None)
+        self._state.delete_cursor(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._state.cursor_keys())
+
+    def __len__(self) -> int:
+        return len(self._state.cursor_keys())
+
+
 class ReplayRuntimeState:
-    """Manages replay sequence cursors and miss logs in Postgres or in-memory fallback."""
+    """Manages replay sequence cursors and miss logs in Postgres (single persistent conn) or in-memory."""
 
     def __init__(
         self,
@@ -406,16 +557,17 @@ class ReplayRuntimeState:
         *,
         cursors: MutableMapping[str, int] | None = None,
         on_miss: MissCallback | None = None,
+        conn_factory: Callable[[str], Any] | None = None,
     ) -> None:
         self._database_url = (database_url or "").strip()
+        self._conn_factory = conn_factory
+        self._pg_configured = bool(self._database_url or self._conn_factory is not None)
         self._custom_cursors = cursors
         self._on_miss = on_miss
         self._lock = threading.Lock()
+        self._conn: Any = None
         self._mem_cursors: dict[str, int] = {}
         self._mem_misses: list[dict[str, Any]] = []
-        self._db_probed = False
-        self._db_cursors_ready = False
-        self._db_misses_ready = False
         self._cursor_view: MutableMapping[str, int] = (
             cursors if cursors is not None else _ReplayCursorMap(self)
         )
@@ -424,116 +576,151 @@ class ReplayRuntimeState:
     def cursors(self) -> MutableMapping[str, int]:
         return self._cursor_view
 
+    def atomic_cursors(self) -> MutableMapping[str, int]:
+        """Return a per-request cursor view whose ``get()`` atomically advances the cursor."""
+        return _AtomicConsumeCursorAdapter(self)
+
     @property
     def misses(self) -> list[dict[str, Any]]:
         with self._lock:
             return list(self._mem_misses)
 
-    def _probe_db_locked(self) -> None:
-        if self._db_probed:
-            return
-        self._db_probed = True
-        if not self._database_url:
-            return
-        try:
-            with psycopg.connect(
-                self._database_url, autocommit=True, connect_timeout=2
-            ) as conn:
-                row = conn.execute(
-                    "SELECT to_regclass('public._alk_replay_cursors'), "
-                    "to_regclass('public._alk_replay_misses')"
-                ).fetchone()
-                if row is not None:
-                    self._db_cursors_ready = row[0] is not None
-                    self._db_misses_ready = row[1] is not None
-        except Exception as exc:  # noqa: BLE001 - fall back to in-memory for standalone tests
-            logger.debug(
-                "replay Postgres state unavailable (%s); using in-memory fallback",
-                type(exc).__name__,
-            )
+    def _close_conn_locked(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def close(self) -> None:
+        """Close the persistent Postgres connection if open (idempotent)."""
+        with self._lock:
+            self._close_conn_locked()
+
+    def _open_conn_locked(self) -> Any:
+        if self._conn_factory is not None:
+            return self._conn_factory(self._database_url)
+        return psycopg.connect(
+            self._database_url, autocommit=True, connect_timeout=2
+        )
+
+    def _ensure_conn_locked(self) -> Any:
+        if self._conn is not None and not getattr(self._conn, "closed", False):
+            return self._conn
+        self._close_conn_locked()
+        self._conn = self._open_conn_locked()
+        return self._conn
+
+    def _execute_pg_locked(self, op: Callable[[Any], Any], *, op_name: str) -> Any:
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                conn = self._ensure_conn_locked()
+                return op(conn)
+            except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
+                last_exc = exc
+                self._close_conn_locked()
+                if attempt == 0:
+                    continue
+                raise ReplayCursorError(
+                    f"replay Postgres {op_name} failed after reconnect: {exc}"
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                raise ReplayCursorError(
+                    f"replay Postgres {op_name} failed: {exc}"
+                ) from exc
+        raise ReplayCursorError(
+            f"replay Postgres {op_name} failed: {last_exc}"
+        ) from last_exc
+
+    def next_cursor(self, key: str) -> int:
+        """Atomically read and increment the 0-based sequence index for ``key``."""
+        with self._lock:
+            if self._custom_cursors is not None:
+                cur = int(self._custom_cursors.get(key, 0))
+                self._custom_cursors[key] = cur + 1
+                return cur
+            if self._pg_configured:
+                return int(
+                    self._execute_pg_locked(
+                        lambda conn: conn.execute(
+                            "INSERT INTO public._alk_replay_cursors(key, n) "
+                            "VALUES (%s, 1) "
+                            "ON CONFLICT (key) DO UPDATE "
+                            "SET n = public._alk_replay_cursors.n + 1 "
+                            "RETURNING n - 1",
+                            (key,),
+                        ).fetchone()[0],
+                        op_name="next_cursor",
+                    )
+                )
+            cur = self._mem_cursors.get(key, 0)
+            self._mem_cursors[key] = cur + 1
+            return cur
 
     def get_cursor(self, key: str) -> int | None:
         with self._lock:
-            self._probe_db_locked()
-            if self._db_cursors_ready:
-                try:
-                    with psycopg.connect(
-                        self._database_url, autocommit=True, connect_timeout=2
-                    ) as conn:
-                        row = conn.execute(
-                            "SELECT n FROM _alk_replay_cursors WHERE key = %s",
-                            (key,),
-                        ).fetchone()
-                        return int(row[0]) if row is not None else None
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "replay cursor read failed (%s); falling back to memory",
-                        type(exc).__name__,
-                    )
-                    self._db_cursors_ready = False
+            if self._custom_cursors is not None:
+                val = self._custom_cursors.get(key)
+                return int(val) if val is not None else None
+            if self._pg_configured:
+                row = self._execute_pg_locked(
+                    lambda conn: conn.execute(
+                        "SELECT n FROM public._alk_replay_cursors WHERE key = %s",
+                        (key,),
+                    ).fetchone(),
+                    op_name="get_cursor",
+                )
+                return int(row[0]) if row is not None else None
             return self._mem_cursors.get(key)
 
     def set_cursor(self, key: str, value: int) -> None:
         with self._lock:
-            self._probe_db_locked()
-            if self._db_cursors_ready:
-                try:
-                    with psycopg.connect(
-                        self._database_url, autocommit=True, connect_timeout=2
-                    ) as conn:
-                        conn.execute(
-                            "INSERT INTO _alk_replay_cursors (key, n) VALUES (%s, %s) "
-                            "ON CONFLICT (key) DO UPDATE SET n = EXCLUDED.n",
-                            (key, value),
-                        )
-                        return
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "replay cursor write failed (%s); falling back to memory",
-                        type(exc).__name__,
-                    )
-                    self._db_cursors_ready = False
-            self._mem_cursors[key] = value
+            if self._custom_cursors is not None:
+                self._custom_cursors[key] = int(value)
+                return
+            if self._pg_configured:
+                self._execute_pg_locked(
+                    lambda conn: conn.execute(
+                        "INSERT INTO public._alk_replay_cursors (key, n) VALUES (%s, %s) "
+                        "ON CONFLICT (key) DO UPDATE SET n = EXCLUDED.n",
+                        (key, int(value)),
+                    ),
+                    op_name="set_cursor",
+                )
+                return
+            self._mem_cursors[key] = int(value)
 
     def delete_cursor(self, key: str) -> None:
         with self._lock:
-            self._probe_db_locked()
-            if self._db_cursors_ready:
-                try:
-                    with psycopg.connect(
-                        self._database_url, autocommit=True, connect_timeout=2
-                    ) as conn:
-                        conn.execute(
-                            "DELETE FROM _alk_replay_cursors WHERE key = %s",
-                            (key,),
-                        )
-                        return
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "replay cursor delete failed (%s); falling back to memory",
-                        type(exc).__name__,
-                    )
-                    self._db_cursors_ready = False
+            if self._custom_cursors is not None:
+                self._custom_cursors.pop(key, None)
+                return
+            if self._pg_configured:
+                self._execute_pg_locked(
+                    lambda conn: conn.execute(
+                        "DELETE FROM public._alk_replay_cursors WHERE key = %s",
+                        (key,),
+                    ),
+                    op_name="delete_cursor",
+                )
+                return
             self._mem_cursors.pop(key, None)
 
     def cursor_keys(self) -> list[str]:
         with self._lock:
-            self._probe_db_locked()
-            if self._db_cursors_ready:
-                try:
-                    with psycopg.connect(
-                        self._database_url, autocommit=True, connect_timeout=2
-                    ) as conn:
-                        rows = conn.execute(
-                            "SELECT key FROM _alk_replay_cursors ORDER BY key ASC"
-                        ).fetchall()
-                        return [str(r[0]) for r in rows]
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "replay cursor list failed (%s); falling back to memory",
-                        type(exc).__name__,
-                    )
-                    self._db_cursors_ready = False
+            if self._custom_cursors is not None:
+                return list(self._custom_cursors)
+            if self._pg_configured:
+                rows = self._execute_pg_locked(
+                    lambda conn: conn.execute(
+                        "SELECT key FROM public._alk_replay_cursors ORDER BY key ASC"
+                    ).fetchall(),
+                    op_name="cursor_keys",
+                )
+                return [str(r[0]) for r in rows]
             return list(self._mem_cursors)
 
     def record_miss(
@@ -560,14 +747,11 @@ class ReplayRuntimeState:
             self._on_miss(record)
         with self._lock:
             self._mem_misses.append(record)
-            self._probe_db_locked()
-            if self._db_misses_ready:
+            if self._pg_configured:
                 try:
-                    with psycopg.connect(
-                        self._database_url, autocommit=True, connect_timeout=2
-                    ) as conn:
-                        conn.execute(
-                            "INSERT INTO _alk_replay_misses "
+                    self._execute_pg_locked(
+                        lambda conn: conn.execute(
+                            "INSERT INTO public._alk_replay_misses "
                             "(at, method, origin, path, canonical_key, tier_reached, kind) "
                             "VALUES (%s, %s, %s, %s, %s, %s, %s)",
                             (
@@ -579,13 +763,14 @@ class ReplayRuntimeState:
                                 record["tier_reached"],
                                 record["kind"],
                             ),
-                        )
-                except Exception as exc:  # noqa: BLE001
+                        ),
+                        op_name="record_miss",
+                    )
+                except ReplayCursorError as exc:
                     logger.warning(
                         "replay miss insert failed (%s); keeping in-memory record",
-                        type(exc).__name__,
+                        exc,
                     )
-                    self._db_misses_ready = False
 
 
 async def _read_bounded_request_body(request: Request, limit: int) -> bytes | None:
@@ -667,11 +852,13 @@ async def handle_replay_request(
         headers=dict(request.headers),
     )
 
+    manifest_origins = archive.manifest.get("origins")
+
     def _resolve_and_load() -> tuple[int, bytes, list[tuple[str, str]]]:
         outcome = resolve(
             archive,
             replay_req,
-            state.cursors,
+            state.atomic_cursors(),
             rules=archive.rules,
         )
         if isinstance(outcome, ReplayHit):
@@ -686,6 +873,7 @@ async def handle_replay_request(
                 fallback_content_type=outcome.exchange.mime
                 if outcome.exchange.status != 204
                 else "",
+                manifest_origins=manifest_origins,
             )
             return outcome.exchange.status, body, headers
 
@@ -708,10 +896,20 @@ async def handle_replay_request(
             stub_headers,
             csp_header=csp_header,
             fallback_content_type=outcome.content_type if outcome.status != 204 else "",
+            manifest_origins=manifest_origins,
         )
         return outcome.status, body, headers
 
-    status_code, body, header_pairs = await anyio.to_thread.run_sync(_resolve_and_load)
+    try:
+        status_code, body, header_pairs = await anyio.to_thread.run_sync(
+            _resolve_and_load
+        )
+    except ReplayCursorError as exc:
+        logger.error("replay cursor store failure: %s", exc)
+        return JSONResponse(
+            {"ok": False, "error": "Replay cursor store unavailable."},
+            status_code=500,
+        )
     return _build_response_with_headers(
         content=body,
         status_code=status_code,

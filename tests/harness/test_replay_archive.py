@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from fi.alk.harness.url_gym.replay_archive import (
     ArchiveWriter,
     ReplayArchive,
     ReplayIntegrityError,
+    extract_inline_csp_hashes,
     validate_replay_aliases,
 )
 from fi.alk.harness.url_gym.replay_matcher import (
@@ -200,7 +202,7 @@ def test_empty_blobs_pack_opens_and_reads_cleanly(tmp_path: Path) -> None:
         assert archive.read_blob(hit.exchange) == b""
 
 
-def test_corrupted_blobs_pack_fails_sha256_verification_on_read(
+def test_corrupted_blobs_pack_fails_sha256_verification_on_open_and_read(
     tmp_path: Path,
 ) -> None:
     replay_dir = tmp_path / "tampered"
@@ -216,11 +218,21 @@ def test_corrupted_blobs_pack_fails_sha256_verification_on_read(
         )
         writer.finalize(canonical_host="acme-docs.test")
 
-    # Flip one byte inside blobs.pack
+    # Flip one byte inside blobs.pack -> ReplayArchive.open() must reject pack_sha256 mismatch immediately.
     pack_path = replay_dir / "blobs.pack"
     raw = bytearray(pack_path.read_bytes())
     raw[0] ^= 0xFF
     pack_path.write_bytes(bytes(raw))
+
+    with pytest.raises(ReplayIntegrityError, match="blobs.pack sha256 mismatch"):
+        ReplayArchive.open(replay_dir)
+
+    # Even if manifest.json's pack_sha256 is forged to match the tampered blobs.pack,
+    # per-blob verification in read_blob() must still catch the mismatch.
+    manifest_path = replay_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["pack_sha256"] = hashlib.sha256(bytes(raw)).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     with ReplayArchive.open(replay_dir) as archive:
         hit = resolve(
@@ -230,6 +242,148 @@ def test_corrupted_blobs_pack_fails_sha256_verification_on_read(
         assert isinstance(hit, ReplayHit)
         with pytest.raises(ReplayIntegrityError, match="blob digest mismatch"):
             archive.read_blob(hit.exchange)
+
+
+def test_tampered_index_sqlite_or_missing_manifest_digests_rejected_on_open(
+    tmp_path: Path,
+) -> None:
+    replay_dir = tmp_path / "tampered_index"
+    with ArchiveWriter(replay_dir) as writer:
+        writer.add_exchange(
+            method="GET",
+            origin="https://docs.acme.com",
+            path="/a",
+            status=200,
+            resp_body=b"payload-a",
+        )
+        writer.finalize(canonical_host="acme-docs.test")
+
+    # Tamper index.sqlite bytes without updating manifest.json
+    index_path = replay_dir / "index.sqlite"
+    orig_index = index_path.read_bytes()
+    tampered_index = bytearray(orig_index)
+    tampered_index[-1] ^= 0x01
+    index_path.write_bytes(bytes(tampered_index))
+
+    with pytest.raises(ReplayIntegrityError, match="index.sqlite sha256 mismatch"):
+        ReplayArchive.open(replay_dir)
+
+    # Restore index.sqlite and remove pack_sha256 from manifest.json
+    index_path.write_bytes(orig_index)
+    manifest_path = replay_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest.pop("pack_sha256", None)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(ReplayIntegrityError, match="pack_sha256"):
+        ReplayArchive.open(replay_dir)
+
+
+def test_verified_cache_keyed_by_offset_len_and_sha_blocks_slice_aliasing_exploit(
+    tmp_path: Path,
+) -> None:
+    """Two rows sharing blob_sha256 at different (blob_off, blob_len) slices must verify each slice."""
+    replay_dir = tmp_path / "alias_exploit"
+    legit = b"legit-payload-111"
+    evil = b"evil-payload-2222"
+    with ArchiveWriter(replay_dir) as writer:
+        writer.add_exchange(
+            method="GET",
+            origin="https://docs.acme.com",
+            path="/legit",
+            status=200,
+            resp_headers={"Content-Type": "text/plain"},
+            resp_body=legit,
+        )
+        writer.add_exchange(
+            method="GET",
+            origin="https://docs.acme.com",
+            path="/evil",
+            status=200,
+            resp_headers={"Content-Type": "text/plain"},
+            resp_body=evil,
+        )
+        writer.finalize(canonical_host="acme-docs.test")
+
+    # Forge index.sqlite so /evil claims the same blob_sha256 as /legit while still pointing
+    # at evil's (blob_off, blob_len) slice in blobs.pack, and re-sign index_sha256.
+    legit_sha = hashlib.sha256(legit).hexdigest()
+    index_path = replay_dir / "index.sqlite"
+    conn = sqlite3.connect(str(index_path))
+    try:
+        conn.execute(
+            "UPDATE exchanges SET blob_sha256 = ? WHERE path = '/evil'",
+            (legit_sha,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    manifest_path = replay_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["index_sha256"] = hashlib.sha256(index_path.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with ReplayArchive.open(replay_dir) as archive:
+        hit_legit = resolve(
+            archive, ReplayRequest(method="GET", origin="docs.acme.com", path="/legit")
+        )
+        hit_evil = resolve(
+            archive, ReplayRequest(method="GET", origin="docs.acme.com", path="/evil")
+        )
+        assert isinstance(hit_legit, ReplayHit)
+        assert isinstance(hit_evil, ReplayHit)
+        # First read caches (off_legit, len_legit, legit_sha).
+        assert archive.read_blob(hit_legit.exchange) == legit
+        # Second read has the SAME blob_sha256 but different (blob_off, blob_len) -> MUST NOT hit cache!
+        with pytest.raises(ReplayIntegrityError, match="blob digest mismatch"):
+            archive.read_blob(hit_evil.exchange)
+
+
+def test_replay_archive_open_rejects_symlinks_and_oversized_archives(
+    tmp_path: Path,
+) -> None:
+    replay_dir = tmp_path / "symlink_test"
+    with ArchiveWriter(replay_dir) as writer:
+        writer.add_exchange(
+            method="GET",
+            origin="https://docs.acme.com",
+            path="/",
+            status=200,
+            resp_body=b"x" * 64,
+        )
+        writer.finalize(canonical_host="acme-docs.test")
+
+    # Size ceiling enforcement
+    with pytest.raises(ReplayIntegrityError, match="exceeds limit"):
+        ReplayArchive.open(replay_dir, max_bytes=32)
+
+    # Symlinked archive root
+    root_link = tmp_path / "replay_link"
+    root_link.symlink_to(replay_dir)
+    with pytest.raises(ReplayIntegrityError, match="symlink"):
+        ReplayArchive.open(root_link)
+
+    # Planted symlink blobs.pack -> /etc/hosts (or target file)
+    target_file = Path("/etc/hosts") if Path("/etc/hosts").exists() else tmp_path / "secret.txt"
+    if not target_file.exists():
+        target_file.write_text("secret", encoding="utf-8")
+    pack_path = replay_dir / "blobs.pack"
+    pack_path.unlink()
+    pack_path.symlink_to(target_file)
+
+    with pytest.raises(ReplayIntegrityError, match="symlink"):
+        ReplayArchive.open(replay_dir)
+
+
+def test_inline_csp_hash_extractor_normalizes_crlf_and_cr_to_lf() -> None:
+    lf_html = b"<html><head><style>body {\n  color: red;\n}</style><script>const a = 1;\nconst b = 2;</script></head></html>"
+    crlf_html = b"<html><head><style>body {\r\n  color: red;\r\n}</style><script>const a = 1;\r\nconst b = 2;</script></head></html>"
+    cr_html = b"<html><head><style>body {\r  color: red;\r}</style><script>const a = 1;\rconst b = 2;</script></head></html>"
+
+    lf_hashes = extract_inline_csp_hashes(lf_html)
+    assert extract_inline_csp_hashes(crlf_html) == lf_hashes
+    assert extract_inline_csp_hashes(cr_html) == lf_hashes
 
 
 def test_archive_writer_produces_byte_identical_sqlite_and_pack_regardless_of_order(

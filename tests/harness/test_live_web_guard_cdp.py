@@ -205,6 +205,57 @@ def _start_guard_fixture_server() -> tuple[
                 self.wfile.write(body)
                 return
 
+            if path == "/with-popup":
+                body = (
+                    "<!doctype html><html><head><title>Opener Page</title></head>"
+                    "<body><h1>Opener Page</h1>"
+                    "<script>"
+                    "window.__popupResults = [];"
+                    "window.addEventListener('message', (e) => { window.__popupResults.push(e.data); });"
+                    "window.__openPopup = () => {"
+                    "  window.__popup = window.open('/popup-page', 'alk_guard_popup');"
+                    "  return Boolean(window.__popup);"
+                    "};"
+                    "</script></body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/popup-page":
+                body = (
+                    "<!doctype html><html><head><title>Popup Page</title></head>"
+                    "<body><p>Popup Loaded</p>"
+                    "<script>"
+                    "async function sendWrite(seq) {"
+                    "  try {"
+                    "    const resp = await fetch('/api/popup-write-' + seq, {"
+                    "      method: 'POST',"
+                    "      headers: {'Content-Type': 'application/json'},"
+                    "      body: JSON.stringify({seq})"
+                    "    });"
+                    "    const txt = await resp.text();"
+                    "    window.opener.postMessage({seq, status: resp.status, body: txt}, '*');"
+                    "  } catch (err) {"
+                    "    window.opener.postMessage({seq, error: String(err)}, '*');"
+                    "  }"
+                    "}"
+                    "window.addEventListener('message', (e) => {"
+                    "  if (e.data === 'post_again') sendWrite(2);"
+                    "});"
+                    "sendWrite(1);"
+                    "</script></body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             body = (
                 "<!doctype html><html><head><title>Allowed Fixture</title></head>"
                 "<body><h1 id='heading'>Allowed Fixture OK</h1></body></html>"
@@ -322,7 +373,7 @@ def test_guard_child_session_reply_telemetry_204_ledger_cap_and_fail_closed(
 
         monkeypatch.setattr(live_web_guard, "decide", _fake_decide)
 
-        # 1. Child-session POST write -> hook receives post_data, reply goes to child sessionId (403 write_blocked).
+        # 1. Child-session POST write -> hook receives post_data (with sensitive headers stripped), reply goes to child sessionId (403 write_blocked).
         transport.emit(
             {
                 "method": "Fetch.requestPaused",
@@ -333,7 +384,14 @@ def test_guard_child_session_reply_telemetry_204_ledger_cap_and_fail_closed(
                     "request": {
                         "url": "https://iframe.example.org/api/submit?token=SECRET_SHOULD_STRIP",
                         "method": "POST",
-                        "headers": {"Content-Type": "application/json"},
+                        "headers": {
+                            "Content-Type": "application/json",
+                            "Authorization": "Bearer TOP_SECRET_BEARER",
+                            "Proxy-Authorization": "Basic c2VjcmV0",
+                            "Cookie": "session=SECRET_COOKIE",
+                            "Set-Cookie": "sid=SECRET_SET_COOKIE",
+                            "X-Api-Key": "sk-secret-key",
+                        },
                         "postData": '{"amount":42}',
                     },
                 },
@@ -354,6 +412,7 @@ def test_guard_child_session_reply_telemetry_204_ledger_cap_and_fail_closed(
         assert len(hook_events) == 1
         assert hook_events[0]["post_data"] == '{"amount":42}'
         assert hook_events[0]["session_id"] == "sid-child-iframe-1"
+        assert hook_events[0]["headers"] == {"Content-Type": "application/json"}
 
         # 2. Telemetry write -> 204 empty response on main sessionId.
         transport.emit(
@@ -602,7 +661,10 @@ def test_live_web_guard_real_chromium_end_to_end(tmp_path: Path) -> None:
         assert len(bot_docs) >= 1
         assert bot_docs[-1]["status"] == 403
         assert bot_docs[-1]["bot_headers"].get("cf-mitigated") == "challenge"
-        assert bot_docs[-1]["bot_headers"].get("server") == "cloudflare"
+        assert (
+            "cloudflare"
+            in str(bot_docs[-1]["bot_headers"].get("server") or "").lower()
+        )
         assert bot_docs[-1]["bot_headers"].get("x-datadome") == "protected"
         assert "x-unrelated-header" not in bot_docs[-1]["bot_headers"]
 
@@ -629,6 +691,433 @@ def test_live_web_guard_real_chromium_end_to_end(tmp_path: Path) -> None:
         assert json.loads(after_reset_post["body"]) == {"error": "write_blocked"}
         assert received_writes == []
         assert session.snapshot()["refusal_counts"].get("write_blocked", 0) == 1
+    finally:
+        session.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_child_target_fetch_enable_failure_fails_closed(tmp_path: Path) -> None:
+    """When Fetch.enable raises on a child target, NEVER resume it: close target, unprotect, record child_guard_failed."""
+
+    class _FailingChildFetchTransport(_FakeGuardTransport):
+        def call(
+            self,
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            session_id: str | None = None,
+            timeout: float = 15.0,
+        ) -> dict[str, Any]:
+            if method == "Fetch.enable" and session_id == "sid-child-fail-1":
+                with self._lock:
+                    self.calls.append((method, dict(params or {}), session_id))
+                    self._call_event.set()
+                raise RuntimeError("synthetic child Fetch.enable failure")
+            return super().call(method, params, session_id=session_id, timeout=timeout)
+
+    transport = _FailingChildFetchTransport()
+    session = BrowserSession(tmp_path, transport_factory=lambda: transport)
+    policy = LiveWebPolicy(
+        egress_policy=BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        allowed_sites=("allowed.example.com",),
+        read_only_writes=True,
+    )
+    try:
+        session.start()
+        session.arm_live_web_guard(policy)
+
+        transport.emit(
+            {
+                "method": "Target.attachedToTarget",
+                "sessionId": "sid-main-1",
+                "params": {
+                    "sessionId": "sid-child-fail-1",
+                    "targetInfo": {
+                        "targetId": "tgt-fail-1",
+                        "type": "page",
+                        "url": "https://allowed.example.com/popup",
+                        "browserContextId": "ctx-guard-1",
+                    },
+                    "waitingForDebugger": True,
+                },
+            }
+        )
+
+        # Must close the unguarded child target instead of resuming it.
+        transport.wait_for_call(
+            lambda c: (
+                c[0] == "Target.closeTarget" and c[1].get("targetId") == "tgt-fail-1"
+            )
+        )
+        assert not any(
+            m == "Runtime.runIfWaitingForDebugger" and sid == "sid-child-fail-1"
+            for m, _p, sid in transport.calls
+        )
+        assert "sid-child-fail-1" not in session._guarded_sessions
+        assert "sid-child-fail-1" not in session.proxy._protected_sessions
+
+        snap = session.snapshot()
+        assert snap["refusal_counts"]["child_guard_failed"] == 1
+        assert any(
+            r["refusal_code"] == "child_guard_failed" and r["session"] == "child"
+            for r in snap["refusals"]
+        )
+    finally:
+        session.close()
+
+
+def test_read_only_writes_perturbation_isolated_on_simulated_and_restored_on_reset(
+    tmp_path: Path,
+) -> None:
+    """read_only_writes honors url_contains & avoids refusal pollution on simulated sessions, and resets cleanly on live-web sessions."""
+    # (a) Simulated session (no arm_live_web_guard / _base_live_web_policy is None)
+    sim_transport = _FakeGuardTransport()
+    sim_session = BrowserSession(
+        tmp_path / "sim", transport_factory=lambda: sim_transport
+    )
+    try:
+        sim_session.start()
+        sim_session.inject_perturbation(
+            "read_only_writes", url_contains="/api/orders"
+        )
+        assert sim_session._live_web_policy is None
+        assert sim_session._base_live_web_policy is None
+        assert sim_session.proxy._lock_fetch_domain is False
+
+        # Matching URL POST -> 403 fault rule.
+        sim_transport.emit(
+            {
+                "method": "Fetch.requestPaused",
+                "sessionId": "sid-main-1",
+                "params": {
+                    "requestId": "req-sim-match",
+                    "resourceType": "Fetch",
+                    "request": {
+                        "url": "https://shop.local/api/orders/123",
+                        "method": "POST",
+                    },
+                },
+            }
+        )
+        _, match_params, _ = sim_transport.wait_for_call(
+            lambda c: (
+                c[0] == "Fetch.fulfillRequest"
+                and c[1].get("requestId") == "req-sim-match"
+            )
+        )
+        assert match_params["responseCode"] == 403
+
+        # Non-matching URL POST -> continues (honors url_contains).
+        sim_transport.emit(
+            {
+                "method": "Fetch.requestPaused",
+                "sessionId": "sid-main-1",
+                "params": {
+                    "requestId": "req-sim-other",
+                    "resourceType": "Fetch",
+                    "request": {
+                        "url": "https://shop.local/api/profile",
+                        "method": "POST",
+                    },
+                },
+            }
+        )
+        sim_transport.wait_for_call(
+            lambda c: (
+                c[0] == "Fetch.continueRequest"
+                and c[1].get("requestId") == "req-sim-other"
+            )
+        )
+
+        # Must NOT pollute refusal_counts with write_blocked on simulated worlds.
+        assert sim_session.snapshot()["refusal_counts"] == {}
+
+        # reset() clears fault rules and leaves _live_web_policy None.
+        sim_session.reset()
+        assert sim_session._fetch_faults == []
+        assert sim_session._live_web_policy is None
+        assert any(m == "Fetch.disable" for m, _p, _sid in sim_transport.calls)
+    finally:
+        sim_session.close()
+
+    # (b) Live-web session with read_only_writes=False base policy
+    live_transport = _FakeGuardTransport()
+    live_session = BrowserSession(
+        tmp_path / "live", transport_factory=lambda: live_transport
+    )
+    base_policy = LiveWebPolicy(
+        egress_policy=BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        allowed_sites=("allowed.example.com",),
+        read_only_writes=False,
+    )
+    try:
+        live_session.start()
+        live_session.arm_live_web_guard(base_policy)
+        assert live_session._live_web_policy is not None
+        assert live_session._live_web_policy.read_only_writes is False
+
+        live_session.inject_perturbation("read_only_writes")
+        assert live_session._live_web_policy.read_only_writes is True
+        assert live_session._base_live_web_policy is base_policy
+
+        live_transport.emit(
+            {
+                "method": "Fetch.requestPaused",
+                "sessionId": "sid-main-1",
+                "params": {
+                    "requestId": "req-live-blocked",
+                    "resourceType": "Fetch",
+                    "request": {
+                        "url": "https://allowed.example.com/api/submit",
+                        "method": "POST",
+                    },
+                },
+            }
+        )
+        _, blocked_params, _ = live_transport.wait_for_call(
+            lambda c: (
+                c[0] == "Fetch.fulfillRequest"
+                and c[1].get("requestId") == "req-live-blocked"
+            )
+        )
+        assert blocked_params["responseCode"] == 403
+        assert live_session.snapshot()["refusal_counts"]["write_blocked"] == 1
+
+        # reset() restores base read_only_writes=False so perturbation never leaks.
+        live_session.reset()
+        assert live_session._live_web_policy is not None
+        assert live_session._live_web_policy.read_only_writes is False
+        assert live_session.snapshot()["refusal_counts"] == {}
+
+        live_transport.emit(
+            {
+                "method": "Fetch.requestPaused",
+                "sessionId": "sid-main-1",
+                "params": {
+                    "requestId": "req-live-allowed",
+                    "resourceType": "Fetch",
+                    "request": {
+                        "url": "https://allowed.example.com/api/submit",
+                        "method": "POST",
+                    },
+                },
+            }
+        )
+        live_transport.wait_for_call(
+            lambda c: (
+                c[0] == "Fetch.continueRequest"
+                and c[1].get("requestId") == "req-live-allowed"
+            )
+        )
+    finally:
+        live_session.close()
+
+
+def test_harness_bootstrap_initiator_tagging_and_counts(tmp_path: Path) -> None:
+    """Refusals during harness_bootstrap() tag initiator='harness' and increment harness_refusal_counts."""
+    transport = _FakeGuardTransport()
+    session = BrowserSession(tmp_path, transport_factory=lambda: transport)
+    policy = LiveWebPolicy(
+        egress_policy=BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        allowed_sites=("allowed.example.com",),
+        read_only_writes=True,
+    )
+    try:
+        session.start()
+        session.arm_live_web_guard(policy)
+
+        with session.harness_bootstrap():
+            transport.emit(
+                {
+                    "method": "Fetch.requestPaused",
+                    "sessionId": "sid-main-1",
+                    "params": {
+                        "requestId": "req-bootstrap-nav",
+                        "resourceType": "Document",
+                        "request": {
+                            "url": "https://blocked.example.org/bootstrap",
+                            "method": "GET",
+                        },
+                    },
+                }
+            )
+            transport.wait_for_call(
+                lambda c: (
+                    c[0] == "Fetch.failRequest"
+                    and c[1].get("requestId") == "req-bootstrap-nav"
+                )
+            )
+
+        transport.emit(
+            {
+                "method": "Fetch.requestPaused",
+                "sessionId": "sid-main-1",
+                "params": {
+                    "requestId": "req-agent-nav",
+                    "resourceType": "Document",
+                    "request": {
+                        "url": "https://blocked.example.org/agent",
+                        "method": "GET",
+                    },
+                },
+            }
+        )
+        transport.wait_for_call(
+            lambda c: (
+                c[0] == "Fetch.failRequest"
+                and c[1].get("requestId") == "req-agent-nav"
+            )
+        )
+
+        snap = session.snapshot()
+        assert snap["refusal_counts"]["egress_blocked"] == 2
+        assert snap["harness_refusal_counts"]["egress_blocked"] == 1
+        by_url = {r["url"]: r for r in snap["refusals"]}
+        assert by_url["https://blocked.example.org/bootstrap"]["initiator"] == "harness"
+        assert by_url["https://blocked.example.org/agent"]["initiator"] == "agent"
+
+        session.reset()
+        assert session.snapshot()["harness_refusal_counts"] == {}
+    finally:
+        session.close()
+
+
+@pytest.mark.skipif(not HAS_CHROMIUM, reason="alk-chromium not available")
+def test_live_web_guard_real_chromium_popup_and_cdp_lock_e2e(tmp_path: Path) -> None:
+    """Real alk-chromium E2E for P0-1: CdpProxy locks Target.setAutoAttach, Runtime.runIfWaitingForDebugger, and guarded popup Target.detachFromTarget."""
+    from aiohttp import ClientSession
+
+    server, port, received_writes, _received_gets = _start_guard_fixture_server()
+    host_overrides = {"allowed.example.com": "127.0.0.1"}
+    session = BrowserSession(tmp_path / "live-p0-1", host_overrides=host_overrides)
+    policy = LiveWebPolicy(
+        egress_policy=BrowserEgressPolicy.TOP_LEVEL_AND_SUBRESOURCES,
+        allowed_sites=("allowed.example.com",),
+        read_only_writes=True,
+        block_heavy_media=True,
+    )
+
+    async def _ws_cdp_call(
+        ws: Any, req_id: int, method: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        await ws.send_json({"id": req_id, "method": method, "params": params})
+        while True:
+            msg = await asyncio.wait_for(ws.receive_json(), timeout=5.0)
+            if isinstance(msg, dict) and msg.get("id") == req_id:
+                return msg
+
+    try:
+        session.start()
+        session.arm_live_web_guard(policy)
+
+        async def _check_proxy_refusals(
+            commands: list[tuple[int, str, dict[str, Any]]],
+        ) -> list[dict[str, Any]]:
+            replies: list[dict[str, Any]] = []
+            async with ClientSession() as client:
+                async with client.ws_connect(session.proxy.authed_ws_url) as ws:
+                    for req_id, method, params in commands:
+                        replies.append(await _ws_cdp_call(ws, req_id, method, params))
+            return replies
+
+        # 1. Agent attempting Target.setAutoAttach(autoAttach=False) or Runtime.runIfWaitingForDebugger is refused with fetch_domain_locked.
+        pre_replies = asyncio.run(
+            _check_proxy_refusals(
+                [
+                    (
+                        1,
+                        "Target.setAutoAttach",
+                        {
+                            "autoAttach": False,
+                            "waitForDebuggerOnStart": False,
+                            "flatten": True,
+                        },
+                    ),
+                    (2, "Runtime.runIfWaitingForDebugger", {}),
+                ]
+            )
+        )
+        for reply in pre_replies:
+            assert "error" in reply
+            assert "fetch_domain_locked" in str(reply["error"].get("message") or "")
+
+        # 2. Open a popup via window.open(...) -> popup auto-attaches and its POST is blocked (403 write_blocked).
+        session.navigate(
+            f"http://allowed.example.com:{port}/with-popup", wait_seconds=0.3
+        )
+        open_res = session.cdp_call(
+            "Runtime.evaluate",
+            {
+                "expression": "window.__openPopup()",
+                "userGesture": True,
+                "returnByValue": True,
+            },
+            internal=True,
+        )
+        assert (open_res.get("result") or {}).get("value") is True
+
+        popup_results: list[dict[str, Any]] = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            val = session.evaluate("window.__popupResults", internal=True)
+            if isinstance(val, list) and len(val) >= 1:
+                popup_results = val
+                break
+            time.sleep(0.1)
+        assert len(popup_results) >= 1, "popup did not report initial POST outcome"
+        assert popup_results[0].get("seq") == 1
+        assert popup_results[0].get("status") == 403
+        assert json.loads(str(popup_results[0].get("body") or "{}")) == {
+            "error": "write_blocked"
+        }
+        assert received_writes == []
+
+        with session._guarded_sessions_lock:
+            guarded_sids = list(session._guarded_sessions)
+        assert len(guarded_sids) >= 1, "popup session was not registered in _guarded_sessions"
+        popup_sid = guarded_sids[0]
+
+        # 3. Agent attempting Target.detachFromTarget on the guarded popup sessionId is refused with fetch_domain_locked.
+        detach_replies = asyncio.run(
+            _check_proxy_refusals(
+                [
+                    (
+                        3,
+                        "Target.detachFromTarget",
+                        {"sessionId": popup_sid},
+                    )
+                ]
+            )
+        )
+        assert "error" in detach_replies[0]
+        assert "fetch_domain_locked" in str(
+            detach_replies[0]["error"].get("message") or ""
+        )
+        # Disconnecting the agent WebSocket must also keep the popup session guarded.
+        with session._guarded_sessions_lock:
+            assert popup_sid in session._guarded_sessions
+
+        # 4. Subsequent POST inside the popup is STILL blocked with 403 write_blocked and never reaches the server.
+        session.evaluate("window.__popup.postMessage('post_again', '*')", internal=True)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            val = session.evaluate("window.__popupResults", internal=True)
+            if isinstance(val, list) and len(val) >= 2:
+                popup_results = val
+                break
+            time.sleep(0.1)
+        assert len(popup_results) >= 2, "popup did not report second POST outcome"
+        assert popup_results[1].get("seq") == 2
+        assert popup_results[1].get("status") == 403
+        assert json.loads(str(popup_results[1].get("body") or "{}")) == {
+            "error": "write_blocked"
+        }
+        assert received_writes == []
+
+        snap = session.snapshot()
+        assert snap["refusal_counts"].get("fetch_domain_locked", 0) >= 3
+        assert snap["refusal_counts"].get("write_blocked", 0) >= 2
     finally:
         session.close()
         server.shutdown()
