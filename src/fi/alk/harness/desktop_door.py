@@ -1583,15 +1583,6 @@ class DesktopSession:
                         child.unlink(missing_ok=True)
             if self.browser is not None:
                 self.browser.reset()
-                if self.first_page:
-                    try:
-                        self.browser.navigate(self.first_page)
-                    except Exception as exc:  # noqa: BLE001 - best-effort reset page load
-                        logger.warning(
-                            "desktop: reset navigation to %s failed: %s",
-                            self.first_page,
-                            exc,
-                        )
             elif not self.start_browser:
                 self._launch_workspace_terminal()
             with self._lock:
