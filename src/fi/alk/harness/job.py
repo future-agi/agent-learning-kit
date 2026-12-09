@@ -52,6 +52,23 @@ class SourceKind(str, Enum):
     IMAGE = "image"
     REMOTE = "remote"
     PROVIDER = "provider"
+    WEBSITE = "website"
+
+
+class WebsiteSource(BaseModel):
+    """Typed website-capture source for URL-to-Gym builds (``source.kind == 'website'``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    mode: Literal["auto", "replay", "hybrid", "clone"] = "auto"
+    auth_secret_alias: str | None = None
+    openapi_spec: str | None = None
+    extra_origins: list[str] = Field(default_factory=list)
+    max_states: int = Field(default=50, ge=5, le=50)
+    capture_write_policy: Literal["block", "sandbox_tenant"] = "block"
+    authorization_attested: bool = False
+    target_is_test_tenant: bool = False
 
 
 class SourceVisibility(str, Enum):
@@ -79,6 +96,7 @@ class RepositorySource(BaseModel):
     image: str | None = None
     endpoint: str | None = None
     subfolder: str | None = None
+    website: WebsiteSource | None = None
 
     @model_validator(mode="before")
     @classmethod

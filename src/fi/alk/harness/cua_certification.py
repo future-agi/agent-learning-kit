@@ -1061,6 +1061,7 @@ async def certify_surface(
     output: Path,
     environment: str = "",
     surface: str = "browser",
+    pre_checks: Sequence[Callable[..., Any]] = (),
 ) -> CuaCertificationReport:
     """Run the 4-check CUA certification over real sealed scenarios and write ``output``."""
     all_cua = [s for s in scenarios if getattr(s, "surface_task", None) is not None]
