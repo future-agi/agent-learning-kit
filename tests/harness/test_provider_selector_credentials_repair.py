@@ -839,3 +839,159 @@ def test_case_insensitive_default_comparison_prevents_noop_patch(tmp_path: Path)
             allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
             available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
         )
+
+
+def _strands_workdir_contract(
+    *,
+    workdir: str,
+    source_subfolder: str = "",
+    config_files: dict[str, dict] | None = None,
+    command: list[str] | None = None,
+) -> AgentContract:
+    return AgentContract.model_validate(
+        {
+            "agent": "strands_starter",
+            "runtime": {
+                "language": "python",
+                "execution": "native",
+                "workdir": workdir,
+                "source_subfolder": source_subfolder,
+                "command": command or ["python", "-m", "uvicorn", "app.main:app", "--port", "8080"],
+                "config_files": config_files or {},
+                "interface": {
+                    "kind": "http",
+                    "protocol": "json_template",
+                    "port": 8080,
+                    "path": "/chat",
+                    "request_template": {"message": "{{new_message_content}}"},
+                    "response_path": "reply",
+                },
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("workdir", "source_subfolder", "diag_code", "preexisting_env", "expected_key"),
+    [
+        ("backend", "backend", "chat_ingress_failed", False, "backend/.env"),
+        ("backend", "backend", "chat_tool_evidence_unverified", False, "backend/.env"),
+        ("backend", "backend", "chat_ingress_failed", True, "backend/.alk-runtime.env"),
+        ("", "", "chat_ingress_failed", False, ".env"),
+        (".", "", "chat_ingress_failed", False, ".env"),
+    ],
+)
+def test_provider_selector_scopes_config_path_under_workdir(
+    tmp_path: Path,
+    workdir: str,
+    source_subfolder: str,
+    diag_code: str,
+    preexisting_env: bool,
+    expected_key: str,
+) -> None:
+    target_dir = tmp_path / workdir if workdir not in ("", ".") else tmp_path
+    _write_strands_repo(target_dir)
+    if preexisting_env:
+        (target_dir / ".env").write_text("EXISTING=1\n")
+
+    contract = _strands_workdir_contract(workdir=workdir, source_subfolder=source_subfolder)
+    patch = rr._provider_selector_candidate(
+        tmp_path,
+        contract,
+        "",
+        _strands_diag(),
+        available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
+        diagnostic_code=diag_code,
+    )
+    assert patch is not None
+    assert expected_key in patch.runtime.config_files
+    assert patch.runtime.config_files[expected_key].values == {"MODEL_PROVIDER": "openai"}
+    if workdir not in ("", "."):
+        assert ".env" not in patch.runtime.config_files
+
+
+def test_provider_selector_rejects_symlinked_or_escaping_workdir(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    _write_strands_repo(outside)
+    (repo / "ext_link").symlink_to(outside)
+
+    in_repo_real = repo / "real_backend"
+    _write_strands_repo(in_repo_real)
+    (repo / "in_link").symlink_to(in_repo_real)
+
+    nested_real = repo / "real_dir" / "sub"
+    _write_strands_repo(nested_real)
+    (repo / "mid_link").symlink_to(repo / "real_dir")
+
+    for bad_workdir in ("ext_link", "in_link", "mid_link/sub", "../outside"):
+        contract = _strands_workdir_contract(workdir=bad_workdir)
+        patch = rr._provider_selector_candidate(
+            repo,
+            contract,
+            "",
+            _strands_diag(),
+            available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
+        )
+        assert patch is None, f"expected None for unsafe workdir={bad_workdir!r}"
+
+
+def test_provider_selector_workdir_patch_builds_with_resolve_environment_plan(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import resolve_environment_plan
+    from fi.alk.harness.job import HarnessJob
+
+    backend = tmp_path / "backend"
+    _write_strands_repo(backend)
+    (backend / "pyproject.toml").write_text("[project]\nname='svc'\nversion='1'\n")
+    (backend / "uv.lock").write_text("version = 1\n")
+
+    contract = _strands_workdir_contract(workdir="backend", source_subfolder="backend")
+    patch = rr._provider_selector_candidate(
+        tmp_path,
+        contract,
+        "",
+        _strands_diag(),
+        available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
+    )
+    assert patch is not None
+    assert "backend/.env" in patch.runtime.config_files
+
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-a30",
+            "run_id": "run-a30",
+            "execution": "hosted",
+            "source": {"kind": "archive", "archive_artifact_id": "source-a30"},
+            "agent": {
+                "connector": "auto",
+                "secret_refs": {
+                    "OPENAI_API_KEY": {
+                        "manager": "platform-vault",
+                        "key": "openai-api-key",
+                        "purpose": "target_provider",
+                    }
+                },
+            },
+            "scenario_count": 1,
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+    plan = resolve_environment_plan(
+        tmp_path,
+        job,
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=patch.runtime.model_dump(mode="json"),
+    )
+    agent = next(process for process in plan.processes if process.name == "agent")
+    assert agent.working_directory == "backend"
+    assert ".env" in agent.config_files
+    assert agent.config_files[".env"].values == {"MODEL_PROVIDER": "openai"}

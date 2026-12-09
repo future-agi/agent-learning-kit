@@ -4727,7 +4727,9 @@ def resolve_environment_plan(
                 relative = Path(path).relative_to(process.working_directory).as_posix()
             except ValueError as exc:
                 raise BundleAuthorError(
-                    "runtime_config_outside_process_source"
+                    f"runtime_config_outside_process_source: {path} is outside process "
+                    f"working_directory {process.working_directory!s}; declare config_files "
+                    "paths under runtime.workdir"
                 ) from exc
             for key, alias in resource.secret_aliases.items():
                 if alias not in target_names and database not in (key, alias):
@@ -4740,7 +4742,9 @@ def resolve_environment_plan(
                 )
             except ValueError as exc:
                 raise BundleAuthorError(
-                    "runtime_directory_outside_process_source"
+                    f"runtime_directory_outside_process_source: {path} is outside process "
+                    f"working_directory {process.working_directory!s}; declare directories "
+                    "paths under runtime.workdir"
                 ) from exc
         process = process.model_copy(
             update={

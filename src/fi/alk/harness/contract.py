@@ -1249,8 +1249,20 @@ class Runtime(BaseModel):
         ),
     )
     secret_files: dict[str, list[RuntimeSecretFile]] = Field(default_factory=dict)
-    config_files: dict[str, RuntimeConfigFile] = Field(default_factory=dict)
-    directories: list[str] = Field(default_factory=list)
+    config_files: dict[str, RuntimeConfigFile] = Field(
+        default_factory=dict,
+        description=(
+            "Repository-relative dotenv paths inside runtime.workdir (the process working "
+            'directory), e.g. "backend/.env" when runtime.workdir is "backend".'
+        ),
+    )
+    directories: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Repository-relative directory paths inside runtime.workdir (the process working "
+            'directory), e.g. "backend/data" when runtime.workdir is "backend".'
+        ),
+    )
     dockerfile: str = ""
     # For repositories without container metadata, this is an argv vector for the submitted
     # process. It is optional when one conventional entrypoint can be proven from source.
