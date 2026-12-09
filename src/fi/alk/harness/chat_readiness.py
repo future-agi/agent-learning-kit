@@ -21,6 +21,7 @@ from .tool_routing import received_calls, record_tool_routing, world_call_log
 from .world.runtime import graded_calls, trace_row
 
 logger = logging.getLogger(__name__)
+_MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError|No module named")
 
 
 def _chat_target_cause(trace):
@@ -65,7 +66,7 @@ def _failure_code(trace):
         and isinstance(status, int)
         and 500 <= status < 600
         and any(
-            re.search(r"ModuleNotFoundError|No module named", str(trace.get(field) or ""))
+            _MISSING_MODULE_RE.search(str(trace.get(field) or ""))
             for field in ("error", "response_excerpt")
         )
     ):

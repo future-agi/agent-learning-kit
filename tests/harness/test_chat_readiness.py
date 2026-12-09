@@ -884,6 +884,14 @@ def test_ingress_classifies_timeout_type_not_message(
             },
             "external_service_unavailable",
         ),
+        (
+            {
+                "failure_stage": "tool_events",
+                "status_code": 503,
+                "response_excerpt": "Agent invocation failed: No module named 'openai'",
+            },
+            "external_service_unavailable",
+        ),
     ],
 )
 def test_ingress_classifies_stream_transport_failures(trace, code):

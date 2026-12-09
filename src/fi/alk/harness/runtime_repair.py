@@ -461,14 +461,18 @@ def _explicit_dependency_candidate(
 
     if contract.runtime is None:
         return None
-    sources: list[str] = []
+    target_logs = ""
     marker = "<untrusted_current_target_process_logs>"
     closing = "</untrusted_current_target_process_logs>"
     if marker in guidance and closing in guidance:
-        sources.append(guidance.rsplit(marker, 1)[1].split(closing, 1)[0])
-    for item in diagnostics:
-        if item.code == "chat_ingress_failed" and item.redacted_message:
-            sources.append(item.redacted_message)
+        target_logs = guidance.rsplit(marker, 1)[1].split(closing, 1)[0]
+    diagnostic_messages = [
+        item.redacted_message
+        for item in diagnostics
+        if item.code == "chat_ingress_failed" and item.redacted_message
+    ]
+    diagnostic_text = "\n".join(diagnostic_messages)
+    sources = [text for text in (target_logs, diagnostic_text) if text]
     if not sources:
         return None
     evidence_text = "\n".join(sources)
@@ -480,11 +484,16 @@ def _explicit_dependency_candidate(
             re.I,
         )
     }
+    module_source = (
+        diagnostic_text
+        if re.search(r"\bNo module named\b", diagnostic_text)
+        else target_logs
+    )
     modules = {
         canonicalize_name(mod.split(".", 1)[0])
         for mod in re.findall(
             r"\bNo module named ['\"]([A-Za-z_][A-Za-z0-9_.]*)['\"]",
-            evidence_text,
+            module_source,
         )
     }
     if (not installs and not modules) or len(installs) > 1 or len(modules) > 1:
@@ -511,26 +520,24 @@ def _explicit_dependency_candidate(
                         continue
             manifest_groups.append((manifest, group, project_name, parsed_reqs))
 
-    def _pick_unique(
-        exact: list[tuple[Path, str]], inferred: list[tuple[Path, str]]
-    ) -> tuple[Path, str] | None:
-        chosen = exact if exact else inferred
-        return chosen[0] if len(chosen) == 1 else None
-
     picked_install: tuple[Path, str] | None = None
     if installs:
         package, extra = next(iter(installs))
         exact_install: list[tuple[Path, str]] = []
+        inferred_install: list[tuple[Path, str]] = []
         for manifest, group, project_name, parsed_reqs in manifest_groups:
-            if (project_name == package and canonicalize_name(group) == extra) or any(
+            if project_name == package and canonicalize_name(group) == extra:
+                exact_install.append((manifest, group))
+            elif any(
                 canonicalize_name(req.name) == package
                 and extra in {canonicalize_name(req_extra) for req_extra in req.extras}
                 for req in parsed_reqs
             ):
-                exact_install.append((manifest, group))
-        picked_install = _pick_unique(exact_install, [])
-        if picked_install is None:
+                inferred_install.append((manifest, group))
+        candidates = exact_install or inferred_install
+        if len(candidates) != 1:
             return None
+        picked_install = candidates[0]
 
     picked_module: tuple[Path, str] | None = None
     if modules:
@@ -546,17 +553,16 @@ def _explicit_dependency_candidate(
                 for req in parsed_reqs
             ):
                 inferred_module.append((manifest, group))
-        picked_module = _pick_unique(exact_module, inferred_module)
-        if picked_module is None:
+        candidates = exact_module or inferred_module
+        if len(candidates) != 1:
             return None
+        picked_module = candidates[0]
 
-    if picked_install is not None and picked_module is not None:
-        if picked_install != picked_module:
-            return None
-        chosen = picked_install
-    else:
-        chosen = picked_install or picked_module
-    assert chosen is not None
+    if picked_install is not None and picked_module is not None and picked_install != picked_module:
+        return None
+    chosen = picked_install or picked_module
+    if chosen is None:
+        return None
     manifest, group = chosen
     if canonicalize_name(group) in {
         canonicalize_name(item) for item in contract.runtime.extras

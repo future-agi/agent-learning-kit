@@ -1263,6 +1263,13 @@ def test_missing_module_in_diagnostic_selects_source_declared_optional_extra(
         ),
         # Dependency-extra install hint matches group containing that dep[extra]
         ('openai = ["strands-agents[openai]>=1.44.0"]\n', "pip install strands-agents[openai]", "openai"),
+        # Exact project-extra install hint outranks self-referencing 'all' group
+        (
+            'openai = ["strands-agents[openai]>=1.44.0"]\n'
+            'all = ["demo[openai]"]\n',
+            "pip install demo[openai]",
+            "openai",
+        ),
         # Undeclared dependency extra returns None
         ('openai = ["strands-agents[openai]>=1.44.0"]\n', "pip install strands-agents[bedrock]", None),
         # Agreeing install + module hints return patch
@@ -1366,6 +1373,35 @@ def test_explicit_dependency_candidate_module_fail_closed_cases(tmp_path):
         "<untrusted_current_attempt_process_logs>\nNo module named 'openai'\n</untrusted_current_attempt_process_logs>",
         (),
     ) is None
+    # Harmless optional-import warning in target logs does not cancel clear diagnostic module error
+    uvloop_logs = (
+        "<untrusted_current_target_process_logs>\n"
+        "WARNING: optional accelerator unavailable: No module named 'uvloop'\n"
+        "</untrusted_current_target_process_logs>"
+    )
+    patch = _explicit_dependency_candidate(
+        tmp_path, contract, uvloop_logs, (diag("HTTP 503: No module named 'openai'"),)
+    )
+    assert patch is not None
+    assert patch.runtime.extras == ["openai"]
+    # Redacted module error in diagnostic does not fall back to target-log module names
+    openai_logs = (
+        "<untrusted_current_target_process_logs>\n"
+        "ModuleNotFoundError: No module named 'openai'\n"
+        "</untrusted_current_target_process_logs>"
+    )
+    assert (
+        _explicit_dependency_candidate(
+            tmp_path, contract, openai_logs, (diag("HTTP 503: No module named '<redacted>'"),)
+        )
+        is None
+    )
+    # Generic HTTP 500 diagnostic falls back to target-log missing module
+    fallback_patch = _explicit_dependency_candidate(
+        tmp_path, contract, openai_logs, (diag("HTTP 500 Internal Server Error"),)
+    )
+    assert fallback_patch is not None
+    assert fallback_patch.runtime.extras == ["openai"]
 
 
 @pytest.mark.parametrize(
