@@ -84,6 +84,8 @@ _RANGES = {
 _NOT_MESSAGES = {"interrupt", "cancel_operation", "user_response", "approval"}
 _PENDING_QUESTION = ".futureagi-pending-question.json"
 _BUILD_FINISHED = ".futureagi-build-finished.json"
+# A failed turn is the model or its gateway, not the build: retried after these waits, then the build fails.
+_FAILED_TURN_BACKOFF_SECONDS = (5, 10, 20, 40, 60, 60)
 
 
 def _sealed_v2(manifest: Path) -> bool:
@@ -955,6 +957,8 @@ class HostedChatRuntime:
         self._opened_with: tuple[bool, bool] | None = None
         self._last_progress: Any = None
         self._idle_turns = 0
+        self._failed_turns = 0
+        self._retry_at = 0.0
         # Set when an adaptation job's session opens: the binding work and its gates.
         self.workbench: Any = None
         # Set when this conversation edits a composition's suite: its verified workspace.
@@ -2449,6 +2453,29 @@ class HostedChatRuntime:
                 self._view_proof.close()
             self._design_cluster.close()
 
+    def _write_build_failure(
+        self,
+        domain: FailureDomain,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+    ) -> None:
+        try:
+            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
+        except ValueError:
+            stage = HarnessStage.GENERATING_ENVIRONMENT
+        write_failure_file(
+            HarnessFailure(
+                domain=domain,
+                stage=stage,
+                code=code,
+                message=message,
+                retryable=retryable,
+            ),
+            self.workspace,
+        )
+
     def _leave_build_with_lost_lease(self, ended: ConversationLeaseEnded) -> None:
         """A build whose lease the platform says has expired can never report again: no one in the sandbox
         can renew it. Its failure is written where the waiting build reads it, so the build exits now
@@ -2461,25 +2488,18 @@ class HostedChatRuntime:
             or "expired" not in str(ended)
         ):
             return
-        try:
-            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
-        except ValueError:
-            stage = HarnessStage.GENERATING_ENVIRONMENT
-        write_failure_file(
-            HarnessFailure(
-                domain=FailureDomain.PLATFORM_SYNC,
-                stage=stage,
-                code="conversation_lease_lost",
-                message="The build's conversation lease expired, so it could no longer report to the platform",
-            ),
-            self.workspace,
+        self._write_build_failure(
+            FailureDomain.PLATFORM_SYNC,
+            "conversation_lease_lost",
+            "The build's conversation lease expired, so it could no longer report to the platform",
         )
 
     async def _carry_on(self) -> bool:
         """While the environment is being built, keep the harness at it until it calls
         finish_build: when it has saved something that opens more tools, it is reopened with
         them and resumes; otherwise it is told the build is not finished. Waits on the person
-        while a question is open, and gives up after a few turns that change nothing."""
+        while a question is open, backs off on failed model turns, and stops with a build failure
+        if the model stays unavailable or three turns make no progress."""
         if self._build_is_over():
             return False
         if (
@@ -2492,6 +2512,18 @@ class HostedChatRuntime:
             return await self._carry_on_designing()
         if (self.workspace / _PENDING_QUESTION).is_file():
             return False
+        if self._failed_turns:
+            if self._failed_turns > len(_FAILED_TURN_BACKOFF_SECONDS):
+                self._write_build_failure(
+                    FailureDomain.INFRASTRUCTURE,
+                    "model_unavailable",
+                    "The model kept failing, so the build could not go on",
+                    retryable=True,
+                )
+                return False
+            if time.monotonic() < self._retry_at:
+                # Returning False lets run() keep polling every 0.5s so a user message is still answered immediately.
+                return False
         exists = self._what_exists()
         progress = (
             (self.workbench.fingerprint() if self.workbench is not None else "")
@@ -2501,8 +2533,15 @@ class HostedChatRuntime:
         if progress != self._last_progress:
             self._last_progress, self._idle_turns = progress, 0
         elif self._idle_turns >= 3:
+            self._write_build_failure(
+                FailureDomain.INFRASTRUCTURE,
+                "build_stalled",
+                "The build made no progress in three turns, so it stopped",
+                retryable=True,
+            )
             return False
-        self._idle_turns += 1
+        if not self._failed_turns:
+            self._idle_turns += 1
         if self._adapting():
             missing = self.workbench.unfinished() if self.workbench is not None else []
             said = (
@@ -3212,6 +3251,7 @@ class HostedChatRuntime:
                 payload={"text": final_text},
             )
         ending = self._end_turn(message_id, "success")
+        self._failed_turns = 0
         journal[message_id] = "completed"
         self._write_journal(journal)
         checkpoint = await self._checkpoint()
@@ -3264,6 +3304,9 @@ class HostedChatRuntime:
 
         ``text`` is sent as given, so each caller cleans the model's or the provider's part of it
         before composing it."""
+        self._failed_turns += 1
+        waits = _FAILED_TURN_BACKOFF_SECONDS
+        self._retry_at = time.monotonic() + waits[min(self._failed_turns, len(waits)) - 1]
         await self.client.emit(
             "assistant_message",
             message_id=assistant_message_id,
