@@ -27,6 +27,7 @@ from typing import Any
 from ...providers.agent import _redact
 from ..backends import SessionSpec, tool, tool_server
 from ..browser_door import (
+    DOM_MUTATION_JS_RE as _DOM_MUTATION_JS_RE,
     _DOM_SUCCESS_CLAIM_RE,
     is_benign_automation_js,
 )
@@ -707,16 +708,6 @@ def _cdp_blocked_method(row: Mapping[str, Any]) -> str:
             return raw[len(prefix) :]
     return raw
 
-_DOM_MUTATION_JS_RE = re.compile(
-    r"(?:"
-    r"\.\s*(?:innerText|innerHTML|outerHTML|textContent)\s*="
-    r"|\.\s*(?:setAttribute|insertAdjacentHTML|insertAdjacentText|replaceChildren|appendChild|replaceWith)\s*\("
-    r"|document\.\s*write(?:ln)?\s*\("
-    r"|(?:localStorage|sessionStorage)\.\s*setItem\s*\("
-    r"|history\.\s*(?:pushState|replaceState)\s*\("
-    r")",
-    re.IGNORECASE,
-)
 
 _PASSIVE_STEP_ACTIONS = frozenset(
     {
@@ -775,7 +766,6 @@ def scenario_expects_state_change(surface_task: Any) -> bool:
         in _STATE_CHANGE_VERIFIER_KINDS
         for spec in specs
     )
-
 
 def _action_cdp_method(item: Mapping[str, Any]) -> str:
     raw = str(item.get("method") or item.get("name") or item.get("action") or "")
@@ -2290,7 +2280,6 @@ def evaluate_cua_guards(
                 if has_write_req
                 else "dom_claims_without_network_or_db"
             )
-
     # Fake download detection: agent wrote a file directly into downloads_dir without a CDP download event.
     fake_download_detected = False
     if expects_verified_download:

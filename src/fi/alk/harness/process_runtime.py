@@ -1847,17 +1847,32 @@ _TRANSIENT_BUILD_NETWORK_MARKERS = (
 )
 
 
+def _is_agent_user(user: Any) -> bool:
+    if user == ProcessUser.SVC_AGENT.value:
+        return True
+    if isinstance(user, int) and not isinstance(user, bool):
+        entry = default_user_resolver(ProcessUser.SVC_AGENT.value)
+        return user == (entry.pw_uid if entry is not None else 2001)
+    return False
+
+
 def _as_declared_user(kwargs: dict[str, Any]) -> dict[str, Any]:
     """The Popen arguments for a process ALK runs on a customer's behalf.
 
     Under per-user isolation the process gets no supplementary groups, so it inherits no group
-    access to the harness's files, and the usual umask back. One without a declared user is
-    refused, so a missed call site fails closed instead of running customer code as the harness.
-    Without isolation every process is the harness's own user, and nothing changes.
+    access to the harness's files, ``PR_SET_NO_NEW_PRIVS`` on ``svc-agent`` so setuid binaries
+    cannot elevate (world tool servers like ``svc-tools`` keep setuid available for ``newuidmap``
+    user-namespace isolation and lock ``NO_NEW_PRIVS`` inside the namespace via ``setpriv``),
+    and the usual umask back. One without a declared user is refused, so a missed call site
+    fails closed instead of running customer code as the harness. Without isolation every
+    process is the harness's own user, and nothing changes.
     """
+    from .privilege import set_no_new_privs
+
     if isolation_mode() is not IsolationMode.PER_USER:
         return kwargs
-    if kwargs.get("user") is None:
+    user = kwargs.get("user")
+    if user is None:
         # `internal_`: every call site passes a declared user, so reaching here is a bug.
         raise ProcessRuntimeError(
             "spawn",
@@ -1865,7 +1880,17 @@ def _as_declared_user(kwargs: dict[str, Any]) -> dict[str, Any]:
             "per-user isolation is on, and this process has no declared user",
             domain=FailureDomain.INFRASTRUCTURE,
         )
-    return {"extra_groups": [], "umask": 0o022, **kwargs}
+    result = {"extra_groups": [], "umask": 0o022, **kwargs}
+    if not _is_agent_user(user):
+        return result
+    existing_preexec = kwargs.get("preexec_fn")
+
+    def _preexec() -> None:
+        set_no_new_privs()
+        if existing_preexec is not None:
+            existing_preexec()
+
+    return {**result, "preexec_fn": _preexec}
 
 
 def declared_user_run(
@@ -3621,6 +3646,14 @@ def spawn_source_process(
                     .read_bytes()
                 )
                 observer.chmod(0o444)
+        if "ALK_BENCHMARK_PROXY_TARGET_FILE" in process.environment:
+            # Pre-create the per-trial proxy target pointer owned by the harness UID (0o644)
+            # before world_dir is chowned to svc-tools, so the harness can update it in-place
+            # under PER_USER isolation while svc-tools reads it.
+            proxy_target = world_dir / "benchmark_world_url.txt"
+            if not proxy_target.exists():
+                proxy_target.write_text("", encoding="utf-8")
+                proxy_target.chmod(0o644)
         if resolved_user is not None:
             chown(world_dir, resolved_user.pw_uid, resolved_user.pw_gid)
             # Worker channel tokens written before this world directory was given away stay readable by its process.
@@ -3676,7 +3709,9 @@ def spawn_source_process(
     # the ordinary secret precedence, then make only the capability variables actually declared
     # by this process authoritative again (the same invariant as the Compose provisioner).
     # A variable of another name set from such an address (``DATABASE_URL: {{WORLD_DATABASE_URL}}``)
-    # is the same wiring, so it keeps its rendered value.
+    # is the same wiring, so it keeps its rendered value. So is an allocated port or host
+    # (``PORT: {{PORT_agent}}``): a saved ``PORT=8080`` would bind the process away from the port
+    # its readiness probe dials, and the world would never become ready.
     authoritative_endpoints = {
         name: address
         for name, address in configuration_addresses.items()
@@ -3684,7 +3719,10 @@ def spawn_source_process(
     } | {
         name: rendered[name]
         for name, value in process.environment.items()
-        if not configuration_addresses.keys().isdisjoint(_PLACEHOLDER.findall(value))
+        if any(
+            token in configuration_addresses or _NAMED_PLACEHOLDER.match(token)
+            for token in _PLACEHOLDER.findall(value)
+        )
         or (
             process.user is ProcessUser.SVC_TOOLS
             and "SITE_KEY" in _PLACEHOLDER.findall(value)
@@ -11194,6 +11232,27 @@ class ProcessRuntimeProvider:
             metadata["world_door_route"] = env["ALK_WORLD_DOOR_ROUTE"]
             if env.get("ALK_WORLD_DOOR_MARK"):
                 metadata["world_door_mark"] = _fill(env["ALK_WORLD_DOOR_MARK"])
+        proxy_proc = next(
+            (
+                one
+                for one in self._manifest.processes
+                if (getattr(one, "environment", None) or {}).get(
+                    "ALK_BENCHMARK_PROXY_TARGET_FILE"
+                )
+            ),
+            None,
+        )
+        if proxy_proc is not None:
+            proxy_target = (getattr(proxy_proc, "environment", None) or {}).get(
+                "ALK_BENCHMARK_PROXY_TARGET_FILE"
+            )
+            if proxy_target:
+                metadata["benchmark_proxy_target_file"] = _fill(
+                    proxy_target,
+                    world_scratch_dir(
+                        self._context.work_directory, world_index, proxy_proc.name
+                    ),
+                )
         trace = env.get("HARNESS_TOOL_TRACE")
         if trace:
             metadata["tool_trace_path"] = _fill(trace)

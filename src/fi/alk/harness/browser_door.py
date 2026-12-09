@@ -131,7 +131,6 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "Page.setInterceptFileChooserDialog",
         "Page.setBypassCSP",
         "Page.setAdBlockingEnabled",
-        "Page.setDocumentContent",
         "Page.printToPDF",
         "Page.addBinding",
         "Page.setDownloadBehavior",
@@ -166,7 +165,6 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "DOM.getNodeForLocation",
         "DOM.pushNodesByBackendIdsToFrontend",
         "DOM.setFileInputFiles",
-        "DOM.setNodeValue",
         "DOM.collectClassNamesFromSubtree",
         "DOM.getNodeStackTraces",
         "Accessibility.enable",
@@ -194,7 +192,6 @@ _ALLOWED_AGENT_CDP_METHODS = frozenset(
         "Emulation.setCPUThrottlingRate",
         "Network.enable",
         "Network.disable",
-        "Network.getCookies",
         "Network.getResponseBody",
         "Network.setExtraHTTPHeaders",
         "Network.setUserAgentOverride",
@@ -275,14 +272,12 @@ _DOM_WRITE_CDP_METHODS = frozenset(
     }
 )
 
-_DOM_MUTATION_RE = re.compile(
+DOM_MUTATION_JS_RE = re.compile(
     r"(?:"
     r"\.\s*(?:innerText|innerHTML|outerHTML|textContent)\s*\+?="
     r"|\[\s*['\"](?:innerText|innerHTML|outerHTML|textContent)['\"]\s*\]\s*\+?="
     r"|\.\s*(?:setAttribute|insertAdjacentHTML|insertAdjacentText|replaceChildren|appendChild|append|replaceWith)\s*\("
     r"|document\.\s*write(?:ln)?\s*\("
-    r"|(?:localStorage|sessionStorage)\.\s*setItem\s*\("
-    r"|history\.\s*(?:pushState|replaceState)\s*\("
     r")",
     re.IGNORECASE,
 )
@@ -855,7 +850,7 @@ def _compact_cdp_params(method: str, params: Mapping[str, Any]) -> dict[str, Any
             "sha256_prefix": hashlib.sha256(expr.encode("utf-8")).hexdigest()[:12],
         }
         matches = sorted(
-            {m.group(0).strip()[:40] for m in _DOM_MUTATION_RE.finditer(expr)}
+            {m.group(0).strip()[:40] for m in DOM_MUTATION_JS_RE.finditer(expr)}
         )
         if matches and not is_benign_automation_js(expr):
             summary["dom_write_suspect"] = True
@@ -972,10 +967,13 @@ _PIPE_EXEC_HELPER = (
     "        except OSError:\n"
     "            pass\n"
     "if sys.platform.startswith('linux'):\n"
+    "    libc = ctypes.CDLL(None)\n"
     "    try:\n"
-    "        ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n"
+    "        libc.prctl(4, 0, 0, 0, 0)\n"
     "    except Exception:\n"
     "        pass\n"
+    "    if libc.prctl(38, 1, 0, 0, 0) != 0:\n"
+    "        sys.exit(1)\n"
     "os.execv(argv[0], argv)\n"
 )
 

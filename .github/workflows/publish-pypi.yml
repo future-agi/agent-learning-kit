@@ -578,6 +578,7 @@ jobs:
           {
             echo "## Ready environments ${VERSION}"
             jq -r '.environments[] | "- `\(.name)`: environment `\(.environment)`, suite `\(.suite)`"' "$list"
+            jq -r '(.held_back // {}) | to_entries[] | "- held back: `\(.key)`: \(.value)"' "$list"
           } >> "$GITHUB_STEP_SUMMARY"
 
   ready-environments-pin:

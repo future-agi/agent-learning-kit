@@ -15,7 +15,7 @@ import {
     snapshotBoundary
 } from './types.js';
 import { analyzeContent, describeCharacteristics } from './analyzer.js';
-import { selectMetrics, buildMetricConfig } from './selector.js';
+import { selectMetrics, buildMetricConfig, securityScanTargets } from './selector.js';
 import { runMetric, hasMetric, getMetric } from '../metrics/index.js';
 
 function snapshotConfig(config: AutoEvalConfig): AutoEvalConfig {
@@ -207,21 +207,34 @@ export class AutoEvalPipeline {
                         (Array.isArray(value) && (value.length === 0 || value.every(item => typeof item === 'string' && !item.trim())));
                 })) { incomplete('NO_EVIDENCE', 'not_evaluated'); continue; }
                 executed = true;
-                const rawResult = runMetric(metric.name, input.response, snapshotBoundary(metricConfig, 'METRIC_CONFIG_INVALID'));
-                const result = snapshotBoundary(rawResult, 'METRIC_RESULT_INVALID');
-                if (!result || typeof result.score !== 'number' || !Number.isFinite(result.score) || result.score < 0 || result.score > 1 ||
-                    typeof result.passed !== 'boolean' || typeof result.reason !== 'string') {
-                    incomplete('METRIC_RESULT_INVALID'); continue;
+                // A security metric runs on the code and on the response, and
+                // fails if either run fails; other metrics run once.
+                const targets: (string | undefined)[] = metric.category === 'security' ? securityScanTargets(input) : [undefined];
+                type RunResult = ReturnType<typeof runMetric>;
+                let result: RunResult | undefined;
+                let problem: [string, 'error' | 'not_evaluated'] | undefined;
+                for (const target of targets) {
+                    const runConfig = target === undefined ? metricConfig : { ...metricConfig, code: target };
+                    const rawResult = runMetric(metric.name, input.response, snapshotBoundary(runConfig, 'METRIC_CONFIG_INVALID'));
+                    const run = snapshotBoundary(rawResult, 'METRIC_RESULT_INVALID');
+                    if (!run || typeof run.score !== 'number' || !Number.isFinite(run.score) || run.score < 0 || run.score > 1 ||
+                        typeof run.passed !== 'boolean' || typeof run.reason !== 'string') {
+                        problem = ['METRIC_RESULT_INVALID', 'error']; break;
+                    }
+                    // A diagnostic error is not completed validation evidence.
+                    if (['INVALID_SECURITY_PATTERN', 'METRIC_CONFIG_INVALID', 'METRIC_RESULT_INVALID', 'SCHEMA_MISSING', 'SCHEMA_UNSUPPORTED', 'JUDGE_RESULT_INVALID', 'JUDGE_REQUEST_FAILED'].some(code => run.reason === code)) {
+                        problem = ['METRIC_VALIDATION_INCOMPLETE', 'error']; break;
+                    }
+                    const details = run as typeof run & { claims?: unknown[]; totalClaims?: number; supportedClaims?: number; unsupportedClaims?: number };
+                    if (run.reason === 'NO_EVIDENCE' || details.claims?.length === 0 || details.totalClaims === 0 ||
+                        (details.supportedClaims === 0 && details.unsupportedClaims === 0)) {
+                        problem = ['NO_EVIDENCE', 'not_evaluated']; break;
+                    }
+                    // Keep the worse run: a failing run over a passing one, then the lower score.
+                    if (!result || (result.passed && !run.passed) || (result.passed === run.passed && run.score < result.score)) result = run;
                 }
-                // A diagnostic error is not completed validation evidence.
-                if (['INVALID_SECURITY_PATTERN', 'METRIC_CONFIG_INVALID', 'METRIC_RESULT_INVALID', 'SCHEMA_MISSING', 'SCHEMA_UNSUPPORTED', 'JUDGE_RESULT_INVALID', 'JUDGE_REQUEST_FAILED'].some(code => result.reason === code)) {
-                    incomplete('METRIC_VALIDATION_INCOMPLETE'); continue;
-                }
-                const details = result as typeof result & { claims?: unknown[]; totalClaims?: number; supportedClaims?: number; unsupportedClaims?: number };
-                if (result.reason === 'NO_EVIDENCE' || details.claims?.length === 0 || details.totalClaims === 0 ||
-                    (details.supportedClaims === 0 && details.unsupportedClaims === 0)) {
-                    incomplete('NO_EVIDENCE', 'not_evaluated'); continue;
-                }
+                if (problem) { incomplete(problem[0], problem[1]); continue; }
+                if (!result) { incomplete('NO_EVIDENCE', 'not_evaluated'); continue; }
                 results.push({
                     metric: metric.name, category: metric.category,
                     result: { ...(redactDetails(result) as typeof result), score: result.score, passed: result.passed, reason: result.passed ? 'CHECK_PASSED' : 'CHECK_FAILED' },

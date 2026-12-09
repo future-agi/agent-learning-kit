@@ -188,7 +188,9 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
         name: 'secrets_detection',
         category: 'security',
         requiredConfig: ['code'],
-        relevance: (chars) => chars.hasCode ? 0.95 : 0,
+        // Prose can carry a secret too, so this applies to every response and
+        // is part of the required coverage whether or not code was detected.
+        relevance: () => 0.95,
         reasonTemplate: 'Scanning for hardcoded secrets'
     },
 
@@ -284,8 +286,21 @@ export function selectMetrics(
     // Sort by confidence descending
     selected.sort((a, b) => b.confidence - a.confidence);
 
-    // Apply max metrics limit
-    return selected.slice(0, maxMetrics);
+    // Apply max metrics limit; security checks are never cut by it.
+    return selected.filter((metric, index) => metric.category === 'security' || index < maxMetrics);
+}
+
+/**
+ * Text a security metric scans: the non-blank `code` and the non-blank
+ * response, each once. A blank `code` counts as absent. A security metric
+ * fails if any of these fails it.
+ */
+export function securityScanTargets(input: AutoEvalInput): string[] {
+    const targets: string[] = [];
+    for (const value of [input.code, input.response]) {
+        if (typeof value === 'string' && value.trim().length > 0 && !targets.includes(value)) targets.push(value);
+    }
+    return targets;
 }
 
 /**
@@ -345,7 +360,12 @@ export function getRecommendedMetrics(inputType: string): string[] {
 }
 
 /**
- * Build configuration for a selected metric from the input
+ * Build configuration for a selected metric from the input.
+ *
+ * A blank `code` counts as absent. For a security metric `config.code` is the
+ * first scan target; the AutoEval pipeline also runs the metric on the
+ * response (see securityScanTargets), so a secret in prose next to code is not
+ * missed.
  */
 export function buildMetricConfig(
     metric: SelectedMetric,
@@ -364,7 +384,7 @@ export function buildMetricConfig(
         config.reference = input.reference;
         if (metric.name.toLowerCase() === 'context_recall') config.expected_response = input.reference;
     }
-    if (input.code) {
+    if (input.code?.trim()) {
         config.code = input.code;
     } else if (metric.category === 'security' && input.response) {
         // Use response as code for security checks

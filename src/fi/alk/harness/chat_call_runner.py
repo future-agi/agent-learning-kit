@@ -735,7 +735,9 @@ def tool_world(
     source_directory: Path | None = None,
     handler_channel: HandlerChannel | None = None,
 ) -> GeneratedWorld:
-    if runtime.metadata.get("observation_mode") == "native":
+    if runtime.metadata.get("observation_mode") == "native" or isinstance(
+        runtime.metadata.get("benchmark_observation"), Mapping
+    ):
         import random
         from .world.observation import ObservationWorld, http_endpoints
 
@@ -1473,6 +1475,40 @@ class HostedChatCallRunner:
             getattr(self._context.job, "metadata", None),
             source_key,
         )
+        runtime_meta = getattr(runtime, "metadata", None) or {}
+        bench_world_runtime = str(runtime_meta.get("world_runtime") or "")
+        bench_obs = runtime_meta.get("benchmark_observation")
+        if bench_world_runtime and not str(document.get("instruction") or "").strip():
+            # Public benchmarks keep user-simulator persona scripts under controller-only
+            # `user_simulator/scenarios/<slug>.json` (tau-bench / tau2-bench) and direct
+            # task prompts under `prompt` (verifiable_reasoning / function_calling).
+            from fi.alk.bench.tau_world_sealing import load_user_simulator_brief
+
+            user_brief = load_user_simulator_brief(self._context.bundle_dir, source_key)
+            brief_instruction = ""
+            if isinstance(user_brief, Mapping):
+                brief_instruction = str(
+                    user_brief.get("instruction")
+                    or user_brief.get("user_instruction")
+                    or user_brief.get("prompt")
+                    or ""
+                ).strip()
+            obs_prompt = (
+                str(
+                    bench_obs.get("prompt")
+                    or bench_obs.get("instruction")
+                    or ""
+                ).strip()
+                if isinstance(bench_obs, Mapping)
+                else ""
+            )
+            fallback_instruction = (
+                brief_instruction
+                or str(document.get("prompt") or document.get("user_instruction") or "").strip()
+                or obs_prompt
+            )
+            if fallback_instruction:
+                document = {**document, "instruction": fallback_instruction}
         document = as_played(
             document, self._context.bundle_dir, job_actors_switch(self._context.job)
         )
@@ -1511,7 +1547,9 @@ class HostedChatCallRunner:
         service = runtime.endpoints.get("tools_api")
         # The tool proxy, in-process door, and simulated-site server all log the agent's calls in
         # the world's `_alk_tool_trace` table: mirror and read it whenever any of them is present.
-        proxied = (
+        # Public benchmark worlds own tool execution/logging inside TauWorldToolServer (no world_db).
+        is_benchmark_world = isinstance(bench_obs, Mapping)
+        proxied = not is_benchmark_world and (
             runtime.endpoints.get("tool_proxy") is not None
             or runtime.endpoints.get("world_door") is not None
         )
@@ -1747,13 +1785,51 @@ class HostedChatCallRunner:
                         self._records.rebase, id(runtime), records_dsn
                     )
                 acting = asyncio.create_task(dispatcher.run())
-            transcript = await _drive_conversation(
-                target,
-                conversation_scenario,
-                self._contract,
-                self._context.bundle_dir,
-                **({"actors": cast} if cast is not None else {}),
+            direct_benchmark_runtimes = {
+                "verifiable_reasoning_world",
+                "function_calling_world",
+            }
+            is_direct_benchmark = (
+                bench_world_runtime in direct_benchmark_runtimes
+                and not (
+                    isinstance(bench_obs, Mapping)
+                    and str(bench_obs.get("mode") or "") == "multi_turn"
+                )
             )
+            if is_direct_benchmark:
+                from .run.conversation import Exchange
+
+                direct_prompt = conversation_scenario.instruction
+                if (
+                    bench_world_runtime == "function_calling_world"
+                    and isinstance(bench_obs, Mapping)
+                    and bench_obs.get("tools")
+                ):
+                    tools_json = json.dumps(bench_obs["tools"], indent=2)
+                    direct_prompt = (
+                        f"{direct_prompt}\n\n"
+                        f"Available functions (respond with the exact Python function call):\n"
+                        f"{tools_json}"
+                    )
+                t_user = time.time()
+                reply_text = await target.say(direct_prompt)
+                t_agent = time.time()
+                transcript = Transcript(
+                    exchanges=[
+                        Exchange(speaker="user", text=direct_prompt, at=t_user),
+                        Exchange(speaker="agent", text=str(reply_text or ""), at=t_agent),
+                    ],
+                    calls=list(target.received),
+                    ended="benchmark_single_turn",
+                )
+            else:
+                transcript = await _drive_conversation(
+                    target,
+                    conversation_scenario,
+                    self._contract,
+                    self._context.bundle_dir,
+                    **({"actors": cast} if cast is not None else {}),
+                )
         except CallAborted as exc:
             failure = exc
             transcript = getattr(exc, "partial_transcript", None) or Transcript()
@@ -1823,20 +1899,23 @@ class HostedChatCallRunner:
 
         # Calls the agent made in its own process or against the world's services belong to this attempt: never
         # replayed through the generated world, never inferred from text.
-        try:
-            transcript.calls[:] = collect_seam_calls(
-                runtime,
-                self._context.evidence_seam,
-                transcript.calls,
-                worker_names=contract_worker_names(self._context.bundle_dir),
-                strict=True,
-            )
+        if is_benchmark_world:
             capture_failed = False
-        except ToolCaptureFailed as exc:
-            logger.warning("tool capture failed for %s: %s", scenario.scenario_key, exc)
-            capture_failed = True
-        # Calls returned over HTTP are recorded here as they run, so they are a full capture.
-        capture_failed = capture_failed and not graded_calls(transcript.calls)
+        else:
+            try:
+                transcript.calls[:] = collect_seam_calls(
+                    runtime,
+                    self._context.evidence_seam,
+                    transcript.calls,
+                    worker_names=contract_worker_names(self._context.bundle_dir),
+                    strict=True,
+                )
+                capture_failed = False
+            except ToolCaptureFailed as exc:
+                logger.warning("tool capture failed for %s: %s", scenario.scenario_key, exc)
+                capture_failed = True
+            # Calls returned over HTTP are recorded here as they run, so they are a full capture.
+            capture_failed = capture_failed and not graded_calls(transcript.calls)
 
         world_record = _world_actors_record(
             door,

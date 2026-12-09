@@ -33,12 +33,13 @@ from pathlib import Path
 from typing import Any
 
 from .browser_door import (
+    BrowserSession,
     can_drop_privileges,
     safe_chown,
     safe_token_equal,
-    BrowserSession,
     sanitized_child_env,
 )
+from .privilege import set_no_new_privs
 from .visual_evidence import VisualRecorder
 from .world_door import AGENT, ActionLog, Executed, ToolCall, WorldDoor
 
@@ -622,6 +623,7 @@ class DesktopSession:
                 kwargs["group"] = self._gid
             kwargs["extra_groups"] = []
             kwargs["umask"] = 0o022
+            kwargs["preexec_fn"] = set_no_new_privs
         return kwargs
 
     def start(self) -> None:
@@ -1063,6 +1065,7 @@ class DesktopSession:
                 kwargs["group"] = self._gid
             kwargs["extra_groups"] = []
             kwargs["umask"] = 0o022
+            kwargs["preexec_fn"] = set_no_new_privs
         return kwargs
 
     def _xdotool(self, *args: str, timeout: float = 10.0) -> str:

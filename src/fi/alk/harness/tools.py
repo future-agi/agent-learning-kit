@@ -14,6 +14,7 @@ import secrets
 import sys
 import weakref
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -51,6 +52,9 @@ from .contract import (
     prompt_quote,
     CALL_DIRECTIONS,
     AgentContract,
+    COMMAND_INPUT_FILENAME_PATTERN,
+    CommandInput,
+    CommandInputMode,
     Runtime,
     RuntimeInterface,
     ToolEntry,
@@ -263,6 +267,7 @@ def _checked_contract(
     # Only the save records lines it couldn't confirm, or that it copied the prompt whole.
     contract.unconfirmed_prompt_from = []
     contract.system_prompt_copied = False
+    _clear_copied_text(contract)
 
     problems = validate_contract(contract)
     for entry in contract.tool_entrypoints:
@@ -305,6 +310,7 @@ def _checked_contract(
             reached,
             asked,
             held,
+            require_setup_contract=require_setup_contract,
             instrumentation=instrumentation,
             progress=progress,
         )
@@ -332,6 +338,64 @@ def _build_writes_the_interface(
     except (OSError, RuntimeError, ValueError, SubfolderNotFound, PathLookupsSpent):
         # A folder or workdir that can't be bound is refused on its own line further on.
         return False
+
+
+def _callable_entrypoint_problem(
+    runtime: Runtime, source_root: Path, subfolder: str | None
+) -> str | None:
+    """Verify a declared callable chat interface has a source callback or LangGraph entrypoint."""
+    from .bundle_author_v2 import (
+        BundleAuthorError,
+        _discover_callback_entrypoint,
+        _langgraph_entrypoint,
+    )
+
+    root = source_root.resolve()
+    run_folder = (
+        (root / runtime.workdir).resolve() if subfolder and runtime.workdir else root
+    )
+    if not is_within(run_folder, root) or not run_folder.is_dir():
+        return None
+    try:
+        callback_entrypoint = _discover_callback_entrypoint(run_folder)
+    except BundleAuthorError as exc:
+        return (
+            f"callable-entrypoint-invalid: {exc}. Resolve the callback ambiguity, or declare "
+            "runtime.interface.kind='http' for a server or 'command' with command_input for a "
+            "noninteractive CLI."
+        )
+    if callback_entrypoint is not None:
+        return None
+
+    try:
+        langgraph_entrypoint = _langgraph_entrypoint(run_folder)
+    except BundleAuthorError as exc:
+        return (
+            f"callable-entrypoint-invalid: {exc}. Fix langgraph.json, or declare "
+            "runtime.interface.kind='http' for a server or 'command' with command_input for a "
+            "noninteractive CLI."
+        )
+
+    if langgraph_entrypoint is not None:
+        if not runtime.command:
+            return None
+        return (
+            "callable-entrypoint-missing: interface.kind='callable' with runtime.command "
+            "requires a module-level agent_callback. Leave runtime.command empty "
+            "(execution='auto') to serve langgraph.json as callable, or declare "
+            "runtime.interface.kind='http' for a server or 'command' with command_input "
+            "(stdin_json, stdin_text, argv with {{new_message_content}}, or temp_file with "
+            "{{input_file}}) for a noninteractive CLI."
+        )
+
+    return (
+        "callable-entrypoint-missing: interface.kind='callable' requires a module-level "
+        "agent_callback function or a valid single-graph langgraph.json (with empty "
+        "runtime.command), neither of which was found in the repository. Declare "
+        "runtime.interface.kind='http' for a web/API server or 'command' with command_input "
+        "(stdin_json, stdin_text, argv with {{new_message_content}}, or temp_file with "
+        "{{input_file}}) for a noninteractive CLI."
+    )
 
 
 def _contract_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -363,6 +427,7 @@ def _checked_against_source(
     asked: set[str] | None = None,
     held: dict[str, str] | None = None,
     *,
+    require_setup_contract: bool = False,
     instrumentation: str | None = None,
     progress: Callable[[str, list[str]], None] | None = None,
 ) -> AgentContract | dict[str, Any]:
@@ -544,6 +609,7 @@ def _checked_against_source(
             stage_ended(name, None)
     since = len(problems)
     runtime = contract.runtime
+    subfolder_failed = False
     if subfolder and source_root is not None:
         try:
             runtime = Runtime.model_validate(
@@ -572,13 +638,16 @@ def _checked_against_source(
             ):
                 contract = contract.model_copy(update={"tool_entrypoints": rooted})
         except SubfolderNotFound:
+            subfolder_failed = True
             problems.append(
                 f"subfolder_not_found: {subfolder} is not a folder with files in the source, "
                 "so no description of it can be saved."
             )
         except PathLookupsSpent as spent:
+            subfolder_failed = True
             problems.append(str(spent))
         except ValueError as invalid:
+            subfolder_failed = True
             problems.append(str(invalid))
     elif runtime is not None and runtime.source_subfolder:
         runtime = runtime.model_copy(update={"source_subfolder": ""})
@@ -606,6 +675,17 @@ def _checked_against_source(
                 "runtime: the command hands an interpreter its program as an argument "
                 "(-c, -e, -p, --eval, --print); name the source file it runs instead"
             )
+        if (
+            require_setup_contract
+            and not subfolder_failed
+            and contract.modality == "chat"
+            and runtime.interface is not None
+            and runtime.interface.kind == "callable"
+        ):
+            if callable_problem := _callable_entrypoint_problem(
+                runtime, source_root, subfolder
+            ):
+                problems.append(callable_problem)
     stage_ended("runtime", None)
     if problems:
         return _problems(problems, arrived)
@@ -847,79 +927,111 @@ _LARGEST_PROMPT_FILE = 1024 * 1024
 _LARGEST_PROMPT_READ = 4 * _LARGEST_PROMPT_FILE
 
 
-def _copy_prompt(contract: AgentContract, source_root: Path) -> list[str]:
-    """Replace the quoted excerpt with the lines `system_prompt_from` names, as written."""
-    root = source_root.resolve()
-    parts: list[str] = []
-    problems: list[str] = []
-    lines_of: dict[Path, list[str]] = {}
-    # A file past the limit is read once too, and what was read of it counts.
-    too_large: set[Path] = set()
-    # Each path named is resolved once, however many entries name it.
-    found_at: dict[str, Path | None] = {}
-    read = copied = 0
-    for index, where in enumerate(contract.system_prompt_from):
-        if where.path not in found_at:
-            # Through links, resolving one path can cost a lookup for each part of every
-            # target; each is charged to the save's budget.
-            found_at[where.path] = resolved_in_source(root, where.path)
-        path = found_at[where.path]
-        if path is not None and secret_text(path.relative_to(root).as_posix()):
-            # Judged where it resolves, inside the source, before anything is opened: a file
-            # that exists, one that doesn't and a link to either get this same answer.
-            problems.append(
-                f"system_prompt_from[{index}]: {where.path} is kept out of this session because "
-                "it holds credentials; name the file the prompt is written in"
-            )
-            continue
-        raw = None
-        if path is not None and path not in lines_of and path not in too_large:
-            raw = read_source(path, _LARGEST_PROMPT_FILE)
-            if raw is None:
-                # Not a regular file, or one that can't be opened: the same answer as missing.
-                found_at[where.path] = path = None
-        if path is None:
-            problems.append(
-                f"system_prompt_from[{index}]: {where.path} is not a file in the source"
-            )
-            continue
-        if raw is not None:
-            read += len(raw)
-            if read > _LARGEST_PROMPT_READ:
+@dataclass
+class _PromptReader:
+    root: Path
+    lines_of: dict[Path, list[str]] = field(default_factory=dict)
+    too_large: set[Path] = field(default_factory=set)
+    found_at: dict[str, Path | None] = field(default_factory=dict)
+    read_bytes: int = 0
+    copied_bytes: int = 0
+
+    def copy(self, sources: list[Any], field_prefix: str) -> tuple[list[str], list[str]]:
+        parts: list[str] = []
+        problems: list[str] = []
+        for index, where in enumerate(sources):
+            if where.path not in self.found_at:
+                # Through links, resolving one path can cost a lookup for each part of every
+                # target; each is charged to the save's budget.
+                self.found_at[where.path] = resolved_in_source(self.root, where.path)
+            path = self.found_at[where.path]
+            if path is not None and secret_text(path.relative_to(self.root).as_posix()):
+                # Judged where it resolves, inside the source, before anything is opened: a file
+                # that exists, one that doesn't and a link to either get this same answer.
                 problems.append(
-                    f"system_prompt_from[{index}]: the files named so far come to more than "
-                    "4 MiB; name only the files the prompt is written in"
+                    f"{field_prefix}[{index}]: {where.path} is kept out of this session because "
+                    "it holds credentials; name the file the prompt is written in"
+                )
+                continue
+            raw = None
+            if path is not None and path not in self.lines_of and path not in self.too_large:
+                raw = read_source(path, _LARGEST_PROMPT_FILE)
+                if raw is None:
+                    # Not a regular file, or one that can't be opened: the same answer as missing.
+                    self.found_at[where.path] = path = None
+            if path is None:
+                problems.append(f"{field_prefix}[{index}]: {where.path} is not a file in the source")
+                continue
+            if raw is not None:
+                self.read_bytes += len(raw)
+                if self.read_bytes > _LARGEST_PROMPT_READ:
+                    problems.append(
+                        f"{field_prefix}[{index}]: the files named so far come to more than "
+                        "4 MiB; name only the files the prompt is written in"
+                    )
+                    break
+                if len(raw) > _LARGEST_PROMPT_FILE:
+                    self.too_large.add(path)
+                else:
+                    self.lines_of[path] = source_lines(raw)
+            if path in self.too_large:
+                problems.append(
+                    f"{field_prefix}[{index}]: {where.path} is larger than 1 MiB; name the "
+                    "file the prompt is written in"
+                )
+                continue
+            lines = self.lines_of[path]
+            if not 1 <= where.start_line <= where.end_line <= len(lines):
+                problems.append(
+                    f"{field_prefix}[{index}]: lines {where.start_line}-{where.end_line} are "
+                    f"outside {where.path}, which has {len(lines)} lines"
+                )
+                continue
+            excerpt = "\n".join(lines[where.start_line - 1 : where.end_line])
+            self.copied_bytes += utf8_size(excerpt)
+            if self.copied_bytes > _LARGEST_PROMPT_FILE:
+                problems.append(
+                    f"{field_prefix}[{index}]: the lines named so far come to more than 1 MiB; "
+                    "name only the prompt's own lines, once each"
                 )
                 break
-            if len(raw) > _LARGEST_PROMPT_FILE:
-                too_large.add(path)
-            else:
-                lines_of[path] = source_lines(raw)
-        if path in too_large:
-            problems.append(
-                f"system_prompt_from[{index}]: {where.path} is larger than 1 MiB; name the "
-                "file the prompt is written in"
-            )
-            continue
-        lines = lines_of[path]
-        if not 1 <= where.start_line <= where.end_line <= len(lines):
-            problems.append(
-                f"system_prompt_from[{index}]: lines {where.start_line}-{where.end_line} are "
-                f"outside {where.path}, which has {len(lines)} lines"
-            )
-            continue
-        excerpt = "\n".join(lines[where.start_line - 1 : where.end_line])
-        copied += utf8_size(excerpt)
-        if copied > _LARGEST_PROMPT_FILE:
-            problems.append(
-                f"system_prompt_from[{index}]: the lines named so far come to more than 1 MiB; "
-                "name only the prompt's own lines, once each"
-            )
-            break
-        parts.append(excerpt)
+            parts.append(excerpt)
+        return parts, problems
+
+
+def _clear_copied_text(contract: AgentContract) -> None:
+    for where in (
+        *contract.system_prompt_from,
+        *(one for worker in contract.workers for one in worker.prompt_from),
+    ):
+        where.text = ""
+
+
+def _copy_prompt(contract: AgentContract, source_root: Path) -> list[str]:
+    """Replace the quoted excerpt with the lines `system_prompt_from` names, as written,
+    and copy each worker's `prompt_from` into `worker.instructions`."""
+    _clear_copied_text(contract)
+    reader = _PromptReader(source_root.resolve())
+    parts, problems = reader.copy(contract.system_prompt_from, "system_prompt_from")
     if parts and not problems:
         contract.system_prompt_excerpt = "\n\n".join(parts)
         contract.system_prompt_copied = True
+        keep_parts = len(parts) > 1 or any(
+            where.label or where.worker_id for where in contract.system_prompt_from
+        )
+        if keep_parts:
+            for where, excerpt in zip(contract.system_prompt_from, parts):
+                where.text = excerpt
+
+    for w_index, worker in enumerate(contract.workers):
+        if not worker.prompt_from:
+            continue
+        w_parts, w_problems = reader.copy(
+            worker.prompt_from, f"workers[{w_index}].prompt_from"
+        )
+        problems.extend(w_problems)
+        if w_parts and not w_problems:
+            worker.instructions = "\n\n".join(w_parts)
     return problems
 
 
@@ -1304,13 +1416,17 @@ def contract_tools(
                             "path": {"type": "string"},
                             "start_line": {"type": "integer"},
                             "end_line": {"type": "integer"},
+                            "label": {"type": "string"},
+                            "worker_id": {"type": "string"},
                         },
                         "required": ["path", "start_line", "end_line"],
                     },
                     "description": "Where the agent's whole prompt is written: every part it is "
                     "assembled from, in order, as a path relative to the source root and the first "
-                    "and last line of each. Once they are checked against your quote in "
-                    "system_prompt_excerpt, these lines replace it as written: keep the quote too.",
+                    "and last line of each (with an optional label for each step in a prompt chain, "
+                    "or worker_id when a part belongs to a declared worker). Once they are checked "
+                    "against your quote in system_prompt_excerpt, these lines replace it as written: "
+                    "keep the quote too.",
                 },
                 # Nothing required inside it either: a model sent without its line reaches the
                 # save, which says what is missing, instead of failing the whole call here.
@@ -1515,6 +1631,21 @@ def contract_tools(
                             },
                             "address_env": {"type": "string"},
                             "process": {"type": "string"},
+                            "instructions": {"type": "string"},
+                            "prompt_from": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "start_line": {"type": "integer"},
+                                        "end_line": {"type": "integer"},
+                                    },
+                                    "required": ["path", "start_line", "end_line"],
+                                },
+                            },
+                            "parent": {"type": "string"},
+                            "transitions": {"type": "array", "items": {"type": "string"}},
                         },
                         "required": ["id"],
                     },
@@ -1522,8 +1653,11 @@ def contract_tools(
                     "gives the agent (its spans carry it), the names of the tools above that it holds, "
                     "separate when its tools run through code of their own, with address_env naming the "
                     "environment variable that code reads for its tools' base address, allowed_tools when it "
-                    "may use fewer tools than its code holds, and process naming the environment process that runs "
-                    "it alone when the app serves it as its own service. Leave out for an agent that hands no work on.",
+                    "may use fewer tools than its code holds, process naming the environment process that runs "
+                    "it alone when the app serves it as its own service, prompt_from (file and line range where "
+                    "its prompt is written) or instructions (if built dynamically), parent (the parent worker id "
+                    "for nested sub-agents; omit for direct children of the coordinator), and transitions (ids of "
+                    "downstream workers it delegates or hands off to). Leave out for an agent that hands no work on.",
                 },
                 "data_schema": {
                     "type": "object",
@@ -1940,7 +2074,7 @@ def contract_tools(
                                 "items": {"type": "string"},
                                 "uniqueItems": True,
                             },
-                            "description": "Required environment names by selected process name. Native control process is agent. No values.",
+                            "description": Runtime.model_fields["required_environment"].description,
                         },
                         "compose_file": {
                             "type": "string",
@@ -2090,6 +2224,23 @@ def contract_tools(
                                 "completed_tools": CompletedToolRows.model_json_schema(),
                                 "completed_tool_events": events_schema,
                                 "local_auth": LocalHttpAuth.model_json_schema(),
+                                "command_input": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "description": RuntimeInterface.model_fields["command_input"].description,
+                                    "properties": {
+                                        "mode": {
+                                            "type": "string",
+                                            "enum": [member.value for member in CommandInputMode],
+                                            "description": CommandInput.model_fields["mode"].description,
+                                        },
+                                        "filename": {
+                                            "type": "string",
+                                            "pattern": COMMAND_INPUT_FILENAME_PATTERN,
+                                            "description": CommandInput.model_fields["filename"].description,
+                                        },
+                                    },
+                                },
                                 "setup_secrets": {
                                     "type": "object",
                                     "additionalProperties": {"type": "string"},

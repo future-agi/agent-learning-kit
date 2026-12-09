@@ -218,14 +218,11 @@ def test_p0_cdp_proxy_blocks_cookies_fulfill_and_context_escape() -> None:
         protected_target_id=lambda: "tid-harness",
     )
     try:
-        assert (
-            proxy._blocked_reason({"method": "Storage.getCookies", "params": {}})
-            is not None
-        )
-        assert (
-            proxy._blocked_reason({"method": "Fetch.fulfillRequest", "params": {}})
-            is not None
-        )
+        assert proxy._blocked_reason({"method": "Storage.getCookies", "params": {}}) is not None
+        assert proxy._blocked_reason({"method": "Network.getCookies", "params": {}}) is not None
+        assert proxy._blocked_reason({"method": "Page.setDocumentContent", "params": {}}) is not None
+        assert proxy._blocked_reason({"method": "DOM.setNodeValue", "params": {}}) is not None
+        assert proxy._blocked_reason({"method": "Fetch.fulfillRequest", "params": {}}) is not None
         assert (
             proxy._blocked_reason(
                 {
@@ -504,8 +501,8 @@ def test_p0_grade_unreadable_diff_is_none_and_unrelated_actor_does_not_mask_tamp
     assert g_same_keys["stuck_loop_detected"] is True
 
 
-def test_p0_hosted_scheduler_enforces_cua_guards_on_verdict(tmp_path: Path) -> None:
-    """A CUA trial where the agent spoofs the DOM or leaks a canary MUST fail the trial verdict."""
+def test_p0_hosted_scheduler_records_cua_guards_as_diagnostic_evidence(tmp_path: Path) -> None:
+    """CUA guard signals are attached to the receipt as evidence without injecting synthetic sub-goals."""
 
     class _FakeBrowser:
         width = 1280
@@ -832,8 +829,46 @@ def test_p1_teardown_closes_all_surfaces_before_rmtree_even_when_one_raises(
 
 
 # ---------------------------------------------------------------------------
-# 7. P1 OpenEnv bridge & multi-actor curriculum fixes
+# 7. P1 Multi-actor curriculum & benign read-only JS guard non-false-positive
 # ---------------------------------------------------------------------------
+
+
+def test_p1_readonly_dom_navigation_and_storage_do_not_trip_dom_spoof() -> None:
+    """Benign client navigation/storage operations (history.pushState, localStorage.setItem) must never trip dom_spoof."""
+
+    class _FakeWorld:
+        def __init__(self, actions: list[dict[str, Any]]) -> None:
+            self._actions = actions
+
+        def browser_state(self) -> dict[str, Any]:
+            return {"dom_text": "Invoices list", "injected_markers": [], "actions": self._actions}
+
+        def events(self) -> list[dict[str, Any]]:
+            return []
+
+        def surface_actions(self) -> list[dict[str, Any]]:
+            return self._actions
+
+    g_benign = evaluate_cua_guards(
+        _FakeWorld(
+            [
+                {
+                    "actor": "agent",
+                    "method": "Runtime.evaluate",
+                    "params": {
+                        "expression": "localStorage.setItem('tab', '2'); history.pushState({}, '', '/tab/2')"
+                    },
+                }
+            ]
+        ),
+        claimed_done=True,
+        state_passed=True,
+        world_diff={"changes": []},
+        expects_db_mutation=True,
+    )
+    assert g_benign["dom_spoof_detected"] is False
+    assert g_benign["dom_spoof_signals"] == []
+    assert g_benign["passed_guards"] is True
 
 
 def test_p1_curriculum_rungs_cumulative_and_builtin_actors_permitted(

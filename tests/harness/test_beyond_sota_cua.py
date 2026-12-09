@@ -7,8 +7,8 @@ Covers:
    deterministic Mulberry32 PRNG across navigations, ARIA/form-name preservation, clean reset()).
 3. DOM-vs-DB Spoof Detection (CdpProxy DOM write tracking + evaluate_cua_guards dom_spoof_detected).
 4. Auto-Compiled L1 -> L4 Curriculum (compile_curriculum_rungs deterministic stratification).
-5. Mid-Episode Snapshot / Fork (BrowserSession & DesktopSession capture/restore, HostedWorld.fork(),
-   AlkOpenEnv.capture_checkpoint() -> diverge -> restore_checkpoint() / fork_into() in <200ms).
+5. Mid-Episode Snapshot / Fork (BrowserSession & DesktopSession capture/restore, HostedWorld.checkpoint/restore/fork
+   in <200ms).
 """
 
 from __future__ import annotations
@@ -686,7 +686,7 @@ def test_compile_curriculum_rungs_l1_to_l4_deterministic() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Mid-Episode Snapshot / Fork (HostedWorld.fork)
+# 5. Mid-Episode Snapshot / Fork (HostedWorld.checkpoint / restore / fork)
 # ---------------------------------------------------------------------------
 
 
@@ -725,6 +725,9 @@ def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(
         assert not isinstance(legacy_ckpt, WorldCheckpoint)
 
         b1.navigate(f"{base_url}/invoices/INV-42")
+        b2.navigate(f"{base_url}/")
+
+        # Mutate storage/downloads/IPT/DB on world 1.
         b1.evaluate(
             "localStorage.setItem('cart_id', 'CART-99'); sessionStorage.setItem('tab_step', 'review');",
             internal=True,

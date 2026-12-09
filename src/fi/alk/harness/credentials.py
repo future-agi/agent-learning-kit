@@ -282,13 +282,54 @@ _HARNESS_PROVIDED = {
     "TOOLS_API_URL",
     "MCP_URL",
 }
+# Set by the operating system, the shell or the language runtime, never by the agent's owner:
+# code that reads `USER` or `HOME` has no setting to ask for. The agent scan's walk skips the
+# same names.
+_OS_ENVIRONMENT = frozenset(
+    {
+        "USER",
+        "LOGNAME",
+        "UID",
+        "HOME",
+        "PATH",
+        "SHELL",
+        "PWD",
+        "OLDPWD",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "TERM",
+        "COLORTERM",
+        "TZ",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "DISPLAY",
+        "SHLVL",
+        "PYTHONPATH",
+        "PYTHONHASHSEED",
+        "PYTHONUNBUFFERED",
+        "PYTHONDONTWRITEBYTECODE",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "CONDA_DEFAULT_ENV",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+    }
+)
 _NON_USER_CONFIGURATION = {
     "PORT",
     "HOST",
     "LOG_LEVEL",
     "ENVIRONMENT",
     "NODE_ENV",
-    "PYTHONPATH",
+    *_OS_ENVIRONMENT,
 }
 
 _PROVIDERS: tuple[tuple[tuple[str, ...], str, str], ...] = (

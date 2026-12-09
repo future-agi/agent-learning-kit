@@ -55,7 +55,8 @@ dependencies = [
   "opentelemetry-sdk>=1.39.1,<2",
   "optuna>=3.6.1",
   "pandas>=2.0.0",
-  "pydantic>=2.0,<3",
+  # 2.11+: ConfigDict(serialize_by_alias=True) in bindings.py; JsonValue (2.5+) and SkipJsonSchema (2.2+)
+  "pydantic>=2.11,<3",
   "python-dotenv>=1.0.0",
   "pyyaml>=6.0",
   "requests>=2.32.5,<3",
@@ -101,6 +102,10 @@ a2a = [
   "a2a-sdk[http-server]>=1.1.0",         # verified latest stable on PyPI 2026-06-11; http-server extra powers the loopback peer
 ]
 nli = ["transformers>=5.2.0,<6", "torch>=2.10.0,<3"]
+# Trainer plug-ins (fi.alk.trainer_adapters), pinned to the versions the adapters were written against.
+trainer-trl = ["trl==1.19.0", "datasets>=3"]
+trainer-verl = ["verl==0.9.0"]
+trainer-tinker = ["tinker-cookbook==0.8.0"]
 embeddings = ["sentence-transformers>=5.2.3,<6"]
 # What `harness-ui/server.py` needs to serve the harness over HTTP. Declared rather than left to
 # whatever happens to be in the environment: uv sync removes anything undeclared, so an ad hoc

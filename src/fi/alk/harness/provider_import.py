@@ -19,8 +19,14 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from pydantic import BaseModel, ConfigDict, Field
-from pydantic import model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from ..providers.agent import _redact_text
 from .request_binding import SECRET_HEADER
@@ -47,6 +53,22 @@ class ProviderCleanupIncomplete(ProviderImportError):
         self.remaining = remaining
 
 
+PROFILE_CLEANING_RULE_LEGACY: Literal["v1"] = "v1"
+PROFILE_CLEANING_RULE_CURRENT: Literal["v2"] = "v2"
+ProfileCleaningRule = Literal["v1", "v2"]
+
+# Frozen: unrecorded bindings sealed before this field existed could only have used v1 or v2.
+# Future rules must not be added here.
+_PRE_RECORDED_CLEANING_RULES: tuple[ProfileCleaningRule, ...] = (
+    PROFILE_CLEANING_RULE_CURRENT,
+    PROFILE_CLEANING_RULE_LEGACY,
+)
+_CLEANING_RULE_CLEAN_ALL_URLS: dict[ProfileCleaningRule, bool] = {
+    PROFILE_CLEANING_RULE_LEGACY: False,
+    PROFILE_CLEANING_RULE_CURRENT: True,
+}
+
+
 class ProviderImportSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -62,6 +84,14 @@ class ProviderImportSpec(BaseModel):
     request_binding: bool = False
     # The inspected profile the agent was adapted as; a run refuses an assistant that differs.
     profile_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
+    profile_cleaning_rule: ProfileCleaningRule | None = None
+
+    @model_serializer(mode="wrap")
+    def _as_written(self, dump: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        core = dump(self)
+        if self.profile_cleaning_rule is None:
+            core.pop("profile_cleaning_rule", None)
+        return core
 
     @model_validator(mode="after")
     def _provider_api_origin_is_fixed(self) -> "ProviderImportSpec":
@@ -99,6 +129,7 @@ JsonRequest = Callable[[str, str, str, Mapping[str, Any] | None], dict[str, Any]
 
 
 # Compared with the key's separators and case removed, so `x-api-key` is `apikey`.
+# Also feeds the frozen pre-change link rule via _secret_key (changes affect older sealed bindings).
 _SECRET_MARKERS = (
     "secret",
     "token",
@@ -114,8 +145,10 @@ _SECRET_MARKERS = (
     "cookie",
 )
 # Too short to look for anywhere in a key, so only where a word ends: `auth` is not `author`.
+# Also feeds the frozen pre-change link rule via _secret_key (changes affect older sealed bindings).
 _SECRET_ENDINGS = ("auth", "pass", "pwd")
 # Query parameters a signed or keyed address carries, and the longest value of another that is kept.
+# Frozen: changing these breaks every binding sealed before all inline links were cleaned.
 _SIGNED_ENDINGS = ("sig", "signature", "key", "code", "jwt", "session", "sid")
 _LONGEST_PLAIN_QUERY_VALUE = 15
 # Maps whose names say nothing about whether a value is a credential (`X-Client-Auth`,
@@ -200,6 +233,7 @@ def _safe_schemas(
     return safe
 
 
+# Frozen: changing this rule breaks every binding sealed before all inline links were cleaned.
 def _holds_credential_url(value: str) -> bool:
     """Pre-change inline-link check, kept only so drift checks accept older sealed bindings."""
     for token in value.split():
@@ -217,6 +251,7 @@ def _holds_credential_url(value: str) -> bool:
     return False
 
 
+# Frozen: changing this rule breaks every binding sealed before all inline links were cleaned.
 def _rewritten_as_url(value: str) -> bool:
     """Pre-change standalone-link check, kept only so drift checks accept older sealed bindings."""
     if "://" not in value:
@@ -1323,12 +1358,39 @@ def provider_profile_digest(profile: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
-def _profile_matches_digest(raw_profile: Mapping[str, Any], expected: str) -> bool:
-    # Accept bindings sealed before every inline link was stripped so existing runs keep working.
-    if provider_profile_digest(_safe_profile_value(raw_profile)) == expected:
-        return True
+def _clean_all_urls_for_rule(cleaning_rule: Any) -> bool:
+    if (
+        not isinstance(cleaning_rule, str)
+        or cleaning_rule not in _CLEANING_RULE_CLEAN_ALL_URLS
+    ):
+        raise ProviderImportError(
+            f"provider_cleaning_rule_unknown: unsupported cleaning rule {cleaning_rule!r}"
+        )
+    return _CLEANING_RULE_CLEAN_ALL_URLS[cleaning_rule]
+
+
+def _profile_matches_digest(
+    raw_profile: Mapping[str, Any],
+    expected: str,
+    *,
+    cleaning_rule: ProfileCleaningRule | None,
+) -> bool:
+    if cleaning_rule is None:
+        return any(
+            provider_profile_digest(
+                _safe_profile_value(
+                    raw_profile,
+                    _clean_all_urls=_CLEANING_RULE_CLEAN_ALL_URLS[rule],
+                )
+            )
+            == expected
+            for rule in _PRE_RECORDED_CLEANING_RULES
+        )
+    clean_all_urls = _clean_all_urls_for_rule(cleaning_rule)
     return (
-        provider_profile_digest(_safe_profile_value(raw_profile, _clean_all_urls=False))
+        provider_profile_digest(
+            _safe_profile_value(raw_profile, _clean_all_urls=clean_all_urls)
+        )
         == expected
     )
 
@@ -1343,6 +1405,8 @@ def clone_provider_target(
     if not api_key:
         raise ProviderImportError(f"{spec.type.value}_api_key_missing")
     if spec.profile_digest is not None:
+        if spec.profile_cleaning_rule is not None:
+            _clean_all_urls_for_rule(spec.profile_cleaning_rule)
         raw_profile = _fetch_provider_profile(
             spec.type,
             source_target_id=spec.source_target_id,
@@ -1351,7 +1415,11 @@ def clone_provider_target(
             target_modality=spec.target_modality,
             request=request,
         )
-        if not _profile_matches_digest(raw_profile, spec.profile_digest):
+        if not _profile_matches_digest(
+            raw_profile,
+            spec.profile_digest,
+            cleaning_rule=spec.profile_cleaning_rule,
+        ):
             raise ProviderImportError(
                 "provider_configuration_changed: the provider agent's prompt, model, voice or "
                 "tools changed after it was adapted; adapt this agent version again"

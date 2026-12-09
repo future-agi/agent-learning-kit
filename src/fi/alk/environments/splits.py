@@ -92,8 +92,17 @@ def task_list(suite: Path) -> list[Task]:
     return tasks
 
 
-def check_base(repo: Path, root: Path, base_ref: str, worlds: tuple[str, ...]) -> None:
-    """Check the complete catalogue, including removed worlds and retained retirements."""
+def check_base(
+    repo: Path,
+    root: Path,
+    base_ref: str,
+    worlds: tuple[str, ...],
+    held_back: frozenset[str] = frozenset(),
+) -> None:
+    """Check the complete catalogue, including removed worlds and retained retirements.
+
+    A world in `held_back` (its ledger does not check) is skipped unless its ledger was valid at
+    the base: a world that was releasable must not break."""
     if not base_ref.strip():
         raise ValueError("--base-ref must not be empty")
     base = subprocess.check_output(
@@ -166,6 +175,14 @@ def check_base(repo: Path, root: Path, base_ref: str, worlds: tuple[str, ...]) -
                 ["git", "show", f"{base}:{ledgers[world]}"], cwd=repo, text=True
             )
         )
+        if world in held_back:
+            try:
+                assignments(before, f"{world}_base")
+            except (ValueError, TypeError):
+                continue
+            raise ValueError(
+                f"{world} had a valid ledger at {base_ref} and no longer checks"
+            )
         preserve(before, json.loads(file.read_text()), f"{world}_base")
 
 
@@ -229,15 +246,22 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--base-ref must not be empty")
     root = Path(__file__).resolve().parent
     repo = root.parents[3]
+    held_back = set()
     for world in args.world or READY_ENVIRONMENTS:
         suite = root / world / "suite"
         name = f"{world}_base"
         if args.write:
             write(suite, name)
-        document = check(suite, name)
+        try:
+            document = check(suite, name)
+        except (ValueError, TypeError) as exc:
+            # A release holds this world back (fi.alk.environments.ready.publish).
+            held_back.add(world)
+            print(f"::warning::{world} is held back from releases: {exc}")
+            continue
         print(f"{world}: {len(document['splits'])} canonical assignments verified")
     if args.base_ref is not None:
-        check_base(repo, root, args.base_ref, READY_ENVIRONMENTS)
+        check_base(repo, root, args.base_ref, READY_ENVIRONMENTS, frozenset(held_back))
     return 0
 
 

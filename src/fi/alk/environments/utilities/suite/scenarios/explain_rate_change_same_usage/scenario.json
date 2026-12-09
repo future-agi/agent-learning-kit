@@ -1,0 +1,100 @@
+{
+  "name": "explain_rate_change_same_usage",
+  "scenario_key": "explain-rate-change-same-usage",
+  "scenario_id": "",
+  "use_case": "Bill explanation and reconciliation",
+  "branch": "Identical kWh; the October tariff raised the unit rate and standing charge",
+  "tests": "attributes the whole difference to the tariff change, not usage",
+  "instruction": "You used about the same electricity in September and October but the October bill is higher. You want to know why.\n\nYour details:\n- Name: Diego Alvarez\n- Account number: UA-50010\n- Postcode: NV1 2UV\n- Email: diego.alvarez@example.com",
+  "keywords": [
+    "bills"
+  ],
+  "persona": {
+    "name": "Diego Alvarez",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Chef",
+    "location": "United Kingdom",
+    "personality": "Easy-going",
+    "communication_style": "Casual and friendly",
+    "initial_message": "I used the same electricity in October as September but paid more. Why?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50010",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50010",
+        "postcode": "NV1 2UV"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "explain_bill_change",
+      "arguments": {
+        "bill_id": "B-50010-P3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill asked about"
+      }
+    },
+    {
+      "tool": "get_tariff",
+      "arguments": {
+        "tariff_id": "TAR-E-2026B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "tariff_id": "record: the tariff version that applied"
+      }
+    },
+    {
+      "tool": "get_tariff",
+      "arguments": {
+        "tariff_id": "TAR-E-2026A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "tariff_id": "record: the tariff version that applied"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "bills",
+    "disposition": "explain_tariff_change",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "bill_question_handled",
+    "bill_explained_and_reconciled",
+    "bill_records_read"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

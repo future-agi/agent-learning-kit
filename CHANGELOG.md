@@ -4,6 +4,125 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- `validate_scenario` and `accept_scenario` now reject scenarios that have only `worker:<id>` sub-goals and 0 `task`
+  sub-goals (sharing `task_sub_goal_problems`), while still allowing `as_it_was=True` restores of previously saved
+  scenarios. `SubGoal.worker` strips whitespace around the worker id, and `worker_subjects_note` and the build/scenario
+  skills guide writers to add `worker:<id>` sub-goals only for `separate` workers and grade in-process (`shared`)
+  workers with a `task` sub-goal.
+- Agent discovery (`fi.alk.harness.scan_walk`) now reports a multi-agent app as one parent agent. A
+  `langgraph.json` graph, a thin client or router coordinator, or a coordinator file (`orchestrator.py`,
+  `supervisor.py`, `coordinator.py`, `router.py`, `workflow.py`, `flow.py`) that reaches two or more agents in
+  the same project absorbs them, as does one that reaches agents in `sub_agents/`, `subagents/`, `workers/`,
+  `crews/` or `sub_crews/` folders. A plain `main.py`, `app.py` or `server.py` absorbs them only when it calls
+  into delegation: `create_supervisor`, `create_swarm`, `create_handoff_tool`, `handoff`, `as_tool`,
+  `AgentTool`, `AsyncSubAgent`, `CompiledSubAgent`, `Crew`, an AutoGen group chat or `Swarm`, a `transfer_to_*`
+  function, or a `handoffs=`, `sub_agents=`, `subagents=` or `async_subagents=` argument. Words in docstrings,
+  comments, log strings or variable names do not count. Sub-agents named by `graph_id` in a delegating file
+  (for example Deep Agents `AsyncSubAgent` specs) resolve to their `langgraph.json` graphs and are absorbed too.
+- Agent contracts can describe prompt chains. `PromptSource` takes optional `label`, `worker_id` and `text`,
+  and `DeclaredWorker` takes optional `instructions`, `prompt_from`, `parent` and `transitions`; unset fields
+  are left out of the saved contract. A contract names at most 100 workers and 100 prompt parts, and a worker's
+  `instructions` hold at most 64 KiB. The authored agent definition (`fi.alk.providers.agent`) now emits ordered
+  `behaviour` units per worker with its tools, transitions and unwrapped Python or YAML prompt text.
+
+- Agent discovery (`fi.alk.harness.scan_walk`) and credential discovery (`fi.alk.harness.credentials`)
+  now exclude test files and folders (`tests/`, `test/`, `conftest.py`, `test_*.py`, `*_test.py`) from
+  agent candidates, drop client-only helpers inside side folders when the same project has a candidate
+  outside side folders, ignore 34 operating-system, shell and runtime environment variables (such as
+  `USER`, `HOME`, `PATH`, `SHELL` and `VIRTUAL_ENV`) instead of asking for them as credentials, infer
+  default provider API keys for unkeyed SDK clients, chat models (`ChatOpenAI`, `ChatAnthropic`) and
+  frameworks (`openai_agents`, `claude_agent_sdk`) unless an explicit `api_key=` or Vertex AI mode is
+  configured, and count distinct tool names across `@tool`/`@function_tool` decorators, module-level
+  `TOOLS`/`tools` lists and `tools=[...]` call arguments.
+- Hosted authoring tools (`finish_build`, `check_health`, `prove_scenarios`, `submit_scenario`, `edit_scenario`,
+  `add_sub_goal`, `report_update`, composition/environment sealing) now run blocking proof and health checks in worker
+  threads via `fi.alk.harness.progress.run_blocking_with_progress` with bounded per-call budgets and periodic
+  keepalives so long builds (>600 s) stay responsive and refresh the stage idle timer without hiding hung steps.
+  Concurrent `proofs.json` and `written.jsonl` writes across parallel slice writers are now serialized with locks.
+- `set_modality` now refuses in a build that started from the agent's reading (the seeded contract), so the
+  build cannot switch between voice and chat after the platform read the agent. Read the agent again to change
+  its type. Asking for the type the contract already has still says so.
+- New async trainer SDK (`fi.alk.trainer_async`) and trainer adapters for TRL 1.19, veRL 0.9 and the Tinker cookbook
+  0.8 (`fi.alk.trainer_adapters`, extras `trainer-trl`, `trainer-verl`, `trainer-tinker`). An ungraded or lost
+  episode never moves an update. Each adapter caps its live sessions per process. The organisation's 20 live sessions
+  are shared with test evaluations, which use up to 8 by default, so training gets 12 while evaluations use their
+  default 8; veRL splits those 12 across its agent-loop workers by default.
+- Evaluation calls (`Evaluator.evaluate`) now read a stopped batch directly from `completed_results` and `failed_index` in the response body regardless of HTTP status, keeping finished items without resending the batch and always returning one result per input item; HTTP 400 responses are no longer retried, while 500 responses without completed results are still retried. `BatchRunResult` now exposes an optional `stopped_status_code: Optional[int] = None` field holding the HTTP status of a response that stopped a batch partway, and `EvalResult` now exposes optional `skipped_step` and `refusal_code` fields reported by the API. For `EvalDelegateScanner`, a 500 response carrying a graded row now decides by that row's verdict where `fail_open` decided before: a `"Failed"` row now blocks even with `fail_open=True`, and a `"Passed"` row now passes even with `fail_open=False`.
+- `Protect.protect` reports a check that did not run as `"failed"` with a `refusals` entry instead of `"passed"`:
+  a rule check that times out, runs out of the time budget (`timeout=0` included), raises, or gets no readable
+  verdict. New refusal codes: `timeout`, `budget_exhausted`, `no_verdict`, `check_error`, `transport` and
+  `invalid_input`. The input is echoed in `messages` only on a real pass. With `use_flash=True`, every input in a
+  list is checked, a flash request error or rejected input returns a `"failed"` result instead of raising, a
+  missing or unrecognised verdict is `"failed"` instead of `"error"`, `timeout=0` returns `budget_exhausted`
+  without a request, and a server refusal keeps the server's code (for example a 402 or 429 limit) instead of
+  `transport`, as without flash. A 408 response is `transport`. A server refusal is not retried (a failed request or
+  5xx still is), and without flash Protect returns on it without waiting for rules still running, so it is reported
+  as a refusal within the default `GuardrailsConfig` timeout. A rule, and a flash check, reads every evaluation
+  entry: any `"Failed"` (or flash `0.0`) fails it, any other entry that is not `"Passed"` (or flash `1.0`),
+  including one that is not an object or an `evaluations` value that is empty or null, is `no_verdict`.
+  `TuringBackend` maps a check that did not run to an `error` result, also next to the categories of rules that
+  failed or were refused in the same call (a rule left unfinished when the call stopped included). Input
+  that Protect rejects (`invalid_input`, such as a `data:text/plain` URI or a GitHub, Drive, Dropbox or OneDrive
+  preview link) and a server refusal (for example a 401, 402, 403 or 429, with or without flash)
+  are reported as category `"refused"`, which always blocks, even with `fail_open=True`. A real `"Failed"` verdict
+  is still reported as `harmful_content` or its rule's category. A 4xx response without a usable code is a server
+  refusal with code `rejected` (it can be the input itself being refused), never a check that did not run.
+- Guardrails now block where they used to pass. With `fail_open=False` (the default), `Guardrails` blocks on any
+  backend or scanner error, timeout or empty result, even when other checks pass; before, an error only blocked
+  when every check had failed. A scanner that raises now blocks (`ScannerPipeline` takes a new `fail_open`
+  argument), and a scanner block can no longer be undone by category thresholds, category actions or voting.
+  A scanner that raises is reported as category `"error"`, not as the scanner's category; so is, in a
+  `Guardrails` response, an `EvalDelegateScanner` whose only failed checks are ones that did not run. A result
+  with category `"refused"` always blocks once received, whatever the aggregation strategy, category threshold or
+  category action, even with `fail_open=True`. With `WEIGHTED` aggregation the sync API no longer passes early
+  while a backend is still running, and stops early only once the results so far block (a detection whose
+  category action is not `"block"`, or that is below its category threshold, does not), so, as in the async API,
+  a refusal or error that arrives last within `timeout_ms` still blocks. `Guardrails` validates the `aggregation`
+  value: an `AggregationStrategy` member or its string value is accepted, anything else raises `ValueError`
+  (before, a string value was applied as `ANY`, whatever it named). A blocked response keeps, alongside
+  `"error"`, the categories of results that block on their own in the same run (for example
+  `["error", "jailbreak"]`; a scanner flag or warning, a category action other than `"block"` or a detection below
+  its category threshold is not one), and `GuardrailsResponse.create_error(fail_open=False)` now reports
+  `blocked_categories` `["error"]`. `EvalDelegateScanner` (and the PII, toxicity and prompt-injection scanners
+  built on it) now sends the request shape the evaluation endpoint accepts, and blocks on missing keys, errors,
+  timeouts or an unreadable verdict, whatever its configured action (`FLAG` or `WARN` included); it takes new
+  `fail_open` and `api_secret` arguments. Scanner reasons and the response `error` name the check, never the
+  error's message text or the checked content; a blocking scanner check that did not run is named as
+  `scanner:<name>: error`, also when its block skips the backends. `EvalDelegateScanner` also blocks a server
+  refusal or rejection (any 4xx response but a 408, as for `Protect`) even with `fail_open=True`, decided by the
+  HTTP status, not the message; the evaluation client no longer retries such a response. Its NSFW category now uses the platform's
+  `content_moderation` evaluation (the template it named is not served), which also covers violence and
+  harassment; and it accepts `"any"` or `"all"` (or an `AggregationStrategy` member) for `aggregation` and raises
+  `ValueError` for anything else. Set `fail_open=True` to keep passing checks that did not run.
+  `AutoEvalPipeline` now raises `ValueError` when it builds a configured scanner it cannot construct or whose
+  name is not a scanner class it knows (the error lists the valid names), instead of skipping that scanner, and
+  `AutoEvalPipeline.add` raises `TypeError` for anything but an autoeval `EvalConfig` or `ScannerConfig`.
+- Known issue: `ALL` and `MAJORITY` aggregation currently count passing scanner results as votes, so a single
+  backend detection can be outvoted. Use `ANY` (the default) for blocking decisions until this is fixed.
+- TypeScript scanner presets now fail on medium findings. `securityScan`, `privacyScan`, `quickScan` and the
+  `Scanner` methods `scanSecurity`, `scanPrivacy`, `scanQuality` and `scanRAG` used the Scanner-wide `'high'`
+  threshold and passed content that the standalone metrics fail: a JWT, a raw `.query("SELECT ...")`,
+  `dangerouslySetInnerHTML`, or an email address or phone number. They now fail it. An IP address (low) alone
+  still passes. A `Scanner` configured with a lower `failOnSeverity` keeps that lower value in its preset
+  methods, and `quickScan` still takes `failOnSeverity` from its config. A bare `new Scanner()` keeps the
+  `'high'` default.
+- TypeScript `LocalEvaluator` and `HybridEvaluator` now keep each metric's own verdict: a row fails when the
+  metric fails, not only when its score is zero, and the batch reports `status` `completed`, `failed` or
+  `incomplete`. A metric that returns a diagnostic instead of a verdict (for example `NO_EVIDENCE` for an empty
+  response, or `METRIC_CONFIG_INVALID` for an invalid regex) is now listed in `errors` with a `null` output and
+  makes the batch incomplete; before, it was a zero score. A cloud result with no status takes its verdict from
+  its rows and is returned with that `status` and `reasonCode` set; one with no rows is incomplete.
+- TypeScript `scanQuality` now runs the hallucination rule when `context.ragContext` is supplied. A rule
+  requested by id in a scan's `enableRules` but removed by a disable or category filter, whether that filter is in
+  the scan's config or the `Scanner` constructor's, is now reported in `ruleErrors` as `RULE_FILTERED` and the scan
+  is incomplete, instead of being skipped silently. A rule requested in the constructor's `enableRules` is reported
+  when a constructor filter removes it; a filter passed to the scan (such as a preset's category filter) narrows
+  that list without being reported. `scanQuality` and `scanRAG` request their rules by id, so on a `Scanner` whose
+  constructor filter removes one of those rules they are now incomplete.
+- TypeScript AutoEval now runs `secrets_detection` on every response, including plain prose. When `code` is
+  supplied, every security check (`secrets_detection`, `sql_injection`, `xss_detection`) scans both the code and
+  the response, and a finding in either fails the check. A blank `code` is treated as absent. `selectMetrics` no
+  longer drops security checks at `maxMetrics`.
 - RL training sessions: each published tool's listing carries its arguments' schema (types,
   descriptions, which are required, and the fields of an object argument); a call with a missing or
   wrongly typed argument is refused with the reason, and nothing runs; the terminal result says how
@@ -56,6 +175,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   link keep running without re-adapting because the pre-run drift check also accepts fingerprints
   from the previous cleaning rule (rolling back to an older kit still refuses bindings newly adapted
   after this change).
+- A malformed address in text fetched from Vapi or Retell (such as `https://[bad`) no longer raises
+  `ValueError`: inspection replaces it with `[redacted]`, and the pre-run drift check compares it like
+  any other text.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`
@@ -619,6 +741,11 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   id, `list_drafts` applies `to:`/`cc:`/`bcc:`/`subject:` and refuses other
   operators, and the Slack timeout criteria accept the channel read-back route
   (`tests/harness/test_mcp_capability_handlers.py`).
+- Agent discovery no longer takes a `pyproject.toml` that holds only tool settings (such as `[tool.pyright]`,
+  `[tool.ruff]` or a `[tool.uv.workspace]` root with no `[project]`) as a project. A subfolder agent with no project
+  file of its own now stays in its folder instead of claiming the repository root and the environment variables
+  of unrelated projects. A `pyproject.toml` with `[project]`, `[build-system]` or a packaging backend's `[tool.*]`
+  table still counts, as does one that is empty, unreadable or too large to inspect.
 
 ## v1.0.0-rc.1 — 2026-06-10
 

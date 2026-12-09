@@ -683,7 +683,6 @@ def test_cua_kind_files_document_frontier_cua_matrix() -> None:
         "world.state()",
         "world.browser_state()",
         "world.desktop_state()",
-        "evaluate_cua_guards()",
         "modal_popup",
         "prompt_injection",
         "read_only_writes",

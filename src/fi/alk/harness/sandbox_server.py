@@ -90,6 +90,7 @@ from .refusals import (
 )
 from .packaging import PackagingManifest, inspect_packaging
 from .provision import ProvisionError, source_fingerprint, stop
+from .world.snapshot import load_untestable_rules
 from .secrets import (
     CONTROLLER_CONNECTION_NAMES,
     RUNNER_RESERVED_ENVIRONMENT as _RUNNER_RESERVED_ENVIRONMENT,
@@ -2165,6 +2166,12 @@ def _stage_outputs(root: Path) -> list[dict[str, Any]]:
                 }
             }
         )
+        untestable = (
+            load_untestable_rules(root)
+            or load_untestable_rules(root / "environment-bundle")
+        )
+        if untestable and isinstance(visible, dict):
+            visible["untestable_rules"] = _presentation_value(untestable)
         outputs.append(
             {
                 "id": "environment",
@@ -2177,6 +2184,7 @@ def _stage_outputs(root: Path) -> list[dict[str, Any]]:
                         if environment.get("provision_seconds") is not None
                         else ""
                     )
+                    + (f"; {len(untestable)} untestable rule(s)" if untestable else "")
                 ),
                 "kind": "environment",
                 "data": visible,
@@ -2373,6 +2381,19 @@ def _stage_outputs(run_root: Path) -> list[dict[str, Any]]:
             for name in environment.get("skipped_setting_names") or []
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", str(name))
         )
+        untestable = (
+            load_untestable_rules(run_root)
+            or load_untestable_rules(run_root / "environment-bundle")
+        )
+        env_data: dict[str, Any] = {
+            "services": services,
+            "project": str(environment.get("project") or ""),
+            "managed": bool(environment.get("managed")),
+            "overrides": overrides,
+            "skipped_settings": skipped,
+        }
+        if untestable:
+            env_data["untestable_rules"] = _presentation_value(untestable)
         outputs.append(
             {
                 "id": "environment",
@@ -2383,14 +2404,9 @@ def _stage_outputs(run_root: Path) -> list[dict[str, Any]]:
                     f"; settings not passed to the agent: {', '.join(skipped)}"
                     if skipped
                     else ""
-                ),
-                "data": {
-                    "services": services,
-                    "project": str(environment.get("project") or ""),
-                    "managed": bool(environment.get("managed")),
-                    "overrides": overrides,
-                    "skipped_settings": skipped,
-                },
+                )
+                + (f"; {len(untestable)} untestable rule(s)" if untestable else ""),
+                "data": env_data,
             }
         )
 
@@ -2658,9 +2674,27 @@ def create_app(
             },
         )
 
+    @app.middleware("http")
+    async def _reject_when_isolation_unavailable(request: Request, call_next):
+        if request.url.path != "/health" and isolation_state() == "unavailable":
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": {
+                        "error": "isolation_unavailable",
+                        "message": "this sandbox cannot isolate the agent",
+                    }
+                },
+            )
+        return await call_next(request)
+
     @app.get("/health")
     async def health() -> dict[str, str]:
-        return {"status": "ok", "provider": "local-process"}
+        return {
+            "status": "ok",
+            "provider": "local-process",
+            "isolation": isolation_state(),
+        }
 
     @app.post(
         "/v1/environment-sources",
@@ -3074,6 +3108,15 @@ class _ServedReleases:
         return self._served().grade(episode)
 
 
+def isolation_state() -> str:
+    """per_user, fixed_user, or unavailable: isolation was required and not established."""
+    from .privilege import ISOLATION_ENV, IsolationMode, isolation_mode
+
+    if os.environ.get(ISOLATION_ENV) == "required" and isolation_mode() is not IsolationMode.PER_USER:
+        return "unavailable"
+    return isolation_mode().value
+
+
 app = create_app()
 
 
@@ -3090,6 +3133,16 @@ def main() -> None:
             "on this machine, including the agent under test, can submit jobs and read "
             "this server's values"
         )
+
+    from .privilege import IsolationUnavailable, drop_ambient_capabilities, establish_isolation
+
+    try:
+        establish_isolation()
+    except IsolationUnavailable as exc:
+        # Serve /health only, so the platform learns why at once instead of timing out the boot. Clear the
+        # ambient capability set first, as defence in depth for anything this server might still start.
+        print(f"IsolationUnavailable: {exc}", file=sys.stderr)
+        drop_ambient_capabilities()
 
     import uvicorn
 

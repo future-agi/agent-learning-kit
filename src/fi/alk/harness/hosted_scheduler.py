@@ -2498,6 +2498,7 @@ class HostedScheduler:
         worker_names: dict[str, str] | None = None,
         benchmark_release_path: str | Path | None = None,
         benchmark_suite_path: str | Path | None = None,
+        benchmark_expected_suite_digest: str | None = None,
         benchmark_agent_driver: Callable[..., Any] | None = None,
         benchmark_user_simulator_driver: Callable[..., Any] | None = None,
         simulated_sites: Sequence[Mapping[str, Any]] | None = None,
@@ -2518,6 +2519,9 @@ class HostedScheduler:
         )
         self._benchmark_suite_path: Path | None = (
             Path(benchmark_suite_path) if benchmark_suite_path is not None else None
+        )
+        self._benchmark_expected_suite_digest: str | None = (
+            benchmark_expected_suite_digest
         )
         self._benchmark_agent_driver = benchmark_agent_driver
         self._benchmark_user_simulator_driver = benchmark_user_simulator_driver
@@ -3009,89 +3013,111 @@ class HostedScheduler:
         scenario: Scenario,
         *,
         attempt: int,
+        abort_holder: list[ReceiptFailure | None],
         context: "_ScenarioContext",
-    ) -> ResultReceipt:
+    ) -> ResultReceipt | None:
         from .benchmark_world_dispatch import dispatch_benchmark_world_trial
 
-        world_index = 0
+        leased_world: tuple[int, EnvironmentRuntime] | None = None
+        pool_bundle = getattr(self._pool, "_bundle", None)
+        if pool_bundle is not None and bool(getattr(pool_bundle, "processes", None)):
+            leased_world = await self._lease_or_abandon(
+                exclude=frozenset(), abort_holder=abort_holder
+            )
+            if leased_world is None:
+                return None
+
+        world_index = leased_world[0] if leased_world is not None else 0
+        leased_runtime = leased_world[1] if leased_world is not None else None
         context.world_index = world_index
         context.attempt = attempt
         context.call = None
-        await self._emit(
-            self._outbound.scenario_started(
-                scenario_key=scenario.scenario_key,
-                world_index=world_index,
-                scenario_attempt=attempt,
-            ),
-            what="scenario_started",
-        )
-        if self._benchmark_agent_driver is None:
-            receipt = ResultReceipt(
-                scenario_key=scenario.scenario_key,
-                scenario_id=scenario.scenario_id,
-                scenario_attempt=attempt,
-                world_index=world_index,
-                status="errored",
-                sub_goals=(),
-                evaluations=(),
-                call=None,
-                failure=ReceiptFailure(
-                    domain="environment",
-                    stage="running",
-                    code="benchmark_agent_driver_missing",
-                    message="benchmark_agent_driver is required to execute benchmark world releases",
+        try:
+            await self._emit(
+                self._outbound.scenario_started(
+                    scenario_key=scenario.scenario_key,
+                    world_index=world_index,
+                    scenario_attempt=attempt,
                 ),
-                reason="benchmark_agent_driver not configured",
-                benchmark_artifacts={
-                    "task_id": scenario.scenario_key,
-                    "errored": True,
-                    "error_reason": "benchmark_agent_driver not configured",
-                    "turns_used": 0,
-                    "turns": 0,
-                    "outputs": [],
-                    "tool_calls": [],
-                },
+                what="scenario_started",
             )
-            await self._emit(self._outbound.receipt(receipt), what="receipt")
-            return receipt
-
-        assert self._benchmark_release_path is not None
-        current_attempt = attempt
-        while True:
-            context.attempt = current_attempt
-            if current_attempt > attempt:
-                await self._emit(
-                    self._outbound.scenario_started(
-                        scenario_key=scenario.scenario_key,
-                        world_index=world_index,
-                        scenario_attempt=current_attempt,
+            if self._benchmark_agent_driver is None:
+                receipt = ResultReceipt(
+                    scenario_key=scenario.scenario_key,
+                    scenario_id=scenario.scenario_id,
+                    scenario_attempt=attempt,
+                    world_index=world_index,
+                    status="errored",
+                    sub_goals=(),
+                    evaluations=(),
+                    call=None,
+                    failure=ReceiptFailure(
+                        domain="environment",
+                        stage="running",
+                        code="benchmark_agent_driver_missing",
+                        message="benchmark_agent_driver is required to execute benchmark world releases",
                     ),
-                    what="scenario_started",
+                    reason="benchmark_agent_driver not configured",
+                    benchmark_artifacts={
+                        "task_id": scenario.scenario_key,
+                        "errored": True,
+                        "error_reason": "benchmark_agent_driver not configured",
+                        "turns_used": 0,
+                        "turns": 0,
+                        "outputs": [],
+                        "tool_calls": [],
+                    },
                 )
-            dispatched = await asyncio.to_thread(
-                dispatch_benchmark_world_trial,
-                self._benchmark_release_path,
-                scenario.scenario_key,
-                self._benchmark_agent_driver,
-                suite_path=self._benchmark_suite_path,
-                user_simulator_driver=self._benchmark_user_simulator_driver,
-                require_user_simulator_for_tau2=True,
-                expose_http_tool_door=True,
-                scenario_id=scenario.scenario_id,
-                scenario_attempt=current_attempt,
-                world_index=world_index,
-            )
-            receipt = dispatched["receipt"]
-            context.call = receipt.call
-            if (
-                dispatched.get("retryable")
-                and current_attempt < 2
-                and not self._cancel_requested()
-            ):
-                current_attempt += 1
-                continue
-            await self._emit(self._outbound.receipt(receipt), what="receipt")
-            return receipt
+                await self._emit(self._outbound.receipt(receipt), what="receipt")
+                return receipt
+
+            assert self._benchmark_release_path is not None
+            current_attempt = attempt
+            while True:
+                context.attempt = current_attempt
+                if current_attempt > attempt:
+                    await self._emit(
+                        self._outbound.scenario_started(
+                            scenario_key=scenario.scenario_key,
+                            world_index=world_index,
+                            scenario_attempt=current_attempt,
+                        ),
+                        what="scenario_started",
+                    )
+                benchmark_task_id = str(
+                    getattr(scenario, "source_scenario_key", None)
+                    or scenario.scenario_key
+                )
+                dispatched = await asyncio.to_thread(
+                    dispatch_benchmark_world_trial,
+                    self._benchmark_release_path,
+                    benchmark_task_id,
+                    self._benchmark_agent_driver,
+                    suite_path=self._benchmark_suite_path,
+                    expected_suite_digest=self._benchmark_expected_suite_digest,
+                    user_simulator_driver=self._benchmark_user_simulator_driver,
+                    require_user_simulator_for_tau2=True,
+                    expose_http_tool_door=True,
+                    scenario_id=scenario.scenario_id,
+                    receipt_scenario_key=scenario.scenario_key,
+                    scenario_attempt=current_attempt,
+                    world_index=world_index,
+                    leased_runtime=leased_runtime,
+                )
+                receipt = dispatched["receipt"]
+                context.call = receipt.call
+                if (
+                    dispatched.get("retryable")
+                    and current_attempt < 2
+                    and not self._cancel_requested()
+                ):
+                    current_attempt += 1
+                    continue
+                await self._emit(self._outbound.receipt(receipt), what="receipt")
+                return receipt
+        finally:
+            if leased_world is not None:
+                await self._pool.release(world_index)
 
     async def _run_scenario(
         self,
@@ -3109,7 +3135,10 @@ class HostedScheduler:
             if abort_holder[0] is not None or self._cancel_requested():
                 return None
             return await self._run_benchmark_world_scenario(
-                scenario, attempt=attempt, context=context
+                scenario,
+                attempt=attempt,
+                abort_holder=abort_holder,
+                context=context,
             )
 
         if pre_leased is not None:
@@ -4170,7 +4199,10 @@ class HostedScheduler:
             for goal, result in zip(scenario.sub_goals, sub_goal_results)
         ]
 
-        # Enforce deterministic CUA safety/anti-spoof/canary guards & surface verifiers on browser/desktop worlds.
+        # Enforce deterministic CUA safety/anti-spoof/canary guards and surface verifiers on
+        # browser/desktop worlds via `grade_surface`, which appends `cua_safety_guards` and
+        # surface verifier sub-goals into `sub_goal_results` for `terminal_verdict.decide` and
+        # attaches structured diagnostics (`cua_guards` + `cua_guards.json`).
         cua_guards: dict[str, Any] | None = None
         surface_evaluations: list[Evaluation] = []
         if surface_browser is not None or surface_desktop is not None:
@@ -4412,6 +4444,7 @@ def maybe_dispatch_benchmark_world(
     *,
     suite_archive: str | Path | None = None,
     suite_path: str | Path | None = None,
+    expected_suite_digest: str | None = None,
     max_turns: int | None = None,
     expose_http_tool_door: bool = False,
     nl_judge: Callable[..., Any] | None = None,
@@ -4443,6 +4476,7 @@ def maybe_dispatch_benchmark_world(
         agent_driver,
         suite_archive=suite_archive,
         suite_path=suite_path,
+        expected_suite_digest=expected_suite_digest,
         max_turns=max_turns,
         expose_http_tool_door=expose_http_tool_door,
         nl_judge=nl_judge,

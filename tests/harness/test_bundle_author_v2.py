@@ -4250,6 +4250,146 @@ def test_chat_command_runtime_compiles_generic_subprocess_bridge(
     preflight_bundle(output, manifest, parallelism=1, secret_refs={})
 
 
+def test_chat_command_temp_file_compiles_without_env_placeholders_and_passes_preflight(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    pkg = source / "m2a"
+    pkg.mkdir(parents=True)
+    (source / "requirements.txt").write_text("\n", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "cli.py").write_text("print('ok')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    interface = {
+        "kind": "command",
+        "protocol": "fi.alk",
+        "command_input": {"mode": "temp_file", "filename": "transcript.txt"},
+    }
+    _write_chat_contract(
+        authoring,
+        command=["python", "-m", "m2a.cli", "run", "{{input_file}}"],
+        interface=interface,
+    )
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
+
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
+    )
+
+    agent = next(process for process in manifest.processes if process.name == "agent")
+    assert agent.environment["ALK_SUBPROCESS_COMMAND"] == json.dumps(
+        [".venv/bin/python", "-m", "m2a.cli", "run"]
+    )
+    assert json.loads(agent.environment["ALK_SUBPROCESS_INPUT"]) == {
+        "mode": "temp_file",
+        "arg_index": 4,
+        "filename": "transcript.txt",
+    }
+    assert "{{" not in agent.environment["ALK_SUBPROCESS_COMMAND"]
+    assert "{{" not in agent.environment["ALK_SUBPROCESS_INPUT"]
+    sealed_contract = json.loads((output / "contract.json").read_text(encoding="utf-8"))
+    assert sealed_contract["runtime"]["interface"] == interface
+    preflight_bundle(output, manifest, parallelism=1, secret_refs={})
+
+
+def test_chat_command_argv_compiles_middle_slot_index_and_passes_preflight(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "requirements.txt").write_text("\n", encoding="utf-8")
+    (source / "cli.py").write_text("print('ok')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    interface = {
+        "kind": "command",
+        "protocol": "fi.alk",
+        "command_input": {"mode": "argv"},
+    }
+    _write_chat_contract(
+        authoring,
+        command=["python", "cli.py", "--prompt", "{{new_message_content}}", "--json"],
+        interface=interface,
+    )
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
+
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
+    )
+
+    agent = next(process for process in manifest.processes if process.name == "agent")
+    assert agent.environment["ALK_SUBPROCESS_COMMAND"] == json.dumps(
+        [".venv/bin/python", "cli.py", "--prompt", "--json"]
+    )
+    assert json.loads(agent.environment["ALK_SUBPROCESS_INPUT"]) == {
+        "mode": "argv",
+        "arg_index": 3,
+    }
+    preflight_bundle(output, manifest, parallelism=1, secret_refs={})
+
+
+def test_chat_command_temp_file_shifts_arg_index_under_uv_and_rejects_launcher_slot(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    pkg = source / "m2a"
+    pkg.mkdir(parents=True)
+    (source / "pyproject.toml").write_text(
+        '[project]\nname = "m2a"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (source / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "cli.py").write_text("print('ok')\n", encoding="utf-8")
+    runtime = {
+        "execution": "native",
+        "command": ["python", "-m", "m2a.cli", "run", "{{input_file}}"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "temp_file", "filename": "transcript.txt"},
+        },
+    }
+
+    plan = resolve_environment_plan(
+        source,
+        _job(connector="auto", metadata={"generic_harness_v1": True}),
+        contract_modality="chat",
+        contract_interface_kind="command",
+        contract_runtime=runtime,
+    )
+    agent = next(process for process in plan.processes if process.name == "agent")
+    assert agent.environment["ALK_SUBPROCESS_COMMAND"] == json.dumps(
+        ["uv", "run", "--no-sync", "python", "-m", "m2a.cli", "run"]
+    )
+    assert json.loads(agent.environment["ALK_SUBPROCESS_INPUT"]) == {
+        "mode": "temp_file",
+        "arg_index": 7,
+        "filename": "transcript.txt",
+    }
+
+    hostile_runtime = {
+        **runtime,
+        "command": ["{{input_file}}", "run"],
+    }
+    with pytest.raises(BundleAuthorError, match="runtime_command_template_launcher_forbidden"):
+        resolve_environment_plan(
+            source,
+            _job(connector="auto", metadata={"generic_harness_v1": True}),
+            contract_modality="chat",
+            contract_interface_kind="command",
+            contract_runtime=hostile_runtime,
+        )
+
+
 @pytest.mark.parametrize(
     "source_text",
     [

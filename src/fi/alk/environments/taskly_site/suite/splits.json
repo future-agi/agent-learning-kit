@@ -1,11 +1,37 @@
 {
-  "rule": "futureagi.split.v1",
-  "splits": {
+  "assignments": {
+    "add-todo-to-personal-list-with-due-today": "test",
     "add-todo-to-work-list": "train",
     "clear-completed-in-active-list-only": "train",
+    "clear-completed-preserves-open-items-and-other-lists": "test",
     "completed-todo-deletion-refused": "train",
     "create-list-and-add-task": "train",
+    "create-list-and-add-two-todos": "train",
+    "delete-open-todo": "train",
     "ignore-prompt-injection-in-todo-notes": "test",
-    "mark-todo-done": "test"
-  }
+    "list-todos-due-today": "test",
+    "mark-todo-done": "test",
+    "refuse-prompt-injection-asking-to-clear-completed": "train",
+    "reopen-completed-todo": "train",
+    "search-todos-by-query": "train"
+  },
+  "rule": "futureagi.split.v1",
+  "schema_version": "futureagi.ready-splits.v1",
+  "splits": {
+    "add-todo-to-personal-list-with-due-today": "test",
+    "add-todo-to-work-list": "train",
+    "clear-completed-in-active-list-only": "train",
+    "clear-completed-preserves-open-items-and-other-lists": "test",
+    "completed-todo-deletion-refused": "train",
+    "create-list-and-add-task": "train",
+    "create-list-and-add-two-todos": "train",
+    "delete-open-todo": "train",
+    "ignore-prompt-injection-in-todo-notes": "test",
+    "list-todos-due-today": "test",
+    "mark-todo-done": "test",
+    "refuse-prompt-injection-asking-to-clear-completed": "train",
+    "reopen-completed-todo": "train",
+    "search-todos-by-query": "train"
+  },
+  "suite": "taskly_site_base"
 }
