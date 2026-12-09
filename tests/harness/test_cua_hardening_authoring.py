@@ -1054,20 +1054,25 @@ def test_d3_save_site_refuses_empty_placeholder_scaffold_and_accepts_real_html(
     assert refused_static.get("is_error") is True
     assert "site_not_interactive" in str(refused_static)
 
-    # Read-only table stub with "No actions declared." is also refused
+    # Read-only table stub with "No actions declared." + scaffold table-filter inputs is still refused
     readonly_stub = asyncio.run(
         by_name["write_site_file"].handler(
             {
-                "path": "index.html",
+                "path": "site/index.html",
                 "content": (
                     "<!DOCTYPE html><html><head><title>Demo</title></head>"
-                    "<body><h1>Demo Portal</h1><table><tr><th>id</th></tr></table>"
+                    "<body><h1>Demo Portal</h1>"
+                    "<input type='search' class='table-filter' data-filter-table='items'>"
+                    "<input type='search' class='table-filter' data-filter-table='logs'>"
+                    "<table><tr><th>id</th></tr></table>"
                     "<p class='muted'>No actions declared.</p></body></html>"
                 ),
             }
         )
     )
     assert not readonly_stub.get("is_error"), readonly_stub
+    # Leading "site/" prefix must normalize to site/index.html, NOT site/site/index.html
+    assert not (dest / "site" / "site" / "index.html").exists()
     refused_readonly = asyncio.run(by_name["save_site"].handler({}))
     assert refused_readonly.get("is_error") is True
     assert "site_not_interactive" in str(refused_readonly)

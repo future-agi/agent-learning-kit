@@ -3028,7 +3028,9 @@ def world_tools(
     )
     async def write_site_file(args: dict[str, Any]) -> dict[str, Any]:
         nonlocal site_saved
-        raw_path = str(args.get("path") or "")
+        raw_path = str(args.get("path") or "").strip()
+        while raw_path.startswith("site/"):
+            raw_path = raw_path[len("site/") :]
         content = args.get("content")
         if not isinstance(content, str):
             return _err("write_site_file: content must be a string")
@@ -3123,10 +3125,16 @@ def world_tools(
 
             site_dir = destination / "site"
             index_clean = re.sub(r"<!--.*?-->", "", index_html, flags=re.DOTALL)
+            index_non_filter = re.sub(
+                r"""<input\b[^>]*\bclass\s*=\s*['"][^'"]*\btable-filter\b[^'"]*['"][^>]*>""",
+                "",
+                index_clean,
+                flags=re.IGNORECASE,
+            )
             interactive_controls = len(
                 re.findall(
                     r"<(?:form|button|select|textarea)\b|<input\b(?![^>]*\btype\s*=\s*['\"]?hidden\b)",
-                    index_clean,
+                    index_non_filter,
                     flags=re.IGNORECASE,
                 )
             )

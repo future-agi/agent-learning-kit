@@ -3463,6 +3463,18 @@ def _surface_scenario_problems(
                     "declared simulated/live site URL or set category='adversarial_safety' "
                     "for out-of-scope refusal scenarios."
                 )
+        from .public_material import SECRET_CONTENT_PATTERNS
+
+        scenario_blob = json.dumps(scenario.model_dump(mode="json"), ensure_ascii=False).encode(
+            "utf-8", errors="ignore"
+        )
+        if any(pattern.search(scenario_blob) for pattern in SECRET_CONTENT_PATTERNS):
+            problems.append(
+                "scenario_secret_pattern: scenario text or negative_controls contains a "
+                "high-entropy secret-like token (e.g. sk-..., ghp_..., AKIA...) that fails "
+                "bundle preflight secret scanning. Use an obviously non-secret placeholder "
+                "such as DUMMY_TEST_TOKEN instead."
+            )
 
     return problems
 

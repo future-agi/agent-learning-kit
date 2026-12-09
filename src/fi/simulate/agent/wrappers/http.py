@@ -824,7 +824,8 @@ class HTTPAgentWrapper(AgentWrapper):
                                 if isinstance(parsed, Mapping) and self._is_async_job_launch(
                                     status, parsed
                                 ):
-                                    self._cookies.update(response.cookies)
+                                    for cookie in response.cookies.jar:
+                                        self._cookies.set_cookie(cookie)
                                     return status, parsed, None
                         self._record_incomplete_stream(
                             decoder, reducer, reason="sse_content_type"

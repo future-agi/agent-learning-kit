@@ -464,6 +464,7 @@ class DesktopSession:
         self._dbus_address: str | None = None
         self._atspi_proc: subprocess.Popen[bytes] | None = None
         self._wm_proc: subprocess.Popen[bytes] | None = None
+        self._terminal_proc: subprocess.Popen[bytes] | None = None
         self._vnc_proc: subprocess.Popen[bytes] | None = None
         self._vnc_port: int | None = None
         self._vnc_auth_file: Path | None = None
@@ -650,6 +651,30 @@ class DesktopSession:
                             self.first_page,
                             exc,
                         )
+            else:
+                xterm = shutil.which("xterm")
+                if xterm:
+                    try:
+                        self._terminal_proc = subprocess.Popen(
+                            [
+                                xterm,
+                                "-bg",
+                                "#0f172a",
+                                "-fg",
+                                "#e2e8f0",
+                                "-geometry",
+                                "100x28+80+60",
+                                "-title",
+                                "Workspace Terminal",
+                                "-e",
+                                "bash",
+                                "-lc",
+                                'cd "$HOME" && ls -la; exec bash',
+                            ],
+                            **self._popen_kwargs(self._x11_env(daemon=False)),
+                        )
+                    except OSError as exc:
+                        logger.warning("desktop: xterm launch skipped: %s", exc)
 
             self._start_daemon()
         except BaseException:
@@ -1521,6 +1546,8 @@ class DesktopSession:
                     "chromium" in title or "chrome" in title or "about:blank" in title
                 ):
                     continue
+                if self._terminal_proc is not None and "workspace terminal" in title:
+                    continue
                 try:
                     subprocess.run(
                         [wmctrl, "-i", "-c", wid],
@@ -1607,6 +1634,7 @@ class DesktopSession:
             self.browser.close()
             self.browser = None
         for proc in (
+            self._terminal_proc,
             self._vnc_proc,
             self._wm_proc,
             self._atspi_proc,
@@ -1614,6 +1642,7 @@ class DesktopSession:
             self._xvfb_proc,
         ):
             _kill_proc_group(proc)
+        self._terminal_proc = None
         self._vnc_proc = None
         if self._vnc_auth_file is not None:
             self._vnc_auth_file.unlink(missing_ok=True)
