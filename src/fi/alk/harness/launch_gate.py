@@ -91,7 +91,10 @@ _TRUSTED_CLICK_ACTIONS = frozenset(
 )
 _ENTER_KEYS = frozenset({"enter", "return", "\r", "\n"})
 _WRITE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-_T7_WINDOW_SECONDS = 2.0
+# CdpProxy captures before+after screenshots around trusted clicks (~1.5-3.0s on VMs)
+# before the form submit HTTP POST and DB commit complete; 5.0s avoids false positives
+# while still catching UI-bypassing direct API calls with no preceding click/Enter.
+_T7_WINDOW_SECONDS = 5.0
 
 
 class LaunchGateMissingInputsError(FileNotFoundError):
