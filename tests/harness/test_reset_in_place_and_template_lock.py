@@ -1,4 +1,4 @@
-"""Regression tests for TH-12347:
+"""Regression tests for in-place reset handle preservation and template DB reset locking:
 1. A failed `in_place=True` reset must preserve kept per-world handles so the
    subsequent `keep_processes=False` retry terminates them instead of hitting
    `claim_world_port` with "a running world in this sandbox holds it".
