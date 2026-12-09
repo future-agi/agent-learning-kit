@@ -386,7 +386,7 @@ def tools_response(
     fmt = (fmt or "ors").strip().lower()
     if fmt not in TOOL_FORMATS:
         raise UnknownToolFormat(fmt)
-    listing = _ors_tools_response(tools)
+    listing = ors_tools_response(tools)
     if fmt == "ors":
         return listing
     terminal = listing["terminal_tool"]
@@ -446,7 +446,7 @@ def _with_speech(
     return shaped
 
 
-def _ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
+def ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
     """`ListToolsOutput`: the published tools and the terminal tool.
 
     Each tool is exactly `{name, description, input_schema}`, because the reference client
@@ -802,12 +802,21 @@ def _run_tool(
     try:
         receipt = episode.step(action_id=action_id, tool=name, arguments=arguments)
     except EpisodeClosed as exc:
+        if not session.finished and episode.observe().end_reason is EndReason.STEP_LIMIT:
+            return _finish(session, episode, grade, [{"type": "text", "text": str(exc)}])
         return run_tool_error(str(exc), "episode_finished")
     except ToolNotPermitted as exc:
         return run_tool_error(str(exc), "input_validation" if name in published else "not_found")
 
     public = receipt.public
     if not public.ok:
+        if episode.observe().end_reason in _CONVERSATION_OVER:
+            return _finish(
+                session,
+                episode,
+                grade,
+                [{"type": "text", "text": refusal_error(name, public.error)}],
+            )
         return run_tool_error(refusal_error(name, public.error))
     blocks = [{"type": "text", "text": json.dumps(public.output)}]
     if episode.observe().end_reason in _CONVERSATION_OVER:
