@@ -327,8 +327,9 @@ def test_real_chromium_opens_taskly_simulated_site_commits_writes_and_blocks_dir
     - toggling an open todo commits a write and produces a state diff (`open` -> `done`);
     - deleting a completed todo is refused by the world rule and leaves the row intact;
     - direct unproxied HTTP access to the site server fails 403 + `site_direct_access`;
-    - `https://app.taskly.test/` refuses CONNECT (v1 is http-only) without logging `egress_blocked`;
-    - external hosts are refused as `egress_blocked` (`via: browser`)."""
+    - `https://app.taskly.test/` terminates TLS via per-world `SiteTls` + Chromium SPKI pinning
+      and loads Taskly cleanly over HTTPS without logging `egress_blocked`;
+    - external hosts (`http://` and `https://`) are refused as `egress_blocked` (`via: browser`)."""
     import hmac
     from http.server import HTTPServer
     from pathlib import Path
@@ -553,17 +554,36 @@ def test_real_chromium_opens_taskly_simulated_site_commits_writes_and_blocks_dir
                 await asyncio.sleep(0.1)
             assert "cannot be deleted" in banner_after_delete.lower()
 
-            # 4. Navigating to https://app.taskly.test/ refuses CONNECT (v1 is http-only), never loads over TLS.
+            # 4. Navigating to https://app.taskly.test/ terminates TLS via per-world SiteTls + SPKI pinning
+            # and loads Taskly cleanly over HTTPS (with X-ALK-Site-Key injected by BrowserProxy).
             https_text = await page.open("https://app.taskly.test/")
             https_where = list(page.last)
 
-            # 5. Re-opening http://app.taskly.test/ still loads cleanly, and external hosts are blocked.
+            # 5. Re-opening http://app.taskly.test/ still loads cleanly, and external HTTP/HTTPS hosts fail closed.
             reopened = await page.open("http://app.taskly.test/")
             external = await page.open("http://www.example.com/")
             external_where = list(page.last)
-            return https_text, https_where, reopened, external, external_where
+            external_https = await page.open("https://www.example.com/")
+            external_https_where = list(page.last)
+            return (
+                https_text,
+                https_where,
+                reopened,
+                external,
+                external_where,
+                external_https,
+                external_https_where,
+            )
 
-        https_text, https_where, reopened, external, external_where = _run(kit, steps)
+        (
+            https_text,
+            https_where,
+            reopened,
+            external,
+            external_where,
+            external_https,
+            external_https_where,
+        ) = _run(kit, steps)
 
         # Direct unproxied request without X-ALK-Site-Key fails 403 + site_direct_access.
         from urllib import error as url_error
@@ -582,12 +602,15 @@ def test_real_chromium_opens_taskly_simulated_site_commits_writes_and_blocks_dir
         server_holder[0].shutdown()
         server_thread.join(timeout=5)
 
-    # Assert https:// failed closed (error page or proxy refusal, never serving Taskly over HTTPS) and http:// works.
-    assert "Pay rent" not in https_text or https_where[:1] == [
-        "chrome-error://chromewebdata/"
-    ]
+    # Assert https://app.taskly.test/ loaded Taskly cleanly over per-world SiteTls, http:// still works,
+    # and external HTTP/HTTPS hosts still fail closed.
+    assert https_where[:1] == ["https://app.taskly.test/"], f"unexpected https location: {https_where!r}"
+    assert "Taskly" in https_text
     assert "Taskly" in reopened
     assert "outside the test world" in external or external_where[:1] == [
+        "chrome-error://chromewebdata/"
+    ]
+    assert "outside the test world" in external_https or external_https_where[:1] == [
         "chrome-error://chromewebdata/"
     ]
 

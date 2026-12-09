@@ -7675,8 +7675,7 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
             {},
             "lock_required",
         ),
-        # v1 is a single npm package: pnpm, yarn and workspaces are refused by name.
-        ({"packageManager": "pnpm@9.15.4"}, ["pnpm-lock.yaml"], {}, "layout_unsupported"),
+        # pnpm with pnpm-lock.yaml is supported; mismatched lockfiles, yarn, and bare workspace roots remain refused.
         ({"packageManager": "pnpm@9.15.4"}, ["package-lock.json"], {}, "layout_unsupported"),
         ({"packageManager": "yarn@4.5.0"}, ["yarn.lock"], {}, "layout_unsupported"),
         (
