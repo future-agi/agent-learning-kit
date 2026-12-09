@@ -260,7 +260,7 @@ _STEPS_PER_TURN = 6
 
 
 def default_step_limit(max_turns: int) -> int:
-    """Default per-episode step cap when a scenario only declares ``max_turns``.
+    """Default per-episode step cap derived from a scenario's ``max_turns``.
 
     Scales ``max_turns`` by ``_STEPS_PER_TURN`` with a floor of ``_MIN_DEFAULT_STEP_LIMIT`` so
     multi-tool turns have headroom while runaway tool loops still terminate.

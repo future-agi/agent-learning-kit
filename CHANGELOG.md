@@ -10,7 +10,7 @@ All notable release changes for Agent Learning Kit are tracked here.
   step stops and auto-grades the episode (`finished=True`, `ended="step_limit"`), including when the final step
   returns a tool refusal.
 - Build and certify-only runs now write `rl-serve.json` (unserved scenarios and pre-session tool specs) and the
-  sandbox server stamps `X-ORS-Server: alk` on every HTTP response.
+  sandbox server stamps `X-ORS-Server: alk` on handled HTTP responses.
 - New async trainer SDK (`fi.alk.trainer_async`) and trainer adapters for TRL 1.19, veRL 0.9 and the Tinker cookbook
   0.8 (`fi.alk.trainer_adapters`, extras `trainer-trl`, `trainer-verl`, `trainer-tinker`). An ungraded or lost
   episode never moves an update. Each adapter caps its live sessions per process. The organisation's 20 live sessions

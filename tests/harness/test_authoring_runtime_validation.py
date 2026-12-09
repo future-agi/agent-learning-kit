@@ -1874,7 +1874,7 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None)
             "AgentContract",
             SimpleNamespace(
                 model_validate_json=lambda text: SimpleNamespace(
-                    modality="voice", runtime=runtime
+                    modality="voice", runtime=runtime, tool_names=lambda: [], tools=[]
                 )
             ),
         ),
@@ -1883,7 +1883,7 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None)
             "certify_tool_inventory",
             lambda *args, **kwargs: (
                 certified.append(kwargs) if certified is not None else None,
-                SimpleNamespace(tools=[]),
+                SimpleNamespace(tools=[], external_driver_blockers=[]),
             )[1],
         ),
         (
@@ -1950,6 +1950,21 @@ def test_database_clone_checks_use_the_lane_count(tmp_path, monkeypatch):
     clones = _validate_with_stubs(tmp_path, monkeypatch)
 
     assert sorted(set(clones)) == ["lane0", "lane1", "lane2"]
+
+
+def test_drivable_tools_error_warns_and_does_not_fail_validation(tmp_path, monkeypatch, caplog):
+    import logging
+    from fi.alk.harness import tool_certification
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("toolbox probe failed")
+
+    monkeypatch.setattr(tool_certification, "drivable_tools", _boom)
+    with caplog.at_level(logging.WARNING):
+        clones = _validate_with_stubs(tmp_path, monkeypatch)
+
+    assert sorted(set(clones)) == ["lane0", "lane1", "lane2"]
+    assert "Could not compute drivable tools for rl-serve.json: RuntimeError: toolbox probe failed" in caplog.text
 
 
 @pytest.mark.parametrize(

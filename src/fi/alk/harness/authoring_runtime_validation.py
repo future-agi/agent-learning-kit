@@ -1033,9 +1033,20 @@ async def validate_once(
             from .bundle_v2 import RuntimeKindV2
             if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
                 from .compose_integration import validate_native
-                return await validate_native(job=job, source=source, authoring=authoring,
-                    bundle=bundle, manifest=manifest, work=work, values=target_secret_values,
-                    redactions=redaction_values, executor=executor, readiness_only=readiness_only)
+                return ValidationOutcome(
+                    await validate_native(
+                        job=job,
+                        source=source,
+                        authoring=authoring,
+                        bundle=bundle,
+                        manifest=manifest,
+                        work=work,
+                        values=target_secret_values,
+                        redactions=redaction_values,
+                        executor=executor,
+                        readiness_only=readiness_only,
+                    )
+                )
 
             runtimes = await provider.provision(
                 manifest,
@@ -1054,7 +1065,7 @@ async def validate_once(
                     runtimes[0], rng=random.Random(job.seed or 0)
                 )
                 await review(world.read_only(), runtimes[0].endpoints)
-                return 0
+                return ValidationOutcome(0)
             # From here onward the generated build/start plan has succeeded. Failures belong to
             # the generated world, tool boundary, or scenarios rather than runtime discovery.
             phase = "environment"
@@ -1306,7 +1317,7 @@ async def validate_once(
                         chat_ingress=CheckStatus.NOT_APPLICABLE,
                     )
                     _freeze_certified_bundle(bundle, authoring)
-                return len(scenarios)
+                return ValidationOutcome(len(scenarios))
             if generic:
                 from .chat_call_runner import (
                     _scenario_document,
@@ -1561,7 +1572,15 @@ async def validate_once(
             if generic:
                 from .tool_certification import drivable_tools
 
-                drivable = drivable_tools(contract, tool_report, runtime.endpoints)
+                try:
+                    drivable = drivable_tools(contract, tool_report, runtime.endpoints)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not compute drivable tools for rl-serve.json: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    drivable = None
             return ValidationOutcome(len(scenarios), drivable)
         except RuntimeValidationError as exc:
             validation_error = RuntimeValidationError(

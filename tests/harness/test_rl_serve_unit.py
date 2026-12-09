@@ -1,4 +1,4 @@
-"""Unit tests for WS-5 ALK scope: classify_unserved, published_tools_spec, rl-serve.json, and LaneReleases limits."""
+"""Unit tests for WS-5 ALK scope: rl_serve_payload, rl-serve.json, and LaneReleases limits."""
 
 from __future__ import annotations
 
@@ -11,20 +11,27 @@ import pytest
 from fi.alk.harness import authoring_entrypoint, authoring_runtime_validation, bundle_author_v2, lane_releases
 from fi.alk.harness.authoring_runtime_validation import ValidationOutcome
 from fi.alk.harness.bundle_v2 import load_bundle_v2
+from fi.alk.harness.certification import GenericHarnessArtifactStore
+from fi.alk.harness.contract import AgentContract
 from fi.alk.harness.episode_driver import EndReason, default_step_limit
 from fi.alk.harness.lane_releases import (
     BUNDLE,
+    CERTIFICATIONS,
     LaneReleases,
-    classify_unserved,
-    published_tools_spec,
     rl_serve_payload,
 )
 from fi.alk.harness.ors_adapter import ors_tools_response
 from fi.alk.harness.process_runtime import RuntimeEndpoint, RuntimeState
-from fi.alk.harness.tool_certification import TOOLS_SERVICE
+from fi.alk.harness.tool_certification import TOOLS_SERVICE, drivable_tools
 from fi.alk.harness.world_door import Outcome
 
 import lane_fixture
+
+
+def _drivable_for(root: Path, endpoints: dict[str, RuntimeEndpoint]) -> dict[str, str | None]:
+    contract = AgentContract.model_validate_json((root / BUNDLE / "contract.json").read_text(encoding="utf-8"))
+    report = GenericHarnessArtifactStore(root / CERTIFICATIONS).read_tool_certification()
+    return drivable_tools(contract, report, endpoints)
 
 
 class _FakeLanes:
@@ -59,12 +66,13 @@ class _FakeLanes:
         {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")},
     ],
 )
-def test_classify_unserved_matches_lane_load(tmp_path: Path, endpoints: dict[str, RuntimeEndpoint]) -> None:
+def test_rl_serve_payload_matches_lane_load(tmp_path: Path, endpoints: dict[str, RuntimeEndpoint]) -> None:
     built = lane_fixture.build(tmp_path)
     releases = LaneReleases(built.authoring, _FakeLanes(endpoints, built.bundle), name="orders", source=built.source)  # type: ignore[arg-type]
     try:
-        assert classify_unserved(built.authoring, endpoints) == dict(releases.unserved("orders"))
-        spec = published_tools_spec(built.authoring, endpoints)
+        payload = rl_serve_payload(built.authoring, _drivable_for(built.authoring, endpoints))
+        assert payload["unserved"] == dict(releases.unserved("orders"))
+        spec = payload["published_tools"]
         assert spec["speech_tool"] == "say"
         assert spec["tools"] == ors_tools_response(releases.tools("orders"))["tools"]
     finally:
@@ -166,7 +174,7 @@ def _seed_rl_serve_prerequisites(authoring: Path, built_authoring: Path) -> None
 def test_write_rl_serve_data_skips_and_unlinks_when_prerequisites_missing(tmp_path: Path) -> None:
     built = lane_fixture.build(tmp_path / "built_fixture")
     endpoints = {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")}
-    _, drivable = lane_releases._load_contract_and_drivable(built.authoring, endpoints)
+    drivable = _drivable_for(built.authoring, endpoints)
 
     # Case 0: drivable is None (no runtime ran / external-provider / compose skip) -> unlinks stale rl-serve.json.
     stale_no_runtime = built.authoring / authoring_entrypoint.RL_SERVE_FILE
@@ -207,7 +215,7 @@ def test_rl_serve_written_on_certify_without_prove(tmp_path: Path, monkeypatch) 
     stale_rl_serve.write_text('{"stale": true}\n', encoding="utf-8")
 
     endpoints = {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")}
-    _, drivable = lane_releases._load_contract_and_drivable(built.authoring, endpoints)
+    drivable = _drivable_for(built.authoring, endpoints)
     monkeypatch.setattr(
         lane_releases,
         "rl_serve_payload",
@@ -236,8 +244,9 @@ def test_rl_serve_written_on_certify_without_prove(tmp_path: Path, monkeypatch) 
     written = json.loads(stale_rl_serve.read_text(encoding="utf-8"))
     assert written["version"] == 1
     assert written["bundle_digest"] == load_bundle_v2(built.authoring / BUNDLE).digest
-    assert written["unserved"] == classify_unserved(built.authoring, endpoints)
-    assert written["published_tools"] == published_tools_spec(built.authoring, endpoints)
+    expected = rl_serve_payload(built.authoring, drivable)
+    assert written["unserved"] == expected["unserved"]
+    assert written["published_tools"] == expected["published_tools"]
     assert written["published_tools"]["speech_tool"] == "say"
 
 
@@ -248,7 +257,7 @@ def test_rl_serve_written_on_certify_and_build(tmp_path: Path, monkeypatch) -> N
     built = lane_fixture.build(tmp_path / "built_fixture")
     _seed_rl_serve_prerequisites(authoring, built.authoring)
     endpoints = {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")}
-    _, drivable = lane_releases._load_contract_and_drivable(built.authoring, endpoints)
+    drivable = _drivable_for(built.authoring, endpoints)
 
     monkeypatch.setattr(
         lane_releases,
@@ -288,8 +297,9 @@ def test_rl_serve_written_on_certify_and_build(tmp_path: Path, monkeypatch) -> N
     written = json.loads((authoring / authoring_entrypoint.RL_SERVE_FILE).read_text(encoding="utf-8"))
     assert written["version"] == 1
     assert written["bundle_digest"] == load_bundle_v2(built.authoring / BUNDLE).digest
-    assert written["unserved"] == classify_unserved(built.authoring, endpoints)
-    assert written["published_tools"] == published_tools_spec(built.authoring, endpoints)
+    expected = rl_serve_payload(built.authoring, drivable)
+    assert written["unserved"] == expected["unserved"]
+    assert written["published_tools"] == expected["published_tools"]
 
 
 @pytest.mark.parametrize("exc_type", [RuntimeError, TypeError, KeyError])
@@ -327,7 +337,7 @@ def test_certify_only_propagates_classifier_bugs_instead_of_misattributing(
 def test_rl_serve_bundle_digest_stamped_and_reseal_unlinks_stale(tmp_path: Path) -> None:
     built = lane_fixture.build(tmp_path)
     endpoints = {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")}
-    _, drivable = lane_releases._load_contract_and_drivable(built.authoring, endpoints)
+    drivable = _drivable_for(built.authoring, endpoints)
 
     authoring_entrypoint._write_rl_serve_data(built.authoring, drivable)
     rl_serve_path = built.authoring / authoring_entrypoint.RL_SERVE_FILE
