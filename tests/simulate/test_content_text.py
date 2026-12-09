@@ -1889,3 +1889,121 @@ def test_a_stream_never_gives_the_callers_own_message_back():
         {"type": "TextMessage", "source": "reviewer", "content": ANSWER},
     ]
     assert _generic_stream(chunks).content == ANSWER
+
+
+# --- One rule for a stream chunk and a whole reply: only listed kinds are the agent's speech. ---
+
+
+def _stream_text_of_copy(name):
+    if name == "content":
+        return content_module.stream_event_text
+    namespace = {"Any": object}
+    exec(compile(_region(COPIES[name]), str(COPIES[name]), "exec"), namespace)
+    return namespace["_stream_event_text"]
+
+
+_STREAM_EVENTS = [
+    ({"type": "message_delta", "content": "Hi"}, "Hi"),
+    (
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 5},
+        },
+        "",
+    ),
+    ({"type": "tool_delta", "content": "TOOL", "tool_calls": []}, ""),
+    ({"type": "ToolMessage", "content": "SECRET_ROW"}, ""),
+    ({"type": "HumanMessage", "content": "CALLER_TASK"}, ""),
+    ({"type": "SystemMessage", "content": "SECRET_PROMPT"}, ""),
+    ({"type": "FunctionMessage", "content": "SECRET_OUT"}, ""),
+    ({"type": "HandoffMessage", "source": "triage", "content": "ROUTING"}, ""),
+    ({"type": "ToolCallSummaryMessage", "source": "a", "content": "ROW"}, ""),
+    ({"type": "StructuredMessage", "source": "a", "content": {"k": "v"}}, ""),
+    ({"type": "text_delta", "role": "tool", "content": "TOOL_TEXT"}, ""),
+    ({"type": "delta", "source": "user", "content": "USER_TEXT"}, ""),
+    ({"type": "TextMessage", "source": "user", "content": "CALLER_TASK"}, ""),
+    ({"type": "TextMessage", "source": "reviewer", "content": "Hi"}, None),
+    ({"type": "AIMessageChunk", "content": "Hi"}, None),
+]
+
+
+@pytest.mark.parametrize(
+    "copy_name",
+    ["content", "callback_http_adapter", "langgraph_http_adapter"],
+)
+@pytest.mark.parametrize(
+    "chunk, expected",
+    _STREAM_EVENTS,
+    ids=[
+        "message-delta-is-answer-text",
+        "anthropic-message-delta-has-no-text",
+        "tool-delta-gives-nothing",
+        "tool-message",
+        "human-message",
+        "system-message",
+        "function-message",
+        "handoff-message",
+        "tool-call-summary-message",
+        "structured-message",
+        "text-delta-from-a-tool",
+        "delta-from-the-caller",
+        "text-message-from-the-caller",
+        "text-message-of-the-agent-is-left-to-the-key-lookup",
+        "ai-message-chunk-is-left-to-the-key-lookup",
+    ],
+)
+def test_every_copy_gives_a_stream_chunk_its_one_rule(copy_name, chunk, expected):
+    assert _stream_text_of_copy(copy_name)(chunk) == expected
+
+
+@pytest.mark.parametrize(
+    "chunks, expected",
+    [
+        (
+            [{"type": "MultiModalMessage", "source": "r", "content": [ANSWER]}],
+            ANSWER,
+        ),
+        (
+            [
+                {
+                    "type": "MultiModalMessage",
+                    "source": "r",
+                    "content": [ANSWER, NS(data="IMG")],
+                }
+            ],
+            ANSWER,
+        ),
+        ([NS(type="MultiModalMessage", source="r", content=[ANSWER])], ANSWER),
+    ],
+    ids=["dict-of-text", "dict-of-text-and-image", "object-of-text"],
+)
+def test_a_streamed_message_with_a_list_content_gives_its_text(chunks, expected):
+    assert _generic_stream(chunks).content == expected
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [
+        (_Said("user", TASK), ""),
+        (_Said("reviewer", ANSWER), ANSWER),
+        (_Said("user", TASK, "StopMessage"), ""),
+        (_Said("reviewer", ANSWER, "StopMessage"), ANSWER),
+        ({"type": "final_answer", "source": "user", "content": TASK}, ""),
+        ({"type": "final_answer", "role": "assistant", "content": ANSWER}, ANSWER),
+        (_Said("planner", "SECRET_THOUGHT", "ThoughtEvent"), ""),
+        (_Said("planner", _CALL, "ToolCallRequestEvent"), ""),
+    ],
+    ids=[
+        "callers-message",
+        "agents-message",
+        "callers-stop-message",
+        "agents-stop-message",
+        "callers-final-answer",
+        "agents-final-answer",
+        "thought-event",
+        "tool-call-request-event",
+    ],
+)
+def test_a_single_message_as_the_whole_reply_follows_the_same_rule(reply, expected):
+    assert _generic_reply(reply) == expected
