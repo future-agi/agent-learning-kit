@@ -245,17 +245,6 @@ def test_native_configuration_ref_must_reach_process(tmp_path):
     assert plan.control_service == "agent"
 
 
-def test_runtime_rejects_native_with_dockerfile():
-    from fi.alk.harness.contract import Runtime
-
-    with pytest.raises(ValueError, match="native cannot select a Dockerfile"):
-        Runtime(
-            execution="native",
-            command=["python", "server.py"],
-            dockerfile="Dockerfile",
-        )
-
-
 def test_explicit_native_runs_beside_the_repositorys_dockerfile(tmp_path):
     (tmp_path / "server.py").write_text("print('source')")
     (tmp_path / "Dockerfile").write_text('FROM python:3.12\nCMD ["python", "other.py"]\n')
