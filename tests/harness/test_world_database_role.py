@@ -1007,6 +1007,53 @@ def test_a_migration_that_needs_a_superuser_says_where_the_statement_belongs(tmp
     assert said.count("seed/seed_failed") == 1
 
 
+def test_a_world_seed_run_as_the_login_keeps_its_typed_diagnostics(tmp_path: Path, monkeypatch):
+    from fi.alk.harness.authoring_runtime_validation import _needs_runtime_plan_repair
+    from fi.alk.harness.diagnostics import DiagnosticLocation, HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="world_ir",
+        code="required_value_missing",
+        message="required value missing",
+        location=DiagnosticLocation(table="refills", column="refill_id"),
+    )
+
+    def apply(engine, path, **kw):
+        raise pr.ProcessRuntimeError(
+            "seed",
+            "seed_failed",
+            "generic_world_import_failed: semantic world import failed: "
+            "required_value_missing at refills.refill_id",
+            process=kw["process_name"],
+            domain=pr.FailureDomain.ENVIRONMENT,
+            diagnostics=(diagnostic,),
+        )
+
+    monkeypatch.setattr(pr, "apply_seed_file", apply)
+    store = SimpleNamespace(migrations=[], seed_files=["world.sqlite"])
+
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        pr.apply_store_seed(
+            store,
+            engine=pr.ManagedEngine.POSTGRES,
+            bundle_dir=tmp_path,
+            port=5432,
+            dbname="b",
+            credentials=pr.EngineCredentials("harness", "pw"),
+            process_name="db",
+            sync_run=None,
+            migration_credentials=pr.EngineCredentials(pr.MIGRATOR_ROLE, "pw"),
+        )
+
+    assert raised.value.diagnostics == (diagnostic,)
+    assert not _needs_runtime_plan_repair(raised.value.diagnostics)
+    said = str(raised.value)
+    assert said.count("seed/seed_failed") == 1
+    assert "world.sqlite: " in said and "refills.refill_id" in said
+
+
 def _migrated(migration: str, seed: str, *, alk_table: bool = False, adopt: bool = True):
     """A baseline whose migrations ran as the migrations login and whose seed ran as the superuser; the check, and a
     runner for each login."""

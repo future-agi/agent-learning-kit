@@ -1686,7 +1686,7 @@ def contract_tools(
                             "name": {"type": "string"},
                             "kind": {
                                 "type": "string",
-                                "description": "transport or inference",
+                                "description": "Exactly one of: transport, inference.",
                             },
                             "what": {"type": "string"},
                             "engine": {"type": "string"},
@@ -2107,8 +2107,10 @@ def contract_tools(
                         },
                         "dockerfile": {
                             "type": "string",
-                            "description": "Path to its own Dockerfile, if it has one. Theirs is "
-                            "used in preference to anything written for it.",
+                            "description": "Repository-relative Dockerfile to build from, only "
+                            "with execution=auto. Leave empty with execution=native (the process "
+                            "runs command) or compose (the service names its own build). Never "
+                            "fill it just because the repository has a Dockerfile.",
                         },
                         "command": {
                             "type": "array",

@@ -429,7 +429,7 @@ def test_ingress_repair_allows_required_env_only_addition_on_timeout(
             "compose_file": "docker-compose.yml",
             "service": "agent",
         },
-        {"dockerfile": "Dockerfile.evil"},
+        {"execution": "docker", "dockerfile": "Dockerfile.evil"},
         {"platform": "linux/arm64"},
         {"context_excludes": ["gui_agents"]},
         {"install": "pip install arbitrary-pkg"},

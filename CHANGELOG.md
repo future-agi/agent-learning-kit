@@ -15,6 +15,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   leaks the open file descriptor) on a listed name that links to a folder. It now walks into the linked folder
   under the link's name, so files such as `.aws -> config/aws` -> `.aws/credentials` stay masked and
   runtime-repair diagnostics are no longer withheld.
+- `Runtime` validation and `submit_contract` now reject `execution: "native"` paired with a non-empty
+  `runtime.dockerfile` (`runtime_selection_conflict`), and the `submit_contract` schema clarifies that
+  `runtime.dockerfile` is only for `execution=auto`.
 - In-place world resets (`fi.alk.harness.process_runtime._clone_or_reset_world`) now preserve kept per-world
   handles in `partial_handles` when `_seal_world_store` fails, so the subsequent full-respawn retry terminates
   the still-running world processes instead of colliding on their ports. Template-database resets
