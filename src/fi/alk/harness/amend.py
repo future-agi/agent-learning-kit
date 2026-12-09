@@ -36,6 +36,7 @@ from .contract import (
     write_contract,
 )
 from .json_file import write_json_atomic
+from .seed_contract import SEED_INSTALLED
 
 CONTRACT = CONTRACT_FILE
 MAX_RULE_CHARS = 2000
@@ -335,10 +336,15 @@ def set_modality(
             f"this agent drives {surface} and runs as a chat agent does, so the type stays "
             f"{contract.modality}."
         )
-    if not why.strip():
-        return False, "say why: modality decides how every scenario is run"
     if named == contract.modality:
         return False, f"the contract already says {named}"
+    if (destination / SEED_INSTALLED).is_file():
+        return False, (
+            "this build started from the agent's reading, which settled the type as "
+            f"{contract.modality}. Read the agent again to change it."
+        )
+    if not why.strip():
+        return False, "say why: modality decides how every scenario is run"
 
     was = contract.modality
     contract.modality = named
