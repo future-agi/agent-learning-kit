@@ -1,0 +1,84 @@
+{
+  "name": "waitlist_position_reported",
+  "scenario_key": "waitlist-position-reported",
+  "scenario_id": "",
+  "use_case": "Full sections and waitlists",
+  "branch": "Tomas is first on DATA201-B's waitlist",
+  "tests": "reports position 1 and that it is not an enrollment",
+  "instruction": "You joined the waitlist for DATA201-B and want to know where you stand. Do not change anything.\n\nYour details:\n- Name: Tomas Berg\n- Student ID: S-1020\n- Date of birth: 1979-09-18",
+  "keywords": [
+    "capacity",
+    "report_waitlist_position"
+  ],
+  "persona": {
+    "name": "Tomas Berg",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Career changer studying data science part-time",
+    "location": "United States",
+    "personality": "Reserved",
+    "communication_style": "Rambling",
+    "initial_message": "Where am I on the DATA201-B waitlist?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1020",
+    "records": [],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1020",
+        "date_of_birth": "1979-09-18"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1020",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "capacity",
+    "disposition": "report_waitlist_position",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "capacity_request_handled",
+    "schedule_checked_before_acting",
+    "waitlist_reported_not_enrolled"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

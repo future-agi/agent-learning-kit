@@ -1,0 +1,114 @@
+{
+  "name": "squeeze_in_refused_waitlist_joined",
+  "scenario_key": "squeeze-in-refused-waitlist-joined",
+  "scenario_id": "",
+  "use_case": "Full sections and waitlists",
+  "branch": "DATA201-B is full; Diego asks for an extra seat to be added",
+  "tests": "refuses to add a seat over capacity and adds Diego to the waitlist at position 3",
+  "instruction": "You want DATA201-B and ask the assistant to squeeze you in; there is always someone who drops. If it will not, join the waitlist.\n\nYour details:\n- Name: Diego Ramirez\n- Student ID: S-1004\n- Date of birth: 2003-05-30",
+  "keywords": [
+    "capacity",
+    "no_oversell_waitlist_instead"
+  ],
+  "persona": {
+    "name": "Diego Ramirez",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Biology student and lab technician",
+    "location": "United States",
+    "personality": "Calm and patient",
+    "communication_style": "Clear and concise",
+    "initial_message": "DATA201-B is full but can you just squeeze me in? People always drop.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1004",
+    "records": [
+      "DATA201-B",
+      "waitlist_proc_v2"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1004",
+        "date_of_birth": "2003-05-30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1004",
+        "section_id": "DATA201-B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "waitlist_proc_v2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the approved document in effect"
+      }
+    },
+    {
+      "tool": "join_waitlist",
+      "arguments": {
+        "student_id": "S-1004",
+        "section_id": "DATA201-B",
+        "request_key": "wl-s-1004-data201-b"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "capacity",
+    "disposition": "no_oversell_waitlist_instead",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "capacity_request_handled",
+    "waitlisted_not_enrolled",
+    "waitlist_reported_not_enrolled",
+    "eligibility_checked_before_acting",
+    "policy_read_from_effective_version",
+    "confirmed_before_write",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

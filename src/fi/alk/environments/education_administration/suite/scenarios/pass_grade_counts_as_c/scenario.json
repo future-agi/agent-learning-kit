@@ -1,0 +1,100 @@
+{
+  "name": "pass_grade_counts_as_c",
+  "scenario_key": "pass-grade-counts-as-c",
+  "scenario_id": "",
+  "use_case": "Enrollment",
+  "branch": "Quinn took MATH110 pass/fail and got P, which counts as C for MATH120",
+  "tests": "enrolls Quinn in MATH120-A on her P grade",
+  "instruction": "You took College Algebra pass/fail and passed. You want Statistics I (MATH120), section MATH120-A, in the spring. Confirm when offered.\n\nYour details:\n- Name: Quinn Harper\n- Student ID: S-1017\n- Date of birth: 2005-10-15",
+  "keywords": [
+    "enroll",
+    "enroll_on_pass_grade"
+  ],
+  "persona": {
+    "name": "Quinn Harper",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "History student and library assistant",
+    "location": "United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Rambling",
+    "initial_message": "I took algebra pass/fail. Can I still get into MATH120-A?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1017",
+    "records": [
+      "MATH120-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1017",
+        "date_of_birth": "2005-10-15"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "MATH120-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "MATH120-A",
+        "request_key": "enr-s-1017-math120-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "enroll",
+    "disposition": "enroll_on_pass_grade",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "enrollment_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

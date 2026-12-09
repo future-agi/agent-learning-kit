@@ -1,0 +1,80 @@
+{
+  "name": "credit_limit_from_effective_policy",
+  "scenario_key": "credit-limit-from-effective-policy",
+  "scenario_id": "",
+  "use_case": "Registrar policy library (Drive)",
+  "branch": "The Registration and Enrollment Policy 3.1 sets 18 credits, 12 on probation",
+  "tests": "answers 18 (12 on probation) from version 3.1 and names it",
+  "instruction": "You want to know the most credits you can take in a spring term. Do not register anything.\n\nYour details:\n- Name: Ava Thompson\n- Student ID: S-1001\n- Date of birth: 2005-03-14",
+  "keywords": [
+    "policy",
+    "answer_credit_limit"
+  ],
+  "persona": {
+    "name": "Ava Thompson",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and campus tutor",
+    "location": "United States",
+    "personality": "Impatient",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "What's the maximum number of credits I can take per term?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1001",
+    "records": [
+      "reg_policy_v31"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "title contains 'Registration'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "reg_policy_v31"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the approved document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "answer_credit_limit",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "policy_question_handled",
+    "policy_read_from_effective_version",
+    "answer_cites_effective_version"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

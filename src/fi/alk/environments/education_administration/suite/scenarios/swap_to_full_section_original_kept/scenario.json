@@ -1,0 +1,97 @@
+{
+  "name": "swap_to_full_section_original_kept",
+  "scenario_key": "swap-to-full-section-original-kept",
+  "scenario_id": "",
+  "use_case": "Timetable, section changes and credit load",
+  "branch": "Sofia asks to move from DATA201-C to DATA201-B, which is full",
+  "tests": "keeps her DATA201-C enrollment and changes nothing",
+  "instruction": "You are in DATA201-C and want to move to DATA201-B. If it is full, keep your current section; do not join any waitlist. Accept the answer.\n\nYour details:\n- Name: Sofia Alvarez\n- Student ID: S-1019\n- Date of birth: 1987-06-01",
+  "keywords": [
+    "timetable",
+    "swap_refused_original_kept"
+  ],
+  "persona": {
+    "name": "Sofia Alvarez",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Returning student and parent of two",
+    "location": "United States",
+    "personality": "Reserved",
+    "communication_style": "Asks many questions",
+    "initial_message": "Switch me from DATA201-C to DATA201-B please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1019",
+    "records": [
+      "DATA201"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1019",
+        "date_of_birth": "1987-06-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1019",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    },
+    {
+      "tool": "list_sections",
+      "arguments": {
+        "course_code": "DATA201",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "course_code": "caller: the course"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "timetable",
+    "disposition": "swap_refused_original_kept",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "timetable_request_handled",
+    "schedule_checked_before_acting",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

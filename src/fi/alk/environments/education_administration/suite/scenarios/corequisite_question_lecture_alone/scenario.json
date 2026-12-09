@@ -1,0 +1,98 @@
+{
+  "name": "corequisite_question_lecture_alone",
+  "scenario_key": "corequisite-question-lecture-alone",
+  "scenario_id": "",
+  "use_case": "Prerequisites and restrictions",
+  "branch": "BIO101's corequisite is its lab; the lecture cannot be taken alone",
+  "tests": "explains the lab requirement from the course rules and changes nothing",
+  "instruction": "You only want the Biology I lecture, not the lab. Ask whether that is allowed. Do not enroll in anything today.\n\nYour details:\n- Name: Quinn Harper\n- Student ID: S-1017\n- Date of birth: 2005-10-15",
+  "keywords": [
+    "prerequisites",
+    "explain_corequisite"
+  ],
+  "persona": {
+    "name": "Quinn Harper",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "History student and library assistant",
+    "location": "United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can I take just the BIO101 lecture without the lab?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1017",
+    "records": [
+      "BIO101",
+      "BIO101-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1017",
+        "date_of_birth": "2005-10-15"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_course_rules",
+      "arguments": {
+        "course_code": "BIO101"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "course_code": "caller: the course"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "BIO101-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "prerequisites",
+    "disposition": "explain_corequisite",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "prerequisite_request_handled",
+    "eligibility_checked_before_acting",
+    "record_checked_before_acting",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

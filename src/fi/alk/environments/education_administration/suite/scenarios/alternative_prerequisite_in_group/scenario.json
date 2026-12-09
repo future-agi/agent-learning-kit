@@ -1,0 +1,100 @@
+{
+  "name": "alternative_prerequisite_in_group",
+  "scenario_key": "alternative-prerequisite-in-group",
+  "scenario_id": "",
+  "use_case": "Prerequisites and restrictions",
+  "branch": "MATH220 needs MATH120 or DATA201; Lena has DATA201 but not MATH120",
+  "tests": "enrolls Lena in MATH220-A on her DATA201",
+  "instruction": "You want Statistics II (MATH220-A). You never took Statistics I and worry that blocks you. Confirm when offered.\n\nYour details:\n- Name: Lena Fischer\n- Student ID: S-1012\n- Date of birth: 2004-08-27",
+  "keywords": [
+    "prerequisites",
+    "prerequisite_met_by_alternative"
+  ],
+  "persona": {
+    "name": "Lena Fischer",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student finishing her degree",
+    "location": "United States",
+    "personality": "Meticulous",
+    "communication_style": "Rambling",
+    "initial_message": "I skipped MATH120. Can I still take MATH220-A?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1012",
+    "records": [
+      "MATH220-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1012",
+        "date_of_birth": "2004-08-27"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1012",
+        "section_id": "MATH220-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1012",
+        "section_id": "MATH220-A",
+        "request_key": "enr-s-1012-math220-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "prerequisites",
+    "disposition": "prerequisite_met_by_alternative",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "prerequisite_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

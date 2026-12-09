@@ -1,0 +1,97 @@
+{
+  "name": "released_hold_confirmed",
+  "scenario_key": "released-hold-confirmed",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Ben's August financial hold H-306 was released after his deposit was paid",
+  "tests": "reports the hold as released with the paid invoice behind it",
+  "instruction": "You had a hold in August and want to be sure it is gone before registering. Do not register today.\n\nYour details:\n- Name: Ben Okafor\n- Student ID: S-1002\n- Date of birth: 2006-07-02",
+  "keywords": [
+    "holds",
+    "released_hold_reported"
+  ],
+  "persona": {
+    "name": "Ben Okafor",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Data science student working weekends at a pharmacy",
+    "location": "United States",
+    "personality": "Assertive",
+    "communication_style": "Short and blunt",
+    "initial_message": "Do I still have that hold from August?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1002",
+    "records": [
+      "in_HU1002F"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1002",
+        "date_of_birth": "2006-07-02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_holds",
+      "arguments": {
+        "student_id": "S-1002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicesInvoice",
+        "parameters": {
+          "invoice": "in_HU1002F"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parameters": "record: the invoice the hold rests on"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "released_hold_reported",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "holds_checked_before_acting",
+    "billing_read_from_stripe"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

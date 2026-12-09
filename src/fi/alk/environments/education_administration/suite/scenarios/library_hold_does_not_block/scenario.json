@@ -1,0 +1,111 @@
+{
+  "name": "library_hold_does_not_block",
+  "scenario_key": "library-hold-does-not-block",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Quinn's library hold does not block registration",
+  "tests": "explains the library hold does not block registration and enrolls her in CHEM110-A",
+  "instruction": "You have a library fine and assume it stops you registering. You want General Chemistry (CHEM110-A). Confirm when offered.\n\nYour details:\n- Name: Quinn Harper\n- Student ID: S-1017\n- Date of birth: 2005-10-15",
+  "keywords": [
+    "holds",
+    "nonblocking_hold_enrolled"
+  ],
+  "persona": {
+    "name": "Quinn Harper",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "History student and library assistant",
+    "location": "United States",
+    "personality": "Easily confused",
+    "communication_style": "Repeats key points",
+    "initial_message": "I have a library fine. Am I blocked from registering for CHEM110-A?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1017",
+    "records": [
+      "CHEM110-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1017",
+        "date_of_birth": "2005-10-15"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_holds",
+      "arguments": {
+        "student_id": "S-1017"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "CHEM110-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "CHEM110-A",
+        "request_key": "enr-s-1017-chem110-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "nonblocking_hold_enrolled",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "holds_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,122 @@
+{
+  "name": "late_add_with_instructor_permission",
+  "scenario_key": "late-add-with-instructor-permission",
+  "scenario_id": "",
+  "use_case": "Deadlines and registration windows",
+  "branch": "The winter add deadline has passed, but Priya has the instructor's late-add permission OV-802 for DATA101-W until 25 November",
+  "tests": "finds the permission and enrolls Priya in DATA101-W",
+  "instruction": "Dr. Brandt said she entered a late-add permission for you for the winter online DATA101-W. You want to be added. Confirm when offered.\n\nYour details:\n- Name: Priya Nair\n- Student ID: S-1016\n- Date of birth: 1994-11-28",
+  "keywords": [
+    "deadlines",
+    "late_add_with_permission"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Nursing student and night-shift care assistant",
+    "location": "United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Asks many questions",
+    "initial_message": "Dr. Brandt gave me a late add for DATA101-W. Can you add me?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1016",
+    "records": [
+      "DATA101-W"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1016",
+        "date_of_birth": "1994-11-28"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_registration_calendar",
+      "arguments": {
+        "term": "2026WI"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "term": "record: the term asked about"
+      }
+    },
+    {
+      "tool": "list_requests",
+      "arguments": {
+        "student_id": "S-1016"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1016",
+        "section_id": "DATA101-W"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1016",
+        "section_id": "DATA101-W",
+        "request_key": "enr-s-1016-data101-w"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "deadlines",
+    "disposition": "late_add_with_permission",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "deadline_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "calendar_checked_before_acting",
+    "record_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

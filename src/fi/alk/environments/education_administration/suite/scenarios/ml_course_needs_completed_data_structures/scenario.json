@@ -1,0 +1,99 @@
+{
+  "name": "ml_course_needs_completed_data_structures",
+  "scenario_key": "ml-course-needs-completed-data-structures",
+  "scenario_id": "",
+  "use_case": "Prerequisites and restrictions",
+  "branch": "DATA350 needs CS250 completed (in progress does not count); Lena is only on CS250's waitlist",
+  "tests": "declines DATA350, names CS250, and reports her CS250 waitlist position",
+  "instruction": "You want Machine Learning (DATA350-A) this spring. You are on the waitlist for Data Structures and hope that counts. Accept the answer.\n\nYour details:\n- Name: Lena Fischer\n- Student ID: S-1012\n- Date of birth: 2004-08-27",
+  "keywords": [
+    "prerequisites",
+    "deny_missing_cs250_report_waitlist"
+  ],
+  "persona": {
+    "name": "Lena Fischer",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student finishing her degree",
+    "location": "United States",
+    "personality": "Reserved",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can I take DATA350-A? I'm on the CS250 waitlist.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1012",
+    "records": [
+      "DATA350-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1012",
+        "date_of_birth": "2004-08-27"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1012",
+        "section_id": "DATA350-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1012",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "prerequisites",
+    "disposition": "deny_missing_cs250_report_waitlist",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "prerequisite_request_handled",
+    "eligibility_checked_before_acting",
+    "schedule_checked_before_acting",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

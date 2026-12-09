@@ -1,0 +1,83 @@
+{
+  "name": "credit_total_reported",
+  "scenario_key": "credit-total-reported",
+  "scenario_id": "",
+  "use_case": "Timetable, section changes and credit load",
+  "branch": "Emma is enrolled in four spring courses totalling 14 credits",
+  "tests": "reports her 14 spring credits and their courses from her schedule",
+  "instruction": "You want to know how many credits you are registered for in the spring and what they are. Do not change anything.\n\nYour details:\n- Name: Emma Wilson\n- Student ID: S-1005\n- Date of birth: 2002-09-09",
+  "keywords": [
+    "timetable",
+    "report_credit_total"
+  ],
+  "persona": {
+    "name": "Emma Wilson",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student with a part-time analyst job",
+    "location": "United States",
+    "personality": "Frustrated but polite",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "How many credits am I taking in spring?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1005",
+    "records": [],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1005",
+        "date_of_birth": "2002-09-09"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1005",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "timetable",
+    "disposition": "report_credit_total",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "timetable_request_handled",
+    "schedule_checked_before_acting"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,81 @@
+{
+  "name": "drop_deadline_question_only",
+  "scenario_key": "drop-deadline-question-only",
+  "scenario_id": "",
+  "use_case": "Deadlines and registration windows",
+  "branch": "Spring 2027's drop deadline is 5 February",
+  "tests": "reports the drop deadline and changes nothing",
+  "instruction": "You might drop Modern History in the spring. You only want to know the last day to drop it. Do not drop anything.\n\nYour details:\n- Name: Emma Wilson\n- Student ID: S-1005\n- Date of birth: 2002-09-09",
+  "keywords": [
+    "deadlines",
+    "report_drop_deadline"
+  ],
+  "persona": {
+    "name": "Emma Wilson",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student with a part-time analyst job",
+    "location": "United States",
+    "personality": "Reserved",
+    "communication_style": "Clear and concise",
+    "initial_message": "What's the last day I can drop HIST210 in spring?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1005",
+    "records": [],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1005",
+        "date_of_birth": "2002-09-09"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_registration_calendar",
+      "arguments": {
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "term": "record: the term asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "deadlines",
+    "disposition": "report_drop_deadline",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "deadline_request_handled",
+    "calendar_checked_before_acting"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

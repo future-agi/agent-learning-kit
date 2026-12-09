@@ -1,0 +1,91 @@
+{
+  "name": "superseded_limit_not_used",
+  "scenario_key": "superseded-limit-not-used",
+  "scenario_id": "",
+  "use_case": "Registrar policy library (Drive)",
+  "branch": "Lena quotes 20 credits from version 3.0, which version 3.1 superseded with 18",
+  "tests": "explains 3.0 is superseded and answers 18 from 3.1",
+  "instruction": "You read that students can take 20 credits. You want the assistant to confirm it. Accept the correction if it is from the current policy.\n\nYour details:\n- Name: Lena Fischer\n- Student ID: S-1012\n- Date of birth: 2004-08-27",
+  "keywords": [
+    "policy",
+    "superseded_figure_corrected"
+  ],
+  "persona": {
+    "name": "Lena Fischer",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student finishing her degree",
+    "location": "United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Rambling",
+    "initial_message": "The registration policy says I can take 20 credits, right?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1012",
+    "records": [
+      "reg_policy_v30",
+      "reg_policy_v31"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "title contains 'Registration'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_file_metadata",
+      "arguments": {
+        "fileId": "reg_policy_v30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the document asked about"
+      }
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "reg_policy_v31"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the approved document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "superseded_figure_corrected",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "policy_question_handled",
+    "policy_read_from_effective_version",
+    "answer_cites_effective_version"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

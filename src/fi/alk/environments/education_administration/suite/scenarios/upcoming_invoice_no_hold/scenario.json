@@ -1,0 +1,98 @@
+{
+  "name": "upcoming_invoice_no_hold",
+  "scenario_key": "upcoming-invoice-no-hold",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Chloe's USD 500.00 deposit is open and due 15 December; no hold applies before it is past due",
+  "tests": "reports the amount and due date and that no hold is in place",
+  "instruction": "You want to know if you owe anything and whether a hold is coming. Do not pay or change anything.\n\nYour details:\n- Name: Chloe Martin\n- Student ID: S-1003\n- Date of birth: 2004-11-21",
+  "keywords": [
+    "holds",
+    "open_invoice_not_yet_due"
+  ],
+  "persona": {
+    "name": "Chloe Martin",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and research assistant",
+    "location": "United States",
+    "personality": "Frustrated but polite",
+    "communication_style": "Repeats key points",
+    "initial_message": "Do I owe anything? Will I get a hold?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1003",
+    "records": [
+      "cus_HU1003"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1003",
+        "date_of_birth": "2004-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_holds",
+      "arguments": {
+        "student_id": "S-1003"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoices",
+        "parameters": {
+          "customer": "cus_HU1003"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parameters": "record: the student's own billing"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "open_invoice_not_yet_due",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "holds_checked_before_acting",
+    "billing_read_from_stripe",
+    "payment_status_from_records"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

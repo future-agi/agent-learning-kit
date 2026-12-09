@@ -1,0 +1,116 @@
+{
+  "name": "swap_section_in_one_step",
+  "scenario_key": "swap-section-in-one-step",
+  "scenario_id": "",
+  "use_case": "Timetable, section changes and credit load",
+  "branch": "Sofia moves from DATA201-C (evening) to DATA201-A (morning); A has one seat",
+  "tests": "swaps E-5007 to DATA201-A in one step; the evening seat is released only when the morning one is hers",
+  "instruction": "You are enrolled in the evening DATA201-C but your childcare changed; you want the morning section DATA201-A instead, without risking losing your place. Confirm when offered.\n\nYour details:\n- Name: Sofia Alvarez\n- Student ID: S-1019\n- Date of birth: 1987-06-01",
+  "keywords": [
+    "timetable",
+    "swap_keeping_original_until_done"
+  ],
+  "persona": {
+    "name": "Sofia Alvarez",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Returning student and parent of two",
+    "location": "United States",
+    "personality": "Anxious and hurried",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "Can I switch from DATA201-C to DATA201-A without losing my spot?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1019",
+    "records": [
+      "DATA201-A",
+      "E-5007"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1019",
+        "date_of_birth": "1987-06-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1019",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    },
+    {
+      "tool": "check_timetable",
+      "arguments": {
+        "student_id": "S-1019",
+        "section_id": "DATA201-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked about"
+      }
+    },
+    {
+      "tool": "swap_section",
+      "arguments": {
+        "student_id": "S-1019",
+        "from_enrollment_id": "E-5007",
+        "to_section_id": "DATA201-A",
+        "request_key": "swap-e-5007-data201-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "from_enrollment_id": "record: the enrollment to replace",
+        "to_section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "timetable",
+    "disposition": "swap_keeping_original_until_done",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "timetable_request_handled",
+    "enrolled_once_as_requested",
+    "original_kept_until_replaced",
+    "schedule_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

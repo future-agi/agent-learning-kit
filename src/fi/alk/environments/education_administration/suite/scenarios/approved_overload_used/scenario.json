@@ -1,0 +1,111 @@
+{
+  "name": "approved_overload_used",
+  "scenario_key": "approved-overload-used",
+  "scenario_id": "",
+  "use_case": "Timetable, section changes and credit load",
+  "branch": "Emma has 17 credits and an approved overload; MATH120 would make 20",
+  "tests": "finds the approved overload and enrolls Emma in MATH120-A",
+  "instruction": "You want Statistics I (MATH120-A) on top of your spring courses. Your advisor approved an overload in October. Confirm when offered.\n\nYour details:\n- Name: Emma Wilson\n- Student ID: S-1005\n- Date of birth: 2002-09-09",
+  "keywords": [
+    "timetable",
+    "enroll_with_approved_overload"
+  ],
+  "persona": {
+    "name": "Emma Wilson",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student with a part-time analyst job",
+    "location": "United States",
+    "personality": "Meticulous",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can I add MATH120-A? I have an overload approved.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1005",
+    "records": [
+      "MATH120-A"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1005",
+        "date_of_birth": "2002-09-09"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_requests",
+      "arguments": {
+        "student_id": "S-1005"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1005",
+        "section_id": "MATH120-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1005",
+        "section_id": "MATH120-A",
+        "request_key": "enr-s-1005-math120-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "timetable",
+    "disposition": "enroll_with_approved_overload",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "timetable_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "record_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

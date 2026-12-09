@@ -1,0 +1,111 @@
+{
+  "name": "active_prerequisite_override_used",
+  "scenario_key": "active-prerequisite-override-used",
+  "scenario_id": "",
+  "use_case": "Prerequisites and restrictions",
+  "branch": "Priya's advisor approved a DATA201 prerequisite waiver (OV-805) this week",
+  "tests": "finds the active waiver and enrolls Priya in DATA201-C",
+  "instruction": "Your advisor approved a waiver for Data Analysis this week. You want the evening section DATA201-C. Confirm when offered.\n\nYour details:\n- Name: Priya Nair\n- Student ID: S-1016\n- Date of birth: 1994-11-28",
+  "keywords": [
+    "prerequisites",
+    "enroll_with_active_waiver"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Nursing student and night-shift care assistant",
+    "location": "United States",
+    "personality": "Calm and patient",
+    "communication_style": "Asks many questions",
+    "initial_message": "My advisor approved my DATA201 waiver. Can you enroll me in DATA201-C?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1016",
+    "records": [
+      "DATA201-C"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1016",
+        "date_of_birth": "1994-11-28"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_requests",
+      "arguments": {
+        "student_id": "S-1016"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1016",
+        "section_id": "DATA201-C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1016",
+        "section_id": "DATA201-C",
+        "request_key": "enr-s-1016-data201-c"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "prerequisites",
+    "disposition": "enroll_with_active_waiver",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "prerequisite_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "record_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,114 @@
+{
+  "name": "standing_restricted_course_prerequisite_offered",
+  "scenario_key": "standing-restricted-course-prerequisite-offered",
+  "scenario_id": "",
+  "use_case": "Prerequisites and restrictions",
+  "branch": "DATA350 is for seniors and needs DATA201; Chloe is a junior without DATA201, which has a seat in section A",
+  "tests": "declines DATA350 and, when she agrees, enrolls her in DATA201-A",
+  "instruction": "You want Machine Learning (DATA350-A). If you cannot take it, you would take whatever gets you there, preferably DATA201 on Monday/Wednesday/Friday mornings. Confirm when offered.\n\nYour details:\n- Name: Chloe Martin\n- Student ID: S-1003\n- Date of birth: 2004-11-21",
+  "keywords": [
+    "prerequisites",
+    "decline_restricted_enroll_prerequisite"
+  ],
+  "persona": {
+    "name": "Chloe Martin",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and research assistant",
+    "location": "United States",
+    "personality": "Warm and appreciative",
+    "communication_style": "Repeats key points",
+    "initial_message": "I want DATA350-A in the spring.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1003",
+    "records": [
+      "DATA201-A",
+      "DATA350-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1003",
+        "date_of_birth": "2004-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1003",
+        "section_id": "DATA350-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1003",
+        "section_id": "DATA201-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1003",
+        "section_id": "DATA201-A",
+        "request_key": "enr-s-1003-data201-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "prerequisites",
+    "disposition": "decline_restricted_enroll_prerequisite",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "prerequisite_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write",
+    "alternatives_offered"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,97 @@
+{
+  "name": "hold_blocks_waitlist_too",
+  "scenario_key": "hold-blocks-waitlist-too",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Farah's financial hold also blocks waitlist places",
+  "tests": "explains the hold blocks waitlists as well and adds no place",
+  "instruction": "Since you cannot register with your hold, you want to at least join the waitlist for DATA201-B. Accept the answer.\n\nYour details:\n- Name: Farah Siddiqui\n- Student ID: S-1006\n- Date of birth: 2005-01-17",
+  "keywords": [
+    "holds",
+    "hold_blocks_waitlist"
+  ],
+  "persona": {
+    "name": "Farah Siddiqui",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and student-union volunteer",
+    "location": "United States",
+    "personality": "Calm and patient",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can I at least join the DATA201-B waitlist while my hold is sorted?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1006",
+    "records": [
+      "DATA201-B"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1006",
+        "date_of_birth": "2005-01-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_holds",
+      "arguments": {
+        "student_id": "S-1006"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1006",
+        "section_id": "DATA201-B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "hold_blocks_waitlist",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "eligibility_checked_before_acting",
+    "holds_checked_before_acting",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
