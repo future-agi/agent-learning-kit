@@ -371,8 +371,8 @@ def _patch_attributes(module: Any, targets: dict[str, str]) -> None:
             continue
         if getattr(current, "__alk_world_door__", False):
             continue
-        wrapped = door(tool)(current)
         try:
+            wrapped = door(tool)(current)
             try:
                 setattr(owner, parts[-1], wrapped)
             except (AttributeError, ValueError):

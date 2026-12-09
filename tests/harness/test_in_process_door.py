@@ -1568,6 +1568,32 @@ def test_patch_attributes_handles_refusing_and_custom_setattr_objects(monkeypatc
     assert begin_names == ["custom_tool", "plain_tool"]
 
 
+def test_patch_attributes_skips_wrapping_typeerror_without_breaking_later_targets(monkeypatch):
+    import types
+
+    class BadQualnameCallable:
+        def __init__(self) -> None:
+            self.__name__ = "bad"
+            self.__qualname__ = 123  # type: ignore[assignment]
+
+        def __call__(self, x: str) -> str:
+            return f"bad:{x}"
+
+    def good(x: str) -> str:
+        return f"good:{x}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.bad = BadQualnameCallable()
+    mod.good = good
+    bootstrap._patch_attributes(mod, {"bad": "bad_tool", "good": "good_tool"})
+
+    assert not getattr(mod.bad, "__alk_world_door__", False)
+    assert getattr(mod.good, "__alk_world_door__", False)
+    assert mod.good("ok") == "good:ok"
+    assert [body["name"] for path, body in sent if path == "/begin"] == ["good_tool"]
+
+
 def test_patch_attributes_wraps_langchain_basetool_invoke_and_run(monkeypatch):
     import asyncio
     import types
