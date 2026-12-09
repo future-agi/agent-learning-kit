@@ -12609,6 +12609,26 @@ def test_a_path_b_world_points_only_its_agent_at_the_relay_and_no_process_gets_t
     assert all("sk-trainer-7d1" not in json.dumps(env) for env in envs.values())
 
 
+def test_policy_environment_forwards_url_mode_path_from_endpoint(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    context = SimpleNamespace(
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1", "path"),
+        policy_relays={},
+        work_directory=tmp_path,
+    )
+    try:
+        env = pr._policy_environment(context, 0)
+        relay = context.policy_relays[0]
+        assert relay._url_mode == "path"
+        assert env["OPENAI_BASE_URL"] == relay.url
+    finally:
+        for one in context.policy_relays.values():
+            one.close()
+
+
 def test_the_runner_reads_the_door_mark_where_the_routed_agent_writes_it(
     tmp_path: Path,
 ) -> None:

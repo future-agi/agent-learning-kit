@@ -317,6 +317,21 @@ def test_the_endpoint_is_read_from_the_job_and_its_key_from_the_policy_secret(
     assert pr._read_policy_endpoint(named, keys, purposes) == (
         "https://trainer.example/v1",
         TRAINER_KEY,
+        "header",
+    )
+    path_named = _job(
+        tmp_path,
+        {
+            "policy_endpoint": {
+                "base_url": "https://trainer.example/v1",
+                "url_mode": "path",
+            }
+        },
+    )
+    assert pr._read_policy_endpoint(path_named, keys, purposes) == (
+        "https://trainer.example/v1",
+        TRAINER_KEY,
+        "path",
     )
 
 
@@ -346,6 +361,10 @@ def test_the_endpoint_is_read_from_the_job_and_its_key_from_the_policy_secret(
             {"FI_POLICY_API_KEY": "policy_endpoint"},
         ),
         ({"base_url": "https://10.0.0.7/v1"}, {"FI_POLICY_API_KEY": "policy_endpoint"}),
+        (
+            {"base_url": "https://trainer.example/v1", "url_mode": "query"},
+            {"FI_POLICY_API_KEY": "policy_endpoint"},
+        ),
     ],
 )
 def test_an_endpoint_the_spawn_cannot_use_fails_it_rather_than_leaving_the_agent_on_its_own_model(
@@ -729,3 +748,48 @@ def test_episode_path_routing_is_wired_from_job_metadata(
     finally:
         for one in context.policy_relays.values():
             one.close()
+
+
+def test_policy_relay_url_mode_path_and_header(trainer, call_file: Path) -> None:
+    call_file.write_text("ep-99/sub\n2\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="url_mode"):
+        PolicyRelay(trainer.url, TRAINER_KEY, call_file, timeout=5, url_mode="query")
+
+    header_relay = PolicyRelay(trainer.url, TRAINER_KEY, call_file, timeout=5)
+    try:
+        connection, answer = _post(
+            header_relay,
+            {"model": "m", "messages": []},
+            path="/v1/chat/completions?stream=false",
+        )
+        assert answer.status == 200
+        connection.close()
+        seen = trainer.seen[-1]
+        assert seen["path"] == "/trainer/v1/chat/completions?stream=false"
+        lower_headers = {k.lower(): v for k, v in seen["headers"].items()}
+        assert lower_headers[EPISODE_HEADER.lower()] == "ep-99/sub"
+        assert lower_headers[ATTEMPT_HEADER.lower()] == "2"
+        assert lower_headers[CALL_SEQ_HEADER.lower()] == "1"
+    finally:
+        header_relay.close()
+
+    path_relay = PolicyRelay(
+        trainer.url, TRAINER_KEY, call_file, timeout=5, url_mode="path"
+    )
+    try:
+        connection, answer = _post(
+            path_relay,
+            {"model": "m", "messages": []},
+            path="/v1/chat/completions?stream=false",
+        )
+        assert answer.status == 200
+        connection.close()
+        seen = trainer.seen[-1]
+        assert seen["path"] == "/trainer/v1/fi/ep-99%2Fsub/2/v1/chat/completions?stream=false"
+        lower_headers = {k.lower(): v for k, v in seen["headers"].items()}
+        assert lower_headers[EPISODE_HEADER.lower()] == "ep-99/sub"
+        assert lower_headers[ATTEMPT_HEADER.lower()] == "2"
+        assert lower_headers[CALL_SEQ_HEADER.lower()] == "1"
+    finally:
+        path_relay.close()

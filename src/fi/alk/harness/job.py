@@ -16,7 +16,7 @@ import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Iterable, Protocol
+from typing import Any, Iterable, Literal, Protocol
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -387,6 +387,7 @@ class PolicyEndpoint(BaseModel):
 
     base_url: str = Field(min_length=1)
     episode_path_routing: bool = False
+    url_mode: Literal["header", "path"] = "header"
 
     @field_validator("base_url")
     @classmethod

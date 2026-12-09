@@ -5739,7 +5739,9 @@ class SpawnContext:
     egress_allowed_hosts: tuple[str, ...] | None = None
     egress_proxies: dict[int, EgressProxy] = field(default_factory=dict, repr=False)
     # RL path B: the outside trainer's (base URL, key) the agent's model calls go to; None on every other run.
-    policy_endpoint: tuple[str, str] | None = field(default=None, repr=False)
+    policy_endpoint: tuple[str, str] | tuple[str, str, str] | None = field(
+        default=None, repr=False
+    )
     policy_episode_path_routing: bool = False
     policy_relays: dict[int, PolicyRelay] = field(default_factory=dict, repr=False)
     # The sites the environment's browser may open (job.json `metadata.browser_allowed_sites` and/or
@@ -8936,7 +8938,7 @@ def _egress_environment(
 
 def _read_policy_endpoint(
     work_directory: Path, secret_values: dict[str, str], secret_purposes: dict[str, str]
-) -> tuple[str, str] | None:
+) -> tuple[str, str, str] | None:
     """RL path B: the trainer's base URL (`job.json` `metadata.policy_endpoint`) and its key, the one secret with the
     `policy_endpoint` purpose; None on every other run. A run that names an endpoint the spawn cannot use fails it:
     the agent never falls back to its own model while a trainer waits on its calls."""
@@ -8955,7 +8957,7 @@ def _read_policy_endpoint(
         ).policy_endpoint
     except ValidationError as exc:
         raise _policy_unusable(
-            "job.json metadata.policy_endpoint is not {base_url}"
+            "job.json metadata.policy_endpoint is not {base_url, url_mode?}"
         ) from exc
     keys = [
         value
@@ -8972,7 +8974,7 @@ def _read_policy_endpoint(
         raise _policy_unusable(
             "a policy endpoint needs per-user process isolation, which this sandbox does not grant"
         )
-    return endpoint.base_url, keys[0]
+    return endpoint.base_url, keys[0], endpoint.url_mode
 
 
 def _read_policy_episode_path_routing(work_directory: Path) -> bool:
@@ -9008,7 +9010,11 @@ def _policy_environment(
         return {}
     relay = context.policy_relays.get(world_index)
     if relay is None:
-        base_url, key = context.policy_endpoint
+        if len(context.policy_endpoint) == 2:
+            base_url, key = context.policy_endpoint
+            url_mode = "header"
+        else:
+            base_url, key, url_mode = context.policy_endpoint
         relay = PolicyRelay(
             base_url,
             key,
@@ -9016,6 +9022,7 @@ def _policy_environment(
             episode_path_routing=bool(
                 getattr(context, "policy_episode_path_routing", False)
             ),
+            url_mode=url_mode,
         )
         context.policy_relays[world_index] = relay
     return relay.environment(agent_env_names)

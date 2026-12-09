@@ -719,7 +719,7 @@ def test_a_path_b_run_on_a_simulated_site_bundle_reaches_its_relay_beside_the_br
             found = real_read(work_directory, secret_values, secret_purposes)
         finally:
             monkeypatch.setattr(privilege, "_mode", IsolationMode.FIXED_USER)
-        assert found == ("https://trainer.example/v1", TRAINER_KEY)
+        assert found == ("https://trainer.example/v1", TRAINER_KEY, "header")
         return trainer.url, found[1]
 
     monkeypatch.setattr(pr, "_read_policy_endpoint", read_then_point_at_the_stub)
