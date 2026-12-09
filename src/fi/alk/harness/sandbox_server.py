@@ -83,6 +83,7 @@ from .refusals import (
 )
 from .packaging import PackagingManifest, inspect_packaging
 from .provision import ProvisionError, source_fingerprint, stop
+from .world.snapshot import load_untestable_rules
 from .secrets import (
     CONTROLLER_CONNECTION_NAMES,
     RUNNER_RESERVED_ENVIRONMENT as _RUNNER_RESERVED_ENVIRONMENT,
@@ -2151,6 +2152,12 @@ def _stage_outputs(root: Path) -> list[dict[str, Any]]:
                 }
             }
         )
+        untestable = (
+            load_untestable_rules(root)
+            or load_untestable_rules(root / "environment-bundle")
+        )
+        if untestable and isinstance(visible, dict):
+            visible["untestable_rules"] = _presentation_value(untestable)
         outputs.append(
             {
                 "id": "environment",
@@ -2163,6 +2170,7 @@ def _stage_outputs(root: Path) -> list[dict[str, Any]]:
                         if environment.get("provision_seconds") is not None
                         else ""
                     )
+                    + (f"; {len(untestable)} untestable rule(s)" if untestable else "")
                 ),
                 "kind": "environment",
                 "data": visible,
@@ -2359,20 +2367,28 @@ def _stage_outputs(run_root: Path) -> list[dict[str, Any]]:
             for name in environment.get("skipped_setting_names") or []
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", str(name))
         )
+        untestable = (
+            load_untestable_rules(run_root)
+            or load_untestable_rules(run_root / "environment-bundle")
+        )
+        env_data: dict[str, Any] = {
+            "services": services,
+            "project": str(environment.get("project") or ""),
+            "managed": bool(environment.get("managed")),
+            "overrides": overrides,
+            "skipped_settings": skipped,
+        }
+        if untestable:
+            env_data["untestable_rules"] = _presentation_value(untestable)
         outputs.append(
             {
                 "id": "environment",
                 "kind": "environment",
                 "title": "Execution environment",
                 "summary": f"{len(services)} services ready"
-                + (f"; settings not passed to the agent: {', '.join(skipped)}" if skipped else ""),
-                "data": {
-                    "services": services,
-                    "project": str(environment.get("project") or ""),
-                    "managed": bool(environment.get("managed")),
-                    "overrides": overrides,
-                    "skipped_settings": skipped,
-                },
+                + (f"; settings not passed to the agent: {', '.join(skipped)}" if skipped else "")
+                + (f"; {len(untestable)} untestable rule(s)" if untestable else ""),
+                "data": env_data,
             }
         )
 

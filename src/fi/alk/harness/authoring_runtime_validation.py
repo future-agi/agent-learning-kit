@@ -48,6 +48,7 @@ from .privilege import isolation_mode
 
 if TYPE_CHECKING:
     from .job import FailureCause
+    from .runtime_repair import UnsupportedChatIngressRefusal
     from .source_model import SourceModel
     from .world_ir import WorldIR
 
@@ -689,6 +690,28 @@ class RuntimeValidationError(RuntimeError):
         super().__init__(detail)
 
 
+def _unsupported_chat_ingress_error(
+    refusal: UnsupportedChatIngressRefusal,
+) -> RuntimeValidationError:
+    from .diagnostics import HarnessDiagnostic
+    from .job import FailureCause, HarnessStage
+    from .runtime_repair import UNSUPPORTED_CHAT_INGRESS_CODE
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code=UNSUPPORTED_CHAT_INGRESS_CODE,
+        message=refusal.reason,
+        evidence_refs=refusal.evidence_paths,
+    )
+    return RuntimeValidationError(
+        "environment",
+        f"{UNSUPPORTED_CHAT_INGRESS_CODE}: {diagnostic.redacted_message}",
+        diagnostics=(diagnostic,),
+        cause=FailureCause.CHAT_INGRESS_UNSUPPORTED,
+    )
+
+
 # The largest log the platform keeps from a failed attempt (`process_diagnostics.upload_process_logs`).
 _KEPT_LOG_BYTES = 32768
 
@@ -953,6 +976,25 @@ async def validate_once(
             missing_ok=True
         )
         (authoring / "runtime-validation.json").unlink(missing_ok=True)
+        if not external_provider and (authoring / "contract.json").is_file():
+            from .runtime_repair import detect_unsupported_chat_ingress
+
+            try:
+                saved_contract = AgentContract.model_validate_json(
+                    (authoring / "contract.json").read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                logger.debug(
+                    "skipping early repl ingress check for unreadable contract",
+                    exc_info=True,
+                )
+                saved_contract = None
+            if saved_contract is not None:
+                unsupported_refusal = detect_unsupported_chat_ingress(
+                    source, saved_contract
+                )
+                if unsupported_refusal is not None:
+                    raise _unsupported_chat_ingress_error(unsupported_refusal)
 
     # The real execution consumes its credential file. Validation gets a private copy,
     # with the same purpose map, so it cannot destroy the execution handoff.
@@ -2647,11 +2689,37 @@ async def _validate_and_repair(
                     )
                     from .runtime_repair import (
                         RuntimePlanPatch,
+                        UnsupportedChatIngressRefusal,
                         apply_runtime_plan_patch,
+                        validate_unsupported_chat_ingress_refusal,
                     )
 
                     from .repair_controller import is_chat_setup_investigation
 
+                    if isinstance(repair_result, UnsupportedChatIngressRefusal):
+                        from .contract import AgentContract
+
+                        current_contract = AgentContract.model_validate_json(
+                            (authoring / "contract.json").read_text(encoding="utf-8")
+                        )
+                        validated_refusal = validate_unsupported_chat_ingress_refusal(
+                            source,
+                            current_contract,
+                            repair_result,
+                            allowed_diagnostic_codes={
+                                item.code for item in diagnostics
+                            },
+                            allow_ingress_repair=readiness_only,
+                        )
+                        refusal_error = _unsupported_chat_ingress_error(validated_refusal)
+                        failure_record.record(refusal_error.phase, refusal_error)
+                        repair_controller.record_result(
+                            decision.sequence,
+                            after_candidate_hash=candidate_hash,
+                            outcome=RepairOutcome.FAILED,
+                        )
+                        write_history()
+                        raise refusal_error
                     if is_chat_setup_investigation(diagnostics) and not isinstance(
                         repair_result, RuntimePlanPatch
                     ):

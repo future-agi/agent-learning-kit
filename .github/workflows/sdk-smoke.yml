@@ -455,6 +455,7 @@ jobs:
           tests/harness/test_process_runtime.py
           tests/harness/test_provider_import.py
           tests/harness/test_provider_drift.py
+          tests/harness/test_provider_binding_cleaning_rule.py
           tests/harness/test_multi_agent_compatibility_references.py
           tests/harness/test_source_folder.py
           tests/test_harness_sandbox_server.py
@@ -581,6 +582,7 @@ jobs:
           tests/test_environment_inputs.py
           tests/test_environment_source_transport.py
           tests/episode
+          tests/test_pydantic_floor.py
       - name: Run the LiveKit references on the version they pin, failing if any skips
         if: matrix.dependencies == 'minimum-livekit'
         # This row installs livekit-agents 1.8.3 and its plugins, the references' pins. The
