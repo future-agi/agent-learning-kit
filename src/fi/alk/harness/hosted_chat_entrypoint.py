@@ -97,17 +97,6 @@ _PENDING_QUESTION = ".futureagi-pending-question.json"
 _BUILD_FINISHED = ".futureagi-build-finished.json"
 
 
-def _sealed_v2(manifest: Path) -> bool:
-    """Whether the workspace's bundle is the build's sealed v2 bundle. A session export over it would be sealed beside
-    its certificate, and runs and edits refuse a v1 bundle; a later world change reaches it by resealing instead."""
-    from .bundle_v2 import BUNDLE_V2_SCHEMA_VERSION
-
-    try:
-        return json.loads(manifest.read_text(encoding="utf-8")).get("schema_version") == BUNDLE_V2_SCHEMA_VERSION
-    except (OSError, ValueError, AttributeError):
-        return False
-
-
 def _proof_summary(proofs: dict[str, dict[str, Any]], keys: list[str], counts: dict[str, int]) -> str:
     """The proof counts the closing summary must repeat, with the tools and reasons behind them."""
     tools = sorted(
@@ -1981,11 +1970,10 @@ class HostedChatRuntime:
                     missing = [str(exc)]
             if missing:
                 return text("Not finished:\n- " + "\n- ".join(missing[:60]), error=True)
-            # The bundle is sealed from the world as it is now, after every change made during the build.
+            # Record the source model if it is still missing; runtime validation seals the v2 bundle.
             try:
                 await run_blocking_with_progress(
                     self._after_saved,
-                    world_changed=True,
                     max_duration_seconds=600.0,
                     bridge=self._make_progress_bridge(),
                     keepalive_message="sealing environment",
@@ -2669,6 +2657,15 @@ class HostedChatRuntime:
                 code = "step_abandoned" if isinstance(exc, StepAbandonedError) else "environment_seal_timeout"
                 await self._fail_on_seal_timeout(exc, code=code)
                 return False
+            except Exception as exc:  # noqa: BLE001 - after_contract failure must not crash the carry-on loop
+                from .seed_contract import print_trace
+
+                print(
+                    f"source model not written after saved state; class: {type(exc).__name__}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                print_trace(exc)
             if self._opened_with is not None and exists != self._opened_with:
                 await self.conversation.close()
                 said = "[What you saved opened the next part of the build: your tools now cover it. Carry on.]"
@@ -2823,22 +2820,20 @@ class HostedChatRuntime:
             f"The person answered: {said}" + approved_line + "]"
         )
 
-    def _after_saved(self, *, world_changed: bool = False) -> None:
-        """The work that follows a saved contract or world, the same as a staged build does it,
-        done for whatever exists and has not had it yet, so a restart in between loses nothing."""
-        from .cli import after_contract, after_world
+    def _after_saved(self) -> None:
+        """Record the source model after a contract is saved, if it has not been written yet.
+        Hosted builds seal their environment bundle during runtime validation (V2), never via
+        the legacy v1 session export."""
+        from .cli import after_contract
         from .job import HarnessJob
 
-        has_contract, has_world = self._what_exists()
+        has_contract, _has_world = self._what_exists()
         try:
             job = HarnessJob.model_validate(self.job)
         except Exception:  # noqa: BLE001 - only a generic-harness job needs it
             job = None
         if has_contract and not (self.workspace / "generic-harness" / "source-model.json").is_file():
             after_contract(self.workspace, self.source, job)
-        manifest = self.workspace / "environment-bundle" / "manifest.json"
-        if has_world and (world_changed or not manifest.is_file()) and not _sealed_v2(manifest):
-            after_world(self.source if self.source.is_dir() else None, self.workspace, load_contract(self.workspace))
 
     def _environment_refused(self) -> bool:
         """Refuse a saved contract whose agent needs an environment the job doesn't give, before
