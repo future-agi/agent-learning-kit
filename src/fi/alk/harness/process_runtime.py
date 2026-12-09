@@ -10775,12 +10775,12 @@ class ProcessRuntimeProvider:
             }
         )
 
-    def policy_calls(self, episode: str) -> int | None:
+    def policy_calls(self, episode: str, attempt: int | None = None) -> int | None:
         """RL path B: the model calls this run's relays forwarded for `episode`; None on a run without a policy
         endpoint, so every other run's receipts stay as they were."""
         if self._context is None or self._context.policy_endpoint is None:
             return None
-        return sum(relay.calls(episode) for relay in self._context.policy_relays.values())
+        return sum(relay.calls(episode, attempt) for relay in self._context.policy_relays.values())
 
     async def close(self, *, work_directory: Path) -> None:
         import asyncio

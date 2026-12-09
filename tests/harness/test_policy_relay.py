@@ -16,7 +16,7 @@ import pytest
 from fi.alk.harness import privilege
 from fi.alk.harness import process_runtime as pr
 from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
-from fi.alk.harness.policy_relay import EPISODE_HEADER, PolicyRelay
+from fi.alk.harness.policy_relay import ATTEMPT_HEADER, CALL_SEQ_HEADER, EPISODE_HEADER, PolicyRelay
 from fi.alk.harness.privilege import IsolationMode
 
 TRAINER_KEY = "sk-trainer-secret-91c2"
@@ -103,6 +103,8 @@ def _post(relay: PolicyRelay, body: dict, *, token: str | None = None, path: str
             "Authorization": f"Bearer {token or environment['OPENAI_API_KEY']}",
             "Content-Type": "application/json",
             EPISODE_HEADER: "forged-by-the-agent",
+            ATTEMPT_HEADER: "99",
+            CALL_SEQ_HEADER: "99",
         },
     )
     return connection, connection.getresponse()
@@ -122,6 +124,8 @@ def test_a_call_reaches_the_trainer_labelled_with_the_episode_and_carrying_the_t
     assert seen["headers"]["Authorization"] == f"Bearer {TRAINER_KEY}"
     # The scheduler's label, never one the agent set.
     assert seen["headers"][EPISODE_HEADER] == "call-execution-1"
+    assert seen["headers"][ATTEMPT_HEADER] == "1"
+    assert seen["headers"][CALL_SEQ_HEADER] == "1"
     assert relay.calls("call-execution-1") == 1
 
 
@@ -163,17 +167,27 @@ def test_the_label_follows_the_scenario_the_scheduler_runs_and_calls_are_counted
         connection, answer = _post(relay, {"messages": []})
         answer.read()
         connection.close()
-    call_file.write_text("call-execution-2")
+    call_file.write_text("call-execution-1\n2")
+    connection, answer = _post(relay, {"messages": []})
+    answer.read()
+    connection.close()
+    call_file.write_text("call-execution-2\n1")
     connection, answer = _post(relay, {"messages": []})
     answer.read()
     connection.close()
 
-    assert [one["headers"][EPISODE_HEADER] for one in trainer.seen] == [
-        "call-execution-1",
-        "call-execution-1",
-        "call-execution-2",
+    assert [
+        (one["headers"][EPISODE_HEADER], one["headers"][ATTEMPT_HEADER], one["headers"][CALL_SEQ_HEADER])
+        for one in trainer.seen
+    ] == [
+        ("call-execution-1", "1", "1"),
+        ("call-execution-1", "1", "2"),
+        ("call-execution-1", "2", "1"),
+        ("call-execution-2", "1", "1"),
     ]
-    assert (relay.calls("call-execution-1"), relay.calls("call-execution-2"), relay.calls("other")) == (2, 1, 0)
+    assert relay.calls("call-execution-1", attempt=1) == 2
+    assert relay.calls("call-execution-1", attempt=2) == 1
+    assert (relay.calls("call-execution-1"), relay.calls("call-execution-2"), relay.calls("other")) == (3, 1, 0)
 
 
 def test_a_call_while_no_episode_runs_is_refused_never_forwarded_unlabelled(relay, trainer, call_file) -> None:

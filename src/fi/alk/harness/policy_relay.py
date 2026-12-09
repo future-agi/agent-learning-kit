@@ -20,6 +20,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 EPISODE_HEADER = "X-FI-Episode-Id"
+ATTEMPT_HEADER = "X-FI-Attempt-Number"
+CALL_SEQ_HEADER = "X-FI-Call-Seq"
 # The agent's client calls `<base>/chat/completions` with a base that ends in `/v1`, as OpenAI's does; the trainer's
 # base URL stands for that `/v1`.
 _PREFIX = "/v1"
@@ -31,6 +33,8 @@ _DROPPED_REQUEST = frozenset(
         "host",
         "authorization",
         EPISODE_HEADER.lower(),
+        ATTEMPT_HEADER.lower(),
+        CALL_SEQ_HEADER.lower(),
         "content-length",
         "transfer-encoding",
         "connection",
@@ -58,7 +62,8 @@ class PolicyRelay:
         self._call_file = call_file
         self._timeout = timeout if timeout is not None else _call_seconds()
         self._token = secrets.token_hex(24)
-        self._calls: Counter[str] = Counter()
+        self._calls: Counter[tuple[str, int]] = Counter()
+        self._sequences: Counter[tuple[str, int]] = Counter()
         self._lock = threading.Lock()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(self))
         self.server.daemon_threads = True
@@ -73,20 +78,47 @@ class PolicyRelay:
         `OPENAI_API_BASE`. The key is this relay's local token, never the trainer's."""
         return {"OPENAI_BASE_URL": self.url, "OPENAI_API_BASE": self.url, "OPENAI_API_KEY": self._token}
 
-    def calls(self, episode: str) -> int:
-        """How many calls this relay forwarded for `episode`."""
+    def calls(self, episode: str, attempt: int | None = None) -> int:
+        """How many calls this relay forwarded for `episode` (or a specific `attempt`)."""
         with self._lock:
-            return self._calls[episode]
+            if attempt is not None:
+                return self._calls[(episode, attempt)]
+            return sum(count for (ep, _), count in self._calls.items() if ep == episode)
 
-    def episode(self) -> str | None:
+    def episode_attempt(self) -> tuple[str, int] | None:
         try:
-            return self._call_file.read_text(encoding="utf-8").strip() or None
+            raw = self._call_file.read_text(encoding="utf-8")
         except OSError:
             return None
+        lines = raw.splitlines()
+        if not lines:
+            return None
+        episode = lines[0].strip()
+        if not episode:
+            return None
+        if len(lines) >= 2 and lines[1].strip():
+            try:
+                attempt = int(lines[1].strip())
+            except ValueError:
+                return None
+            if attempt < 1:
+                return None
+        else:
+            attempt = 1
+        return episode, attempt
 
-    def count(self, episode: str) -> None:
+    def episode(self) -> str | None:
+        pair = self.episode_attempt()
+        return pair[0] if pair is not None else None
+
+    def next_sequence(self, episode: str, attempt: int = 1) -> int:
         with self._lock:
-            self._calls[episode] += 1
+            self._sequences[(episode, attempt)] += 1
+            return self._sequences[(episode, attempt)]
+
+    def count(self, episode: str, attempt: int = 1) -> None:
+        with self._lock:
+            self._calls[(episode, attempt)] += 1
 
     def close(self) -> None:
         self.server.shutdown()
@@ -118,15 +150,19 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
             if self.headers.get("transfer-encoding"):
                 self._refuse(411, "length_required", "send the request body with a content-length")
                 return
-            episode = relay.episode()
-            if episode is None:
+            pair = relay.episode_attempt()
+            if pair is None:
                 self._refuse(409, "no_episode", "no episode is running in this world, so the call is not forwarded")
                 return
+            episode, attempt = pair
+            seq = relay.next_sequence(episode, attempt)
             size = int(self.headers.get("content-length") or 0)
             body = self.rfile.read(size) if size else b""
             headers = {key: value for key, value in self.headers.items() if key.lower() not in _DROPPED_REQUEST}
             headers["Authorization"] = f"Bearer {relay._api_key}"
             headers[EPISODE_HEADER] = episode
+            headers[ATTEMPT_HEADER] = str(attempt)
+            headers[CALL_SEQ_HEADER] = str(seq)
             headers["Content-Length"] = str(len(body))
             connection_type = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
             upstream = connection_type(target.hostname, target.port, timeout=relay._timeout)
@@ -137,7 +173,7 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                 upstream.close()
                 self._refuse(502, "policy_unreachable", "the trainer's endpoint could not be reached")
                 return
-            relay.count(episode)  # the call reached the trainer, whatever it answered
+            relay.count(episode, attempt)  # the call reached the trainer, whatever it answered
             try:
                 self.send_response(answer.status, answer.reason)
                 for key, value in answer.getheaders():
@@ -171,4 +207,4 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-__all__ = ["EPISODE_HEADER", "PolicyRelay"]
+__all__ = ["ATTEMPT_HEADER", "CALL_SEQ_HEADER", "EPISODE_HEADER", "PolicyRelay"]

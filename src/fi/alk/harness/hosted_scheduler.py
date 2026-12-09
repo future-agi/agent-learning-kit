@@ -1330,10 +1330,17 @@ class WorldPool:
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
 
-    def policy_calls(self, episode: str) -> int | None:
+    def policy_calls(self, episode: str, attempt: int | None = None) -> int | None:
         """RL path B: the model calls the trainer's relay forwarded for `episode`; None when the run has none."""
         counter = getattr(self._provisioner, "policy_calls", None)
-        return counter(episode) if counter is not None else None
+        if counter is None:
+            return None
+        if attempt is not None:
+            try:
+                return counter(episode, attempt)
+            except TypeError:
+                pass
+        return counter(episode)
 
     def last_reset_ms(self, world_index: int) -> int | None:
         """Duration in milliseconds of the most recent reset+readiness check for `world_index`."""
@@ -2056,14 +2063,18 @@ def _skipped_receipt(scenario: Scenario) -> ResultReceipt:
     )
 
 
-def _write_call_file(path: Path, call_execution_id: str | None) -> Path | None:
+def _write_call_file(
+    path: Path, call_execution_id: str | None, attempt: int = 1
+) -> Path | None:
     _remove_call_file(path)
     if not call_execution_id:
         return None
+    if attempt < 1:
+        raise ValueError(f"attempt must be >= 1, got {attempt}")
     staged = path.with_name(f".{path.name}.tmp")
     try:
         staged.unlink(missing_ok=True)
-        staged.write_text(call_execution_id, encoding="utf-8")
+        staged.write_text(f"{call_execution_id}\n{attempt}", encoding="utf-8")
         staged.chmod(0o444)
         os.replace(staged, path)
     except OSError as exc:
@@ -2858,7 +2869,9 @@ class HostedScheduler:
             episode = getattr(scenario, "call_execution_id", None)
             # A retry reuses the call execution, so the relay's count still holds the attempts before this one.
             policy_calls_before = self._pool.policy_calls(episode) if episode else None
-            call_file = _write_call_file(self._pool.call_file(world_index), episode)
+            call_file = _write_call_file(
+                self._pool.call_file(world_index), episode, attempt=attempt
+            )
             try:
                 try:
                     world = await self._world_factory.create(runtime, rng=rng)

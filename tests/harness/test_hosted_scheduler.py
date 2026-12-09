@@ -4682,8 +4682,10 @@ def test_a_previous_calls_file_never_survives_into_the_next_call(
 
     path.write_text("call-1", encoding="utf-8")
     assert hs._write_call_file(path, "call-2") == path
-    assert path.read_text(encoding="utf-8") == "call-2"
+    assert path.read_text(encoding="utf-8") == "call-2\n1"
     assert path.stat().st_mode & 0o777 == 0o444
+    assert hs._write_call_file(path, "call-2", attempt=2) == path
+    assert path.read_text(encoding="utf-8") == "call-2\n2"
 
 
 class _FirstCreateFails:
@@ -4769,7 +4771,7 @@ def test_call_file_written_before_setup_and_removed_after_each_scenario(
         if case == "cancelled":
             run = asyncio.create_task(scheduler.run(scenarios))
             await asyncio.wait_for(in_call.wait(), timeout=5.0)
-            assert set(_call_files(tmp_path).values()) == {("call-1", 0o444)}
+            assert set(_call_files(tmp_path).values()) == {("call-1\n1", 0o444)}
             run.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await run
@@ -4788,7 +4790,8 @@ def test_call_file_written_before_setup_and_removed_after_each_scenario(
                 assert seen_at_setup == [{}]
             else:
                 world = f"w{receipt.world_index}"
-                assert seen_at_setup == [{world: ("call-1", 0o444)}]
+                expected_attempt = 2 if case == "retried" else 1
+                assert seen_at_setup == [{world: (f"call-1\n{expected_attempt}", 0o444)}]
             if case == "retried":
                 assert receipt.scenario_attempt == 2
 
