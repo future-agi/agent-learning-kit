@@ -6188,6 +6188,7 @@ def spawn_world(
                     credentials=context.credentials,
                     prober=context.prober,
                 )
+        sync_world_surface_routes(context, world_index, endpoints)
     except BaseException as exc:
         # N4, p6-review-r2 (MAJOR): a `depends_on_timeout`/`spawn_failed` partway through this
         # world's own process list used to drop every ALREADY-spawned process of the SAME world on
@@ -6197,7 +6198,6 @@ def spawn_world(
         # to the exception so the caller can publish/terminate it instead.
         exc.partial_handles = handles  # type: ignore[attr-defined]
         raise
-    sync_world_surface_routes(context, world_index, endpoints)
     return WorldSpawnResult(handles=handles, endpoints=endpoints)
 
 

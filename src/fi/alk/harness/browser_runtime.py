@@ -683,6 +683,8 @@ def _world_desktop_environment(
         env.update(adopted_shim.environment())
     if cfg.first_page:
         env["BROWSER_FIRST_PAGE"] = canonical_site_url(cfg.first_page, host_aliases)
+    elif getattr(desktop, "first_page", None):
+        env["BROWSER_FIRST_PAGE"] = desktop.first_page
     return env
 
 

@@ -660,6 +660,8 @@ class DesktopSession:
         xterm = shutil.which("xterm")
         if not xterm:
             return
+        term_env = self._x11_env(daemon=False)
+        term_env["HISTFILE"] = "/dev/null"
         try:
             self._terminal_proc = subprocess.Popen(
                 [
@@ -677,7 +679,7 @@ class DesktopSession:
                     "-lc",
                     'cd "$HOME" && ls -la; exec bash',
                 ],
-                **self._popen_kwargs(self._x11_env(daemon=False)),
+                **self._popen_kwargs(term_env),
             )
         except OSError as exc:
             logger.warning("desktop: xterm launch skipped: %s", exc)
