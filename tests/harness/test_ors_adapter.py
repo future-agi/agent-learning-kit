@@ -820,3 +820,25 @@ def test_ors_step_limit_door_episode_closed_finishes_and_retries_cleanly() -> No
 
     retried = _result(_call(session, name="refund", arguments={"order_id": "o1"}, task_id="a2"))["output"]
     assert retried == second
+
+
+def test_ors_customer_done_episode_closed_returns_episode_finished() -> None:
+    from fi.alk.harness.episode_driver import EndReason
+
+    door = _Door()
+    store = SessionStore()
+    session = _new(store)
+    episode = Episode(
+        episode_id="ep-customer-closed",
+        prompt="Refund.",
+        door=door,  # type: ignore[arg-type]
+        catalogue=_Catalogue(),
+        step_limit=4,
+    )
+    create_episode(session, episode)
+    episode._stop(EndReason.CUSTOMER_DONE)
+
+    out = _result(_call(session, name="look_up_order", arguments={"order_id": "o1"}, task_id="a1"))
+    assert out["ok"] is False
+    assert out["reason"] == "episode_finished"
+    assert session.finished is False

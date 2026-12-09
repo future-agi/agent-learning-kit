@@ -1954,17 +1954,32 @@ def test_database_clone_checks_use_the_lane_count(tmp_path, monkeypatch):
 
 def test_drivable_tools_error_warns_and_does_not_fail_validation(tmp_path, monkeypatch, caplog):
     import logging
-    from fi.alk.harness import tool_certification
+    from fi.alk.harness import authoring_entrypoint, authoring_runtime_validation, tool_certification
+
+    recorded = []
+    real_outcome = authoring_runtime_validation.ValidationOutcome
+
+    def _capture(count, drivable=None):
+        outcome = real_outcome(count, drivable)
+        recorded.append(outcome)
+        return outcome
 
     def _boom(*args, **kwargs):
         raise RuntimeError("toolbox probe failed")
 
+    monkeypatch.setattr(authoring_runtime_validation, "ValidationOutcome", _capture)
     monkeypatch.setattr(tool_certification, "drivable_tools", _boom)
     with caplog.at_level(logging.WARNING):
         clones = _validate_with_stubs(tmp_path, monkeypatch)
 
     assert sorted(set(clones)) == ["lane0", "lane1", "lane2"]
-    assert "Could not compute drivable tools for rl-serve.json: RuntimeError: toolbox probe failed" in caplog.text
+    assert len(recorded) == 1
+    assert recorded[0].drivable is None
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+    stale = tmp_path / "authoring" / authoring_entrypoint.RL_SERVE_FILE
+    stale.write_text('{"stale": true}\n', encoding="utf-8")
+    authoring_entrypoint._write_rl_serve_data(tmp_path / "authoring", recorded[0].drivable)
+    assert not stale.exists()
 
 
 @pytest.mark.parametrize(
