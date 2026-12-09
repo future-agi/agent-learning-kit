@@ -207,6 +207,34 @@ def secret_read_rules() -> list[str]:
     ]
 
 
+# The test harness's own code in a sandbox: its installed package, the source overlay a deployment may run it from,
+# and the sandbox's control programs. None of it is the agent under test, and reading it only teaches a builder to
+# argue with its gates (TH-13978). The agent's code, its dependencies and the build's workspace stay readable.
+INTERNAL_GLOBS: tuple[str, ...] = ("**/site-packages/fi/alk", "**/alk-src/fi", "**/usr/local/bin/e2b-*")
+_INTERNAL_PATHS = re.compile("|".join(_glob_pattern(glob) for glob in INTERNAL_GLOBS))
+# The folders whose search would walk into that code.
+_INTERNAL_ROOTS = re.compile(r"^/(opt|opt/alk-venv|work/alk-src|usr|usr/local|usr/local/bin)/?$")
+INTERNAL_REFUSAL = (
+    "That is the test harness's own code, not the agent's, and it is not part of this build. Work from the "
+    "agent's source and your tools' messages; when a tool keeps refusing something you cannot change, stop and "
+    "tell the person what blocks you."
+)
+
+
+def internal_read_rules() -> list[str]:
+    """Claude Code's Read deny rules for the harness's own code, anchored like `secret_read_rules`, so its Grep and
+    Glob skip it wherever a search starts."""
+    return [f"Read(//{glob})" for glob in INTERNAL_GLOBS]
+
+
+def internal_path(raw: str, cwd: Path | None = None) -> bool:
+    """Whether a path leads into the harness's own code, or a search rooted there would walk into it."""
+    resolved = os.path.realpath(_resolved(raw, cwd or Path.cwd()))
+    return bool(
+        _INTERNAL_PATHS.search(raw) or _INTERNAL_PATHS.search(resolved) or _INTERNAL_ROOTS.match(resolved)
+    )
+
+
 # A search rooted here would reach into where credentials live.
 _SECRET_ROOTS = re.compile(r"^/(proc|run/futureagi|run/secrets)/")
 SECRET_REFUSAL = (

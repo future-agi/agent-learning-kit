@@ -67,7 +67,7 @@ from ..call_actor import (
     scenarios_using,
 )
 from ..checks import reference_of, run_check, run_world_check
-from ..contract import AgentContract, is_data_free_conversation
+from ..contract import AgentContract, holds_no_business_state
 from ..seed_rows import only_seed_rows, primary_key
 from ..source_folder import agent_scope, contract_folder, in_agent_scope
 from ..simulator import (
@@ -2328,7 +2328,7 @@ def world_tools(
         )
         if (
             (
-                is_data_free_conversation(contract)
+                holds_no_business_state(contract)
                 or external_runtime
                 or native_runtime
                 or runtime_only
@@ -2406,7 +2406,7 @@ def world_tools(
         else:
             own = (
                 "\nWorld-data checks are not applicable to this empty conversational world."
-                if is_data_free_conversation(contract)
+                if holds_no_business_state(contract)
                 and not world.state()
                 and not world.handlers
                 else "\nNo world checks of your own yet. Add them with add_world_check."
@@ -2469,7 +2469,7 @@ def world_tools(
             return refusal
         data_free = (
             (
-                is_data_free_conversation(contract)
+                holds_no_business_state(contract)
                 or external_runtime
                 or native_runtime
                 or runtime_only

@@ -2283,6 +2283,13 @@ def is_data_free_conversation(contract: AgentContract) -> bool:
 
     Callers must also inspect the actual world; this claim alone is not a runtime exemption.
     """
+    return bool(contract.conversational and holds_no_business_state(contract))
+
+
+def holds_no_business_state(contract: AgentContract) -> bool:
+    """Whether the contract names no tool, dependency, schema, base data or data store: nothing a world could
+    hold for the agent, whether or not it converses (a crew that turns one request into a file is not
+    conversational, and has no more state than a chat agent)."""
     store = (
         contract.data_store.model_dump(exclude_defaults=True)
         if contract.data_store
@@ -2290,16 +2297,13 @@ def is_data_free_conversation(contract: AgentContract) -> bool:
     )
     if store.get("kind") in {"", "none", "in_process"}:
         store.pop("kind", None)
-    return bool(
-        contract.conversational
-        and not (
-            contract.tools
-            or contract.tool_entrypoints
-            or contract.dependencies
-            or contract.data_schema
-            or contract.base_environment
-            or store
-        )
+    return not (
+        contract.tools
+        or contract.tool_entrypoints
+        or contract.dependencies
+        or contract.data_schema
+        or contract.base_environment
+        or store
     )
 
 

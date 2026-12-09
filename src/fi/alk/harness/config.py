@@ -18,7 +18,7 @@ from typing import Any, Iterable, Mapping
 from fi import agentcc
 
 from .backends import SessionSpec, resolve
-from .backends.files import SECRET_REFUSAL, above_secrets, secret_path
+from .backends.files import INTERNAL_REFUSAL, SECRET_REFUSAL, above_secrets, internal_path, secret_path
 
 # The first backend's default, kept importable because callers and tests name it. The model a
 # run actually gets comes from chosen_model, which asks the selected backend.
@@ -340,6 +340,8 @@ def secret_refusal(tool: str, arguments: dict[str, Any], cwd: str | None = None)
         return SECRET_REFUSAL
     if tool in ("Grep", "Glob") and any(above_secrets(one, base) for one in paths):
         return SECRET_REFUSAL
+    if tool in ("Read", "Grep", "Glob") and any(internal_path(one, base) for one in [*paths, pattern] if one):
+        return INTERNAL_REFUSAL
     return ""
 
 

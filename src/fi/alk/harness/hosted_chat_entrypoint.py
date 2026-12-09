@@ -95,6 +95,28 @@ _RANGES = {
 _NOT_MESSAGES = {"interrupt", "cancel_operation", "user_response", "approval"}
 _PENDING_QUESTION = ".futureagi-pending-question.json"
 _BUILD_FINISHED = ".futureagi-build-finished.json"
+# finish_build refusing the same things this many times, with nothing in the environment changed in between, ends
+# the build with those things as its blocker: each further attempt costs a full re-prove and changes nothing.
+_FINISH_REFUSALS_BEFORE_STOP = 3
+
+
+# What the chat shows of a tool's result is for the person: the harness's own instructions, its install
+# paths and a tool host's wrapping of an error stay in the sandbox's logs and the model's transcript.
+_HOOK_ERROR = re.compile(r"PreToolUse:\w+ hook error:\s*")
+_TOOL_ERROR_TAGS = re.compile(r"</?tool_use_error>")
+_INTERNAL_PATH = re.compile(
+    r"(?:/opt/alk-venv|/work/alk-src|/home/svc-control|/usr/local/bin/e2b-)[^\s'\"`)\]]*"
+)
+_SKILL_NAME = re.compile(r"^name:\s*(\S+)", re.MULTILINE)
+
+
+def _result_for_the_person(tool: str, said: str) -> str:
+    """A tool result as the chat shows it: a skill read is named, not quoted."""
+    if tool == "read_skill":
+        named = _SKILL_NAME.search(said or "")
+        return f"Read the {named.group(1)} guidance." if named else "Read the build guidance."
+    shown = _TOOL_ERROR_TAGS.sub("", _HOOK_ERROR.sub("", said or ""))
+    return _INTERNAL_PATH.sub("[harness internals]", shown)
 
 
 def _sealed_v2(manifest: Path) -> bool:
@@ -967,6 +989,9 @@ class HostedChatRuntime:
         self._last_progress: Any = None
         self._last_finish_progress = 0.0
         self._idle_turns = 0
+        # finish_build's last refusal (the environment it saw and what it said was missing) and how often in a row.
+        self._finish_refused: tuple[str, tuple[str, ...]] | None = None
+        self._finish_refusals = 0
         self._after_saved_guard = StepGuard("environment seal")
         self._reseal_guard = StepGuard("scenario reseal")
         self._composition_seal_guard = StepGuard("composition seal")
@@ -1833,6 +1858,13 @@ class HostedChatRuntime:
             schema({"force": bool}, []),
         )
         async def save_changes(args: dict[str, Any]) -> dict[str, Any]:
+            if self._control_only() and not self._side_chat():
+                # While building, the bundle is the build's own (sealed by finish_build), not a published
+                # environment a chat edit reseals: resealing it here fails on its schema and teaches nothing.
+                return text(
+                    "Nothing is saved by hand while the environment is being built: finish_build checks, seals "
+                    "and saves it. Call finish_build when the build is complete."
+                )
             result = await self._save_changes(force=bool(args.get("force")))
             return text(result, error=not result.get("applied"))
 
@@ -1980,7 +2012,7 @@ class HostedChatRuntime:
                 except ReleaseError as exc:
                     missing = [str(exc)]
             if missing:
-                return text("Not finished:\n- " + "\n- ".join(missing[:60]), error=True)
+                return text(await self._refuse_finish(missing), error=True)
             # The bundle is sealed from the world as it is now, after every change made during the build.
             try:
                 await run_blocking_with_progress(
@@ -2043,6 +2075,41 @@ class HostedChatRuntime:
         if self._control_only():
             tools.append(finish_build)
         return tool_server(name="platform", version="0.1.0", tools=tools)
+
+    async def _refuse_finish(self, missing: list[str]) -> str:
+        """finish_build's refusal. The same refusal over an unchanged environment is counted, and at
+        _FINISH_REFUSALS_BEFORE_STOP the build ends with what is missing as its blocker instead of being
+        re-proved again: the refusal is never waived, only stopped from repeating."""
+        listed = "\n- ".join(missing[:60])
+        seen = (await asyncio.to_thread(self._environment_fingerprint), tuple(missing[:60]))
+        self._finish_refusals = self._finish_refusals + 1 if seen == self._finish_refused else 1
+        self._finish_refused = seen
+        if self._finish_refusals < _FINISH_REFUSALS_BEFORE_STOP:
+            return "Not finished:\n- " + listed
+        try:
+            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
+        except ValueError:
+            stage = HarnessStage.GENERATING_SCENARIOS
+        message = (
+            f"The build stopped: finish_build refused it {self._finish_refusals} times in a row for the same "
+            "reasons with nothing changed in between. Still missing: " + "; ".join(missing[:5])
+            + ("; and more" if len(missing) > 5 else "")
+        )
+        write_failure_file(
+            HarnessFailure(
+                domain=FailureDomain.ENVIRONMENT,
+                stage=stage,
+                code="build_finish_blocked",
+                message=message[:2000],
+            ),
+            self.workspace,
+        )
+        print(f"build_finish_blocked refusals={self._finish_refusals} missing={missing[:60]!r}", file=sys.stderr, flush=True)
+        return (
+            "Not finished, and the build has now stopped: this is the same refusal as the last "
+            f"{self._finish_refusals - 1} times, with nothing changed in between. Do not call finish_build again. "
+            "Tell the person, in one short message, what is still missing:\n- " + listed
+        )
 
     def _note_health(self, problems: str) -> None:
         self._last_health = problems
@@ -3662,7 +3729,7 @@ class HostedChatRuntime:
                         function_call_id=call_id or None,
                         payload={
                             "tool": tool,
-                            "text": _redact(event.text),
+                            "text": _redact(_result_for_the_person(tool, str(event.text or ""))),
                             "is_error": failed,
                         },
                     )
