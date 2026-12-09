@@ -312,22 +312,26 @@ def _checked_contract(
 def _build_writes_the_interface(
     runtime: Runtime | None, source_root: Path | None, subfolder: str | None
 ) -> bool:
-    """Whether the build writes the chat interface this runtime leaves out, so the reading is
-    not asked for one. Today that is `adk web` serving the one app its folder holds: the
-    source holds no interface to find for it. The build decides, so the two can't disagree."""
+    """Whether the build seals a framework server's own interface for this runtime (`server_runtime`:
+    `adk web`, `langgraph dev`), so the reading is not asked for one. The seal asks the same function."""
     if source_root is None or runtime is None or not runtime.command:
         return False
     if runtime.interface is not None and runtime.interface.kind:
         return False
-    from .framework_servers import _adk_web_interface, _is_adk_web_command
+    from .framework_servers import (
+        _is_adk_web_command,
+        _is_langgraph_server_command,
+        server_runtime,
+    )
 
+    command = list(runtime.command)
     # Asked of the command alone first, so no other command costs a lookup on disk.
-    if not _is_adk_web_command(list(runtime.command)):
+    if not (_is_adk_web_command(command) or _is_langgraph_server_command(command)):
         return False
     try:
         with path_lookup_budget():
             bound = bind_runtime(runtime.model_dump(), source_root, subfolder)
-            return _adk_web_interface(Path(source_root), dict(bound or {})) is not None
+            return server_runtime(Path(source_root), dict(bound or {})) is not None
     except (OSError, RuntimeError, ValueError, SubfolderNotFound, PathLookupsSpent):
         # A folder or workdir that can't be bound is refused on its own line further on.
         return False

@@ -4,6 +4,10 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- `fi.alk.harness.process_diagnostics.source_secret_masks` no longer fails with `IsADirectoryError` (and no longer
+  leaks the open file descriptor) on a listed name that links to a folder. It now walks into the linked folder
+  under the link's name, so files such as `.aws -> config/aws` -> `.aws/credentials` stay masked and
+  runtime-repair diagnostics are no longer withheld.
 - `Runtime` validation and `submit_contract` now reject `execution: "native"` paired with a non-empty
   `runtime.dockerfile` (`runtime_selection_conflict`), and the `submit_contract` schema clarifies that
   `runtime.dockerfile` is only for `execution=auto`.
