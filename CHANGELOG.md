@@ -4,6 +4,19 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Hosted authoring tools (`finish_build`, `check_health`, `prove_scenarios`, `submit_scenario`, `edit_scenario`,
+  `add_sub_goal`, `report_update`, composition/environment sealing) now run blocking proof and health checks in worker
+  threads via `fi.alk.harness.progress.run_blocking_with_progress` with bounded per-call budgets and periodic
+  keepalives so long builds (>600 s) stay responsive and refresh the stage idle timer without hiding hung steps.
+  Concurrent `proofs.json` and `written.jsonl` writes across parallel slice writers are now serialized with locks.
+- `set_modality` now refuses in a build that started from the agent's reading (the seeded contract), so the
+  build cannot switch between voice and chat after the platform read the agent. Read the agent again to change
+  its type. Asking for the type the contract already has still says so.
+- New async trainer SDK (`fi.alk.trainer_async`) and trainer adapters for TRL 1.19, veRL 0.9 and the Tinker cookbook
+  0.8 (`fi.alk.trainer_adapters`, extras `trainer-trl`, `trainer-verl`, `trainer-tinker`). An ungraded or lost
+  episode never moves an update. Each adapter caps its live sessions per process. The organisation's 20 live sessions
+  are shared with test evaluations, which use up to 8 by default, so training gets 12 while evaluations use their
+  default 8; veRL splits those 12 across its agent-loop workers by default.
 - Evaluation calls (`Evaluator.evaluate`) now read a stopped batch directly from `completed_results` and `failed_index` in the response body regardless of HTTP status, keeping finished items without resending the batch and always returning one result per input item; HTTP 400 responses are no longer retried, while 500 responses without completed results are still retried. `BatchRunResult` now exposes an optional `stopped_status_code: Optional[int] = None` field holding the HTTP status of a response that stopped a batch partway, and `EvalResult` now exposes optional `skipped_step` and `refusal_code` fields reported by the API. For `EvalDelegateScanner`, a 500 response carrying a graded row now decides by that row's verdict where `fail_open` decided before: a `"Failed"` row now blocks even with `fail_open=True`, and a `"Passed"` row now passes even with `fail_open=False`.
 - `Protect.protect` reports a check that did not run as `"failed"` with a `refusals` entry instead of `"passed"`:
   a rule check that times out, runs out of the time budget (`timeout=0` included), raises, or gets no readable
@@ -698,6 +711,11 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   id, `list_drafts` applies `to:`/`cc:`/`bcc:`/`subject:` and refuses other
   operators, and the Slack timeout criteria accept the channel read-back route
   (`tests/harness/test_mcp_capability_handlers.py`).
+- Agent discovery no longer takes a `pyproject.toml` that holds only tool settings (such as `[tool.pyright]`,
+  `[tool.ruff]` or a `[tool.uv.workspace]` root with no `[project]`) as a project. A subfolder agent with no project
+  file of its own now stays in its folder instead of claiming the repository root and the environment variables
+  of unrelated projects. A `pyproject.toml` with `[project]`, `[build-system]` or a packaging backend's `[tool.*]`
+  table still counts, as does one that is empty, unreadable or too large to inspect.
 
 ## v1.0.0-rc.1 — 2026-06-10
 

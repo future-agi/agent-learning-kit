@@ -118,14 +118,28 @@ _JSON_TYPES: dict[str, tuple[type, ...]] = {
 }
 
 
+def _omit_optional_nulls(
+    schema: Mapping[str, Any], arguments: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Drop ``None`` on non-required arguments so JSON ``null`` acts as omitted, while
+    preserving ``None`` on required arguments so schema validation still refuses them."""
+    required = set(schema.get("required") or ())
+    return {
+        name: value
+        for name, value in arguments.items()
+        if value is not None or name in required
+    }
+
+
 def argument_problem(tool: PublicTool, arguments: Mapping[str, Any]) -> str | None:
     """What is wrong with the arguments against the tool's published schema, in words a model can
     act on, or None. Only the shape the release itself publishes is checked, never world state."""
     schema = tool.input_schema or {}
-    missing = [name for name in schema.get("required") or () if name not in arguments]
+    cleaned = _omit_optional_nulls(schema, arguments)
+    missing = [name for name in schema.get("required") or () if name not in cleaned]
     if missing:
         return f"{tool.name!r} needs the argument {', '.join(missing)}"
-    for name, value in arguments.items():
+    for name, value in cleaned.items():
         wanted = str(
             ((schema.get("properties") or {}).get(name) or {}).get("type") or ""
         )
@@ -135,11 +149,9 @@ def argument_problem(tool: PublicTool, arguments: Mapping[str, Any]) -> str | No
             not isinstance(value, kinds)
             or (isinstance(value, bool) and wanted != "boolean")
         ):
-            if value is None:
-                continue
             return f"{tool.name!r} argument {name} must be {'an' if wanted[0] in 'aeiou' else 'a'} {wanted}"
     # Anything deeper the schema states (an object's own fields, an enum, a list's items).
-    if problems := value_problems(dict(schema), dict(arguments)):
+    if problems := value_problems(dict(schema), cleaned):
         return f"{tool.name!r} arguments do not fit its schema: {'; '.join(problems)}"
     return None
 
@@ -200,6 +212,8 @@ class PublicObservation:
     sequence: int = 0
     closed: bool = False
     end_reason: EndReason | None = None
+    # The published tool the agent speaks to the participant through; None when there is no conversation.
+    speech_tool: str | None = None
 
 
 class ToolCatalogue(Protocol):
@@ -299,6 +313,7 @@ class Episode:
             sequence=self._sequence,
             closed=self._closed,
             end_reason=self._end_reason,
+            speech_tool=self.speech_tool if self.customer is not None else None,
         )
 
     def step(
@@ -317,7 +332,7 @@ class Episode:
                     f"episode {self.episode_id} stopped accepting actions"
                     f" ({_public_end(self._end_reason)})"
                 )
-            self._reject_unpublished(tool, arguments or {})
+            cleaned = self._reject_unpublished(tool, arguments or {})
             if self.step_limit is not None and self._sequence >= self.step_limit:
                 # Truncation is the episode's end, not a tool error: the trainer must be able to
                 # tell "I ran out of steps" from "the world refused me".
@@ -325,11 +340,11 @@ class Episode:
                 raise EpisodeClosed(f"episode {self.episode_id} reached its step limit")
             self._sequence += 1
             sequence = self._sequence
-            call = self._call_for(tool, arguments or {}, action_id)
+            call = self._call_for(tool, cleaned, action_id)
             outcome = self.door.enter(call)
             receipt = self._receipt(action_id, sequence, tool, call.action, outcome)
             if self.customer is not None and tool == self.speech_tool and receipt.public.ok:
-                receipt = self._customer_replies(receipt, str((arguments or {}).get("message", "")))
+                receipt = self._customer_replies(receipt, str(cleaned.get("message", "")))
         return receipt
 
     def say(self, *, action_id: str, tool: str, message: str) -> StepReceipt:
@@ -435,11 +450,12 @@ class Episode:
             self._stop(EndReason.STEP_LIMIT)
         return replace(receipt, public=replace(public, output=output))
 
-    def _reject_unpublished(self, tool: str, arguments: Mapping[str, Any]) -> None:
+    def _reject_unpublished(self, tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         """Refuse anything the release does not publish, before the world is touched.
 
         Validating here rather than in the world is what keeps SQL, workspace access, reset and
         the actor roster unreachable: none of them is a published tool, so none can be named.
+        Returns the arguments with ``None`` on optional fields omitted.
         """
         published = {one.name: one for one in self.catalogue.published()}
         declared = published.get(tool)
@@ -451,9 +467,11 @@ class Episode:
                 raise ToolNotPermitted(
                     f"{tool!r} does not declare the argument(s) {', '.join(unknown)}"
                 )
-        problem = argument_problem(declared, arguments)
+        cleaned = _omit_optional_nulls(declared.input_schema or {}, arguments)
+        problem = argument_problem(declared, cleaned)
         if problem:
             raise ToolNotPermitted(problem)
+        return cleaned
 
     def _call_for(self, tool: str, arguments: Mapping[str, Any], action_id: str) -> ToolCall:
         """The world call for one action, with identity this layer vouches for.

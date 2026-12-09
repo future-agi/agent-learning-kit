@@ -94,7 +94,28 @@ _MODULE_PATH_MAX = 4_096
 _STRENGTH = {"framework": 3, "graph": 2, "agent_py": 1, "client": 0, "model": 0}
 # A file that only talks to a model: listed unless a stronger agent shares its project.
 _WEAKEST = frozenset({"client", "model"})
-_PROJECT_FILES = ("pyproject.toml", "requirements.txt", "setup.py")
+_PYPROJECT = "pyproject.toml"
+_PROJECT_FILES = (_PYPROJECT, "requirements.txt", "setup.py")
+# The largest pyproject.toml inspected to tell a project manifest from a tool-only config
+# (for example `[tool.pyright]` or `[tool.ruff]` at a monorepo root), and the most bytes of
+# pyproject.toml files inspected in one walk. Past either cap, a pyproject.toml still counts.
+_PYPROJECT_BYTES = 256 * 1024
+_PYPROJECTS_BYTES = 4 * 1024 * 1024
+_PYPROJECT_PROJECT_KEYS = ("project", "build-system")
+_PYPROJECT_PROJECT_TOOLS = frozenset(
+    {
+        "flit",
+        "hatch",
+        "maturin",
+        "meson-python",
+        "pdm",
+        "pixi",
+        "poetry",
+        "rye",
+        "scikit-build",
+        "setuptools",
+    }
+)
 _PACKAGE_FILE = "package.json"
 _TEMPLATES = (".env.example", ".env.sample", ".env.template")
 # The setting names an SDK reads for itself when the code passes no value, so the customer's
@@ -339,6 +360,38 @@ def _tuple(items: int) -> int:
 def _held_names(names: Iterable[str]) -> int:
     """Names kept in a set or a dict, each with its entry."""
     return sum(_ENTRY + _text(name) for name in names)
+
+
+def _held_package_dirs(folder: str, found: tuple[tuple[tuple[str, ...], str], ...]) -> int:
+    return (
+        _ENTRY
+        + _text(folder)
+        + _tuple(len(found))
+        + sum(
+            _tuple(2) + _tuple(len(prefix)) + sum(map(_text, prefix)) + _text(target)
+            for prefix, target in found
+        )
+    )
+
+
+def _package_dirs(data: bytes) -> tuple[tuple[tuple[str, ...], str], ...]:
+    import tomllib
+
+    document = tomllib.loads(data.decode("utf-8-sig"))
+    tool = document.get("tool")
+    setuptools = tool.get("setuptools") if isinstance(tool, dict) else None
+    mapping = setuptools.get("package-dir") if isinstance(setuptools, dict) else None
+    if not isinstance(mapping, dict):
+        return ()
+    found: list[tuple[tuple[str, ...], str]] = []
+    for name, folder in list(mapping.items())[:_NAMES_PER_FILE]:
+        if not isinstance(name, str) or not isinstance(folder, str) or folder.startswith("/"):
+            continue
+        target = posixpath.normpath(folder) if folder else "."
+        if target == ".." or target.startswith("../"):
+            continue
+        found.append((tuple(name.split(".")) if name else (), "" if target == "." else target))
+    return tuple(sorted(found, key=lambda pair: -len(pair[0])))
 
 
 def _joined(path: str, facts: _Facts) -> bool:
@@ -854,6 +907,27 @@ def _script_names(data: bytes) -> set[str]:
     return names
 
 
+def _is_project_pyproject(data: bytes) -> bool:
+    """Whether ``data`` from a ``pyproject.toml`` declares a Python project rather than only
+    repo-wide tool settings (such as ``[tool.pyright]``, ``[tool.ruff]``, ``[tool.pytest]``, or
+    a ``[tool.uv.workspace]`` root with no ``[project]``). Empty or unreadable files still count
+    as projects so a broken or stub manifest never drops a project's folder."""
+    if not data.strip():
+        return True
+    try:
+        import tomllib
+
+        document = tomllib.loads(data.decode("utf-8-sig"))
+    except (ImportError, ValueError, RecursionError):
+        return True
+    if not isinstance(document, dict) or not document:
+        return True
+    if any(isinstance(document.get(key), dict) for key in _PYPROJECT_PROJECT_KEYS):
+        return True
+    tool = document.get("tool")
+    return isinstance(tool, dict) and any(key in _PYPROJECT_PROJECT_TOOLS for key in tool)
+
+
 class _Projects:
     """Which folders hold a project file, and each folder's nearest project, looked up once per
     folder. ``charge`` counts each entry before it is kept."""
@@ -866,6 +940,19 @@ class _Projects:
         self._charge = charge
         self._file: dict[str, str | None] = {}
         self._nearest: dict[str, str | None] = {}
+        self._pyproject_bytes = 0
+
+    def _pyproject_is_project(self, path: str) -> bool:
+        if self._pyproject_bytes >= _PYPROJECTS_BYTES:
+            return True
+        try:
+            data = _read_file(path, _PYPROJECT_BYTES + 1)
+        except OSError:
+            return True
+        self._pyproject_bytes += len(data)
+        if len(data) > _PYPROJECT_BYTES:
+            return True
+        return _is_project_pyproject(data)
 
     def file_in(self, folder: str) -> str | None:
         if folder not in self._file:
@@ -873,6 +960,8 @@ class _Projects:
             for name in self._names:
                 path = os.path.join(self._top, folder, name)
                 if os.path.isfile(path) and not os.path.islink(path):
+                    if name == _PYPROJECT and not self._pyproject_is_project(path):
+                        continue
                     found = name
                     break
             if self._charge is not None:
@@ -1101,6 +1190,7 @@ class _Walk:
         # Each kept path, so a resolved import holds the walk's own string, not a copy.
         self._keys: dict[str, str] = {}
         self._edges: dict[str, tuple[str, ...]] = {}
+        self.package_dirs: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {}
         # For the rows: the kept paths in order, and each row folder's names and tools.
         self._sorted: list[str] | None = None
         self._owned_by: dict[str, tuple[list[str], int]] = {}
@@ -1137,6 +1227,9 @@ class _Walk:
         ):
             self.reader.charge(2 * _SLOT + _text(path))
             self.prompt_paths.append(path)
+        if name == _PYPROJECT:
+            self._keep_package_dirs(folder, full)
+            return
         if not (name.endswith(".py") or name == _LANGGRAPH or name in _TEMPLATES):
             return
         # Every read of one file sits in this one `try`: a file the tokenizer, the JSON
@@ -1181,6 +1274,17 @@ class _Walk:
         for target in new:
             self.graphs[target] = path
 
+    def _keep_package_dirs(self, folder: str, full: str) -> None:
+        try:
+            found = _package_dirs(self.reader.read(full))
+            if found:
+                self.reader.charge(_held_package_dirs(folder, found))
+                self.package_dirs[folder] = found
+        except _CapReached:
+            self.stopped = "limit"
+        except (*_FILE_ERRORS, ImportError) as error:
+            logger.info("agent walk: package-dir not read, error=%s", type(error).__name__)
+
     def _keep_template(self, folder: str, names: set[str]) -> None:
         size = _held_names(names)
         if folder not in self.templates:
@@ -1207,17 +1311,24 @@ class _Walk:
                 targets.append(target)
         return targets
 
-    def _import_roots(self, folder: str) -> list[str]:
-        """Where an absolute import from ``folder`` is looked for, nearest first: each project
-        at or above it, and its `src`, then the root's. Worked out from the kept links to the
-        nearest project, not kept itself."""
-        roots: list[str] = []
+    def _import_roots(self, folder: str) -> list[tuple[tuple[str, ...], str]]:
+        """Where an absolute import from ``folder`` is looked for, nearest first, each with the
+        package prefix it stands for: each project at or above it, its setuptools
+        `package-dir` folders, itself and its `src`, then the root's. Worked out from the kept
+        links to the nearest project, not kept itself."""
+        roots: list[tuple[tuple[str, ...], str]] = []
         current = self.projects.nearest(folder)
         while current:
-            roots += [current, _join(current, "src")]
+            roots += [*self._mapped_roots(current), ((), current), ((), _join(current, "src"))]
             current = self.projects.nearest(posixpath.dirname(current))
-        roots += ["", "src"]
+        roots += [*self._mapped_roots(""), ((), ""), ((), "src")]
         return roots
+
+    def _mapped_roots(self, project: str) -> list[tuple[tuple[str, ...], str]]:
+        return [
+            (prefix, _join(project, target))
+            for prefix, target in self.package_dirs.get(project, ())
+        ]
 
     def _module_file(self, base: str, parts: tuple[str, ...]) -> str | None:
         stem = _join(base, *parts)
@@ -1231,15 +1342,17 @@ class _Walk:
         if path not in self._edges:
             folder = posixpath.dirname(path)
             found: dict[str, None] = {}
-            roots: list[str] | None = None
+            roots: list[tuple[tuple[str, ...], str]] | None = None
             for level, parts in self.facts[path].imports:
                 target = None
                 if level == 0:
                     if parts:
                         if roots is None:
                             roots = self._import_roots(folder)
-                        for root in roots:
-                            target = self._module_file(root, parts)
+                        for prefix, root in roots:
+                            if parts[: len(prefix)] != prefix:
+                                continue
+                            target = self._module_file(root, parts[len(prefix) :])
                             if target is not None:
                                 break
                 else:

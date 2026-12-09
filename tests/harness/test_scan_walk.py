@@ -222,6 +222,70 @@ def test_a_relative_import_joins_the_sub_agent(tmp_path: Path) -> None:
     assert sorted(_entries(result)) == ["app/main.py", "deep/a/b/main.py", "pkg/run.py"]
 
 
+LIVEKIT_ENTRY = (
+    "from livekit.agents import AgentSession, cli\n"
+    "from ride.booking import RideAgent\n"
+    "session = AgentSession()\n"
+    "cli.run_app(None)\n"
+)
+LIVEKIT_AGENT_CLASS = "from livekit.agents import Agent\nclass RideAgent(Agent):\n    pass\n"
+
+
+def test_a_pyproject_that_does_not_parse_is_not_an_unread_file(tmp_path: Path) -> None:
+    _write(tmp_path, {"pyproject.toml": "[tool.setuptools\npackage-dir = {", "bot.py": CLIENT})
+
+    result = _walk(tmp_path)
+
+    assert _entries(result) == ["bot.py"]
+    assert result.unread_files == 0
+    assert result.stopped == ""
+
+
+def test_a_package_dir_outside_its_project_is_not_followed(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "svc/pyproject.toml": '[tool.setuptools]\npackage-dir = {ride = "../shared"}\n',
+            "svc/agent.py": LIVEKIT_ENTRY,
+            "shared/booking.py": LIVEKIT_AGENT_CLASS,
+        },
+    )
+
+    assert sorted(_entries(_walk(tmp_path))) == ["shared/booking.py", "svc/agent.py"]
+
+
+def test_an_import_through_a_setuptools_package_dir_joins_its_agent(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": (
+                '[tool.setuptools]\npackages = ["ride"]\npackage-dir = {ride = "agent"}\n'
+            ),
+            "agent/__init__.py": "",
+            "agent/agent.py": LIVEKIT_ENTRY,
+            "agent/booking.py": LIVEKIT_AGENT_CLASS,
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert _entries(result) == ["agent/agent.py"]
+    assert result.unread_files == 0
+
+
+def test_a_root_package_dir_is_an_import_root(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": '[tool.setuptools.package-dir]\n"" = "lib"\n',
+            "run.py": LIVEKIT_ENTRY,
+            "lib/ride/booking.py": LIVEKIT_AGENT_CLASS,
+        },
+    )
+
+    assert _entries(_walk(tmp_path)) == ["run.py"]
+
+
 def test_settings_tools_and_clients_are_read(tmp_path: Path) -> None:
     source = tmp_path / "one"
     _write(
@@ -2844,3 +2908,134 @@ def test_a_wide_folder_is_charged_its_listing(tmp_path: Path, entries: str) -> N
     seen = _measure(tmp_path)
 
     assert seen["walk_peak"] <= seen["charged"], seen
+
+
+@pytest.mark.parametrize(
+    "root_pyproject",
+    [
+        '[tool.pyright]\nvenvPath = "computer-use-demo"\nvenv = ".venv"\n',
+        "[tool.ruff]\nline-length = 100\n\n[tool.pytest.ini_options]\ntestpaths = ['tests']\n",
+        '[tool.uv.workspace]\nmembers = ["other-agent"]\n\n[dependency-groups]\ndev = ["ruff"]\n',
+    ],
+    ids=["pyright", "ruff_and_pytest", "uv_workspace"],
+)
+def test_a_tool_only_root_pyproject_does_not_pull_a_subfolder_agent_to_the_root(
+    tmp_path: Path, root_pyproject: str
+) -> None:
+    """A repo-root pyproject.toml with only tool or workspace settings (no [project],
+    [build-system], or packaging backend) is not a project manifest: a subfolder agent with no
+    project file of its own stays in its folder instead of claiming the repo root and sweeping up
+    unrelated subprojects' env vars."""
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": root_pyproject,
+            "agents/agent.py": (
+                "import os\nfrom anthropic import Anthropic\n"
+                "Anthropic()\nos.getenv('AGENTS_KEY')\n"
+            ),
+            "other-agent/requirements.txt": "anthropic\n",
+            "other-agent/agent.py": "from anthropic import Anthropic\nAnthropic()\n",
+            "managed/storage/on_work.py": (
+                "import os\n"
+                "os.environ['STORAGE_DISK']\n"
+                "os.environ.get('FILINGS_FROM')\n"
+                "os.getenv('FILINGS_USER_AGENT')\n"
+            ),
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    agents_row = _agent(result, "agents/agent.py")
+    assert agents_row.subfolder == "agents"
+    assert agents_row.env_names == ("AGENTS_KEY",)
+    assert all(kind != "project pyproject.toml" for kind, _, _ in agents_row.evidence)
+    assert _agent(result, "other-agent/agent.py").subfolder == "other-agent"
+
+
+def test_a_tool_only_pyproject_falls_through_to_requirements_in_the_same_folder(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "svc/pyproject.toml": "[tool.ruff]\nline-length = 100\n",
+            "svc/requirements.txt": "langgraph\n",
+            "svc/app/graph.py": GRAPH,
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    agent = _agent(result, "svc/app/graph.py")
+    assert agent.subfolder == "svc"
+    assert ("project requirements.txt", "svc/requirements.txt", 0) in agent.evidence
+
+
+@pytest.mark.parametrize(
+    "root_pyproject",
+    [
+        '[project]\nname = "demo"\n',
+        '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n',
+        '[tool.poetry]\nname = "demo"\n',
+        '[tool.setuptools]\npackages = ["app"]\n',
+        "[not valid toml = =\n",
+    ],
+    ids=["pep621", "build_system", "poetry", "setuptools", "invalid_toml"],
+)
+def test_real_pyproject_manifests_still_anchor_the_project_folder(
+    tmp_path: Path, root_pyproject: str
+) -> None:
+    _write(tmp_path, {"pyproject.toml": root_pyproject, "src/app/graph.py": GRAPH})
+
+    result = _walk(tmp_path)
+
+    agent = _agent(result, "src/app/graph.py")
+    assert agent.subfolder == ""
+    assert ("project pyproject.toml", "pyproject.toml", 0) in agent.evidence
+
+
+def test_describe_entry_ignores_tool_only_root_pyproject(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "[tool.pyright]\nuseLibraryCodeForTypes = false\n",
+            "agents/agent.py": (
+                "import os\nfrom anthropic import Anthropic\n"
+                "Anthropic()\nos.getenv('AGENTS_KEY')\n"
+            ),
+            "managed/other.py": "import os\nos.environ['UNRELATED_SECRET']\n",
+        },
+    )
+
+    candidate = describe_entry(tmp_path, "agents/agent.py", "wrong", deadline=FOREVER)
+
+    assert candidate is not None
+    assert candidate.subfolder == "agents"
+    assert candidate.env_names == ("AGENTS_KEY",)
+
+
+def test_pyproject_inspection_respects_per_file_and_total_byte_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool_only = "[tool.pyright]\nuseLibraryCodeForTypes = false\n"
+    _write(
+        tmp_path,
+        {
+            "a/pyproject.toml": tool_only,
+            "b/pyproject.toml": tool_only,
+            "big/pyproject.toml": tool_only + ("# " + "x" * 100 + "\n"),
+        },
+    )
+    monkeypatch.setattr(scan_walk, "_PYPROJECT_BYTES", len(tool_only) + 10)
+    monkeypatch.setattr(scan_walk, "_PYPROJECTS_BYTES", len(tool_only))
+    projects = scan_walk._Projects(os.fspath(tmp_path), scan_walk._PROJECT_FILES)
+
+    # First small file is inspected and rejected as tool-only.
+    assert projects.file_in("a") is None
+    # Total byte budget is now reached, so subsequent pyproject.toml files fail open.
+    assert projects.file_in("b") == "pyproject.toml"
+    # Per-file cap also fails open when checked with a fresh budget.
+    fresh = scan_walk._Projects(os.fspath(tmp_path), scan_walk._PROJECT_FILES)
+    assert fresh.file_in("big") == "pyproject.toml"
