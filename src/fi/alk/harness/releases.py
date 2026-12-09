@@ -81,6 +81,7 @@ POLICY = "policy.json"
 SERVERS = "servers.json"
 SITE = "site"
 SITE_MANIFEST = "site.json"
+REPLAY = "replay"
 WORLD = "world"
 PROOFS = "proofs.json"
 # The platform creates a suite's scenario records from this, exactly as the guest's provision

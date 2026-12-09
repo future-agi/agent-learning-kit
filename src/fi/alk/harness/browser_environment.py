@@ -62,6 +62,8 @@ BROWSER_ALLOWED_WRITE_PATTERNS = "browser_allowed_write_patterns"
 BROWSER_REMOTE_INVALID = "browser_remote_invalid"
 BROWSER_REMOTE_PROVIDER_UNKNOWN = "browser_remote_provider_unknown"
 BROWSER_REMOTE_CONFLICT = "browser_remote_conflict"
+BROWSER_DETERMINISM = "browser_determinism"
+BROWSER_DETERMINISM_INVALID = "browser_determinism_invalid"
 HARD_SESSION_CEILING_S = 1800
 ALLOW_PRIVATE_REMOTE_CDP_ENV = "ALK_REMOTE_CDP_ALLOW_PRIVATE_ENDPOINT"
 _MAX_WRITE_PATTERNS = 64
@@ -133,6 +135,17 @@ class RemoteBrowserConfig:
 
 
 @dataclass(frozen=True)
+class DeterminismConfig:
+    """Browser determinism parameters injected via CDP init script & emulation overrides."""
+
+    capture_epoch_ms: int
+    seed: int
+    timezone: str = "UTC"
+    locale: str = "en-US"
+    freeze_clock: bool = False
+
+
+@dataclass(frozen=True)
 class DesktopConfig:
     enabled: bool = False
     width: int = DEFAULT_VIEWPORT_WIDTH
@@ -158,6 +171,7 @@ class SurfaceConfig:
     remote: RemoteBrowserConfig | None = None
     egress_policy: BrowserEgressPolicy = BrowserEgressPolicy.STRICT
     allowed_write_patterns: tuple[str, ...] = ()
+    determinism: DeterminismConfig | None = None
 
     @property
     def has_browser(self) -> bool:

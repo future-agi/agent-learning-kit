@@ -2669,6 +2669,20 @@ class BrowserSession:
     def context_mode(self) -> str:
         return self._context_mode
 
+    def arm_live_web_guard(self, policy: Any) -> None:
+        """Arm the persistent live-web CDP Fetch guard (implemented by W3-2)."""
+        raise NotImplementedError
+
+    def arm_determinism(self, cfg: Any) -> None:
+        """Arm main-world determinism init script & timezone/locale overrides (implemented by W3-2)."""
+        raise NotImplementedError
+
+    def set_blocked_write_hook(
+        self, fn: Callable[[Mapping[str, Any]], None] | None
+    ) -> None:
+        """Register an optional hook invoked on blocked writes with postData (implemented by W3-2)."""
+        raise NotImplementedError
+
     @property
     def proxy(self) -> CdpProxy:
         if self._proxy is None:
