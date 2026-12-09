@@ -643,3 +643,89 @@ def test_environment_redirects_model_and_gateway_aliases_without_touching_non_mo
     finally:
         for one in context.policy_relays.values():
             one.close()
+
+
+@pytest.mark.parametrize(
+    ("base_suffix", "expected_prefix"),
+    [
+        ("/trainer/v1", "/trainer/policy/ep-42/2/v1/chat/completions"),
+        ("/v1", "/policy/ep-42/2/v1/chat/completions"),
+        ("", "/policy/ep-42/2/v1/chat/completions"),
+    ],
+)
+def test_episode_path_routing_rewrites_upstream_url_with_episode_and_attempt(
+    trainer, tmp_path: Path, base_suffix: str, expected_prefix: str
+) -> None:
+    call_file = tmp_path / "worlds" / "w0" / "simulation_call_execution_id"
+    call_file.parent.mkdir(parents=True)
+    call_file.write_text("ep-42\n2")
+    port = int(trainer.url.split(":")[2].split("/")[0])
+    relay = PolicyRelay(
+        f"http://127.0.0.1:{port}{base_suffix}",
+        TRAINER_KEY,
+        call_file,
+        timeout=5,
+        episode_path_routing=True,
+    )
+    try:
+        conn, ans = _post(relay, {"model": "gpt-4o-mini", "messages": []})
+        ans.read()
+        conn.close()
+        assert ans.status == 200
+        [seen] = trainer.seen
+        assert seen["path"] == expected_prefix
+        assert seen["headers"][EPISODE_HEADER] == "ep-42"
+        assert seen["headers"][ATTEMPT_HEADER] == "2"
+        assert seen["headers"][CALL_SEQ_HEADER] == "1"
+
+        call_file.write_text("ep-43\n5")
+        conn, ans = _post(
+            relay, {"model": "gpt-4o-mini", "messages": []}, path="/v1/completions"
+        )
+        ans.read()
+        conn.close()
+        assert ans.status == 200
+        assert trainer.seen[-1]["path"] == expected_prefix.replace(
+            "/ep-42/2/v1/chat/completions", "/ep-43/5/v1/completions"
+        )
+        assert trainer.seen[-1]["headers"][EPISODE_HEADER] == "ep-43"
+        assert trainer.seen[-1]["headers"][ATTEMPT_HEADER] == "5"
+    finally:
+        relay.close()
+
+
+def test_episode_path_routing_is_wired_from_job_metadata(
+    tmp_path: Path, trainer
+) -> None:
+    _job(
+        tmp_path,
+        {
+            "policy_endpoint": {
+                "base_url": "https://trainer.example/v1",
+                "episode_path_routing": True,
+            }
+        },
+    )
+    assert pr._read_policy_episode_path_routing(tmp_path) is True
+
+    call_file = pr.simulation_call_file(tmp_path, 0)
+    call_file.parent.mkdir(parents=True)
+    call_file.write_text("ep-wired\n3")
+    context = SimpleNamespace(
+        policy_endpoint=(trainer.url, TRAINER_KEY),
+        policy_episode_path_routing=pr._read_policy_episode_path_routing(tmp_path),
+        policy_relays={},
+        work_directory=tmp_path,
+    )
+    try:
+        pr._policy_environment(context, 0)
+        conn, ans = _post(context.policy_relays[0], {"messages": []})
+        ans.read()
+        conn.close()
+        assert ans.status == 200
+        assert (
+            trainer.seen[-1]["path"] == "/trainer/policy/ep-wired/3/v1/chat/completions"
+        )
+    finally:
+        for one in context.policy_relays.values():
+            one.close()

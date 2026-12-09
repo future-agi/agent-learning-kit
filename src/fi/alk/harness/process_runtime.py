@@ -5740,6 +5740,7 @@ class SpawnContext:
     egress_proxies: dict[int, EgressProxy] = field(default_factory=dict, repr=False)
     # RL path B: the outside trainer's (base URL, key) the agent's model calls go to; None on every other run.
     policy_endpoint: tuple[str, str] | None = field(default=None, repr=False)
+    policy_episode_path_routing: bool = False
     policy_relays: dict[int, PolicyRelay] = field(default_factory=dict, repr=False)
     # The sites the environment's browser may open (job.json `metadata.browser_allowed_sites` and/or
     # bundle `metadata.simulated_sites`); None when the environment has no browser. A browser is started
@@ -8974,6 +8975,24 @@ def _read_policy_endpoint(
     return endpoint.base_url, keys[0]
 
 
+def _read_policy_episode_path_routing(work_directory: Path) -> bool:
+    """Whether `job.json` `metadata.policy_endpoint.episode_path_routing` is enabled for this run."""
+    try:
+        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    metadata = raw.get("metadata") if isinstance(raw, dict) else None
+    if not isinstance(metadata, dict) or metadata.get("policy_endpoint") is None:
+        return False
+    try:
+        endpoint = HarnessJobMetadata.model_validate(
+            {"policy_endpoint": metadata["policy_endpoint"]}
+        ).policy_endpoint
+    except ValidationError:
+        return False
+    return bool(endpoint.episode_path_routing) if endpoint is not None else False
+
+
 def _policy_unusable(reason: str) -> ProcessRuntimeError:
     return ProcessRuntimeError(
         "spawn", "spawn_failed", reason, domain=FailureDomain.INFRASTRUCTURE
@@ -8991,7 +9010,12 @@ def _policy_environment(
     if relay is None:
         base_url, key = context.policy_endpoint
         relay = PolicyRelay(
-            base_url, key, simulation_call_file(context.work_directory, world_index)
+            base_url,
+            key,
+            simulation_call_file(context.work_directory, world_index),
+            episode_path_routing=bool(
+                getattr(context, "policy_episode_path_routing", False)
+            ),
         )
         context.policy_relays[world_index] = relay
     return relay.environment(agent_env_names)
@@ -9801,6 +9825,9 @@ class ProcessRuntimeProvider:
                 egress_allowed_hosts=_read_egress_allowed_hosts(work_directory),
                 policy_endpoint=_read_policy_endpoint(
                     work_directory, self._secret_values, self._secret_purposes
+                ),
+                policy_episode_path_routing=_read_policy_episode_path_routing(
+                    work_directory
                 ),
                 browser_allowed_sites=browser_sites,
                 simulated_sites=simulated_sites,

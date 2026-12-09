@@ -22,7 +22,7 @@ from collections import Counter
 from collections.abc import Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 EPISODE_HEADER = "X-FI-Episode-Id"
 ATTEMPT_HEADER = "X-FI-Attempt-Number"
@@ -120,6 +120,7 @@ class PolicyRelay:
         *,
         timeout: float | None = None,
         max_request_bytes: int = _MAX_REQUEST_BYTES,
+        episode_path_routing: bool = False,
     ) -> None:
         target = urlsplit(base_url.rstrip("/"))
         if target.scheme not in {"http", "https"} or not target.hostname:
@@ -131,6 +132,7 @@ class PolicyRelay:
         self._call_file = call_file
         self._timeout = timeout if timeout is not None else _call_seconds()
         self._max_request_bytes = max_request_bytes
+        self._episode_path_routing = episode_path_routing
         self._token = secrets.token_hex(24)
         self._calls: Counter[tuple[str, int]] = Counter()
         self._sequences: Counter[tuple[str, int]] = Counter()
@@ -333,10 +335,19 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
             upstream = connection_type(
                 target.hostname, target.port, timeout=relay._timeout
             )
+            if relay._episode_path_routing:
+                upstream_base = (
+                    target.path[: -len(_PREFIX)]
+                    if target.path == _PREFIX or target.path.endswith(_PREFIX)
+                    else target.path
+                )
+                upstream_path = f"{upstream_base}/policy/{quote(episode, safe='-._~')}/{attempt}{path}"
+            else:
+                upstream_path = target.path + path[len(_PREFIX) :]
             try:
                 upstream.request(
                     self.command,
-                    target.path + path[len(_PREFIX) :],
+                    upstream_path,
                     body=body,
                     headers=headers,
                 )
