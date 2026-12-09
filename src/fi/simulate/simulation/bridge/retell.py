@@ -54,6 +54,7 @@ class RetellWebCallError(RuntimeError):
         status: int | None = None,
         *,
         retry_after_s: int | None = None,
+        transient: bool = False,
     ) -> None:
         super().__init__(code if status is None else f"{code}:{status}")
         self.code = code
@@ -62,14 +63,16 @@ class RetellWebCallError(RuntimeError):
             status=status,
             retry_after_s=retry_after_s,
         )
+        self.transient = transient
 
     @property
     def retryable(self) -> bool:
         """A cause that passes: a rate limit, Retell's media servers at capacity (502/503 on
-        the session call) or another 5xx, or a timeout."""
+        the session call) or another 5xx, a timeout, or a connection refused or reset before
+        Retell answered (``transient``)."""
         if self.status is not None:
             return self.status == 429 or self.status >= 500
-        return self.code.endswith("_timeout")
+        return self.transient or self.code.endswith("_timeout")
 
 
 class _CallerAudioTrack(MediaStreamTrack):
@@ -284,11 +287,18 @@ class RetellWebCallConnector(ProviderConnector):
                 payload = await response.json()
         except _TIMEOUT_ERRORS as exc:
             raise RetellWebCallError("retell_webcall_create_timeout") from exc
+        except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch) as exc:
+            # Permanent. A certificate error is also a ValueError: keep this first.
+            raise RetellWebCallError("retell_webcall_create_failed") from exc
         except (aiohttp.ContentTypeError, ValueError) as exc:
             # A 201 whose body isn't JSON.
             raise RetellWebCallError("retell_webcall_response_invalid") from exc
+        except aiohttp.ClientConnectionError as exc:
+            # Refused or reset before Retell answered: it passes, so the case is retried.
+            raise RetellWebCallError(
+                "retell_webcall_create_failed", transient=True
+            ) from exc
         except aiohttp.ClientError as exc:
-            # Refused or reset before Retell answered.
             raise RetellWebCallError("retell_webcall_create_failed") from exc
         if not isinstance(payload, dict):
             raise RetellWebCallError("retell_webcall_response_invalid")
@@ -357,8 +367,14 @@ class RetellWebCallConnector(ProviderConnector):
                 answer = await response.json()
         except _TIMEOUT_ERRORS as exc:
             raise RetellWebCallError("retell_webcall_session_timeout") from exc
+        except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch) as exc:
+            raise RetellWebCallError("retell_webcall_session_failed") from exc
         except (aiohttp.ContentTypeError, ValueError) as exc:
             raise RetellWebCallError("retell_webcall_session_response_invalid") from exc
+        except aiohttp.ClientConnectionError as exc:
+            raise RetellWebCallError(
+                "retell_webcall_session_failed", transient=True
+            ) from exc
         except aiohttp.ClientError as exc:
             raise RetellWebCallError("retell_webcall_session_failed") from exc
         session_id = answer.get("session_id") if isinstance(answer, dict) else None
