@@ -7651,11 +7651,11 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
             tmp_path,
             _job(connector="auto"),
             contract_modality="chat",
-            contract_interface_kind="command",
+            contract_interface_kind="websocket",
             contract_runtime={
                 **runtime,
                 "language": "node",
-                "interface": {"kind": "command", "protocol": "fi.alk"},
+                "interface": {"kind": "websocket", "protocol": "fi.alk"},
             },
         )
 
@@ -8872,8 +8872,15 @@ def test_subfolder_setup_py_lane_links_venv(tmp_path):
     assert agent.run_command[:5] == [*_STARTED, "agents/a"]
     assert ["ln", "-s", "../../.venv", "agents/a/.venv"] in agent.build_commands
 
+    # setup.py without an explicit Python version still creates and links a root .venv.
+    unpinned = _agent_of(_plan_for(source, "agents/a"))
+    assert ["ln", "-s", "../../.venv", "agents/a/.venv"] in unpinned.build_commands
+
     # A bare interpreter with no environment has nothing to link.
-    bare = _agent_of(_plan_for(source, "agents/a"))
+    bare_root = tmp_path / "bare"
+    bare_root.mkdir()
+    bare_source = _repo(bare_root, {"agents/a/agent.py": "x = 1\n"})
+    bare = _agent_of(_plan_for(bare_source, "agents/a"))
     assert not any(argv[:2] == ["ln", "-s"] for argv in bare.build_commands)
 
 
@@ -10410,10 +10417,10 @@ def test_compose_node_control_service_requires_an_http_interface(tmp_path):
             source,
             _job(connector="auto"),
             contract_modality="chat",
-            contract_interface_kind="command",
+            contract_interface_kind="websocket",
             contract_runtime={
                 **runtime,
-                "interface": {"kind": "command", "protocol": "fi.alk"},
+                "interface": {"kind": "websocket", "protocol": "fi.alk"},
             },
         )
     plan = resolve_environment_plan(

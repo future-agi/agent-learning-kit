@@ -124,7 +124,7 @@ class RuntimeRepairMode(str, Enum):
 
 
 def _strip_runner_prefix(command: list[str]) -> list[str]:
-    if command and command[0] in {"uv", "poetry"} and command[1:2] == ["run"]:
+    if command and Path(command[0]).name in {"uv", "poetry"} and command[1:2] == ["run"]:
         command = command[2:]
         while command and command[0] in _SAFE_RUNNER_FLAGS:
             command = command[1:]
@@ -965,38 +965,7 @@ def _command_behavior(command):
 def _validate_ingress_command(root, runtime, evidence_files):
     import tomllib
 
-    command = list(runtime.command)
-    if not command:
-        raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
-    if Path(command[0]).name in {"uv", "poetry"} and command[1:2] == ["run"]:
-        is_uv = Path(command[0]).name == "uv"
-        command = command[2:]
-        if is_uv:
-            idx = 0
-            while idx < len(command) and command[idx].startswith("-") and command[idx] != "--":
-                flag = command[idx].partition("=")[0]
-                if "=" not in command[idx] and flag in {
-                    "--python",
-                    "-p",
-                    "--project",
-                    "--directory",
-                    "--with",
-                    "--extra",
-                    "--group",
-                    "--package",
-                    "--env-file",
-                }:
-                    idx += 2
-                else:
-                    idx += 1
-            if idx < len(command) and command[idx] == "--":
-                idx += 1
-            command = command[idx:]
-        else:
-            while command and command[0] in _SAFE_RUNNER_FLAGS:
-                command = command[1:]
-            if command and command[0] == "--":
-                command = command[1:]
+    command = _strip_runner_prefix(list(runtime.command))
     if not command:
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
     launcher = Path(command[0]).name
