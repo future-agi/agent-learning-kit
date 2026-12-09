@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import heapq
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,28 @@ from ..python_source import LARGEST_PARSED_MODULE, parsed, read_module
 from .ddl import documented_ddl_statements
 
 _MAX_REVISION_FILES = 1000
+_INDEX_USING_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_INDEX_PG_KWARGS = frozenset({"postgresql_where", "postgresql_using", "postgresql_include"})
+_INDEX_IGNORED_DIALECT_KWARGS = frozenset(
+    {
+        "postgresql_concurrently",
+        "sqlite_where",
+        "mysql_length",
+        "mysql_prefix",
+        "mysql_using",
+        "mysql_with_parser",
+        "mariadb_length",
+        "mariadb_prefix",
+        "mariadb_using",
+        "mariadb_with_parser",
+        "mssql_clustered",
+        "mssql_include",
+        "mssql_where",
+        "mssql_columnstore",
+        "oracle_bitmap",
+        "oracle_compress",
+    }
+)
 _SERIAL_TYPES = {
     "INTEGER": "SERIAL",
     "BIGINT": "BIGSERIAL",
@@ -59,6 +82,14 @@ def _quote_string(value: str, *, where: str) -> str:
     if "\x00" in value:
         raise AlembicSchemaError(f"{where}: NUL byte in SQL string literal")
     return "'" + value.replace("'", "''") + "'"
+
+
+def _sql_fragment(text: str, label: str, *, where: str) -> str:
+    if "\x00" in text:
+        raise AlembicSchemaError(f"{where}: NUL byte in {label}")
+    if ";" in text or "--" in text or "/*" in text:
+        raise AlembicSchemaError(f"{where}: unsafe SQL token in {label}")
+    return text
 
 
 def _check_schema(schema: Any, *, where: str) -> None:
@@ -122,7 +153,23 @@ def _eval_literal(node: ast.AST, env: dict[str, ast.AST], *, where: str) -> Any:
 
 
 def _eval_str(node: ast.AST, env: dict[str, ast.AST], *, where: str) -> str:
-    value = _eval_literal(node, env, where=where)
+    resolved = _unwrap_op_f(node, env, where=where)
+    if isinstance(resolved, ast.JoinedStr):
+        parts: list[str] = []
+        for part in resolved.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+            elif isinstance(part, ast.FormattedValue):
+                if part.conversion != -1 or part.format_spec is not None:
+                    raise AlembicSchemaError(f"{where}: expected a string literal")
+                val = _eval_literal(part.value, env, where=where)
+                if isinstance(val, bool) or not isinstance(val, (str, int)):
+                    raise AlembicSchemaError(f"{where}: expected a string literal")
+                parts.append(str(val))
+            else:
+                raise AlembicSchemaError(f"{where}: expected a string literal")
+        return "".join(parts)
+    value = _eval_literal(resolved, env, where=where)
     if not isinstance(value, str):
         raise AlembicSchemaError(f"{where}: expected a string literal")
     return value
@@ -136,7 +183,10 @@ def _eval_bool(node: ast.AST, env: dict[str, ast.AST], label: str, *, where: str
 
 
 def _eval_str_list(node: ast.AST, env: dict[str, ast.AST], *, where: str) -> list[str]:
-    value = _eval_literal(node, env, where=where)
+    resolved = _unwrap_op_f(node, env, where=where)
+    if isinstance(resolved, (ast.List, ast.Tuple)):
+        return [_eval_str(elt, env, where=where) for elt in resolved.elts]
+    value = _eval_literal(resolved, env, where=where)
     if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
         raise AlembicSchemaError(f"{where}: expected a list of string literals")
     return list(value)
@@ -513,9 +563,7 @@ class _RevisionTranslator:
             tail = _call_tail(resolved)
             if tail == "text" and len(resolved.args) == 1 and not resolved.keywords:
                 sql = _eval_str(resolved.args[0], env, where=where)
-                if "\x00" in sql:
-                    raise AlembicSchemaError(f"{where}: NUL byte in server_default text")
-                return sql
+                return _sql_fragment(sql, "server_default text", where=where)
             if (
                 isinstance(resolved.func, ast.Attribute)
                 and not resolved.args
@@ -773,9 +821,11 @@ class _RevisionTranslator:
             elif tail == "CheckConstraint":
                 if not con_call.args:
                     raise AlembicSchemaError(f"{con_where}: CheckConstraint requires SQL text")
-                expr_sql = _eval_str(con_call.args[0], env, where=con_where)
-                if "\x00" in expr_sql:
-                    raise AlembicSchemaError(f"{con_where}: NUL byte in CheckConstraint")
+                expr_sql = _sql_fragment(
+                    _eval_str(con_call.args[0], env, where=con_where),
+                    "CheckConstraint",
+                    where=con_where,
+                )
                 table_defs.append(f"{prefix}CHECK ({expr_sql})")
 
         for idx_call in index_calls:
@@ -785,22 +835,106 @@ class _RevisionTranslator:
             idx_name = _eval_str(idx_call.args[0], env, where=idx_where)
             idx_cols = [_eval_str(arg, env, where=idx_where) for arg in idx_call.args[1:]]
             idx_kw = _kw_map(idx_call, where=idx_where)
-            _check_allowed_kwargs(idx_kw, {"unique"}, "Index", where=idx_where)
-            unique = (
-                _eval_bool(idx_kw["unique"], env, "Index unique", where=idx_where)
-                if "unique" in idx_kw
-                else False
-            )
-            cols_sql = ", ".join(_quote_ident(c, where=idx_where) for c in idx_cols)
-            uniq_kw = "UNIQUE " if unique else ""
             post_indexes.append(
-                f"CREATE {uniq_kw}INDEX {_quote_ident(idx_name, where=idx_where)} ON {quoted_table} ({cols_sql});"
+                self._format_index_sql(
+                    idx_name=idx_name,
+                    table_name=table_name,
+                    cols=idx_cols,
+                    kwargs=idx_kw,
+                    env=env,
+                    allowed_base={"unique"},
+                    label="Index",
+                    where=idx_where,
+                )
             )
 
         ine_sql = "IF NOT EXISTS " if if_not_exists else ""
         body = ",\n    ".join(table_defs)
         self.statements.append(f"CREATE TABLE {ine_sql}{quoted_table} (\n    {body}\n);")
         self.statements.extend(post_indexes)
+
+    def _format_index_sql(
+        self,
+        *,
+        idx_name: str,
+        table_name: str,
+        cols: list[str],
+        kwargs: dict[str, ast.AST],
+        env: dict[str, ast.AST],
+        allowed_base: set[str] | frozenset[str],
+        label: str,
+        where: str,
+    ) -> str:
+        _check_allowed_kwargs(
+            kwargs,
+            set(allowed_base) | _INDEX_PG_KWARGS | _INDEX_IGNORED_DIALECT_KWARGS,
+            label,
+            where=where,
+        )
+        unique = (
+            _eval_bool(kwargs["unique"], env, f"{label} unique", where=where)
+            if "unique" in kwargs
+            else False
+        )
+        ine = (
+            _eval_bool(kwargs["if_not_exists"], env, f"{label} if_not_exists", where=where)
+            if "if_not_exists" in kwargs
+            else False
+        )
+        if "postgresql_concurrently" in kwargs:
+            # Schema DDL runs inside a transaction where CONCURRENTLY is invalid; validate bool only.
+            _eval_bool(
+                kwargs["postgresql_concurrently"],
+                env,
+                f"{label} postgresql_concurrently",
+                where=where,
+            )
+
+        using_sql = ""
+        if "postgresql_using" in kwargs:
+            using_node = _resolve_var(kwargs["postgresql_using"], env)
+            if not (isinstance(using_node, ast.Constant) and using_node.value is None):
+                using = _eval_str(using_node, env, where=where)
+                if not _INDEX_USING_RE.match(using):
+                    raise AlembicSchemaError(
+                        f"{where}: invalid {label} postgresql_using method {using!r}"
+                    )
+                using_sql = f" USING {using.lower()}"
+
+        include_sql = ""
+        if "postgresql_include" in kwargs:
+            inc_node = _resolve_var(kwargs["postgresql_include"], env)
+            if not (isinstance(inc_node, ast.Constant) and inc_node.value is None):
+                inc_cols = _eval_str_list(inc_node, env, where=where)
+                if inc_cols:
+                    quoted_inc = ", ".join(_quote_ident(c, where=where) for c in inc_cols)
+                    include_sql = f" INCLUDE ({quoted_inc})"
+
+        where_sql = ""
+        if "postgresql_where" in kwargs:
+            w_node = _resolve_var(kwargs["postgresql_where"], env)
+            if not (isinstance(w_node, ast.Constant) and w_node.value is None):
+                if (
+                    isinstance(w_node, ast.Call)
+                    and _call_tail(w_node) == "text"
+                    and len(w_node.args) == 1
+                    and not w_node.keywords
+                ):
+                    w_expr = _eval_str(w_node.args[0], env, where=where)
+                else:
+                    w_expr = _eval_str(w_node, env, where=where)
+                w_expr = _sql_fragment(w_expr, f"{label} postgresql_where", where=where).strip()
+                if not w_expr:
+                    raise AlembicSchemaError(f"{where}: empty {label} postgresql_where")
+                where_sql = f" WHERE ({w_expr})"
+
+        uniq_sql = "UNIQUE " if unique else ""
+        ine_sql = "IF NOT EXISTS " if ine else ""
+        cols_sql = ", ".join(_quote_ident(col, where=where) for col in cols)
+        return (
+            f"CREATE {uniq_sql}INDEX {ine_sql}{_quote_ident(idx_name, where=where)} "
+            f"ON {_quote_ident(table_name, where=where)}{using_sql} ({cols_sql}){include_sql}{where_sql};"
+        )
 
     def _translate_op(
         self, op_name: str, call: ast.Call, env: dict[str, ast.AST], *, batch_table: str | None = None
@@ -928,9 +1062,11 @@ class _RevisionTranslator:
                 new_type = self._translate_type(kwargs["type_"], env)
                 using_sql = ""
                 if "postgresql_using" in kwargs:
-                    using = _eval_str(kwargs["postgresql_using"], env, where=where)
-                    if "\x00" in using:
-                        raise AlembicSchemaError(f"{where}: NUL byte in postgresql_using")
+                    using = _sql_fragment(
+                        _eval_str(kwargs["postgresql_using"], env, where=where),
+                        "postgresql_using",
+                        where=where,
+                    )
                     using_sql = f" USING {using}"
                 self.statements.append(
                     f"ALTER TABLE {quoted_table} ALTER COLUMN {quoted_col} TYPE {new_type}{using_sql};"
@@ -961,7 +1097,6 @@ class _RevisionTranslator:
             return
 
         if op_name == "create_index":
-            _check_allowed_kwargs(kwargs, {"unique", "if_not_exists", "schema"}, "create_index", where=where)
             if batch_table is not None:
                 if len(call.args) < 2:
                     raise AlembicSchemaError(f"{where}: batch create_index requires name and columns")
@@ -974,22 +1109,17 @@ class _RevisionTranslator:
                 idx_name = _eval_str(call.args[0], env, where=where)
                 table_name = _eval_str(call.args[1], env, where=where)
                 cols = _eval_str_list(call.args[2], env, where=where)
-            unique = (
-                _eval_bool(kwargs["unique"], env, "create_index unique", where=where)
-                if "unique" in kwargs
-                else False
-            )
-            ine = (
-                _eval_bool(kwargs["if_not_exists"], env, "create_index if_not_exists", where=where)
-                if "if_not_exists" in kwargs
-                else False
-            )
-            uniq_sql = "UNIQUE " if unique else ""
-            ine_sql = "IF NOT EXISTS " if ine else ""
-            cols_sql = ", ".join(_quote_ident(col, where=where) for col in cols)
             self.statements.append(
-                f"CREATE {uniq_sql}INDEX {ine_sql}{_quote_ident(idx_name, where=where)} "
-                f"ON {_quote_ident(table_name, where=where)} ({cols_sql});"
+                self._format_index_sql(
+                    idx_name=idx_name,
+                    table_name=table_name,
+                    cols=cols,
+                    kwargs=kwargs,
+                    env=env,
+                    allowed_base={"unique", "if_not_exists", "schema"},
+                    label="create_index",
+                    where=where,
+                )
             )
             return
 
@@ -1104,8 +1234,7 @@ class _RevisionTranslator:
                 cname = _eval_literal(call.args[0], env, where=where)
                 table_name = _eval_str(call.args[1], env, where=where)
                 cond = _eval_str(call.args[2], env, where=where)
-            if "\x00" in cond:
-                raise AlembicSchemaError(f"{where}: NUL byte in check constraint")
+            cond = _sql_fragment(cond, "check constraint", where=where)
             prefix = f"CONSTRAINT {_quote_ident(cname, where=where)} " if isinstance(cname, str) and cname else ""
             self.statements.append(
                 f"ALTER TABLE {_quote_ident(table_name, where=where)} ADD {prefix}CHECK ({cond});"
@@ -1173,6 +1302,71 @@ class _RevisionTranslator:
             and not target.keywords
         )
 
+    def _is_op_get_bind_or_context(self, node: ast.AST, env: dict[str, ast.AST]) -> bool:
+        target = _resolve_var(node, env)
+        return (
+            isinstance(target, ast.Call)
+            and isinstance(target.func, ast.Attribute)
+            and target.func.attr in {"get_bind", "get_context"}
+            and isinstance(target.func.value, ast.Name)
+            and target.func.value.id == "op"
+            and not target.args
+            and not target.keywords
+        )
+
+    def _is_dialect_name_expr(self, node: ast.AST, env: dict[str, ast.AST]) -> bool:
+        cur = _resolve_var(node, env)
+        if not (isinstance(cur, ast.Attribute) and cur.attr == "name"):
+            return False
+        dialect_node = _resolve_var(cur.value, env)
+        if not (isinstance(dialect_node, ast.Attribute) and dialect_node.attr == "dialect"):
+            return False
+        return self._is_op_get_bind_or_context(dialect_node.value, env)
+
+    def _static_dialect_test(self, test: ast.AST, env: dict[str, ast.AST]) -> bool | None:
+        resolved = _resolve_var(test, env)
+        if not (
+            isinstance(resolved, ast.Compare)
+            and len(resolved.ops) == 1
+            and len(resolved.comparators) == 1
+        ):
+            return None
+        op = resolved.ops[0]
+        left = resolved.left
+        right = resolved.comparators[0]
+        where = self._where(resolved)
+
+        if isinstance(op, (ast.Eq, ast.NotEq)):
+            if self._is_dialect_name_expr(left, env):
+                other = right
+            elif self._is_dialect_name_expr(right, env):
+                other = left
+            else:
+                return None
+            try:
+                dialect_val = _eval_str(other, env, where=where)
+            except AlembicSchemaError:
+                return None
+            is_pg = dialect_val == "postgresql"
+            return is_pg if isinstance(op, ast.Eq) else not is_pg
+
+        if isinstance(op, (ast.In, ast.NotIn)):
+            if not self._is_dialect_name_expr(left, env):
+                return None
+            container = _resolve_var(right, env)
+            if not isinstance(container, (ast.List, ast.Tuple, ast.Set)):
+                return None
+            items: list[str] = []
+            for elt in container.elts:
+                try:
+                    items.append(_eval_str(elt, env, where=where))
+                except AlembicSchemaError:
+                    return None
+            is_pg = "postgresql" in items
+            return is_pg if isinstance(op, ast.In) else not is_pg
+
+        return None
+
     def _translate_stmt(
         self,
         stmt: ast.stmt,
@@ -1231,6 +1425,44 @@ class _RevisionTranslator:
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
             env[stmt.target.id] = _resolve_var(stmt.value, env)
             return
+
+        if isinstance(stmt, ast.If):
+            matched = self._static_dialect_test(stmt.test, env)
+            if matched is not None:
+                branch = stmt.body if matched else stmt.orelse
+                for inner in branch:
+                    self._translate_stmt(
+                        inner, env, batch_alias=batch_alias, batch_table=batch_table
+                    )
+                return
+
+        if (
+            isinstance(stmt, ast.For)
+            and isinstance(stmt.target, ast.Name)
+            and not stmt.orelse
+        ):
+            iter_node = _resolve_var(stmt.iter, env)
+            if isinstance(iter_node, (ast.List, ast.Tuple)):
+                elts: list[ast.Constant] = []
+                valid = True
+                for elt in iter_node.elts:
+                    try:
+                        val = _eval_literal(elt, env, where=where)
+                    except AlembicSchemaError:
+                        valid = False
+                        break
+                    if isinstance(val, bool) or not isinstance(val, (str, int)):
+                        valid = False
+                        break
+                    elts.append(ast.Constant(value=val))
+                if valid:
+                    for const_elt in elts:
+                        env[stmt.target.id] = const_elt
+                        for inner in stmt.body:
+                            self._translate_stmt(
+                                inner, env, batch_alias=batch_alias, batch_table=batch_table
+                            )
+                    return
 
         if isinstance(stmt, ast.With) and batch_alias is None and len(stmt.items) == 1:
             item = stmt.items[0]

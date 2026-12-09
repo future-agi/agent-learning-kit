@@ -9,6 +9,21 @@ DOCUMENTED_DDL = re.compile(
     re.IGNORECASE,
 )
 
+_SQL_IDENT = r'(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)'
+# Shortcut: matches sole-action ALTER TABLE statements only; a multi-action
+# ALTER TABLE mixing schema DDL (e.g. ADD COLUMN) with ENABLE ROW LEVEL SECURITY
+# passes through unchanged (producing a deny-all world, not a security bypass).
+# Revisit if a real repository emits multi-action RLS ALTER TABLE statements.
+_UNSAFE_WORLD_ALTER_TABLE = re.compile(
+    rf"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?{_SQL_IDENT}(?:\.{_SQL_IDENT})?\s+"
+    r"(?:(?:ENABLE|DISABLE|NO\s+FORCE|FORCE)\s+ROW\s+LEVEL\s+SECURITY\b|OWNER\s+TO\b)",
+    re.IGNORECASE,
+)
+
+
+def _keep_ddl_statement(statement: str) -> bool:
+    return bool(DOCUMENTED_DDL.match(statement)) and not _UNSAFE_WORLD_ALTER_TABLE.match(statement)
+
 
 def documented_ddl_statements(sql: str) -> list[str]:
     """Extract source schema DDL from a documented SQL block.
@@ -62,11 +77,11 @@ def documented_ddl_statements(sql: str) -> list[str]:
             quote = char
         elif char == ";":
             statement = cleaned[start : index + 1].strip()
-            if DOCUMENTED_DDL.match(statement):
+            if _keep_ddl_statement(statement):
                 statements.append(statement + "\n")
             start = index + 1
         index += 1
     tail = cleaned[start:].strip()
-    if tail and DOCUMENTED_DDL.match(tail):
+    if tail and _keep_ddl_statement(tail):
         statements.append(tail + ";\n")
     return statements
