@@ -82,10 +82,18 @@ def _refuse(exc: OrsError) -> HTTPException:
     return HTTPException(status_code=exc.status, detail=detail, headers=exc.headers or None)
 
 
-def _shaped(tools: Sequence[PublicTool], fmt: str | None) -> dict[str, Any]:
-    """The tools in the asked format; an unknown format is a 400 that lists the supported ones."""
+def _shaped(
+    tools: Sequence[PublicTool],
+    fmt: str | None,
+    *,
+    speech_tool: str | None = ors_adapter._UNSET,
+) -> dict[str, Any]:
+    """The tools in the asked format; an unknown format is a 400 that lists the supported ones.
+
+    ``speech_tool=`` (a name, or None for no conversation) is passed only where an episode is known.
+    """
     try:
-        return ors_adapter.tools_response(tools, fmt)
+        return ors_adapter.tools_response(tools, fmt, speech_tool=speech_tool)
     except ors_adapter.UnknownToolFormat as exc:
         raise HTTPException(
             status_code=400,
@@ -381,8 +389,10 @@ def ors_router(
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
         format: str | None = Query(default=None),  # noqa: A002
     ) -> dict[str, Any]:
-        """This environment has one set of tools, so these are the same as `/tools`."""
-        return _shaped(_episode(x_session_id).observe().tools, format)
+        """This environment has one set of tools, so these are the same as `/tools`, plus `speech_tool`: the tool this
+        episode speaks to its person through, or null when it has no conversation."""
+        seen = _episode(x_session_id).observe()
+        return _shaped(seen.tools, format, speech_tool=seen.speech_tool)
 
     # --- acting ------------------------------------------------------------------------
 

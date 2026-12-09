@@ -39,12 +39,12 @@ from .backends import (
     tool_server,
 )
 from .catalogue import load_catalogue
-from .job import publish_actors_switch
+from .job import FailureDomain, HarnessFailure, HarnessStage, publish_actors_switch
 from .releases import ReleaseError
 from .reviewed_build import PIN_FILE, ReviewedBuild, prepare_reviewed_build
 from .chat_policy import EffectiveChatPolicy, apply_chat_policy, load_chat_policy
 from .dropped import restore_note
-from .failure_file import FAILURE_FILE
+from .failure_file import FAILURE_FILE, write_failure_file, write_retryable_timeout_failure
 from .hosted_conversation import (
     _UNAVAILABLE_BUDGET_SECONDS,
     ConversationClient,
@@ -54,6 +54,17 @@ from .hosted_conversation import (
     load_conversation_capabilities,
 )
 from .proofs import load_proofs, proof_counts, proof_key
+from .progress import (
+    AsyncProgressBridge,
+    StepAbandonedError,
+    StepGuard,
+    StepInFlightError,
+    progress_bridge_factory_scope,
+    run_blocking_with_progress,
+    suite_budget_seconds,
+    tool_error_result,
+    with_tool_timeout,
+)
 from .session import (
     ARTIFACT,
     DONE,
@@ -63,6 +74,7 @@ from .session import (
     TOOL,
     Event,
     Stage,
+    StageIdleTimeout,
     asking_a_person,
 )
 from .tools import schema
@@ -239,6 +251,8 @@ _LEDGER = ".futureagi-ledger.json"
 _LEDGER_NOTES = 40
 # One install at a time: an opening cancelled mid-install leaves its thread running.
 _SEED_LOCK = threading.Lock()
+_SEED_ACCEPTANCE_TIMEOUT_SECONDS = 120.0
+_SEED_ACCEPTANCE_POLL_SECONDS = 0.1
 # Tools whose effect the person confirms before it happens.
 _NEEDS_CONFIRMATION = frozenset(
     {
@@ -848,6 +862,9 @@ class BuilderConversation:
                 self.on_health("\n".join(health))
         try:
             said = await stage.say(message, on_event=on_event)
+        except StageIdleTimeout:
+            # A running turn timing out is not a missing stored provider session.
+            raise
         except Exception:
             if self._said:
                 raise
@@ -948,7 +965,12 @@ class HostedChatRuntime:
         # asked for a small repair: then consequential writes are allowed.
         self._opened_with: tuple[bool, bool] | None = None
         self._last_progress: Any = None
+        self._last_finish_progress = 0.0
         self._idle_turns = 0
+        self._after_saved_guard = StepGuard("environment seal")
+        self._reseal_guard = StepGuard("scenario reseal")
+        self._composition_seal_guard = StepGuard("composition seal")
+        self._nudge_guard = StepGuard("suite update check")
         # Set when an adaptation job's session opens: the binding work and its gates.
         self.workbench: Any = None
         # Set when this conversation edits a composition's suite: its verified workspace.
@@ -973,6 +995,14 @@ class HostedChatRuntime:
             # sandbox of this conversation already recorded otherwise.
             self._mint_published()
 
+    def _step_guard(self, attr: str, label: str) -> StepGuard:
+        """Return a per-runtime StepGuard, initializing lazily when constructed without __init__."""
+        guard = getattr(self, attr, None)
+        if guard is None:
+            guard = StepGuard(label)
+            setattr(self, attr, guard)
+        return guard
+
     def _conversation(self) -> BuilderConversation | CoordinatorConversation:
         if self._side_chat():
             return self._coordinator()
@@ -993,13 +1023,29 @@ class HostedChatRuntime:
         else:
             # A reading the platform handed this build is used before anything opens.
             await asyncio.to_thread(self._take_seed)
+            from .seed_contract import seed_beside
+
             contract = load_contract(self.workspace)
+            if contract is None and seed_beside(self.workspace).exists() and (
+                (self.workspace / FAILURE_FILE).exists() or self._build_is_over()
+            ):
+                raise RuntimeError("The build stopped before the approved design could be used.")
             self._opened_with = self._what_exists()
             if not self._opened_with[1]:
                 if contract is not None:
                     try:
                         # What follows a saved contract is done before the world stage opens.
-                        await asyncio.to_thread(self._after_saved)
+                        await run_blocking_with_progress(
+                            self._after_saved,
+                            max_duration_seconds=600.0,
+                            bridge=self._make_progress_bridge(),
+                            keepalive_message="sealing environment",
+                            guard=self._step_guard("_after_saved_guard", "environment seal"),
+                        )
+                    except StepAbandonedError as exc:
+                        await self._fail_on_seal_timeout(exc, code="step_abandoned")
+                        self.stopping.set()
+                        raise
                     except Exception as exc:  # noqa: BLE001 - the world stage opens without it; it is tried again after a turn, at finish_build and at the next opening
                         from .seed_contract import print_trace
 
@@ -1044,6 +1090,8 @@ class HostedChatRuntime:
                 policy=self.policy,
             )
         )
+        if stage.tool_progress_at is None:
+            stage.tool_progress_at = lambda: self._last_finish_progress
         return stage
 
     def _hosted_prompt(self) -> str:
@@ -1104,13 +1152,75 @@ class HostedChatRuntime:
             output=self.workspace / OUTPUT,
             view_proof=self._view_proof,
             attempt_id=attempt_id,
+            before_validation=self._checkpoint_design_validation,
+            validation_update=self._design_validation_update,
             hosted_prompt=(
                 "\n\n## Hosted conversation behavior\n"
                 "Reply directly to the person in this conversation. Never describe work as done "
                 "until a tool result proves it."
             ),
         )
+        if stage.tool_progress_at is None:
+            stage.tool_progress_at = lambda: self._last_finish_progress
         return stage
+
+    async def _checkpoint_design_validation(self) -> None:
+        # The approved world is stable here: validation has not started yet. Design
+        # conversations normally keep only their journal, which cannot restore a copy.
+        try:
+            async with self._checkpoint_lock:
+                checkpoint = await self.client.checkpoint(self.workspace)
+            await self.client.emit("checkpoint_committed", payload=checkpoint)
+        except ConversationLeaseEnded:
+            raise
+        except ConversationTransportError:
+            # Recovery is best effort. A storage outage must not prevent a local proof.
+            traceback.print_exc()
+
+    async def _design_validation_update(self, progress: dict[str, Any]) -> None:
+        try:
+            await self.client.emit(
+                "authoring_activity",
+                payload={"event_type": "design_validation_progress", "event": progress},
+            )
+        except ConversationLeaseEnded:
+            raise
+        except ConversationTransportError:
+            # A lost UI update must not invalidate a real proof. The next update
+            # carries the latest counts; the final tool result remains authoritative.
+            traceback.print_exc()
+
+    async def _emit_progress(
+        self, message: str, *, event_type: str = "tool_progress"
+    ) -> None:
+        """Emit a tool progress update to the hosted conversation event stream."""
+        conversation = getattr(self, "conversation", None)
+        stage_name = getattr(conversation, "stage_name", None) or "builder"
+        try:
+            await self.client.emit(
+                "authoring_activity",
+                stage=stage_name,
+                payload={
+                    "event_type": event_type,
+                    "event": {"text": message, "message": message},
+                },
+            )
+        except ConversationLeaseEnded:
+            pass
+        except Exception:  # noqa: BLE001 - progress updates must not fail tool calls
+            traceback.print_exc()
+
+    def _record_tool_progress(self, timestamp: float) -> None:
+        self._last_finish_progress = timestamp
+
+    def _make_progress_bridge(
+        self, *, event_type: str = "tool_progress"
+    ) -> AsyncProgressBridge:
+        """Return a thread-safe progress bridge bound to the current event loop."""
+        return AsyncProgressBridge(
+            lambda message: self._emit_progress(message, event_type=event_type),
+            on_timestamp=self._record_tool_progress,
+        )
 
     def _design_postgres(self) -> str:
         if not self._design_dsn:
@@ -1177,6 +1287,7 @@ class HostedChatRuntime:
             ask=self._ask,
             hosted_prompt=self._hosted_prompt(),
             postgres_proof=self._view_proof.scenario if self._view_proof.needed() else None,
+            progress_factory=self._make_progress_bridge,
         )
 
     async def _seal_composition(self) -> dict[str, Any] | None:
@@ -1200,9 +1311,18 @@ class HostedChatRuntime:
                 return seal_change(plan, postgres_dsn=dsn)
 
         try:
-            sealed = await asyncio.to_thread(seal)
+            sealed = await run_blocking_with_progress(
+                seal,
+                max_duration_seconds=600.0,
+                bridge=self._make_progress_bridge(),
+                keepalive_message="sealing suite changes",
+                guard=self._step_guard("_composition_seal_guard", "composition seal"),
+            )
         except CompositionEditError as exc:
             return {"applied": False, "code": exc.code, "message": exc.message[:2000]}
+        except StepAbandonedError as exc:
+            await self._fail_on_seal_timeout(exc, code="step_abandoned")
+            return {"applied": False, "code": "step_abandoned", "message": str(exc)}
         except Exception as exc:  # noqa: BLE001 - reported to the model, never swallowed
             traceback.print_exc()
             return {
@@ -1223,7 +1343,7 @@ class HostedChatRuntime:
                 "question": question,
                 "options": options,
                 # The same review as data, for the platform's review page.
-                "data": self.workbench.approval_data(),
+                "data": getattr(self.workbench, "recovery", None) or self.workbench.approval_data(),
             },
             None,
         )
@@ -1254,9 +1374,12 @@ class HostedChatRuntime:
             reviewed=self.reviewed,
             removed_lookup=self._removed_with_key,
             tab_status=self._tab_status,
+            progress_factory=self._make_progress_bridge,
         )
         if self._nudge is not None:
             self._nudge_tools(stage, catalogue)
+        if stage.tool_progress_at is None:
+            stage.tool_progress_at = lambda: self._last_finish_progress
         return stage
 
     def _cast_servers(self, contract: Any) -> dict[str, Any] | None:
@@ -1310,6 +1433,8 @@ class HostedChatRuntime:
             kept=stage.kept,
             reported=self._nudge_reported,
             world=world,
+            progress_factory=self._make_progress_bridge,
+            report_guard=self._step_guard("_nudge_guard", "suite update check"),
         )
         stage.configure(
             nudge.filtered_spec(replace(stage.spec, servers=servers), allowed)
@@ -1799,6 +1924,10 @@ class HostedChatRuntime:
             "scenarios it was asked for.",
             schema({"note": str}, []),
         )
+        @with_tool_timeout(
+            "Finishing build",
+            hint="Prove fewer scenarios with check_health, drop or fix the hanging one, or retry finish_build.",
+        )
         async def finish_build(args: dict[str, Any]) -> dict[str, Any]:
             from .builder import suite_health
             from .scenario_tools import load_scenarios
@@ -1810,12 +1939,24 @@ class HostedChatRuntime:
 
             # Fewer when the plan's cells hold fewer distinct cases than were asked for; yield.json says so.
             asked = supported_count(self.workspace, int(self.job.get("scenario_count") or 0))
-            missing = (
-                ["no contract is saved"] if not has_contract
-                else ["no world is saved"] if not has_world
-                else ["no scenarios are saved"] if not kept
-                else suite_health(contract, self.workspace, kept, prove_all=True, sealed=False)
-            )
+            if not has_contract:
+                missing = ["no contract is saved"]
+            elif not has_world:
+                missing = ["no world is saved"]
+            elif not kept:
+                missing = ["no scenarios are saved"]
+            else:
+                missing = await run_blocking_with_progress(
+                    suite_health,
+                    contract,
+                    self.workspace,
+                    kept,
+                    prove_all=True,
+                    sealed=False,
+                    max_duration_seconds=suite_budget_seconds(len(kept)),
+                    bridge=self._make_progress_bridge(event_type="finish_build_progress"),
+                    keepalive_message="checking suite health",
+                )
             if not missing and len(kept) < asked:
                 missing = [
                     f"{len(kept)} of the {asked} scenarios the build asked for are saved; "
@@ -1828,13 +1969,31 @@ class HostedChatRuntime:
                 ]
             if not missing and self.reviewed is not None:
                 try:
-                    self.reviewed.check_complete(kept, self.workspace)
+                    await run_blocking_with_progress(
+                        self.reviewed.check_complete,
+                        kept,
+                        self.workspace,
+                        max_duration_seconds=300.0,
+                        bridge=self._make_progress_bridge(),
+                        keepalive_message="checking reviewed sources",
+                    )
                 except ReleaseError as exc:
                     missing = [str(exc)]
             if missing:
                 return text("Not finished:\n- " + "\n- ".join(missing[:60]), error=True)
             # The bundle is sealed from the world as it is now, after every change made during the build.
-            await asyncio.to_thread(self._after_saved, world_changed=True)
+            try:
+                await run_blocking_with_progress(
+                    self._after_saved,
+                    world_changed=True,
+                    max_duration_seconds=600.0,
+                    bridge=self._make_progress_bridge(),
+                    keepalive_message="sealing environment",
+                    guard=self._step_guard("_after_saved_guard", "environment seal"),
+                )
+            except StepAbandonedError as exc:
+                await self._fail_on_seal_timeout(exc, code="step_abandoned")
+                return tool_error_result(str(exc))
             proofs = load_proofs(self.workspace)
             keys = [proof_key(one) for one in kept]
             counts = proof_counts(proofs, keys)
@@ -2108,14 +2267,38 @@ class HostedChatRuntime:
                 # A pre-run session written from an actor record that has since changed is written again before sealing.
                 await refresh_stale(self.workspace)
                 try:
-                    problems = await asyncio.to_thread(bundle_author_v2.scenario_seal_problems, self.workspace)
+                    problems = await run_blocking_with_progress(
+                        bundle_author_v2.scenario_seal_problems,
+                        self.workspace,
+                        max_duration_seconds=300.0,
+                        bridge=self._make_progress_bridge(),
+                        keepalive_message="checking scenarios",
+                    )
                 except Exception as exc:  # noqa: BLE001 - an unreadable tree is the reseal's to report
                     print(f"scenario seal problems not read: {type(exc).__name__}", file=sys.stderr, flush=True)
                     problems = {}
                 if problems:
-                    await asyncio.to_thread(bundle_author_v2.reseal_scenarios, self.workspace, skip=set(problems))
+                    await run_blocking_with_progress(
+                        bundle_author_v2.reseal_scenarios,
+                        self.workspace,
+                        skip=set(problems),
+                        max_duration_seconds=600.0,
+                        bridge=self._make_progress_bridge(),
+                        keepalive_message="resealing scenarios",
+                        guard=self._step_guard("_reseal_guard", "scenario reseal"),
+                    )
                 else:
-                    await asyncio.to_thread(bundle_author_v2.reseal_scenarios, self.workspace)
+                    await run_blocking_with_progress(
+                        bundle_author_v2.reseal_scenarios,
+                        self.workspace,
+                        max_duration_seconds=600.0,
+                        bridge=self._make_progress_bridge(),
+                        keepalive_message="resealing scenarios",
+                        guard=self._step_guard("_reseal_guard", "scenario reseal"),
+                    )
+            except StepAbandonedError as exc:
+                await self._fail_on_seal_timeout(exc, code="step_abandoned")
+                return {"applied": False, "code": "step_abandoned", "message": str(exc)}
             except Exception as exc:  # noqa: BLE001 - reported to the model, never swallowed
                 traceback.print_exc()
                 return {
@@ -2395,6 +2578,9 @@ class HostedChatRuntime:
                         continue
                     break
                 await self._handle(pending[0])
+        except ConversationLeaseEnded as ended:
+            self._leave_build_with_lost_lease(ended)
+            raise
         finally:
             self.stopping.set()
             activity_task.cancel()
@@ -2405,6 +2591,32 @@ class HostedChatRuntime:
             if self._view_proof is not None:
                 self._view_proof.close()
             self._design_cluster.close()
+
+    def _leave_build_with_lost_lease(self, ended: ConversationLeaseEnded) -> None:
+        """A build whose lease the platform says has expired can never report again: no one in the sandbox
+        can renew it. Its failure is written where the waiting build reads it, so the build exits now
+        (conversation_lease_lost) instead of waiting out its whole deadline. A bearer the platform calls
+        invalid was replaced by a newer start, which owns the build, so this process only stops."""
+        if (
+            not self._control_only()
+            or self._side_chat()
+            or (self.workspace / _BUILD_FINISHED).is_file()
+            or "expired" not in str(ended)
+        ):
+            return
+        try:
+            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
+        except ValueError:
+            stage = HarnessStage.GENERATING_ENVIRONMENT
+        write_failure_file(
+            HarnessFailure(
+                domain=FailureDomain.PLATFORM_SYNC,
+                stage=stage,
+                code="conversation_lease_lost",
+                message="The build's conversation lease expired, so it could no longer report to the platform",
+            ),
+            self.workspace,
+        )
 
     async def _carry_on(self) -> bool:
         """While the environment is being built, keep the harness at it until it calls
@@ -2445,7 +2657,18 @@ class HostedChatRuntime:
             if exists[0] and not exists[1] and self._environment_refused():
                 # Written for the build, which stops on it; nothing more is built here.
                 return False
-            await asyncio.to_thread(self._after_saved)
+            try:
+                await run_blocking_with_progress(
+                    self._after_saved,
+                    max_duration_seconds=600.0,
+                    bridge=self._make_progress_bridge(),
+                    keepalive_message="sealing environment",
+                    guard=self._step_guard("_after_saved_guard", "environment seal"),
+                )
+            except (TimeoutError, StepInFlightError, StepAbandonedError) as exc:
+                code = "step_abandoned" if isinstance(exc, StepAbandonedError) else "environment_seal_timeout"
+                await self._fail_on_seal_timeout(exc, code=code)
+                return False
             if self._opened_with is not None and exists != self._opened_with:
                 await self.conversation.close()
                 said = "[What you saved opened the next part of the build: your tools now cover it. Carry on.]"
@@ -2468,6 +2691,35 @@ class HostedChatRuntime:
             }
         )
         return True
+
+    async def _fail_on_seal_timeout(
+        self,
+        exc: TimeoutError | StepInFlightError | StepAbandonedError,
+        *,
+        code: str = "environment_seal_timeout",
+    ) -> None:
+        """Record a clear failure file and chat message when a timed-out or abandoned step ends the build."""
+        try:
+            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
+        except ValueError:
+            stage = HarnessStage.GENERATING_ENVIRONMENT
+        message = (
+            str(exc)
+            if isinstance(exc, StepAbandonedError)
+            else f"Sealing the environment timed out ({exc}). Retry the build."
+        )
+        write_retryable_timeout_failure(
+            self.workspace,
+            code=code,
+            message=message,
+            stage=stage,
+        )
+        await self.client.emit(
+            "assistant_message",
+            message_id=str(uuid.uuid4()),
+            stage=getattr(self.conversation, "stage_name", stage.value),
+            payload={"text": message, "error": code},
+        )
 
     async def _carry_on_designing(self) -> bool:
         """Keep a design at it until finish_design or stop_design: open it again when it saved
@@ -2610,8 +2862,8 @@ class HostedChatRuntime:
                 if self._seed_outcome is not None and not os.path.lexists(self.workspace / SEED_RESULT):
                     write_result(self.workspace, *self._seed_outcome)
                 return
-            self._seed_taken = True
             self._seed_outcome = self._decide_seed()
+            self._seed_taken = True
             if self._seed_outcome is not None:
                 write_result(self.workspace, *self._seed_outcome)
 
@@ -2649,10 +2901,10 @@ class HostedChatRuntime:
             # Not a fresh seeded build: the build command refused, the workspace was restored,
             # or a reading of the builder's own has saved.
             return None
-        elif not (self.workspace / SEED_ACCEPTED).is_file():
-            # Opened before the build command accepted it, so this build reads the agent itself.
-            return "not_accepted", []
         else:
+            # The controller and conversation start independently. A missing mark can mean
+            # validation has not run yet; it must not consume this build's approved design.
+            self._wait_for_seed_acceptance()
             outcome = self._use_seed(seed)
         try:
             # Consumed whatever the outcome, so nothing but this opening ever acts on it.
@@ -2660,6 +2912,36 @@ class HostedChatRuntime:
         except OSError as exc:
             print_trace(exc)
         return outcome
+
+    def _wait_for_seed_acceptance(self) -> None:
+        from .seed_contract import SEED_ACCEPTED, write_result
+
+        deadline = time.monotonic() + _SEED_ACCEPTANCE_TIMEOUT_SECONDS
+        waiting = False
+        while True:
+            # A refusal/cancellation wins even if a controller left its acceptance mark.
+            if (self.workspace / FAILURE_FILE).exists() or self._build_is_over():
+                raise RuntimeError("The build stopped before the approved design could be used.")
+            if (self.workspace / SEED_ACCEPTED).is_file():
+                return
+            if not waiting:
+                print("seed contract: waiting for controller acceptance", file=sys.stderr, flush=True)
+                waiting = True
+            if time.monotonic() >= deadline:
+                message = "The build controller did not accept the approved design in time. Retry the build."
+                write_result(self.workspace, "acceptance_timeout")
+                write_failure_file(
+                    HarnessFailure(
+                        domain=FailureDomain.PLATFORM_SYNC,
+                        stage=HarnessStage.UNDERSTANDING_AGENT,
+                        code="seed_acceptance_timeout",
+                        message=message,
+                        retryable=True,
+                    ),
+                    self.workspace,
+                )
+                raise RuntimeError(message)
+            time.sleep(_SEED_ACCEPTANCE_POLL_SECONDS)
 
     def _use_seed(self, seed: Path) -> tuple[str, list[str]]:
         from pydantic import ValidationError
@@ -2800,7 +3082,7 @@ class HostedChatRuntime:
         except (OSError, ValueError):
             return ""
 
-    def _report_again_if_written(self) -> None:
+    async def _report_again_if_written(self) -> None:
         """A write after the last report_update runs the gate again over what lands."""
         if self._nudge is None or not self._nudge_dirty or not self._nudge_reported:
             return
@@ -2809,12 +3091,21 @@ class HostedChatRuntime:
         notes = self._nudge_reported["notes"] + (
             " (changed after this report; checks re-run at the end of the turn)"
         )
+        suite_count = len(list((self.workspace / "scenarios").glob("*/scenario.json")))
         try:
-            report_update(
+            await run_blocking_with_progress(
+                report_update,
                 self.workspace,
                 nudge=self._nudge,
+                max_duration_seconds=suite_budget_seconds(suite_count),
+                bridge=self._make_progress_bridge(),
+                keepalive_message="checking updated suite",
+                guard=self._step_guard("_nudge_guard", "suite update check"),
                 **{**self._nudge_reported, "changed": True, "notes": notes},
             )
+        except StepAbandonedError as exc:
+            (self.workspace / NUDGE_RESULT).unlink(missing_ok=True)
+            await self._fail_on_seal_timeout(exc, code="step_abandoned")
         except Exception:  # noqa: BLE001 - no result fails the rebuild as unreported
             traceback.print_exc()
             (self.workspace / NUDGE_RESULT).unlink(missing_ok=True)
@@ -2998,10 +3289,25 @@ class HostedChatRuntime:
                     receive,
                 )
             )
-            interrupted_by = await self._turn_until_interrupted(
-                turn,
-                command_sequence=sequence,
+            with progress_bridge_factory_scope(self._make_progress_bridge):
+                interrupted_by = await self._turn_until_interrupted(
+                    turn,
+                    command_sequence=sequence,
+                )
+        except StepAbandonedError:
+            await queue.put(None)
+            await pump
+            ending = self._end_turn(message_id, "failed")
+            self._journal_unsuccessful(journal, message_id)
+            await self._checkpoint()
+            await self.client.emit(
+                "turn_completed",
+                stage=self.conversation.stage_name,
+                invocation_id=invocation_id,
+                payload=ending,
+                acknowledge_through=sequence,
             )
+            return
         except Exception as exc:  # noqa: BLE001 - turn boundary reports provider/tool failures.
             traceback.print_exc()
             await queue.put(None)
@@ -3092,7 +3398,7 @@ class HostedChatRuntime:
         self._last_health = ""
         if open_review := self._review_line():
             final_text = f"{final_text}\n\n{open_review}".strip()
-        self._report_again_if_written()
+        await self._report_again_if_written()
         overview = await self._overview()
         if not isinstance(overview.get("lifecycle_counts"), dict):
             # One source of counts: the tab's when the platform sends them, else the finished build's.

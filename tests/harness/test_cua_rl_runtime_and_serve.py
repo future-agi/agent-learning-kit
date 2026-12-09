@@ -26,7 +26,6 @@ from fi.alk.harness.cua_rl_lane import (
 )
 from fi.alk.harness.egress_proxy import EgressProxy
 from fi.alk.harness.hosted_scheduler import apply_surface_task_setup
-from fi.alk.harness.openenv_bridge import AlkOpenEnv, OpenEnvHttpServer
 from fi.alk.harness.ors_routes import ors_router
 from fi.alk.harness.run.grade import (
     evaluate_cua_guards,
@@ -695,69 +694,6 @@ def test_serve_request_detects_browser_and_desktop_cua_modes(tmp_path: Path) -> 
         desktop_environment={"width": 1280, "height": 800},
     )
     assert _ServedReleases._detect_cua_mode(tmp_path, req_desktop) == "desktop"
-
-
-def test_openenv_multi_session_batch_and_rlds_export(tmp_path: Path) -> None:
-    def _factory() -> AlkOpenEnv:
-        return AlkOpenEnv(
-            _FakeCuaBrowser(),  # type: ignore[arg-type]
-            start_url="http://erp.test/po/1",
-            mode="browser",
-        )
-
-    server = OpenEnvHttpServer(session_factory=_factory, token="tok-multi").start()
-    try:
-        headers = {"Authorization": "Bearer tok-multi", "Content-Type": "application/json"}
-
-        def _post(path: str, body: dict[str, Any], extra: dict[str, str] | None = None) -> dict[str, Any]:
-            req = urllib.request.Request(
-                f"{server.base_url}{path}",
-                data=json.dumps(body).encode("utf-8"),
-                headers={**headers, **(extra or {})},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-
-        s1 = _post("/sessions", {"session_id": "worker-1"})["session_id"]
-        s2 = _post("/sessions", {"session_id": "worker-2"})["session_id"]
-        assert s1 == "worker-1" and s2 == "worker-2"
-
-        batch_reset = _post(
-            "/batch/reset",
-            {"items": [{"session_id": "worker-1", "seed": 1}, {"session_id": "worker-2", "seed": 2}]},
-        )
-        assert len(batch_reset["results"]) == 2
-
-        batch_step = _post(
-            "/batch/step",
-            {
-                "items": [
-                    {"session_id": "worker-1", "action": {"type": "click", "selector": "#approve"}},
-                    {"session_id": "worker-2", "action": {"type": "wait", "ms": 1}},
-                ]
-            },
-        )
-        assert len(batch_step["results"]) == 2
-        assert batch_step["results"][0]["observation"]["dom_text"].startswith("Approved")
-
-        # Export content-addressed RLDS JSONL from worker-1.
-        out_path = server._resolve_env("worker-1").export_rlds_jsonl(tmp_path / "rlds" / "ep1.jsonl")
-        lines = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        assert len(lines) == 1
-        frame_ref = lines[0]["observation"]["frame_ref"]
-        assert (tmp_path / "rlds" / frame_ref).is_file()
-        assert "screenshot_b64" not in lines[0]["observation"]
-
-        # P1 #9 regression: missing X-Session-ID without explicit "default" must 404, never hijack worker-1!
-        req_missing = urllib.request.Request(
-            f"{server.base_url}/state", headers={"Authorization": "Bearer tok-multi"}, method="GET"
-        )
-        with pytest.raises(urllib.error.HTTPError) as exc_404:
-            urllib.request.urlopen(req_missing, timeout=5.0)
-        assert exc_404.value.code == 404
-    finally:
-        server.close()
 
 
 def test_p0_regressions_ungradable_episode_batch_call_and_network_method_join(tmp_path: Path) -> None:

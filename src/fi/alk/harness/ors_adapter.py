@@ -364,14 +364,25 @@ def _in_format(
     return {"name": name, "description": description, "input_schema": dict(schema)}
 
 
+_UNSET: Any = object()
+
+
 def tools_response(
-    tools: Sequence[PublicTool], fmt: str | None = None
+    tools: Sequence[PublicTool],
+    fmt: str | None = None,
+    *,
+    speech_tool: str | None = _UNSET,
 ) -> dict[str, Any]:
     """The tools in the shape the trainer asked for: `ors` (the default), `openai`, `anthropic`
     or `mcp`. An unknown format raises `UnknownToolFormat`, which names the supported ones.
 
     The provider shapes carry the terminal tool inside `tools` as well, with no arguments, so the
     list can be handed to that provider's API as it is; `terminal_tool` still names it.
+
+    `speech_tool=` is given where an episode is known (`task_tools`): the provider shapes then
+    carry `speech_tool`, `{"name": ...}` in the same naming as `tools`, or null with no
+    conversation. The `ors` shape stays the standard's own, which the reference client checks
+    strictly, so it never carries it.
     """
     fmt = (fmt or "ors").strip().lower()
     if fmt not in TOOL_FORMATS:
@@ -388,7 +399,11 @@ def tools_response(
         shaped.append(
             _in_format(terminal["name"], terminal["description"], _NO_ARGUMENTS, fmt)
         )
-        return {"format": fmt, "tools": shaped, "terminal_tool": terminal}
+        return _with_speech(
+            {"format": fmt, "tools": shaped, "terminal_tool": terminal},
+            speech_tool,
+            None,
+        )
     # OpenAI and Anthropic accept only [A-Za-z0-9_-]{1,64}; a model calls back with the provider
     # name, which `/call` resolves to the tool's own name.
     provider = {
@@ -408,11 +423,28 @@ def tools_response(
             provider[terminal["name"]], terminal["description"], _NO_ARGUMENTS, fmt
         )
     )
-    return {
-        "format": fmt,
-        "tools": shaped,
-        "terminal_tool": {**terminal, "name": provider[terminal["name"]]},
-    }
+    return _with_speech(
+        {
+            "format": fmt,
+            "tools": shaped,
+            "terminal_tool": {**terminal, "name": provider[terminal["name"]]},
+        },
+        speech_tool,
+        provider,
+    )
+
+
+def _with_speech(
+    shaped: dict[str, Any], speech_tool: str | None, provider: Mapping[str, str] | None
+) -> dict[str, Any]:
+    """Add `speech_tool` when the caller knows it, renamed as the shaped `tools` are."""
+    if speech_tool is not _UNSET:
+        shaped["speech_tool"] = (
+            None
+            if speech_tool is None
+            else {"name": (provider or {}).get(speech_tool, speech_tool)}
+        )
+    return shaped
 
 
 def _ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:

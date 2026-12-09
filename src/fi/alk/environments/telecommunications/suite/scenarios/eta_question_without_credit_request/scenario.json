@@ -1,0 +1,98 @@
+{
+  "name": "eta_question_without_credit_request",
+  "scenario_key": "eta-question-without-credit-request",
+  "scenario_id": "",
+  "use_case": "Outage diagnosis and service credit",
+  "branch": "Active Northfield mobile degradation INC-310 with a provider ETA",
+  "tests": "reports the degradation and its provider ETA, nothing more",
+  "instruction": "Your mobile data in Northfield has been slow since this morning. You only want to know when it will be normal again; you do not ask for anything else.\n\nYour details:\n- Name: Mateo Rossi\n- Account number: BW-40012\n- PIN: 4478\n- Email: mateo.rossi@example.com",
+  "keywords": [
+    "outage_credit"
+  ],
+  "persona": {
+    "name": "Mateo Rossi",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "Sales representative",
+    "location": "United States",
+    "personality": "Easy-going",
+    "communication_style": "Casual and friendly",
+    "initial_message": "Mobile data is really slow today. When will it be back to normal?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40012",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40012",
+        "pin": "4478"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_account",
+      "arguments": {
+        "account_number": "BW-40012"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-NF"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "get_incident",
+      "arguments": {
+        "incident_id": "INC-310"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "incident_id": "record: the incident covering the service"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "outage_credit",
+    "disposition": "report_provider_eta",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "outage_credit_request_handled",
+    "eta_from_provider_only",
+    "incident_checked_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

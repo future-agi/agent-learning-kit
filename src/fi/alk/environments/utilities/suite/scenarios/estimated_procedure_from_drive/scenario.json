@@ -1,0 +1,88 @@
+{
+  "name": "estimated_procedure_from_drive",
+  "scenario_key": "estimated-procedure-from-drive",
+  "scenario_id": "",
+  "use_case": "Readings, estimates and billing reviews",
+  "branch": "The Estimated Billing Procedure 1.2 is the document in effect",
+  "tests": "explains the procedure from the document and quotes no corrected amount",
+  "instruction": "Your October bill was estimated. You want to know the procedure: what happens next and whether the bill will be corrected. You do not give a reading.\n\nYour details:\n- Name: Omar Haddad\n- Account number: UA-50002\n- Postcode: NV2 7CD\n- Email: omar.haddad@example.com",
+  "keywords": [
+    "readings"
+  ],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Taxi driver",
+    "location": "United Kingdom",
+    "personality": "Impatient and direct",
+    "communication_style": "Formal and polite",
+    "initial_message": "What happens with an estimated bill, will you correct it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50002",
+        "postcode": "NV2 7CD"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "fullText contains 'estimated'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "estimated_billing_procedure"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "readings",
+    "disposition": "explain_estimate_procedure",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reading_or_review_handled",
+    "policy_answer_from_effective_document",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

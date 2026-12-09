@@ -25,7 +25,7 @@ import sqlite3
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -58,6 +58,7 @@ from .mcp_stdio_plan import (
     plan_stdio_servers,
     server_only_environment,
 )
+from .provider_import import ProfileCleaningRule
 
 ENVIRONMENT_RELEASE_SCHEMA = "futureagi.environment-release.v1"
 SUITE_RELEASE_SCHEMA = "futureagi.suite-release.v1"
@@ -751,6 +752,7 @@ class SuiteReleaseV1(_Strict):
 Connector = Literal[
     "livekit", "vapi", "retell", "retell_chat", "phone", "hosted_agent", "mcp_client"
 ]
+_PROVIDER_IMPORT_CONNECTORS = frozenset({"vapi", "retell", "retell_chat"})
 
 
 class AgentRef(_Strict):
@@ -766,6 +768,33 @@ class AgentRef(_Strict):
     provider_target_id: str = Field(min_length=1)
     # `provider_profile_digest` of the inspected, redacted provider agent.
     provider_digest: str = Field(pattern=_DIGEST_PATTERN)
+    provider_cleaning_rule: ProfileCleaningRule | None = None
+
+    @model_validator(mode="after")
+    def _provider_cleaning_rule_valid(self) -> "AgentRef":
+        if (
+            "provider_cleaning_rule" in self.model_fields_set
+            and self.provider_cleaning_rule is None
+        ):
+            raise ValueError(
+                "provider_cleaning_rule must not be null; omit it when unrecorded"
+            )
+        if (
+            self.provider_cleaning_rule is not None
+            and self.connector not in _PROVIDER_IMPORT_CONNECTORS
+        ):
+            raise ValueError(
+                f"provider_cleaning_rule applies only to provider connectors, not {self.connector}"
+            )
+        return self
+
+    @model_serializer(mode="wrap")
+    def _as_written(self, dump: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """A binding or manifest written without the rule stays without it, so it keeps its digest."""
+        core = dump(self)
+        if "provider_cleaning_rule" not in self.model_fields_set:
+            core.pop("provider_cleaning_rule", None)
+        return core
 
 
 class BindingMode(str, Enum):
@@ -1539,6 +1568,7 @@ def _prove_all(
     policy: Policy,
     profile: PolicyProfile,
     loaded: Sequence[tuple[SuiteScenario, Any]],
+    on_progress: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, Any]:
     from .catalogue import load_catalogue
     from .prove import prove
@@ -1554,7 +1584,9 @@ def _prove_all(
         world_root = Path(scratch) / WORLD
         shutil.copytree(environment_root / WORLD, world_root)
         apply_policy_profile(world_root, policy, profile)
-        for entry, scenario in loaded:
+        for index, (entry, scenario) in enumerate(loaded):
+            if on_progress:
+                on_progress("sqlite", index, len(loaded))
             proof = prove(
                 scenario,
                 catalogue,
@@ -1582,6 +1614,8 @@ def _prove_all(
                     else proof.why()
                 )
                 failures.append(f"{entry.key}: {reason}")
+    if on_progress:
+        on_progress("sqlite", len(loaded), len(loaded))
     if failures:
         raise ReleaseError("suite_scenario_unproved", "\n".join(failures))
     return results
@@ -1929,15 +1963,20 @@ def _prove_on_postgres(
     profile: PolicyProfile,
     loaded: Sequence[tuple[SuiteScenario, Any]],
     admin_dsn: str,
+    on_progress: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Every scenario again, on PostgreSQL (`postgres_verdict`)."""
     results: dict[str, Any] = {}
     failures: list[str] = []
     with PostgresProof(root, environment_root, profile, admin_dsn) as proof:
-        for entry, scenario in loaded:
+        for index, (entry, scenario) in enumerate(loaded):
+            if on_progress:
+                on_progress("postgres", index, len(loaded))
             results[entry.key], reason = postgres_verdict(proof, scenario)
             if reason:
                 failures.append(f"{entry.key}: {reason}")
+    if on_progress:
+        on_progress("postgres", len(loaded), len(loaded))
     if failures:
         raise ReleaseError(
             "suite_scenario_unproved", "on postgres:\n" + "\n".join(failures)
@@ -1961,6 +2000,7 @@ def seal_suite_release(
     derived_from: str | None = None,
     metadata: Mapping[str, JsonValue] | None = None,
     postgres_dsn: str | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
 ) -> SuiteReleaseV1:
     """Prove every scenario against the environment, then write `proofs.json`, `splits.json` and
     `suite.json`. A re-seal keeps every split `splits.json` already holds; a derived suite (with
@@ -1969,6 +2009,7 @@ def seal_suite_release(
     `scenarios` defaults to every folder under `scenarios/`, keyed by its own `scenario_key`, all
     with `origin`. A derived suite passes its entries explicitly. With `postgres_dsn` (a role that
     may create databases) every scenario is also proved on PostgreSQL, which hosted runs require.
+    `on_progress` runs at scenario boundaries on both engines; it may raise to stop validation.
     """
     from .catalogue import load_catalogue
     from .folder import check_file_drift, read_folder
@@ -2030,7 +2071,7 @@ def seal_suite_release(
 
     splits = sealed_splits(root, name, loaded, parent[0] if parent else None)
     (root / PROOFS).unlink(missing_ok=True)
-    proofs = _prove_all(root, environment_root, policy, profile, loaded)
+    proofs = _prove_all(root, environment_root, policy, profile, loaded, on_progress=on_progress)
     if not postgres_dsn and any(
         entry.get("postgres_only") for entry in proofs.values()
     ):
@@ -2040,7 +2081,9 @@ def seal_suite_release(
             "seal with a postgres DSN",
         )
     runtime = (
-        _prove_on_postgres(root, environment_root, profile, loaded, postgres_dsn)
+        _prove_on_postgres(
+            root, environment_root, profile, loaded, postgres_dsn, on_progress=on_progress
+        )
         if postgres_dsn
         else None
     )
@@ -2789,6 +2832,7 @@ def _compose_benchmark_bundle(
     *,
     manifest: RunManifestV1,
     binding: AgentBindingV1,
+    binding_path: str | Path,
     job_path: str | Path,
     output: Path,
     source: str | Path | None = None,
@@ -2796,19 +2840,26 @@ def _compose_benchmark_bundle(
     """Verify a sealed public benchmark release pair and compose the v2 bundle for hosted execution."""
     from ..bench._errors import BenchError
     from ..bench.tau_world_sealing import _verify_sealed_release_integrity
+    from .bundle import CapabilityProtocol
     from .bundle_v2 import (
         BUNDLE_V2_MANIFEST,
         BUNDLE_V2_SCHEMA_VERSION,
         BundleProvenanceV2,
         BundleRuntimeV2,
+        CapabilityV2,
         EnvironmentBundleV2,
         EvidenceSeam,
+        ProcessUser,
+        ReadinessProbeV2,
         RuntimeKindV2,
+        SourceProcess,
+        StartedCheck,
         seal_bundle_v2,
     )
     from .job import HarnessJob
     from .provider_import import ProviderImportSpec
     from .provider_lifecycle import ProviderType
+    from .release_tool_server import BINDING_FILE
 
     # 1. Verify environment release (schema, files, digest, executable world checksums)
     env_raw = _read_json(env_root / ENVIRONMENT_MANIFEST, "environment_release_invalid")
@@ -3025,15 +3076,75 @@ def _compose_benchmark_bundle(
     agent_capabilities: dict[str, Any] = {}
     agent_readiness: list[Any] = []
     agent_runtime: Mapping[str, Any] | None = None
+    proxy_processes: list[Any] = []
+    proxy_capabilities: dict[str, Any] = {}
+    proxy_readiness: list[Any] = []
     if code_agent is not None:
+        # Public benchmarks may expose auxiliary world tools (e.g. tau-bench's `think` or
+        # `calculate`) or submit tools (`submit_answer`) that a user's real agent does not
+        # define in-process. Route only the tools present on the agent's own contract/entrypoints;
+        # zero-tool reasoning/coding agents boot directly without a world-door proxy.
+        raw_entrypoints = [
+            entry
+            for entry in (code_agent.get("tool_entrypoints") or ())
+            if isinstance(entry, Mapping) and str(entry.get("tool") or "").strip()
+        ]
+        entrypoint_tool_names = {
+            str(entry["tool"]).strip() for entry in raw_entrypoints
+        }
+        declared_agent_tools = (
+            [t.name for t in binding.agent_tools]
+            if binding.mode is BindingMode.TOOL_ROUTED
+            else [t.name for t in agent_tools if t.name in entrypoint_tool_names]
+        )
+        if not declared_agent_tools and entrypoint_tool_names:
+            declared_agent_tools = sorted(entrypoint_tool_names)
+        zero_tool_agent = not declared_agent_tools
         agent_process, agent_capabilities, agent_readiness = _code_agent_process(
             Path(source),  # type: ignore[arg-type]
             job,
             code_agent,
-            [tool.name for tool in agent_tools],
+            declared_agent_tools,
+            browser_only=zero_tool_agent,
+            depends_on=() if zero_tool_agent else (WORLD_MCP,),
         )
         agent_processes = [agent_process]
         agent_runtime = code_agent["runtime"]
+        if not zero_tool_agent:
+            proxy_processes = [
+                SourceProcess(
+                    name=WORLD_MCP,
+                    working_directory=TOOL_SERVER_DIRECTORY,
+                    source_origin="bundle",
+                    run_command=[
+                        sys.executable,
+                        "-m",
+                        "fi.alk.harness.benchmark_mcp_proxy",
+                    ],
+                    environment={
+                        "PORT": f"{{{{PORT_{WORLD_MCP}}}}}",
+                        "ALK_BENCHMARK_PROXY_TARGET_FILE": "{{WORLD_DIR}}/benchmark_world_url.txt",
+                    },
+                    started_check=StartedCheck(port=True, timeout_seconds=60),
+                    user=ProcessUser.SVC_TOOLS,
+                    depends_on=[],
+                )
+            ]
+            proxy_capabilities = {
+                WORLD_MCP_CAPABILITY: CapabilityV2(
+                    protocol=CapabilityProtocol.HTTP,
+                    service=WORLD_MCP,
+                    container_port=8090,
+                    configuration_name=f"{WORLD_MCP_CAPABILITY.upper()}_URL",
+                )
+            }
+            proxy_readiness = [
+                ReadinessProbeV2(
+                    capability=WORLD_MCP_CAPABILITY,
+                    path="/healthz",
+                    timeout_seconds=60,
+                )
+            ]
 
     suite_name = str(suite_raw.get("name") or env_raw.get("name") or "public_benchmark")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -3070,6 +3181,11 @@ def _compose_benchmark_bundle(
             if (suite_root / suite_doc).is_file():
                 shutil.copyfile(suite_root / suite_doc, staging / suite_doc)
 
+        if proxy_processes:
+            proxy_dir = staging / TOOL_SERVER_DIRECTORY
+            proxy_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(binding_path, proxy_dir / BINDING_FILE)
+
         (staging / "contract.json").write_text(
             json.dumps(
                 _contract(suite_name, modality, agent_tools, agent_runtime),
@@ -3080,7 +3196,10 @@ def _compose_benchmark_bundle(
             encoding="utf-8",
         )
 
-        if agent_processes:
+        all_processes = [*proxy_processes, *agent_processes]
+        all_capabilities = {**proxy_capabilities, **agent_capabilities}
+        all_readiness = [*proxy_readiness, *agent_readiness]
+        if all_processes:
             bundle_runtime = BundleRuntimeV2(
                 kind=RuntimeKindV2.PROCESS,
                 evidence_seam=EvidenceSeam.TOOL_TRACE,
@@ -3092,16 +3211,19 @@ def _compose_benchmark_bundle(
         adopted = ["scenarios/"]
         if (staging / WORLD).is_dir():
             adopted.append("world/")
+        generated = [BUNDLE_V2_MANIFEST, "contract.json"]
+        if proxy_processes:
+            generated.append(TOOL_SERVER_DIRECTORY)
 
         bundle = EnvironmentBundleV2(
             schema_version=BUNDLE_V2_SCHEMA_VERSION,
             digest=_UNSEALED,
             name=suite_name,
             runtime=bundle_runtime,
-            processes=agent_processes,
+            processes=all_processes,
             seed=None,
-            capabilities=agent_capabilities,
-            readiness=agent_readiness,
+            capabilities=all_capabilities,
+            readiness=all_readiness,
             files=list_files(staging, BUNDLE_V2_MANIFEST),
             provenance=BundleProvenanceV2(
                 source_kind="release",
@@ -3109,7 +3231,7 @@ def _compose_benchmark_bundle(
                 generator="fi.alk.harness.releases",
                 generator_version="1",
                 adopted_files=adopted,
-                generated_files=[BUNDLE_V2_MANIFEST, "contract.json"],
+                generated_files=generated,
             ),
             metadata={
                 **(
@@ -3129,6 +3251,7 @@ def _compose_benchmark_bundle(
                             admission="per_tool",
                             request_binding=True,
                             profile_digest=binding.agent.provider_digest,
+                            profile_cleaning_rule=binding.agent.provider_cleaning_rule,
                         ).model_dump(mode="json")
                     }
                 ),
@@ -3227,6 +3350,7 @@ def compose_bundle(
             suite_root,
             manifest=manifest,
             binding=binding,
+            binding_path=binding_path,
             job_path=job_path,
             output=output,
             source=source,
@@ -3601,6 +3725,7 @@ def compose_bundle(
                             admission="per_tool",
                             request_binding=True,
                             profile_digest=binding.agent.provider_digest,
+                            profile_cleaning_rule=binding.agent.provider_cleaning_rule,
                         ).model_dump(mode="json")
                     }
                 ),

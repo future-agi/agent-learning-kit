@@ -59,7 +59,10 @@ Skip tests, examples, samples, demos, docs, notebooks of experiments, benchmarks
 third-party code, built or generated output (`dist`, `build`, `*.min.js`, generated clients),
 and libraries the repository only installs. A helper that calls a model once, with no loop and
 no tools, is not an agent. Several entry files that run the same agent are one agent: name the
-one you would run.
+one you would run. A multi-agent system (a parent, coordinator, supervisor, orchestrator, or flow
+that delegates, routes, or hands off to child agents, sub-agents, workers, or crews) is ONE agent:
+name only the parent/coordinator entry file and never list its child or sub-agent files as separate
+agents.
 
 ## How to work
 

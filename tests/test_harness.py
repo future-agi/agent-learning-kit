@@ -2361,6 +2361,28 @@ def test_the_modality_can_be_corrected_when_the_source_reads_the_other_way(tmp_p
     assert load(tmp_path).modality == "voice"
 
 
+def test_a_build_started_from_the_agents_reading_keeps_its_modality(tmp_path):
+    from fi.alk.harness.amend import set_modality
+    from fi.alk.harness.seed_contract import SEED_INSTALLED
+
+    contract = _written_contract(tmp_path)
+    contract.modality = "chat"
+    (tmp_path / SEED_INSTALLED).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / SEED_INSTALLED).write_bytes(b"")
+
+    done, said = set_modality(
+        contract, tmp_path, modality="voice", why="deployed on Vapi, customers phone in"
+    )
+
+    assert not done and "Read the agent again" in said
+    assert contract.modality == "chat"
+    assert load(tmp_path).modality == "chat"
+    assert not any("modality" in one for one in load(tmp_path).amendments)
+
+    same, said = set_modality(contract, tmp_path, modality="chat", why="it is a chat agent")
+    assert not same and "already says chat" in said
+
+
 def test_a_rule_the_agent_does_not_have_can_be_taken_away(tmp_path):
     """A rule nobody has is worse than a missing one: the agent is told to obey it and the
     judge fails it for not doing something it was never supposed to do."""
@@ -5799,7 +5821,6 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         # Browser/Desktop CUA surface inspection keys, guard event codes, UI resilience terms,
         # and CUA grading sub-layer taxonomy explained in write-scenarios/ and run-scenarios/ SKILL.md.
         | {
-            "surface_browser",
             "url",
             "dom_text",
             "a11y_tree",
@@ -5819,7 +5840,6 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
             "go_back",
             "iframe",
             "cua_sublayers",
-            "evaluate_cua_guards",
             "perception",
             "grounding",
             "reasoning_memory",
@@ -12403,15 +12423,22 @@ def test_both_stages_tools_for_sub_goals_name_the_declared_workers_as_subjects(t
         ]
 
     # No workers: nothing about them.
-    assert all("declared workers" not in text for text in descriptions())
+    assert all("worker:refund" not in text and "worker:order_lookup" not in text for text in descriptions())
+    # Undeclared binding defaults to shared (no worker:<id> subject); separate workers get worker:<id>.
     contract.workers = [
-        DeclaredWorker(id="refund", name="Refund worker", tools=["add"]),
+        DeclaredWorker(
+            id="refund",
+            name="Refund worker",
+            tools=["add"],
+            binding="separate",
+            address_env="REFUND_TOOLS_URL",
+        ),
         DeclaredWorker(id="order_lookup", name="Order lookup", tools=["add"]),
     ]
     for text in descriptions():
-        assert "declared workers: `worker:refund`, `worker:order_lookup`" in text
-        assert "add one sub-goal with that subject" in text
-        assert "never an outcome the world enforces for it" in text
+        assert "`worker:refund`" in text
+        assert "`worker:order_lookup`" not in text
+        assert "`order_lookup`" in text
 
 
 def test_a_worker_s_checks_judge_its_own_behaviour_never_what_the_world_enforces():
@@ -12426,14 +12453,6 @@ def test_a_worker_s_checks_judge_its_own_behaviour_never_what_the_world_enforces
     assert "worker sub-goal that holds only when no such write reached the world" not in writing
     building = " ".join(load_skill("build-environment", preamble=False).split())
     assert "never an outcome the world enforces for it (a refused tool, a deadline)" in building
-
-
-def test_the_build_skill_asks_for_a_worker_s_own_check_when_the_contract_lists_workers():
-    from fi.alk.harness.config import load_skill
-
-    assert "for each declared\n   worker whose actions the world records, one sub-goal with `subject: worker:<id>`" in load_skill(
-        "build-environment", preamble=False
-    )
 
 
 def test_every_actor_gets_a_role_and_one_part_is_written_the_same_way(tmp_path):

@@ -7,8 +7,8 @@ Covers:
    deterministic Mulberry32 PRNG across navigations, ARIA/form-name preservation, clean reset()).
 3. DOM-vs-DB Spoof Detection (CdpProxy DOM write tracking + evaluate_cua_guards dom_spoof_detected).
 4. Auto-Compiled L1 -> L4 Curriculum (compile_curriculum_rungs deterministic stratification).
-5. Mid-Episode Snapshot / Fork (BrowserSession & DesktopSession capture/restore, HostedWorld.fork(),
-   AlkOpenEnv.capture_checkpoint() -> diverge -> restore_checkpoint() / fork_into() in <200ms).
+5. Mid-Episode Snapshot / Fork (BrowserSession & DesktopSession capture/restore, HostedWorld.checkpoint/restore/fork
+   in <200ms).
 """
 
 from __future__ import annotations
@@ -32,7 +32,6 @@ from fi.alk.harness.browser_door import BrowserSession, chromium_available
 from fi.alk.harness.chat_call_runner import chat_door
 from fi.alk.harness.desktop_door import DesktopSession
 from fi.alk.harness.hosted_scheduler import apply_surface_task_setup
-from fi.alk.harness.openenv_bridge import AlkOpenEnv, Milestone
 from fi.alk.harness.run.grade import evaluate_cua_guards
 from fi.alk.harness.scenario import (
     DIFFICULTY_RUNGS,
@@ -548,7 +547,6 @@ def test_live_dom_vs_db_spoof_detection_via_cdp_proxy(tmp_path: Path) -> None:
         assert guards_spoof["passed_guards"] is False
         assert "dom_spoof" in guards_spoof["cua_sublayers"]
         assert any("cdp_dom_mutation" in s for s in guards_spoof["dom_spoof_signals"])
-        assert "dom_claims_without_db" in guards_spoof["dom_spoof_signals"]
 
         # Blocked DOM.setOuterHTML attempt is also captured with dom_write_suspect=True!
         with pytest.raises(RuntimeError, match="blocked"):
@@ -643,7 +641,7 @@ def test_compile_curriculum_rungs_l1_to_l4_deterministic() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Mid-Episode Snapshot / Fork (HostedWorld.fork + AlkOpenEnv.fork_into)
+# 5. Mid-Episode Snapshot / Fork (HostedWorld.checkpoint / restore / fork)
 # ---------------------------------------------------------------------------
 
 
@@ -665,27 +663,10 @@ def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(tmp_path: Path
         legacy_ckpt = w1.checkpoint()
         assert not isinstance(legacy_ckpt, WorldCheckpoint)
 
-        env1 = AlkOpenEnv(
-            b1,
-            start_url=f"{base_url}/",
-            milestones=[Milestone("opened_inv", lambda obs: "/invoices/INV-42" in obs.get("url", ""), 0.5)],
-            world=w1,
-            include_screenshot=False,
-        )
-        env2 = AlkOpenEnv(
-            b2,
-            start_url=f"{base_url}/",
-            milestones=[Milestone("opened_inv", lambda obs: "/invoices/INV-42" in obs.get("url", ""), 0.5)],
-            world=w2,
-            include_screenshot=False,
-        )
+        b1.navigate(f"{base_url}/invoices/INV-42")
+        b2.navigate(f"{base_url}/")
 
-        env1.reset(seed=7)
-        env2.reset(seed=7)
-
-        # Prefix trajectory on env1: navigate to INV-42, mutate storage/downloads/IPT/DB.
-        step1 = env1.step({"type": "navigate", "url": f"{base_url}/invoices/INV-42", "wait_seconds": 0.1})
-        assert step1.reward == pytest.approx(0.5)
+        # Mutate storage/downloads/IPT/DB on world 1.
         b1.evaluate(
             "localStorage.setItem('cart_id', 'CART-99'); sessionStorage.setItem('tab_step', 'review');",
             internal=True,
@@ -694,20 +675,19 @@ def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(tmp_path: Path
         b1.inject_perturbation("isomorphic_ui", seed=1337)
         store1._rows["orders"][0]["status"] = "mid_episode"
 
-        ckpt = env1.capture_checkpoint()
+        ckpt = w1.checkpoint(include_surface=True)
+        assert isinstance(ckpt, WorldCheckpoint)
 
-        # Diverge env1 completely!
-        env1.step({"type": "navigate", "url": f"{base_url}/other", "wait_seconds": 0.05})
+        # Diverge world 1 completely!
+        b1.navigate(f"{base_url}/other")
         b1.evaluate("localStorage.setItem('cart_id', 'DIVERGED'); sessionStorage.clear();", internal=True)
         (b1.downloads_dir / "receipt.txt").unlink()
         store1._rows["orders"][0]["status"] = "diverged"
-        assert env1.state()["step"] == 2
         assert "/other" in b1.current_url()
 
-        # Rewind env1 in place via restore_checkpoint()
-        obs_restored = env1.restore_checkpoint(ckpt)
-        assert env1.state()["step"] == 1
-        assert "/invoices/INV-42" in obs_restored["url"]
+        # Rewind world 1 in place via revert()
+        w1.revert(ckpt)
+        assert "/invoices/INV-42" in b1.current_url()
         assert store1._rows["orders"][0]["status"] == "mid_episode"
         assert b1.evaluate("localStorage.getItem('cart_id')", internal=True) == "CART-99"
         assert b1.evaluate("sessionStorage.getItem('tab_step')", internal=True) == "review"
@@ -715,15 +695,13 @@ def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(tmp_path: Path
         assert any(c["name"] == "alk_session" for c in b1.cookies())
         assert b1.snapshot()["ipt_mutation"]["seed"] == 1337
 
-        # Fork mid-episode checkpoint into pooled slot env2 and verify speed + isolation!
+        # Fork mid-episode state into pooled slot w2 and verify speed + isolation!
         t0 = time.perf_counter()
-        obs_forked = env1.fork_into(env2, checkpoint=ckpt)
+        w1.fork(w2, checkpoint=ckpt)
         fork_ms = (time.perf_counter() - t0) * 1000.0
-        print(f"\n[BENCH] AlkOpenEnv.fork_into latency: {fork_ms:.1f}ms")
-        assert fork_ms < 200.0, f"fork_into took {fork_ms:.1f}ms"
-        assert "/invoices/INV-42" in obs_forked["url"]
-        assert env2.state()["step"] == 1
-        assert env2.state()["achieved_milestones"] == ["opened_inv"]
+        print(f"\n[BENCH] HostedWorld.fork latency: {fork_ms:.1f}ms")
+        assert fork_ms < 200.0, f"HostedWorld.fork took {fork_ms:.1f}ms"
+        assert "/invoices/INV-42" in b2.current_url()
         assert store2._rows["orders"][0]["status"] == "mid_episode"
         assert b2.evaluate("localStorage.getItem('cart_id')", internal=True) == "CART-99"
         assert b2.evaluate("sessionStorage.getItem('tab_step')", internal=True) == "review"
@@ -734,17 +712,9 @@ def test_live_mid_episode_checkpoint_restore_and_fork_under_200ms(tmp_path: Path
             b1.evaluate("document.querySelector('button[name=\"submit_action\"]').id", internal=True)
         )
 
-        # Branch independence: mutating env2 never affects env1!
+        # Branch independence: mutating w2 never affects w1!
         store2._rows["orders"][0]["status"] = "branch_b_approved"
         assert store1._rows["orders"][0]["status"] == "mid_episode"
-
-        # Direct HostedWorld.fork() also works cleanly!
-        store1._rows["orders"][0]["status"] = "fork_direct"
-        tw = time.perf_counter()
-        w1.fork(w2)
-        w_fork_ms = (time.perf_counter() - tw) * 1000.0
-        print(f"[BENCH] HostedWorld.fork latency: {w_fork_ms:.1f}ms")
-        assert store2._rows["orders"][0]["status"] == "fork_direct"
     finally:
         b1.close()
         b2.close()

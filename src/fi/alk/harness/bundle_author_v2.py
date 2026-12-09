@@ -70,7 +70,11 @@ from .bundle_v2 import (
 )
 from .contract import (
     _CHANNEL_WORKER_ID,
+    COMMAND_INPUT_FILE_PLACEHOLDER,
+    COMMAND_MESSAGE_PLACEHOLDER,
     AgentContract,
+    CommandInput,
+    CommandInputMode,
     DataStore,
     Runtime,
     RuntimeConfigFile,
@@ -2512,6 +2516,41 @@ def _submitted_command(process: SourceProcess, command: list[str]) -> list[str]:
     return normalized
 
 
+def _subprocess_adapter_environment(
+    command: list[str], command_input: CommandInput | None
+) -> dict[str, str]:
+    """Compile sealed command argv and input spec without leaving ``{{...}}`` tokens in env."""
+    if command_input is None or command_input.mode is CommandInputMode.STDIN_JSON:
+        return {"ALK_SUBPROCESS_COMMAND": json.dumps(command)}
+    if command_input.mode is CommandInputMode.STDIN_TEXT:
+        return {
+            "ALK_SUBPROCESS_COMMAND": json.dumps(command),
+            "ALK_SUBPROCESS_INPUT": json.dumps({"mode": CommandInputMode.STDIN_TEXT.value}),
+        }
+    placeholder = (
+        COMMAND_INPUT_FILE_PLACEHOLDER
+        if command_input.mode is CommandInputMode.TEMP_FILE
+        else COMMAND_MESSAGE_PLACEHOLDER
+    )
+    matched_indices = [index for index, token in enumerate(command) if token == placeholder]
+    if len(matched_indices) != 1 or matched_indices[0] < 1:
+        raise BundleAuthorError(
+            f"runtime_command_input_placeholder_invalid: expected one non-launcher {placeholder}"
+        )
+    arg_index = matched_indices[0]
+    base_command = [*command[:arg_index], *command[arg_index + 1 :]]
+    input_spec: dict[str, Any] = {
+        "mode": command_input.mode.value,
+        "arg_index": arg_index,
+    }
+    if command_input.mode is CommandInputMode.TEMP_FILE:
+        input_spec["filename"] = command_input.resolved_filename
+    return {
+        "ALK_SUBPROCESS_COMMAND": json.dumps(base_command),
+        "ALK_SUBPROCESS_INPUT": json.dumps(input_spec),
+    }
+
+
 def _managed_world_db() -> ManagedProcess:
     return ManagedProcess(
         name="world-db",
@@ -3846,6 +3885,27 @@ def _on_the_world(process: SourceProcess, name: str) -> SourceProcess:
     )
 
 
+def _unwired_environment_message(
+    topology: Any, required: dict[str, list[str]]
+) -> str:
+    """Which required settings each Compose service is not given, and where to add them. Names only."""
+    compose = topology.compose_file.name
+    parts = []
+    for process, names in required.items():
+        given = _compose_environment(topology.services.get(process, {}))
+        missing = [name for name in names if name not in given]
+        if missing:
+            entries = ", ".join(f"{name}: ${{{name}}}" for name in missing)
+            parts.append(
+                f"add {entries} under services.{process}.environment in {compose}"
+            )
+    return (
+        "runtime_environment_unwired: the selected Dockerfile runs only through "
+        f"{compose}, whose services are not given the settings the agent requires; "
+        + "; ".join(parts)
+    )
+
+
 def resolve_environment_plan(
     source: str | Path,
     job: HarnessJob,
@@ -3975,6 +4035,12 @@ def resolve_environment_plan(
                 )
                 if requirements_are_wired:
                     selected = topology
+                elif runtime_model.dockerfile:
+                    # The process lane cannot run the selected Dockerfile, so Compose is the only lane:
+                    # name the settings its service misses rather than the lane it cannot fall back to.
+                    raise BundleAuthorError(
+                        _unwired_environment_message(topology, required)
+                    )
     except ValueError as exc:
         raise BundleAuthorError(str(exc)) from exc
     compose = selected.compose_file if isinstance(selected, ComposeSelection) else None
@@ -4126,7 +4192,9 @@ def resolve_environment_plan(
             if image_name == "postgres" and not service.get("build"):
                 if service_name != "postgres":
                     raise BundleAuthorError(
-                        f"managed_name_unsupported: postgres service must be named postgres, got {service_name}"
+                        f"managed_name_unsupported: postgres service must be named postgres, got {service_name}; "
+                        f"rename the Compose service {service_name!r} to 'postgres' and point what reaches it "
+                        "(depends_on, database host) at postgres"
                     )
                 managed_names.add(service_name)
                 continue
@@ -4560,6 +4628,22 @@ def resolve_environment_plan(
                 }
             )
         if is_command_adapter:
+            raw_command_input = interface.get("command_input")
+            try:
+                command_input = (
+                    CommandInput.model_validate(raw_command_input)
+                    if raw_command_input is not None
+                    else None
+                )
+            except ValueError as exc:
+                raise BundleAuthorError(str(exc)) from exc
+            if runtime_command and runtime_command[0] in {
+                COMMAND_INPUT_FILE_PLACEHOLDER,
+                COMMAND_MESSAGE_PLACEHOLDER,
+            }:
+                raise BundleAuthorError(
+                    "runtime_command_template_launcher_forbidden: input placeholder cannot be command[0]"
+                )
             command = _submitted_command(process, runtime_command)
             python_command = process.run_command
             process = process.model_copy(
@@ -4569,7 +4653,7 @@ def resolve_environment_plan(
                     "environment": {
                         **process.environment,
                         "PORT": "{{PORT_agent}}",
-                        "ALK_SUBPROCESS_COMMAND": json.dumps(command),
+                        **_subprocess_adapter_environment(command, command_input),
                     },
                     "started_check": StartedCheck(port=True, timeout_seconds=180),
                 }
