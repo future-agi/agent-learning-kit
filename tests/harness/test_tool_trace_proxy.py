@@ -713,6 +713,32 @@ def test_the_proxy_tells_a_test_condition_from_its_own_failure(monkeypatch, outc
     assert replies == [(status, detail)]
 
 
+class _FailingConn:
+    def __init__(self, error: Exception):
+        self._error = error
+        self.closed = False
+        self.close_calls = 0
+
+    def execute(self, *_args):
+        raise self._error
+
+    def close(self):
+        self.close_calls += 1
+        self.closed = True
+
+
+class _RowConn:
+    def __init__(self, row: tuple | None):
+        self._row = row
+        self.closed = False
+
+    def execute(self, *_args):
+        return SimpleNamespace(fetchone=lambda: self._row)
+
+    def close(self):
+        self.closed = True
+
+
 @pytest.mark.parametrize(
     "error_factory",
     [
@@ -729,31 +755,8 @@ def test_a_faults_connection_the_world_reset_terminated_is_reopened_once(monkeyp
     from fi.alk.harness import tool_trace_proxy as tp
 
     expected = [{"tool": "list_faq_topics", "mode": "unavailable"}]
-
-    class _DeadConn:
-        closed = False
-
-        def __init__(self):
-            self.close_calls = 0
-
-        def execute(self, *_args):
-            raise error_factory(psycopg)
-
-        def close(self):
-            self.close_calls += 1
-            self.closed = True
-
-    class _FreshConn:
-        closed = False
-
-        def execute(self, *_args):
-            return SimpleNamespace(fetchone=lambda: (expected, "42"))
-
-        def close(self):
-            self.closed = True
-
-    dead = _DeadConn()
-    fresh = _FreshConn()
+    dead = _FailingConn(error_factory(psycopg))
+    fresh = _RowConn((expected, "42"))
     connects: list[tuple[tuple, dict]] = []
 
     def _fake_connect(*args, **kwargs):
@@ -777,29 +780,7 @@ def test_a_reopened_faults_connection_that_also_fails_holds_and_is_not_kept(monk
 
     from fi.alk.harness import tool_trace_proxy as tp
 
-    class _DeadConn:
-        closed = False
-
-        def __init__(self):
-            self.close_calls = 0
-
-        def execute(self, *_args):
-            raise psycopg.errors.AdminShutdown("terminating connection due to administrator command")
-
-        def close(self):
-            self.close_calls += 1
-            self.closed = True
-
-    class _FreshConn:
-        closed = False
-
-        def execute(self, *_args):
-            return SimpleNamespace(fetchone=lambda: ([], "99"))
-
-        def close(self):
-            self.closed = True
-
-    dead = _DeadConn()
+    dead = _FailingConn(psycopg.errors.AdminShutdown("terminating connection due to administrator command"))
     connect_calls = 0
 
     def _failing_connect(*_args, **_kwargs):
@@ -824,7 +805,7 @@ def test_a_reopened_faults_connection_that_also_fails_holds_and_is_not_kept(monk
     assert tp._FAULTS_CONNECTION is None
 
     # Once the database comes back, the next call opens a new handle and succeeds.
-    fresh = _FreshConn()
+    fresh = _RowConn(([], "99"))
     monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: fresh)
     assert tp._trial_faults() == []
     assert tp._FAULTS_CONNECTION is fresh
@@ -835,20 +816,7 @@ def test_a_query_error_on_a_live_faults_connection_is_not_retried(monkeypatch):
 
     from fi.alk.harness import tool_trace_proxy as tp
 
-    class _PermDeniedConn:
-        closed = False
-
-        def __init__(self):
-            self.close_calls = 0
-
-        def execute(self, *_args):
-            raise psycopg.errors.InsufficientPrivilege("permission denied for table _alk_trial_faults")
-
-        def close(self):
-            self.close_calls += 1
-            self.closed = True
-
-    live = _PermDeniedConn()
+    live = _FailingConn(psycopg.errors.InsufficientPrivilege("permission denied for table _alk_trial_faults"))
     connects: list[object] = []
 
     monkeypatch.setattr(tp, "DATABASE_URL", "postgresql://example")
@@ -867,34 +835,25 @@ def test_a_non_strict_read_reopens_a_terminated_connection_too(monkeypatch):
 
     from fi.alk.harness import tool_trace_proxy as tp
 
-    class _DeadConn:
-        closed = False
-
-        def execute(self, *_args):
-            raise psycopg.errors.AdminShutdown("terminating connection due to administrator command")
-
-        def close(self):
-            self.closed = True
-
-    class _FreshConn:
-        closed = False
-
-        def execute(self, *_args):
-            return SimpleNamespace(fetchone=lambda: (123.5, {"refund": 99.0}))
-
-        def close(self):
-            self.closed = True
+    fresh = _RowConn((123.5, {"refund": 99.0}))
 
     monkeypatch.setattr(tp, "DATABASE_URL", "postgresql://example")
-    monkeypatch.setattr(tp, "_FAULTS_CONNECTION", _DeadConn())
-    fresh = _FreshConn()
+    monkeypatch.setattr(
+        tp,
+        "_FAULTS_CONNECTION",
+        _FailingConn(psycopg.errors.AdminShutdown("terminating connection due to administrator command")),
+    )
     monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: fresh)
 
     assert tp._trial_row("worker_deadline_at, worker_deadlines") == (123.5, {"refund": 99.0})
     assert tp._FAULTS_CONNECTION is fresh
 
     # When both the reused handle and its reconnect fail, non-strict returns None and drops the dead handle.
-    monkeypatch.setattr(tp, "_FAULTS_CONNECTION", _DeadConn())
+    monkeypatch.setattr(
+        tp,
+        "_FAULTS_CONNECTION",
+        _FailingConn(psycopg.errors.AdminShutdown("terminating connection due to administrator command")),
+    )
     monkeypatch.setattr(
         psycopg,
         "connect",
@@ -910,24 +869,6 @@ def test_world_door_commits_write_after_terminated_faults_connection_reconnects(
     from fi.alk.harness import tool_trace_proxy as tp
     from fi.alk.harness.world_door import AGENT, DictRoster, Executed, MemoryLog, ToolCall, WorldDoor
 
-    class _DeadConn:
-        closed = False
-
-        def execute(self, *_args):
-            raise psycopg.errors.AdminShutdown("terminating connection due to administrator command")
-
-        def close(self):
-            self.closed = True
-
-    class _FreshConn:
-        closed = False
-
-        def execute(self, *_args):
-            return SimpleNamespace(fetchone=lambda: ([], "7"))
-
-        def close(self):
-            self.closed = True
-
     class _WorldExec:
         def __init__(self):
             self.seen: list[str] = []
@@ -937,8 +878,12 @@ def test_world_door_commits_write_after_terminated_faults_connection_reconnects(
             return Executed(200, {"ok": True})
 
     monkeypatch.setattr(tp, "DATABASE_URL", "postgresql://example")
-    monkeypatch.setattr(tp, "_FAULTS_CONNECTION", _DeadConn())
-    monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: _FreshConn())
+    monkeypatch.setattr(
+        tp,
+        "_FAULTS_CONNECTION",
+        _FailingConn(psycopg.errors.AdminShutdown("terminating connection due to administrator command")),
+    )
+    monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: _RowConn(([], "7")))
 
     executor = _WorldExec()
     door = WorldDoor(executor, MemoryLog(), DictRoster({}), faults=tp._trial_faults)

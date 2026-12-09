@@ -3424,10 +3424,13 @@ def test_a_world_s_role_reads_the_trial_faults_the_runner_wrote(worlds, monkeypa
         """(1, '[{"tool": "book", "kind": "timeout_before_commit"}]'::jsonb) """
         "ON CONFLICT (id) DO UPDATE SET faults = EXCLUDED.faults",
     )
+    conn = connect(0, "w0")
     monkeypatch.setattr(tool_trace_proxy, "DATABASE_URL", "the world's role")
-    monkeypatch.setattr(tool_trace_proxy, "_FAULTS_CONNECTION", connect(0, "w0"))
-
-    assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+    monkeypatch.setattr(tool_trace_proxy, "_FAULTS_CONNECTION", conn)
+    try:
+        assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+    finally:
+        conn.close()
 
 
 @real_postgres
@@ -3448,17 +3451,20 @@ def test_a_world_s_role_reopens_its_faults_connection_after_backend_termination(
         "ON CONFLICT (id) DO UPDATE SET faults = EXCLUDED.faults",
     )
     first = connect(0, "w0")
-    pid = first.info.backend_pid
+    second = connect(0, "w0")
     monkeypatch.setattr(tool_trace_proxy, "DATABASE_URL", "the world's role")
     monkeypatch.setattr(tool_trace_proxy, "_FAULTS_CONNECTION", first)
-    monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: connect(0, "w0"))
+    try:
+        assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+        _as_superuser("postgres", f"SELECT pg_terminate_backend({first.info.backend_pid})")
+        monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: second)
 
-    assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
-    _as_superuser("postgres", f"SELECT pg_terminate_backend({pid})")
-
-    assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
-    assert tool_trace_proxy._FAULTS_CONNECTION is not first
-    assert tool_trace_proxy._FAULTS_CONNECTION is not None
+        assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+        assert first.closed
+        assert tool_trace_proxy._FAULTS_CONNECTION is second
+    finally:
+        first.close()
+        second.close()
 
 
 @real_postgres
