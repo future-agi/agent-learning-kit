@@ -239,6 +239,28 @@ def test_a_template_opens_and_its_world_saves_unmodified(
     assert not result.get("is_error"), _said(result)
 
 
+def test_a_world_whose_handler_crashes_is_not_locked(tmp_path, monkeypatch) -> None:
+    """A handler that raises on a valid call (a LangChain StructuredTool called as a plain function) is refused by
+    name, however well the rest of the world probes: averaged in, it shipped and every scenario was solution-assumed."""
+    workspace = tmp_path / "workspace"
+    open_design(
+        workspace, name="desk", template=_template("appointment_booking", tmp_path, monkeypatch)
+    )
+    handlers, world = _approved(workspace)
+    broken = sorted(world.handlers)[0]
+    world.handlers[broken] = (
+        "def handle(args, db):\n"
+        "    raise TypeError(\"'StructuredTool' object is not callable; OPENAI_API_KEY=sk-live0123456789abcdefghijkl\")\n"
+    )
+
+    result = asyncio.run(handlers["save_world"]({"notes": ""}))
+
+    assert result.get("is_error"), _said(result)
+    said = _said(result)
+    assert f"tool_handler_crashed: {broken}: TypeError" in said
+    assert "sk-live0123456789abcdefghijkl" not in said
+
+
 def test_a_customization_answers_for_what_it_changes(tmp_path, monkeypatch) -> None:
     """Rows left over from building, and a world check that cannot fail, are still refused."""
     workspace = tmp_path / "workspace"

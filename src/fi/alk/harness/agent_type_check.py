@@ -120,15 +120,22 @@ NOT_THE_AGENT = frozenset(
     {"docs", "doc", "examples", "example", "samples", "vendor", "third_party", "evals"}
 )
 # The three kinds a reading tells apart. A browser agent drives a web browser with a browser
-# library, and runs in an environment that gives it one. A computer-use agent acts through a screen
-# (pixels, mouse and keyboard), and a crawler fetches pages by rule with no model choosing each
-# step: both are refused.
+# library; a computer-use agent acts through a screen (pixels, mouse and keyboard) and runs in a
+# desktop environment; a crawler fetches pages by rule with no model choosing each step and is
+# refused.
 BROWSER = "browser"
 COMPUTER_USE = "computer_use"
+DESKTOP = "desktop"
 CRAWLER = "crawler"
-REFUSED_KINDS = (COMPUTER_USE, CRAWLER)
+REFUSED_KINDS = (CRAWLER,)
+SUPPORTED_WORK_KINDS = (COMPUTER_USE, BROWSER)
+ENVIRONMENT_NEED_FOR_KIND = {BROWSER: BROWSER, COMPUTER_USE: DESKTOP}
 # The answers a reading may give for each kind, beside the conversation modalities.
-_KIND_ANSWERS = {COMPUTER_USE: (COMPUTER_USE, "cua"), CRAWLER: (CRAWLER,), BROWSER: (BROWSER,)}
+_KIND_ANSWERS = {
+    COMPUTER_USE: (COMPUTER_USE, "cua", DESKTOP),
+    CRAWLER: (CRAWLER,),
+    BROWSER: (BROWSER,),
+}
 # What the code check finds, by kind, as `browser_tools_found` names them. Every other name is a
 # browser tool.
 COMPUTER_USE_TOOLS = frozenset({"computer-use tool", "pyautogui", "pywinauto", "e2b-desktop"})
@@ -986,9 +993,9 @@ def is_browser(text: str) -> bool:
 def reading_kind(text: str) -> str:
     """The kind the reading names: ``computer_use``, ``crawler``, ``browser``, or "" for a
     conversation. Whole list items only: free text such as "not a browser" names none. Where a
-    reading names more than one, a refused kind wins."""
+    reading names more than one, a refused kind wins, then ``computer_use`` (superset of browser)."""
     items = set(text.split("\n"))
-    for kind in (*REFUSED_KINDS, BROWSER):
+    for kind in (*REFUSED_KINDS, *SUPPORTED_WORK_KINDS):
         if items & set(_KIND_ANSWERS[kind]):
             return kind
     return ""
@@ -1047,7 +1054,7 @@ class SecondLook:
     known to have read it.
     """
 
-    def __init__(self, *, browser_stood: bool = False) -> None:
+    def __init__(self, *, browser_stood: bool = False, env_need_stood: str = "") -> None:
         self._receipts: set[str] = set()
         # Whether the latest look has had no value back yet. A model that never sends one back
         # must still be able to answer, or every submission earns another look until the turns run
@@ -1055,12 +1062,14 @@ class SecondLook:
         self._unanswered = False
         # The kind of the answer a value came back on ("" for a conversation), once one has.
         self._answered: str | None = None
-        # Whether a browser answer stands (in this reading, or in the contract it starts over). It
-        # is saved as chat that needs a browser, so a later chat answer would quietly take the
-        # browser away: that answer gets a look of its own first, and only the values of looks
-        # given since count (``_since_browser``).
-        self._browser_stood = browser_stood
-        self._since_browser: set[str] | None = set() if browser_stood else None
+        # Whether a browser or computer_use answer stands (in this reading, or in the contract it
+        # starts over). Both are saved as chat with an environment_need, so a later chat answer
+        # would quietly take the browser/desktop away: that answer gets a look of its own first,
+        # and only the values of looks given since count (``_since_browser``).
+        stood_kind = env_need_stood or (BROWSER if browser_stood else "")
+        self._env_need_stood: str = stood_kind
+        self._browser_stood = bool(stood_kind)
+        self._since_browser: set[str] | None = set() if stood_kind else None
 
     @property
     def given(self) -> bool:
@@ -1093,14 +1102,16 @@ class SecondLook:
         if self._browser_stood and not kind and not looked_again:
             return "second_look"
         decision = decide(claimed, found, looked_again=looked_again, cut=cut)
-        if decision == "keep" and kind == BROWSER:
-            # The browser answer stands. The looks before it are answered and their values spent,
-            # so a later answer of another kind needs a look given after this one.
+        if decision == "keep" and kind in SUPPORTED_WORK_KINDS:
+            # The browser/desktop answer stands. The looks before it are answered and their values
+            # spent, so a later answer of another kind needs a look given after this one.
+            self._env_need_stood = kind
             self._browser_stood = True
-            self._answered = BROWSER
+            self._answered = kind
             self._unanswered = False
             self._since_browser = set()
         elif decision == "keep" and not kind:
+            self._env_need_stood = ""
             self._browser_stood = False
         return decision
 
@@ -1113,12 +1124,18 @@ class SecondLook:
         cut: frozenset[str] = frozenset(),
     ) -> str:
         """The look's text, with ``receipt`` as the value to send back."""
-        earlier = (
-            " An earlier answer of this reading recorded browser, saved as a chat agent that needs "
-            "a browser; this answer takes the browser away."
-            if self._browser_stood and not reading_kind(claimed)
-            else ""
-        )
+        if self._env_need_stood == COMPUTER_USE and not reading_kind(claimed):
+            earlier = (
+                " An earlier answer of this reading recorded computer_use, saved as a chat agent "
+                "that needs a desktop; this answer takes the desktop away."
+            )
+        elif self._browser_stood and not reading_kind(claimed):
+            earlier = (
+                " An earlier answer of this reading recorded browser, saved as a chat agent that "
+                "needs a browser; this answer takes the browser away."
+            )
+        else:
+            earlier = ""
         self._receipts.add(receipt)
         if self._since_browser is not None:
             self._since_browser.add(receipt)
@@ -1162,16 +1179,18 @@ class SecondLook:
 
 _WHAT_IT_DOES = {
     BROWSER: (
-        "which runs this agent only in an environment that gives it a browser and a list of sites"
+        "which runs this agent in an environment that gives it a browser and a list of sites "
+        "or a local world"
     ),
-    COMPUTER_USE: "which stops this build as not supported",
+    COMPUTER_USE: (
+        "which runs this agent in a desktop environment (Linux screen, mouse, keyboard, and browser)"
+    ),
     CRAWLER: "which stops this build as not supported",
 }
 _WORK = (
-    "by driving a web browser with a browser library, submit again as browser, which runs it "
-    "only in an environment that gives it a browser and a list of sites; through a screen "
+    "by driving a web browser with a browser library, submit again as browser; through a screen "
     "(pixels, mouse and keyboard), as computer_use; by fetching pages by rule with no model "
-    "choosing each step, as crawler. computer_use and crawler stop this build as not supported."
+    "choosing each step, as crawler. crawler stops this build as not supported."
 )
 _DECIDE = "Decide this from the source; don't ask anyone."
 
@@ -1199,18 +1218,17 @@ _REFUSED_JOB = {
 }
 
 
-def agent_type_failure(found: Sequence[str], kind: str = COMPUTER_USE) -> HarnessFailure:
-    """The refusal of a computer-use or crawler agent. ``found`` is every tool the check found."""
+def agent_type_failure(found: Sequence[str], kind: str = CRAWLER) -> HarnessFailure:
+    """The refusal of an unsupported agent kind (crawler). ``found`` is every tool the check found."""
     job = _REFUSED_JOB[kind]
     if found:
         message = (
-            f"This agent's main job is {job} (found: {', '.join(found)}). Computer-use and crawler "
-            "agents are not supported yet."
+            f"This agent's main job is {job} (found: {', '.join(found)}). Crawler agents "
+            "are not supported yet."
         )
     else:
         message = (
-            f"This agent's main job was read as {job}. Computer-use and crawler agents are not "
-            "supported yet."
+            f"This agent's main job was read as {job}. Crawler agents are not supported yet."
         )
     return HarnessFailure(
         domain=FailureDomain.AGENT,

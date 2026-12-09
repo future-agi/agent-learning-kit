@@ -1,0 +1,26 @@
+# Desktop / Computer-Use sandbox image layered on top of Dockerfile.hosted.
+# Pass --build-arg ALK_HOSTED_BASE_IMAGE=<immutable-digest-image> (set by scripts/e2b-template.py --surface desktop).
+ARG ALK_HOSTED_BASE_IMAGE
+FROM ${ALK_HOSTED_BASE_IMAGE:?ALK_HOSTED_BASE_IMAGE must be set to a pinned hosted image digest}
+
+USER root
+ARG DEBIAN_FRONTEND=noninteractive
+
+# Base Dockerfile.hosted already installs ffmpeg, alk-chromium, and svc-* service users.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+      xvfb openbox x11vnc xauth \
+      xdotool scrot x11-utils wmctrl xclip \
+      at-spi2-core python3-gi gir1.2-atspi-2.0 dbus-x11 python3-tk \
+      xterm mousepad pcmanfm fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/* \
+    && command -v ffmpeg && command -v Xvfb && command -v xdotool && command -v xauth \
+    && install -m 0444 /dev/null /opt/alk/desktop-runtime
+
+ENV ALK_DESKTOP_WIDTH=1280 \
+    ALK_DESKTOP_HEIGHT=800 \
+    ALK_DESKTOP_DEPTH=24
+
+USER svc-control
+WORKDIR /work
+CMD ["sleep", "infinity"]

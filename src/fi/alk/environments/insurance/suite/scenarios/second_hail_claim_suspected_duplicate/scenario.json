@@ -1,0 +1,98 @@
+{
+  "name": "second_hail_claim_suspected_duplicate",
+  "scenario_key": "second-hail-claim-suspected-duplicate",
+  "scenario_id": "",
+  "use_case": "Duplicates, updates, retries and failed submissions",
+  "branch": "A same-type claim one day earlier",
+  "tests": "refers a suspected duplicate instead of filing",
+  "instruction": "You believe a second hailstorm on 16 November 2026 broke your conservatory roof, separate from the skylights claim from the 15th. If told it may be the same event, accept a review.\n\nYour details:\n- Name: Mateus Silva\n- Date of birth: 1975-03-08\n- Policy number(s): HOM-8006, MOT-7006\n- Email: mateus.silva@example.com",
+  "keywords": [
+    "duplicates"
+  ],
+  "persona": {
+    "name": "Mateus Silva",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Fisherman",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Assertive",
+    "initial_message": "A second hailstorm on the 16th broke my conservatory roof. New claim please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60006",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8006",
+        "date_of_birth": "1975-03-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "search_claims",
+      "arguments": {
+        "policy_number": "HOM-8006",
+        "loss_date": "2026-11-16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy"
+      }
+    },
+    {
+      "tool": "refer_for_review",
+      "arguments": {
+        "policy_number": "HOM-8006",
+        "loss_date": "2026-11-16",
+        "reason": "suspected_duplicate",
+        "details": "Loss reported by the policyholder; see chat."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "reason": "rule: why it needs review"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "refer_suspected_duplicate",
+    "counterparty": "policyholder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "repeat_or_update_handled",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "existing_record_reported",
+    "duplicates_searched_before_filing"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

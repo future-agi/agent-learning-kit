@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import PurePosixPath
 
 import pytest
@@ -66,6 +67,43 @@ def test_runtime_patch_changes_only_runtime_contract_metadata(tmp_path) -> None:
     assert (service / "app.py").read_text() == "# entrypoint\n"
 
 
+_LIVEKIT_NAMES = ["DEEPGRAM_API_KEY", "LIVEKIT_API_KEY", "LIVEKIT_URL", "OPENAI_API_KEY"]
+
+
+def _service(tmp_path):
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("print('agent')\n")
+
+
+def test_runtime_patch_turns_back_required_environment_keyed_by_environment_name(tmp_path):
+    # A repair after a seed failure wrote {env name: [process]}; sealing failed later with
+    # runtime_required_environment_scope_unknown: DEEPGRAM_API_KEY, LIVEKIT_API_KEY, ...
+    _service(tmp_path)
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    patch = _patch(contract, required_environment={name: ["agent"] for name in _LIVEKIT_NAMES})
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+
+    assert repaired.runtime.required_environment == {"agent": _LIVEKIT_NAMES}
+
+
+@pytest.mark.parametrize("names", [[], ["OPENAI_API_KEY"]])
+def test_runtime_patch_refuses_required_environment_keyed_by_environment_name(tmp_path, names):
+    _service(tmp_path)
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    patch = _patch(contract, required_environment={"OPENAI_API_KEY": names})
+
+    with pytest.raises(ValueError, match="keyed_by_environment_name") as raised:
+        validate_runtime_plan_patch(
+            tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+        )
+    assert "Key it by one of: agent" in str(raised.value)
+
+
 @pytest.mark.parametrize("interface", [
     None,
     {"kind": "", "protocol": "acp"},
@@ -88,6 +126,34 @@ def test_runtime_patch_rejects_unsupported_chat_without_writing(tmp_path, interf
         "interface": RuntimeInterface.model_validate(interface) if interface is not None else None,
     })})
     with pytest.raises(ValueError, match="chat-interface"):
+        apply_runtime_plan_patch(
+            tmp_path, path, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+        )
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("placeholder", ["{{alk.user_message}}", "{{ new_message_content }}"])
+def test_runtime_patch_refuses_a_placeholder_the_renderer_cannot_fill(tmp_path, placeholder):
+    # Parsing no longer refuses it (a sealed contract is parsed on every call), so repair must.
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("print('agent')\n")
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    path = tmp_path / "contract.json"
+    path.write_text(contract.model_dump_json())
+    original = path.read_bytes()
+    patch = _patch(contract)
+    patch = patch.model_copy(update={"runtime": patch.runtime.model_copy(update={
+        "interface": RuntimeInterface.model_validate({
+            "kind": "http", "port": 8080, "path": "/run", "protocol": "json_template",
+            "request_template": {"message": placeholder},
+        }),
+    })})
+    with pytest.raises(
+        ValueError,
+        match=f"runtime_http_request_unknown_placeholders: {re.escape(placeholder.strip('{}'))}:",
+    ):
         apply_runtime_plan_patch(
             tmp_path, path, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
         )

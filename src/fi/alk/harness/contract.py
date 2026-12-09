@@ -20,6 +20,7 @@ import re
 import shlex
 import threading
 import typing
+from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
@@ -46,9 +47,10 @@ from .observations import HttpObservation
 # How a person reaches an agent. This decides how it is later run — voice goes out as a live
 # call, everything else runs locally — so it is defined once and referenced, never retyped.
 MODALITIES = ("voice", "chat", "browser")
-# What an agent needs from the environment it runs in, beside how it is reached. One word today: a
-# browser agent is reached by chat and needs a browser. A list, so a later need adds a word.
-ENVIRONMENT_NEEDS = ("browser",)
+# What an agent needs from the environment it runs in, beside how it is reached:
+# a browser agent needs a browser, and a computer-use agent needs a full Linux desktop (which
+# also provides a browser). Both are reached as chat agents.
+ENVIRONMENT_NEEDS = ("browser", "desktop")
 
 
 class HowItRuns(NamedTuple):
@@ -105,8 +107,43 @@ def _runtime_template_names(value: Any) -> set[str]:
             else set()
         )
     if isinstance(value, str):
-        return set(re.findall(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}", value))
+        return set(re.findall(_RUNTIME_PLACEHOLDER, value))
     return set()
+
+
+# The renderer substitutes ``{{identifier}}`` only. Parsing keeps that rule, so a sealed contract
+# loads as it always did; authoring and save also refuse every other ``{{...}}`` (see
+# ``_unfillable_placeholders``).
+_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
+_RUNTIME_PLACEHOLDER = r"\{\{(" + _IDENTIFIER + r")\}\}"
+_ANY_PLACEHOLDER = r"\{\{([^{}]+)\}\}"
+
+
+def _unfillable_placeholders(interface: RuntimeInterface) -> set[str]:
+    """``{{...}}`` tokens the renderer can never fill, such as ``{{alk.user_message}}`` or
+    ``{{ thread_id }}``: parsing ignores them, so they would reach the agent literally."""
+    templates = [interface.path, interface.headers_template, interface.request_template]
+    for setup in interface.setup_requests:
+        templates += [setup.path, setup.headers_template, setup.body_template]
+    found = set(re.findall(_ANY_PLACEHOLDER, json.dumps(templates, default=str)))
+    return {token for token in found if not re.fullmatch(_IDENTIFIER, token)}
+
+
+def unfillable_placeholder_problem(runtime: Runtime | None) -> str | None:
+    """The problem to send back when a runtime's HTTP interface has a ``{{...}}`` the renderer
+    can never fill; authoring, save and repair refuse it."""
+    interface = runtime.interface if runtime else None
+    if interface is None or interface.kind != "http":
+        return None
+    unfillable = _unfillable_placeholders(interface)
+    if not unfillable:
+        return None
+    return (
+        "runtime_http_request_unknown_placeholders: "
+        + ", ".join(sorted(unfillable))
+        + ": the renderer fills only {{identifier}} inputs; use one it provides, such as "
+        "{{new_message_content}} or {{thread_id}}."
+    )
 
 
 # Voice only, and only two: either the agent placed the call or it answered one.
@@ -623,6 +660,51 @@ class LocalHttpAuth(BaseModel):
             raise ValueError("runtime_local_auth_name_collision")
 
 
+COMMAND_INPUT_FILE_PLACEHOLDER = "{{input_file}}"
+COMMAND_MESSAGE_PLACEHOLDER = "{{new_message_content}}"
+COMMAND_INPUT_FILENAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+_COMMAND_INPUT_FILENAME = re.compile(COMMAND_INPUT_FILENAME_PATTERN)
+_COMMAND_TEMPLATE_PATTERN = re.compile(
+    r"\{\{\s*(?:messages|new_message(?:_content)?|input_file)\s*\}\}"
+)
+
+
+class CommandInputMode(str, Enum):
+    STDIN_JSON = "stdin_json"
+    STDIN_TEXT = "stdin_text"
+    ARGV = "argv"
+    TEMP_FILE = "temp_file"
+
+
+class CommandInput(BaseModel):
+    """How ``subprocess_http_adapter`` delivers one turn's message to a ``kind='command'`` CLI."""
+
+    model_config = {"extra": "forbid"}
+    mode: CommandInputMode = Field(
+        default=CommandInputMode.STDIN_JSON,
+        description="How each turn is passed to the command: stdin_json (default ALK JSON on stdin), "
+        "stdin_text (raw user message on stdin), argv (replaces exact {{new_message_content}} argv token), "
+        "or temp_file (writes message to a private temp file and replaces exact {{input_file}} argv token).",
+    )
+    filename: str | None = Field(
+        default=None,
+        description="For temp_file mode only: basename for the per-turn input file (default 'input.txt').",
+    )
+
+    @property
+    def resolved_filename(self) -> str:
+        return self.filename or "input.txt"
+
+    @model_validator(mode="after")
+    def _validate_filename(self) -> "CommandInput":
+        if self.filename is not None:
+            if self.mode is not CommandInputMode.TEMP_FILE:
+                raise ValueError("runtime_command_input_filename_requires_temp_file")
+            if not _COMMAND_INPUT_FILENAME.fullmatch(self.filename):
+                raise ValueError("runtime_command_input_filename_invalid")
+        return self
+
+
 class RuntimeInterface(BaseModel):
     """The submitted runtime's existing conversational ingress.
 
@@ -635,15 +717,17 @@ class RuntimeInterface(BaseModel):
         default="",
         description="Generated chat supports http, callable, or command. Use callable only "
         "for a source-exported agent_callback. Use command only for a noninteractive "
-        "entrypoint consuming JSON stdin, ALK_USER_MESSAGE, or ALK_MESSAGES_JSON and "
-        "returning the chat response on stdout. Interactive CLIs, startup commands, ACP, "
-        "and WebSocket are not supported generated chat ingress.",
+        "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
+        "({{new_message_content}}), a file path argument ({{input_file}}), or "
+        "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the response on stdout. Interactive "
+        "CLIs, startup commands, ACP, and WebSocket are not supported generated chat ingress.",
     )
     protocol: str = Field(
         default="fi.alk",
         description="HTTP supports fi.alk, openai_chat, or json_template. Callable and "
-        "command bridges require fi.alk; they do not translate arbitrary stdin protocols. "
-        "Use json_template only for a source-owned HTTP JSON API, not ACP or WebSocket.",
+        "command bridges require fi.alk. Use command_input to declare stdin_json, stdin_text, "
+        "argv, or temp_file delivery for command bridges. Use json_template only for a "
+        "source-owned HTTP JSON API, not ACP or WebSocket.",
     )
     model: str | None = Field(
         default=None,
@@ -690,6 +774,11 @@ class RuntimeInterface(BaseModel):
     failure_rule: RuntimeHttpFailureRule | None = None
     setup_requests: list[RuntimeHttpSetupRequest] = Field(
         default_factory=list, max_length=8
+    )
+    command_input: CommandInput | None = Field(
+        default=None,
+        description="For kind='command' only: how each turn's input is passed to the command "
+        "(stdin_json default, stdin_text, argv with {{new_message_content}}, or temp_file with {{input_file}}).",
     )
 
     @field_validator("headers_template")
@@ -741,6 +830,8 @@ class RuntimeInterface(BaseModel):
 
     @model_validator(mode="after")
     def _complete(self) -> "RuntimeInterface":
+        if self.command_input is not None and self.kind != "command":
+            raise ValueError("runtime_command_input_requires_command_interface")
         if self.local_auth:
             if len(self.setup_secrets) >= 16:
                 raise ValueError("runtime_local_auth_setup_secret_limit")
@@ -851,6 +942,13 @@ class RuntimeInterface(BaseModel):
         if self.sse is not None and self.kind != "http":
             raise ValueError("runtime_sse_requires_http")
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_command_input(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if data.get("command_input") is None:
+            data.pop("command_input", None)
+        return data
 
 
 class RuntimeSecretFile(BaseModel):
@@ -1026,7 +1124,14 @@ class Runtime(BaseModel):
     )
     service: str = ""
     additional_services: list[str] = Field(default_factory=list, max_length=32)
-    required_environment: dict[str, list[str]] = Field(default_factory=dict)
+    required_environment: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Required environment names keyed by process name, never by environment name: "
+            '{"agent": ["OPENAI_API_KEY", "LIVEKIT_URL"]}. The native control process is agent; '
+            "under Compose a process is its service name. No values."
+        ),
+    )
     secret_files: dict[str, list[RuntimeSecretFile]] = Field(default_factory=dict)
     config_files: dict[str, RuntimeConfigFile] = Field(default_factory=dict)
     directories: list[str] = Field(default_factory=list)
@@ -1143,15 +1248,40 @@ class Runtime(BaseModel):
                 )
             ):
                 raise ValueError("runtime_additional_services_invalid")
-        if self.interface and self.interface.kind == "command" and any(
-            re.search(r"\{\{\s*(?:messages|new_message(?:_content)?)\s*\}\}", argument)
-            for argument in self.command
-        ):
-            raise ValueError(
-                "runtime_command_message_template_unsupported: command argv is literal. "
-                "Use a source-owned HTTP interface or a noninteractive command that reads "
-                "JSON stdin, ALK_USER_MESSAGE, or ALK_MESSAGES_JSON."
+        if self.interface and self.interface.kind == "command":
+            input_mode = (
+                self.interface.command_input.mode
+                if self.interface.command_input is not None
+                else CommandInputMode.STDIN_JSON
             )
+            expected_placeholder = (
+                COMMAND_INPUT_FILE_PLACEHOLDER
+                if input_mode is CommandInputMode.TEMP_FILE
+                else COMMAND_MESSAGE_PLACEHOLDER
+                if input_mode is CommandInputMode.ARGV
+                else None
+            )
+            matched_indices: list[int] = []
+            for index, argument in enumerate(self.command):
+                if expected_placeholder is not None and argument == expected_placeholder:
+                    if index == 0:
+                        raise ValueError(
+                            "runtime_command_template_launcher_forbidden: "
+                            "input placeholder cannot be command[0]"
+                        )
+                    matched_indices.append(index)
+                elif _COMMAND_TEMPLATE_PATTERN.search(argument):
+                    raise ValueError(
+                        "runtime_command_message_template_unsupported: command argv only "
+                        "supports an exact whole-token {{new_message_content}} (mode='argv') "
+                        "or {{input_file}} (mode='temp_file') argument, never substring "
+                        "interpolation or unconfigured templates."
+                    )
+            if expected_placeholder is not None and len(matched_indices) != 1:
+                raise ValueError(
+                    f"runtime_command_input_placeholder_required: command_input.mode="
+                    f"{input_mode.value} requires {expected_placeholder} as exactly one argv element"
+                )
         if self.execution == "native" and (self.compose_file or self.service):
             raise ValueError("runtime_selection_conflict: native cannot select Compose")
         if self.execution == "native" and not self.command:
@@ -1230,8 +1360,10 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
         "supports http with fi.alk, openai_chat, or json_template, and callable or command "
         "with fi.alk. Callable requires a source-exported agent_callback. Declare command "
-        "only for a proven noninteractive entrypoint consuming JSON stdin, ALK_USER_MESSAGE, "
-        "or ALK_MESSAGES_JSON and returning the chat response on stdout. An interactive CLI, "
+        "only for a proven noninteractive entrypoint consuming JSON/text stdin, an argv "
+        "prompt ({{new_message_content}} with command_input.mode='argv'), a file path "
+        "argument ({{input_file}} with command_input.mode='temp_file'), or ALK_USER_MESSAGE/"
+        "ALK_MESSAGES_JSON and returning the response on stdout. An interactive CLI, "
         "startup command, ACP, or WebSocket is not supported generated chat ingress. "
         "The declared interface must still pass a real chat readiness check."
     )
@@ -1887,6 +2019,7 @@ KEPT_AS_WRITTEN = (
     "CompletedToolFailureEvent",
     "CompletedToolRows",
     "LocalHttpAuth",
+    "CommandInput",
     "RuntimeHttpFailureRule",
     "RuntimeHttpSetupRequest",
     # The source's own tools server: an argv, a directory, a port and an environment variable's name, all
@@ -2178,6 +2311,9 @@ def validate_contract(contract: AgentContract) -> list[str]:
     if "browser" in contract.environment_needs and contract.modality != "chat":
         # A browser agent is reached as a chat agent is.
         problems.append(f"environment_needs:browser-needs-chat:{contract.modality}")
+    if "desktop" in contract.environment_needs and contract.modality != "chat":
+        # A computer-use (desktop) agent is reached as a chat agent is.
+        problems.append(f"environment_needs:desktop-needs-chat:{contract.modality}")
     for dependency in contract.dependencies:
         if dependency.reached.dsn_env in {"LIVEKIT_URL", "LIVEKIT_INFERENCE_URL"}:
             problems.append(
@@ -2300,6 +2436,8 @@ def validate_contract(contract: AgentContract) -> list[str]:
             f"duplicate-worker-address-env:{','.join(shared_address)}: two separate workers cannot read one address "
             "variable, or the world cannot tell them apart; record them as shared or give each its own variable."
         )
+    if placeholder_problem := unfillable_placeholder_problem(contract.runtime):
+        problems.append(placeholder_problem)
     worker_ids = [worker.id for worker in contract.workers if worker.id.strip()]
     repeated = sorted({one for one in worker_ids if worker_ids.count(one) > 1})
     if repeated:

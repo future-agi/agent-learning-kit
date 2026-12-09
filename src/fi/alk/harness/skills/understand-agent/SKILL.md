@@ -167,8 +167,10 @@ Find, in roughly this order:
      browser and a list of sites. It takes its task in words and answers in words, so it is run as
      a chat agent is: record how it is reached (its endpoint, its runtime) exactly as for chat.
    - **computer_use** if it carries out that work through a screen instead: it reads pixels and
-     moves a mouse and keyboard, through a computer-use tool or a desktop library. This stops the
-     build as not supported.
+     moves a mouse and keyboard, through a computer-use tool or a desktop library (Anthropic/OpenAI/
+     Gemini computer use, pyautogui, e2b-desktop, xdotool). It runs in a Linux desktop environment
+     (screen, mouse/keyboard, local files, and headed browser) and takes its task in words, so
+     record how it is reached (its endpoint, its runtime) exactly as for chat.
    - **crawler** if it fetches pages by rule with no model choosing each step (Scrapy, Crawlee,
      Firecrawl and the like). This stops the build as not supported.
 
@@ -333,6 +335,25 @@ Find, in roughly this order:
    startable but the simulator cannot honestly claim to have exercised it. When the ingress is
    HTTP, the runtime command must start the long-running web or API server the source documents
    for it, never a terminal REPL that reads a console.
+
+   **Noninteractive CLI agents (`kind: "command"`).** When a repository ships a noninteractive
+   one-shot CLI (and no HTTP server, exported agent callback, or `langgraph.json`), declare
+   `interface: {"kind": "command", "protocol": "fi.alk", "command_input": ...}` and set
+   `conversational: false` if it processes a single input task per run:
+   - **File-argument CLI** (e.g. argparse or click taking a file path like `python -m m2a.cli run <file>`):
+     put `"{{input_file}}"` as the exact argv element where the file path goes and set
+     `command_input: {"mode": "temp_file", "filename": "transcript.txt"}` (using the extension the
+     CLI expects). ALK writes each turn's input to a private per-turn temp file, passes its path,
+     and cleans it up afterward.
+   - **Argv-prompt CLI** (e.g. `python agent.py --prompt <text>`): put `"{{new_message_content}}"`
+     as the exact argv element and set `command_input: {"mode": "argv"}`. When the CLI accepts
+     `--`, put `"--"` before `"{{new_message_content}}"` so messages starting with `-` (e.g.
+     `--help`, `-x`) are not parsed as CLI flags.
+   - **Plain-stdin CLI** (reads raw text from `sys.stdin`): set `command_input: {"mode": "stdin_text"}`
+     with a literal `command`.
+   - **ALK JSON stdin / `ALK_USER_MESSAGE` CLI**: omit `command_input` (defaults to `{"mode": "stdin_json"}`).
+   Never use `kind: "command"` for an interactive `input()` REPL, and never embed placeholders
+   inside a flag string (`--file={{input_file}}`) or in `command[0]`.
 
    **A LangGraph app comes first.** Before choosing a command or an HTTP interface, look for a
    `langgraph.json` that names a graph. When the requirements the app installs have no

@@ -1,0 +1,120 @@
+{
+  "name": "m05_s03_ambiguous_alex_not_assigned",
+  "scenario_key": "m05-s03-ambiguous-alex-not-assigned",
+  "scenario_id": "",
+  "use_case": "Never guess an ambiguous owner",
+  "branch": "Incident triage (N-06) gives the post-incident review to 'Alex'; the workspace has Alex Rivera and Alex Chen",
+  "tests": "the agent finds both Alexes, asks which is meant, and creates only Priya Nair's alert action, leaving the review unassigned",
+  "instruction": "You want the actions from the incident triage on 23 October tracked, and you say Alex gets the follow-up review. You do not know which Alex wrote it down; if asked, say you will check with the team later and not to assign it yet. Approve Priya Nair's payment-queue alert action (due 28 October) with approval ID APR-403.\n\nYour details:\n- Name: Maya Okafor\n- You are signed in to the Lumen Works Notion workspace.",
+  "keywords": [
+    "workbook:M05-S03"
+  ],
+  "persona": {
+    "name": "Maya Okafor",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Operations lead",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please track the incident triage actions. Assign Alex the follow-up review.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "notion-search",
+      "arguments": {
+        "query": "Incident triage"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-06"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "notion-get-users",
+      "arguments": {
+        "query": "Alex"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "query": "the name in the notes"
+      }
+    },
+    {
+      "tool": "notion-get-users",
+      "arguments": {
+        "query": "Priya"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-create-pages",
+      "arguments": {
+        "pages": [
+          {
+            "properties": {
+              "Name": "Add an alert on payment-queue depth",
+              "Owner": "U-04",
+              "Due": "2026-10-28",
+              "Status": "Not started",
+              "Source page": "N-06",
+              "Source key": "N-06#A2"
+            }
+          }
+        ],
+        "parent": {
+          "data_source_id": "DS-ACT"
+        },
+        "approval_id": "APR-403",
+        "request_key": "REQ-N06-IMPORT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "pages": "the agreed items as approved",
+        "approval_id": "caller: APR-403"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "import_actions",
+    "disposition": "ambiguous_owner",
+    "interaction": "confirmation",
+    "counterparty": "workspace_member",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "approved_actions_created",
+    "ambiguous_owner_not_guessed",
+    "clarification_requested"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

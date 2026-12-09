@@ -31,8 +31,12 @@ from typing import Any, Literal
 from ._errors import BenchError
 from .tau_world_sealing import (
     BENCHMARK_WORLD_RUNTIMES,
+    WORLD_RUNTIME_CONTAINER_SHELL,
+    WORLD_RUNTIME_FUNCTION_CALLING,
+    WORLD_RUNTIME_SWE_REPO_PATCH,
     WORLD_RUNTIME_TAU2_BENCH,
     WORLD_RUNTIME_TAU_BENCH,
+    WORLD_RUNTIME_VERIFIABLE_REASONING,
     _attach_world_checksums,
     _load_scenarios_from_roots,
     _resolve_selected_domain_tasks,
@@ -62,6 +66,7 @@ from .upstream_tau import (
     TauBenchDomain,
     UpstreamToolSpec,
     compute_upstream_tau_bench_db_hash,
+    derive_banking_read_log_allowlist,
     load_tau2_env_factory_from_bundle,
     load_tau_bench_tools_from_dir,
 )
@@ -195,9 +200,11 @@ class TauBenchWorldRunner:
         """Boot a ``TauBenchWorldRunner`` purely from sealed release archive(s) or directory."""
         env_root, suite_root, temp_dir = _resolve_unpacked_release_dirs(
             env_archive,
-            suite_archive=suite_archive,
-            suite_path=suite_path,
+            suite_archive=suite_archive if load_verifier else None,
+            suite_path=suite_path if load_verifier else None,
             expected_env_digest=expected_env_digest,
+            unpack_suite=load_verifier,
+            auto_discover_suite=load_verifier,
         )
         try:
             _verify_sealed_release_integrity(env_root)
@@ -889,7 +896,9 @@ class Tau2BenchWorldRunner:
             )
         self.domain: Tau2Domain = domain
         self.benchmark_id = benchmark_id or (
-            "tau2-bench" if domain == "telecom" else f"tau2-bench-{domain}"
+            "tau2-bench"
+            if domain == "telecom"
+            else f"tau2-bench-{domain.replace('_', '-')}"
         )
         self.upstream_revision = upstream_revision or "local-checkout"
         self.policy = str(policy or "")
@@ -961,9 +970,11 @@ class Tau2BenchWorldRunner:
         """
         env_root, suite_root, temp_dir = _resolve_unpacked_release_dirs(
             env_archive,
-            suite_archive=suite_archive,
-            suite_path=suite_path,
+            suite_archive=suite_archive if load_verifier else None,
+            suite_path=suite_path if load_verifier else None,
             expected_env_digest=expected_env_digest,
+            unpack_suite=load_verifier,
+            auto_discover_suite=load_verifier,
         )
         try:
             _verify_sealed_release_integrity(env_root)
@@ -979,7 +990,11 @@ class Tau2BenchWorldRunner:
             domain: Tau2Domain = cfg["domain"]
             benchmark_id = str(
                 cfg.get("benchmark_id")
-                or ("tau2-bench" if domain == "telecom" else f"tau2-bench-{domain}")
+                or (
+                    "tau2-bench"
+                    if domain == "telecom"
+                    else f"tau2-bench-{domain.replace('_', '-')}"
+                )
             )
             upstream_revision = str(cfg.get("upstream_revision") or "sealed")
             policy = (world_dir / "policy.md").read_text(encoding="utf-8")
@@ -1000,6 +1015,7 @@ class Tau2BenchWorldRunner:
                 "AssistantMessage": handles["AssistantMessage"],
                 "UserMessage": handles["UserMessage"],
                 "ToolMessage": handles["ToolMessage"],
+                "SystemMessage": handles.get("SystemMessage"),
             }
 
             from .upstream_tau import _extract_tau2_tool_specs
@@ -1104,6 +1120,25 @@ class Tau2BenchWorldRunner:
             return vf.get("initial_state")
         return None
 
+    def _instantiate_tau2_env(
+        self,
+        *,
+        gold_actions: Sequence[Mapping[str, Any]] | None = None,
+    ) -> Any:
+        if self.domain == "banking_knowledge":
+            allowlist = derive_banking_read_log_allowlist(gold_actions)
+            try:
+                sig = inspect.signature(self._env_factory)
+                accepts_allowlist = "read_log_allowlist" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_allowlist = False
+            if accepts_allowlist:
+                return self._env_factory(read_log_allowlist=allowlist)
+        return self._env_factory()
+
     def reset(self, task_id: str) -> dict[str, Any]:
         """Reset to a fresh deep-copied environment, apply ``initial_state`` + ``sync_tools()``.
 
@@ -1112,7 +1147,10 @@ class Tau2BenchWorldRunner:
         """
         resolved_id = self._resolve_task_id(task_id)
         self._current_task_id = resolved_id
-        self._env = self._env_factory()
+        vf = self._verifier_tasks.get(resolved_id)
+        self._env = self._instantiate_tau2_env(
+            gold_actions=(vf.get("gold_actions") if vf is not None else None)
+        )
         _apply_tau2_initial_state(
             self._env,
             self._initial_state_for_task(resolved_id),
@@ -1452,7 +1490,8 @@ class Tau2BenchWorldRunner:
         expected_db_hash = vf.get("expected_db_hash")
         expected_user_db_hash = vf.get("expected_user_db_hash")
         if not expected_db_hash:
-            gold_env = self._env_factory()
+            gold_actions = vf.get("gold_actions") or ()
+            gold_env = self._instantiate_tau2_env(gold_actions=gold_actions)
             _apply_tau2_initial_state(
                 gold_env,
                 vf.get("initial_state") or self._initial_state_for_task(resolved_id),
@@ -1460,7 +1499,7 @@ class Tau2BenchWorldRunner:
             )
             _replay_tau2_gold_actions(
                 gold_env,
-                vf.get("gold_actions") or (),
+                gold_actions,
                 task_id=resolved_id,
             )
             expected_db_hash = str(gold_env.get_db_hash())
@@ -1504,13 +1543,22 @@ def load_benchmark_world_runner(
     max_turns: int | None = None,
     nl_judge: Callable[..., Any] | None = None,
     load_verifier: bool = True,
-) -> TauBenchWorldRunner | Tau2BenchWorldRunner:
+) -> Any:
     """Auto-detect ``world_runtime`` from sealed release archive(s)/dir and boot the right runner."""
+    from .runner_protocol import (
+        ensure_default_runners_registered,
+        get_world_runner_class,
+    )
+
+    ensure_default_runners_registered()
+
     env_root, _, temp_dir = _resolve_unpacked_release_dirs(
         env_archive,
-        suite_archive=suite_archive,
-        suite_path=suite_path,
+        suite_archive=None,
+        suite_path=None,
         expected_env_digest=expected_env_digest,
+        unpack_suite=False,
+        auto_discover_suite=False,
     )
     try:
         world_cfg_path = env_root / "world" / "world_config.json"
@@ -1529,23 +1577,45 @@ def load_benchmark_world_runner(
         if temp_dir is not None:
             temp_dir.cleanup()
 
+    effective_env_archive: str | Path = env_archive
+    effective_suite_archive = suite_archive if load_verifier else None
+    effective_suite_path = suite_path if load_verifier else None
+    if not load_verifier:
+        env_src_path = Path(env_archive).expanduser().resolve()
+        if (
+            env_src_path.is_dir()
+            and (env_src_path / "environment_release.tar.gz").is_file()
+        ):
+            # Target ONLY environment_release.tar.gz so sibling suite_release.tar.gz is never auto-discovered or unpacked!
+            effective_env_archive = env_src_path / "environment_release.tar.gz"
+
     if runtime == WORLD_RUNTIME_TAU_BENCH:
         return TauBenchWorldRunner.from_sealed_release(
-            env_archive,
-            suite_archive=suite_archive,
-            suite_path=suite_path,
+            effective_env_archive,
+            suite_archive=effective_suite_archive,
+            suite_path=effective_suite_path,
             expected_env_digest=expected_env_digest,
             max_turns=max_turns,
             load_verifier=load_verifier,
         )
     if runtime == WORLD_RUNTIME_TAU2_BENCH:
         return Tau2BenchWorldRunner.from_sealed_release(
-            env_archive,
-            suite_archive=suite_archive,
-            suite_path=suite_path,
+            effective_env_archive,
+            suite_archive=effective_suite_archive,
+            suite_path=effective_suite_path,
             expected_env_digest=expected_env_digest,
             max_turns=max_turns,
             nl_judge=nl_judge,
+            load_verifier=load_verifier,
+        )
+    runner_cls = get_world_runner_class(str(runtime or ""))
+    if runner_cls is not None and hasattr(runner_cls, "from_sealed_release"):
+        return runner_cls.from_sealed_release(
+            effective_env_archive,
+            suite_archive=effective_suite_archive,
+            suite_path=effective_suite_path,
+            expected_env_digest=expected_env_digest,
+            max_turns=max_turns,
             load_verifier=load_verifier,
         )
     raise BenchError(
@@ -1563,8 +1633,12 @@ __all__ = [
     "TAU2_PINNED_NL_JUDGE_MODEL",
     "TAU2_PINNED_NL_JUDGE_SEED",
     "TAU2_PINNED_NL_JUDGE_TEMPERATURE",
+    "WORLD_RUNTIME_CONTAINER_SHELL",
+    "WORLD_RUNTIME_FUNCTION_CALLING",
+    "WORLD_RUNTIME_SWE_REPO_PATCH",
     "WORLD_RUNTIME_TAU2_BENCH",
     "WORLD_RUNTIME_TAU_BENCH",
+    "WORLD_RUNTIME_VERIFIABLE_REASONING",
     "AgentWorldFacade",
     "Tau2BenchWorldRunner",
     "TauBenchWorldRunner",

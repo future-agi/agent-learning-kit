@@ -33,10 +33,9 @@ _NOT_ACCEPTED = "Not accepted. Fix all of these and call submit_contract again:\
 _RECEIPT = f' When you submit again, set second_look_read to "{_READ}", which shows you read this.'
 _WORK = (
     "If its main job is carrying out work{instead}: by driving a web browser with a browser "
-    "library, submit again as browser, which runs it only in an environment that gives it a "
-    "browser and a list of sites; through a screen (pixels, mouse and keyboard), as computer_use; "
-    "by fetching pages by rule with no model choosing each step, as crawler. computer_use and "
-    "crawler stop this build as not supported. Decide this from the source; don't ask anyone."
+    "library, submit again as browser; through a screen (pixels, mouse and keyboard), as "
+    "computer_use; by fetching pages by rule with no model choosing each step, as crawler. "
+    "crawler stops this build as not supported. Decide this from the source; don't ask anyone."
 )
 _STOPPED = (
     "the code check stopped before reading all of the agent's code (it holds more than the check "
@@ -50,12 +49,16 @@ _ASK = (
 )
 _WHAT_IT_DOES = {
     "browser": (
-        "which runs this agent only in an environment that gives it a browser and a list of sites"
+        "which runs this agent in an environment that gives it a browser and a list of sites "
+        "or a local world"
     ),
-    "computer_use": "which stops this build as not supported",
+    "computer_use": (
+        "which runs this agent in a desktop environment (Linux screen, mouse, keyboard, and browser)"
+    ),
+    "crawler": "which stops this build as not supported",
 }
-# A kind still refused. A browser reading is kept, and runs in an environment.
-_REFUSED = "computer_use"
+# A kind still refused. Browser and computer_use readings are kept and run in an environment.
+_REFUSED = "crawler"
 
 
 def _kind_look(kind: str, evidence: str) -> str:
@@ -83,18 +86,21 @@ _FOUND_KIND = {
     "computer_use": _kind_look(
         "computer_use", "the source uses playwright (playwright: browser libraries)." + _FOUND_ONE
     ),
+    "crawler": _kind_look(
+        "crawler", "the source uses playwright (playwright: browser libraries)." + _FOUND_ONE
+    ),
 }
 _NOTHING_FOUND_KIND = {
     kind: _kind_look(kind, "no browser, crawling or computer-use tool was found in the source.")
     for kind in _WHAT_IT_DOES
 }
 _FOUND_MESSAGE = (
-    "This agent's main job is operating a computer through its screen (found: playwright). "
-    "Computer-use and crawler agents are not supported yet."
+    "This agent's main job is crawling sites by rule (found: playwright). "
+    "Crawler agents are not supported yet."
 )
 _READ_MESSAGE = (
-    "This agent's main job was read as operating a computer through its screen. Computer-use "
-    "and crawler agents are not supported yet."
+    "This agent's main job was read as crawling sites by rule. "
+    "Crawler agents are not supported yet."
 )
 # Over the size a .py is read at, so never read; it names a tool, so leaving it unread cuts.
 _OVERSIZED = "# playwright\n".ljust(LARGEST_PARSED_MODULE + 1, "#")
@@ -306,7 +312,7 @@ def test_a_file_that_cant_matter_is_no_cut(tmp_path, monkeypatch, files, spent, 
 def test_nothing_cut_is_todays_verdict_and_text(claimed, found, looked_again):
     kind = claimed in _WHAT_IT_DOES
     if kind:
-        settled = "keep" if claimed == "browser" else "refuse"
+        settled = "keep" if claimed in ("browser", "computer_use") else "refuse"
         today = settled if looked_again else "second_look"
     else:
         today = "second_look" if found and not looked_again else "keep"

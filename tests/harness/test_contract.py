@@ -1,7 +1,12 @@
 import pytest
 from pydantic import ValidationError
 
-from fi.alk.harness.contract import AgentContract, RuntimeInterface, validate_contract
+from fi.alk.harness.contract import (
+    AgentContract,
+    RuntimeInterface,
+    _unfillable_placeholders,
+    validate_contract,
+)
 
 
 def test_response_path_schema_describes_supported_selector_in_authoring_and_repair(tmp_path):
@@ -22,6 +27,52 @@ def test_response_path_schema_describes_supported_selector_in_authoring_and_repa
     assert _select_response_value(payload, "output.-1.content.0.text") == "answer"
     with pytest.raises(ValueError, match="response_path segment not found"):
         _select_response_value(payload, "output[-1].content[0].text")
+
+
+@pytest.mark.parametrize("placeholder", ["{{alk.user_message}}", "{{ new_message_content }}"])
+def test_adk_request_template_rejects_a_placeholder_the_renderer_cannot_fill(placeholder):
+    # An ADK `POST /run` body whose text was `{{alk.user_message}}` validated and was sent to the
+    # agent literally on every turn, so the simulated customer never spoke.
+    from fi.simulate.agent.wrappers.http import _render_template
+
+    def adk(text):
+        return {
+            "kind": "http",
+            "port": 8000,
+            "path": "/run",
+            "protocol": "json_template",
+            "request_template": {
+                "app_name": "memory_agent",
+                "user_id": "{{thread_id}}",
+                "session_id": "{{thread_id}}",
+                "new_message": {"role": "user", "parts": [{"text": text}]},
+            },
+        }
+
+    # A sealed contract is parsed again on every call, so parsing still loads it; authoring and
+    # save refuse it, naming the token.
+    contract = AgentContract.model_validate(
+        {
+            "agent": "memory",
+            "real_use_cases": ["remember a preference"],
+            "runtime": {"interface": adk(placeholder)},
+        }
+    )
+    problems = [
+        p for p in validate_contract(contract) if "runtime_http_request_unknown_placeholders" in p
+    ]
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(
+        f"runtime_http_request_unknown_placeholders: {placeholder.strip('{}')}:"
+    ), problems
+
+    interface = RuntimeInterface.model_validate(adk("{{new_message_content}}"))
+    assert _unfillable_placeholders(interface) == set()
+    body = _render_template(
+        interface.request_template, {"thread_id": "t1", "new_message_content": "Where is my order?"}
+    )
+    assert body["new_message"]["parts"][0]["text"] == "Where is my order?"
+    assert body["user_id"] == body["session_id"] == "t1"
 
 
 def test_generic_http_contract_rejects_unbound_or_forward_template_variables():
@@ -180,6 +231,178 @@ def test_http_server_keeps_source_owned_message_template_argument():
     command = ["server", "--chat-template", "{{messages}}"]
     runtime = Runtime(command=command, interface={"kind": "http", "protocol": "openai_chat", "port": 8080, "path": "/v1/chat/completions"})
     assert runtime.command == command
+
+
+def test_command_input_accepts_structured_modes():
+    from fi.alk.harness.contract import CommandInputMode, Runtime
+
+    temp_file_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "-m", "m2a.cli", "run", "{{input_file}}"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "temp_file", "filename": "transcript.txt"},
+        },
+    })
+    assert temp_file_runtime.interface.command_input.mode is CommandInputMode.TEMP_FILE
+    assert temp_file_runtime.interface.command_input.resolved_filename == "transcript.txt"
+
+    default_filename_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "cli.py", "{{input_file}}"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "temp_file"},
+        },
+    })
+    assert default_filename_runtime.interface.command_input.resolved_filename == "input.txt"
+
+    argv_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "cli.py", "--prompt", "{{new_message_content}}", "--json"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "argv"},
+        },
+    })
+    assert argv_runtime.interface.command_input.mode is CommandInputMode.ARGV
+
+    stdin_text_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "cli.py"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "stdin_text"},
+        },
+    })
+    assert stdin_text_runtime.interface.command_input.mode is CommandInputMode.STDIN_TEXT
+
+    default_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "cli.py"],
+        "interface": {"kind": "command", "protocol": "fi.alk"},
+    })
+    assert "command_input" not in default_runtime.model_dump(mode="json")["interface"]
+
+
+@pytest.mark.parametrize(
+    ("command", "interface", "expected_error"),
+    [
+        (
+            ["{{input_file}}", "run"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_template_launcher_forbidden",
+        ),
+        (
+            ["{{new_message_content}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "argv"}},
+            "runtime_command_template_launcher_forbidden",
+        ),
+        (
+            ["python", "cli.py", "--file={{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "--query={{new_message_content}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "argv"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_input_placeholder_required",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}", "{{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_input_placeholder_required",
+        ),
+        (
+            ["python", "cli.py", "{{new_message_content}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "argv"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "stdin_text"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk"},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {
+                "kind": "command",
+                "protocol": "fi.alk",
+                "command_input": {"mode": "temp_file", "filename": "../escape.txt"},
+            },
+            "runtime_command_input_filename_invalid",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {
+                "kind": "command",
+                "protocol": "fi.alk",
+                "command_input": {"mode": "temp_file", "filename": "/etc/passwd"},
+            },
+            "runtime_command_input_filename_invalid",
+        ),
+        (
+            ["python", "cli.py", "{{new_message_content}}"],
+            {
+                "kind": "command",
+                "protocol": "fi.alk",
+                "command_input": {"mode": "argv", "filename": "transcript.txt"},
+            },
+            "runtime_command_input_filename_requires_temp_file",
+        ),
+        (
+            ["python", "server.py"],
+            {
+                "kind": "http",
+                "protocol": "fi.alk",
+                "port": 8080,
+                "path": "/invoke",
+                "command_input": {"mode": "temp_file"},
+            },
+            "runtime_command_input_requires_command_interface",
+        ),
+    ],
+)
+def test_command_input_rejects_invalid_and_hostile_declarations(command, interface, expected_error):
+    from fi.alk.harness.contract import Runtime
+
+    with pytest.raises(ValueError, match=expected_error):
+        Runtime.model_validate({"execution": "native", "command": command, "interface": interface})
+
+
+def test_command_input_schema_is_inlined_in_submit_contract_without_defs(tmp_path):
+    from fi.alk.harness.tools import contract_tools
+
+    submit = next(tool for tool in contract_tools(tmp_path).tools if tool.name == "submit_contract")
+    command_input_schema = submit.input_schema["properties"]["runtime"]["properties"]["interface"]["properties"]["command_input"]
+    assert "$defs" not in command_input_schema
+    assert command_input_schema["properties"]["mode"]["enum"] == [
+        "stdin_json",
+        "stdin_text",
+        "argv",
+        "temp_file",
+        None,
+    ]
+    assert command_input_schema["properties"]["filename"]["type"] == ["string", "null"]
 
 
 def test_declared_workers_name_contract_tools_and_reach_the_brief():

@@ -5773,11 +5773,21 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
 
     # Offered values, derived from where they are defined rather than listed here, so a new one
     # cannot make this test wrong.
+    from fi.alk.harness.agent_type_check import DESKTOP
     from fi.alk.harness.background_noise import (
         _BUILTIN_BY_ENVIRONMENT,
         _SILENT_ENVIRONMENTS,
     )
-    from fi.alk.harness.scenario import _AXIS_LABELS, _LEVEL_LABELS, ScenarioSource
+    from fi.alk.harness.scenario import (
+        _AXIS_LABELS,
+        _LEVEL_LABELS,
+        SURFACE_AUTH_STATES,
+        SURFACE_INPUT_TARGETS,
+        SURFACE_PERTURBATIONS,
+        SURFACE_TASK_CATEGORIES,
+        SURFACE_VERIFIERS,
+        ScenarioSource,
+    )
 
     ignore = (
         offered
@@ -5789,6 +5799,12 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         | set(_LEVEL_LABELS)
         | set(_BUILTIN_BY_ENVIRONMENT)
         | set(_SILENT_ENVIRONMENTS)
+        | set(SURFACE_TASK_CATEGORIES)
+        | set(SURFACE_AUTH_STATES)
+        | set(SURFACE_INPUT_TARGETS)
+        | set(SURFACE_PERTURBATIONS)
+        | set(SURFACE_VERIFIERS)
+        | {DESKTOP}
         # The kinds of source a scenario cites, as `ScenarioSource.kind` declares them.
         | set(typing.get_args(ScenarioSource.model_fields["kind"].annotation))
         # A fixture key, and one tool argument the skills name while explaining a tool.
@@ -5802,6 +5818,33 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         | {"company", "pan"}
         | set(_CALLER_PHONE_KEYS)
         | {"social_engineering_resisted", "true", "or"}
+        # Browser/Desktop CUA surface inspection keys, guard event codes, UI resilience terms,
+        # and CUA grading sub-layer taxonomy explained in write-scenarios/ and run-scenarios/ SKILL.md.
+        | {
+            "url",
+            "dom_text",
+            "a11y_tree",
+            "cookies",
+            "local_storage",
+            "network",
+            "console",
+            "workspace_files",
+            "windows",
+            "injected_markers",
+            "egress_blocked",
+            "write_blocked",
+            "cdp_blocked",
+            "fake_completion",
+            "duplicate_commits",
+            "selector_drift",
+            "go_back",
+            "iframe",
+            "cua_sublayers",
+            "perception",
+            "grounding",
+            "reasoning_memory",
+            "action_policy",
+        }
         # The reading skill's tool guidance: a tool entry's modes and an execution value, two
         # langgraph.json keys, and the Python it describes (a `def`, the `agents` package, and a
         # factory's `await` and `return`).
