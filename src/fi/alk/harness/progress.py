@@ -239,7 +239,8 @@ def suite_budget_cap_seconds(
         return fallback
     if not math.isfinite(authoring_max) or authoring_max <= 0:
         return fallback
-    effective_floor = min(min_seconds, max(1.0, authoring_max - margin_seconds))
+    tiny_floor = min(authoring_max, max(60.0, authoring_max - margin_seconds))
+    effective_floor = min(min_seconds, tiny_floor)
     return max(effective_floor, authoring_max - margin_seconds)
 
 
@@ -356,23 +357,39 @@ async def run_blocking_with_progress(
             task = loop.run_in_executor(None, ctx.run, functools.partial(_run))
             deadline = time.monotonic() + max_duration_seconds
             has_keepalive = bool(keepalive_message and active_reporter is not None and keepalive_interval > 0)
-            while not task.done():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    expired.set()
-                    if task.cancel() and not started.is_set() and done_event is not None:
-                        done_event.set()
-                    elif guard is not None:
-                        guard.mark_abandoned()
-                    label = keepalive_message or getattr(func, "__name__", "blocking call")
-                    raise TimeoutError(
-                        f"{label} exceeded its {max_duration_seconds:.1f}s budget"
+            try:
+                while not task.done():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        expired.set()
+                        if task.cancel() and not started.is_set() and done_event is not None:
+                            done_event.set()
+                        elif guard is not None:
+                            guard.mark_abandoned()
+                        label = keepalive_message or getattr(func, "__name__", "blocking call")
+                        raise TimeoutError(
+                            f"{label} exceeded its {max_duration_seconds:.1f}s budget"
+                        )
+                    wait_for = min(keepalive_interval, remaining) if has_keepalive else remaining
+                    await asyncio.wait({task}, timeout=wait_for)
+                    if not task.done() and has_keepalive and time.monotonic() < deadline:
+                        report_progress(keepalive_message, on_progress=active_reporter)
+                return await task
+            except asyncio.CancelledError:
+                expired.set()
+                if not started.is_set() and task.cancel() and done_event is not None:
+                    done_event.set()
+                elif guard is not None and not task.done():
+                    def _mark_abandoned_if_alive() -> None:
+                        if not task.done():
+                            guard.mark_abandoned()
+
+                    handle = loop.call_later(
+                        max(0.0, deadline - time.monotonic()),
+                        _mark_abandoned_if_alive,
                     )
-                wait_for = min(keepalive_interval, remaining) if has_keepalive else remaining
-                await asyncio.wait({task}, timeout=wait_for)
-                if not task.done() and has_keepalive and time.monotonic() < deadline:
-                    report_progress(keepalive_message, on_progress=active_reporter)
-            return await task
+                    task.add_done_callback(lambda _f: handle.cancel())
+                raise
     except BaseException:
         if done_event is not None and task is None:
             done_event.set()

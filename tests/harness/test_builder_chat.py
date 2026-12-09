@@ -7080,6 +7080,15 @@ def test_suite_budget_cap_derives_from_authoring_max_duration_env(monkeypatch):
     assert suite_budget_seconds(20) == 1000.0
     assert suite_budget_seconds(5000) == 1000.0
 
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "100")
+    assert suite_budget_cap_seconds() == 60.0
+    assert suite_budget_seconds(0) == 60.0
+    assert suite_budget_seconds(20) == 60.0
+    assert suite_budget_seconds(5000) == 60.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "50")
+    assert suite_budget_cap_seconds() == 50.0
+
 
 def test_nudge_report_update_and_end_of_turn_recheck_share_one_guard(tmp_path, monkeypatch):
     import threading
@@ -7272,6 +7281,144 @@ def test_step_guard_healthy_in_flight_call_is_never_abandoned_on_late_reruns():
         assert await task == "ok:first"
         assert not guard.is_running()
         assert calls == ["first"]
+
+
+def test_step_guard_cancelled_hung_call_is_marked_abandoned_after_budget_and_grace():
+    import threading
+
+    from fi.alk.harness.progress import (
+        StepAbandonedError,
+        StepGuard,
+        StepInFlightError,
+        report_progress,
+        run_blocking_with_progress,
+    )
+
+    guard = StepGuard("seal", grace_seconds=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+    events: list[str] = []
+
+    def hung_seal() -> str:
+        entered.set()
+        for idx in range(10):
+            if release.wait(timeout=0.03):
+                break
+            report_progress(f"tick-{idx}")
+        release.wait(timeout=5.0)
+        return "done"
+
+    async def exercise():
+        task = asyncio.create_task(
+            run_blocking_with_progress(
+                hung_seal,
+                max_duration_seconds=0.1,
+                on_progress=events.append,
+                keepalive_message="sealing",
+                keepalive_interval=0.02,
+                guard=guard,
+            )
+        )
+        for _ in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        events_at_cancel = len(events)
+        assert guard.is_running()
+
+        with pytest.raises(StepInFlightError, match="still running") as exc_info:
+            await run_blocking_with_progress(
+                hung_seal,
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        assert exc_info.value.abandoned is False
+
+        await asyncio.sleep(0.18)
+        assert len(events) == events_at_cancel
+
+        with pytest.raises(StepAbandonedError, match="retry the build"):
+            await run_blocking_with_progress(
+                hung_seal,
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_step_guard_cancelled_healthy_call_finishing_before_deadline_is_never_abandoned():
+    import threading
+
+    from fi.alk.harness.progress import (
+        StepGuard,
+        run_blocking_with_progress,
+    )
+
+    guard = StepGuard("seal", grace_seconds=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def healthy_seal(tag: str) -> str:
+        if tag == "first":
+            entered.set()
+            release.wait(timeout=5.0)
+        return f"ok:{tag}"
+
+    async def exercise():
+        task = asyncio.create_task(
+            run_blocking_with_progress(
+                healthy_seal,
+                "first",
+                max_duration_seconds=0.2,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        )
+        for _ in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Healthy thread finishes before the 0.2s deadline.
+        release.set()
+        for _ in range(100):
+            if not guard.is_running():
+                break
+            await asyncio.sleep(0.01)
+        assert not guard.is_running()
+
+        # Even after the original deadline + grace, the guard was never marked abandoned and rerun succeeds.
+        await asyncio.sleep(0.25)
+        assert guard._abandoned_at is None
+        res = await run_blocking_with_progress(
+            healthy_seal,
+            "rerun",
+            max_duration_seconds=1.0,
+            keepalive_interval=0.0,
+            guard=guard,
+        )
+        assert res == "ok:rerun"
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
 
     try:
         asyncio.run(exercise())
