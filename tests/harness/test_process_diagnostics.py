@@ -688,6 +688,15 @@ def test_a_listed_folder_symlink_still_masks_files_under_its_link_name(tmp_path)
     assert len(os.listdir("/dev/fd")) == before
 
 
+def test_a_listed_folder_symlink_loop_raises_oserror_without_leaking_fds(tmp_path):
+    source = _source(tmp_path, {".env": "API_TOKEN=canary-loop-0216\n"})
+    os.symlink(".", source / ".aws")
+    before = len(os.listdir("/dev/fd"))
+    with pytest.raises(OSError):
+        source_secret_masks(source)
+    assert len(os.listdir("/dev/fd")) == before
+
+
 def test_an_escaped_pem_in_an_env_value_is_masked_once_expanded(tmp_path):
     body = "\\n".join(["-----BEGIN PRIVATE KEY-----", "CANARYESCAPEDLINEONEabcdefghijkl", "CANARYESCAPEDLINETWOmnopqrstuvwx", "-----END PRIVATE KEY-----"])
     source = _source(tmp_path, {".env": f'FIREBASE_PRIVATE_KEY="{body}"\n'})
