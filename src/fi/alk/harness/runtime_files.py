@@ -56,13 +56,18 @@ def relocate_runtime_files(build: Path, runtime: Path) -> None:
                 path.write_bytes(data.replace(old.encode(), new.encode()))
 
 
-def materialize_config_resources(root, config_files, directories, secrets, addresses):
+def materialize_config_resources(
+    root, config_files, directories, secrets, addresses, world_parts=None
+):
     """Write declared dotenv files only into a private runtime copy, never a build."""
     import json
 
     from .contract import validate_runtime_resource_paths
+    from .world_roles import WORLD_DATABASE_PARTS
 
     validate_runtime_resource_paths(config_files, directories)
+    part_tokens = {f"{{{{{name}}}}}": name for name in WORLD_DATABASE_PARTS}
+    parts = world_parts or {}
     root = root.resolve()
     rendered = {}
     environment = {}
@@ -78,12 +83,16 @@ def materialize_config_resources(root, config_files, directories, secrets, addre
             raise OSError("runtime config would overwrite a source file")
     for relative, resource in config_files.items():
         values = {
-            name: addresses.get(name, value)
-            if value == "{{WORLD_DATABASE_URL}}"
-            else value
+            name: (
+                addresses.get(name, value)
+                if value == "{{WORLD_DATABASE_URL}}"
+                else parts.get(part_tokens[value], value)
+                if value in part_tokens
+                else value
+            )
             for name, value in resource.values.items()
         }
-        if "{{WORLD_DATABASE_URL}}" in values.values():
+        if any("{{WORLD_" in value for value in values.values()):
             raise OSError("runtime config database address missing")
         for name, alias in resource.secret_aliases.items():
             value = secrets.get(alias)

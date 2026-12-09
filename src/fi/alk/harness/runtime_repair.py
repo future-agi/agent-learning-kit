@@ -890,6 +890,174 @@ def _secret_file_alias_candidate(
     return patch
 
 
+_SPLIT_POSTGRES_LOG_RE = re.compile(
+    r"""(?:password authentication failed for user ["']?postgres["']?"""
+    r"""|role ["']?postgres["']? does not exist"""
+    r"""|port 5432 failed"""
+    r"""|ECONNREFUSED[^\n]{0,60}:5432)""",
+    re.I,
+)
+
+
+def _split_database_candidate(
+    source_root: Path,
+    contract: AgentContract,
+    guidance: str,
+    *,
+    diagnostic_code: Literal[
+        "chat_ingress_failed", "process_dependency_timeout"
+    ] = "chat_ingress_failed",
+) -> RuntimePlanPatch | None:
+    """Wire split PostgreSQL settings to the world database when the target hits localhost:5432/postgres."""
+    from .contract import RuntimeConfigFile
+    from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
+
+    marker = "<untrusted_current_target_process_logs>"
+    closing = "</untrusted_current_target_process_logs>"
+    runtime = contract.runtime
+    if (
+        runtime is None
+        or runtime.execution == "compose"
+        or runtime.compose_file
+        or marker not in guidance
+        or closing not in guidance
+    ):
+        return None
+    logs = guidance.rsplit(marker, 1)[1].split(closing, 1)[0]
+    if not _SPLIT_POSTGRES_LOG_RE.search(logs):
+        return None
+
+    root = source_root.resolve()
+    workdir_rel = (runtime.workdir or "").strip().strip("/")
+    scan_root = (root / workdir_rel).resolve() if workdir_rel else root
+    if not scan_root.is_relative_to(root) or not scan_root.is_dir():
+        return None
+
+    config_rel = f"{workdir_rel}/.alk-world-database.env" if workdir_rel else ".alk-world-database.env"
+    config_disk = root / config_rel
+
+    existing_values: dict[str, str] = {
+        key: value
+        for resource in runtime.config_files.values()
+        for key, value in resource.values.items()
+    }
+    existing_secret_names: set[str] = {
+        name
+        for resource in runtime.config_files.values()
+        for name in (*resource.secret_aliases, *resource.secret_aliases.values())
+    }
+    part_tokens = tuple(f"{{{{{part}}}}}" for part in WORLD_DATABASE_PARTS)
+    hit_families: list[tuple[str, str, str, str, str]] = []
+    evidence_paths: list[str] = []
+    launcher_token = (
+        runtime.command[0]
+        if runtime.command
+        and Path(runtime.command[0]).name.casefold() not in _SAFE_RUNTIME_LAUNCHERS
+        else ""
+    )
+    launcher_evidence: str | None = None
+
+    for dirpath, dirnames, filenames in os.walk(scan_root):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _REPL_SKIPPED_DIRS and not d.startswith(".")
+        )
+        for filename in sorted(filenames):
+            candidate = Path(dirpath) / filename
+            if candidate.is_symlink():
+                continue
+            try:
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(root) or not resolved.is_file():
+                    continue
+                rel = resolved.relative_to(root).as_posix()
+                if secret_text(rel):
+                    continue
+                if resolved.stat().st_size > 1_000_000:
+                    continue
+                raw = resolved.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            if (
+                launcher_token
+                and launcher_evidence is None
+                and _whole_word(launcher_token, text[:100_000])
+            ):
+                launcher_evidence = rel
+            matched_here = False
+            for family in SPLIT_DATABASE_SETTINGS:
+                if any(_whole_word(member, text) for member in family):
+                    matched_here = True
+                    if family not in hit_families:
+                        hit_families.append(family)
+            if matched_here and rel not in evidence_paths and len(evidence_paths) < 7:
+                evidence_paths.append(rel)
+
+    if launcher_evidence and launcher_evidence not in evidence_paths:
+        evidence_paths.append(launcher_evidence)
+
+    target_tokens: dict[str, str] = {}
+    for family in hit_families:
+        if any(member in existing_secret_names for member in family):
+            continue
+        if all(
+            existing_values.get(member) == token
+            for member, token in zip(family, part_tokens, strict=True)
+        ):
+            continue
+        for member, token in zip(family, part_tokens, strict=True):
+            target_tokens[member] = token
+    if not target_tokens or not evidence_paths:
+        return None
+
+    resources = {
+        path: resource.model_copy(
+            update={
+                "values": {
+                    key: target_tokens.get(key, value)
+                    for key, value in resource.values.items()
+                }
+            }
+        )
+        for path, resource in runtime.config_files.items()
+    }
+    remaining = {
+        key: token
+        for key, token in target_tokens.items()
+        if key not in existing_values
+    }
+    if remaining:
+        if (
+            config_rel in runtime.config_files
+            or config_disk.exists()
+            or config_disk.is_symlink()
+        ):
+            return None
+        resources[config_rel] = RuntimeConfigFile(values=remaining)
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=runtime.model_copy(update={"config_files": resources}),
+        evidence_paths=tuple(evidence_paths),
+        diagnostic_codes=(diagnostic_code,),
+        summary="Wire source-declared split PostgreSQL settings to the world database.",
+    )
+    try:
+        validate_runtime_plan_patch(
+            source_root,
+            contract,
+            patch,
+            allowed_diagnostic_codes={diagnostic_code},
+        )
+    except (OSError, ValueError):
+        return None
+    patch._kit_made = True
+    return patch
+
+
 def _repair_progress(event: Event) -> None:
     """Log only tool names and typed outcomes; source reads may contain secrets."""
     if event.kind == TOOL:
@@ -2810,6 +2978,14 @@ async def request_runtime_plan_patch(
         candidate = _explicit_dependency_candidate(source_root, contract, guidance)
         if candidate is not None:
             print("runtime repair: source-declared dependency candidate", flush=True)
+            return candidate
+    if allowed in ({"chat_ingress_failed"}, {"process_dependency_timeout"}):
+        diagnostic_code = next(iter(allowed))
+        candidate = _split_database_candidate(
+            source_root, contract, guidance, diagnostic_code=diagnostic_code
+        )
+        if candidate is not None:
+            print("runtime repair: source-declared split world database", flush=True)
             return candidate
     captured: list[RuntimePlanPatch] = []
     submission_schema = _RuntimeSubmission.model_json_schema()
