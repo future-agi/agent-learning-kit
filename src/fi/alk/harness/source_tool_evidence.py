@@ -262,13 +262,39 @@ _JS_MODULE_PART = re.compile(r"^[\w$@-]+$")
 
 
 _REGEX_PREDECESSORS = frozenset("=([{,:!&|?;}\n")
+_EXPR_KEYWORDS = frozenset(
+    {
+        "return",
+        "typeof",
+        "void",
+        "delete",
+        "in",
+        "of",
+        "instanceof",
+        "new",
+        "throw",
+        "case",
+        "do",
+        "else",
+        "yield",
+        "await",
+    }
+)
 
 
-def _prev_non_ws_char(text: str, pos: int) -> str:
+def _prev_non_ws_index(text: str, pos: int) -> int:
     k = pos - 1
     while k >= 0 and text[k] in " \t":
         k -= 1
-    return "" if k < 0 else text[k]
+    return k
+
+
+def _ident_ending_at(text: str, end: int) -> str:
+    """Return the JS identifier ending right before ``end`` (exclusive), or ``""``."""
+    start = end
+    while start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_$"):
+        start -= 1
+    return text[start:end]
 
 
 def _scan_regex_literal(text: str, start: int) -> int | None:
@@ -299,12 +325,12 @@ def _strip_js_comments(text: str) -> str:
     """Remove // and /* */ comments while preserving string literals and newlines.
 
     Line endings are normalized to LF first so CRLF continuations cannot split across lines.
-    Regex literals (``/.../``) are skipped so quotes inside them never open strings; quotes
-    immediately following an identifier character (e.g. JSX apostrophes like ``Don't``) are
-    treated as plain text; and unclosed single/double-quoted strings rewind so stray quotes
-    never swallow same-line ``/*`` or ``//`` comments. Multiline template-literal and
-    escaped-continuation lines are indented after newlines so embedded text cannot forge
-    column-0 declarations.
+    Regex literals (``/.../``) after punctuation or expression-introducing keywords are skipped
+    so quotes inside them never open strings; quotes immediately following a non-keyword
+    identifier character (e.g. JSX apostrophes like ``Don't``) are treated as plain text; and
+    unclosed single/double-quoted strings rewind so stray quotes never swallow same-line ``/*``
+    or ``//`` comments. Multiline template-literal and escaped-continuation lines are indented
+    after newlines so embedded text cannot forge column-0 declarations.
     """
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     out: list[str] = []
@@ -313,7 +339,11 @@ def _strip_js_comments(text: str) -> str:
     while i < n:
         ch = text[i]
         if ch in ("'", '"'):
-            if i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_$"):
+            if (
+                i > 0
+                and (text[i - 1].isalnum() or text[i - 1] in "_$")
+                and _ident_ending_at(text, i) not in _EXPR_KEYWORDS
+            ):
                 out.append(ch)
                 i += 1
                 continue
@@ -378,13 +408,21 @@ def _strip_js_comments(text: str) -> str:
                 i += 1
             continue
         if ch == "/":
-            prev = _prev_non_ws_char(text, i)
-            if prev == "" or prev in _REGEX_PREDECESSORS:
+            prev_idx = _prev_non_ws_index(text, i)
+            if (
+                prev_idx < 0
+                or text[prev_idx] in _REGEX_PREDECESSORS
+                or _ident_ending_at(text, prev_idx + 1) in _EXPR_KEYWORDS
+            ):
                 end = _scan_regex_literal(text, i)
                 if end is not None:
                     out.append(text[i:end])
                     i = end
                     continue
+        if ch == "\\" and i + 1 < n and text[i + 1] == "\n":
+            out.append("\\\n ")
+            i += 2
+            continue
         out.append(ch)
         i += 1
     return "".join(out)

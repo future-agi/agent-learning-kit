@@ -197,7 +197,8 @@ def test_double_slash_inside_string_does_not_hide_later_declaration(tmp_path: Pa
         source,
         "src/tools.ts",
         'const ENDPOINT = "https://example.invalid/api";\n'
-        "export function makeTools() { return { lookup_item: ENDPOINT }; }\n",
+        "const t = typeof'x//y';\n"
+        "export function makeTools() { return { lookup_item: ENDPOINT + t }; }\n",
     )
     contract = _contract("lookup_item", module="tools", callable_="makeTools")
     report = certify_tool_inventory(
@@ -221,10 +222,15 @@ def test_double_slash_inside_string_does_not_hide_later_declaration(tmp_path: Pa
         ("src/tools.tsx", "const X = () => <p>Don't</p>;\n/*\nexport function makeTools() {}\nlookup_item\n*/\n", "tools", "makeTools", "lookup_item"),
         ("src/tools.tsx", "const X = () => <p>Don't</p>; /*\nexport function makeTools() {}\nlookup_item\n*/\n", "tools", "makeTools", "lookup_item"),
         ("src/tools.tsx", "const X = () => <p>Don't</p>; /* don't use\nexport function makeTools() {}\nlookup_item\n*/\n", "tools", "makeTools", "lookup_item"),
-        # Quote inside regex literal followed by commented-out declaration (next line, same line, and quote inside comment)
+        # Quote inside regex literal followed by commented-out declaration (next line, same line, quote inside comment, and after keyword)
         ("src/tools.ts", 'const re = /"/;\n/*\nexport function makeTools() {}\nlookup_item\n*/\n', "tools", "makeTools", "lookup_item"),
         ("src/tools.ts", 'const re = /"/; /*\nexport function makeTools() {}\nlookup_item\n*/\n', "tools", "makeTools", "lookup_item"),
         ("src/tools.ts", 'const re = /"/; /* see "x"\nexport function makeTools() {}\nlookup_item\n*/\n', "tools", "makeTools", "lookup_item"),
+        ("src/tools.ts", 'function f(x){ return /"/.test(x) } /* see "x"\nexport function makeTools() {}\nlookup_item\n*/\n', "tools", "makeTools", "lookup_item"),
+        # Quote directly after expression keyword (typeof/return) cannot forge via continuation or flipped backtick
+        ("src/tools.ts", 'const t = typeof"\\\nexport function makeTools() {} lookup_item";\n', "tools", "makeTools", "lookup_item"),
+        ("src/tools.ts", 'function f(){ return"\\\nexport function makeTools() {} lookup_item" }\n', "tools", "makeTools", "lookup_item"),
+        ("src/tools.ts", 'const a = typeof"`"; const s = `\nexport function makeTools() {}\nlookup_item`;\n', "tools", "makeTools", "lookup_item"),
         # Fake declaration inside a multiline template literal or LF/CRLF escaped string continuations
         ("src/tools.ts", "const s = `\nexport function makeTools() {}\nlookup_item`;\n", "tools", "makeTools", "lookup_item"),
         ("src/tools.ts", 'const s = "\\\nexport function makeTools() {} lookup_item";\n', "tools", "makeTools", "lookup_item"),
