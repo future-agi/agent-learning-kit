@@ -3109,8 +3109,10 @@ def world_tools(
     async def save_site(_args: dict[str, Any]) -> dict[str, Any]:
         nonlocal site_saved
         from ..releases import (
+            REPLAY,
             ReleaseError,
             ToolDefinition,
+            _check_replay,
             _check_site,
             load_site_manifest,
         )
@@ -3139,6 +3141,20 @@ def world_tools(
         except ReleaseError as exc:
             site_saved = False
             return _err(f"{exc.code}: {exc}")
+        if (
+            manifest.kind == "Replay"
+            and (destination / REPLAY / "manifest.json").is_file()
+        ):
+            try:
+                _check_replay(destination)
+            except ReleaseError as exc:
+                site_saved = False
+                return _err(f"{exc.code}: {exc}")
+            site_saved = True
+            return _ok(
+                f"Replay site {manifest.name!r} ({manifest.host}) passed validation "
+                f"against replay archive and {len(tools)} world handler(s)."
+            )
         index_html_path = destination / "site" / "index.html"
         if index_html_path.is_file():
             from ..cua_site_builder import (

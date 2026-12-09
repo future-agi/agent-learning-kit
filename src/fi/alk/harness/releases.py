@@ -81,6 +81,7 @@ POLICY = "policy.json"
 SERVERS = "servers.json"
 SITE = "site"
 SITE_MANIFEST = "site.json"
+SITE_ROUTES = "site_routes.json"
 REPLAY = "replay"
 WORLD = "world"
 PROOFS = "proofs.json"
@@ -429,6 +430,210 @@ def _check_site(root: Path, tools: Sequence[ToolDefinition]) -> SiteManifest | N
                     f"{rel}: /api/{tool_name} is not declared in {TOOLS}",
                 )
     return site
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_FILE_HASH_CHUNK_BYTES = 1024 * 1024
+_REQUIRED_REPLAY_TABLES = frozenset({"exchanges", "spa_shells", "stubs"})
+
+
+def _hash_file_streaming(path: Path) -> tuple[str, int]:
+    """Compute ``(sha256_hex, size_bytes)`` reading 1 MiB chunks."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(_FILE_HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def _check_replay(root: Path) -> dict[str, Any] | None:
+    """Validate an environment release's sealed ``replay/`` archive."""
+    from .replay_server import build_csp
+    from .url_gym.replay_archive import (
+        REPLAY_ARCHIVE_SCHEMA,
+        REPLAY_MAX_BYTES,
+        validate_replay_aliases,
+    )
+
+    root = Path(root)
+    replay_dir = root / REPLAY
+    if not replay_dir.exists() and not replay_dir.is_symlink():
+        return None
+    if replay_dir.is_symlink() or not replay_dir.is_dir():
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY} must be a regular directory",
+        )
+
+    total_bytes = 0
+    for item in sorted(replay_dir.rglob("*")):
+        rel = item.relative_to(root).as_posix()
+        if item.is_symlink():
+            raise ReleaseError(
+                "environment_replay_invalid",
+                f"{rel}: symlinks are forbidden inside {REPLAY}/",
+            )
+        if item.is_file():
+            total_bytes += item.stat().st_size
+
+    if total_bytes > REPLAY_MAX_BYTES:
+        raise ReleaseError(
+            "replay_archive_too_large",
+            f"{REPLAY}/ size {total_bytes} exceeds limit {REPLAY_MAX_BYTES}",
+        )
+
+    manifest_path = replay_dir / "manifest.json"
+    manifest = _read_json(manifest_path, "environment_replay_invalid")
+    if not isinstance(manifest, dict):
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/manifest.json must be a JSON object",
+        )
+    if manifest.get("schema_version") != REPLAY_ARCHIVE_SCHEMA:
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/manifest.json schema_version must be {REPLAY_ARCHIVE_SCHEMA!r}, "
+            f"got {manifest.get('schema_version')!r}",
+        )
+
+    index_path = replay_dir / "index.sqlite"
+    pack_path = replay_dir / "blobs.pack"
+    if not index_path.is_file():
+        raise ReleaseError(
+            "environment_replay_invalid", f"{REPLAY}/index.sqlite is missing"
+        )
+    if not pack_path.is_file():
+        raise ReleaseError(
+            "environment_replay_invalid", f"{REPLAY}/blobs.pack is missing"
+        )
+
+    declared_index = manifest.get("index_sha256")
+    declared_pack = manifest.get("pack_sha256")
+    if not isinstance(declared_index, str) or not _SHA256_HEX_RE.fullmatch(
+        declared_index
+    ):
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/manifest.json index_sha256 must be 64 lowercase hex chars",
+        )
+    if not isinstance(declared_pack, str) or not _SHA256_HEX_RE.fullmatch(
+        declared_pack
+    ):
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/manifest.json pack_sha256 must be 64 lowercase hex chars",
+        )
+
+    actual_index, _ = _hash_file_streaming(index_path)
+    if actual_index != declared_index:
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/index.sqlite sha256 mismatch: declared {declared_index}, "
+            f"computed {actual_index}",
+        )
+    actual_pack, _ = _hash_file_streaming(pack_path)
+    if actual_pack != declared_pack:
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/blobs.pack sha256 mismatch: declared {declared_pack}, "
+            f"computed {actual_pack}",
+        )
+
+    conn: sqlite3.Connection | None = None
+    try:
+        sqlite_uri = f"{index_path.resolve().as_uri()}?mode=ro&immutable=1"
+        conn = sqlite3.connect(sqlite_uri, uri=True)
+        integrity_rows = conn.execute("PRAGMA integrity_check").fetchall()
+        if integrity_rows != [("ok",)]:
+            raise ReleaseError(
+                "environment_replay_invalid",
+                f"{REPLAY}/index.sqlite failed integrity_check: {integrity_rows!r}",
+            )
+        tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        missing_tables = sorted(_REQUIRED_REPLAY_TABLES - tables)
+        if missing_tables:
+            raise ReleaseError(
+                "environment_replay_invalid",
+                f"{REPLAY}/index.sqlite missing required tables: {missing_tables}",
+            )
+    except sqlite3.Error as exc:
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/index.sqlite unreadable or corrupt: {exc}",
+        ) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+    try:
+        build_csp(manifest)
+    except ValueError as exc:
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/manifest.json invalid CSP: {exc}",
+        ) from exc
+
+    aliases = manifest.get("site_host_aliases")
+    if aliases is not None:
+        canonical_host = str(manifest.get("canonical_host") or "").strip().lower()
+        site = load_site_manifest(root)
+        if site is not None:
+            if canonical_host and canonical_host != site.host.lower():
+                raise ReleaseError(
+                    "environment_replay_invalid",
+                    f"{REPLAY}/manifest.json canonical_host {canonical_host!r} "
+                    f"does not match site.json host {site.host.lower()!r}",
+                )
+            canonical_host = site.host.lower()
+        manifest_origins = {
+            str(item.get("host") or "").strip().lower()
+            for item in (manifest.get("origins") or ())
+            if isinstance(item, Mapping) and item.get("host")
+        }
+        validate_replay_aliases(
+            aliases,
+            canonical_host,
+            manifest_origins=manifest_origins,
+        )
+
+    return manifest
+
+
+def _check_site_routes(root: Path, tools: Sequence[ToolDefinition]) -> None:
+    """Validate ``site_routes.json`` and ``replay/manifest.json`` ``write_overlay[]``."""
+    from .url_gym.route_aliases import RouteAliasError, parse_route_aliases
+
+    root = Path(root)
+    known_tools = {tool.name for tool in tools}
+
+    routes_path = root / SITE_ROUTES
+    if routes_path.is_file():
+        raw_routes = _read_json(routes_path, "environment_site_routes_invalid")
+        try:
+            parse_route_aliases(raw_routes, known_tools=known_tools)
+        except RouteAliasError as exc:
+            raise ReleaseError("environment_site_routes_invalid", str(exc)) from exc
+
+    replay_manifest_path = root / REPLAY / "manifest.json"
+    if replay_manifest_path.is_file():
+        manifest = _read_json(replay_manifest_path, "environment_replay_invalid")
+        if isinstance(manifest, Mapping) and manifest.get("write_overlay") is not None:
+            try:
+                parse_route_aliases(
+                    manifest["write_overlay"], known_tools=known_tools
+                )
+            except RouteAliasError as exc:
+                raise ReleaseError(
+                    "environment_site_routes_invalid",
+                    f"replay write_overlay invalid: {exc}",
+                ) from exc
 
 
 def _site_seed_preview(database: Path) -> list[dict[str, Any]]:
@@ -975,12 +1180,12 @@ def list_files(root: Path, manifest_name: str) -> list[BundleFileV2]:
             raise ReleaseError("release_stray_file", str(relative))
         if path.is_dir() or relative.as_posix() == manifest_name:
             continue
-        content = path.read_bytes()
+        sha256, size = _hash_file_streaming(path)
         records.append(
             BundleFileV2(
                 path=relative.as_posix(),
-                sha256=hashlib.sha256(content).hexdigest(),
-                size=len(content),
+                sha256=sha256,
+                size=size,
             )
         )
     return records
@@ -1202,6 +1407,9 @@ def _check_environment_contents(
         )
     _check_servers(root, tools)
     _check_site(root, tools)
+    if (Path(root) / REPLAY).exists() or (Path(root) / REPLAY).is_symlink():
+        _check_replay(root)
+    _check_site_routes(root, tools)
     return tools, policy
 
 
@@ -2393,13 +2601,22 @@ def world_seed_sql(environment_root: str | Path, profile: PolicyProfile) -> str:
     readiness sentinel and `_alk_tool_trace`, and the request-binding tables (§6.2), then the
     reader role's grants for attached servers.
     """
-    from .bundle_author_v2 import WORLD_SEED_PREFIX, _sql_literal, _sqlite_sql
+    from .bundle_author_v2 import (
+        REPLAY_WORLD_SEED_PREFIX,
+        WORLD_SEED_PREFIX,
+        _sql_literal,
+        _sqlite_sql,
+    )
     from .request_binding import REQUEST_BINDING_SQL
     from .world_tools import TRACE_FAILURES_SQL
 
     environment_root = Path(environment_root)
+    replay_prefix = (
+        REPLAY_WORLD_SEED_PREFIX if (environment_root / REPLAY).is_dir() else ""
+    )
     return (
         WORLD_SEED_PREFIX
+        + replay_prefix
         + REQUEST_BINDING_SQL
         # Made here, since a world's own role can make no table.
         + f"{TRACE_FAILURES_SQL};\n"
@@ -3702,6 +3919,18 @@ def compose_bundle(
             shutil.copytree(world_root / ATTACHED, server / ATTACHED)
         if site is not None:
             _copy_site_assets(world_root, server)
+        if (world_root / REPLAY).is_dir():
+            shutil.copytree(
+                world_root / REPLAY,
+                server / REPLAY,
+                ignore=lambda directory, names: {
+                    name
+                    for name in names
+                    if _is_stray((Path(directory) / name).relative_to(world_root))
+                },
+            )
+        if (world_root / SITE_ROUTES).is_file():
+            shutil.copyfile(world_root / SITE_ROUTES, server / SITE_ROUTES)
         shutil.copyfile(binding_path, server / BINDING_FILE)
         shutil.copyfile(
             Path(__file__).with_name("release_tool_server.py"), server / "server.py"

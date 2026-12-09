@@ -245,6 +245,49 @@ WORLD_SEED_PREFIX = (
     + _TOOL_TRACE_DDL
 )
 
+# Replay-world runtime tables created at seed time so they sit inside `world_state_digest`
+# and reset cleanly on template-database restore without lazy DDL.
+REPLAY_WORLD_SEED_PREFIX = (
+    "CREATE TABLE IF NOT EXISTS public._alk_replay_cursors ("
+    "key text PRIMARY KEY, n integer NOT NULL);\n"
+    "CREATE TABLE IF NOT EXISTS public._alk_replay_misses ("
+    "id bigserial PRIMARY KEY, "
+    "at double precision NOT NULL, "
+    "method text NOT NULL, "
+    "origin text NOT NULL, "
+    "path text NOT NULL, "
+    "canonical_key text NOT NULL, "
+    "tier_reached integer NOT NULL, "
+    "kind text NOT NULL);\n"
+)
+
+
+def _compute_authoring_world_digest(authoring_root: Path) -> str:
+    """Compute the SHA-256 digest of a site/surface authoring directory.
+
+    Includes ``replay/manifest.json`` (which pins ``index_sha256`` and ``pack_sha256``)
+    and ``site_routes.json`` when present so certified-bundle reuse invalidates
+    whenever the replay archive or route aliases change.
+    """
+    world_digest_hash = hashlib.sha256()
+    for candidate in (
+        authoring_root / "site.json",
+        authoring_root / "world.json",
+        authoring_root / "contract.json",
+        authoring_root / "replay" / "manifest.json",
+        authoring_root / "site_routes.json",
+    ):
+        if candidate.is_file():
+            world_digest_hash.update(candidate.read_bytes())
+    site_dir_src = authoring_root / "site"
+    if site_dir_src.is_dir():
+        for asset in sorted(p for p in site_dir_src.rglob("*") if p.is_file()):
+            world_digest_hash.update(
+                asset.relative_to(authoring_root).as_posix().encode("utf-8")
+            )
+            world_digest_hash.update(asset.read_bytes())
+    return "sha256:" + world_digest_hash.hexdigest()
+
 
 def _reuse_certified_bundle(
     *, source: Path, job: HarnessJob, authoring: Path, output: Path
@@ -319,6 +362,15 @@ def _reuse_certified_bundle(
     ):
         # The frozen bundle must seed the world.sqlite the environment is known by.
         mismatched.append("world.sqlite")
+    replay_manifest = authoring / "replay" / "manifest.json"
+    frozen_replay_manifest = (
+        frozen / "generated" / "tool-server" / "replay" / "manifest.json"
+    )
+    if replay_manifest.is_file() and (
+        not frozen_replay_manifest.is_file()
+        or frozen_replay_manifest.read_bytes() != replay_manifest.read_bytes()
+    ):
+        mismatched.append("replay/manifest.json")
     if mismatched:
         raise BundleAuthorError(
             "certified_bundle_inputs_changed: " + ", ".join(mismatched)
@@ -7033,6 +7085,8 @@ def author_bundle_v2(
                 encoding="utf-8",
             )
         from .releases import (
+            REPLAY as RELEASE_REPLAY_DIR,
+            SITE_ROUTES as RELEASE_SITE_ROUTES_FILE,
             TOOL_SERVER_DIRECTORY,
             TOOLS as RELEASE_TOOLS_FILE,
             _copy_site_assets,
@@ -7048,22 +7102,7 @@ def author_bundle_v2(
         ]
         site_rt = None
         if authoring_site is not None or surface_needs:
-            world_digest_hash = hashlib.sha256()
-            for candidate in (
-                authoring_root / "site.json",
-                authoring_root / "world.json",
-                authoring_root / "contract.json",
-            ):
-                if candidate.is_file():
-                    world_digest_hash.update(candidate.read_bytes())
-            site_dir_src = authoring_root / "site"
-            if site_dir_src.is_dir():
-                for asset in sorted(p for p in site_dir_src.rglob("*") if p.is_file()):
-                    world_digest_hash.update(
-                        asset.relative_to(authoring_root).as_posix().encode("utf-8")
-                    )
-                    world_digest_hash.update(asset.read_bytes())
-            authoring_world_digest = "sha256:" + world_digest_hash.hexdigest()
+            authoring_world_digest = _compute_authoring_world_digest(authoring_root)
             site_rt = site_runtime(
                 authoring_site,
                 interpreter=sys.executable,
@@ -7075,6 +7114,17 @@ def author_bundle_v2(
                 site_server_dir = temporary / TOOL_SERVER_DIRECTORY
                 site_server_dir.mkdir(parents=True, exist_ok=True)
                 _copy_site_assets(authoring_root, site_server_dir)
+                if (authoring_root / RELEASE_REPLAY_DIR).is_dir():
+                    shutil.copytree(
+                        authoring_root / RELEASE_REPLAY_DIR,
+                        site_server_dir / RELEASE_REPLAY_DIR,
+                        dirs_exist_ok=True,
+                    )
+                if (authoring_root / RELEASE_SITE_ROUTES_FILE).is_file():
+                    shutil.copyfile(
+                        authoring_root / RELEASE_SITE_ROUTES_FILE,
+                        site_server_dir / RELEASE_SITE_ROUTES_FILE,
+                    )
                 handlers_src = authoring_root / "world" / "handlers"
                 if not handlers_src.is_dir():
                     handlers_src = authoring_root / "handlers"
@@ -7191,6 +7241,11 @@ def author_bundle_v2(
             "CREATE TABLE IF NOT EXISTS public.harness_seed_sentinel (id text PRIMARY KEY);\n"
             "INSERT INTO public.harness_seed_sentinel(id) VALUES ('ready') ON CONFLICT DO NOTHING;\n"
             + _action_log_seed(authoring_root)
+            + (
+                REPLAY_WORLD_SEED_PREFIX
+                if (authoring_root / "replay").is_dir()
+                else ""
+            )
         )
         generic_pipeline = job.metadata.get("generic_harness_v1") is True
         if generic_pipeline:
