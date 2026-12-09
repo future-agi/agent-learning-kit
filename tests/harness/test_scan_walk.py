@@ -3576,3 +3576,156 @@ def test_a_docstring_about_orchestration_is_not_a_delegation_sign(tmp_path: Path
         },
     )
     assert _entries(_walk(tmp_path)) == ["agents/sales.py", "agents/support.py"]
+
+
+DELEGATING_SOURCES = {
+    "langgraph_supervisor": (
+        "from langgraph_supervisor import create_supervisor\n"
+        "workflow = create_supervisor(\n"
+        "    [research, math],\n"
+        "    model=model,\n"
+        ")\n"
+    ),
+    "langgraph_swarm": (
+        "from langgraph_swarm import create_handoff_tool, create_swarm\n"
+        "app = create_swarm([alice, bob], default_active_agent='Alice').compile()\n"
+    ),
+    "openai_agents_handoffs": (
+        "from agents import Agent\n"
+        "triage = Agent(name='Triage', handoffs=[spanish, english])\n"
+    ),
+    "openai_agents_handoff_call": (
+        "from agents import Agent, handoff\n"
+        "triage = Agent(name='t', tools=[lookup], **{'x': handoff(refund)})\n"
+    ),
+    "deepagents_async_subagents": (
+        "from deepagents import AsyncSubAgent, create_deep_agent\n"
+        "SUBAGENTS: list[AsyncSubAgent] = [{'name': 'coder', 'graph_id': 'coder'}]\n"
+        "graph = create_deep_agent(model=model, async_subagents=SUBAGENTS)\n"
+    ),
+    "adk_sub_agents": (
+        "from google.adk.agents import LlmAgent\n"
+        "root_agent = LlmAgent(name='coordinator', sub_agents=[greeter, executor])\n"
+    ),
+    "crewai_crew": (
+        "from crewai import Crew\n"
+        "crew = Crew(agents=[researcher, writer], tasks=[research, write])\n"
+    ),
+    "transfer_call": (
+        "def route(message):\n"
+        "    return transfer_to_refunds(message)\n"
+    ),
+    "transfer_listed": (
+        "def transfer_to_sales():\n"
+        "    return sales\n"
+        "triage = Agent(name='triage', functions=[transfer_to_sales])\n"
+    ),
+}
+
+NON_DELEGATING_SOURCES = {
+    "docstring": '"""The supervisor hands off to sub_agents and orchestrates delegation."""\n',
+    "comment": "# supervisor: handoff to sub_agents, the orchestrator delegates\nx = 1\n",
+    "log_string": (
+        "import logging\n"
+        "logging.getLogger(__name__).info('handoff')\n"
+        "print('supervisor')\n"
+    ),
+    "supervisor_note": "supervisor_note = 'x'\nhandoff_count = 0\nsub_agents_seen = []\n",
+    "dict_keys": "settings = {'handoffs': [], 'sub_agents': [], 'supervisor': 'x'}\n",
+    "parameters": (
+        "def build(handoffs=None, *, sub_agents=()):\n"
+        "    return handoffs\n"
+        "pick = lambda subagents=None: subagents\n"
+    ),
+    "transfer_defined_only": "def transfer_to_sales():\n    return 1\n",
+    "named_functions": "def orchestrate(a):\n    return delegate(a)\nsupervisor(orchestrate(1))\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(DELEGATING_SOURCES))
+def test_a_delegation_call_or_argument_is_a_delegation_sign(name: str) -> None:
+    facts = scan_walk._python_facts(DELEGATING_SOURCES[name].encode(), frozenset())
+    assert facts.delegates
+
+
+@pytest.mark.parametrize("name", sorted(NON_DELEGATING_SOURCES))
+def test_delegation_words_outside_a_call_are_not_a_delegation_sign(name: str) -> None:
+    facts = scan_walk._python_facts(NON_DELEGATING_SOURCES[name].encode(), frozenset())
+    assert not facts.delegates
+
+
+@pytest.mark.parametrize(
+    ("main", "expected"),
+    [
+        (
+            "from agents.support import support\n"
+            "from agents.sales import sales\n"
+            "app = create_supervisor([support, sales])\n",
+            ["main.py"],
+        ),
+        (
+            "import logging\n"
+            "from agents.support import support\n"
+            "from agents.sales import sales\n"
+            "supervisor_note = 'handoff'\n"
+            "logging.info('supervisor')\n"
+            "app = {'support': support, 'sales': sales}[supervisor_note]\n",
+            ["agents/sales.py", "agents/support.py"],
+        ),
+    ],
+    ids=["call", "words"],
+)
+def test_a_generic_main_is_a_parent_only_when_it_calls_into_delegation(
+    tmp_path: Path, main: str, expected: list[str]
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "langgraph\n",
+            "main.py": main,
+            "agents/support.py": GRAPH,
+            "agents/sales.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == expected
+
+
+@pytest.mark.parametrize("argument", ["async_subagents", "subagents"], ids=["upstream", "patched"])
+def test_the_async_deep_agents_reference_scans_as_one_parent(
+    tmp_path: Path, argument: str
+) -> None:
+    worker = (
+        '"""Coder subagent graph, launched by the supervisor as an async subagent."""\n'
+        "from langchain.agents import create_agent\n"
+        "graph = create_agent(model=model, tools=[], system_prompt='x')\n"
+    )
+    _write(
+        tmp_path,
+        {
+            "langgraph.json": json.dumps(
+                {
+                    "dependencies": ["./graphs/python"],
+                    "graphs": {
+                        "agent": "./graphs/python/src/agent.py:graph",
+                        "researcher": "./graphs/python/src/researcher.py:graph",
+                        "coder": "./graphs/python/src/coder.py:graph",
+                    },
+                }
+            ),
+            "graphs/python/pyproject.toml": "[project]\nname = 'async-subagents'\n",
+            "graphs/python/src/__init__.py": "",
+            "graphs/python/src/agent.py": (
+                "from deepagents import AsyncSubAgent, create_deep_agent\n"
+                "ASYNC_SUBAGENTS: list[AsyncSubAgent] = [\n"
+                '    {"name": "researcher", "graph_id": "researcher"},\n'
+                '    {"name": "coder", "graph_id": "coder"},\n'
+                "]\n"
+                f"graph = create_deep_agent(model=model, {argument}=ASYNC_SUBAGENTS)\n"
+            ),
+            "graphs/python/src/researcher.py": worker,
+            "graphs/python/src/coder.py": worker,
+        },
+    )
+    result = _walk(tmp_path)
+    assert _entries(result) == ["graphs/python/src/agent.py"]
+    assert result.agents[0].subfolder == "graphs/python"

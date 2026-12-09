@@ -266,7 +266,26 @@ _SETTING_CALLS = (["os", "getenv"], ["os", "environ", "get"])
 _TEST_FOLDERS = frozenset({"tests", "test"})
 # Subfolders that hold child/sub-agents belonging to a parent coordinator in the same project.
 _SUB_AGENT_FOLDERS = frozenset({"sub_agents", "subagents", "workers", "crews", "sub_crews"})
-_DELEGATION = re.compile(r"sub_?agent|handoff|hand_off|delegat|supervisor|orchestrat", re.IGNORECASE)
+_DELEGATION_CALLS = frozenset(
+    {
+        "create_supervisor",
+        "create_swarm",
+        "create_handoff_tool",
+        "handoff",
+        "as_tool",
+        "AgentTool",
+        "AsyncSubAgent",
+        "CompiledSubAgent",
+        "Crew",
+        "GroupChat",
+        "RoundRobinGroupChat",
+        "SelectorGroupChat",
+        "MagenticOneGroupChat",
+        "Swarm",
+    }
+)
+_DELEGATION_ARGUMENTS = frozenset({"handoffs", "sub_agents", "subagents", "async_subagents"})
+_TRANSFER_PREFIX = "transfer_to_"
 _GENERIC_ENTRY_NAMES = frozenset({"main.py", "app.py", "server.py"})
 # Plain coordinator/entrypoint filenames that can unite multiple same-project child agents.
 _COORDINATOR_NAMES = frozenset(
@@ -699,22 +718,9 @@ class _OwnReader:
         self._decorated = False
         self.graph_refs: dict[str, None] = {}
         self.delegates = False
-
-    def _watched(self, tokens: Iterator[tokenize.TokenInfo]) -> Iterator[tokenize.TokenInfo]:
-        for token in tokens:
-            if (
-                not self.delegates
-                and (
-                    token.type == tokenize.NAME
-                    or (token.type == tokenize.STRING and not any(c.isspace() for c in token.string))
-                )
-                and _DELEGATION.search(token.string)
-            ):
-                self.delegates = True
-            yield token
+        self._signature: int | None = None
 
     def read(self, tokens: Iterator[tokenize.TokenInfo]) -> None:
-        tokens = self._watched(tokens)
         prev = ""
         at_start = True
         token = next(tokens, None)
@@ -728,6 +734,8 @@ class _OwnReader:
                     token, prev, at_start = self._from_import(tokens), "", False
                     continue
                 if prev not in ("def", "class"):
+                    if text in ("def", "lambda"):
+                        self._signature = self._depth
                     line = token.start[0]
                     listed = self._tool_list == self._depth != 0 and prev in (
                         "[",
@@ -773,6 +781,8 @@ class _OwnReader:
             elif token.type == tokenize.DEDENT:
                 self._indent = max(self._indent - 1, 0)
             else:
+                if text == ":" and self._signature == self._depth:
+                    self._signature = None
                 self._bracket(text)
                 prev, at_start = text, text == ";"
             token = next(tokens, None)
@@ -808,7 +818,17 @@ class _OwnReader:
             self._close_call()
         self._keyed.clear()
         self._client_keys = None
+        self._signature = None
         self._depth = self._tool_list = 0
+
+    def _delegation(self, parts: list[str], following: str) -> bool:
+        if self._signature is not None:
+            return False
+        if following == "(" and parts[-1] in _DELEGATION_CALLS:
+            return True
+        if following == "=" and self._depth and len(parts) == 1:
+            return parts[0] in _DELEGATION_ARGUMENTS
+        return parts[-1].startswith(_TRANSFER_PREFIX) and following in ("(", ",", "]", ")")
 
     def _call(
         self,
@@ -821,6 +841,8 @@ class _OwnReader:
         listed: bool,
     ) -> tokenize.TokenInfo | None:
         following = token.string if token is not None else ""
+        if not self.delegates and self._delegation(parts, following):
+            self.delegates = True
         if (
             listed
             and len(parts) == 1
