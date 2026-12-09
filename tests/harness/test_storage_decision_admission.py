@@ -382,3 +382,152 @@ def test_understand_passes_subfolder(tmp_path, monkeypatch):
     asyncio.run(cli._understand(args))
 
     assert captured["subfolder"] == "agents/a"
+
+
+def _langgraph_source(root, graphs: dict[str, str]):
+    import json
+
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "langgraph.json").write_text(
+        json.dumps({"graphs": graphs}), encoding="utf-8"
+    )
+    return root
+
+
+@pytest.mark.parametrize("generic", [True, False])
+def test_conversational_build_refuses_a_command_without_an_interface(tmp_path, generic):
+    import asyncio
+    from types import SimpleNamespace
+    from fi.alk.harness.builder import open_for_building
+    from fi.alk.harness.sources import RepoSource
+    from fi.alk.harness.tools import CONTRACT_SERVER
+
+    src = tmp_path / "source"
+    src.mkdir()
+    (src / "agent.py").write_text("def respond(x): return x\n", encoding="utf-8")
+    out = tmp_path / "out"
+    stage = open_for_building(
+        None,
+        out=out,
+        source=RepoSource(name="fixture", root=src),
+        job=SimpleNamespace(metadata={"generic_harness_v1": generic}),
+    )
+    submit = stage.spec.servers[CONTRACT_SERVER].tools[0].handler
+    result = asyncio.run(
+        submit(
+            payload(
+                hard_constraints=["Never fabricate data"],
+                data_store={"kind": "none"},
+                runtime={
+                    "command": [
+                        "uv",
+                        "run",
+                        "uvicorn",
+                        "app.fast_api_app:app",
+                        "--port",
+                        "8080",
+                    ]
+                },
+            )
+        )
+    )
+    if generic:
+        assert result.get("is_error")
+        assert "missing-chat-interface" in result["content"][0]["text"]
+        assert not (out / "contract.json").exists()
+    else:
+        assert not result.get("is_error"), result["content"][0]["text"]
+        assert (out / "contract.json").exists()
+
+
+def test_conversational_build_briefs_runtime_capabilities(tmp_path):
+    from types import SimpleNamespace
+    from fi.alk.harness.builder import open_for_building
+    from fi.alk.harness.compose_integration import runtime_capability_briefing
+    from fi.alk.harness.sources import RepoSource
+
+    src = tmp_path / "source"
+    src.mkdir()
+    stage = open_for_building(
+        None,
+        out=tmp_path / "out",
+        source=RepoSource(name="fixture", root=src),
+        job=SimpleNamespace(metadata={"generic_harness_v1": True}),
+    )
+    assert runtime_capability_briefing() in stage.spec.system_prompt
+
+
+def test_langgraph_dev_command_is_saved_without_a_written_interface(tmp_path):
+    source = _langgraph_source(tmp_path / "source", {"agent": "./agent.py:graph"})
+    out = tmp_path / "out"
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"command": ["langgraph", "dev", "--config", "langgraph.json"]},
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert not result.get("is_error"), result["content"][0]["text"]
+    assert (out / "contract.json").exists()
+
+
+def test_langgraph_dev_with_two_graphs_and_no_model_still_needs_an_interface(tmp_path):
+    source = _langgraph_source(
+        tmp_path / "source",
+        {"agent": "./agent.py:graph", "other": "./other.py:graph"},
+    )
+    out = tmp_path / "out"
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"command": ["langgraph", "dev", "--config", "langgraph.json"]},
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert result.get("is_error")
+    assert "missing-chat-interface" in result["content"][0]["text"]
+    assert not (out / "contract.json").exists()
+
+
+@pytest.mark.parametrize(
+    "kind,expected_ok",
+    [
+        ("adk_one", True),
+        ("adk_two", False),
+        ("langgraph_one", True),
+        ("langgraph_two", False),
+    ],
+)
+def test_save_and_seal_agree_on_framework_servers(tmp_path, kind, expected_ok):
+    from fi.alk.harness.framework_servers import server_runtime
+
+    source = tmp_path / "source"
+    if kind == "adk_one":
+        _adk_source(source, "support_agent")
+        runtime = {"command": ADK_WEB}
+    elif kind == "adk_two":
+        _adk_source(source, "support_agent", "billing_agent")
+        runtime = {"command": ADK_WEB}
+    elif kind == "langgraph_one":
+        _langgraph_source(source, {"agent": "./agent.py:graph"})
+        runtime = {"command": ["langgraph", "dev", "--config", "langgraph.json"]}
+    else:
+        _langgraph_source(
+            source, {"agent": "./agent.py:graph", "other": "./other.py:graph"}
+        )
+        runtime = {"command": ["langgraph", "dev", "--config", "langgraph.json"]}
+
+    seal_accepts = server_runtime(source, runtime) is not None
+    save_result = accept_contract(
+        payload(data_store={"kind": "none"}, runtime=runtime),
+        tmp_path / "out",
+        source_root=source,
+        require_setup_contract=True,
+    )
+    save_accepts = not save_result.get("is_error")
+    assert save_accepts is expected_ok
+    assert save_accepts is seal_accepts

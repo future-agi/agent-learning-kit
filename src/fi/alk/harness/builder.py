@@ -780,10 +780,10 @@ def open_for_building(
     """The same harness before its environment has a contract or a world: it has the tools for
     what can be done next, and gains the rest when it is opened again after saving."""
     if contract is None:
-        from .understand import open_stage as understand_stage
+        from .understand import open_stage as understand_stage, reading_settings
 
-        offered = ((getattr(job, "metadata", None) or {}) if job is not None else {}).get("available_evals")
-        work, _ = understand_stage(source, out=out, available_evals=offered if isinstance(offered, list) else None)
+        # The conversation seals a generated bundle, so it reads the agent the way an unattended reading does.
+        work, _ = understand_stage(source, out=out, **reading_settings(job))
     else:
         from .build import open_stage as build_stage
 
