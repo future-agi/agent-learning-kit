@@ -450,17 +450,55 @@ def test_a_run_without_an_endpoint_changes_nothing_in_the_agents_environment(
     assert context.policy_relays == {}
 
 
+def _recv_http_response(sock) -> tuple[bytes, bytes]:
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    head, sep, rest = bytes(buf).partition(b"\r\n\r\n")
+    if not sep:
+        return head, b""
+
+    body = bytearray(rest)
+    headers: dict[str, str] = {}
+    for line in head.split(b"\r\n")[1:]:
+        if b":" in line:
+            k, v = line.split(b":", 1)
+            headers[k.strip().decode("ascii", errors="ignore").lower()] = (
+                v.strip().decode("ascii", errors="ignore")
+            )
+
+    if "content-length" in headers:
+        expected = int(headers["content-length"])
+        while len(body) < expected:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            body.extend(chunk)
+        return head, bytes(body[:expected])
+
+    if "chunked" in headers.get("transfer-encoding", "").lower():
+        while not (bytes(body).startswith(b"0\r\n\r\n") or b"\r\n0\r\n\r\n" in body):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            body.extend(chunk)
+        return head, bytes(body)
+
+    while chunk := sock.recv(65536):
+        body.extend(chunk)
+    return head, bytes(body)
+
+
 def _raw_http_request(relay: PolicyRelay, payload: bytes) -> tuple[int, dict]:
     import socket
 
     port = int(relay.url.split(":")[2].split("/")[0])
     with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
         sock.sendall(payload)
-        chunks: list[bytes] = []
-        while data := sock.recv(65536):
-            chunks.append(data)
-    raw = b"".join(chunks)
-    head, _, body = raw.partition(b"\r\n\r\n")
+        head, body = _recv_http_response(sock)
     status_line = head.split(b"\r\n", 1)[0].decode("ascii")
     status = int(status_line.split(" ", 2)[1])
     return status, json.loads(body) if body else {}
@@ -569,8 +607,7 @@ def test_content_length_validation_and_size_cap(trainer, call_file) -> None:
         with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
             sock.sendall(f"{base_headers}Content-Length: 10\r\n\r\nabc".encode())
             sock.shutdown(socket.SHUT_WR)
-            raw = sock.recv(65536)
-        head, _, body_bytes = raw.partition(b"\r\n\r\n")
+            head, body_bytes = _recv_http_response(sock)
         assert int(head.split(b"\r\n", 1)[0].split(b" ", 2)[1]) == 400
         assert json.loads(body_bytes)["error"]["code"] == "incomplete_body"
         assert trainer.seen == []
