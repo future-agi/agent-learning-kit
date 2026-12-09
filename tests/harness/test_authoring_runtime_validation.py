@@ -2222,6 +2222,90 @@ def test_provider_lifecycle_transient_failure_is_retryable_infrastructure(detail
     assert diagnostic.stage is HarnessStage.CONNECTING_AGENT
 
 
+@pytest.mark.parametrize("status", (400, 401, 403, 404))
+def test_provider_import_definitive_rejection_is_source_owned(status):
+    diagnostic = _fallback_diagnostic(
+        RuntimeValidationError(
+            "environment",
+            "ProcessRuntimeError: provider_import/spawn_failed: "
+            f'provider_api_error: POST returned HTTP {status}: '
+            '{"status":"error","message":"API key does not have the required scope: Agent.Write"}',
+        )
+    )
+
+    assert diagnostic.code == "external_service_request_rejected"
+    assert diagnostic.owner.value == "source"
+    assert diagnostic.retryable is False
+    assert diagnostic.stage is HarnessStage.CONNECTING_AGENT
+
+
+@pytest.mark.parametrize(
+    "detail",
+    (
+        "provider_api_error: POST returned HTTP 429: rate limited",
+        "provider_api_error: POST returned HTTP 503: unavailable",
+        "provider_api_unavailable: POST URLError: temporary failure",
+        "provider_api_unavailable: POST ConnectionResetError: peer reset",
+    ),
+)
+def test_provider_import_transient_failure_is_retryable_infrastructure(detail):
+    diagnostic = _fallback_diagnostic(
+        RuntimeValidationError(
+            "environment",
+            "ProcessRuntimeError: provider_import/spawn_failed: " + detail,
+        )
+    )
+
+    assert diagnostic.code == "external_service_unavailable"
+    assert diagnostic.owner.value == "infrastructure"
+    assert diagnostic.retryable is True
+    assert diagnostic.stage is HarnessStage.CONNECTING_AGENT
+
+
+def test_provider_import_status_ignores_quoted_status_in_response_body():
+    diagnostic = _fallback_diagnostic(
+        RuntimeValidationError(
+            "environment",
+            "ProcessRuntimeError: provider_import/spawn_failed: "
+            'provider_api_error: POST returned HTTP 503: '
+            '{"message":"provider_api_error: GET returned HTTP 404"}',
+        )
+    )
+
+    assert diagnostic.code == "external_service_unavailable"
+    assert diagnostic.owner.value == "infrastructure"
+    assert diagnostic.retryable is True
+    assert diagnostic.stage is HarnessStage.CONNECTING_AGENT
+
+
+def test_provider_import_tool_name_with_timeout_is_not_misclassified_as_unavailable():
+    diagnostic = _fallback_diagnostic(
+        RuntimeValidationError(
+            "environment",
+            "ProcessRuntimeError: provider_import/spawn_failed: "
+            "provider_tool_implementation_missing: vapi tool 'extend_timeout' is not declared",
+        )
+    )
+
+    assert diagnostic.code != "external_service_unavailable"
+    assert diagnostic.code != "external_service_request_rejected"
+
+
+def test_provider_lifecycle_uses_final_http_status_after_retry():
+    diagnostic = _fallback_diagnostic(
+        RuntimeValidationError(
+            "environment",
+            "ProcessRuntimeError: provider_lifecycle/spawn_failed (agent): "
+            "HTTP Error 503: unavailable\nretrying...\nHTTP Error 403: forbidden",
+        )
+    )
+
+    assert diagnostic.code == "external_service_request_rejected"
+    assert diagnostic.owner.value == "source"
+    assert diagnostic.retryable is False
+    assert diagnostic.stage is HarnessStage.CONNECTING_AGENT
+
+
 @pytest.mark.parametrize(
     "detail",
     (
