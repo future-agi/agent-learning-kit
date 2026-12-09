@@ -126,6 +126,7 @@ from .browser_runtime import (
     reset_world_surface,
     simulated_site_routes,
     stop_browser,
+    sync_world_surface_routes,
     world_browser_environment,
     world_site_tls,
 )
@@ -4463,7 +4464,18 @@ def _topological_order(manifest: EnvironmentBundleV2) -> list[str]:
             visit(dependency_name)
         order.append(name)
 
-    for name in graph:
+    ordered_names = [
+        process.name
+        for process in manifest.processes
+        if not (
+            isinstance(process, SourceProcess) and process.user is ProcessUser.SVC_AGENT
+        )
+    ] + [
+        process.name
+        for process in manifest.processes
+        if isinstance(process, SourceProcess) and process.user is ProcessUser.SVC_AGENT
+    ]
+    for name in ordered_names:
         visit(name)
     return order
 
@@ -6120,6 +6132,9 @@ def spawn_world(
                                 else None
                             )
                             if callable(is_alive_fn) and is_alive_fn():
+                                sync_world_surface_routes(
+                                    context, world_index, endpoints
+                                )
                                 browser_environment = dict(
                                     existing_browser.environment()
                                 )
@@ -6182,6 +6197,7 @@ def spawn_world(
         # to the exception so the caller can publish/terminate it instead.
         exc.partial_handles = handles  # type: ignore[attr-defined]
         raise
+    sync_world_surface_routes(context, world_index, endpoints)
     return WorldSpawnResult(handles=handles, endpoints=endpoints)
 
 

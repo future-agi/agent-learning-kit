@@ -416,3 +416,107 @@ def test_reset_sync_stops_svc_agent_before_wiping_surface_state(
     assert provider._world_handles[0]["agent"].handle is not first_agent_handle
     assert warm_browser.stops == 0
     assert warm_browser.resets == 1
+
+
+def test_spawn_world_starts_site_server_before_agent_and_syncs_routes(
+    tmp_path: Path,
+) -> None:
+    """`site_server` (SVC_TOOLS) must spawn before `agent` (SVC_AGENT) even when `agent` appears
+    earlier in `manifest.processes` with no explicit `depends_on: ['site_server']`, preventing
+    Frame-0 502 Bad Gateway races when the browser or agent immediately hits the simulated site."""
+    manifest = _surface_site_manifest()
+    names = [p.name for p in manifest.processes]
+    assert names.index("agent") < names.index("site_server")
+
+    order = pr._topological_order(manifest)
+    assert order.index("site_server") < order.index("agent")
+
+    freeze, context, _ = _frozen_template_database(manifest, tmp_path)
+    spawned: list[str] = []
+    orig_runner = context.runner
+
+    def recording_runner(argv, *, cwd, env, log_path, **kwargs):
+        spawned.append(Path(log_path).parent.name)
+        return orig_runner(argv, cwd=cwd, env=env, log_path=log_path, **kwargs)
+
+    seen_routes: list[dict[str, tuple[int, str]]] = []
+
+    class _RouteTrackingBrowser(_FakeWarmBrowser):
+        def set_routes(self, routes: Any) -> None:
+            seen_routes.append(dict(routes))
+
+    warm_browser = _RouteTrackingBrowser()
+    context = dataclasses.replace(
+        context,
+        runner=recording_runner,
+        simulated_sites=(("portal.acme.test", "site"),),
+        needs_browser=True,
+        browser_factory=lambda _world_index, _log: warm_browser,
+    )
+
+    first = pr._clone_or_reset_world(
+        manifest,
+        0,
+        context=context,
+        baseline=freeze.build_output,
+        job_shared_handles=freeze.job_shared_handles,
+        existing_handles={},
+        keep_processes=False,
+    )
+    assert spawned.index("site_server") < spawned.index("agent")
+    assert seen_routes
+    assert seen_routes[-1]["portal.acme.test"][1] == context.site_keys[0]
+
+    # On keep_surface_alive=True reuse, `set_routes` must still be synced with active routes.
+    seen_routes.clear()
+    pr.spawn_world(
+        manifest,
+        world_index=0,
+        context=context,
+        shared_handles={
+            k: v for k, v in first.handles.items() if k != "agent"
+        },
+        preserve_site_key=True,
+        keep_surface_alive=True,
+    )
+    assert seen_routes
+    assert seen_routes[-1]["portal.acme.test"][1] == context.site_keys[0]
+
+
+def test_sync_world_surface_routes_refreshes_desktop_and_egress_proxies(
+    tmp_path: Path,
+) -> None:
+    """`sync_world_surface_routes` refreshes `DesktopSession._owned_proxy` and `EgressProxy`
+    whenever `SITE_KEY` rotates."""
+    from fi.alk.harness.browser_runtime import sync_world_surface_routes
+
+    manifest = _surface_site_manifest()
+    _freeze, context, _ = _frozen_template_database(manifest, tmp_path)
+    desktop_routes: list[dict[str, tuple[int, str]]] = []
+    egress_routes: list[dict[str, tuple[int, str]]] = []
+
+    class _SpyProxy:
+        def __init__(self, sink: list[dict[str, tuple[int, str]]]) -> None:
+            self._sink = sink
+
+        def set_routes(self, routes: Any) -> None:
+            self._sink.append(dict(routes))
+
+    context = dataclasses.replace(
+        context,
+        simulated_sites=(("portal.acme.test", "site"),),
+    )
+    context.site_keys[0] = "rotated-key-lease-2"
+    context.desktops[0] = SimpleNamespace(_owned_proxy=_SpyProxy(desktop_routes))
+    context.egress_proxies[0] = _SpyProxy(egress_routes)
+
+    endpoints = {
+        "site": RuntimeEndpoint(
+            capability="site",
+            protocol=CapabilityProtocol.HTTP.value,
+            address="http://127.0.0.1:21002",
+        )
+    }
+    sync_world_surface_routes(context, 0, endpoints)
+    assert desktop_routes == [{"portal.acme.test": (21002, "rotated-key-lease-2")}]
+    assert egress_routes == [{"portal.acme.test": (21002, "rotated-key-lease-2")}]

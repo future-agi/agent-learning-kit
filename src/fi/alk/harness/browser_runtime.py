@@ -804,6 +804,45 @@ def browser_metadata(context: SpawnContext, world_index: int) -> dict[str, Any]:
     return {}
 
 
+def sync_world_surface_routes(
+    context: SpawnContext,
+    world_index: int,
+    endpoints: Mapping[str, RuntimeEndpoint],
+) -> None:
+    """Refresh simulated-site `(port, site_key)` routes on every live surface proxy for `world_index`.
+
+    Called after `spawn_world` and on `keep_surface_alive=True` reuse so `KitBrowser`,
+    `DesktopSession._owned_proxy`, and `EgressProxy` never retain a stale port or rotated `SITE_KEY`.
+    """
+    if not getattr(context, "simulated_sites", None):
+        return
+    targets: list[tuple[str, Any]] = []
+    browser = context.browsers.get(world_index)
+    if browser is not None:
+        targets.append(("browser", browser))
+    desktop = context.desktops.get(world_index)
+    if desktop is not None:
+        owned_proxy = getattr(desktop, "_owned_proxy", None)
+        if owned_proxy is not None:
+            targets.append(("desktop browser", owned_proxy))
+    egress = context.egress_proxies.get(world_index)
+    if egress is not None:
+        targets.append(("egress proxy", egress))
+    if not targets:
+        return
+    routes = simulated_site_routes(context, world_index, endpoints)
+    for label, target in targets:
+        set_routes = getattr(target, "set_routes", None)
+        if not callable(set_routes):
+            continue
+        try:
+            set_routes(routes)
+        except ValueError as exc:
+            raise _browser_unknown(
+                f"the environment's {label} routes are invalid: {exc}"
+            ) from exc
+
+
 def reset_world_surface(context: SpawnContext, world_index: int) -> None:
     """Reset per-world browser/desktop surface and proxy logs between scenarios. Logged, never raised."""
     desktop = context.desktops.get(world_index)
