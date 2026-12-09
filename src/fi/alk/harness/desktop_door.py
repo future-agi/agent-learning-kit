@@ -642,15 +642,6 @@ class DesktopSession:
                     spki_pin=self._spki_pin,
                 )
                 self.browser.start()
-                if self.first_page:
-                    try:
-                        self.browser.navigate(self.first_page)
-                    except Exception as exc:  # noqa: BLE001 - best-effort initial page load
-                        logger.warning(
-                            "desktop: initial navigation to %s failed: %s",
-                            self.first_page,
-                            exc,
-                        )
             else:
                 self._launch_workspace_terminal()
 
