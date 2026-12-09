@@ -728,9 +728,9 @@ called. Assert on what the world looks like afterwards and on what the caller wa
 Only when the contract lists `workers`. **Every scenario must keep at least one task sub-goal
 (`subject: task`)**: a scenario with only `worker:<id>` sub-goals is rejected because worker
 sub-goals sit beside the verdict and never grade what the person got. Add a `worker:<id>` sub-goal
-**only** for workers with a `separate` binding (`binding: separate`, marked "its own channel to the
+**only** for workers with `binding: separate` (marked "its own channel to the
 world" in the contract); its check is handed only that worker's calls, and is inconclusive when the
-worker made none. For in-process (`shared`) workers without their own channel, grade the outcome
+worker made none. For in-process (`binding: shared`) workers without their own channel, grade the outcome
 with a `task` sub-goal instead. Where a separate worker may use fewer tools than its code holds
 (`allowed_tools`), write at least one
 scenario in which the natural request leads the agent toward a tool that worker may not use. The world

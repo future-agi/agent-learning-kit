@@ -455,6 +455,28 @@ class AmendmentRecord(BaseModel):
     text: str = ""
 
 
+class PromptSource(BaseModel):
+    """Lines of the agent's source that hold part of its prompt."""
+
+    path: str
+    start_line: int
+    end_line: int
+    # Optional role/step label (e.g. "coordinator", "billing", "greeting") for prompt chains.
+    label: str = ""
+    # Optional worker id this prompt slice belongs to in a multi-agent contract.
+    worker_id: str = ""
+    # Populated by the save when a prompt is split across multiple named parts.
+    text: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for field in ("label", "worker_id", "text"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
+
+
 class DeclaredWorker(BaseModel):
     """An agent the app hands work to, as its source declares it.
 
@@ -474,14 +496,21 @@ class DeclaredWorker(BaseModel):
     address_env: str = ""
     # The process that serves this worker alone, which the harness ends past its deadline; empty inside the app's one.
     process: str = ""
+    # Optional prompt/instructions for this child agent (copied from `prompt_from` when named).
+    instructions: str = ""
+    prompt_from: list[PromptSource] = Field(default_factory=list)
+    # Optional parent worker id (empty or "main" for a direct child of the coordinator).
+    parent: str = ""
+    # Optional downstream worker ids this worker delegates or transfers control to.
+    transitions: list[str] = Field(default_factory=list)
 
-
-class PromptSource(BaseModel):
-    """Lines of the agent's source that hold part of its prompt."""
-
-    path: str
-    start_line: int
-    end_line: int
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for field in ("instructions", "prompt_from", "parent", "transitions"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
 
 
 class RuleSource(BaseModel):
@@ -1992,6 +2021,8 @@ FREE_TEXT = (
     "ToolSpec.returns",
     "ToolEntry.notes",
     "Dependency.what",
+    "PromptSource.text",
+    "DeclaredWorker.instructions",
 )
 # A field that holds models is kept for itself, and its models' fields are classified in their
 # own right. A name without a dot is a whole technical model, every field of it kept.
@@ -2042,6 +2073,9 @@ KEPT_AS_WRITTEN = (
     "DeclaredWorker.binding",
     "DeclaredWorker.address_env",
     "DeclaredWorker.process",
+    "DeclaredWorker.prompt_from",
+    "DeclaredWorker.parent",
+    "DeclaredWorker.transitions",
     "ToolSpec.name",
     "ToolSpec.args",
     "ToolSpec.arg_types",
@@ -2092,7 +2126,11 @@ KEPT_AS_WRITTEN = (
     "Dependency.engine",
     "Dependency.version",
     "Dependency.reached",
-    "PromptSource",
+    "PromptSource.path",
+    "PromptSource.start_line",
+    "PromptSource.end_line",
+    "PromptSource.label",
+    "PromptSource.worker_id",
     "ModelSource",
     "Reached",
     "DataStore",
@@ -2382,6 +2420,11 @@ def validate_tool_workflow(contract: AgentContract) -> None:
     )
 
 
+MOST_WORKERS = 100
+MOST_PROMPT_PARTS = 100
+LARGEST_WORKER_INSTRUCTIONS = 64 * 1024
+
+
 def validate_contract(contract: AgentContract) -> list[str]:
     """Structural problems that make a contract unusable downstream.
 
@@ -2532,4 +2575,33 @@ def validate_contract(contract: AgentContract) -> list[str]:
             f"duplicate-worker-ids:{','.join(repeated)}: each worker is one agent of the app: "
             "merge the entries that are the same agent, or give each its own id."
         )
+    if len(contract.workers) > MOST_WORKERS:
+        problems.append(
+            f"too-many-workers:{len(contract.workers)}: name at most {MOST_WORKERS} workers, "
+            "the agents the app really hands work to."
+        )
+    if len(contract.system_prompt_from) > MOST_PROMPT_PARTS:
+        problems.append(
+            f"too-many-prompt-parts:{len(contract.system_prompt_from)}: name at most "
+            f"{MOST_PROMPT_PARTS} parts of the prompt."
+        )
+    referable = {"main"} | {
+        name.strip()
+        for worker in contract.workers
+        for name in (worker.id, worker.name)
+        if name.strip()
+    }
+    for index, worker in enumerate(contract.workers):
+        named = [one.strip() for one in (worker.parent, *worker.transitions) if one.strip()]
+        unknown = sorted({one for one in named if one not in referable})
+        if unknown:
+            problems.append(
+                f"worker[{index}]:unknown-workers:{','.join(unknown)}: parent and transitions name "
+                "another worker's id, or main for the agent that hands work out."
+            )
+        if len(worker.instructions.encode("utf-8")) > LARGEST_WORKER_INSTRUCTIONS:
+            problems.append(
+                f"worker[{index}]:instructions-too-long: name the lines its prompt is written in "
+                "with prompt_from instead."
+            )
     return problems

@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import threading
 import logging
 from collections import Counter
 from collections.abc import Mapping
@@ -34,9 +35,20 @@ from fi.simulate.simulation.call_actors import (
 )
 
 from .backends import MOST_WORKERS_AT_ONCE, tool, tool_server
-from .job import actors_on, current_actors_switch
+from .failure_file import write_retryable_timeout_failure
+from .job import HarnessStage, actors_on, current_actors_switch
 
 from .amend import add_rule, drop_rule, fix_tool, set_worker_tools, widen
+from .progress import (
+    AsyncProgressBridge,
+    StepAbandonedError,
+    StepGuard,
+    report_progress,
+    run_blocking_with_progress,
+    suite_budget_seconds,
+    tool_error_result,
+    with_tool_timeout,
+)
 from .background_noise import place_for, places
 from .call_actor import (
     CallActorList,
@@ -245,9 +257,10 @@ def _no_longer_hold(
     wanted = set(names)
     failed: list[tuple[str, str]] = []
     suite = load_scenarios(destination)
-    for scenario in suite:
-        if scenario.name not in wanted:
-            continue
+    matching = [scenario for scenario in suite if scenario.name in wanted]
+    total = len(matching)
+    for index, scenario in enumerate(matching, start=1):
+        report_progress(f"re-proving {index} of {total}")
         try:
             proof = prove(
                 scenario,
@@ -933,6 +946,8 @@ def load_scenarios(destination: Path) -> list[Scenario]:
 
 
 JOURNAL = "written.jsonl"
+# Serializes journal appends across parallel slice writer threads so lines never interleave.
+_JOURNAL_LOCK = threading.Lock()
 
 
 def journal_scenario(
@@ -949,13 +964,18 @@ def journal_scenario(
     try:
         path = Path(destination) / JOURNAL
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as journal:
-            # A rename drops the old name first, so recovering the journal never brings it back.
-            # It names the entry it replaces, so a sibling's scenario of that name is untouched.
-            if replaces is not None:
-                dropped = {"dropped": replaces.name, "was": replaces.model_dump()}
-                journal.write(json.dumps(dropped, ensure_ascii=False) + "\n")
-            journal.write(json.dumps(scenario.model_dump(), ensure_ascii=False) + "\n")
+        lines = []
+        # A rename drops the old name first, so recovering the journal never brings it back.
+        # It names the entry it replaces, so a sibling's scenario of that name is untouched.
+        if replaces is not None:
+            dropped = {"dropped": replaces.name, "was": replaces.model_dump()}
+            lines.append(json.dumps(dropped, ensure_ascii=False) + "\n")
+        lines.append(json.dumps(scenario.model_dump(), ensure_ascii=False) + "\n")
+        payload = "".join(lines)
+        with _JOURNAL_LOCK:
+            with path.open("a", encoding="utf-8") as journal:
+                journal.write(payload)
+                journal.flush()
     except Exception as broke:  # noqa: BLE001 - a scenario is never lost over bookkeeping
         logger.warning("could not journal %s: %s", scenario.name, broke)
 
@@ -2303,6 +2323,8 @@ async def _attached_unproved(
     attached: frozenset[str],
     catalogue: Catalogue,
     postgres_proof: Callable[[Scenario, Catalogue], str] | None,
+    *,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> str:
     """Why a scenario whose solution calls an attached tool does not hold on PostgreSQL, "" when
     it does or calls none. Off the event loop: it starts servers and queries a database."""
@@ -2324,7 +2346,14 @@ async def _attached_unproved(
         scenario = Scenario.model_validate(payload)
     except Exception:  # noqa: BLE001 - the validator reports a malformed scenario
         return ""
-    said = await asyncio.to_thread(postgres_proof, scenario, catalogue)
+    said = await run_blocking_with_progress(
+        postgres_proof,
+        scenario,
+        catalogue,
+        max_duration_seconds=600.0,
+        progress_factory=progress_factory,
+        keepalive_message="proving scenario on PostgreSQL",
+    )
     return (
         f"Not kept. On PostgreSQL, where {', '.join(calling)} run: {said}" if said else ""
     )
@@ -3048,6 +3077,7 @@ def scenario_tools(
     catalogue: Catalogue | None = None,
     reviewed: ReviewedBuild | None = None,
     removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> tuple[Any, list[Scenario]]:
     """A server for writing scenarios against one built environment.
 
@@ -3110,6 +3140,7 @@ def scenario_tools(
     deals: dict[str, dict[str, Any]] = {}
     # One submission is checked and kept at a time, so writers submitting side by side never both take the last place.
     admitting = asyncio.Lock()
+    accept_guard = StepGuard("scenario admission")
 
     def call_actor_share() -> float:
         """The share of scenarios that include an actor: drawn within the range the person asked for
@@ -3430,6 +3461,10 @@ def scenario_tools(
             ["name", "what"],
         ),
     )
+    @with_tool_timeout(
+        "Re-proving affected scenarios",
+        hint="The sub-goal was saved; run check_health(prove=true) or prove scenarios individually.",
+    )
     async def add_sub_goal(args: dict[str, Any]) -> dict[str, Any]:
         if args.get("name") in protected_goals:
             return _err("The existing suite uses this sub-goal. Reuse it or define a distinct new sub-goal.")
@@ -3467,7 +3502,16 @@ def scenario_tools(
         # Bring scenarios already on disk that name this sub-goal into step with it.
         restated = refresh_check(destination, sub_goal)
         # A rewritten check can break scenarios proved against the old one.
-        broken = _no_longer_hold(destination, catalogue, restated, world_root)
+        broken = await run_blocking_with_progress(
+            _no_longer_hold,
+            destination,
+            catalogue,
+            restated,
+            world_root,
+            max_duration_seconds=suite_budget_seconds(len(restated)),
+            progress_factory=progress_factory,
+            keepalive_message="re-proving affected scenarios",
+        )
         reword = "; ".join(
             one
             for one in (
@@ -3836,6 +3880,10 @@ def scenario_tools(
             scenario_required,
         ),
     )
+    @with_tool_timeout(
+        "Checking scenario",
+        hint="Wait a moment if a previous check is still stopping, or simplify the scenario and try again.",
+    )
     async def submit_scenario(args: dict[str, Any]) -> dict[str, Any]:
         def _refuse(said: str, as_given: dict[str, Any] | None = None, gate: str = "") -> dict[str, Any]:
             # A gate held over the whole suite counts its refusals per stage, so a rename never resets it.
@@ -3890,7 +3938,13 @@ def scenario_tools(
 
         if scenario_problem:
             # The source binding may ask the judge's model; other writers keep running meanwhile.
-            problem = await asyncio.to_thread(scenario_problem, args)
+            problem = await run_blocking_with_progress(
+                scenario_problem,
+                args,
+                max_duration_seconds=120.0,
+                progress_factory=progress_factory,
+                keepalive_message="checking scenario binding",
+            )
             if problem:
                 return _refuse(problem)
         # A taken name is refused before anything costly runs (a pre-run conversation, the proof).
@@ -3912,7 +3966,15 @@ def scenario_tools(
         async with admitting:
             if reviewed is not None:
                 try:
-                    args = await asyncio.to_thread(reviewed.bind, args, kept, world_root)
+                    args = await run_blocking_with_progress(
+                        reviewed.bind,
+                        args,
+                        kept,
+                        world_root,
+                        max_duration_seconds=120.0,
+                        progress_factory=progress_factory,
+                        keepalive_message="binding reviewed source",
+                    )
                 except ReleaseError as exc:
                     return _refuse(str(exc))
             return await admit(args, _refuse, restoring_as_saved=restoring_as_saved)
@@ -4137,40 +4199,56 @@ def scenario_tools(
                     "for in output tokens. Submitting again under "
                     "an existing name is the only submission left to you, for fixing one of yours."
                 )
-        if said := await _attached_unproved(args, attached, catalogue, postgres_proof):
+        if said := await _attached_unproved(
+            args, attached, catalogue, postgres_proof, progress_factory=progress_factory
+        ):
             return _refuse(said)
-        result = accept_scenario(
-            args,
-            world_root=world_root,
-            catalogue=catalogue,
-            kept=kept,
-            simulator_prompt=simulator_prompt,
-            hard_constraints=contract.hard_constraints,
-            allow_empty_solution=tool_free_target or (
-                reviewed is not None
-                and SOURCE_FIXTURE in (args.get("fixture") or {})
-                and bool(args.get("sub_goals"))
-                and all(
-                    (goal := catalogue.named(name)) and goal.conversation_only()
-                    for name in args["sub_goals"]
-                )
-            ),
-            persist=can_save,
-            rename_on_collision=rename_on_collision,
-            vocabulary=target.get("keywords"),
-            spoken=_is_spoken(contract),
-            instructions="\n".join(
-                [contract.system_prompt_excerpt, *contract.hard_constraints]
-            ),
-            call_actor_list=load_call_actors(destination),
-            tools=set(contract.tool_names()),
-            used=used,
-            attached=attached,
-            service_tools=_service_tools(contract),
-            read_tools=_read_tools(contract),
-            case_key=reviewed is not None,
-            restoring_as_saved=restoring_as_saved,
-        )
+        try:
+            result = await run_blocking_with_progress(
+                accept_scenario,
+                args,
+                world_root=world_root,
+                catalogue=catalogue,
+                kept=kept,
+                simulator_prompt=simulator_prompt,
+                hard_constraints=contract.hard_constraints,
+                allow_empty_solution=tool_free_target or (
+                    reviewed is not None
+                    and SOURCE_FIXTURE in (args.get("fixture") or {})
+                    and bool(args.get("sub_goals"))
+                    and all(
+                        (goal := catalogue.named(name)) and goal.conversation_only()
+                        for name in args["sub_goals"]
+                    )
+                ),
+                persist=can_save,
+                rename_on_collision=rename_on_collision,
+                vocabulary=target.get("keywords"),
+                spoken=_is_spoken(contract),
+                instructions="\n".join(
+                    [contract.system_prompt_excerpt, *contract.hard_constraints]
+                ),
+                call_actor_list=load_call_actors(destination),
+                tools=set(contract.tool_names()),
+                used=used,
+                attached=attached,
+                service_tools=_service_tools(contract),
+                guard=accept_guard,
+                read_tools=_read_tools(contract),
+                case_key=reviewed is not None,
+                restoring_as_saved=restoring_as_saved,
+                max_duration_seconds=600.0,
+                progress_factory=progress_factory,
+                keepalive_message="proving scenario",
+            )
+        except StepAbandonedError as exc:
+            write_retryable_timeout_failure(
+                destination,
+                code="step_abandoned",
+                message=str(exc),
+                stage=HarnessStage.GENERATING_SCENARIOS,
+            )
+            return tool_error_result(str(exc))
         if not result.get("is_error"):
             exploration["since_submit"] = 0
             if dealt := deals.get(deal):
@@ -5203,6 +5281,10 @@ def scenario_tools(
         "exactly like `submit_scenario`.",
         edit_schema,
     )
+    @with_tool_timeout(
+        "Updating scenario",
+        hint="Wait a moment if a previous check is still stopping, or simplify the scenario and try again.",
+    )
     async def edit_scenario(args: dict[str, Any]) -> dict[str, Any]:
         if not with_actors and (sent := actors_off_fields(args)):
             return _err(actors_off_refusal(sent).replace("Not kept.", "Not changed."))
@@ -5265,18 +5347,32 @@ def scenario_tools(
             problem = _off_its_deal(str(args.get("deal") or "").strip(), held, held.coverage or {})
             if problem:
                 return _err(f"Not changed. {problem}")
-            return renamed(held, name)
+            return await renamed(held, name)
 
-    def renamed(held: Scenario, name: str) -> dict[str, Any]:
-        result = accept_scenario(
-            {**held.model_dump(), "name": name},
-            world_root=world_root,
-            catalogue=catalogue,
-            kept=kept,
-            persist=can_save,
-            used=used,
-            renaming=True,
-        )
+    async def renamed(held: Scenario, name: str) -> dict[str, Any]:
+        try:
+            result = await run_blocking_with_progress(
+                accept_scenario,
+                {**held.model_dump(), "name": name},
+                world_root=world_root,
+                catalogue=catalogue,
+                kept=kept,
+                persist=can_save,
+                used=used,
+                renaming=True,
+                max_duration_seconds=600.0,
+                progress_factory=progress_factory,
+                keepalive_message="renaming scenario",
+                guard=accept_guard,
+            )
+        except StepAbandonedError as exc:
+            write_retryable_timeout_failure(
+                destination,
+                code="step_abandoned",
+                message=str(exc),
+                stage=HarnessStage.GENERATING_SCENARIOS,
+            )
+            return tool_error_result(str(exc))
         if result.get("is_error"):
             said = str((result.get("content") or [{}])[0].get("text") or "")
             seen = _count_refusal(refused, held.name, said)

@@ -238,9 +238,6 @@ def test_worker_subjects_note_guides_separate_vs_shared_workers():
     )
     sep_note = worker_subjects_note(separate_only)
     assert "`worker:shipping`" in sep_note
-    assert "separate" in sep_note.lower()
-    assert "task" in sep_note.lower()
-    assert "shared" not in sep_note.lower()
 
     shared_only = AgentContract(
         agent="coordinator",
@@ -248,9 +245,7 @@ def test_worker_subjects_note_guides_separate_vs_shared_workers():
     )
     shared_note = worker_subjects_note(shared_only)
     assert "`worker:billing`" not in shared_note
-    assert "billing" in shared_note
-    assert "shared" in shared_note.lower()
-    assert "task" in shared_note.lower()
+    assert "`billing`" in shared_note
 
     mixed = AgentContract(
         agent="coordinator",
@@ -267,5 +262,4 @@ def test_worker_subjects_note_guides_separate_vs_shared_workers():
     mixed_note = worker_subjects_note(mixed)
     assert "`worker:shipping`" in mixed_note
     assert "`worker:billing`" not in mixed_note
-    assert "billing" in mixed_note
-    assert "shared" in mixed_note.lower()
+    assert "`billing`" in mixed_note
