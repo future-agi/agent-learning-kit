@@ -735,9 +735,63 @@ def test_split_database_repair_skips_family_with_existing_secret_alias(
 
 
 def test_credentials_harness_provided_postgres_names_match_split_families() -> None:
-    all_split = {name for family in SPLIT_DATABASE_SETTINGS for name in family}
+    postgres_family = set(SPLIT_DATABASE_SETTINGS[0])
+    assert postgres_family == {
+        "POSTGRES_HOST",
+        "POSTGRES_PORT",
+        "POSTGRES_DB",
+        "POSTGRES_USER",
+        "POSTGRES_PASSWORD",
+    }
     pg_provided = {
         name for name in credentials._HARNESS_PROVIDED if name.startswith("POSTGRES_")
     }
-    assert pg_provided, "expected POSTGRES_* names in credentials._HARNESS_PROVIDED"
-    assert pg_provided <= all_split
+    assert pg_provided == postgres_family
+
+
+def test_split_database_candidate_respects_scan_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import runtime_repair
+
+    # Create 5 unrelated files sorting before z_config.py so a 3-file cap stops before reaching it.
+    for i in range(5):
+        (tmp_path / f"a_{i:02d}.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "z_config.py").write_text(
+        'import os\nhost = os.getenv("POSTGRES_HOST")\n', encoding="utf-8"
+    )
+    contract = AgentContract.model_validate(
+        {
+            "agent": "demo",
+            "runtime": {
+                "language": "python",
+                "execution": "native",
+                "command": ["python", "a_00.py"],
+                "interface": {
+                    "kind": "http",
+                    "protocol": "json_template",
+                    "port": 8000,
+                    "path": "/api/v1/chat",
+                    "health_path": "/health",
+                    "request_template": {"messages": "{{messages}}"},
+                    "response_path": "reply",
+                },
+            }
+        }
+    )
+    guidance = (
+        "<untrusted_current_target_process_logs>\n"
+        'FATAL: password authentication failed for user "postgres"\n'
+        "</untrusted_current_target_process_logs>"
+    )
+    monkeypatch.setattr(runtime_repair, "_SPLIT_DB_SCAN_MAX_FILES", 3)
+    assert _split_database_candidate(tmp_path, contract, guidance) is None
+
+    monkeypatch.setattr(runtime_repair, "_SPLIT_DB_SCAN_MAX_FILES", 10)
+    monkeypatch.setattr(runtime_repair, "_SPLIT_DB_SCAN_MAX_BYTES", 10)
+    assert _split_database_candidate(tmp_path, contract, guidance) is None
+
+    monkeypatch.setattr(runtime_repair, "_SPLIT_DB_SCAN_MAX_BYTES", 10_000)
+    patch = _split_database_candidate(tmp_path, contract, guidance)
+    assert patch is not None
+    assert "z_config.py" in patch.evidence_paths

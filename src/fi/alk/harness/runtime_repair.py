@@ -895,8 +895,10 @@ _SPLIT_POSTGRES_LOG_RE = re.compile(
     r"""|role ["']?postgres["']? does not exist"""
     r"""|port 5432 failed"""
     r"""|ECONNREFUSED[^\n]{0,60}:5432)""",
-    re.I,
+    re.IGNORECASE,
 )
+_SPLIT_DB_SCAN_MAX_FILES = 1_000
+_SPLIT_DB_SCAN_MAX_BYTES = 20_000_000
 
 
 def _split_database_candidate(
@@ -957,13 +959,26 @@ def _split_database_candidate(
     )
     launcher_evidence: str | None = None
 
+    files_scanned = 0
+    bytes_scanned = 0
+    stop_scan = False
     for dirpath, dirnames, filenames in os.walk(scan_root):
+        if stop_scan:
+            break
         dirnames[:] = sorted(
             d
             for d in dirnames
-            if d not in _REPL_SKIPPED_DIRS and not d.startswith(".")
+            if d not in _REPL_SKIPPED_DIRS
+            and not d.startswith(".")
+            and not (Path(dirpath) / d).is_symlink()
         )
         for filename in sorted(filenames):
+            if (
+                files_scanned >= _SPLIT_DB_SCAN_MAX_FILES
+                or bytes_scanned >= _SPLIT_DB_SCAN_MAX_BYTES
+            ):
+                stop_scan = True
+                break
             candidate = Path(dirpath) / filename
             if candidate.is_symlink():
                 continue
@@ -979,6 +994,8 @@ def _split_database_candidate(
                 raw = resolved.read_bytes()
             except OSError:
                 continue
+            files_scanned += 1
+            bytes_scanned += len(raw)
             if b"\x00" in raw:
                 continue
             text = raw.decode("utf-8", errors="replace")
@@ -996,6 +1013,13 @@ def _split_database_candidate(
                         hit_families.append(family)
             if matched_here and rel not in evidence_paths and len(evidence_paths) < 7:
                 evidence_paths.append(rel)
+            if (
+                len(hit_families) == len(SPLIT_DATABASE_SETTINGS)
+                and len(evidence_paths) >= 7
+                and (not launcher_token or launcher_evidence is not None)
+            ):
+                stop_scan = True
+                break
 
     if launcher_evidence and launcher_evidence not in evidence_paths:
         evidence_paths.append(launcher_evidence)

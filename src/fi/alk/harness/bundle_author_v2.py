@@ -3888,6 +3888,23 @@ def _named_split_families(
     return tuple(family for family in families if tokens & set(family))
 
 
+def _process_reads_any(
+    process: SourceProcess,
+    members: set[str],
+    required_env: Iterable[str],
+    compose_env: Iterable[Any],
+) -> bool:
+    """True when a source process declares or reads any variable in ``members``."""
+    if members & set(required_env) or members & set(process.environment):
+        return True
+    if members & {str(item).partition("=")[0] for item in compose_env}:
+        return True
+    return any(
+        bool(members & {*file.values, *file.secret_aliases, *file.secret_aliases.values()})
+        for file in process.config_files.values()
+    )
+
+
 def _config_file_on_the_world(
     resource: RuntimeConfigFile, name: str, token: str = _WORLD_DATABASE
 ) -> RuntimeConfigFile:
@@ -4189,8 +4206,6 @@ def resolve_environment_plan(
         else set()
     )
     database = _reading_database_variable(data_store, kept_database_names)
-    compose_has_postgres = False
-    cached_split_families: tuple[tuple[str, str, str, str, str], ...] | None = None
     if not compose and runtime_model.dockerfile:
         raise BundleAuthorError(
             "runtime_dockerfile_unsupported: process lane cannot execute a selected Dockerfile"
@@ -4296,6 +4311,7 @@ def resolve_environment_plan(
         # source services remain source processes.  Unknown image-only dependencies are rejected
         # explicitly instead of being silently emulated.
         managed_names: set[str] = set()
+        compose_has_postgres = False
         for service_name, raw in services.items():
             service = raw if isinstance(raw, dict) else {}
             image = str(service.get("image") or "")
@@ -4574,6 +4590,9 @@ def resolve_environment_plan(
                 processes, capabilities, readiness, control_name, declared_read_actions(tool_entrypoints)
             )
         packaging = "compose"
+        split_families = _split_database_families(
+            data_store, kept_database_names, compose_has_postgres=compose_has_postgres
+        )
     else:
         contract_is_callback = (contract_interface_kind or "").strip().lower().replace(
             "-", "_"
@@ -4845,11 +4864,11 @@ def resolve_environment_plan(
             for alias, reference in job.agent.secret_refs.items()
             if reference.purpose == "target_provider"
         )
-        cached_split_families = _split_database_families(
+        split_families = _split_database_families(
             data_store, kept_database_names, compose_has_postgres=False
         )
         native_split_names = {
-            name for family in cached_split_families for name in family
+            name for family in split_families for name in family
         }
         for path, resource in runtime_model.config_files.items():
             try:
@@ -5007,13 +5026,6 @@ def resolve_environment_plan(
                 "plan: the saved value of %s is not used: the environment sets it to its own database",
                 database,
             )
-    split_families = (
-        cached_split_families
-        if cached_split_families is not None and not compose_has_postgres
-        else _split_database_families(
-            data_store, kept_database_names, compose_has_postgres=compose_has_postgres
-        )
-    )
     if split_families:
         services = selected.services if isinstance(selected, ComposeSelection) else {}
         named_families = set(_named_split_families(data_store, split_families))
@@ -5025,23 +5037,11 @@ def resolve_environment_plan(
                 for process in processes
                 if isinstance(process, SourceProcess)
                 and process.source_origin != "bundle"
-                and (
-                    bool(members & set(runtime_model.required_environment.get(process.name, ())))
-                    or bool(
-                        members
-                        & {
-                            str(item).partition("=")[0]
-                            for item in services.get(process.name, {}).get("environment") or ()
-                        }
-                    )
-                    or bool(members & set(process.environment))
-                    or any(
-                        bool(
-                            members
-                            & {*f.values, *f.secret_aliases, *f.secret_aliases.values()}
-                        )
-                        for f in process.config_files.values()
-                    )
+                and _process_reads_any(
+                    process,
+                    members,
+                    runtime_model.required_environment.get(process.name, ()),
+                    services.get(process.name, {}).get("environment") or (),
                 )
             }
             if not listed and family in named_families and control_name:
