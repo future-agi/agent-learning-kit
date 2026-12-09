@@ -2131,6 +2131,64 @@ def _check_yarnrc_plugins(root: Path, source: Path) -> None:
             )
 
 
+def _check_pnpm_node_version(
+    root: Path,
+    source: Path,
+    ws_manifest: dict[str, Any],
+    member_manifest: dict[str, Any],
+    ws_doc: dict[str, Any] | None,
+) -> None:
+    """Reject pnpm Node-version switching (.npmrc use-node-version, pnpm-workspace.yaml useNodeVersion, package.json executionEnv.nodeVersion)."""
+    err = (
+        "runtime_node_pnpm_node_version_unsupported: pnpm Node version switching is not supported; "
+        "native Node runs on the image's Node 22"
+    )
+    if ws_doc is not None:
+        for key in ("useNodeVersion", "use-node-version"):
+            val = ws_doc.get(key)
+            if val not in (None, False, "") and str(val).strip():
+                raise BundleAuthorError(err)
+        exec_env = ws_doc.get("executionEnv")
+        if isinstance(exec_env, dict):
+            node_ver = exec_env.get("nodeVersion")
+            if node_ver not in (None, False, "") and str(node_ver).strip():
+                raise BundleAuthorError(err)
+    for manifest in (ws_manifest, member_manifest):
+        for container in (manifest, manifest.get("pnpm")):
+            if not isinstance(container, dict):
+                continue
+            exec_env = container.get("executionEnv")
+            if isinstance(exec_env, dict):
+                node_ver = exec_env.get("nodeVersion")
+                if node_ver not in (None, False, "") and str(node_ver).strip():
+                    raise BundleAuthorError(err)
+    for folder in (root, *root.parents):
+        if not folder.is_relative_to(source):
+            break
+        npmrc = folder / ".npmrc"
+        if npmrc.exists() or npmrc.is_symlink():
+            if npmrc.is_symlink() or not npmrc.resolve().is_relative_to(source):
+                raise BundleAuthorError("runtime_node_manifest_unsafe")
+            if npmrc.is_file():
+                try:
+                    raw = npmrc.read_bytes()
+                except OSError as exc:
+                    raise BundleAuthorError("runtime_node_manifest_invalid") from exc
+                if len(raw) > _LARGEST_RUNTIME_MANIFEST:
+                    raise BundleAuthorError("runtime_node_manifest_invalid")
+                try:
+                    text = raw.decode("utf-8").lstrip("\ufeff")
+                except UnicodeError as exc:
+                    raise BundleAuthorError("runtime_node_manifest_invalid") from exc
+                for line in text.splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith(("#", ";")) or "=" not in stripped:
+                        continue
+                    key, val = stripped.split("=", 1)
+                    if key.strip().lower() in {"use-node-version", "usenodeversion"} and val.strip().strip("\"'"):
+                        raise BundleAuthorError(err)
+
+
 def _yarn_lock_is_berry(lock_path: Path) -> bool:
     try:
         head = lock_path.read_text(encoding="utf-8", errors="replace")[:4096]
@@ -2270,19 +2328,9 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         or kwargs.get("livekit_download")
     ):
         raise BundleAuthorError("runtime_node_python_options_invalid")
-    raw_source = Path(os.path.abspath(source))
-    raw_root = Path(os.path.abspath(kwargs["root"]))
     source, member = source.resolve(), kwargs["root"].resolve()
     if not member.is_relative_to(source):
         raise BundleAuthorError("runtime_node_workdir_outside_source")
-    if raw_root.is_relative_to(raw_source):
-        if raw_root.relative_to(raw_source) != member.relative_to(source):
-            raise BundleAuthorError("runtime_node_manifest_unsafe")
-    elif raw_root.is_relative_to(source):
-        if raw_root.relative_to(source) != member.relative_to(source):
-            raise BundleAuthorError("runtime_node_manifest_unsafe")
-    else:
-        raise BundleAuthorError("runtime_node_manifest_unsafe")
     member_manifest_path = member / "package.json"
     if not member_manifest_path.is_file():
         raise BundleAuthorError(
@@ -2314,7 +2362,7 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         and member_manifest.get("packageManager") != ws_manifest.get("packageManager")
     ):
         raise BundleAuthorError(
-            "runtime_node_lock_required: member packageManager does not match workspace root"
+            "runtime_node_package_manager_mismatch: member packageManager does not match workspace root"
         )
 
     locks = [name for name in _NODE_ALL_LOCKS if (ws_root / name).is_file()]
@@ -2376,6 +2424,8 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
 
     if lock_manager == "yarn":
         _check_yarnrc_plugins(member, source)
+    elif lock_manager == "pnpm":
+        _check_pnpm_node_version(member, source, ws_manifest, member_manifest, ws_doc)
 
     for path in (ws_manifest_path, member_manifest_path, lock_path):
         if path.is_symlink() or not path.resolve().is_relative_to(source):

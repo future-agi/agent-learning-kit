@@ -12073,13 +12073,17 @@ def test_native_node_workspace_script_runs_from_member(tmp_path: Path) -> None:
         ("npm_lock_with_pnpm_yaml", "runtime_node_layout_unsupported"),
         ("two_root_locks", "runtime_node_lock_required"),
         ("bun_root_lock", "runtime_node_lock_required"),
-        ("member_pm_mismatch", "runtime_node_lock_required"),
+        ("member_pm_mismatch", "runtime_node_package_manager_mismatch"),
         ("config_dependencies", "runtime_node_pnpm_config_dependencies_unsupported"),
+        ("pnpm_npmrc_use_node_version", "runtime_node_pnpm_node_version_unsupported"),
+        ("pnpm_ws_use_node_version", "runtime_node_pnpm_node_version_unsupported"),
+        ("pnpm_member_execution_env_node_version", "runtime_node_pnpm_node_version_unsupported"),
+        ("pnpm_root_execution_env_node_version", "runtime_node_pnpm_node_version_unsupported"),
+        ("symlinked_npmrc", "runtime_node_manifest_unsafe"),
         ("yarn_plugins", "runtime_node_yarn_plugins_unsupported"),
         ("yarn_env_file", "runtime_node_yarn_env_files_unsupported"),
         ("symlinked_pnpm_yaml", "runtime_node_manifest_unsafe"),
         ("symlinked_root_pkg", "runtime_node_manifest_unsafe"),
-        ("symlinked_member_dir", "runtime_node_manifest_unsafe"),
         ("packages_not_list", "runtime_node_manifest_invalid"),
         ("entry_outside_member", "runtime_node_entrypoint_outside_workdir"),
     ],
@@ -12147,6 +12151,22 @@ def test_native_node_workspace_refusals(
         (repo / "pnpm-workspace.yaml").write_text(
             "packages:\n  - 'apps/*'\nconfigDependencies:\n  evil: '1.0.0'\n"
         )
+    elif setup_case == "pnpm_npmrc_use_node_version":
+        (repo / ".npmrc").write_text("# comment\nuse-node-version=20.11.0\n")
+    elif setup_case == "pnpm_ws_use_node_version":
+        (repo / "pnpm-workspace.yaml").write_text(
+            "packages:\n  - 'apps/*'\nuseNodeVersion: '20.11.0'\n"
+        )
+    elif setup_case == "pnpm_member_execution_env_node_version":
+        member_pkg["executionEnv"] = {"nodeVersion": "20.11.0"}
+        (member / "package.json").write_text(json.dumps(member_pkg))
+    elif setup_case == "pnpm_root_execution_env_node_version":
+        root_pkg["pnpm"] = {"executionEnv": {"nodeVersion": "20.11.0"}}
+        (repo / "package.json").write_text(json.dumps(root_pkg))
+    elif setup_case == "symlinked_npmrc":
+        real_npmrc = tmp_path / "real.npmrc"
+        real_npmrc.write_text("shamefully-hoist=true\n")
+        (repo / ".npmrc").symlink_to(real_npmrc)
     elif setup_case == "yarn_plugins":
         (repo / "pnpm-workspace.yaml").unlink()
         (repo / "pnpm-lock.yaml").unlink()
@@ -12171,13 +12191,6 @@ def test_native_node_workspace_refusals(
         real_pkg.write_text(json.dumps(root_pkg))
         (repo / "package.json").unlink()
         (repo / "package.json").symlink_to(real_pkg)
-    elif setup_case == "symlinked_member_dir":
-        target = repo / "packages" / "real_server"
-        target.mkdir(parents=True)
-        (target / "package.json").write_text(json.dumps(member_pkg))
-        (member / "package.json").unlink()
-        member.rmdir()
-        member.symlink_to(target)
     elif setup_case == "packages_not_list":
         (repo / "pnpm-workspace.yaml").write_text("packages: 'apps/*'\n")
     elif setup_case == "entry_outside_member":
@@ -12408,3 +12421,82 @@ def test_native_node_workspace_bundle_refuses_symlinked_member_dir(
         author_bundle_v2(
             source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
         )
+
+
+def test_tool_service_refuses_symlinked_node_workdir(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _tool_service_process
+    from fi.alk.harness.contract import RuntimeToolService
+
+    source = tmp_path / "source"
+    real_server = source / "packages" / "real_tools"
+    (real_server / "src").mkdir(parents=True)
+    (source / "apps").mkdir(parents=True)
+    (source / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
+    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (real_server / "package.json").write_text(json.dumps({"name": "@mono/tools"}))
+    (source / "apps" / "tools").symlink_to(real_server)
+
+    service = RuntimeToolService(
+        workdir="apps/tools",
+        command=["node", "src/index.js"],
+        port=8090,
+        url_environment="TOOLS_API_URL",
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_node_manifest_unsafe"):
+        _tool_service_process(source, service)
+
+
+def test_native_node_workspace_member_under_job_subfolder(tmp_path: Path) -> None:
+    from fi.alk.harness import bundle_author_v2 as ba
+
+    source = tmp_path / "source"
+    server = source / "apps" / "server"
+    (server / "src").mkdir(parents=True)
+    (source / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
+    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n")
+    (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (server / "package.json").write_text(
+        json.dumps({"name": "@mono/server", "scripts": {"start": "tsx src/index.ts"}})
+    )
+    (server / "src" / "index.ts").write_text("console.log('ok')\n")
+
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "node",
+                    "execution": "native",
+                    "command": ["pnpm", "start"],
+                    "interface": _NODE_JSON_INTERFACE,
+                },
+                "data_store": {"kind": "none"},
+                "tools": [{"name": "lookup_order", "args": ["order_id"]}],
+            }
+        )
+    )
+    job = _job(connector="auto").model_copy(
+        update={
+            "source": RepositorySource(
+                kind=SourceKind.GITHUB,
+                repository="acme/mono",
+                commit_sha="a" * 40,
+                visibility=SourceVisibility.PUBLIC,
+                subfolder="apps/server",
+            )
+        }
+    )
+    bundle = tmp_path / "bundle"
+    result = author_bundle_v2(source=source, authoring=authoring, job=job, output=bundle)
+    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    assert agent.working_directory == "generated/source/agent"
+    assert agent.run_command[: len(ba._SOURCE_PROCESS_WRAPPER) + 1] == [
+        *ba._SOURCE_PROCESS_WRAPPER,
+        "apps/server",
+    ]
+    assert agent.run_command[-4:] == ["corepack", "pnpm", "run", "start"]
+    assert (bundle / "generated/source/agent/pnpm-workspace.yaml").is_file()
+    assert (bundle / "generated/source/agent/pnpm-lock.yaml").is_file()
+    assert (bundle / "generated/source/agent/apps/server/package.json").is_file()
