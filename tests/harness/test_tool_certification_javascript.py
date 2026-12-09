@@ -231,6 +231,12 @@ def test_double_slash_inside_string_does_not_hide_later_declaration(tmp_path: Pa
         ("src/tools.ts", 'const t = typeof"\\\nexport function makeTools() {} lookup_item";\n', "tools", "makeTools", "lookup_item"),
         ("src/tools.ts", 'function f(){ return"\\\nexport function makeTools() {} lookup_item" }\n', "tools", "makeTools", "lookup_item"),
         ("src/tools.ts", 'const a = typeof"`"; const s = `\nexport function makeTools() {}\nlookup_item`;\n', "tools", "makeTools", "lookup_item"),
+        # Property access named like a keyword (cfg.do / cfg.in) is division, not a regex opener
+        ("src/tools.ts", "const z = cfg.do / 2 /*\nexport function makeTools() {}\nlookup_item\n*/\n", "tools", "makeTools", "lookup_item"),
+        ("src/tools.ts", "const z = cfg.in / 2 /*\nexport function makeTools() {}\nlookup_item\n*/\n", "tools", "makeTools", "lookup_item"),
+        # Backslash-newline outside strings (LF and CRLF) cannot place a forged declaration at column 0
+        ("src/tools.ts", "const x = 1 \\\nexport function makeTools() {} lookup_item\n", "tools", "makeTools", "lookup_item"),
+        ("src/tools.ts", "const x = 1 \\\r\nexport function makeTools() {} lookup_item\n", "tools", "makeTools", "lookup_item"),
         # Fake declaration inside a multiline template literal or LF/CRLF escaped string continuations
         ("src/tools.ts", "const s = `\nexport function makeTools() {}\nlookup_item`;\n", "tools", "makeTools", "lookup_item"),
         ("src/tools.ts", 'const s = "\\\nexport function makeTools() {} lookup_item";\n', "tools", "makeTools", "lookup_item"),

@@ -290,10 +290,15 @@ def _prev_non_ws_index(text: str, pos: int) -> int:
 
 
 def _ident_ending_at(text: str, end: int) -> str:
-    """Return the JS identifier ending right before ``end`` (exclusive), or ``""``."""
+    """Return the JS identifier ending right before ``end`` (exclusive), or ``""`` when property-accessed."""
     start = end
     while start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_$"):
         start -= 1
+    before = start - 1
+    while before >= 0 and text[before] in " \t\n":
+        before -= 1
+    if before >= 0 and text[before] == ".":
+        return ""
     return text[start:end]
 
 
