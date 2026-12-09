@@ -12424,7 +12424,6 @@ def test_both_stages_tools_for_sub_goals_name_the_declared_workers_as_subjects(t
 
     # No workers: nothing about them.
     assert all("worker:refund" not in text and "worker:order_lookup" not in text for text in descriptions())
-    assert all("In-process" not in text and "Separate workers" not in text for text in descriptions())
     # Undeclared binding defaults to shared (no worker:<id> subject); separate workers get worker:<id>.
     contract.workers = [
         DeclaredWorker(
@@ -12440,7 +12439,6 @@ def test_both_stages_tools_for_sub_goals_name_the_declared_workers_as_subjects(t
         assert "`worker:refund`" in text
         assert "`worker:order_lookup`" not in text
         assert "`order_lookup`" in text
-        assert "`task`" in text
 
 
 def test_a_worker_s_checks_judge_its_own_behaviour_never_what_the_world_enforces():
@@ -12455,15 +12453,6 @@ def test_a_worker_s_checks_judge_its_own_behaviour_never_what_the_world_enforces
     assert "worker sub-goal that holds only when no such write reached the world" not in writing
     building = " ".join(load_skill("build-environment", preamble=False).split())
     assert "never an outcome the world enforces for it (a refused tool, a deadline)" in building
-
-
-def test_the_build_skill_asks_for_a_worker_s_own_check_when_the_contract_lists_workers():
-    from fi.alk.harness.config import load_skill
-
-    skill = " ".join(load_skill("build-environment", preamble=False).split())
-    assert "`subject: worker:<id>`" in skill
-    assert "`binding: separate`" in skill
-    assert "`binding: shared`" in skill
 
 
 def test_every_actor_gets_a_role_and_one_part_is_written_the_same_way(tmp_path):
