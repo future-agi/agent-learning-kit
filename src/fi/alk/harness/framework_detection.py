@@ -703,13 +703,16 @@ def _is_side_part(part: str) -> bool:
     return part in _SIDE_FOLDERS or part.startswith(".")
 
 
-def _is_side_file(name: str) -> bool:
+def _is_test_file(name: str) -> bool:
     return (
         name == "conftest.py"
         or (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
-        or name.startswith(".")
     )
+
+
+def _is_side_file(name: str) -> bool:
+    return _is_test_file(name) or name.startswith(".")
 
 
 def _folder_bytes(top: str, below: str) -> int:

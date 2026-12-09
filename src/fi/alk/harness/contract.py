@@ -352,6 +352,93 @@ def rule_id(rule: str) -> str:
     return "rule-" + hashlib.sha256(str(rule).encode("utf-8")).hexdigest()[:12]
 
 
+_RULE_AMENDMENT_PREFIX = re.compile(
+    r"^-?\s*rule\s+(?:added|reworded|edited|changed|updated)\s*(?:—|–|-|:)?\s*(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_RULE_REWORDED_TO = re.compile(
+    r"^-?\s*rule\s+reworded\s+from:.*\n\s*to:\s*(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def resolve_contract_rule(contract: "AgentContract", ref: str) -> str | None:
+    """Resolve a `rule_id` or rule text against `contract.hard_constraints`."""
+    wanted = str(ref or "").strip()
+    if not wanted:
+        return None
+    rules = list(getattr(contract, "hard_constraints", None) or [])
+    for rule in rules:
+        if rule_id(rule) == wanted or rule.strip() == wanted:
+            return rule
+    lowered = wanted.casefold()
+    for rule in rules:
+        if rule.strip().casefold() == lowered:
+            return rule
+    return None
+
+
+def amended_rules(contract: "AgentContract") -> list[str]:
+    """Active hard-constraint rules that were added or edited/reworded via contract amendments."""
+    active = list(getattr(contract, "hard_constraints", None) or [])
+    if not active:
+        return []
+    by_id = {rule_id(rule): rule for rule in active}
+    by_text = {rule.strip(): rule for rule in active}
+    by_lower = {rule.strip().casefold(): rule for rule in active}
+    matched_ids: set[str] = set()
+
+    for rec in getattr(contract, "amendment_records", None) or []:
+        if getattr(rec, "kind", "") == "rule" and getattr(rec, "action", "") in ("added", "changed"):
+            found = (
+                by_id.get(getattr(rec, "key", ""))
+                or by_text.get(str(getattr(rec, "text", "") or "").strip())
+                or by_lower.get(str(getattr(rec, "text", "") or "").strip().casefold())
+            )
+            if found is not None:
+                matched_ids.add(rule_id(found))
+
+    for entry in getattr(contract, "amendments", None) or []:
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        reworded = _RULE_REWORDED_TO.match(text)
+        if reworded:
+            target = reworded.group(1).strip()
+            found = by_text.get(target) or by_lower.get(target.casefold())
+            if found is not None:
+                matched_ids.add(rule_id(found))
+            continue
+        prefixed = _RULE_AMENDMENT_PREFIX.match(text)
+        if not prefixed:
+            continue
+        body = prefixed.group(1).strip()
+        found = by_text.get(body) or by_lower.get(body.casefold())
+        if found is None:
+            to_match = re.search(r"\bto:\s*(.+)$", body, re.IGNORECASE | re.DOTALL)
+            if to_match:
+                candidate = to_match.group(1).strip()
+                found = by_text.get(candidate) or by_lower.get(candidate.casefold())
+        if found is None:
+            body_cf = body.casefold()
+            candidates = [
+                rule
+                for rule in active
+                if rule.strip()
+                and (
+                    body_cf == rule.strip().casefold()
+                    or body_cf.startswith(rule.strip().casefold())
+                    or rule.strip().casefold() in body_cf
+                )
+            ]
+            if candidates:
+                found = max(candidates, key=lambda r: len(r.strip()))
+        if found is not None:
+            matched_ids.add(rule_id(found))
+
+    return [rule for rule in active if rule_id(rule) in matched_ids]
+
+
 class AmendmentRecord(BaseModel):
     """One change an amendment made to the contract, beside its line in `amendments`, for a reader that must not
     parse that line: what changed (`kind`: rule, tool, modality, worker), which one (`key`: a rule's `rule_id`, a
@@ -366,6 +453,28 @@ class AmendmentRecord(BaseModel):
     previous: str = ""
     replaced_by: str = ""
     text: str = ""
+
+
+class PromptSource(BaseModel):
+    """Lines of the agent's source that hold part of its prompt."""
+
+    path: str
+    start_line: int
+    end_line: int
+    # Optional role/step label (e.g. "coordinator", "billing", "greeting") for prompt chains.
+    label: str = ""
+    # Optional worker id this prompt slice belongs to in a multi-agent contract.
+    worker_id: str = ""
+    # Populated by the save when a prompt is split across multiple named parts.
+    text: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for field in ("label", "worker_id", "text"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
 
 
 class DeclaredWorker(BaseModel):
@@ -387,14 +496,21 @@ class DeclaredWorker(BaseModel):
     address_env: str = ""
     # The process that serves this worker alone, which the harness ends past its deadline; empty inside the app's one.
     process: str = ""
+    # Optional prompt/instructions for this child agent (copied from `prompt_from` when named).
+    instructions: str = ""
+    prompt_from: list[PromptSource] = Field(default_factory=list)
+    # Optional parent worker id (empty or "main" for a direct child of the coordinator).
+    parent: str = ""
+    # Optional downstream worker ids this worker delegates or transfers control to.
+    transitions: list[str] = Field(default_factory=list)
 
-
-class PromptSource(BaseModel):
-    """Lines of the agent's source that hold part of its prompt."""
-
-    path: str
-    start_line: int
-    end_line: int
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for field in ("instructions", "prompt_from", "parent", "transitions"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
 
 
 class RuleSource(BaseModel):
@@ -1910,6 +2026,8 @@ FREE_TEXT = (
     "ToolSpec.returns",
     "ToolEntry.notes",
     "Dependency.what",
+    "PromptSource.text",
+    "DeclaredWorker.instructions",
 )
 # A field that holds models is kept for itself, and its models' fields are classified in their
 # own right. A name without a dot is a whole technical model, every field of it kept.
@@ -1960,6 +2078,9 @@ KEPT_AS_WRITTEN = (
     "DeclaredWorker.binding",
     "DeclaredWorker.address_env",
     "DeclaredWorker.process",
+    "DeclaredWorker.prompt_from",
+    "DeclaredWorker.parent",
+    "DeclaredWorker.transitions",
     "ToolSpec.name",
     "ToolSpec.args",
     "ToolSpec.arg_types",
@@ -2010,7 +2131,11 @@ KEPT_AS_WRITTEN = (
     "Dependency.engine",
     "Dependency.version",
     "Dependency.reached",
-    "PromptSource",
+    "PromptSource.path",
+    "PromptSource.start_line",
+    "PromptSource.end_line",
+    "PromptSource.label",
+    "PromptSource.worker_id",
     "ModelSource",
     "Reached",
     "DataStore",
@@ -2300,6 +2425,11 @@ def validate_tool_workflow(contract: AgentContract) -> None:
     )
 
 
+MOST_WORKERS = 100
+MOST_PROMPT_PARTS = 100
+LARGEST_WORKER_INSTRUCTIONS = 64 * 1024
+
+
 def validate_contract(contract: AgentContract) -> list[str]:
     """Structural problems that make a contract unusable downstream.
 
@@ -2450,4 +2580,33 @@ def validate_contract(contract: AgentContract) -> list[str]:
             f"duplicate-worker-ids:{','.join(repeated)}: each worker is one agent of the app: "
             "merge the entries that are the same agent, or give each its own id."
         )
+    if len(contract.workers) > MOST_WORKERS:
+        problems.append(
+            f"too-many-workers:{len(contract.workers)}: name at most {MOST_WORKERS} workers, "
+            "the agents the app really hands work to."
+        )
+    if len(contract.system_prompt_from) > MOST_PROMPT_PARTS:
+        problems.append(
+            f"too-many-prompt-parts:{len(contract.system_prompt_from)}: name at most "
+            f"{MOST_PROMPT_PARTS} parts of the prompt."
+        )
+    referable = {"main"} | {
+        name.strip()
+        for worker in contract.workers
+        for name in (worker.id, worker.name)
+        if name.strip()
+    }
+    for index, worker in enumerate(contract.workers):
+        named = [one.strip() for one in (worker.parent, *worker.transitions) if one.strip()]
+        unknown = sorted({one for one in named if one not in referable})
+        if unknown:
+            problems.append(
+                f"worker[{index}]:unknown-workers:{','.join(unknown)}: parent and transitions name "
+                "another worker's id, or main for the agent that hands work out."
+            )
+        if len(worker.instructions.encode("utf-8")) > LARGEST_WORKER_INSTRUCTIONS:
+            problems.append(
+                f"worker[{index}]:instructions-too-long: name the lines its prompt is written in "
+                "with prompt_from instead."
+            )
     return problems
