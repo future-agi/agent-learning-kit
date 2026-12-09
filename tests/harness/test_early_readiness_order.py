@@ -299,3 +299,71 @@ def test_await_harness_readiness_failure_stops_before_final_validation(
             validate_runtime=True,
         )
     assert observed == ["readiness"]
+
+
+def test_early_readiness_unsupported_chat_ingress_emits_exit_78_and_propagates_cause(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.job import FailureCause
+
+    source = tmp_path / "source"
+    source.mkdir()
+    output = tmp_path / "output"
+    job = job_for(source)
+    observed = []
+
+    async def understand(args):
+        observed.append("understand")
+        (output / "contract.json").write_text(
+            json.dumps({"agent": "example", "modality": "chat"}), encoding="utf-8"
+        )
+        return 0
+
+    async def build(args):
+        observed.append("build")
+        return 0
+
+    async def readiness(candidate, candidate_source, candidate_authoring):
+        observed.append("internal-chat")
+        raise RuntimeValidationError(
+            "environment",
+            "unsupported_chat_ingress: Interactive console REPL detected in repl.py",
+            cause=FailureCause.CHAT_INGRESS_UNSUPPORTED,
+        )
+
+    async def scenarios(args):
+        observed.append("public-scenarios")
+        return 0
+
+    monkeypatch.setattr(cli, "_understand", understand)
+    monkeypatch.setattr(cli, "_build", build)
+    monkeypatch.setattr(cli, "_scenarios", scenarios)
+    monkeypatch.setattr(cli, "load_written", lambda _: [object(), object()])
+    monkeypatch.setattr("fi.alk.harness.provision.stop", lambda _: None)
+    args = SimpleNamespace(
+        path=str(source),
+        out=str(output),
+        name="example",
+        kind="repo",
+        count=2,
+        model=None,
+        authoring_only=True,
+        job=job,
+        runtime_readiness=readiness,
+    )
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(cli._auto(args))
+
+    assert exc_info.value.cause is FailureCause.CHAT_INGRESS_UNSUPPORTED
+    assert observed == ["understand", "build", "internal-chat"]
+    events = [
+        json.loads(line)
+        for line in (output / "harness-events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    failed_events = [
+        event for event in events if event.get("type") == "harness.stage.failed"
+    ]
+    assert len(failed_events) == 1
+    assert failed_events[0]["payload"]["status"] == 78
+    assert failed_events[0]["payload"]["code"] == "unsupported_chat_ingress"

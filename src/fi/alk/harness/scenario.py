@@ -948,6 +948,38 @@ def scenario_edit_problems(scenario: Scenario) -> list[str]:
     return problems
 
 
+def task_sub_goal_problem(
+    name: str,
+    sub_goals: Sequence[Any],
+    catalogue: Catalogue,
+    *,
+    prefix: str = "",
+) -> str:
+    """Return a problem string when ``sub_goals`` has 0 ``task`` sub-goals, else ``""``."""
+    names = [str(one).strip() for one in sub_goals if str(one).strip()]
+    task_names = sorted(sg.name for sg in catalogue.sub_goals if not getattr(sg, "worker", ""))
+    if any(sg in task_names for sg in names):
+        return ""
+    available = (
+        ", ".join(task_names)
+        if task_names
+        else "(none yet; add one with add_sub_goal(subject='task'))"
+    )
+    return (
+        f"{prefix}scenario {name!r} has 0 'task' sub-goals (sub_goals={names}). "
+        f"Keep at least one 'task' sub-goal beside worker ones. Available 'task' sub-goals: {available}."
+    )
+
+
+def task_sub_goal_problems(kept: Sequence[Scenario], catalogue: Catalogue) -> list[str]:
+    """Return problems for any kept scenario that has 0 ``task`` sub-goals."""
+    problems: list[str] = []
+    for one in kept:
+        if problem := task_sub_goal_problem(one.name, one.sub_goals, catalogue):
+            problems.append(problem)
+    return problems
+
+
 def validate_scenario(
     scenario: Scenario,
     catalogue: Catalogue,
@@ -956,6 +988,7 @@ def validate_scenario(
     *,
     allow_empty_solution: bool = False,
     spoken: bool = True,
+    require_task_sub_goal: bool = True,
 ) -> list[str]:
     """Problems that make a scenario unusable, found without running anything.
 
@@ -1060,6 +1093,8 @@ def validate_scenario(
             f"sub_goals not in the catalogue: {', '.join(unknown)}. Use the shared names, or add "
             f"them to the catalogue first. It has: {', '.join(sorted(catalogue.names())) or 'none'}"
         )
+    elif scenario.sub_goals and require_task_sub_goal:
+        problems.extend(task_sub_goal_problems([scenario], catalogue))
 
     # setup_code and ready_code are not read here. Whether they work is not a question reading
     # them can answer, and running them is exactly what the first gate does.

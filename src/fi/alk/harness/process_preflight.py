@@ -946,6 +946,10 @@ def _verify_seed_files_on_disk_and_listed(
 def _verify_no_sql_store(manifest: EnvironmentBundleV2) -> None:
     if manifest.runtime.kind is not RuntimeKindV2.PROCESS:
         return
+    if (manifest.metadata or {}).get("public_benchmark"):
+        # Public benchmark worlds own their per-trial domain state inside the benchmark world
+        # server / verifier rather than a managed Postgres store.
+        return
     if not any(
         capability.protocol is CapabilityProtocol.POSTGRES
         for capability in manifest.capabilities.values()
