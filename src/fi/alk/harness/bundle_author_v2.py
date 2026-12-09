@@ -1672,8 +1672,16 @@ _NODE_INSTALLS: dict[tuple[str, ...], str] = {
     tuple(_YARN_BERRY_INSTALL): "yarn.lock",
 }
 _NODE_LAYOUT_UNSUPPORTED = (
-    "runtime_node_layout_unsupported: Not supported yet: npm, pnpm and yarn workspaces. "
-    "Use a single package with one lockfile."
+    "runtime_node_layout_unsupported: run a listed workspace member from the workspace root's "
+    "single lockfile; nested workspaces, nested lockfiles, and unlisted folders are not supported."
+)
+_NODE_WORKSPACE_BIN = (
+    "sh",
+    "-c",
+    'r="$1"; b="$2"; shift 2; '
+    'if [ -x "./node_modules/.bin/$b" ]; then exec "./node_modules/.bin/$b" "$@"; fi; '
+    'exec "$r/node_modules/.bin/$b" "$@"',
+    "alk-node-bin",
 )
 _NODE_ALL_LOCKS = (
     "package-lock.json",
@@ -1942,14 +1950,24 @@ def _node_script_run_argv(manager: str, script: str, rest: Sequence[str], *, yar
     ]
 
 
-def _is_admitted_node_run_command(command: Sequence[str]) -> bool:
-    """Whether ``command`` is a rewritten script launcher or a pinned ./node_modules/.bin binary."""
+def _is_admitted_node_run_command(
+    command: Sequence[str], *, member_depth: int = 0
+) -> bool:
+    """Whether ``command`` is a rewritten script launcher, a workspace bin resolver, or a pinned ./node_modules/.bin binary."""
     if not command:
         return False
     if command[0].startswith(_NODE_BIN_PREFIX) and _is_valid_node_bin(
         command[0].removeprefix(_NODE_BIN_PREFIX)
     ):
         return True
+    ws_len = len(_NODE_WORKSPACE_BIN)
+    if member_depth > 0 and tuple(command[:ws_len]) == _NODE_WORKSPACE_BIN:
+        expected_root = "/".join([".."] * member_depth)
+        return (
+            len(command) >= ws_len + 2
+            and command[ws_len] == expected_root
+            and _is_valid_node_bin(command[ws_len + 1])
+        )
     prefix_len = len(_COREPACK_ENV)
     if tuple(command[:prefix_len]) != _COREPACK_ENV:
         return False
@@ -2123,8 +2141,109 @@ def _yarn_lock_is_berry(lock_path: Path) -> bool:
     return "__metadata:" in head
 
 
+def _node_workspace_root(
+    source: Path, member: Path, member_manifest: dict[str, Any]
+) -> tuple[Path, dict[str, Any], dict[str, Any] | None, bool]:
+    """Resolve the owning workspace root for ``member``, or ``member`` itself for a single package.
+
+    Returns ``(ws_root, ws_manifest, ws_pnpm_yaml_doc, is_workspace)``.
+    Refuses nested workspaces, nested lockfiles, and parent-owned layouts outside the workspace.
+    """
+    candidates: list[tuple[Path, dict[str, Any] | None, dict[str, Any] | None]] = []
+    for folder in (member, *member.parents):
+        if not folder.is_relative_to(source):
+            break
+        pkg_path = folder / "package.json"
+        pkg_doc: dict[str, Any] | None = None
+        if folder == member:
+            pkg_doc = member_manifest
+        elif pkg_path.exists() or pkg_path.is_symlink():
+            if pkg_path.is_symlink() or not pkg_path.resolve().is_relative_to(source):
+                raise BundleAuthorError("runtime_node_manifest_unsafe")
+            if pkg_path.is_file():
+                pkg_doc = _node_manifest(pkg_path)
+
+        pnpm_ws = folder / "pnpm-workspace.yaml"
+        pnpm_doc: dict[str, Any] | None = None
+        has_pnpm_packages = False
+        if pnpm_ws.exists() or pnpm_ws.is_symlink():
+            if pnpm_ws.is_symlink() or not pnpm_ws.resolve().is_relative_to(source):
+                raise BundleAuthorError("runtime_node_manifest_unsafe")
+            if pnpm_ws.is_file():
+                pnpm_doc = _load_node_yaml_mapping(pnpm_ws)
+                if "packages" in pnpm_doc:
+                    raw_pkgs = pnpm_doc["packages"]
+                    if not isinstance(raw_pkgs, list) or not all(
+                        isinstance(item, str) for item in raw_pkgs
+                    ):
+                        raise BundleAuthorError("runtime_node_manifest_invalid")
+                    has_pnpm_packages = True
+
+        has_pkg_workspaces = pkg_doc is not None and "workspaces" in pkg_doc
+        if has_pkg_workspaces or has_pnpm_packages:
+            candidates.append((folder, pkg_doc, pnpm_doc))
+
+    if len(candidates) > 1:
+        raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+
+    if len(candidates) == 1:
+        ws_root, ws_pkg, ws_pnpm = candidates[0]
+        # Check strictly between member (inclusive) and ws_root (exclusive): no nested lockfiles or workspace yamls.
+        cur = member
+        while cur != ws_root:
+            if (cur / "pnpm-workspace.yaml").exists() or (cur / "pnpm-workspace.yaml").is_symlink():
+                raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+            if any((cur / name).exists() or (cur / name).is_symlink() for name in _NODE_ALL_LOCKS):
+                raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+            cur = cur.parent
+        ws_manifest_path = ws_root / "package.json"
+        if ws_manifest_path.is_symlink() or not ws_manifest_path.resolve().is_relative_to(source):
+            raise BundleAuthorError("runtime_node_manifest_unsafe")
+        if ws_pkg is None:
+            raise BundleAuthorError(
+                "runtime_node_package_manager_missing: no package.json at the workspace root"
+            )
+        # Check strictly above ws_root up to source: no ancestor workspace config or parent-owned lockfile.
+        ws_has_supported_lock = any(
+            (ws_root / name).is_file() for name in _NODE_SUPPORTED_LOCK_MANAGERS
+        )
+        for parent in ws_root.parents:
+            if not parent.is_relative_to(source):
+                break
+            if (parent / "pnpm-workspace.yaml").exists() or (parent / "pnpm-workspace.yaml").is_symlink() or (
+                not ws_has_supported_lock
+                and any((parent / name).exists() for name in _NODE_PARENT_LOCKS)
+            ):
+                raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+            if (parent / "package.json").is_file() and "workspaces" in _node_manifest(
+                parent / "package.json"
+            ):
+                raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+        return ws_root, ws_pkg, ws_pnpm, True
+
+    # Single package: keep parent-layout refusals above member.
+    has_supported_lock = any(
+        (member / name).is_file() for name in _NODE_SUPPORTED_LOCK_MANAGERS
+    )
+    for parent in member.parents:
+        if not parent.is_relative_to(source):
+            break
+        if (parent / "pnpm-workspace.yaml").exists() or (parent / "pnpm-workspace.yaml").is_symlink() or (
+            not has_supported_lock
+            and any((parent / name).exists() for name in _NODE_PARENT_LOCKS)
+        ):
+            raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+        if (parent / "package.json").is_file() and "workspaces" in _node_manifest(
+            parent / "package.json"
+        ):
+            raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+    return member, member_manifest, None, False
+
+
 def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
-    """Single-package native Node: npm, pnpm, or yarn installed from its own lockfile."""
+    """Native Node: single package or listed npm/pnpm/yarn workspace member installed from its root lockfile."""
+    from .instrumentation_evidence import names_workspace_member
+
     command = list(kwargs.get("run_override") or [])
     if (
         kwargs.get("extras")
@@ -2132,48 +2251,48 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         or kwargs.get("livekit_download")
     ):
         raise BundleAuthorError("runtime_node_python_options_invalid")
-    source, root = source.resolve(), kwargs["root"].resolve()
-    if not root.is_relative_to(source):
+    raw_source = Path(os.path.abspath(source))
+    raw_root = Path(os.path.abspath(kwargs["root"]))
+    source, member = source.resolve(), kwargs["root"].resolve()
+    if not member.is_relative_to(source):
         raise BundleAuthorError("runtime_node_workdir_outside_source")
-    manifest_path = root / "package.json"
-    if not manifest_path.is_file():
+    if raw_root.is_relative_to(raw_source) and raw_root.relative_to(raw_source) != member.relative_to(source):
+        raise BundleAuthorError("runtime_node_manifest_unsafe")
+    member_manifest_path = member / "package.json"
+    if not member_manifest_path.is_file():
         raise BundleAuthorError(
             "runtime_node_package_manager_missing: no package.json in the launch folder"
         )
-    manifest = _node_manifest(manifest_path)
+    member_manifest = _node_manifest(member_manifest_path)
 
-    # Reject workspaces and parent-owned layouts before lockfile validation so a package inside a
-    # monorepo reports layout_unsupported rather than a misleading missing-lockfile error.
-    if "workspaces" in manifest:
-        raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
-    has_supported_lock = any((root / name).is_file() for name in _NODE_SUPPORTED_LOCK_MANAGERS)
-    for parent in root.parents:
-        if not parent.is_relative_to(source):
-            break
-        if (parent / "pnpm-workspace.yaml").exists() or (
-            not has_supported_lock and any((parent / name).exists() for name in _NODE_PARENT_LOCKS)
-        ):
-            raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
-        if (parent / "package.json").is_file() and "workspaces" in _node_manifest(
-            parent / "package.json"
-        ):
-            raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+    ws_root, ws_manifest, ws_pnpm_doc, is_workspace = _node_workspace_root(
+        source, member, member_manifest
+    )
+    ws_manifest_path = ws_root / "package.json"
 
     # Validate packageManager format first when declared so non-Node pins (e.g. bun@1.3.14) still
     # surface package_manager_unpinned before lockfile checks.
     pinned = False
     pinned_manager = ""
     pinned_major = 0
-    if "packageManager" in manifest:
-        raw_manager = manifest.get("packageManager")
+    if "packageManager" in ws_manifest:
+        raw_manager = ws_manifest.get("packageManager")
         manager_str = raw_manager if isinstance(raw_manager, str) else ""
         pin_match = _NODE_PIN_RE.fullmatch(manager_str)
         if not pin_match:
             raise BundleAuthorError("runtime_node_package_manager_unpinned")
         pinned = True
         pinned_manager, pinned_major = pin_match.group(1), int(pin_match.group(2))
+    if (
+        member != ws_root
+        and "packageManager" in member_manifest
+        and member_manifest.get("packageManager") != ws_manifest.get("packageManager")
+    ):
+        raise BundleAuthorError(
+            "runtime_node_lock_required: member packageManager does not match workspace root"
+        )
 
-    locks = [name for name in _NODE_ALL_LOCKS if (root / name).is_file()]
+    locks = [name for name in _NODE_ALL_LOCKS if (ws_root / name).is_file()]
     if len(locks) != 1 or locks[0] not in _NODE_SUPPORTED_LOCK_MANAGERS:
         raise BundleAuthorError(
             "runtime_node_lock_required: expected exactly one lockfile "
@@ -2181,7 +2300,7 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         )
     lock_name = locks[0]
     lock_manager = _NODE_SUPPORTED_LOCK_MANAGERS[lock_name]
-    lock_path = root / lock_name
+    lock_path = ws_root / lock_name
 
     yarn_berry = False
     if pinned:
@@ -2200,31 +2319,55 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
             )
         yarn_berry = False
 
-    # Root pnpm-workspace.yaml: settings-only allowed for pnpm single packages; packages: / non-pnpm refused.
-    pnpm_ws = root / "pnpm-workspace.yaml"
+    # Validate pnpm-workspace.yaml and ensure workspace declaration matches the active package manager.
+    pnpm_ws = ws_root / "pnpm-workspace.yaml"
     if pnpm_ws.exists() or pnpm_ws.is_symlink():
         if lock_manager != "pnpm":
             raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
         if pnpm_ws.is_symlink() or not pnpm_ws.resolve().is_relative_to(source):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
-        ws_doc = _load_node_yaml_mapping(pnpm_ws)
-        if "packages" in ws_doc:
-            raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+        ws_doc = ws_pnpm_doc if ws_pnpm_doc is not None else _load_node_yaml_mapping(pnpm_ws)
         if "configDependencies" in ws_doc:
             raise BundleAuthorError(
                 "runtime_node_pnpm_config_dependencies_unsupported: pnpm configDependencies can run install-time code"
             )
+    else:
+        ws_doc = None
+
+    if is_workspace:
+        if lock_manager == "pnpm":
+            if ws_doc is None or "packages" not in ws_doc:
+                # pnpm ignores package.json "workspaces"; require pnpm-workspace.yaml packages.
+                raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+            ws_spec: dict[str, Any] = {"workspaces": ws_doc["packages"]}
+        else:
+            if "workspaces" not in ws_manifest:
+                raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+            ws_spec = ws_manifest
+        if member != ws_root:
+            member_rel = member.relative_to(ws_root).as_posix()
+            if not names_workspace_member(ws_spec, member_rel):
+                raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
 
     if lock_manager == "yarn":
-        _check_yarnrc_plugins(root, source)
+        _check_yarnrc_plugins(member, source)
 
-    for path in (manifest_path, lock_path):
+    for path in (ws_manifest_path, member_manifest_path, lock_path):
         if path.is_symlink() or not path.resolve().is_relative_to(source):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
 
-    run_command = _node_run_command(command, lock_manager, manifest, yarn_berry=yarn_berry)
+    run_command = _node_run_command(command, lock_manager, member_manifest, yarn_berry=yarn_berry)
     if run_command[:1] == ["node"]:
-        _node_startup_files(root, run_command)
+        _node_startup_files(member, run_command)
+    elif member != ws_root and run_command and run_command[0].startswith(_NODE_BIN_PREFIX):
+        member_depth = len(member.relative_to(ws_root).parts)
+        bin_name = run_command[0].removeprefix(_NODE_BIN_PREFIX)
+        run_command = [
+            *_NODE_WORKSPACE_BIN,
+            "/".join([".."] * member_depth),
+            bin_name,
+            *run_command[1:],
+        ]
 
     if lock_manager == "npm":
         install_cmd = list(_NPM_INSTALL if pinned else _NPM_INSTALL_UNPINNED)
@@ -2235,7 +2378,7 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
 
     process = _python_process(
         name=kwargs["name"],
-        working_directory=root.relative_to(source).as_posix(),
+        working_directory=ws_root.relative_to(source).as_posix(),
         entry=None,
         control=kwargs["control"],
         needs_secrets=kwargs["needs_secrets"],
@@ -2250,7 +2393,7 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
                 install_cmd,
             ],
             "run_command": run_command,
-            "source_component": ".",
+            "source_component": member.relative_to(ws_root).as_posix(),
         }
     )
 
@@ -4664,6 +4807,7 @@ def resolve_environment_plan(
                 if service_node and service_name == control_name and runtime_workdir.strip()
                 else service_root
             )
+            node_planning_root = start if start.is_relative_to(service_root) else service_root
             process = _plan_source_process(
                 root,
                 language=service_language,
@@ -4673,7 +4817,7 @@ def resolve_environment_plan(
                     else ""
                 ),
                 name=service_name,
-                root=start if start.is_relative_to(service_root) else service_root,
+                root=node_planning_root,
                 entry=entry,
                 control=service_name == control_name,
                 needs_secrets=needs_target_secrets and service_name == control_name,
@@ -4756,9 +4900,17 @@ def resolve_environment_plan(
                         ),
                     }
                 )
-            # A Node or declared Bun process already starts from its own package folder.
-            if not (service_node or (declared_runtime and runtime_model.language.lower() == "bun")):
-                process = _python_component_command(source=root, component=service_root, process=process)
+            if service_node and not (root / process.working_directory).resolve().is_relative_to(
+                service_root.resolve()
+            ):
+                raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+            # Declared Bun starts from its own package folder; Python and Node workspace members wrap cd.
+            if not (declared_runtime and runtime_model.language.lower() == "bun"):
+                process = _python_component_command(
+                    source=root,
+                    component=node_planning_root if service_node else service_root,
+                    process=process,
+                )
             processes.append(process)
             if port:
                 slug = "target_http" if service_name == control_name else "tools_api"
@@ -5041,7 +5193,7 @@ def resolve_environment_plan(
                 final_run_command, process.environment, component, root
             )
             process = process.model_copy(update=update)
-        if not js_runtime:
+        if js_runtime != "bun":
             process = _python_component_command(
                 source=root,
                 component=(
@@ -5500,26 +5652,33 @@ def _package_process_sources(
         if not declared_component.is_relative_to(component):
             raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
         node_lockfile = _node_install_step(process)
+        prefix = declared_component.relative_to(component)
+        node_root_required: list[str] = []
         if node_lockfile is not None:
             # Node installs need the lockfile and manifest admission checked, plus the entry script
             # and preloads for plain `node` commands (also from a Dockerfile CMD).
-            command = process.run_command
+            command, folder = _unwrapped_start(process.run_command)
+            if folder != process.source_component:
+                raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
             if command[:2] == ["sh", "-c"] and len(command) == 3:
                 command = shlex.split(command[2])  # a listen port rewritten by _consumable_source_process
+            member_depth = 0 if prefix == Path(".") else len(prefix.parts)
             if command[:1] == ["node"]:
                 startup_files = _node_startup_files(declared_component, command)
-            elif _is_admitted_node_run_command(command):
+            elif _is_admitted_node_run_command(command, member_depth=member_depth):
                 startup_files = []
             else:
                 raise GeneratedRuntimeError("generated_runtime_node_command_unparsed")
-            required = [node_lockfile, "package.json", *startup_files]
+            required = ["package.json", *startup_files]
+            node_root_required = [node_lockfile, "package.json"]
+            if (component / "pnpm-workspace.yaml").exists():
+                node_root_required.append("pnpm-workspace.yaml")
         else:
             required = list(
                 selected_runtime.command if selected_runtime else process.run_command
             )
             if selected_runtime is not None:
                 required.extend(selected_runtime.requirements_files)
-        prefix = declared_component.relative_to(component)
         exclusion_runtime = selected_runtime or Runtime()
         runtime_excludes = tuple(
             exclusion_runtime.context_excludes
@@ -5542,7 +5701,8 @@ def _package_process_sources(
             update={"context_excludes": list(component_excludes)}
         )
         workspace_required = [
-            (prefix / path).as_posix() for path in map(Path, required)
+            *( (prefix / path).as_posix() for path in map(Path, required) ),
+            *node_root_required,
         ]
         if exclusion_runtime.source_subfolder:
             # The prefix is the run folder, not the folder the dependencies install from.

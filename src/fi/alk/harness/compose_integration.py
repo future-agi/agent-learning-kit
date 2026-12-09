@@ -49,14 +49,15 @@ def runtime_capability_briefing() -> str:
     heading = (
         "\n\n## Available execution capabilities\n\n"
         "Generated native process execution supports Python, source-declared pinned Bun, "
-        "or a single Node package: runtime.workdir holds its package.json and exactly one "
-        "lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock). packageManager is "
-        "optional except for Yarn 2+ (unpinned installs use the image's bundled package "
-        "manager version). The command may be node, a package.json script run through "
-        "npm, pnpm, or yarn, or a local package binary. It runs on the image's Node, not "
-        "a version the source asks for. npm, pnpm, and yarn workspaces are not supported "
-        "yet. Read a Node.js project as runtime.language=node; do not translate it to Bun "
-        "without source evidence or invent a replacement entrypoint or runtime. "
+        "or Node (single package or npm/pnpm/yarn workspace member): runtime.workdir holds "
+        "the package's package.json, and either that folder or its workspace root holds "
+        "exactly one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock). "
+        "packageManager is optional except for Yarn 2+ (unpinned installs use the image's "
+        "bundled package manager version). The command may be node, a package.json script "
+        "run through npm, pnpm, or yarn, or a local package binary. It runs on the image's "
+        "Node, not a version the source asks for. Read a Node.js project as "
+        "runtime.language=node; do not translate it to Bun without source evidence or "
+        "invent a replacement entrypoint or runtime. "
     )
     if not enabled():
         return heading + (
