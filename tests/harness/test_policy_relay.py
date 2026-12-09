@@ -615,6 +615,7 @@ def test_non_2xx_upstream_responses_do_not_increment_policy_calls(call_file) -> 
         assert got_statuses == [401, 500, 503, 200]
         assert seen_seqs == ["1", "2", "3", "4"]
         assert relay.calls("call-execution-1", attempt=1) == 1
+        assert relay.attempted_calls("call-execution-1", attempt=1) == 4
     finally:
         relay.close()
         server.shutdown()
@@ -810,7 +811,11 @@ def test_b1a_policy_mode_strips_non_policy_llm_env_and_protects_non_model_urls(
         "GEMINI_API_KEY": "gem-secret",
         "ANTHROPIC_API_KEY": "ant-secret",
         "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/adc.json",
+        "GOOGLE_CLOUD_PROJECT": "my-gcp-project",
+        "AWS_ACCESS_KEY_ID": "AKIAEXAMPLE",
         "AWS_SECRET_ACCESS_KEY": "aws-secret",
+        "AWS_SESSION_TOKEN": "aws-token",
+        "HF_TOKEN": "hf-secret",
         "OPENAI_API_KEY": "sk-real",
         "LITELLM_API_BASE": "https://litellm.example/v1",
         "GATEWAY_BASE_URL": "https://gateway.example/v1",
@@ -825,6 +830,12 @@ def test_b1a_policy_mode_strips_non_policy_llm_env_and_protects_non_model_urls(
         "FI_API_KEY": "fi-key",
     }
     assert is_non_policy_llm_env("GEMINI_API_KEY")
+    assert not is_non_policy_llm_env("AWS_ACCESS_KEY_ID")
+    assert not is_non_policy_llm_env("AWS_SECRET_ACCESS_KEY")
+    assert not is_non_policy_llm_env("AWS_SESSION_TOKEN")
+    assert not is_non_policy_llm_env("GOOGLE_APPLICATION_CREDENTIALS")
+    assert not is_non_policy_llm_env("GOOGLE_CLOUD_PROJECT")
+    assert not is_non_policy_llm_env("HF_TOKEN")
     assert not is_non_policy_llm_env("PAYMENT_GATEWAY_URL")
     assert not is_non_policy_llm_env("TOOLS_GATEWAY_URL")
     assert not is_non_policy_llm_env("EMBEDDING_MODEL_URL")
@@ -836,14 +847,18 @@ def test_b1a_policy_mode_strips_non_policy_llm_env_and_protects_non_model_urls(
     for gone in (
         "GEMINI_API_KEY",
         "ANTHROPIC_API_KEY",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "AWS_SECRET_ACCESS_KEY",
         "OPENAI_API_KEY",
         "LITELLM_API_BASE",
         "GATEWAY_BASE_URL",
     ):
         assert gone not in stripped
     for kept in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_PROJECT",
+        "HF_TOKEN",
         "PAYMENT_GATEWAY_URL",
         "TOOLS_GATEWAY_URL",
         "EMBEDDING_MODEL_URL",
@@ -1018,3 +1033,64 @@ def test_non_v1_paths_are_refused_with_404_and_never_forwarded(relay, trainer) -
         assert body["error"]["code"] == "not_found"
     assert trainer.seen == []
     assert relay.calls("call-execution-1") == 0
+
+
+def test_dotted_attempt_id_headers_path_and_attempted_calls(call_file, trainer) -> None:
+    from fi.alk.harness.policy_relay import ATTEMPT_ID_HEADER, ORIGINAL_MODEL_HEADER
+
+    call_file.write_text("ep-dotted\n2.1", encoding="utf-8")
+    relay = PolicyRelay(
+        trainer.url,
+        TRAINER_KEY,
+        call_file,
+        timeout=5,
+        url_mode="path",
+        served_model="qwen-served",
+    )
+    try:
+        conn, ans = _post(
+            relay,
+            {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            path="/v1/chat/completions",
+        )
+        ans.read()
+        conn.close()
+        assert ans.status == 200
+        assert (
+            trainer.seen[-1]["path"]
+            == "/trainer/v1/fi/ep-dotted/2.1/v1/chat/completions"
+        )
+        assert trainer.seen[-1]["headers"][ATTEMPT_ID_HEADER] == "2.1"
+        assert trainer.seen[-1]["headers"][ATTEMPT_HEADER] == "2.1"
+        assert trainer.seen[-1]["headers"][ORIGINAL_MODEL_HEADER] == "gpt-4o"
+        assert json.loads(trainer.seen[-1]["body"])["model"] == "qwen-served"
+        assert relay.calls("ep-dotted", "2.1") == 1
+        assert relay.attempted_calls("ep-dotted", "2.1") == 1
+
+        # Embeddings should NOT rewrite model or set X-FI-Original-Model
+        conn2, ans2 = _post(
+            relay,
+            {"model": "text-embedding-3-small", "input": "hello"},
+            path="/v1/embeddings",
+        )
+        ans2.read()
+        conn2.close()
+        assert ans2.status == 200
+        assert json.loads(trainer.seen[-1]["body"])["model"] == "text-embedding-3-small"
+        assert ORIGINAL_MODEL_HEADER not in trainer.seen[-1]["headers"]
+
+        # /v1/responses DOES rewrite model and set X-FI-Original-Model
+        conn3, ans3 = _post(
+            relay,
+            {"model": "gpt-4o", "messages": []},
+            path="/v1/responses",
+        )
+        ans3.read()
+        conn3.close()
+        assert ans3.status == 200
+        assert json.loads(trainer.seen[-1]["body"])["model"] == "qwen-served"
+        assert trainer.seen[-1]["headers"][ORIGINAL_MODEL_HEADER] == "gpt-4o"
+        assert relay.calls("ep-dotted", "2.1") == 3
+        assert relay.attempted_calls("ep-dotted", "2.1") == 3
+    finally:
+        relay.close()

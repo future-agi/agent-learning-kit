@@ -383,6 +383,7 @@ class PolicyEndpoint(BaseModel):
     base_url: str = Field(min_length=1)
     episode_path_routing: bool = False
     url_mode: Literal["header", "path"] = "header"
+    rl_attempt: int | None = Field(default=None, ge=1)
 
     @field_validator("base_url")
     @classmethod
@@ -436,6 +437,7 @@ class HarnessJobMetadata(BaseModel):
     # RL path B: the outside trainer's model endpoint the agent's model calls go to; its key rides `secrets.json`
     # under the `policy_endpoint` purpose. Absent on every other run.
     policy_endpoint: PolicyEndpoint | None = None
+    rl_attempt: int | None = Field(default=None, ge=1)
 
 
 def actors_switch(metadata: Mapping[str, Any] | None, *, hosted: bool) -> ActorsSwitch | None:

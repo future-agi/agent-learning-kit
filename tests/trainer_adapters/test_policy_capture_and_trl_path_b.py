@@ -179,6 +179,7 @@ def test_proxy_header_and_path_modes_key_identically_and_inject_flags(
         assert len(att2) == 2
         assert att1[0] == {
             "call_index": 0,
+            "attempt_id": "1",
             "attempt_number": 1,
             "model": "qwen-7b",
             "prompt_token_ids": [1, 2, 3],
@@ -188,7 +189,7 @@ def test_proxy_header_and_path_modes_key_identically_and_inject_flags(
         }
         assert [c["call_index"] for c in att2] == [0, 1]
         assert [c["attempt_number"] for c in att2] == [2, 2]
-        assert set(proxy.all_calls().keys()) == {("ep-1/sub", 1), ("ep-1/sub", 2)}
+        assert set(proxy.all_calls().keys()) == {("ep-1/sub", "1"), ("ep-1/sub", "2")}
 
         proxy.clear()
         assert proxy.all_calls() == {}
@@ -346,6 +347,7 @@ def test_join_path_b_rollouts_filters_ungraded_and_isolates_attempts(
             "completion_ids": [[101, 102], [101, 102], [11]],
             "logprobs": [[-0.1, -0.2], [-0.1, -0.2], [-0.25]],
             "rewards": [0.0, 1.0, 0.5],
+            "masks": [1, 1, 1],
         }
 
 
@@ -355,7 +357,9 @@ def test_path_b_rollout_func_polls_and_joins_with_proxy(
     started: list[dict[str, Any]] = []
     polls = {"count": 0}
 
-    with PolicyCaptureProxy(mock_vllm.url) as proxy:
+    with PolicyCaptureProxy(
+        mock_vllm.url, public_url="https://tunnel.example"
+    ) as proxy:
 
         def fake_start_run(
             environment: str,
@@ -392,6 +396,7 @@ def test_path_b_rollout_func_polls_and_joins_with_proxy(
                     {
                         "episode_id": "ep-run-1",
                         "attempt_number": 1,
+                        "task_spec": "task-1",
                         "reward": 1.0,
                         "grading": {"graded": True},
                     }
@@ -407,7 +412,7 @@ def test_path_b_rollout_func_polls_and_joins_with_proxy(
             run_episodes_fn=fake_run_episodes,
         )
         batch = rollout_fn([{"task": "task-1"}], trainer=None)
-        expected_path_url = proxy.path_url
+        expected_path_url = "https://tunnel.example"
 
     assert len(started) == 1
     assert started[0] == {
@@ -426,6 +431,7 @@ def test_path_b_rollout_func_polls_and_joins_with_proxy(
         "completion_ids": [[101, 102]],
         "logprobs": [[-0.1, -0.2]],
         "rewards": [1.0],
+        "masks": [1],
     }
 
 
@@ -470,7 +476,9 @@ def test_path_b_rollout_func_with_sdk_transport(mock_vllm: _MockVLLMServer) -> N
         def stream(self, *args: Any, **kwargs: Any) -> Iterator[tuple[str, str]]:
             raise AssertionError("unused")
 
-    with PolicyCaptureProxy(mock_vllm.url) as proxy:
+    with PolicyCaptureProxy(
+        mock_vllm.url, public_url="https://tunnel.example"
+    ) as proxy:
         transport = _Transport(proxy)
         rollout_fn = path_b_rollout_func(
             "retail@retail_base",
@@ -483,7 +491,7 @@ def test_path_b_rollout_func_with_sdk_transport(mock_vllm: _MockVLLMServer) -> N
             transport=transport,
         )
         batch = rollout_fn(["task-a"])
-        expected_url = proxy.url
+        expected_url = "https://tunnel.example"
 
     assert transport.requests[0][1] == "https://rl.example/simulate/api/rl/v1/runs"
     assert transport.requests[0][2]["policy"] == {
@@ -497,3 +505,29 @@ def test_path_b_rollout_func_with_sdk_transport(mock_vllm: _MockVLLMServer) -> N
     )
     assert batch["rewards"] == [1.0]
     assert batch["completion_ids"] == [[101, 102]]
+    assert batch["masks"] == [1]
+
+
+def test_path_b_rollout_requires_https_and_bounds_records(
+    mock_vllm: _MockVLLMServer,
+) -> None:
+    import pytest
+
+    with PolicyCaptureProxy(mock_vllm.url, max_records=2) as proxy:
+        with pytest.raises(ValueError, match="https://"):
+            path_b_rollout_func("retail@retail_base", proxy)
+        with pytest.raises(ValueError, match="https://"):
+            path_b_rollout_func(
+                "retail@retail_base",
+                proxy,
+                policy_base_url=proxy.url,
+            )
+
+        for idx in range(3):
+            _post_json(
+                proxy.base_url,
+                f"/fi/ep-cap-{idx}/2.1/v1/chat/completions",
+                {"model": "qwen-7b", "messages": []},
+            )
+        assert len(proxy.records()) == 2
+        assert proxy.records()[0]["attempt_id"] == "2.1"

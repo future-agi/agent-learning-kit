@@ -26,10 +26,20 @@ from urllib.parse import quote, urlsplit
 
 EPISODE_HEADER = "X-FI-Episode-Id"
 ATTEMPT_HEADER = "X-FI-Attempt-Number"
+ATTEMPT_ID_HEADER = "X-FI-Attempt-Id"
 CALL_SEQ_HEADER = "X-FI-Call-Seq"
+ORIGINAL_MODEL_HEADER = "X-FI-Original-Model"
 # The agent's client calls `<base>/chat/completions` with a base that ends in `/v1`, as OpenAI's does; the trainer's
 # base URL stands for that `/v1`.
 _PREFIX = "/v1"
+_MODEL_REWRITE_PATHS = frozenset(
+    {
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+    }
+)
+_ATTEMPT_ID_RE = re.compile(r"^[1-9]\d*(?:\.[1-9]\d*)?$")
 _PIECE = 65536
 _MAX_REQUEST_BYTES = 32 * 1024 * 1024
 _MAX_CHUNK_LINE = 65537
@@ -117,22 +127,15 @@ _NON_POLICY_LLM_ENV_EXACT = frozenset(
         "GOOGLE_API_KEY",
         "GOOGLE_GENAI_API_KEY",
         "GOOGLE_GENAI_USE_VERTEXAI",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_CLOUD_PROJECT",
-        "GOOGLE_CLOUD_LOCATION",
         "VERTEX_AI_PROJECT",
         "VERTEX_AI_LOCATION",
         "VERTEXAI_PROJECT",
         "VERTEXAI_LOCATION",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
         "AWS_BEARER_TOKEN_BEDROCK",
         "BEDROCK_API_KEY",
         "COHERE_API_KEY",
         "CO_API_KEY",
         "HUGGINGFACEHUB_API_TOKEN",
-        "HF_TOKEN",
         "REPLICATE_API_TOKEN",
         "AI21_API_KEY",
         "VOYAGE_API_KEY",
@@ -172,6 +175,7 @@ _DROPPED_REQUEST = frozenset(
         "authorization",
         EPISODE_HEADER.lower(),
         ATTEMPT_HEADER.lower(),
+        ATTEMPT_ID_HEADER.lower(),
         CALL_SEQ_HEADER.lower(),
         "content-length",
         "transfer-encoding",
@@ -244,6 +248,7 @@ class PolicyRelay:
         max_request_bytes: int = _MAX_REQUEST_BYTES,
         episode_path_routing: bool = False,
         url_mode: str = "header",
+        served_model: str | None = None,
     ) -> None:
         target = urlsplit(base_url.rstrip("/"))
         if target.scheme not in {"http", "https"} or not target.hostname:
@@ -259,9 +264,11 @@ class PolicyRelay:
         self._max_request_bytes = max_request_bytes
         self._episode_path_routing = episode_path_routing
         self._url_mode = url_mode
+        self._served_model = served_model
         self._token = secrets.token_hex(24)
-        self._calls: Counter[tuple[str, int]] = Counter()
-        self._sequences: Counter[tuple[str, int]] = Counter()
+        self._calls: Counter[tuple[str, str]] = Counter()
+        self._attempted_calls: Counter[tuple[str, str]] = Counter()
+        self._sequences: Counter[tuple[str, str]] = Counter()
         self._lock = threading.Lock()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(self))
         self.server.daemon_threads = True
@@ -298,14 +305,23 @@ class PolicyRelay:
                 env[name] = self._token
         return env
 
-    def calls(self, episode: str, attempt: int | None = None) -> int:
-        """How many calls this relay forwarded for `episode` (or a specific `attempt`)."""
+    def calls(self, episode: str, attempt: int | str | None = None) -> int:
+        """How many 2xx calls this relay forwarded for `episode` (or a specific `attempt`)."""
         with self._lock:
             if attempt is not None:
-                return self._calls[(episode, attempt)]
+                return self._calls[(episode, str(attempt))]
             return sum(count for (ep, _), count in self._calls.items() if ep == episode)
 
-    def episode_attempt(self) -> tuple[str, int] | None:
+    def attempted_calls(self, episode: str, attempt: int | str | None = None) -> int:
+        """How many upstream calls this relay attempted for `episode` (regardless of status)."""
+        with self._lock:
+            if attempt is not None:
+                return self._attempted_calls[(episode, str(attempt))]
+            return sum(
+                count for (ep, _), count in self._attempted_calls.items() if ep == episode
+            )
+
+    def episode_attempt(self) -> tuple[str, str] | None:
         try:
             raw = self._call_file.read_text(encoding="utf-8")
         except OSError:
@@ -317,28 +333,30 @@ class PolicyRelay:
         if not episode:
             return None
         if len(lines) >= 2 and lines[1].strip():
-            try:
-                attempt = int(lines[1].strip())
-            except ValueError:
-                return None
-            if attempt < 1:
+            attempt_id = lines[1].strip()
+            if not _ATTEMPT_ID_RE.fullmatch(attempt_id):
                 return None
         else:
-            attempt = 1
-        return episode, attempt
+            attempt_id = "1"
+        return episode, attempt_id
 
     def episode(self) -> str | None:
         pair = self.episode_attempt()
         return pair[0] if pair is not None else None
 
-    def next_sequence(self, episode: str, attempt: int = 1) -> int:
+    def next_sequence(self, episode: str, attempt: int | str = "1") -> int:
         with self._lock:
-            self._sequences[(episode, attempt)] += 1
-            return self._sequences[(episode, attempt)]
+            key = (episode, str(attempt))
+            self._sequences[key] += 1
+            return self._sequences[key]
 
-    def count(self, episode: str, attempt: int = 1) -> None:
+    def count_attempt(self, episode: str, attempt: int | str = "1") -> None:
         with self._lock:
-            self._calls[(episode, attempt)] += 1
+            self._attempted_calls[(episode, str(attempt))] += 1
+
+    def count(self, episode: str, attempt: int | str = "1") -> None:
+        with self._lock:
+            self._calls[(episode, str(attempt))] += 1
 
     def close(self) -> None:
         self.server.shutdown()
@@ -379,7 +397,7 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                     "no episode is running in this world, so the call is not forwarded",
                 )
                 return
-            episode, attempt = pair
+            episode, attempt_id = pair
             transfer_encodings = [
                 token.strip().lower()
                 for header_value in (self.headers.get_all("transfer-encoding") or [])
@@ -447,15 +465,28 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                         "request body ended before content-length bytes",
                     )
                     return
-            seq = relay.next_sequence(episode, attempt)
+            seq = relay.next_sequence(episode, attempt_id)
             headers = {
                 key: value
                 for key, value in self.headers.items()
                 if key.lower() not in _DROPPED_REQUEST
             }
+            subpath_no_query = path.split("?", 1)[0]
+            if relay._served_model is not None and subpath_no_query in _MODEL_REWRITE_PATHS and body:
+                try:
+                    payload = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    payload = None
+                if isinstance(payload, dict):
+                    original_model = payload.get("model")
+                    if isinstance(original_model, str) and original_model:
+                        headers[ORIGINAL_MODEL_HEADER] = original_model
+                    payload["model"] = relay._served_model
+                    body = json.dumps(payload).encode("utf-8")
             headers["Authorization"] = f"Bearer {relay._api_key}"
             headers[EPISODE_HEADER] = episode
-            headers[ATTEMPT_HEADER] = str(attempt)
+            headers[ATTEMPT_ID_HEADER] = attempt_id
+            headers[ATTEMPT_HEADER] = attempt_id
             headers[CALL_SEQ_HEADER] = str(seq)
             headers["Content-Length"] = str(len(body))
             connection_type = (
@@ -467,16 +498,17 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                 target.hostname, target.port, timeout=relay._timeout
             )
             if relay._url_mode == "path":
-                upstream_path = f"{target.path}/fi/{quote(str(episode), safe='')}/{attempt}/v1{path[len(_PREFIX) :]}"
+                upstream_path = f"{target.path}/fi/{quote(str(episode), safe='')}/{quote(attempt_id, safe='')}/v1{path[len(_PREFIX) :]}"
             elif relay._episode_path_routing:
                 upstream_base = (
                     target.path[: -len(_PREFIX)]
                     if target.path == _PREFIX or target.path.endswith(_PREFIX)
                     else target.path
                 )
-                upstream_path = f"{upstream_base}/policy/{quote(episode, safe='-._~')}/{attempt}{path}"
+                upstream_path = f"{upstream_base}/policy/{quote(episode, safe='-._~')}/{quote(attempt_id, safe='')}{path}"
             else:
                 upstream_path = target.path + path[len(_PREFIX) :]
+            relay.count_attempt(episode, attempt_id)
             try:
                 upstream.request(
                     self.command,
@@ -490,7 +522,7 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                 self._refuse(502, "policy_unreachable", "the trainer's endpoint could not be reached")
                 return
             if 200 <= answer.status < 300:
-                relay.count(episode, attempt)
+                relay.count(episode, attempt_id)
             try:
                 self.send_response(answer.status, answer.reason)
                 for key, value in answer.getheaders():
@@ -526,8 +558,10 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
 
 __all__ = [
     "ATTEMPT_HEADER",
+    "ATTEMPT_ID_HEADER",
     "CALL_SEQ_HEADER",
     "EPISODE_HEADER",
+    "ORIGINAL_MODEL_HEADER",
     "PolicyRelay",
     "is_non_policy_llm_env",
     "strip_non_policy_llm_env",

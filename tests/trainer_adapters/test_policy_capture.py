@@ -186,21 +186,25 @@ def test_policy_capture_proxy_rewrites_model_injects_logprobs_and_records_tokens
 
             assert rows[0] == {
                 "episode_id": "ep-1",
+                "attempt_id": "2",
                 "attempt": 2,
                 "call_seq": 1,
                 "prompt_token_ids": [1, 2, 3],
                 "completion_token_ids": [4, 5],
                 "logprobs": [-0.1, -0.4],
                 "model": "Qwen/Qwen2.5-3B-Instruct",
+                "original_model": "gpt-4o",
             }
             assert rows[1] == {
                 "episode_id": "ep-2",
+                "attempt_id": "3",
                 "attempt": 3,
                 "call_seq": 1,
                 "prompt_token_ids": [1, 2, 3],
                 "completion_token_ids": [4, 5],
                 "logprobs": [-0.1, -0.4],
                 "model": "Qwen/Qwen2.5-3B-Instruct",
+                "original_model": "claude-3-5-sonnet",
             }
 
         jsonl_lines = [json.loads(line) for line in log_file.read_text().splitlines()]
@@ -311,9 +315,16 @@ def test_build_grpo_batch_joins_winning_attempt_drops_none_and_groups_by_task() 
     assert ep1["attempt"] == 2
     assert ep1["reward"] == 1.0
     assert [c["call_seq"] for c in ep1["calls"]] == [1, 2]
+    assert len(ep1["turns"]) == 2
+    assert ep1["turns"][0]["prompt_token_ids"] == [1, 2]
+    assert ep1["turns"][0]["completion_token_ids"] == [4, 5]
+    assert ep1["turns"][0]["logprobs"] == [-0.1, -0.1]
+    assert ep1["turns"][1]["prompt_token_ids"] == [1, 2, 3]
+    assert ep1["turns"][1]["completion_token_ids"] == [6, 7]
+    assert ep1["turns"][1]["logprobs"] == [-0.2, -0.3]
     assert ep1["prompt_token_ids"] == [1, 2]
-    assert ep1["completion_token_ids"] == [4, 5, 6, 7]
-    assert ep1["logprobs"] == [-0.1, -0.1, -0.2, -0.3]
+    assert ep1["completion_token_ids"] == [4, 5]
+    assert ep1["logprobs"] == [-0.1, -0.1]
 
     assert [s["episode_id"] for s in batch["task-b"]] == ["ep-4"]
 
@@ -366,16 +377,17 @@ def test_make_path_b_rollout_func_returns_aligned_columns(monkeypatch) -> None:
             rollout_func = make_path_b_rollout_func(
                 "retail@base",
                 proxy=proxy,
-                policy_base_url=proxy.url,
+                policy_base_url="https://tunnel.example/v1",
                 trials=2,
                 poll_interval=0.0,
             )
             out = rollout_func(["t1"], None)
             assert out == {
-                "prompt_ids": [[1, 2, 3]],
-                "completion_ids": [[4, 5]],
-                "logprobs": [[-0.1, -0.4]],
-                "rewards": [1.0],
+                "prompt_ids": [[1, 2, 3], []],
+                "completion_ids": [[4, 5], []],
+                "logprobs": [[-0.1, -0.4], []],
+                "rewards": [1.0, 0.0],
+                "masks": [1, 0],
             }
     finally:
         vllm.shutdown()
