@@ -1033,6 +1033,11 @@ def _is_live_site_environment(contract: AgentContract, job: Any) -> bool:
         return True
     meta = getattr(job, "metadata", None)
     if isinstance(meta, Mapping):
+        remote_browser = meta.get("remote_browser")
+        if remote_browser is not None and (
+            not isinstance(remote_browser, Mapping) or bool(remote_browser)
+        ):
+            return True
         allowed = meta.get("browser_allowed_sites")
         sim = meta.get("simulated_sites") or []
         sim_hosts = {
@@ -1046,6 +1051,8 @@ def _is_live_site_environment(contract: AgentContract, job: Any) -> bool:
             if str(host).strip()
         ):
             return True
+    elif getattr(meta, "remote_browser", None) is not None:
+        return True
     return False
 
 

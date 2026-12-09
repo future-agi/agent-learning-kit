@@ -2676,6 +2676,8 @@ class BrowserSession:
         return self._proxy
 
     def is_alive(self) -> bool:
+        if self.is_remote:
+            return self._transport is not None and not self._transport.is_closed
         return (
             self._proc is not None
             and self._proc.poll() is None
@@ -2688,7 +2690,56 @@ class BrowserSession:
         if self._proxy is not None:
             self._proxy.set_recorder(recorder)
 
+    def _attach_proxy(self, *, remote: bool) -> None:
+        assert self._transport is not None
+        rebind_kwargs: dict[str, Any] = {
+            "active_context_id": lambda: self._context_id,
+            "protected_session_id": lambda: self._session_id,
+            "protected_target_id": lambda: self._target_id,
+        }
+        if not remote:
+            rebind_kwargs["downloads_dir"] = self.downloads_dir
+            rebind_kwargs["workspace_dir"] = self.workspace_dir
+        if self._external_proxy is not None:
+            self._external_proxy.rebind(self._transport, **rebind_kwargs)
+            self._proxy = self._external_proxy
+        elif self._proxy is not None:
+            self._proxy.rebind(self._transport, **rebind_kwargs)
+        else:
+            self._proxy = CdpProxy(
+                self._transport,
+                action_log=self._action_log,
+                recorder=self._recorder,
+                active_context_id=lambda: self._context_id,
+                protected_session_id=lambda: self._session_id,
+                protected_target_id=lambda: self._target_id,
+                downloads_dir=None if remote else self.downloads_dir,
+                workspace_dir=None if remote else self.workspace_dir,
+                on_attach=self._on_attach,
+            )
+            self._proxy.start()
+
+    def _start_remote(self) -> None:
+        assert self._transport_factory is not None
+        if self._transport is not None:
+            if self.is_alive():
+                return
+            # Clean up stale/closed remote transport before provisioning a fresh one.
+            self.close()
+        try:
+            self._transport = self._transport_factory()
+            self._await_pipe(timeout=self._start_timeout)
+            self._enable_target_discovery()
+            self._create_isolated_context()
+            self._attach_proxy(remote=True)
+        except BaseException:
+            self.close()
+            raise
+
     def start(self) -> None:
+        if self.is_remote:
+            self._start_remote()
+            return
         if self._proc is not None:
             if self.is_alive():
                 return
@@ -2886,29 +2937,7 @@ class BrowserSession:
             self._configure_browser_downloads()
             self._enable_target_discovery()
             self._create_isolated_context()
-            if self._external_proxy is not None:
-                self._external_proxy.rebind(
-                    self._transport,
-                    active_context_id=lambda: self._context_id,
-                    protected_session_id=lambda: self._session_id,
-                    protected_target_id=lambda: self._target_id,
-                    downloads_dir=self.downloads_dir,
-                    workspace_dir=self.workspace_dir,
-                )
-                self._proxy = self._external_proxy
-            else:
-                self._proxy = CdpProxy(
-                    self._transport,
-                    action_log=self._action_log,
-                    recorder=self._recorder,
-                    active_context_id=lambda: self._context_id,
-                    protected_session_id=lambda: self._session_id,
-                    protected_target_id=lambda: self._target_id,
-                    downloads_dir=self.downloads_dir,
-                    workspace_dir=self.workspace_dir,
-                    on_attach=self._on_attach,
-                )
-                self._proxy.start()
+            self._attach_proxy(remote=False)
         except BaseException:
             self.close()
             raise
@@ -2921,12 +2950,22 @@ class BrowserSession:
                 raise RuntimeError(
                     f"alk-chromium exited early with code {self._proc.returncode}"
                 )
+            if self.is_remote and (
+                self._transport is None or self._transport.is_closed
+            ):
+                raise ConnectionError("remote CDP transport closed during startup")
             try:
                 assert self._transport is not None
                 self._transport.call("Browser.getVersion", timeout=2.0)
                 return
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
+                if self.is_remote and (
+                    self._transport is None or self._transport.is_closed
+                ):
+                    raise ConnectionError(
+                        f"remote CDP transport closed during startup: {exc}"
+                    ) from exc
                 time.sleep(0.15)
         raise TimeoutError(
             f"alk-chromium did not answer CDP pipe within {timeout}s ({last_err})"
@@ -2955,29 +2994,75 @@ class BrowserSession:
 
     def _create_isolated_context(self) -> None:
         assert self._transport is not None
-        ctx = self._transport.call(
-            "Target.createBrowserContext", {"disposeOnDetach": False}
-        )
-        self._context_id = str(ctx.get("browserContextId") or "")
-        try:
-            self._transport.call(
-                "Browser.setDownloadBehavior",
-                {
-                    "behavior": "allow",
-                    "browserContextId": self._context_id,
-                    "downloadPath": str(self.downloads_dir),
-                    "eventsEnabled": True,
-                },
-            )
-        except Exception as exc:  # noqa: BLE001
+        use_default_target = False
+        if self.is_remote and not self._isolated_context_supported:
             logger.warning(
-                "Isolated-context Browser.setDownloadBehavior failed: %s", exc
+                "Remote browser provider does not support isolated browser contexts; "
+                "falling back to default_target mode"
             )
-        tgt = self._transport.call(
-            "Target.createTarget",
-            {"url": "about:blank", "browserContextId": self._context_id},
-        )
-        self._target_id = str(tgt.get("targetId") or "")
+            use_default_target = True
+        else:
+            try:
+                ctx = self._transport.call(
+                    "Target.createBrowserContext", {"disposeOnDetach": False}
+                )
+                self._context_id = str(ctx.get("browserContextId") or "")
+                self._context_mode = "isolated"
+            except _CdpProtocolError as exc:
+                if not self.is_remote:
+                    raise
+                logger.warning(
+                    "Remote Target.createBrowserContext refused (%s); "
+                    "falling back to default_target mode",
+                    exc.cdp_error,
+                )
+                use_default_target = True
+
+        if use_default_target:
+            self._context_id = None
+            self._context_mode = "default_target"
+            targets = (
+                self._transport.call("Target.getTargets").get("targetInfos") or []
+            )
+            page_target = next(
+                (
+                    info
+                    for info in targets
+                    if isinstance(info, Mapping)
+                    and info.get("type") == "page"
+                    and info.get("targetId")
+                ),
+                None,
+            )
+            if page_target is not None:
+                self._target_id = str(page_target.get("targetId") or "")
+            else:
+                tgt = self._transport.call(
+                    "Target.createTarget", {"url": "about:blank"}
+                )
+                self._target_id = str(tgt.get("targetId") or "")
+        else:
+            if not self.is_remote:
+                try:
+                    self._transport.call(
+                        "Browser.setDownloadBehavior",
+                        {
+                            "behavior": "allow",
+                            "browserContextId": self._context_id,
+                            "downloadPath": str(self.downloads_dir),
+                            "eventsEnabled": True,
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Isolated-context Browser.setDownloadBehavior failed: %s", exc
+                    )
+            tgt = self._transport.call(
+                "Target.createTarget",
+                {"url": "about:blank", "browserContextId": self._context_id},
+            )
+            self._target_id = str(tgt.get("targetId") or "")
+
         attached = self._transport.call(
             "Target.attachToTarget", {"targetId": self._target_id, "flatten": True}
         )
@@ -4910,8 +4995,136 @@ class BrowserSession:
             bytes(stale) if isinstance(stale, (bytes, bytearray)) else None
         )
 
+    def _clear_scenario_state_local(self) -> None:
+        """Clear in-memory per-scenario bookkeeping without assuming the transport is alive."""
+        self._ipt_script_id = None
+        self._ipt_manifest = None
+        self._perturbation_script_ids.clear()
+        self._perturbation_script_sources.clear()
+        self._storage_seed_script_id = None
+        self._stale_frame = None
+        self._injected_markers.clear()
+        self._isolated_world_id = None
+        with self._perturbation_lock:
+            self._perturbation_ledger.clear()
+            self._perturbation_events.clear()
+        with self._fetch_fault_lock:
+            self._fetch_faults.clear()
+            self._fired_fetch_faults.clear()
+        self._modal_binding_registered = False
+        self._modal_binding_name = f"{_MODAL_DISMISS_BINDING}_{secrets.token_hex(8)}"
+
+    def _reset_remote(self) -> None:
+        """Per-scenario reset for remote CDP browser sessions."""
+        if self._on_reset is not None:
+            self._clear_scenario_state_local()
+            if self._proxy is not None:
+                self._proxy.clear_buffers()
+                self._proxy.release()
+            old_transport = self._transport
+            self._transport = None
+            if old_transport is not None:
+                if self._binding_listener_attached:
+                    old_transport.remove_listener(self._on_binding_called)
+                    self._binding_listener_attached = False
+                if self._fetch_listener_attached:
+                    old_transport.remove_listener(self._on_fetch_paused)
+                    self._fetch_listener_attached = False
+                old_transport.close()
+            self._context_id = None
+            self._target_id = None
+            self._session_id = None
+            try:
+                self._transport = self._on_reset()
+                self._await_pipe(timeout=self._start_timeout)
+                self._enable_target_discovery()
+                self._create_isolated_context()
+                self._attach_proxy(remote=True)
+            except BaseException:
+                self.close()
+                raise
+            return
+
+        if not self.is_alive():
+            self.close()
+            self.start()
+            return
+
+        try:
+            self._remove_ipt_script()
+            self._remove_perturbation_scripts()
+            self._clear_fetch_faults()
+            self._stale_frame = None
+            self._injected_markers.clear()
+            with self._perturbation_lock:
+                self._perturbation_ledger.clear()
+                self._perturbation_events.clear()
+            self._modal_binding_registered = False
+            self._modal_binding_name = f"{_MODAL_DISMISS_BINDING}_{secrets.token_hex(8)}"
+            if self._context_id:
+                self._clear_default_context()
+            if self._proxy is not None:
+                self._proxy.clear_buffers()
+            if self._transport is not None:
+                for reset_method, reset_params in (
+                    (
+                        "Target.setAutoAttach",
+                        {
+                            "autoAttach": False,
+                            "waitForDebuggerOnStart": False,
+                            "flatten": True,
+                        },
+                    ),
+                    ("Fetch.disable", {}),
+                ):
+                    try:
+                        self._transport.call(reset_method, reset_params, timeout=3.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._enable_target_discovery()
+            old_ctx = self._context_id
+            if self._transport is not None and old_ctx:
+                try:
+                    self._transport.call(
+                        "Target.disposeBrowserContext", {"browserContextId": old_ctx}
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Target.disposeBrowserContext failed: %s", exc)
+                self._context_id = None
+                self._target_id = None
+                self._session_id = None
+                self._isolated_world_id = None
+                self._create_isolated_context()
+            elif self._transport is not None and self._session_id:
+                for method, params in (
+                    ("Network.clearBrowserCookies", {}),
+                    ("Network.clearBrowserCache", {}),
+                    ("Page.navigate", {"url": "about:blank"}),
+                ):
+                    try:
+                        self._transport.call(
+                            method, params, session_id=self._session_id, timeout=3.0
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._isolated_world_id = None
+                self._apply_storage_state()
+        except (RuntimeError, OSError) as exc:
+            if not self.is_alive() or isinstance(exc, (ConnectionError, BrokenPipeError)):
+                logger.warning(
+                    "Remote CDP transport closed during reset; reconnecting via start(): %s",
+                    exc,
+                )
+                self.close()
+                self.start()
+            else:
+                raise
+
     def reset(self) -> None:
         """Zero-bleed per-scenario reset: respawn dead browser, flush door, clear default context + extra targets, rotate isolated BrowserContext."""
+        if self.is_remote:
+            self._reset_remote()
+            return
         if not self.is_alive():
             self.close()
             self.start()
@@ -4982,10 +5195,12 @@ class BrowserSession:
 
     def environment(self) -> dict[str, str]:
         """Single canonical CDP env var (``ALK_BROWSER_CDP_URL``); never exports Chromium binary path."""
-        return {
+        env = {
             "ALK_BROWSER_CDP_URL": self.proxy.authed_http_url,
-            "ALK_BROWSER_DOWNLOADS": str(self.downloads_dir),
         }
+        if not self.is_remote:
+            env["ALK_BROWSER_DOWNLOADS"] = str(self.downloads_dir)
+        return env
 
     def close(self) -> None:
         if self._proxy is not None:
@@ -4998,12 +5213,17 @@ class BrowserSession:
             if self._binding_listener_attached:
                 self._transport.remove_listener(self._on_binding_called)
                 self._binding_listener_attached = False
+            if self._fetch_listener_attached:
+                self._transport.remove_listener(self._on_fetch_paused)
+                self._fetch_listener_attached = False
             self._modal_binding_registered = False
             self._modal_binding_name = f"{_MODAL_DISMISS_BINDING}_{secrets.token_hex(8)}"
             self._transport.close()
             self._transport = None
-        _kill_process_group(self._proc)
-        self._proc = None
+        if self._proc is not None:
+            _kill_process_group(self._proc)
+            self._proc = None
         self._context_id = None
         self._target_id = None
         self._session_id = None
+        self._isolated_world_id = None

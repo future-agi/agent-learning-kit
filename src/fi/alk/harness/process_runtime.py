@@ -1351,15 +1351,17 @@ def select_process_secrets(
     preflight_bundle`'s own `secret_refs` argument uses, so a caller that already ran preflight
     has this for free.
 
-    `SecretPurpose.SOURCE_CHECKOUT` and `SecretPurpose.SIMULATOR_PROVIDER` are excluded
-    unconditionally. Checkout credentials are gateway-only. Simulator credentials belong to the
-    harness control/caller and must never enter a customer-authored process environment, even if
-    an untrusted or generated bundle attempts to claim that purpose. `SecretPurpose.
-    OBSERVABILITY_EXPORT` is the opposite: the platform owns it and, when
-    `include_observability_export` is true (the process's platform-decided environment holds
-    `FI_SIMULATION_EXPORT`), the process gets it whether or not the bundle claims it
-    (preflight refuses a claim, and a claim that reaches here is dropped). Without a mode it gets
-    none.
+    `SecretPurpose.SOURCE_CHECKOUT`, `SecretPurpose.SIMULATOR_PROVIDER`,
+    `SecretPurpose.POLICY_ENDPOINT`, `SecretPurpose.BROWSER_PROVIDER`, and
+    `SecretPurpose.TARGET_SITE_LOGIN` are excluded unconditionally. Checkout credentials are
+    gateway-only; simulator, trainer policy-endpoint, remote browser provider, and target-site
+    capture login credentials belong to the harness control plane and must never enter a
+    customer-authored process environment, even if an untrusted or generated bundle attempts to
+    claim those purposes. `SecretPurpose.OBSERVABILITY_EXPORT` is the opposite: the platform owns
+    it and, when `include_observability_export` is true (the process's platform-decided
+    environment holds `FI_SIMULATION_EXPORT`), the process gets it whether or not the bundle
+    claims it (preflight refuses a claim, and a claim that reaches here is dropped). Without a
+    mode it gets none.
     """
     claimed = {
         purpose.value
@@ -1370,6 +1372,8 @@ def select_process_secrets(
             SecretPurpose.SIMULATOR_PROVIDER,
             SecretPurpose.OBSERVABILITY_EXPORT,
             SecretPurpose.POLICY_ENDPOINT,
+            SecretPurpose.BROWSER_PROVIDER,
+            SecretPurpose.TARGET_SITE_LOGIN,
         }
     }
     if include_observability_export:

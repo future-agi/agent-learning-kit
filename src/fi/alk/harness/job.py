@@ -16,7 +16,7 @@ import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Iterable, Protocol
+from typing import Any, Iterable, Literal, Protocol
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -413,6 +413,38 @@ class PolicyEndpoint(BaseModel):
         return value
 
 
+class RemoteBrowserProxyMetadata(BaseModel):
+    """Wire shape for ``metadata.remote_browser.proxy``."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    mode: Literal["none", "provider_residential", "byo"] = "none"
+    country: str | None = None
+    url_alias: str | None = None
+
+
+class RemoteBrowserMetadata(BaseModel):
+    """Wire shape for ``metadata.remote_browser`` (PNG capture only).
+
+    Shape-checks at the job boundary with ``extra="forbid"``; runtime parsing and
+    validation live in ``browser_environment.remote_browser_config()``.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    provider: str
+    credential_alias: str | None = None
+    project_id: str | None = None
+    endpoint: str | None = None
+    session_timeout_s: int = 600
+    stealth: Literal["off", "basic", "advanced"] = "basic"
+    verified: bool = False
+    proxy: RemoteBrowserProxyMetadata | None = None
+    solve_captcha: bool = False
+    record_session: bool = True
+    block_heavy_media: bool = True
+
+
 class HarnessJobMetadata(BaseModel):
     """The entries of `HarnessJob.metadata` the SDK reads by name, typed.
 
@@ -439,6 +471,11 @@ class HarnessJobMetadata(BaseModel):
     browser_viewport: dict[str, int] | None = None
     browser_first_page: str | None = None
     surface_works_by: str | None = None
+    browser_egress_policy: (
+        Literal["strict", "top_level_and_subresources", "open_read_only"] | None
+    ) = None
+    browser_allowed_write_patterns: list[str] | None = None
+    remote_browser: RemoteBrowserMetadata | None = None
     # RL path B: the outside trainer's model endpoint the agent's model calls go to; its key rides `secrets.json`
     # under the `policy_endpoint` purpose. Absent on every other run.
     policy_endpoint: PolicyEndpoint | None = None
@@ -905,6 +942,8 @@ __all__ = [
     "HarnessRetryPolicy",
     "HarnessStage",
     "HostedHarnessPort",
+    "RemoteBrowserMetadata",
+    "RemoteBrowserProxyMetadata",
     "RepositorySource",
     "SandboxSecurityPolicy",
     "SourceKind",

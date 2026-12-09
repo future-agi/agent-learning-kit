@@ -137,7 +137,7 @@ ENV PIP_DEFAULT_TIMEOUT=300 \
 RUN --mount=type=cache,target=/root/.cache/uv \
     export UV_LINK_MODE=copy \
     && uv export --frozen --no-dev --no-emit-project \
-      --extra livekit --extra harness-ui --extra harness-stores --extra hosted-tracing \
+      --extra livekit --extra harness-browser --extra harness-ui --extra harness-stores --extra hosted-tracing \
       --extra documents --extra environment-inputs \
       --output-file /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python -r /tmp/alk-requirements.txt \

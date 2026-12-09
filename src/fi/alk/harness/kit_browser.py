@@ -1166,6 +1166,120 @@ class _BrowserStateTracker:
             )
 
 
+def _start_playwright_mcp_sidecar(
+    directory: Path,
+    cdp_url: str,
+    *,
+    tmp_dir: Path | None = None,
+) -> tuple[subprocess.Popen[Any], str, str] | None:
+    """Start a local ``@playwright/mcp`` sidecar pointed at ``cdp_url``.
+
+    Returns ``(proc, mcp_url, target_cdp_url)`` once the sidecar binds its loopback port, or
+    ``None`` when disabled, unavailable, or unable to start.
+    """
+    if not _playwright_mcp_enabled_by_env():
+        return None
+    cmd = _resolve_playwright_mcp_command()
+    if not cmd:
+        return None
+    port = _pick_playwright_mcp_port()
+    target_cdp_url = cdp_url
+    argv = [
+        *cmd,
+        "--port",
+        str(port),
+        "--host",
+        "127.0.0.1",
+        "--cdp-endpoint",
+        target_cdp_url,
+    ]
+    sidecar_home = directory / "playwright-mcp-home"
+    try:
+        sidecar_home.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    sidecar_tmp = tmp_dir if tmp_dir is not None else sidecar_home
+    sidecar_env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": str(sidecar_home),
+        "TMPDIR": str(sidecar_tmp),
+        "NO_PROXY": "127.0.0.1,localhost",
+        "no_proxy": "127.0.0.1,localhost",
+        PLAYWRIGHT_MCP_OWNER_PID_ENV: str(os.getpid()),
+    }
+    log_path = directory / "playwright-mcp.log"
+    preexec_fn = _linux_pdeathsig_preexec()
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stderr": subprocess.STDOUT,
+        "env": sidecar_env,
+        "start_new_session": True,
+    }
+    if preexec_fn is not None:
+        popen_kwargs["preexec_fn"] = preexec_fn
+    proc: subprocess.Popen[Any] | None = None
+    try:
+        with open(log_path, "wb") as log_fh:
+            popen_kwargs["stdout"] = log_fh
+            proc = _SIDECAR_SPAWNER.call(lambda: subprocess.Popen(argv, **popen_kwargs))
+    except OSError as exc:
+        logger.warning(
+            "browser: playwright-mcp sidecar could not be started (%s): %s",
+            argv[0],
+            exc,
+        )
+        return None
+
+    deadline = time.monotonic() + _PLAYWRIGHT_MCP_START_SECONDS
+    bound = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            break
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                bound = True
+                break
+        except OSError:
+            time.sleep(0.05)
+
+    if bound and proc.poll() is None:
+        return proc, f"http://127.0.0.1:{port}/mcp", target_cdp_url
+
+    logger.warning(
+        "browser: playwright-mcp sidecar did not bind 127.0.0.1:%s (exit=%s); continuing without it",
+        port,
+        proc.poll(),
+    )
+    _terminate_sidecar_process(proc)
+    return None
+
+
+def _cdp_environment(
+    cdp_proxy: Any,
+    first_page: str | None = None,
+    mcp_url: str | None = None,
+    *,
+    downloads_dir: Path | str | None = None,
+    adopted_shim: Any | None = None,
+) -> dict[str, str]:
+    """Build the agent environment exposing an authenticated loopback ``CdpProxy``."""
+    cdp_url = cdp_proxy.authed_http_url
+    env: dict[str, str] = {
+        BROWSER_CDP_URL_ENV: cdp_url,
+        "BROWSER_USE_CDP_URL": cdp_url,
+        "CDP_URL": cdp_url,
+    }
+    if downloads_dir is not None:
+        env["ALK_BROWSER_DOWNLOADS"] = str(downloads_dir)
+    if first_page:
+        env["BROWSER_FIRST_PAGE"] = first_page
+    if mcp_url:
+        env[PLAYWRIGHT_MCP_URL_ENV] = mcp_url
+    if adopted_shim is not None:
+        env.update(adopted_shim.environment())
+    return env
+
+
 class KitBrowser:
     """One world's browser, its ``BrowserProxy`` and its authenticated ``CdpProxy`` over
     ``--remote-debugging-pipe``. ``start`` runs a new browser on an empty profile; ``ALK_BROWSER_CDP_URL``
@@ -1326,85 +1440,19 @@ class KitBrowser:
     def _start_playwright_mcp_sidecar(self) -> None:
         if self._session is None or not _playwright_mcp_enabled_by_env():
             return
-        cmd = _resolve_playwright_mcp_command()
-        if not cmd:
-            return
         if self._playwright_mcp_proc is not None:
             self._stop_playwright_mcp_sidecar()
-        port = _pick_playwright_mcp_port()
-        target_cdp_url = self.cdp_url
-        argv = [
-            *cmd,
-            "--port",
-            str(port),
-            "--host",
-            "127.0.0.1",
-            "--cdp-endpoint",
-            target_cdp_url,
-        ]
-        sidecar_home = self.directory / "playwright-mcp-home"
-        try:
-            sidecar_home.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
-        sidecar_tmp = self._temporary if self._temporary is not None else sidecar_home
-        sidecar_env = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "HOME": str(sidecar_home),
-            "TMPDIR": str(sidecar_tmp),
-            "NO_PROXY": "127.0.0.1,localhost",
-            "no_proxy": "127.0.0.1,localhost",
-            PLAYWRIGHT_MCP_OWNER_PID_ENV: str(os.getpid()),
-        }
-        log_path = self.directory / "playwright-mcp.log"
-        preexec_fn = _linux_pdeathsig_preexec()
-        popen_kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stderr": subprocess.STDOUT,
-            "env": sidecar_env,
-            "start_new_session": True,
-        }
-        if preexec_fn is not None:
-            popen_kwargs["preexec_fn"] = preexec_fn
-        proc: subprocess.Popen[Any] | None = None
-        try:
-            with open(log_path, "wb") as log_fh:
-                popen_kwargs["stdout"] = log_fh
-                proc = _SIDECAR_SPAWNER.call(
-                    lambda: subprocess.Popen(argv, **popen_kwargs)
-                )
-        except OSError as exc:
-            logger.warning(
-                "browser: playwright-mcp sidecar could not be started (%s): %s",
-                argv[0],
-                exc,
-            )
-            return
-
-        deadline = time.monotonic() + _PLAYWRIGHT_MCP_START_SECONDS
-        bound = False
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                break
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                    bound = True
-                    break
-            except OSError:
-                time.sleep(0.05)
-
-        if bound and proc.poll() is None:
-            self._playwright_mcp_proc = proc
-            self._playwright_mcp_url = f"http://127.0.0.1:{port}/mcp"
-            self._playwright_mcp_cdp_url = target_cdp_url
-            return
-
-        logger.warning(
-            "browser: playwright-mcp sidecar did not bind 127.0.0.1:%s (exit=%s); continuing without it",
-            port,
-            proc.poll(),
+        started = _start_playwright_mcp_sidecar(
+            self.directory,
+            self.cdp_url,
+            tmp_dir=self._temporary,
         )
-        _terminate_sidecar_process(proc)
+        if started is not None:
+            (
+                self._playwright_mcp_proc,
+                self._playwright_mcp_url,
+                self._playwright_mcp_cdp_url,
+            ) = started
 
     def ensure_playwright_mcp_sidecar(self) -> None:
         """Ensure ``playwright-mcp`` is running and pointed at the current ``self.cdp_url``,
@@ -1429,21 +1477,15 @@ class KitBrowser:
         _terminate_sidecar_process(proc)
 
     def environment(self) -> dict[str, str]:
-        cdp_url = self.cdp_proxy.authed_http_url
-        env = {
-            BROWSER_CDP_URL_ENV: cdp_url,
-            "BROWSER_USE_CDP_URL": cdp_url,
-            "CDP_URL": cdp_url,
-        }
-        if self._session is not None:
-            env["ALK_BROWSER_DOWNLOADS"] = str(self._session.downloads_dir)
-        if self._first_page:
-            env["BROWSER_FIRST_PAGE"] = self._first_page
-        if self._playwright_mcp_url:
-            env[PLAYWRIGHT_MCP_URL_ENV] = self._playwright_mcp_url
-        if self._adopted_shim is not None:
-            env.update(self._adopted_shim.environment())
-        return env
+        return _cdp_environment(
+            self.cdp_proxy,
+            self._first_page,
+            self._playwright_mcp_url,
+            downloads_dir=(
+                self._session.downloads_dir if self._session is not None else None
+            ),
+            adopted_shim=self._adopted_shim,
+        )
 
     def set_routes(
         self,

@@ -547,11 +547,14 @@ def _verify_secret_purposes(
 ) -> None:
     """§2b: both directions, scoped to `target_provider` only — `source_checkout` and any other
     gateway-only purpose never crosses into the guest (§0 step 3) and has nothing to claim here."""
-    # Credentials only the harness holds: the simulator's, the trace exporter's, and the trainer's (RL path B).
+    # Credentials only the harness holds: the simulator's, the trace exporter's,
+    # the trainer's (RL path B), remote browser providers, and capture site logins.
     for purpose in (
         SecretPurpose.SIMULATOR_PROVIDER,
         SecretPurpose.OBSERVABILITY_EXPORT,
         SecretPurpose.POLICY_ENDPOINT,
+        SecretPurpose.BROWSER_PROVIDER,
+        SecretPurpose.TARGET_SITE_LOGIN,
     ):
         claimants = [
             process.name

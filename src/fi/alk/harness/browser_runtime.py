@@ -407,6 +407,8 @@ def browser_started(context: SpawnContext) -> bool:
     cfg = getattr(context, "surface_config", None)
     if cfg is not None and (cfg.has_desktop or cfg.local_world):
         return True
+    if cfg is not None and cfg.remote is not None and context.needs_browser:
+        return True
     return has_browser_sites(context) and context.needs_browser
 
 
@@ -498,6 +500,7 @@ def world_browser_environment(
         if (cfg is not None and cfg.local_world)
         else ()
     )
+    is_remote = cfg is not None and cfg.remote is not None
     browser = context.browsers.get(world_index)
     if browser is None:
         database = next(
@@ -505,15 +508,25 @@ def world_browser_environment(
         )
         log = PostgresLog(database.address) if database is not None else None
         if log is None:
-            logger.warning(
-                "browser: the world has no postgres endpoint to hold its action log; the browser's refused sites are "
-                "refused but not recorded"
-            )
-        make = context.browser_factory or (
-            kit_browser_factory(context, allow_local_world_ports=local_ports)
-            if local_ports
-            else kit_browser_factory(context)
-        )
+            if is_remote:
+                logger.info(
+                    "browser: the world has no postgres endpoint; remote browser refusals are recorded in the in-memory refusal ledger"
+                )
+            else:
+                logger.warning(
+                    "browser: the world has no postgres endpoint to hold its action log; the browser's refused sites are "
+                    "refused but not recorded"
+                )
+        if context.browser_factory is not None:
+            make = context.browser_factory
+        elif is_remote:
+            from .remote_kit_browser import remote_browser_factory
+
+            make = remote_browser_factory(context)
+        elif local_ports:
+            make = kit_browser_factory(context, allow_local_world_ports=local_ports)
+        else:
+            make = kit_browser_factory(context)
         try:
             browser = make(world_index, log)
         except OSError as exc:
@@ -539,6 +552,8 @@ def world_browser_environment(
     except (OSError, RuntimeError) as exc:
         from .process_runtime import ProcessRuntimeError
 
+        if isinstance(exc, ProcessRuntimeError):
+            raise
         raise ProcessRuntimeError(
             "browser",
             "spawn_failed",

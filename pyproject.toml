@@ -120,6 +120,10 @@ harness-ui = [
 harness-stores = [
   "psycopg[binary]>=3.2",
 ]
+# Browser CDP proxy and remote WebSocket transport (`CdpProxy`, `CdpWebSocketTransport`).
+harness-browser = [
+  "aiohttp>=3.10",
+]
 # What a design job parses uploaded documents with, in a sandboxed child process: both pure Python.
 # DOCX is read with the standard library, which avoids python-docx's compiled lxml.
 documents = [
