@@ -379,6 +379,45 @@ def _worker_parents(
     return parent_of
 
 
+def _norm_prompt(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _span_covered_by_workers(
+    part: Mapping[str, Any], worker_spans: Mapping[str, list[tuple[int, int]]]
+) -> bool:
+    path = str(part.get("path") or "").strip()
+    start = part.get("start_line")
+    end = part.get("end_line")
+    if (
+        not path
+        or not isinstance(start, int)
+        or not isinstance(end, int)
+        or isinstance(start, bool)
+        or isinstance(end, bool)
+    ):
+        return False
+    spans = worker_spans.get(path)
+    if not spans:
+        return False
+    return any(ws <= start and end <= we for ws, we in spans)
+
+
+def _text_covered_by_workers(text: str, worker_norms: Sequence[str]) -> bool:
+    norm = _norm_prompt(text)
+    if not norm or not worker_norms:
+        return False
+    if any(norm == wn or (len(norm) >= 16 and norm in wn) for wn in worker_norms):
+        return True
+    rem = norm
+    matched_any = False
+    for wn in sorted(worker_norms, key=len, reverse=True):
+        if len(wn) >= 16 and wn in rem:
+            rem = rem.replace(wn, " ")
+            matched_any = True
+    return matched_any and len(re.sub(r"[^a-z0-9]+", "", rem)) < 20
+
+
 def _worker_units(
     contract: Mapping[str, Any],
     workers: list[Mapping[str, Any]],
@@ -389,6 +428,7 @@ def _worker_units(
     ids = _UnitIds(MAIN_UNIT_ID)
     id_map: dict[str, str] = {}
     name_to_id: dict[str, str] = {}
+    worker_spans: dict[str, list[tuple[int, int]]] = {}
     for index, worker in enumerate(workers, 1):
         raw_id = str(worker["id"]).strip()
         unit_id = ids.take(raw_id, fallback=f"worker_{index}")
@@ -396,9 +436,23 @@ def _worker_units(
         worker_name = str(worker.get("name") or "").strip()
         if worker_name:
             name_to_id[worker_name] = unit_id
+        for pf in worker.get("prompt_from") or ():
+            if not isinstance(pf, Mapping):
+                continue
+            p_path = str(pf.get("path") or "").strip()
+            p_start = pf.get("start_line")
+            p_end = pf.get("end_line")
+            if (
+                p_path
+                and isinstance(p_start, int)
+                and isinstance(p_end, int)
+                and not isinstance(p_start, bool)
+                and not isinstance(p_end, bool)
+            ):
+                worker_spans.setdefault(p_path, []).append((p_start, p_end))
 
     worker_prompt_parts: dict[str, list[str]] = {}
-    coord_parts: list[str] = []
+    untagged_parts: list[tuple[Mapping[str, Any], str]] = []
     for part in prompt_parts:
         cleaned_part = _clean_prompt_text(part.get("text"))
         if not cleaned_part:
@@ -407,16 +461,58 @@ def _worker_units(
         if resolved_worker and resolved_worker != MAIN_UNIT_ID:
             worker_prompt_parts.setdefault(resolved_worker, []).append(cleaned_part)
         else:
-            coord_parts.append(cleaned_part)
+            untagged_parts.append((part, cleaned_part))
 
-    coord_instructions = (
-        "\n\n".join(coord_parts)
-        if coord_parts
-        else _clean_prompt_text(contract.get("system_prompt_excerpt"))
+    worker_instructions_by_id: dict[str, str | None] = {}
+    worker_norms: list[str] = []
+    for worker in workers:
+        unit_id = id_map[str(worker["id"]).strip()]
+        w_instructions = _clean_prompt_text(worker.get("instructions"))
+        if not w_instructions and unit_id in worker_prompt_parts:
+            w_instructions = "\n\n".join(worker_prompt_parts[unit_id])
+        worker_instructions_by_id[unit_id] = w_instructions
+        if w_instructions:
+            worker_norms.append(_norm_prompt(w_instructions))
+
+    coord_parts = [
+        cleaned_part
+        for part, cleaned_part in untagged_parts
+        if not _span_covered_by_workers(part, worker_spans)
+        and not _text_covered_by_workers(cleaned_part, worker_norms)
+    ]
+
+    raw_prompt_from = [
+        one for one in (contract.get("system_prompt_from") or []) if isinstance(one, Mapping)
+    ]
+    all_prompt_from_covered = bool(raw_prompt_from) and all(
+        bool(
+            (resolved := _resolve_unit(part.get("worker_id"), id_map, name_to_id))
+            and resolved != MAIN_UNIT_ID
+        )
+        or _span_covered_by_workers(part, worker_spans)
+        or (
+            isinstance(part.get("text"), str)
+            and bool(cleaned := _clean_prompt_text(part.get("text")))
+            and _text_covered_by_workers(cleaned, worker_norms)
+        )
+        for part in raw_prompt_from
     )
+
+    excerpt = _clean_prompt_text(contract.get("system_prompt_excerpt"))
+    had_root_prompt = bool(raw_prompt_from or excerpt)
+    if coord_parts:
+        coord_instructions: str | None = "\n\n".join(coord_parts)
+    elif all_prompt_from_covered:
+        coord_instructions = None
+    else:
+        coord_instructions = (
+            None if excerpt and _text_covered_by_workers(excerpt, worker_norms) else excerpt
+        )
+
     worker_owned_tools = {
         name for worker in workers for name in (worker.get("tools") or ()) if name in tool_set
     }
+    coord_tools = [name for name in tool_names if name not in worker_owned_tools]
     parent_of = _worker_parents(workers, id_map, name_to_id)
     children_by_parent: dict[str, list[str]] = {}
     top_level: list[str] = []
@@ -427,24 +523,48 @@ def _worker_units(
         else:
             top_level.append(unit_id)
 
+    transitions_to_main = any(
+        str(target or "").strip() == MAIN_UNIT_ID
+        for worker in workers
+        for target in (worker.get("transitions") or ())
+    )
+    emit_main = (
+        bool(coord_instructions or coord_tools)
+        or transitions_to_main
+        or not had_root_prompt
+    )
+    agent_root_name = str(contract.get("agent") or "").strip()
+    root_aliases = {MAIN_UNIT_ID}
+    if agent_root_name:
+        root_aliases.add(agent_root_name)
+
     declared = bool(parent_of)
-    units: list[dict[str, Any]] = [
-        {
-            "id": MAIN_UNIT_ID,
-            "shape": "flow_node",
-            "instructions": coord_instructions,
-            "tools": [name for name in tool_names if name not in worker_owned_tools],
-            "transitions": top_level,
-        }
-    ]
+    units: list[dict[str, Any]] = []
+    if emit_main:
+        units.append(
+            {
+                "id": MAIN_UNIT_ID,
+                "shape": "flow_node",
+                "instructions": coord_instructions,
+                "tools": coord_tools,
+                "transitions": top_level,
+            }
+        )
     for worker in workers:
         unit_id = id_map[str(worker["id"]).strip()]
-        w_instructions = _clean_prompt_text(worker.get("instructions"))
-        if not w_instructions and unit_id in worker_prompt_parts:
-            w_instructions = "\n\n".join(worker_prompt_parts[unit_id])
-        explicit = [
-            _resolve_unit(target, id_map, name_to_id) for target in (worker.get("transitions") or ())
-        ]
+        w_instructions = worker_instructions_by_id[unit_id]
+        explicit: list[str | None] = []
+        for raw_target in worker.get("transitions") or ():
+            resolved = _resolve_unit(raw_target, id_map, name_to_id)
+            if (
+                resolved is None
+                and emit_main
+                and str(raw_target or "").strip() in root_aliases
+            ):
+                resolved = MAIN_UNIT_ID
+            if resolved == MAIN_UNIT_ID and not emit_main:
+                resolved = None
+            explicit.append(resolved)
         w_transitions = [
             target
             for target in dict.fromkeys([*children_by_parent.get(unit_id, ()), *explicit])

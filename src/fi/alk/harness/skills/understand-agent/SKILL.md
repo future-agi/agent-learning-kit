@@ -71,7 +71,11 @@ Find, in roughly this order:
    `process` to the name of that process in the environment; leave it empty for a worker that runs
    inside the app's one process. Also record each worker's own prompt lines in `prompt_from` (or
    `instructions` if built dynamically), its `parent` worker `id` when nested under another worker,
-   and `transitions` naming downstream workers it hands off to.
+   and `transitions` naming downstream workers it hands off to. Keep the root coordinator in
+   `system_prompt_from` and only its delegated/child agents in `workers`; if all agents are peer
+   handoff or crew members with no separate coordinator prompt, put each member in `workers` with
+   its own `prompt_from` and avoid repeating those same lines in `system_prompt_from` (or tag each
+   repeated slice with its `worker_id`).
 
 2. **Argument names and types.** Read the signature. An argument declared as a list is a
    different tool from one declared as a single value, and an environment built on the wrong one

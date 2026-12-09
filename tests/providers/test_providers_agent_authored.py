@@ -592,6 +592,178 @@ def test_multi_part_system_prompt_from_emits_prompt_chain(tmp_path: Path) -> Non
     assert multi_agent["behaviour"][1]["tools"] == ["issue_refund"]
 
 
+def test_workers_omit_duplicate_main_when_root_and_peers_are_in_workers(
+    tmp_path: Path,
+) -> None:
+    """OpenAI Agents SDK / handoff pattern: every agent is listed in `workers`, and
+    `system_prompt_from` also cites their lines — do not emit a duplicate `main` unit."""
+    from fi.alk.harness.tools import _copy_prompt
+
+    (tmp_path / "main.py").write_text(
+        'TRIAGE = """You are a helpful triaging agent that delegates requests."""\n'
+        'FAQ = """You are an FAQ agent answering baggage and Wi-Fi questions."""\n'
+        'SEAT = """You are a seat booking agent updating customer seat assignments."""\n',
+        encoding="utf-8",
+    )
+    contract = AgentContract.model_validate(
+        {
+            "agent": "customer_service",
+            "tools": [{"name": "faq_lookup_tool"}, {"name": "update_seat"}],
+            "system_prompt_from": [
+                {"path": "main.py", "start_line": 1, "end_line": 1, "label": "triage"},
+                {"path": "main.py", "start_line": 2, "end_line": 2, "label": "faq"},
+                {"path": "main.py", "start_line": 3, "end_line": 3, "label": "seat"},
+            ],
+            "workers": [
+                {
+                    "id": "triage_agent",
+                    "prompt_from": [{"path": "main.py", "start_line": 1, "end_line": 1}],
+                    "transitions": ["faq_agent", "seat_booking_agent"],
+                },
+                {
+                    "id": "faq_agent",
+                    "tools": ["faq_lookup_tool"],
+                    "prompt_from": [{"path": "main.py", "start_line": 2, "end_line": 2}],
+                    "transitions": ["triage_agent"],
+                },
+                {
+                    "id": "seat_booking_agent",
+                    "tools": ["update_seat"],
+                    "prompt_from": [{"path": "main.py", "start_line": 3, "end_line": 3}],
+                    "transitions": ["triage_agent"],
+                },
+            ],
+        }
+    )
+    assert _copy_prompt(contract, tmp_path) == []
+    agent = build_authored_agent(contract.model_dump(mode="json"))
+
+    assert agent["gaps"] == []
+    assert [u["id"] for u in agent["behaviour"]] == [
+        "triage_agent",
+        "faq_agent",
+        "seat_booking_agent",
+    ]
+    assert agent["behaviour"][0]["transitions"] == ["faq_agent", "seat_booking_agent"]
+    assert agent["behaviour"][1]["transitions"] == ["triage_agent"]
+    assert agent["behaviour"][1]["tools"] == ["faq_lookup_tool"]
+    assert agent["behaviour"][2]["tools"] == ["update_seat"]
+    assert agent["setup_hash"] == compute_setup_hash(agent)
+
+
+def test_single_llm_worker_does_not_duplicate_into_main(tmp_path: Path) -> None:
+    """Google ADK deterministic workflow + 1 LLM sub-agent: `system_prompt_from` cites
+    the exact same lines as the sole worker — keep only the worker unit."""
+    from fi.alk.harness.tools import _copy_prompt
+
+    (tmp_path / "agent.py").write_text(
+        'REVIEW = """You are an expense review agent checking reports over $100."""\n',
+        encoding="utf-8",
+    )
+    contract = AgentContract.model_validate(
+        {
+            "agent": "ambient_expense_agent",
+            "tools": [{"name": "emit_expense_alert"}],
+            "system_prompt_from": [{"path": "agent.py", "start_line": 1, "end_line": 1}],
+            "workers": [
+                {
+                    "id": "review_agent",
+                    "tools": ["emit_expense_alert"],
+                    "prompt_from": [{"path": "agent.py", "start_line": 1, "end_line": 1}],
+                }
+            ],
+        }
+    )
+    assert _copy_prompt(contract, tmp_path) == []
+    agent = build_authored_agent(contract.model_dump(mode="json"))
+
+    assert agent["behaviour"] == [
+        {
+            "id": "review_agent",
+            "shape": "flow_node",
+            "instructions": "You are an expense review agent checking reports over $100.",
+            "tools": ["emit_expense_alert"],
+            "transitions": [],
+        }
+    ]
+    assert agent["gaps"] == ["flow_not_described"]
+
+
+def test_crew_strips_duplicated_agents_yaml_and_keeps_distinct_tasks_yaml(
+    tmp_path: Path,
+) -> None:
+    """CrewAI pattern: `system_prompt_from` cites whole `agents.yaml` + `tasks.yaml`
+    while workers cite individual entries in `agents.yaml` — drop the duplicate
+    `agents.yaml` slice from `main` while keeping `tasks.yaml`."""
+    from fi.alk.harness.tools import _copy_prompt
+
+    (tmp_path / "agents.yaml").write_text(
+        "analyst:\n  role: Financial Analyst analyzing quarterly filings.\n"
+        "advisor:\n  role: Investment Advisor writing stock recommendations.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tasks.yaml").write_text(
+        "analyze:\n  description: Analyze the latest 10-K report thoroughly.\n",
+        encoding="utf-8",
+    )
+    contract = AgentContract.model_validate(
+        {
+            "agent": "stock_analysis",
+            "system_prompt_from": [
+                {"path": "agents.yaml", "start_line": 1, "end_line": 4, "label": "agents"},
+                {"path": "tasks.yaml", "start_line": 1, "end_line": 2, "label": "tasks"},
+            ],
+            "workers": [
+                {
+                    "id": "analyst",
+                    "prompt_from": [{"path": "agents.yaml", "start_line": 1, "end_line": 2}],
+                    "transitions": ["advisor"],
+                },
+                {
+                    "id": "advisor",
+                    "prompt_from": [{"path": "agents.yaml", "start_line": 3, "end_line": 4}],
+                },
+            ],
+        }
+    )
+    assert _copy_prompt(contract, tmp_path) == []
+    agent = build_authored_agent(contract.model_dump(mode="json"))
+
+    assert [u["id"] for u in agent["behaviour"]] == ["main", "analyst", "advisor"]
+    assert "Financial Analyst" not in (agent["behaviour"][0]["instructions"] or "")
+    assert "Analyze the latest 10-K" in (agent["behaviour"][0]["instructions"] or "")
+    assert "Financial Analyst" in (agent["behaviour"][1]["instructions"] or "")
+    assert "Investment Advisor" in (agent["behaviour"][2]["instructions"] or "")
+    assert agent["gaps"] == []
+
+
+def test_worker_back_transition_to_root_agent_resolves_to_main() -> None:
+    """OpenAI Swarm pattern: coordinator is `main`, workers list root agent name in
+    `transitions` (e.g. `transfer_back_to_triage`)."""
+    contract = _contract(
+        agent="triage_agent",
+        system_prompt_excerpt="Determine which specialist handles the user request.",
+        tools=[
+            {"name": "transfer_to_sales"},
+            {"name": "transfer_back_to_triage"},
+        ],
+        workers=[
+            {
+                "id": "sales_agent",
+                "tools": ["transfer_back_to_triage"],
+                "instructions": "Be enthusiastic about selling products.",
+                "transitions": ["triage_agent"],
+            }
+        ],
+    )
+    agent = build_authored_agent(contract)
+
+    assert [u["id"] for u in agent["behaviour"]] == ["main", "sales_agent"]
+    assert agent["behaviour"][0]["tools"] == ["transfer_to_sales"]
+    assert agent["behaviour"][0]["transitions"] == ["sales_agent"]
+    assert agent["behaviour"][1]["transitions"] == ["main"]
+
+
 def _part(text: str, **fields: object) -> dict:
     return {"path": "prompts.py", "start_line": 1, "end_line": 1, "text": text, **fields}
 
