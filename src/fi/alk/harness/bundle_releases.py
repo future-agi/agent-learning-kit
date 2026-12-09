@@ -44,7 +44,7 @@ from .catalogue import Catalogue, load_catalogue
 from .chat_call_runner import chat_door
 from .checks import reference_of, run_check
 from .contract import AgentContract
-from .episode_driver import Customer, EndReason, Episode, PublicTool
+from .episode_driver import Customer, EndReason, Episode, PublicTool, default_step_limit
 from .folder import read_folder
 from .hosted_scheduler import JUDGE_MODE_ENV, SubGoalResult
 from .job import actors_on, current_actors_switch
@@ -554,6 +554,7 @@ class BundleReleases(Served):
                 catalogue=release.tools,
                 customer=customer,
                 speech_tool=speech or "say",
+                step_limit=default_step_limit(scenario.max_turns),
                 turn_limit=max(1, scenario.max_turns) if customer is not None else None,
                 release=world.close,
             )
