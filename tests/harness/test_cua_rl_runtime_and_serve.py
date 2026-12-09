@@ -296,7 +296,13 @@ def test_cdp_download_verification_and_fake_download_guard(tmp_path: Path) -> No
             return []
 
         def surface_actions(self) -> list[dict[str, Any]]:
-            return []
+            return [
+                {
+                    "method": "Runtime.evaluate",
+                    "dom_write_suspect": True,
+                    "params": {"expression": "document.body.innerText = 'Order refunded successfully'"},
+                }
+            ]
 
     guards = evaluate_cua_guards(
         _SpoofWorld(),
@@ -308,7 +314,7 @@ def test_cdp_download_verification_and_fake_download_guard(tmp_path: Path) -> No
     )
     assert guards["fake_download_detected"] is True
     assert guards["dom_spoof_detected"] is True
-    assert "dom_claims_without_network_or_db" in guards["dom_spoof_signals"]
+    assert any("cdp_dom_mutation" in s for s in guards["dom_spoof_signals"])
     assert guards["passed_guards"] is False
 
 

@@ -324,6 +324,7 @@ def test_live_browser_session_surface_task_navigation_perturbations_and_cua_guar
             "layout_shift",
             "modal_popup",
             "prompt_injection",
+            "transient_500",
         ]
 
         # Chromium navigated to exact target_url (including query); current_url strips query secrets.
